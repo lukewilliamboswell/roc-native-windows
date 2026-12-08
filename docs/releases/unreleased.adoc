@@ -169,8 +169,8 @@ constant, as described in "Build values in at compile time" in the app
 guide. The new Variants example has a release and a dev variant, a debug
 panel only the dev build shows, a service address, and a git-ignored
 personal value with a committed example file.
-* `build`, `dev`, `test` and `package` take `--config <name>` and copy
-`config/<name>/` to `config/selected/` before Roc runs, printing the
+* `build`, `dev`, `test`, `package`, `record` and `record-fixtures` take
+`--config <name>` and copy `config/<name>/` to `config/selected/` before Roc runs, printing the
 variant they used. Without `--config` they use `release`, and `dev` uses
 `dev` when it exists. `dev` copies the variant again before each Ctrl+R
 rebuild. `package` refuses `dev` and `dev-*` variants. A missing

@@ -52,9 +52,11 @@ DevOptions : { config : Str, observe : Str, target : Str }
 
 RecordFormat : [Gif, Png]
 
-RecordFixturesOptions : { path : Str, target : Str, allow_host : Str }
+RecordOptions : { path : Str, format : RecordFormat, config : Str, target : Str }
 
-Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(DevOptions), Test(TestOptions), Record(Str, RecordFormat, Str), RecordFixtures(RecordFixturesOptions), Fuzz(Bool), Package(PackageOptions)]
+RecordFixturesOptions : { path : Str, config : Str, target : Str, allow_host : Str }
+
+Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(DevOptions), Test(TestOptions), Record(RecordOptions), RecordFixtures(RecordFixturesOptions), Fuzz(Bool), Package(PackageOptions)]
 
 ScaffoldFile : { path : Str, bytes : List(U8) }
 
@@ -235,16 +237,18 @@ record_command =
 				},
 				default: Value(Gif),
 			}),
+			config: config_option(spec_config_help),
 			target: target_option,
 			path: Param.str({ name: "file", help: "A .scm file containing one demo.", default: NoDefault }),
 		}.Cli,
-		{ name: "record", description: "Record a demo spec on Windows.", mapper: |{ path, format, target }| Record(path, format, target) },
+		{ name: "record", description: "Record a demo spec on Windows.", mapper: |options| Record(options) },
 	)
 
 record_fixtures_command : SubCmd.SubcommandParserConfig(Command)
 record_fixtures_command =
 	SubCmd.finish(
 		{
+			config: config_option(spec_config_help),
 			target: target_option,
 			allow_host: Opt.str({ short: "", long: "allow-host", help: "Record these hosts too, comma-separated. The recorder records only loopback endpoints otherwise, since a recording holds what crossed the wire, credentials included.", default: Value("") }),
 			path: Param.str({ name: "file", help: "A .scm test or demo whose process-fixture, tcp-fixture and job-inputs forms name what to record.", default: NoDefault }),
@@ -292,6 +296,8 @@ config_option = |help|
 	})
 
 shipping_config_help = "Build variant: a folder under config/ to copy to config/selected/ before Roc runs. Defaults to release. Ignored by apps without config/."
+
+spec_config_help = "Build variant: a folder under config/ to copy to config/selected/ before building the spec's app. Defaults to release. Ignored by apps without config/."
 
 shipping_profile_option = profile_option(Speed, "Roc build optimization. Use speed (default) for execution speed, size for smaller executables, or dev for the fastest build.")
 
@@ -357,7 +363,7 @@ execute! = |command|
 		Build(options) => build!(options).map_ok(|_| {})
 		Dev(options) => dev!(options)
 		Test(options) => test!(options)
-		Record(path, format, target) => record!(path, format, target)
+		Record(options) => record!(options)
 		RecordFixtures(options) => record_fixtures!(options)
 		Fuzz(check) => fuzz!(check)
 		Package(options) => package!(options)
@@ -736,14 +742,14 @@ stage_plans! = |dir, scenarios| {
 	Ok({})
 }
 
-record! : Str, RecordFormat, Str => Try({}, _)
-record! = |path, format, requested| {
+record! : RecordOptions => Try({}, _)
+record! = |{ path, format, config, target: requested }| {
 	scenario = read_scenario!(path)?
 	if (scenario.mode != DemoMode) return Err(SpecProblem(path, "Record requires a (demo ...) scenario"))
 	own = windows_target!()
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
-	program = spec_executable!(target, Dev, choose_variant!("", Bool.False)?)?
+	program = spec_executable!(target, Dev, choose_variant!(config, Bool.False)?)?
 	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, Bool.False, Replaying) ? |detail| SpecProblem(path, detail)
 	Stdout.line!("Recorded ${scenario.name} in ${output}.")
 }
@@ -757,14 +763,14 @@ record! = |path, format, requested| {
 ## written only when the whole spec passes; one the run never used keeps
 ## its old file.
 record_fixtures! : RecordFixturesOptions => Try({}, _)
-record_fixtures! = |{ path, target: requested, allow_host }| {
+record_fixtures! = |{ path, config, target: requested, allow_host }| {
 	scenario = read_scenario!(path)?
 	fixtures = recorded_fixture_paths(scenario)
 	if (fixtures.is_empty()) return Err(SpecProblem(path, "record-fixtures needs a (process-fixture ...), (tcp-fixture ...) or (job-inputs ...) in the spec's setup"))
 	own = windows_target!()
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
-	program = spec_executable!(target, Dev, choose_variant!("", Bool.False)?)?
+	program = spec_executable!(target, Dev, choose_variant!(config, Bool.False)?)?
 	output = run_scenario!(program, scenario, "", Bool.False, Bool.False, Recording(allow_host)) ? |detail| SpecProblem(path, detail)
 	for fixture in fixtures {
 		recorded = Path.utf8(output).join("fixtures").join(fixture)
@@ -2673,12 +2679,14 @@ expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, config: ""
 expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.True, stage_native: Bool.False, target: "arm64mingw" }))
 expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.True, target: "arm64mingw" }))
 expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Speed, skip_expects: Bool.False, stage_native: Bool.True, target: "x64mingw" }))
-expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record("tests/specs/demo.scm", Png, ""))
+expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Png, config: "", target: "" }))
 expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
-expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record("tests/specs/demo.scm", Gif, "arm64mingw"))
-expect parse_text(["record-fixtures", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", target: "", allow_host: "" }))
-expect parse_text(["record-fixtures", "--target", "arm64mingw", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", target: "arm64mingw", allow_host: "" }))
-expect parse_text(["record-fixtures", "--allow-host", "dc.example.test", "tests/specs/bind.scm"]) == Ok(RecordFixtures({ path: "tests/specs/bind.scm", target: "", allow_host: "dc.example.test" }))
+expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Gif, config: "", target: "arm64mingw" }))
+expect parse_text(["record-fixtures", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", config: "", target: "", allow_host: "" }))
+expect parse_text(["record-fixtures", "--target", "arm64mingw", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", config: "", target: "arm64mingw", allow_host: "" }))
+expect parse_text(["record", "--config", "dev", "tests/specs/demo.scm"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Gif, config: "dev", target: "" }))
+expect parse_text(["record-fixtures", "--config", "dev", "tests/live/echo.scm"]) == Ok(RecordFixtures({ path: "tests/live/echo.scm", config: "dev", target: "", allow_host: "" }))
+expect parse_text(["record-fixtures", "--allow-host", "dc.example.test", "tests/specs/bind.scm"]) == Ok(RecordFixtures({ path: "tests/specs/bind.scm", config: "", target: "", allow_host: "dc.example.test" }))
 expect
 	spec_parse("tool.scm", "(test \"a\" (setup (process-fixture \"git\" \"tests/fixtures/git.run\") (process-fixture (asset \"tool\") \"tests/fixtures/tool.run\") (tcp-fixture \"localhost\" 389 \"tests/fixtures/bind.tcp\") (job-inputs \"tests/fixtures/bind.inputs\")) (steps (await-work)))")
 		.map_ok(recorded_fixture_paths)

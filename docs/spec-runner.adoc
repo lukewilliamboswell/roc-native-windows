@@ -28,6 +28,12 @@ process can test an ARM64 build with `test --target arm64mingw`. Add
 `--skip-expects` when Roc expects run on another machine. Source checks and
 the Win32 scenarios still run. Hosted Windows ARM64 uses this option.
 
+In an app with build variants, `test`, `record` and `record-fixtures` take
+`--config <name>` as `build` does, and build the spec's app with that
+variant: `release` unless you name one. A spec that needs a grant only a
+dev variant has, such as a loopback test server's, names it:
+`record-fixtures --config dev tests/live/echo.scm`.
+
 Keyboard and mouse actions use the named controls on the scenario's UI
 thread. Scenario windows ignore queued desktop keyboard and mouse messages,
 including while shown for recording. Use a normal app build for manual
