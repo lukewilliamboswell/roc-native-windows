@@ -16,10 +16,23 @@
 //!   to cancel one.
 //! - [`time`]: time as a number.
 //!
-//! The types here are the contract only. Workstream W fills in the latch,
-//! the deadline heap and the operation ledger behind them, and models them
-//! in `models/host_reactor.qnt`.
+//! Behind the contract:
+//!
+//! - [`latch`]: the register-against-wake latch, one atomic word per
+//!   attempt.
+//! - [`deadline`]: the deadline heap the reactor thread takes its timeout
+//!   from.
+//! - [`ops::InFlight`]: an operation's reference on the I/O state it points
+//!   at, released only when its completion arrives.
+//!
+//! The model is `models/host_reactor.qnt`. The property test in
+//! `tests/latch_model.rs` drives the latch with the model's action names
+//! and invariants; `loom` checks the latch and cancel against completion
+//! under `--cfg loom`.
 
+pub mod deadline;
+pub mod latch;
 pub mod ops;
+mod sync;
 pub mod time;
 pub mod wait;
