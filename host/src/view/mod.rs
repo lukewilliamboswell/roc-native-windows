@@ -123,6 +123,8 @@ pub(crate) enum Control {
     RangeSlider,
     Toolbar,
     TreeView,
+    /// Embedded `prim-*` composable UI scene subtree (`SceneHost` on a child HWND).
+    Scene,
 }
 
 impl Control {
@@ -170,6 +172,9 @@ impl Control {
             "ui-range-slider" => Self::RangeSlider,
             "ui-toolbar" => Self::Toolbar,
             "ui-tree-view" => Self::TreeView,
+            "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit" => {
+                Self::Scene
+            }
             _ => return Err(format!("unsupported native control {tag}")),
         };
         Ok(Some(control))
@@ -225,7 +230,7 @@ impl Control {
     /// Whether changes inside this control's subtree are reconciled by the control itself
     /// rather than mounted as independent child views.
     pub(super) fn owns_subtree(self) -> bool {
-        self.is_collection() || matches!(self, Self::ShaderView | Self::MenuButton)
+        self.is_collection() || matches!(self, Self::ShaderView | Self::MenuButton | Self::Scene)
     }
 
     /// Whether incremental sync routes subtree `Delta`s to this control.
@@ -377,6 +382,7 @@ impl Control {
                     | TVS_SHOWSELALWAYS
                     | TVS_DISABLEDRAGDROP,
             ),
+            Self::Scene => (0, w!("STATIC"), WS_TABSTOP),
         }
     }
 }
@@ -399,6 +405,7 @@ struct View {
     force_pending: bool,
     picture: Option<Picture>,
     shader: Option<Box<dyn ShaderView>>,
+    scene: Option<crate::scene::SceneHandle>,
     scroll_view: Option<ScrollView>,
     split_pane: Option<SplitPane>,
     choices: Choices,
@@ -583,29 +590,36 @@ impl View {
                 | Control::ProgressBar
                 | Control::Slider
                 | Control::RangeSlider
+                | Control::Scene
         ) {
             // None of these custom-painted or non-text controls read WM_GETFONT.
             null_mut()
         } else {
             font
         };
-        let (handle, scroll_view, split_pane, range_slider) = match kind {
+        let (handle, scroll_view, split_pane, range_slider, scene) = match kind {
             Control::ScrollView => {
                 let (hwnd, sv) = ScrollView::create(window)?;
-                (hwnd, Some(sv), None, None)
+                (hwnd, Some(sv), None, None, None)
             }
             Control::SplitPane => {
                 let (hwnd, sp) = SplitPane::create(window)?;
-                (hwnd, None, Some(sp), None)
+                (hwnd, None, Some(sp), None, None)
             }
             Control::RangeSlider => {
                 let (hwnd, rs) = RangeSlider::create(window)?;
-                (hwnd, None, None, Some(rs))
+                (hwnd, None, None, Some(rs), None)
+            }
+            Control::Scene => {
+                let hwnd = crate::scene::create_child_scene_hwnd(window)?;
+                let host = crate::scene::SceneHandle::new(hwnd, false, "");
+                (hwnd, None, None, None, Some(host))
             }
             _ => {
                 let (ex, class, style) = kind.class();
                 (
                     child(window, initial_font, ex, class, style)?,
+                    None,
                     None,
                     None,
                     None,
@@ -709,6 +723,7 @@ impl View {
             force_pending: false,
             picture,
             shader,
+            scene,
             scroll_view,
             split_pane,
             choices: Choices::default(),
@@ -1093,6 +1108,7 @@ impl Drop for View {
         drop(self.civil_edit.take());
         drop(self.picture.take());
         drop(self.shader.take());
+        drop(self.scene.take());
         drop(self.grid.take());
         drop(self.scroll_view.take());
         drop(self.split_pane.take());
@@ -1211,6 +1227,10 @@ pub(crate) struct Surface {
     mounted: bool,
     /// The font epoch `layout_memo` measured in.
     memo_epoch: u64,
+    /// Full-window composable primitive `SceneHost` when `content` is a `prim-*` root.
+    scene_host: Option<crate::scene::SceneHandle>,
+    /// Deferred AccessKit UIA events queued during `sync` to be raised outside `APP` borrows.
+    pending_a11y: Vec<accesskit_windows::QueuedEvents>,
     /// The placements of the last arrange, for the differential tests.
     #[cfg(test)]
     placements: Vec<Placement>,
@@ -1275,6 +1295,8 @@ impl Surface {
             shown_images: BTreeSet::new(),
             mounted: false,
             memo_epoch: 0,
+            scene_host: None,
+            pending_a11y: Vec::new(),
             #[cfg(test)]
             placements: Vec::new(),
         })
@@ -1282,6 +1304,19 @@ impl Surface {
 
     pub(crate) fn title(&self, title: &str) {
         set_text(self.window, title);
+        if let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            host.set_title(title);
+        }
+    }
+
+    pub(crate) fn has_scene_host(&self) -> bool {
+        self.scene_host.is_some()
+    }
+
+    pub(crate) fn take_pending_a11y(&mut self) -> Vec<accesskit_windows::QueuedEvents> {
+        std::mem::take(&mut self.pending_a11y)
     }
 
     pub(crate) fn raster(&self, key: Key) -> Option<Arc<Pixels>> {
@@ -2184,6 +2219,24 @@ impl Surface {
         self.dpi = dpi;
         // Icon widths and fonts are part of every layout fingerprint.
         self.prints.clear();
+        if let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            host.set_dpi(self.dpi);
+            host.set_backdrop_colorref(self.palette.background());
+            let _ = host.present();
+            if let Some(events) = host.sync_a11y() {
+                self.pending_a11y.push(events);
+            }
+        }
+        for view in self.views.values() {
+            if let Some(scene) = &view.scene
+                && let Ok(mut host) = scene.inner().try_borrow_mut()
+            {
+                host.set_dpi(self.dpi);
+                let _ = host.present();
+            }
+        }
         self.arrange(tree)?;
         self.reveal_focus(tree, true)
     }

@@ -221,6 +221,19 @@ impl Surface {
     /// Lay the window out again from scratch, as a resize, a DPI or font
     /// change, or a change made outside a sync needs.
     pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
+        if let Some(host) = &self.scene_host {
+            let mut host = host.borrow_mut();
+            host.set_dpi(self.dpi);
+            host.layout_to_client();
+            let _ = host.present();
+            if let Some(events) = host.sync_a11y() {
+                self.pending_a11y.push(events);
+            }
+            drop(host);
+            self.arrange_status()?;
+            self.feed_bake();
+            return Ok(());
+        }
         self.layout_memo.clear();
         self.place(tree)?;
         self.feed_bake();
@@ -989,6 +1002,23 @@ impl Source for Nodes<'_> {
                 },
                 height: number(node, "height", 96),
             },
+            Control::Scene => {
+                let (w, h) = view
+                    .scene
+                    .as_ref()
+                    .and_then(|s| s.inner().try_borrow_mut().ok())
+                    .map_or((128.0, 36.0), |mut host| {
+                        host.measure_preferred_dip(480.0, 480.0)
+                    });
+                Natural::Fixed {
+                    width: if node.attr("layout-w").is_some_and(|v| v == "100%") {
+                        None
+                    } else {
+                        Some(w.ceil().max(1.0) as i32)
+                    },
+                    height: h.ceil().max(1.0) as i32,
+                }
+            }
             Control::Tabs
             | Control::Panel
             | Control::ScrollView

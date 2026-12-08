@@ -39,6 +39,9 @@ pub(crate) const SPLIT_PANE_CHANGED: u32 = WM_APP + 9;
 pub(crate) const TURN_COMPLETE: u32 = WM_APP + 11;
 /// Sent by a `Ui.range_slider` control to its root window when `(low, high)` changes.
 pub(crate) const RANGE_SLIDER_CHANGED: u32 = WM_APP + 12;
+/// Posted by `accesskit_windows` `ActionHandler` when a UIA client invokes an action
+/// on a `SceneHost` HWND (keeps COM callbacks 100% re-entrancy-free).
+pub(crate) const SCENE_A11Y_ACTION: u32 = WM_APP + 13;
 
 static PUMP_WINDOW: AtomicUsize = AtomicUsize::new(0);
 

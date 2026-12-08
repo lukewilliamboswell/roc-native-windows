@@ -292,6 +292,19 @@ mod native {
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
                 return Err("show and restore the app window before capturing it".into());
             }
+            if let Some(captured) = crate::scene::try_capture_hwnd(hwnd) {
+                let (width, height, bgra) = captured?;
+                let pixels = (width as usize)
+                    .checked_mul(height as usize)
+                    .filter(|&pixels| (1..=MAX_PIXELS).contains(&pixels))
+                    .ok_or("capture requires a nonempty client area of at most 2,073,600 pixels")?;
+                let _ = pixels;
+                return Ok(Frame {
+                    width,
+                    height,
+                    bgra,
+                });
+            }
             if GetClientRect(hwnd, &mut rect) == 0 {
                 return Err(last_error("measure the app window"));
             }

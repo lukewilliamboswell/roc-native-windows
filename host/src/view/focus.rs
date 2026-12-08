@@ -4,6 +4,19 @@ use super::*;
 
 impl Surface {
     pub(crate) fn editor_composing(&self, focus: HWND) -> bool {
+        if self
+            .scene_host
+            .as_ref()
+            .and_then(|h| h.inner().try_borrow().ok())
+            .is_some_and(|h| h.is_ime_composing())
+        {
+            return true;
+        }
+        if let Some(host) = crate::scene::lookup_host(focus)
+            && host.try_borrow().is_ok_and(|h| h.is_ime_composing())
+        {
+            return true;
+        }
         composing(focus)
             || self.grid_key(focus).is_some_and(|key| {
                 self.grid(key)

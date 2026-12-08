@@ -1,0 +1,1240 @@
+//! Thin Win32 compositor, accessibility, IMM32, ICU word-breaking, and font
+//! shell wrapping the pure `host-scene` and `host-a11y` crates.
+
+pub(crate) mod a11y;
+pub(crate) mod compositor;
+pub(crate) mod fonts;
+pub(crate) mod icu;
+pub(crate) mod ime;
+pub(crate) mod system_facts;
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ptr::{null, null_mut};
+use std::rc::{Rc, Weak};
+use std::time::Instant;
+
+use accesskit_windows::QueuedEvents;
+use host_scene::{
+    A11yRole, CursorKind, Key as SceneKey, Modifiers, NodeId, NodeKind, PointerButton, Scene,
+    SceneEvent,
+};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT, ScreenToClient};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, IDC_ARROW, IDC_HAND,
+    IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
+    SetCursor, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
+    WM_EXITSIZEMOVE, WM_GETDLGCODE, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
+};
+use windows_sys::core::{PCWSTR, w};
+
+use crate::Result;
+use crate::win32::{SCENE_A11Y_ACTION, last_error};
+use crate::wire::{Key as WireKey, Kind as WireKind, Tree as WireTree};
+
+use self::a11y::{A11yShell, DeferredGetObject};
+use self::compositor::Compositor;
+use self::icu::IcuWordBreaker;
+
+/// Timer ID driving active `host_scene` property transitions (killed when settled).
+pub(crate) const SCENE_ANIM_TIMER: usize = 0x5343_4E45;
+/// Animation tick interval (~60 Hz while transitions are active).
+const SCENE_ANIM_INTERVAL_MS: u32 = 16;
+/// Posted from an embedded `Control::Scene` child HWND to its top-level owner
+/// window when the child scene has wire events ready to dispatch into Roc.
+pub(crate) const SCENE_CHILD_EVENTS: u32 = WM_APP + 14;
+
+/// Window class name for embedded `prim-*` child subtrees (`Control::Scene`).
+const CHILD_SCENE_CLASS: PCWSTR = w!("RocSceneHost");
+
+/// Returns `true` if `tag` is one of the five composable UI primitive elements
+/// (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`, `prim-text-edit`).
+pub(crate) fn is_primitive_tag(tag: &str) -> bool {
+    NodeKind::from_tag(tag).is_some()
+}
+
+/// Wire event translated from `host_scene::SceneEvent` ready for `App::deliver_control_event`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SceneWireEvent {
+    pub(crate) node: WireKey,
+    pub(crate) event: &'static str,
+    pub(crate) payload: String,
+}
+
+thread_local! {
+    /// UI-thread registry mapping live `SceneHost` HWNDs to weak handles so
+    /// `capture.rs`, `WM_GETOBJECT`, and child `RocSceneHost` WndProcs can look
+    /// up hosts without holding a borrow on `APP`.
+    static SCENE_HOSTS: RefCell<HashMap<usize, Weak<RefCell<SceneHost>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Owned handle keeping a `SceneHost` alive and registered for its HWND.
+pub(crate) struct SceneHandle {
+    hwnd: HWND,
+    inner: Rc<RefCell<SceneHost>>,
+}
+
+impl SceneHandle {
+    /// Attach a `SceneHost` directly to a top-level or child `hwnd`.
+    pub(crate) fn new(hwnd: HWND, allow_dcomp: bool, title: impl Into<String>) -> Self {
+        let host = Rc::new(RefCell::new(SceneHost::new(hwnd, allow_dcomp, title)));
+        SCENE_HOSTS.with(|map| {
+            map.borrow_mut().insert(hwnd as usize, Rc::downgrade(&host));
+        });
+        Self { hwnd, inner: host }
+    }
+
+    pub(crate) fn inner(&self) -> &Rc<RefCell<SceneHost>> {
+        &self.inner
+    }
+
+    pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, SceneHost> {
+        self.inner.borrow_mut()
+    }
+}
+
+impl Drop for SceneHandle {
+    fn drop(&mut self) {
+        if let Ok(mut host) = self.inner.try_borrow_mut() {
+            host.stop_animation_timer();
+        }
+        SCENE_HOSTS.with(|map| {
+            map.borrow_mut().remove(&(self.hwnd as usize));
+        });
+    }
+}
+
+/// Look up a live `SceneHost` registered for `hwnd` on the current UI thread.
+pub(crate) fn lookup_host(hwnd: HWND) -> Option<Rc<RefCell<SceneHost>>> {
+    SCENE_HOSTS.with(|map| map.borrow().get(&(hwnd as usize)).and_then(Weak::upgrade))
+}
+
+/// Deterministic offscreen `vello_cpu` capture hook used by `capture.rs`.
+///
+/// Returns `Some(Ok((w, h, bgra)))` if `hwnd` is backed by a `SceneHost`,
+/// bypassing `WM_PRINT` + `LWA_COLORKEY` completely.
+pub(crate) fn try_capture_hwnd(hwnd: HWND) -> Option<Result<(u32, u32, Vec<u8>)>> {
+    let host = lookup_host(hwnd)?;
+    let mut rect = RECT::default();
+    // SAFETY: `hwnd` is a live window on this UI thread.
+    if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+        return Some(Err(last_error("measure composited scene window")));
+    }
+    let width = match u32::try_from(rect.right) {
+        Ok(w) if w > 0 => w,
+        _ => return Some(Err("invalid capture width".into())),
+    };
+    let height = match u32::try_from(rect.bottom) {
+        Ok(h) if h > 0 => h,
+        _ => return Some(Err("invalid capture height".into())),
+    };
+    let mut host = host.borrow_mut();
+    Some(host.capture_bgra(width, height))
+}
+
+/// Handle `WM_GETOBJECT` for any `SceneHost` registered on `hwnd`.
+///
+/// Releases its `RefCell` borrow BEFORE returning `DeferredGetObject` so the
+/// caller can invoke `.into_lresult()` outside every lock.
+pub(crate) fn handle_wm_getobject(
+    hwnd: HWND,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<DeferredGetObject> {
+    let host = lookup_host(hwnd)?;
+    let Ok(mut host) = host.try_borrow_mut() else {
+        return None;
+    };
+    host.handle_wm_getobject(wparam, lparam)
+}
+
+/// Retained Win32 host pairing `host_scene::Scene`, `host_a11y::A11yTree`,
+/// `Compositor`, `A11yShell`, and `IcuWordBreaker` for a single `HWND`.
+pub(crate) struct SceneHost {
+    hwnd: HWND,
+    scene: Scene,
+    compositor: Compositor,
+    a11y: A11yShell,
+    title: String,
+    dpi: u32,
+    opaque_backdrop: Option<[u8; 3]>,
+    tracking_mouse: bool,
+    anim_timer_active: bool,
+    start_instant: Instant,
+    extended_fonts_loaded: bool,
+    synced_nodes: HashMap<NodeId, NodeKind>,
+    synced_attrs: HashMap<NodeId, BTreeMap<String, String>>,
+    pending_wire_events: Vec<SceneWireEvent>,
+}
+
+impl SceneHost {
+    /// Construct a new `SceneHost` for `hwnd`, installing `IcuWordBreaker` and
+    /// loading cached Windows system UI fonts.
+    pub(crate) fn new(hwnd: HWND, allow_dcomp: bool, title: impl Into<String>) -> Self {
+        let mut scene = Scene::new();
+        scene.set_word_breaker(Box::new(IcuWordBreaker::new()));
+        fonts::register_core_ui_fonts(&mut scene);
+
+        // SAFETY: Querying DPI of a live or null HWND is safe on the UI thread.
+        let dpi = if hwnd.is_null() {
+            96
+        } else {
+            unsafe { GetDpiForWindow(hwnd) }.max(96)
+        };
+
+        Self {
+            hwnd,
+            scene,
+            compositor: Compositor::new(allow_dcomp),
+            a11y: A11yShell::new(hwnd),
+            title: title.into(),
+            dpi,
+            opaque_backdrop: None,
+            tracking_mouse: false,
+            anim_timer_active: false,
+            start_instant: Instant::now(),
+            extended_fonts_loaded: false,
+            synced_nodes: HashMap::new(),
+            synced_attrs: HashMap::new(),
+            pending_wire_events: Vec::new(),
+        }
+    }
+
+    /// Borrow the underlying `host_scene::Scene`.
+    #[cfg(test)]
+    pub(crate) fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    /// Mutably borrow the underlying `host_scene::Scene`.
+    #[cfg(test)]
+    pub(crate) fn scene_mut(&mut self) -> &mut Scene {
+        &mut self.scene
+    }
+
+    /// Update the accessible window title.
+    pub(crate) fn set_title(&mut self, title: impl Into<String>) {
+        self.title = title.into();
+    }
+
+    /// Update the opaque BGR fallback backdrop color used when compositing
+    /// deterministic PNG/GIF captures over transparent Mica/Acrylic backgrounds.
+    pub(crate) fn set_backdrop_colorref(&mut self, colorref: u32) {
+        let [r, g, b, _] = colorref.to_le_bytes();
+        self.opaque_backdrop = Some([b, g, r]);
+    }
+
+    /// Update DPI (e.g. on `WM_DPICHANGED`).
+    pub(crate) fn set_dpi(&mut self, dpi: u32) {
+        self.dpi = dpi.max(96);
+    }
+
+    /// Current DPI scale factor (`dpi / 96.0`).
+    pub(crate) fn scale(&self) -> f32 {
+        (self.dpi as f32 / 96.0).max(0.25)
+    }
+
+    /// Current monotonic clock in milliseconds since host creation.
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
+    }
+
+    /// True if any `prim-text-edit` inside this scene has an active IME session.
+    pub(crate) fn is_ime_composing(&self) -> bool {
+        self.scene.is_ime_composing()
+    }
+
+    /// Ensure extended CJK/emoji fonts are loaded if `text` needs them.
+    pub(crate) fn ensure_fonts_for_text(&mut self, text: &str) {
+        if !self.extended_fonts_loaded && fonts::needs_extended_fonts(text) {
+            fonts::register_extended_fallback_fonts(&mut self.scene);
+            self.extended_fonts_loaded = true;
+        }
+    }
+
+    /// Reconcile a wire `Tree` subtree rooted at `root_key` into `self.scene`.
+    ///
+    /// Returns any queued UIA events that MUST be raised outside every `RefCell` borrow.
+    pub(crate) fn sync_wire_tree(
+        &mut self,
+        tree: &WireTree,
+        root_key: WireKey,
+    ) -> Option<QueuedEvents> {
+        let now_ms = self.now_ms();
+        self.scene.set_now_ms(now_ms);
+
+        let mut live_ids = HashSet::new();
+        self.sync_wire_node(tree, root_key, &mut live_ids);
+
+        // Remove stale nodes that disappeared from the wire subtree.
+        let stale: Vec<NodeId> = self
+            .synced_nodes
+            .keys()
+            .copied()
+            .filter(|id| !live_ids.contains(id))
+            .collect();
+        for id in stale {
+            self.scene.remove_node(id);
+            self.synced_nodes.remove(&id);
+            self.synced_attrs.remove(&id);
+        }
+
+        let root_id = NodeId(root_key as u64);
+        if live_ids.contains(&root_id) {
+            self.scene.set_root(Some(root_id));
+        } else {
+            self.scene.set_root(None);
+        }
+
+        self.collect_scene_events();
+        self.sync_animation_timer();
+        self.layout_to_client();
+        self.a11y.sync(&mut self.scene, &self.title)
+    }
+
+    fn sync_wire_node(
+        &mut self,
+        tree: &WireTree,
+        key: WireKey,
+        live_ids: &mut HashSet<NodeId>,
+    ) -> Option<NodeId> {
+        if !tree.contains(key) {
+            return None;
+        }
+        let node = tree.node(key);
+        let WireKind::Element(tag) = &node.kind else {
+            return None;
+        };
+        let kind = NodeKind::from_tag(tag)?;
+        let id = NodeId(key as u64);
+        live_ids.insert(id);
+
+        let needs_create = self.synced_nodes.get(&id) != Some(&kind);
+        if needs_create {
+            self.scene.create_node(id, kind);
+            self.synced_nodes.insert(id, kind);
+            self.synced_attrs.insert(id, BTreeMap::new());
+        }
+
+        // Apply attribute additions/updates and reset any removed attributes.
+        let prev_attrs = self.synced_attrs.remove(&id).unwrap_or_default();
+        let mut next_attrs = BTreeMap::new();
+        for (k, v) in &node.attrs {
+            if k == "value" || k == "placeholder" || k == "a11y-name" || k == "a11y-value-text" {
+                self.ensure_fonts_for_text(v);
+            }
+            if prev_attrs.get(k) != Some(v) {
+                self.scene.set_attr(id, k, v);
+            }
+            next_attrs.insert(k.clone(), v.clone());
+        }
+        for old_k in prev_attrs.keys() {
+            if !next_attrs.contains_key(old_k) {
+                self.scene.set_attr(id, old_k, default_attr_value(old_k));
+            }
+        }
+        self.synced_attrs.insert(id, next_attrs);
+
+        if kind == NodeKind::Text {
+            let text = tree.caption(key);
+            self.ensure_fonts_for_text(&text);
+            self.scene.set_text(id, &text);
+        } else if kind != NodeKind::TextEdit {
+            let mut child_ids = Vec::new();
+            for &child_key in &node.children {
+                if let Some(child_id) = self.sync_wire_node(tree, child_key, live_ids) {
+                    child_ids.push(child_id);
+                }
+            }
+            self.scene.set_children(id, &child_ids);
+        }
+
+        Some(id)
+    }
+
+    /// Measure intrinsic size of the scene root in logical DIPs (for embedded
+    /// `Control::Scene` inside legacy Win32 layout containers).
+    pub(crate) fn measure_preferred_dip(&mut self, avail_w: f32, avail_h: f32) -> (f32, f32) {
+        let scale = self.scale();
+        self.scene.layout(avail_w.max(1.0), avail_h.max(1.0), scale);
+        self.scene
+            .root()
+            .and_then(|id| self.scene.node(id))
+            .map_or((120.0, 32.0), |n| {
+                (
+                    (n.abs_rect.width() as f32).max(1.0),
+                    (n.abs_rect.height() as f32).max(1.0),
+                )
+            })
+    }
+
+    /// Lay out the scene to match the HWND's current client rect.
+    pub(crate) fn layout_to_client(&mut self) -> (u32, u32) {
+        let (w, h) = self.client_size_px();
+        if w > 0 && h > 0 {
+            let scale = self.scale();
+            self.scene.layout(w as f32 / scale, h as f32 / scale, scale);
+        }
+        (w, h)
+    }
+
+    /// Render and present the scene to its HWND via DirectComposition (or GDI
+    /// fallback), and update the animation timer.
+    pub(crate) fn present(&mut self) -> Result<()> {
+        let (w, h) = self.client_size_px();
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let scale = self.scale();
+        self.compositor
+            .present(self.hwnd, &mut self.scene, w, h, scale)?;
+        self.sync_animation_timer();
+        Ok(())
+    }
+
+    /// Present only if `scene.damage().is_dirty()`.
+    pub(crate) fn present_if_dirty(&mut self) -> Result<()> {
+        if self.scene.damage().is_dirty() {
+            self.present()?;
+        }
+        Ok(())
+    }
+
+    /// Handle `WM_PAINT` by painting cached or newly rendered pixels to `hdc`
+    /// when not backed by DirectComposition (or presenting DirectComposition on
+    /// first paint).
+    pub(crate) fn handle_wm_paint(&mut self) -> Result<()> {
+        let mut ps = PAINTSTRUCT::default();
+        // SAFETY: `self.hwnd` is a live window on this UI thread.
+        let hdc = unsafe { BeginPaint(self.hwnd, &mut ps) };
+        let (w, h) = self.client_size_px();
+        if w > 0 && h > 0 {
+            if self.compositor.is_direct_composition() {
+                let _ = self.present_if_dirty();
+            } else if !hdc.is_null() {
+                let scale = self.scale();
+                self.compositor
+                    .paint_cached_or_render(hdc, &mut self.scene, w, h, scale);
+            }
+        }
+        // SAFETY: Balances `BeginPaint`.
+        unsafe {
+            EndPaint(self.hwnd, &ps);
+        }
+        Ok(())
+    }
+
+    /// Paint synchronously into an arbitrary `HDC` (e.g. `WM_PRINTCLIENT`).
+    pub(crate) fn paint_to_dc(&mut self, hdc: HDC) {
+        let (w, h) = self.client_size_px();
+        if w > 0 && h > 0 {
+            let scale = self.scale();
+            self.compositor
+                .paint_to_dc(hdc, &mut self.scene, w, h, scale);
+        }
+    }
+
+    /// Deterministic offscreen `vello_cpu` BGRA8 capture for spec screenshots.
+    pub(crate) fn capture_bgra(
+        &mut self,
+        width_px: u32,
+        height_px: u32,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        let scale = self.scale();
+        self.compositor.capture_bgra(
+            &mut self.scene,
+            width_px,
+            height_px,
+            scale,
+            self.opaque_backdrop,
+        )
+    }
+
+    /// Handle `WM_GETOBJECT` and return a `'static` `DeferredGetObject`.
+    pub(crate) fn handle_wm_getobject(
+        &mut self,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<DeferredGetObject> {
+        self.layout_to_client();
+        self.a11y
+            .handle_wm_getobject(&mut self.scene, &self.title, wparam, lparam)
+    }
+
+    /// Sync the accessibility tree if activated and return `QueuedEvents` to
+    /// raise outside borrows.
+    pub(crate) fn sync_a11y(&mut self) -> Option<QueuedEvents> {
+        self.a11y.sync(&mut self.scene, &self.title)
+    }
+
+    /// Drain all accumulated wire events ready for `App::deliver_control_event`.
+    pub(crate) fn drain_wire_events(&mut self) -> Vec<SceneWireEvent> {
+        self.collect_scene_events();
+        std::mem::take(&mut self.pending_wire_events)
+    }
+
+    /// Advance active transitions on `WM_TIMER(SCENE_ANIM_TIMER)`.
+    ///
+    /// Kills the timer immediately when all transitions settle (0% idle CPU).
+    pub(crate) fn on_animation_tick(&mut self) -> Result<()> {
+        let now_ms = self.now_ms();
+        let still_active = self.scene.step_transitions(now_ms);
+        if self.scene.damage().is_dirty() {
+            self.present()?;
+        }
+        if !still_active {
+            self.stop_animation_timer();
+        }
+        Ok(())
+    }
+
+    /// Process a Win32 input / focus / lifecycle / IME / UIA message on `self.hwnd`.
+    ///
+    /// Returns `(handled, a11y_events)` where `a11y_events` MUST be raised after
+    /// releasing any `RefCell` borrow on `App` / `SceneHost`.
+    pub(crate) fn handle_message(
+        &mut self,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> (bool, Option<QueuedEvents>) {
+        self.scene.set_now_ms(self.now_ms());
+        match message {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                // SAFETY: Claim keyboard focus on click so key/IME routing activates.
+                if !self.hwnd.is_null() {
+                    unsafe {
+                        SetFocus(self.hwnd);
+                    }
+                }
+                let (x_dip, y_dip) = self.lparam_to_dip(lparam);
+                let button = match message {
+                    WM_LBUTTONDOWN => PointerButton::Primary,
+                    WM_RBUTTONDOWN => PointerButton::Secondary,
+                    _ => PointerButton::Middle,
+                };
+                self.scene.pointer_down(x_dip, y_dip, button);
+                if self.scene.captured().is_some() && !self.hwnd.is_null() {
+                    // SAFETY: `self.hwnd` belongs to this UI thread.
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                }
+                ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                (true, a11y)
+            }
+            WM_MOUSEMOVE => {
+                self.ensure_mouse_tracking();
+                let (x_dip, y_dip) = self.lparam_to_dip(lparam);
+                let button = wparam_to_button(wparam);
+                self.scene.pointer_move(x_dip, y_dip, button);
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                (true, None)
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                let (x_dip, y_dip) = self.lparam_to_dip(lparam);
+                let button = match message {
+                    WM_LBUTTONUP => PointerButton::Primary,
+                    WM_RBUTTONUP => PointerButton::Secondary,
+                    _ => PointerButton::Middle,
+                };
+                let was_captured = self.scene.captured().is_some();
+                self.scene.pointer_up(x_dip, y_dip, button);
+                if was_captured && self.scene.captured().is_none() {
+                    // SAFETY: Release Win32 mouse capture acquired on press.
+                    unsafe {
+                        ReleaseCapture();
+                    }
+                }
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                (true, a11y)
+            }
+            WM_MOUSELEAVE => {
+                self.tracking_mouse = false;
+                self.scene.pointer_leave();
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                (true, None)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                self.scene.cancel_capture();
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                (false, None)
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let delta_raw = ((wparam >> 16) as i16) as f32;
+                let mut pt = POINT {
+                    x: (lparam & 0xFFFF) as i16 as i32,
+                    y: ((lparam >> 16) & 0xFFFF) as i16 as i32,
+                };
+                // SAFETY: Convert screen coordinates to client coordinates of `self.hwnd`.
+                unsafe {
+                    ScreenToClient(self.hwnd, &mut pt);
+                }
+                let scale = self.scale();
+                let x_dip = pt.x as f32 / scale;
+                let y_dip = pt.y as f32 / scale;
+                let step = -(delta_raw / 120.0) * 48.0;
+                let (dx, dy) = if message == WM_MOUSEWHEEL {
+                    (0.0, step)
+                } else {
+                    (-step, 0.0)
+                };
+                self.scene.scroll(x_dip, y_dip, dx, dy);
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                (true, a11y)
+            }
+            WM_SETCURSOR => {
+                // Only override cursor inside the client area (HTCLIENT == 1).
+                if (lparam & 0xFFFF) == 1 {
+                    apply_cursor(self.scene.cursor());
+                    return (true, None);
+                }
+                (false, None)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let mods = current_modifiers();
+                if let Some(key) = vk_to_key(wparam as u16) {
+                    self.scene.key_down(key, mods);
+                    ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                    self.collect_scene_events();
+                    let _ = self.present_if_dirty();
+                    let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                    return (true, a11y);
+                }
+                (false, None)
+            }
+            WM_CHAR => {
+                let code = wparam as u32;
+                // Ignore control characters (handled by WM_KEYDOWN: Enter, Tab, Backspace, Escape).
+                if code >= 0x20
+                    && code != 0x7F
+                    && let Some(ch) = char::from_u32(code)
+                {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    self.ensure_fonts_for_text(s);
+                    self.scene.text_input(s);
+                    ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                    self.collect_scene_events();
+                    let _ = self.present_if_dirty();
+                    let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                    return (true, a11y);
+                }
+                (false, None)
+            }
+            WM_IME_STARTCOMPOSITION => {
+                let handled = ime::on_start_composition(self.hwnd, &mut self.scene);
+                (handled, None)
+            }
+            WM_IME_COMPOSITION => {
+                let handled = ime::on_composition(
+                    self.hwnd,
+                    lparam,
+                    &mut self.scene,
+                    &mut self.extended_fonts_loaded,
+                );
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                (handled, a11y)
+            }
+            WM_IME_ENDCOMPOSITION => {
+                let handled = ime::on_end_composition(&mut self.scene);
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                (handled, a11y)
+            }
+            WM_SETFOCUS => {
+                let a11y = self.a11y.set_focus(true);
+                ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                (false, a11y)
+            }
+            WM_KILLFOCUS => {
+                let a11y = self.a11y.set_focus(false);
+                (false, a11y)
+            }
+            WM_ACTIVATE => {
+                let active = (wparam & 0xFFFF) as u32 != WA_INACTIVE;
+                self.scene.set_window_active(active);
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                (false, None)
+            }
+            WM_ENTERMENULOOP => {
+                self.scene.cancel_capture();
+                self.collect_scene_events();
+                let a11y = self.a11y.set_menu_loop(true);
+                (false, a11y)
+            }
+            WM_EXITMENULOOP => {
+                let a11y = self.a11y.set_menu_loop(false);
+                (false, a11y)
+            }
+            WM_ENTERSIZEMOVE => {
+                self.scene.cancel_capture();
+                self.collect_scene_events();
+                let a11y = self.a11y.set_size_move(true);
+                (false, a11y)
+            }
+            WM_EXITSIZEMOVE => {
+                let a11y = self.a11y.set_size_move(false);
+                (false, a11y)
+            }
+            SCENE_A11Y_ACTION => {
+                let applied = self.a11y.apply_pending_actions(&mut self.scene);
+                if applied {
+                    self.collect_scene_events();
+                    let _ = self.present_if_dirty();
+                    let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                    return (true, a11y);
+                }
+                (true, None)
+            }
+            WM_TIMER if wparam == SCENE_ANIM_TIMER => {
+                let _ = self.on_animation_tick();
+                (true, None)
+            }
+            WM_SIZE => {
+                self.layout_to_client();
+                let _ = self.present();
+                let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                (false, a11y)
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam & 0xFFFF) as u32;
+                if new_dpi >= 48 {
+                    self.dpi = new_dpi;
+                }
+                self.layout_to_client();
+                let _ = self.present();
+                let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                (false, a11y)
+            }
+            _ => (false, None),
+        }
+    }
+
+    fn client_size_px(&self) -> (u32, u32) {
+        if self.hwnd.is_null() {
+            return (0, 0);
+        }
+        let mut rect = RECT::default();
+        // SAFETY: `self.hwnd` is live on this UI thread.
+        if unsafe { GetClientRect(self.hwnd, &mut rect) } == 0 {
+            return (0, 0);
+        }
+        (rect.right.max(0) as u32, rect.bottom.max(0) as u32)
+    }
+
+    fn lparam_to_dip(&self, lparam: LPARAM) -> (f32, f32) {
+        let x_px = (lparam & 0xFFFF) as i16 as f32;
+        let y_px = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+        let scale = self.scale();
+        (x_px / scale, y_px / scale)
+    }
+
+    fn ensure_mouse_tracking(&mut self) {
+        if self.tracking_mouse || self.hwnd.is_null() {
+            return;
+        }
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        // SAFETY: Valid `TRACKMOUSEEVENT` for this UI thread's HWND.
+        if unsafe { TrackMouseEvent(&mut tme) } != 0 {
+            self.tracking_mouse = true;
+        }
+    }
+
+    fn sync_animation_timer(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let need = self.scene.has_active_transitions();
+        if need && !self.anim_timer_active {
+            // SAFETY: Start periodic tick only while transitions are in flight.
+            if unsafe { SetTimer(self.hwnd, SCENE_ANIM_TIMER, SCENE_ANIM_INTERVAL_MS, None) } != 0 {
+                self.anim_timer_active = true;
+            }
+        } else if !need && self.anim_timer_active {
+            self.stop_animation_timer();
+        }
+    }
+
+    fn stop_animation_timer(&mut self) {
+        if self.anim_timer_active && !self.hwnd.is_null() {
+            // SAFETY: Kills the previously started timer on `self.hwnd`.
+            unsafe {
+                KillTimer(self.hwnd, SCENE_ANIM_TIMER);
+            }
+            self.anim_timer_active = false;
+        }
+    }
+
+    /// Translate raw `SceneEvent`s from `self.scene` into wire events matching
+    /// `platform/Primitive.roc`, honoring disabled click suppression and
+    /// Enter/Space click synthesis on `button` / `link` roles.
+    fn collect_scene_events(&mut self) {
+        let raw_events = self.scene.drain_events();
+        for ev in raw_events {
+            match ev {
+                SceneEvent::Click { node } => {
+                    if !is_effectively_disabled(&self.scene, node) {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "click",
+                            payload: String::new(),
+                        });
+                    }
+                }
+                SceneEvent::PointerDown {
+                    node,
+                    x_frac,
+                    y_frac,
+                    x_dip,
+                    y_dip,
+                    button,
+                } => {
+                    if !is_effectively_disabled(&self.scene, node) {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "pointer-down",
+                            payload: format_pointer_payload(x_frac, y_frac, x_dip, y_dip, button),
+                        });
+                    }
+                }
+                SceneEvent::PointerMove {
+                    node,
+                    x_frac,
+                    y_frac,
+                    x_dip,
+                    y_dip,
+                    button,
+                } => {
+                    if !is_effectively_disabled(&self.scene, node) {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "pointer-move",
+                            payload: format_pointer_payload(x_frac, y_frac, x_dip, y_dip, button),
+                        });
+                    }
+                }
+                SceneEvent::PointerUp {
+                    node,
+                    x_frac,
+                    y_frac,
+                    x_dip,
+                    y_dip,
+                    button,
+                } => {
+                    if !is_effectively_disabled(&self.scene, node) {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "pointer-up",
+                            payload: format_pointer_payload(x_frac, y_frac, x_dip, y_dip, button),
+                        });
+                    }
+                }
+                SceneEvent::PointerCancel { .. } => {}
+                SceneEvent::HoverChange { node, hovered } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "hover-change",
+                        payload: if hovered { "true" } else { "false" }.to_owned(),
+                    });
+                }
+                SceneEvent::FocusChange { node, focused } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "focus-change",
+                        payload: if focused { "true" } else { "false" }.to_owned(),
+                    });
+                }
+                SceneEvent::KeyDown { node, key, mods } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "key-down",
+                        payload: format_key_payload(&key, mods),
+                    });
+                    // Platform Primitive contract: Enter or Space (unmodified) on an
+                    // enabled `button` or `link` synthesizes `click`.
+                    if matches!(key, SceneKey::Enter | SceneKey::Space)
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                        && !is_effectively_disabled(&self.scene, node)
+                        && self.scene.node(node).is_some_and(|n| {
+                            matches!(n.a11y.role, Some(A11yRole::Button | A11yRole::Link))
+                        })
+                    {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "click",
+                            payload: String::new(),
+                        });
+                    }
+                }
+                SceneEvent::TextInput { node, text } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "input",
+                        payload: text,
+                    });
+                }
+                SceneEvent::Scroll {
+                    node,
+                    x,
+                    y,
+                    view_w,
+                    view_h,
+                    content_w,
+                    content_h,
+                } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "scroll",
+                        payload: format!("{x},{y},{view_w},{view_h},{content_w},{content_h}"),
+                    });
+                }
+                SceneEvent::A11yAction { node, payload } => {
+                    // `platform/Primitive.roc::decode_a11y_action` accepts only
+                    // `click`, `increment`, `decrement`, and `set-value:<f64>`.
+                    let valid_wire_action = payload == "click"
+                        || payload == "increment"
+                        || payload == "decrement"
+                        || payload.starts_with("set-value:");
+                    if valid_wire_action && !is_effectively_disabled(&self.scene, node) {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "a11y-action",
+                            payload,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_effectively_disabled(scene: &Scene, mut id: NodeId) -> bool {
+    let mut depth = 0usize;
+    while let Some(node) = scene.node(id) {
+        if !node.is_enabled() {
+            return true;
+        }
+        depth += 1;
+        if depth > scene.node_count() {
+            break;
+        }
+        let Some(parent) = node.parent else {
+            break;
+        };
+        id = parent;
+    }
+    false
+}
+
+fn format_pointer_payload(
+    x_frac: f32,
+    y_frac: f32,
+    x_dip: f32,
+    y_dip: f32,
+    button: PointerButton,
+) -> String {
+    let btn: u8 = match button {
+        PointerButton::None | PointerButton::Primary => 0,
+        PointerButton::Middle => 1,
+        PointerButton::Secondary => 2,
+    };
+    format!("{x_frac},{y_frac},{x_dip},{y_dip},{btn}")
+}
+
+fn format_key_payload(key: &SceneKey, mods: Modifiers) -> String {
+    let key_str: &str = match key {
+        SceneKey::Tab => "Tab",
+        SceneKey::Enter => "Enter",
+        SceneKey::Escape => "Escape",
+        SceneKey::Space => "Space",
+        SceneKey::Backspace => "Backspace",
+        SceneKey::Delete => "Delete",
+        SceneKey::ArrowLeft => "ArrowLeft",
+        SceneKey::ArrowRight => "ArrowRight",
+        SceneKey::ArrowUp => "ArrowUp",
+        SceneKey::ArrowDown => "ArrowDown",
+        SceneKey::Home => "Home",
+        SceneKey::End => "End",
+        SceneKey::PageUp => "PageUp",
+        SceneKey::PageDown => "PageDown",
+        SceneKey::Character(s) | SceneKey::Named(s) => s.as_str(),
+    };
+    let mut mod_parts = Vec::with_capacity(4);
+    if mods.ctrl {
+        mod_parts.push("ctrl");
+    }
+    if mods.alt {
+        mod_parts.push("alt");
+    }
+    if mods.shift {
+        mod_parts.push("shift");
+    }
+    if mods.meta {
+        mod_parts.push("meta");
+    }
+    format!("{key_str}|{}", mod_parts.join(","))
+}
+
+fn current_modifiers() -> Modifiers {
+    // SAFETY: Standard Win32 virtual key state reads on the UI thread.
+    unsafe {
+        Modifiers {
+            shift: GetKeyState(i32::from(VK_SHIFT)) < 0,
+            ctrl: GetKeyState(i32::from(VK_CONTROL)) < 0,
+            alt: GetKeyState(i32::from(VK_MENU)) < 0,
+            meta: GetKeyState(i32::from(VK_LWIN)) < 0 || GetKeyState(i32::from(VK_RWIN)) < 0,
+        }
+    }
+}
+
+fn wparam_to_button(wparam: WPARAM) -> PointerButton {
+    const MK_LBUTTON: usize = 0x0001;
+    const MK_RBUTTON: usize = 0x0002;
+    const MK_MBUTTON: usize = 0x0010;
+    if wparam & MK_LBUTTON != 0 {
+        PointerButton::Primary
+    } else if wparam & MK_RBUTTON != 0 {
+        PointerButton::Secondary
+    } else if wparam & MK_MBUTTON != 0 {
+        PointerButton::Middle
+    } else {
+        PointerButton::None
+    }
+}
+
+fn vk_to_key(vk: u16) -> Option<SceneKey> {
+    match vk {
+        VK_TAB => Some(SceneKey::Tab),
+        VK_RETURN => Some(SceneKey::Enter),
+        VK_ESCAPE => Some(SceneKey::Escape),
+        VK_SPACE => Some(SceneKey::Space),
+        VK_BACK => Some(SceneKey::Backspace),
+        VK_DELETE => Some(SceneKey::Delete),
+        VK_LEFT => Some(SceneKey::ArrowLeft),
+        VK_RIGHT => Some(SceneKey::ArrowRight),
+        VK_UP => Some(SceneKey::ArrowUp),
+        VK_DOWN => Some(SceneKey::ArrowDown),
+        VK_HOME => Some(SceneKey::Home),
+        VK_END => Some(SceneKey::End),
+        VK_PRIOR => Some(SceneKey::PageUp),
+        VK_NEXT => Some(SceneKey::PageDown),
+        // ASCII letters (`A`..=`Z`) and digits (`0`..=`9`) for shortcuts like Ctrl+A.
+        0x30..=0x39 => Some(SceneKey::Character(((vk as u8) as char).to_string())),
+        0x41..=0x5A => Some(SceneKey::Character(
+            ((vk as u8).to_ascii_lowercase() as char).to_string(),
+        )),
+        _ => None,
+    }
+}
+
+fn apply_cursor(cursor: CursorKind) {
+    let id = match cursor {
+        CursorKind::Default => IDC_ARROW,
+        CursorKind::Pointer => IDC_HAND,
+        CursorKind::Text => IDC_IBEAM,
+        CursorKind::EwResize => IDC_SIZEWE,
+        CursorKind::NsResize => IDC_SIZENS,
+    };
+    // SAFETY: Standard system cursor resource IDs.
+    unsafe {
+        let hcursor = LoadCursorW(null_mut(), id);
+        if !hcursor.is_null() {
+            SetCursor(hcursor);
+        }
+    }
+}
+
+fn default_attr_value(key: &str) -> &'static str {
+    match key {
+        "layout-dir" => "column",
+        "layout-gap" | "layout-pad" | "layout-grow" | "border-width" | "radius"
+        | "stroke-width" => "0",
+        "layout-align" => "stretch",
+        "layout-justify" => "start",
+        "layout-shrink" | "opacity" | "scale" => "1",
+        "layout-w" | "layout-h" | "layout-min-w" | "layout-min-h" | "layout-max-w"
+        | "layout-max-h" => "auto",
+        "layout-pos" => "relative",
+        "layout-inset" => ",,,",
+        "clip" | "multiline" | "focusable" | "a11y-disabled" | "a11y-invalid" => "false",
+        "enabled" => "true",
+        "cursor" => "default",
+        "capture-pointer" => "none",
+        "a11y-live" => "off",
+        "text-align" => "start",
+        "text-wrap" => "wrap",
+        "scroll-axis" => "y",
+        "input-mode" => "plain",
+        "font-size" => "14",
+        "font-weight" => "400",
+        _ => "",
+    }
+}
+
+/// Register the `RocSceneHost` child window class once per process.
+fn ensure_child_scene_class() -> Result<()> {
+    static REGISTERED: std::sync::OnceLock<std::result::Result<(), String>> =
+        std::sync::OnceLock::new();
+    REGISTERED
+        .get_or_init(|| {
+            // SAFETY: Registers a standard Win32 class with our static WndProc.
+            unsafe {
+                let instance = GetModuleHandleW(null());
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_DBLCLKS,
+                    lpfnWndProc: Some(child_scene_proc),
+                    hInstance: instance,
+                    hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                    lpszClassName: CHILD_SCENE_CLASS,
+                    ..WNDCLASSEXW::default()
+                };
+                if RegisterClassExW(&wc) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    // ERROR_CLASS_ALREADY_EXISTS (1410) is benign across tests.
+                    if err.raw_os_error() != Some(1410) {
+                        return Err(format!("register RocSceneHost class: {err}"));
+                    }
+                }
+                Ok(())
+            }
+        })
+        .clone()
+}
+
+/// Create an embedded child HWND hosting a `prim-*` subtree (`Control::Scene`).
+pub(crate) fn create_child_scene_hwnd(parent: HWND) -> Result<HWND> {
+    ensure_child_scene_class()?;
+    // SAFETY: `parent` is live on this UI thread and `CHILD_SCENE_CLASS` is registered.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            CHILD_SCENE_CLASS,
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP,
+            0,
+            0,
+            0,
+            0,
+            parent,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
+    };
+    if hwnd.is_null() {
+        Err(last_error("create RocSceneHost child window"))
+    } else {
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn child_scene_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_GETOBJECT {
+        if let Some(deferred) = handle_wm_getobject(hwnd, wparam, lparam) {
+            return deferred.into_lresult();
+        }
+        // SAFETY: Forward unhandled `WM_GETOBJECT` to `DefWindowProcW`.
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    if message == WM_ERASEBKGND {
+        return 1;
+    }
+    if message == WM_GETDLGCODE {
+        // Request all keys (arrows, Tab, Enter, characters) when focused.
+        return windows_sys::Win32::UI::WindowsAndMessaging::DLGC_WANTALLKEYS as LRESULT;
+    }
+    if message == WM_PAINT
+        && let Some(host) = lookup_host(hwnd)
+        && let Ok(mut host) = host.try_borrow_mut()
+    {
+        let _ = host.handle_wm_paint();
+        return 0;
+    }
+    if message == WM_PRINTCLIENT
+        && let Some(host) = lookup_host(hwnd)
+        && let Ok(mut host) = host.try_borrow_mut()
+    {
+        host.paint_to_dc(wparam as HDC);
+        return 0;
+    }
+    if let Some(host) = lookup_host(hwnd) {
+        let (handled, a11y_events, has_wire_events) = match host.try_borrow_mut() {
+            Ok(mut h) => {
+                let (handled, a11y) = h.handle_message(message, wparam, lparam);
+                let has_events = !h.pending_wire_events.is_empty();
+                (handled, a11y, has_events)
+            }
+            Err(_) => (false, None, false),
+        };
+        if let Some(events) = a11y_events {
+            events.raise();
+        }
+        if has_wire_events {
+            // SAFETY: Notify top-level owner asynchronously to drain wire events into Roc.
+            unsafe {
+                let mut root = GetParent(hwnd);
+                while !root.is_null() {
+                    let up = GetParent(root);
+                    if up.is_null() {
+                        break;
+                    }
+                    root = up;
+                }
+                if !root.is_null() {
+                    PostMessageW(root, SCENE_CHILD_EVENTS, hwnd as usize, 0);
+                }
+            }
+        }
+        if handled {
+            return 0;
+        }
+    }
+    // SAFETY: Standard fallback for unhandled Win32 messages.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}

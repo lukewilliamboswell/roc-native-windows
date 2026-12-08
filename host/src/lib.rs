@@ -60,6 +60,8 @@ mod regional;
 mod roc_platform_abi;
 #[cfg(windows)]
 mod rooted;
+#[cfg(windows)]
+pub(crate) mod scene;
 #[cfg(any(test, windows))]
 mod shader;
 #[cfg(any(test, windows))]

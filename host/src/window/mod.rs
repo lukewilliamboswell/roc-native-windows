@@ -13,8 +13,8 @@ use crate::taskbar::native::Taskbar;
 use crate::view::composing;
 use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
 use crate::win32::{
-    APPLY_PENDING_EDIT, RANGE_SLIDER_CHANGED, SPLIT_PANE_CHANGED, TURN_COMPLETE, WAKE_PUMP,
-    clear_pump_window, last_error, set_pump_window, wide,
+    APPLY_PENDING_EDIT, RANGE_SLIDER_CHANGED, SCENE_A11Y_ACTION, SPLIT_PANE_CHANGED, TURN_COMPLETE,
+    WAKE_PUMP, clear_pump_window, last_error, set_pump_window, wide,
 };
 use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, Tree, enabled_flag};
 use crate::{Event, Result};
@@ -1658,6 +1658,26 @@ impl App {
         Ok(())
     }
 
+    fn deliver_scene_events(&mut self, events: Vec<crate::scene::SceneWireEvent>) -> Result<()> {
+        for ev in events {
+            if self.tree.contains(ev.node) {
+                self.deliver_control_event(ev.node, ev.event, ev.payload)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_pending_a11y(&mut self) -> Vec<accesskit_windows::QueuedEvents> {
+        let mut out = Vec::new();
+        let ids: Vec<_> = self.surface.all().into_iter().map(|s| s.id).collect();
+        for id in ids {
+            if let Some(surface) = self.surface.at_mut(id) {
+                out.extend(surface.take_pending_a11y());
+            }
+        }
+        out
+    }
+
     fn control_event(
         &mut self,
         key: crate::wire::Key,
@@ -2667,6 +2687,16 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
         if app.select_surface(id).is_err() {
             return Ok(unrelated);
         }
+        // Composited `prim-*` scenes handle Tab, Enter, Space, arrows, and IME
+        // directly in `SceneHost` rather than through Win32 `IsDialogMessageW`.
+        if app
+            .surface
+            .at(id)
+            .is_some_and(crate::view::Surface::has_scene_host)
+            || crate::scene::lookup_host(message.hwnd).is_some()
+        {
+            return Ok((owner, true, false));
+        }
         if message.message == WM_SYSKEYDOWN
             && message.wParam as u16 == VK_F4
             && message.lParam & (1 << 29) != 0
@@ -2859,6 +2889,143 @@ pub(crate) unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     if Taskbar::queue_if_button_created(hwnd, message) {
         return 0;
+    }
+    if message == WM_GETOBJECT
+        && let Some(deferred) = crate::scene::handle_wm_getobject(hwnd, wparam, lparam)
+    {
+        return deferred.into_lresult();
+    }
+    if message == crate::scene::SCENE_CHILD_EVENTS {
+        let child_hwnd = wparam as HWND;
+        let wire_events = crate::scene::lookup_host(child_hwnd)
+            .and_then(|host| {
+                host.try_borrow_mut()
+                    .ok()
+                    .map(|mut h| h.drain_wire_events())
+            })
+            .unwrap_or_default();
+        if !wire_events.is_empty() {
+            let (result, pending_a11y) = APP.with(|state| {
+                let Ok(mut state) = state.try_borrow_mut() else {
+                    return (Ok(()), Vec::new());
+                };
+                let Some(app) = state.as_mut() else {
+                    return (Ok(()), Vec::new());
+                };
+                if app.driven {
+                    return (Ok(()), Vec::new());
+                }
+                let res = app.deliver_scene_events(wire_events);
+                let a11y = app.take_pending_a11y();
+                (res, a11y)
+            });
+            for events in pending_a11y {
+                events.raise();
+            }
+            if let Err(error) = result {
+                fail_thread(error);
+            }
+        }
+        return 0;
+    }
+    if let Some(scene_host) = crate::scene::lookup_host(hwnd) {
+        match message {
+            WM_PAINT => {
+                if let Ok(mut host) = scene_host.try_borrow_mut() {
+                    let _ = host.handle_wm_paint();
+                    return 0;
+                }
+            }
+            WM_ERASEBKGND => {
+                return 1;
+            }
+            WM_SETCURSOR => {
+                if (lparam & 0xFFFF) == 1
+                    && let Ok(mut host) = scene_host.try_borrow_mut()
+                {
+                    let (handled, _) = host.handle_message(message, wparam, lparam);
+                    if handled {
+                        return 1;
+                    }
+                }
+            }
+            WM_TIMER if wparam == crate::scene::SCENE_ANIM_TIMER => {
+                if let Ok(mut host) = scene_host.try_borrow_mut() {
+                    let _ = host.on_animation_tick();
+                }
+                return 0;
+            }
+            WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | WM_CAPTURECHANGED
+            | WM_KEYDOWN
+            | WM_SYSKEYDOWN
+            | WM_CHAR
+            | WM_IME_STARTCOMPOSITION
+            | WM_IME_COMPOSITION
+            | WM_IME_ENDCOMPOSITION
+            | WM_SETFOCUS
+            | WM_KILLFOCUS
+            | WM_ACTIVATE
+            | WM_ENTERMENULOOP
+            | WM_EXITMENULOOP
+            | WM_ENTERSIZEMOVE
+            | WM_EXITSIZEMOVE
+            | WM_CANCELMODE
+            | SCENE_A11Y_ACTION => {
+                let (handled, a11y_events, wire_events) = match scene_host.try_borrow_mut() {
+                    Ok(mut host) => {
+                        let (handled, a11y) = host.handle_message(message, wparam, lparam);
+                        let wire = host.drain_wire_events();
+                        (handled, a11y, wire)
+                    }
+                    Err(_) => (false, None, Vec::new()),
+                };
+                if let Some(events) = a11y_events {
+                    events.raise();
+                }
+                if !wire_events.is_empty() {
+                    let (res, pending_a11y) = APP.with(|state| {
+                        let Ok(mut state) = state.try_borrow_mut() else {
+                            return (Ok(()), Vec::new());
+                        };
+                        let Some(app) = state.as_mut() else {
+                            return (Ok(()), Vec::new());
+                        };
+                        if app.driven {
+                            return (Ok(()), Vec::new());
+                        }
+                        if let Some(id) = app.surface.for_handle(hwnd) {
+                            if app.window_blocked(id) {
+                                return (Ok(()), Vec::new());
+                            }
+                            let _ = app.select_surface(id);
+                        }
+                        let res = app.deliver_scene_events(wire_events);
+                        let a11y = app.take_pending_a11y();
+                        (res, a11y)
+                    });
+                    for events in pending_a11y {
+                        events.raise();
+                    }
+                    if let Err(error) = res {
+                        fail_thread(error);
+                    }
+                }
+                if handled {
+                    return 0;
+                }
+            }
+            _ => {}
+        }
     }
     let _paint = (message == WM_PAINT).then(|| crate::work::paint(hwnd as usize));
     // SAFETY: The OS calls this on its window's UI thread with documented
@@ -3289,28 +3456,33 @@ pub(crate) unsafe extern "system" fn window_proc(
 }
 
 fn handle_turn_complete(hwnd: HWND) {
-    let outcome = APP.with(|state| {
+    let (outcome, pending_a11y) = APP.with(|state| {
         let Ok(mut state) = state.try_borrow_mut() else {
             // Re-post when APP is mutably borrowed (e.g. inside a synchronous
             // Win32 send or nested callback) so the completion is never lost.
             // SAFETY: `hwnd` is the pump window receiving `TURN_COMPLETE`.
             unsafe { PostMessageW(hwnd, TURN_COMPLETE, 0, 0) };
-            return Ok(());
+            return (Ok(()), Vec::new());
         };
         let Some(app) = state.as_mut() else {
-            return Ok(());
+            return (Ok(()), Vec::new());
         };
         if app.pump.0 != hwnd {
-            return Ok(());
+            return (Ok(()), Vec::new());
         }
         if app.pump_state == PumpState::Applying {
             // Never nest `apply` inside an active apply (e.g. modal loop).
             // SAFETY: `hwnd` is the pump window receiving `TURN_COMPLETE`.
             unsafe { PostMessageW(hwnd, TURN_COMPLETE, 0, 0) };
-            return Ok(());
+            return (Ok(()), Vec::new());
         }
-        app.on_turn_complete()
+        let res = app.on_turn_complete();
+        let a11y = app.take_pending_a11y();
+        (res, a11y)
     });
+    for events in pending_a11y {
+        events.raise();
+    }
     if let Err(error) = outcome {
         fail_thread(error);
     }
