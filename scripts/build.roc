@@ -102,6 +102,10 @@ check! = |roc| {
 	# minute, so it joins the gate (docs/contributing.adoc, "Host crates").
 	loom_args = ["test", "--manifest-path", "host/Cargo.toml", "--locked", "--release", "--target-dir", "host/target/loom", "-p", "host-handles", "--test", "loom"]
 	run!(command("cargo", loom_args).env("RUSTFLAGS", OsStr.from_str("--cfg loom")), "loom: host-handles")?
+	# `loom` also checks the reactor's latch and cancel against completion
+	# (about 15 s from a cold target directory).
+	reactor_loom = ["test", "--manifest-path", "host/Cargo.toml", "--locked", "--release", "--target-dir", "host/target/loom", "-p", "host-reactor", "--lib"]
+	run!(command("cargo", reactor_loom).env("RUSTFLAGS", OsStr.from_str("--cfg loom")), "loom: host-reactor")?
 	step!("cargo", ["fmt", "--manifest-path", "packaging/Cargo.toml", "--check"])?
 	step!("cargo", ["clippy", "--manifest-path", "packaging/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings"])?
 	step!("cargo", ["test", "--manifest-path", "packaging/Cargo.toml", "--locked"])?
