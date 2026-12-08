@@ -12,8 +12,8 @@ use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 use crate::attrs::TextProps;
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
 use crate::types::{
-    ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, NodeId, NodeKind,
-    ShadowLayer, ShapeKind, TextAlign, TextWrap,
+    ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, FillRule, NodeId,
+    NodeKind, ShadowLayer, ShapeKind, StrokeScaling, TextAlign, TextWrap,
 };
 
 /// Rendered premultiplied pixel buffer.
@@ -204,6 +204,7 @@ fn paint_node_self(
     let Some(kind) = scene.nodes.get(&node_id).map(|n| n.kind) else {
         return;
     };
+    let dpi = f64::from(scene.scale());
 
     match kind {
         NodeKind::Box | NodeKind::Scroll => {
@@ -213,7 +214,7 @@ fn paint_node_self(
         }
         NodeKind::Shape => {
             if let Some(node) = scene.nodes.get(&node_id) {
-                paint_shape(ctx, node, transform);
+                paint_shape(ctx, node, transform, dpi);
             }
         }
         NodeKind::Text => {
@@ -322,7 +323,7 @@ fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine
     }
 }
 
-fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
+fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine, dpi: f64) {
     let rect = node.abs_rect;
     let fill = node.effective_fill();
     let stroke_color = node.shape_props.stroke_color;
@@ -381,18 +382,35 @@ fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
         }
         ShapeKind::Path => {
             if let Some(path) = node.shape_path.as_ref() {
+                let props = &node.shape_props;
                 let path_transform = transform * Affine::translate((rect.x0, rect.y0));
                 ctx.set_transform(path_transform);
                 if let Some(c) = fill {
                     ctx.set_paint(c);
+                    if props.fill_rule == FillRule::EvenOdd {
+                        ctx.set_fill_rule(Fill::EvenOdd);
+                    }
                     ctx.fill_path(path);
+                    ctx.set_fill_rule(Fill::NonZero);
                 }
                 if let Some(sc) = stroke_color
                     && stroke_width > 0.0
                 {
                     ctx.set_paint(sc);
-                    ctx.set_stroke(Stroke::new(f64::from(stroke_width)));
-                    ctx.stroke_path(path);
+                    match props.stroke_scaling {
+                        StrokeScaling::World => {
+                            ctx.set_stroke(props.stroke_style(f64::from(stroke_width)));
+                            ctx.stroke_path(path);
+                        }
+                        StrokeScaling::Screen => {
+                            // Stroke the device-space outline so the width
+                            // stays `stroke_width` DIPs under any transform.
+                            let device_path = path_transform * path.clone();
+                            ctx.set_transform(Affine::IDENTITY);
+                            ctx.set_stroke(props.stroke_style(f64::from(stroke_width) * dpi));
+                            ctx.stroke_path(&device_path);
+                        }
+                    }
                 }
             }
         }

@@ -162,6 +162,57 @@ pub enum ShapeKind {
     Circle,
 }
 
+/// Stroke corner join (`stroke-join`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrokeJoin {
+    Miter,
+    #[default]
+    Round,
+    Bevel,
+}
+
+/// Stroke end cap (`stroke-cap`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrokeCap {
+    Butt,
+    #[default]
+    Round,
+    Square,
+}
+
+/// Fill rule for paths (`fill-rule`), shared by painting and picking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FillRule {
+    #[default]
+    NonZero,
+    EvenOdd,
+}
+
+/// Whether stroke width follows the node's transforms (`world`) or stays a
+/// constant DIP width on screen (`screen`) (`stroke-scaling`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrokeScaling {
+    #[default]
+    World,
+    Screen,
+}
+
+/// Pointer hit policy (`pick`, SVG `pointer-events` semantics).
+///
+/// `Auto` hits the painted geometry of `prim-shape` paths and the layout box
+/// of everything else. `None` makes the node itself transparent to the
+/// pointer while its children still receive hits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PickMode {
+    #[default]
+    Auto,
+    None,
+    Fill,
+    Stroke,
+    Bounds,
+    VisiblePainted,
+}
+
 /// One normalized bar entry parsed from `shape-bars` (`x,y,w,h,r,#RRGGBBAA`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShapeBar {

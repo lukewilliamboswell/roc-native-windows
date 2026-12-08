@@ -10,8 +10,9 @@ use taffy::style_helpers::{auto, length, percent};
 use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
     A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, CursorKind,
-    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, InputMode,
-    LayoutDir, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap, Transform2D,
+    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule,
+    InputMode, LayoutDir, PickMode, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, StrokeCap,
+    StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -234,6 +235,36 @@ pub struct ShapeProps {
     pub bars: Vec<ShapeBar>,
     pub stroke_color: Option<Color>,
     pub stroke_width: f32,
+    pub stroke_join: StrokeJoin,
+    pub stroke_cap: StrokeCap,
+    /// Dash lengths in stroke units (empty for a solid stroke).
+    pub stroke_dash: Vec<f64>,
+    pub stroke_dash_offset: f64,
+    pub fill_rule: FillRule,
+    pub stroke_scaling: StrokeScaling,
+}
+
+impl ShapeProps {
+    /// The `kurbo` stroke style for a line of `width` units.
+    #[must_use]
+    pub fn stroke_style(&self, width: f64) -> kurbo::Stroke {
+        let join = match self.stroke_join {
+            StrokeJoin::Miter => kurbo::Join::Miter,
+            StrokeJoin::Round => kurbo::Join::Round,
+            StrokeJoin::Bevel => kurbo::Join::Bevel,
+        };
+        let cap = match self.stroke_cap {
+            StrokeCap::Butt => kurbo::Cap::Butt,
+            StrokeCap::Round => kurbo::Cap::Round,
+            StrokeCap::Square => kurbo::Cap::Square,
+        };
+        let stroke = kurbo::Stroke::new(width).with_join(join).with_caps(cap);
+        if self.stroke_dash.is_empty() {
+            stroke
+        } else {
+            stroke.with_dashes(self.stroke_dash_offset, self.stroke_dash.iter().copied())
+        }
+    }
 }
 
 /// Scroll container properties (`prim-scroll`).
@@ -283,6 +314,7 @@ impl Default for TextEditProps {
 pub struct InputProps {
     pub focusable: bool,
     pub capture_pointer: CapturePolicy,
+    pub pick: PickMode,
 }
 
 /// Resolve the requested font family to an optical-size Segoe UI Variable stack
@@ -751,6 +783,87 @@ pub fn parse_transform(value: &str) -> Option<Transform2D> {
         rest = rest[close + 1..].trim_start();
     }
     Some(transform)
+}
+
+/// Parse `stroke-join` (`miter` | `round` | `bevel`).
+#[must_use]
+pub fn parse_stroke_join(value: &str) -> Option<StrokeJoin> {
+    match value.trim() {
+        "miter" => Some(StrokeJoin::Miter),
+        "round" => Some(StrokeJoin::Round),
+        "bevel" => Some(StrokeJoin::Bevel),
+        _ => None,
+    }
+}
+
+/// Parse `stroke-cap` (`butt` | `round` | `square`).
+#[must_use]
+pub fn parse_stroke_cap(value: &str) -> Option<StrokeCap> {
+    match value.trim() {
+        "butt" => Some(StrokeCap::Butt),
+        "round" => Some(StrokeCap::Round),
+        "square" => Some(StrokeCap::Square),
+        _ => None,
+    }
+}
+
+/// Parse `fill-rule` (`nonzero` | `evenodd`).
+#[must_use]
+pub fn parse_fill_rule(value: &str) -> Option<FillRule> {
+    match value.trim() {
+        "nonzero" => Some(FillRule::NonZero),
+        "evenodd" => Some(FillRule::EvenOdd),
+        _ => None,
+    }
+}
+
+/// Parse `stroke-scaling` (`world` | `screen`).
+#[must_use]
+pub fn parse_stroke_scaling(value: &str) -> Option<StrokeScaling> {
+    match value.trim() {
+        "world" => Some(StrokeScaling::World),
+        "screen" => Some(StrokeScaling::Screen),
+        _ => None,
+    }
+}
+
+/// Parse `pick` (`auto` | `none` | `fill` | `stroke` | `bounds` |
+/// `visible-painted`).
+#[must_use]
+pub fn parse_pick(value: &str) -> Option<PickMode> {
+    match value.trim() {
+        "" | "auto" => Some(PickMode::Auto),
+        "none" => Some(PickMode::None),
+        "fill" => Some(PickMode::Fill),
+        "stroke" => Some(PickMode::Stroke),
+        "bounds" => Some(PickMode::Bounds),
+        "visible-painted" => Some(PickMode::VisiblePainted),
+        _ => None,
+    }
+}
+
+/// Parse a `stroke-dash` value `a,b,...[@offset]` into `(pattern, offset)`.
+///
+/// Empty text is a solid stroke. Lengths must be finite and non-negative
+/// with a positive sum; otherwise the whole value is rejected.
+#[must_use]
+pub fn parse_stroke_dash(value: &str) -> Option<(Vec<f64>, f64)> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Some((Vec::new(), 0.0));
+    }
+    let (pattern, offset) = match value.split_once('@') {
+        Some((pattern, offset)) => (pattern, offset.trim().parse::<f64>().ok()?),
+        None => (value, 0.0),
+    };
+    let lengths = pattern
+        .split(',')
+        .map(|len| len.trim().parse::<f64>().ok())
+        .collect::<Option<Vec<f64>>>()?;
+    let valid = offset.is_finite()
+        && lengths.iter().all(|len| len.is_finite() && *len >= 0.0)
+        && lengths.iter().sum::<f64>() > 0.0;
+    valid.then_some((lengths, offset))
 }
 
 /// Parse a non-negative integer attribute (`a11y-row-index`, `a11y-level`, ...).

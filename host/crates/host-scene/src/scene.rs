@@ -16,16 +16,17 @@ use taffy::prelude::{AvailableSpace, Size, TaffyTree};
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
     apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
-    parse_elevation_border, parse_f32, parse_inset, parse_justify, parse_length_pct_auto,
-    parse_shadows, parse_shape_bars, parse_signed_edges, parse_transform, parse_transitions,
-    resolve_font_stack,
+    parse_elevation_border, parse_f32, parse_fill_rule, parse_inset, parse_justify,
+    parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars, parse_signed_edges,
+    parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
+    parse_transitions, resolve_font_stack,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
-    A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, InputMode, Key,
-    LayoutDir, Modifiers, NodeId, NodeKind, PointerButton, SceneEvent, ScrollAxis, ShapeKind,
-    TextAlign, TextWrap, Transform2D,
+    A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, FillRule,
+    InputMode, Key, LayoutDir, Modifiers, NodeId, NodeKind, PickMode, PointerButton, SceneEvent,
+    ScrollAxis, ShapeKind, TextAlign, TextWrap, Transform2D,
 };
 
 /// One retained node in a `Scene`.
@@ -1150,6 +1151,44 @@ impl Scene {
                     }
                 }
             }
+            "stroke-join" => {
+                let join = parse_stroke_join(value).unwrap_or_default();
+                if node.shape_props.stroke_join != join {
+                    node.shape_props.stroke_join = join;
+                    visual_changed = true;
+                }
+            }
+            "stroke-cap" => {
+                let cap = parse_stroke_cap(value).unwrap_or_default();
+                if node.shape_props.stroke_cap != cap {
+                    node.shape_props.stroke_cap = cap;
+                    visual_changed = true;
+                }
+            }
+            "stroke-dash" => {
+                let (pattern, offset) = parse_stroke_dash(value).unwrap_or_default();
+                if node.shape_props.stroke_dash != pattern
+                    || node.shape_props.stroke_dash_offset != offset
+                {
+                    node.shape_props.stroke_dash = pattern;
+                    node.shape_props.stroke_dash_offset = offset;
+                    visual_changed = true;
+                }
+            }
+            "fill-rule" => {
+                let rule = parse_fill_rule(value).unwrap_or_default();
+                if node.shape_props.fill_rule != rule {
+                    node.shape_props.fill_rule = rule;
+                    visual_changed = true;
+                }
+            }
+            "stroke-scaling" => {
+                let scaling = parse_stroke_scaling(value).unwrap_or_default();
+                if node.shape_props.stroke_scaling != scaling {
+                    node.shape_props.stroke_scaling = scaling;
+                    visual_changed = true;
+                }
+            }
 
             // --- Scroll attrs ---
             "scroll-axis" => {
@@ -1255,6 +1294,10 @@ impl Scene {
                     node.input_props.capture_pointer = policy;
                     input_policy_changed = true;
                 }
+            }
+            "pick" => {
+                // Takes effect on the next hit test; nothing repaints.
+                node.input_props.pick = parse_pick(value).unwrap_or_default();
             }
 
             _ => {}
@@ -1795,7 +1838,7 @@ impl Scene {
                 return Some(hit);
             }
         }
-        inside_box.then_some(node_id)
+        point_hits_node(node, local_pt, inside_box).then_some(node_id)
     }
 
     // -------------------------------------------------------------------------
@@ -2868,6 +2911,63 @@ fn untransform_point(pt: Point, affine: Affine) -> Option<Point> {
         return None;
     }
     Some(affine.inverse() * pt)
+}
+
+/// Whether `pt` (in the node's untransformed layout space) hits the node
+/// itself under its `pick` policy. `inside_box` is the layout-box test.
+fn point_hits_node(node: &SceneNode, pt: Point, inside_box: bool) -> bool {
+    let path = (node.kind == NodeKind::Shape && node.shape_props.kind == ShapeKind::Path)
+        .then_some(node.shape_path.as_ref())
+        .flatten();
+    let hits_fill = || match path {
+        Some(path) => path_fill_contains(path, node, pt),
+        None => inside_box,
+    };
+    let hits_stroke = || match path {
+        Some(path) => path_stroke_contains(path, node, pt),
+        None => inside_box,
+    };
+    match node.input_props.pick {
+        PickMode::None => false,
+        PickMode::Bounds => inside_box,
+        PickMode::Fill => hits_fill(),
+        PickMode::Stroke => hits_stroke(),
+        PickMode::Auto | PickMode::VisiblePainted => match path {
+            Some(_) => {
+                let filled = node.effective_fill().is_some();
+                let stroked =
+                    node.shape_props.stroke_color.is_some() && node.shape_props.stroke_width > 0.0;
+                (filled && hits_fill()) || (stroked && hits_stroke())
+            }
+            None if node.kind == NodeKind::Shape && node.shape_props.kind == ShapeKind::Path => {
+                false
+            }
+            None => inside_box,
+        },
+    }
+}
+
+/// Exact fill test of a `shape-path` (drawn relative to the node origin).
+fn path_fill_contains(path: &BezPath, node: &SceneNode, pt: Point) -> bool {
+    let local = Point::new(pt.x - node.abs_rect.x0, pt.y - node.abs_rect.y0);
+    let winding = path.winding(local);
+    match node.shape_props.fill_rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding % 2 != 0,
+    }
+}
+
+/// Whether `pt` lies within half the stroke width of a `shape-path` outline.
+fn path_stroke_contains(path: &BezPath, node: &SceneNode, pt: Point) -> bool {
+    use kurbo::ParamCurveNearest;
+    let half = f64::from(node.shape_props.stroke_width) * 0.5;
+    if half <= 0.0 {
+        return false;
+    }
+    let local = Point::new(pt.x - node.abs_rect.x0, pt.y - node.abs_rect.y0);
+    let limit = half * half;
+    path.segments()
+        .any(|seg| seg.nearest(local, 1e-3).distance_sq <= limit)
 }
 
 fn point_in_node_bounds(node: &SceneNode, pt: Point) -> bool {

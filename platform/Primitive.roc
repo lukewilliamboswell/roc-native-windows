@@ -139,12 +139,34 @@ Primitive := [].{
 	## Vector geometry rendered by `prim-shape`.
 	ShapeKind : [Path(Str), Bars(List(ShapeBar)), Circle]
 
+	## Stroke corner join (`stroke-join`).
+	StrokeJoin : [Miter, Round, Bevel]
+
+	## Stroke end cap (`stroke-cap`).
+	StrokeCap : [Butt, Round, Square]
+
+	## Path fill rule (`fill-rule`), shared by painting and hit-testing.
+	FillRule : [NonZero, EvenOdd]
+
+	## Whether stroke width follows the node's transforms (`World`) or stays
+	## a constant DIP width on screen (`Screen`) (`stroke-scaling`).
+	StrokeScaling : [World, Screen]
+
+	## Explicit pointer hit policy (`pick`, SVG `pointer-events` semantics).
+	PickMode : [NotPickable, PickFill, PickStroke, PickBounds, PickVisiblePainted]
+
 	## Vector geometry and stroke/fill paint properties for `prim-shape`.
 	ShapePaint := {
 		kind : ShapeKind,
 		fill : [NoFill, Color(Rgba)] ?? NoFill,
 		stroke_color : [NoStroke, Color(Rgba)] ?? NoStroke,
 		stroke_width : F32 ?? 0.0,
+		stroke_join : StrokeJoin ?? Round,
+		stroke_cap : StrokeCap ?? Round,
+		dash : List(F32) ?? [],
+		dash_offset : F32 ?? 0.0,
+		fill_rule : FillRule ?? NonZero,
+		stroke_scaling : StrokeScaling ?? World,
 		opacity : F32 ?? 1.0,
 		scale : F32 ?? 1.0,
 		cursor : Cursor ?? Default,
@@ -303,6 +325,9 @@ Primitive := [].{
 	Input(ctx) := {
 		focusable : Signal(ctx, Bool) ?? Engine.const(Bool.False),
 		capture_pointer : CapturePointer ?? NoCapture,
+
+		## `Auto` hits painted geometry for shape paths and the layout box otherwise.
+		pick : [Auto, Pick(PickMode)] ?? Auto,
 		on_click : [NoHandler, OnClick(HandlerOf(ctx, Engine.Click)), OnClickRaw(Handler(ctx))] ?? NoHandler,
 		on_pointer_down : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
 		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
@@ -551,6 +576,48 @@ Primitive := [].{
 
 	encode_transform : Transform2D -> Str
 	encode_transform = |t| "translate(${t.tx.to_str()},${t.ty.to_str()}) rotate(${t.rotate_deg.to_str()}) scale(${t.sx.to_str()},${t.sy.to_str()}) origin(${t.origin_x_pct.to_str()}%,${t.origin_y_pct.to_str()}%)"
+
+	encode_stroke_join : StrokeJoin -> Str
+	encode_stroke_join = |join| match join {
+		Miter => "miter"
+		Round => "round"
+		Bevel => "bevel"
+	}
+
+	encode_stroke_cap : StrokeCap -> Str
+	encode_stroke_cap = |cap| match cap {
+		Butt => "butt"
+		Round => "round"
+		Square => "square"
+	}
+
+	encode_fill_rule : FillRule -> Str
+	encode_fill_rule = |rule| match rule {
+		NonZero => "nonzero"
+		EvenOdd => "evenodd"
+	}
+
+	encode_stroke_scaling : StrokeScaling -> Str
+	encode_stroke_scaling = |scaling| match scaling {
+		World => "world"
+		Screen => "screen"
+	}
+
+	encode_pick : PickMode -> Str
+	encode_pick = |mode| match mode {
+		NotPickable => "none"
+		PickFill => "fill"
+		PickStroke => "stroke"
+		PickBounds => "bounds"
+		PickVisiblePainted => "visible-painted"
+	}
+
+	## `a,b,...[@offset]`; an empty pattern is a solid stroke.
+	encode_dash : List(F32), F32 -> Str
+	encode_dash = |pattern, offset| {
+		lengths = Str.join_with(pattern.map(|len| len.to_str()), ",")
+		if (offset == 0.0) lengths else "${lengths}@${offset.to_str()}"
+	}
 
 	encode_ease : Ease -> Str
 	encode_ease = |ease| match ease {
@@ -928,6 +995,11 @@ shape_paint_attrs = |sig| [
 		),
 	),
 	Engine.attr_presence("stroke-width", sig.map(|s| if (s.stroke_width > 0.0) Present(s.stroke_width.to_str()) else Absent)),
+	Engine.attr_presence("stroke-join", sig.map(|s| if (s.stroke_join == Round) Absent else Present(Primitive.encode_stroke_join(s.stroke_join)))),
+	Engine.attr_presence("stroke-cap", sig.map(|s| if (s.stroke_cap == Round) Absent else Present(Primitive.encode_stroke_cap(s.stroke_cap)))),
+	Engine.attr_presence("stroke-dash", sig.map(|s| if (s.dash.is_empty()) Absent else Present(Primitive.encode_dash(s.dash, s.dash_offset)))),
+	Engine.attr_presence("fill-rule", sig.map(|s| if (s.fill_rule == NonZero) Absent else Present(Primitive.encode_fill_rule(s.fill_rule)))),
+	Engine.attr_presence("stroke-scaling", sig.map(|s| if (s.stroke_scaling == World) Absent else Present(Primitive.encode_stroke_scaling(s.stroke_scaling)))),
 	Engine.attr_presence("opacity", sig.map(|s| if (s.opacity != 1.0) Present(s.opacity.to_str()) else Absent)),
 	Engine.attr_presence("scale", sig.map(|s| if (s.scale != 1.0) Present(s.scale.to_str()) else Absent)),
 	Engine.attr_presence("cursor", sig.map(|s| if (s.cursor != Default) Present(Primitive.encode_cursor(s.cursor)) else Absent)),
@@ -1031,9 +1103,15 @@ input_attrs = |input| {
 		NoCapture => []
 		CaptureOnPress => [Engine.attr("capture-pointer", "on-press")]
 	}
+	pick_attr = match input.pick {
+		Auto => []
+		Pick(mode) => [Engine.attr("pick", Primitive.encode_pick(mode))]
+	}
 	base = [
 		Engine.attr_presence("focusable", input.focusable.map(|f| if (f) Present("true") else Absent)),
-	].concat(capture_attr)
+	]
+		.concat(capture_attr)
+		.concat(pick_attr)
 	with_click = match input.on_click {
 		NoHandler => base
 		OnClick(handler) => base.append(Engine.on_click(handler))
@@ -1190,6 +1268,22 @@ expect {
 		and Primitive.is_identity_transform(Primitive.Transform2D.{})
 		and Primitive.is_identity_transform(Primitive.Transform2D.{ origin_x_pct: 0.0 })
 		and !Primitive.is_identity_transform(rotated)
+}
+
+## Stroke style, fill rule, scaling and pick encoders match host-scene's parsers.
+expect {
+	joins = [Miter, Round, Bevel].map(Primitive.encode_stroke_join)
+	caps = [Butt, Round, Square].map(Primitive.encode_stroke_cap)
+	rules = [NonZero, EvenOdd].map(Primitive.encode_fill_rule)
+	scalings = [World, Screen].map(Primitive.encode_stroke_scaling)
+	picks = [NotPickable, PickFill, PickStroke, PickBounds, PickVisiblePainted].map(Primitive.encode_pick)
+	joins == ["miter", "round", "bevel"]
+		and caps == ["butt", "round", "square"]
+		and rules == ["nonzero", "evenodd"]
+		and scalings == ["world", "screen"]
+		and picks == ["none", "fill", "stroke", "bounds", "visible-painted"]
+		and Primitive.encode_dash([4.0, 2.5], 0.0) == "4,2.5"
+		and Primitive.encode_dash([4.0, 2.0], 1.0) == "4,2@1"
 }
 
 ## Pointer event decoder parses fractional/DIP coordinates and button index and rejects malformed payloads.
