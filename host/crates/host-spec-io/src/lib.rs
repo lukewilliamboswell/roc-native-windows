@@ -24,4 +24,5 @@ pub mod fixture;
 pub mod inputs;
 pub mod net;
 pub mod process;
+pub mod record;
 pub mod transcript;
