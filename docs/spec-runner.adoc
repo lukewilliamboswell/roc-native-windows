@@ -468,20 +468,24 @@ order, then virtual time.
 === Record a fixture
 
 `record-fixtures` runs a test or demo spec on Windows with the programs
-its `process-fixture` forms name started for real, and writes what each
-did to that form's fixture path:
+its `process-fixture` forms name started for real, and the endpoints its
+`tcp-fixture` forms name connected to for real, and writes what each did
+to that form's fixture path. A `job-inputs` form names where the jobs'
+random bytes and clock readings are written:
 
 [source,powershell]
 ----
 roc windows.roc -- record-fixtures tests/specs/cmd-tool.scm
 roc windows.roc -- record-fixtures --target arm64mingw tests/specs/cmd-tool.scm
+roc windows.roc -- record-fixtures tests/live/bind.scm
 ----
 
-Only the named programs run. Any other program the app starts stays
-simulated and, with no fixture, answers `Unavailable(160)`. The spec's
-steps and assertions run as in `test`, against the real output, and the
-fixtures are written only if the whole spec passes. A named program the
-run never started keeps its fixture, and the command says so.
+Only the named programs run and only the named endpoints are reached. Any
+other program or endpoint stays simulated and, with no fixture, answers
+`Unavailable(160)`. The spec's steps and assertions run as in `test`,
+against the real output, and the fixtures are written only if the whole
+spec passes. A named program or endpoint the run never used keeps its
+fixture, and the command says so.
 
 A recorded fixture has one `process` block for each time the program
 started, in order: its arguments (`arg asset` and `arg file` for packaged
@@ -493,11 +497,36 @@ runs until it is killed. The time between output is not recorded: add
 `wait` lines by hand to pace a replay. Comments are not kept, so add
 them again after recording over a commented fixture.
 
-A recorder for connection fixtures will follow. It will
-record only loopback endpoints unless you name another host. Record
-against the test containers, and keep only their seeded test accounts in
-a fixture. A fixture holds everything that crossed the wire, passwords
-included.
+A recorded connection fixture has one `connection` block for each
+connect to the endpoint, in order. It is written above TLS: the plaintext
+the job wrote, merged into one `send` until the server spoke, and each
+read's plaintext as a `recv`, so a replay needs no keys. `connect_tls!`
+records `tls ok`, or the handshake's failure; `start_tls!` records a
+`starttls` line where the job upgraded; and the server's end records
+`end clean`, `end truncated` (TLS with no `close_notify`) or `end reset`.
+A connect that failed records `connect refused` and the like. No `wait`
+is written: add one by hand where a replay should pause.
+
+A recording holds everything that crossed the wire, passwords included.
+So the recorder connects only to loopback endpoints (`localhost`,
+`127.0.0.0/8` and `::1`), and refuses at setup a `tcp-fixture` for any
+other host unless you name it with `--allow-host`:
+
+[source,powershell]
+----
+roc windows.roc -- record-fixtures --allow-host dc.test.example tests/live/bind.scm
+----
+
+Record against the test containers, and keep only their seeded test
+accounts in a fixture. The recorder cannot tell a seeded password from a
+real one: that part is yours.
+
+A `job-inputs` form in a recorded spec is written, not read: every random
+byte and clock reading each job took, live or simulated, under its job
+number. Replayed, the jobs draw exactly those values, so an exchange
+built from them, such as an NTLM authenticate message with its client
+challenge and timestamp, replays byte for byte against its connection
+fixture.
 
 [#expect-work]
 == Assert native work

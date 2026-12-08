@@ -885,8 +885,10 @@ from its answer.
 In a spec, TCP is simulated: no real socket opens unless the spec names
 `tcp` in `live-effects`. A `tcp-fixture` scripts what an endpoint says,
 and a granted endpoint without one answers `Unavailable(160)`. The grant
-is checked first, so a denied endpoint still answers `NotPermitted`. See
-"Simulate connections and processes" in the spec runner guide.
+is checked first, so a denied endpoint still answers `NotPermitted`.
+`record-fixtures` writes a fixture from a run against a real loopback
+server. See "Simulate connections and processes" in the spec runner
+guide.
 
 [#declare-packaged-assets]
 == Declare packaged assets

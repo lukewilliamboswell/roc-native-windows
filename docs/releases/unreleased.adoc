@@ -152,9 +152,15 @@ fixture answers `Unavailable(160)`.
 and an `arg_file` argument as `arg file "name"`, since their real paths
 differ between machines.
 * `roc windows.roc -- record-fixtures <spec>` runs a spec with the
-programs its `process-fixture` forms name started for real, and writes
-what each did as its fixture once the spec passes. See "Record a
-fixture" in the spec runner guide.
+programs its `process-fixture` forms name started for real and the
+endpoints its `tcp-fixture` forms name connected to for real, and writes
+what each did as its fixture once the spec passes: a connection's
+plaintext above TLS, its handshake outcomes and how it ended. A
+`job-inputs` form receives every random byte and clock reading each job
+took, so an exchange built from them, such as an NTLM bind, replays byte
+for byte. The recorder connects only to loopback endpoints unless
+`--allow-host` names the host. See "Record a fixture" in the spec runner
+guide.
 
 == Build variants
 
