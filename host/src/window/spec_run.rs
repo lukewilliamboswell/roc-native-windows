@@ -101,6 +101,7 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         measuring = step.command != "expect-work";
         let result = perform(&mut windows, step, &mut capture, started)
             .and_then(|()| pump(&mut windows, &mut capture, started))
+            .and_then(|()| crate::spec::io::check_failure())
             .and_then(|()| match verify {
                 true => {
                     let spans = crate::work::Spans::now();
@@ -125,6 +126,7 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
             return Err(step.problem(problem));
         }
     }
+    crate::spec::io::check_failure()?;
     capture.finish(started.elapsed())?;
     println!("PASS {}", plan.name);
     println!("{PROTOCOL} done");
@@ -837,7 +839,10 @@ impl App {
             }
             ("run-effect", [count]) => self.run_simulated(number(count)?),
             ("set-wall-time", [value]) => {
-                self.effects.spec_mut()?.simulated.now = number(value)?;
+                self.effects
+                    .spec_mut()?
+                    .simulated
+                    .set_wall_time(number(value)?);
                 Ok(())
             }
             ("random-bytes", [count, path]) => {

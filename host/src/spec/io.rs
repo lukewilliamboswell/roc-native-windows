@@ -96,6 +96,77 @@ impl SpecIo {
 
 static SPEC_IO: OnceLock<Mutex<SpecIo>> = OnceLock::new();
 
+/// What a spec simulates for a worker job's clocks and random bytes (N5),
+/// with the spec's virtual clocks, mirrored from the effect pump so the
+/// worker threads that run jobs can read them. Outside a spec nothing is
+/// simulated and jobs read Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JobSimulation {
+    /// The virtual wall and monotonic clocks, when a spec simulates time.
+    pub(crate) clocks: Option<(i64, u64)>,
+    /// Whether a spec simulates entropy.
+    pub(crate) entropy: bool,
+}
+
+static JOB_SIMULATION: Mutex<JobSimulation> = Mutex::new(JobSimulation {
+    clocks: None,
+    entropy: false,
+});
+
+fn job_simulation_lock() -> std::sync::MutexGuard<'static, JobSimulation> {
+    JOB_SIMULATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A spec run says which job-side inputs it simulates (not `live-effects`)
+/// and where its virtual clocks start.
+pub(crate) fn simulate_job_inputs(time: bool, entropy: bool, now: i64, mono: u64) {
+    *job_simulation_lock() = JobSimulation {
+        clocks: time.then_some((now, mono)),
+        entropy,
+    };
+}
+
+/// The spec's virtual clocks moved, at a step. A run that does not
+/// simulate time keeps reading Windows.
+pub(crate) fn publish_clocks(now: i64, mono: u64) {
+    let mut simulation = job_simulation_lock();
+    if simulation.clocks.is_some() {
+        simulation.clocks = Some((now, mono));
+    }
+}
+
+/// What a job's clock or random effect reads now.
+pub(crate) fn job_simulation() -> JobSimulation {
+    *job_simulation_lock()
+}
+
+static FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+/// A simulation found that the spec no longer describes the app
+/// (`host_spec_io::codes::SimFailure::fails_spec`), on whatever thread. The
+/// job still gets its deterministic answer; the runner fails the spec at
+/// the end of the current step with the first such message.
+pub(crate) fn fail(message: String) {
+    FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert(message);
+}
+
+/// The first simulation failure since the last call, as a step's error.
+pub(crate) fn check_failure() -> Result<()> {
+    match FAILURE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
+}
+
 /// Makes the spec's simulation the process's, once, before the app mounts.
 pub(crate) fn install(io: SpecIo) -> Result<()> {
     SPEC_IO
@@ -103,11 +174,9 @@ pub(crate) fn install(io: SpecIo) -> Result<()> {
         .map_err(|_| "the spec's simulated effects were already installed".into())
 }
 
-/// Runs `f` on the spec's simulation, if this process runs a spec.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "T2's TCP and Cmd hosted functions call this")
-)]
+/// Runs `f` on the spec's simulation, if this process runs a spec. The
+/// job-side clocks and random (N5) call it now; T2's TCP and `Cmd` hosted
+/// functions will.
 pub(crate) fn with<R>(f: impl FnOnce(&mut SpecIo) -> R) -> Option<R> {
     let io = SPEC_IO.get()?;
     let mut io = io.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

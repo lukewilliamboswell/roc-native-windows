@@ -11,6 +11,7 @@ pub(crate) mod handles;
 pub(crate) mod heap;
 mod http;
 mod images;
+mod job_input;
 mod pickers;
 mod pool;
 pub(crate) mod preempt;
@@ -729,6 +730,12 @@ impl SpecState {
     fn new(options: SpecOptions) -> Self {
         let mut simulated = Simulated::default();
         simulated.now = options.initial_time;
+        crate::spec::io::simulate_job_inputs(
+            !options.live_time,
+            !options.live_entropy,
+            simulated.now,
+            simulated.mono,
+        );
         Self {
             options,
             simulated,
@@ -740,6 +747,8 @@ impl SpecState {
 }
 
 pub(crate) struct Effects {
+    /// The epoch of `System.monotonic`'s marks: the process's, which a
+    /// job's `System.monotonic_ms!` shares (N5).
     started: Instant,
     declarations: Declarations,
     /// The HTTP origins sealed by the startup pass.
@@ -790,7 +799,7 @@ impl Effects {
         let bookmarks = local_root.clone().map(bookmarks::Store::new);
         let local = local_root.map(storage::Store::start);
         Ok(Self {
-            started: Instant::now(),
+            started: job_input::epoch(),
             declarations,
             http_policy: crate::grants::http_policy(),
             send,

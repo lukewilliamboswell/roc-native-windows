@@ -1,12 +1,44 @@
 app [main, native] { pf: platform "../../../platform/main.roc" }
 
 import pf.Engine
+import pf.System
 import pf.Ui
 import pf.Win
+import pf.Worker
 
-main = Engine.program_store({}, |_| store, |_| view())
+main = Engine.program_store({}, |_| store, |_| view()).with_workers([draw.registration()])
 
-native = Win.Features.use([])
+native = Win.Features.use([Win.Features.workers])
+
+## A job that reads its clocks and random bytes, which a spec makes
+## deterministic: its own random stream or a `job-inputs` fixture, and
+## the spec's virtual clocks.
+draw : Worker.Task({}, Str, Worker.Never)
+draw = Worker.task({
+	name: "roc-native-windows.test/native-input/draw",
+	run!: |{}| {
+		bytes = match System.random_bytes!(8) {
+			Ok(drawn) => hex(drawn)
+			Err(problem) => Str.inspect(problem)
+		}
+		now = match System.now_ms!() {
+			Ok(ms) => ms.to_str()
+			Err(problem) => Str.inspect(problem)
+		}
+		elapsed = match (System.monotonic_ms!(), System.monotonic_ms!()) {
+			(Ok(first), Ok(second)) => Str.inspect(second.elapsed_ms_since(first))
+			_ => "no mark"
+		}
+		Ok("Drew ${bytes} at ${now}, ${elapsed}")
+	},
+})
+
+hex : List(U8) -> Str
+hex = |bytes| {
+	digits = "0123456789abcdef".to_utf8()
+	digit = |n| digits.get(n.to_u64()) ?? '?'
+	Str.from_utf8(bytes.fold([], |out, b| out.append(digit(b // 16)).append(digit(b % 16)))) ?? "?"
+}
 
 store = Engine.store(
 	InputJig,
@@ -16,6 +48,7 @@ store = Engine.store(
 		open: Engine.cell(Bool.False),
 		row: Engine.cell(1.U64),
 		uncaptured: Engine.cell(Bool.True),
+		drawing: Engine.cell(Bool.False),
 	}.Engine.Cells,
 )
 
@@ -38,6 +71,12 @@ view = || {
 					},
 				),
 				Ui.button("Remount", { on_press: Engine.handle(|_| [cells.row.update(|value| value + 1)]) }),
+				Ui.button("Draw", { on_press: Engine.handle(|_| [cells.drawing.set(Bool.True)]) }),
+				Worker.resource_when(
+					draw,
+					cells.drawing.signal().map(|on| if (on) Run({}) else Skip),
+					|remote| Ui.text(remote.map(|r| r.answered() ?? "")),
+				),
 				Ui.button("Open modal", { on_press: Engine.handle(|_| [cells.open.set(Bool.True)]) }),
 				Engine.each(cells.row.signal().map(|row| [row]), U64.to_str, |_| pointer_view()),
 				Engine.when(cells.uncaptured.signal(), || uncaptured_view(), || Ui.vstack({}, [])),

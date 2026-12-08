@@ -1,5 +1,6 @@
 import engine.EngineHost
 import Engine
+import JobInputHost
 import ServiceWire
 
 ## Native Windows clocks, regional presentation, secure entropy, and machine identity.
@@ -18,7 +19,18 @@ System := [].{
 	FormatFailure : [Unavailable, Refused, TimedOut, TooLarge, OutsideRange]
 	RandomFailure : [Unavailable, Refused, TooLarge]
 
-	## An elapsed-time mark valid within the current app process.
+	## Why a worker task's clock reading failed: Windows could not supply it
+	## (`Unavailable`), or the caller is not a worker task (`WrongContext`).
+	JobFailure : [Unavailable, WrongContext]
+
+	## Why a worker task's random bytes were not drawn: more than 65,536 were
+	## asked for (`TooLarge`), Windows could not supply them (`Unavailable`),
+	## or the caller is not a worker task (`WrongContext`).
+	JobRandomFailure : [TooLarge, Unavailable, WrongContext]
+
+	## An elapsed-time mark valid within the current app process. A mark
+	## from `monotonic` on the page and one from `monotonic_ms!` in a job
+	## share a scale, so either may be compared with the other.
 	Mark :: U64.{
 		is_eq : Mark, Mark -> Bool
 		is_eq = |Mark.(first), Mark.(second)| first == second
@@ -97,6 +109,29 @@ System := [].{
 		read_random,
 	)
 
+	## In a worker task, draw `count` fresh bytes from Windows CNG, up to
+	## 65,536. Zero yields an empty list. The page asks with
+	## `secure_random` instead.
+	##
+	## These job effects (`random_bytes!`, `now_ms!` and `monotonic_ms!`)
+	## answer at once and never wait. A worker preparation and the page get
+	## `WrongContext`, and nothing happens. A job that calls one is no longer
+	## a function of its input alone: run again, it may answer differently.
+	## In a spec they are deterministic: each job draws from its own stream,
+	## or from a `job-inputs` fixture, and the clocks read the spec's
+	## virtual time.
+	random_bytes! : U64 => Try(List(U8), JobRandomFailure)
+	random_bytes! = |count| job_random(JobInputHost.random!(count))
+
+	## In a worker task, read the wall clock in signed Unix milliseconds.
+	now_ms! : () => Try(I64, JobFailure)
+	now_ms! = || job_now(JobInputHost.now!())
+
+	## In a worker task, sample the monotonic millisecond clock, as
+	## `monotonic` does on the page.
+	monotonic_ms! : () => Try(Mark, JobFailure)
+	monotonic_ms! = || job_monotonic(JobInputHost.monotonic!())
+
 	## Read a stable 64-character lowercase hex SHA-256 digest derived from
 	## Windows' `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` (opened
 	## with `KEY_READ | KEY_WOW64_64KEY` so 32-bit and 64-bit views match).
@@ -136,6 +171,45 @@ read_monotonic = |outcome| match outcome {
 	Answered({ tag: 44, payload: [1], handles: [] }) => Err(Unavailable)
 	Answered({ tag: 44, payload: [2], handles: [] }) | Refused => Err(Refused)
 	_ => crash "contract: monotonic clock received an unrelated result"
+}
+
+## What a job's clock or random effect answered when it did not answer a
+## value: a spec's simulation code (160-175) reads as `Unavailable`.
+job_failure : List(U8), Str -> [TooLarge, Unavailable, WrongContext]
+job_failure = |answer, what| match answer {
+	[108] => TooLarge
+	[109] => Unavailable
+	[code] if code >= 160 and code <= 175 => Unavailable
+	[254] => WrongContext
+	_ => crash "contract: ${what} received an unrelated answer"
+}
+
+job_random : List(U8) -> Try(List(U8), System.JobRandomFailure)
+job_random = |answer| match answer {
+	[0, .. as bytes] => Ok(bytes)
+	_ => Err(job_failure(answer, "System.random_bytes!"))
+}
+
+job_now : List(U8) -> Try(I64, System.JobFailure)
+job_now = |answer| match answer {
+	[0, .. as rest] if rest.len() == 8 => Ok(ServiceWire.get_i64(rest, 0) ?? crash "contract: malformed wall clock answer")
+	_ =>
+		match job_failure(answer, "System.now_ms!") {
+			WrongContext => Err(WrongContext)
+			Unavailable => Err(Unavailable)
+			TooLarge => crash "contract: System.now_ms! received an unrelated answer"
+		}
+}
+
+job_monotonic : List(U8) -> Try(System.Mark, System.JobFailure)
+job_monotonic = |answer| match answer {
+	[0, .. as rest] if rest.len() == 8 => Ok(System.Mark.(ServiceWire.get_u64(rest, 0) ?? crash "contract: malformed monotonic answer"))
+	_ =>
+		match job_failure(answer, "System.monotonic_ms!") {
+			WrongContext => Err(WrongContext)
+			Unavailable => Err(Unavailable)
+			TooLarge => crash "contract: System.monotonic_ms! received an unrelated answer"
+		}
 }
 
 read_regional : EngineHost.ServiceOutcome -> Try(System.RegionalSettings, System.RegionalFailure)
@@ -215,6 +289,17 @@ decode_machine_id = |bytes| {
 }
 
 expect System.Mark.elapsed_ms_since(System.Mark.(12), System.Mark.(3)) == Ok(9)
+
+## A job's clock and random answers decode to their value or the failure
+## the host reported; a spec's simulation code reads as `Unavailable`.
+expect {
+	random = [job_random([0, 1, 2]), job_random([0]), job_random([108]), job_random([109]), job_random([163]), job_random([254])]
+	now = [job_now(ServiceWire.put_i64([0], -5)), job_now([109]), job_now([254])]
+	mono = [job_monotonic(ServiceWire.put_u64([0], 42)), job_monotonic([109]), job_monotonic([254])]
+	random == [Ok([1, 2]), Ok([]), Err(TooLarge), Err(Unavailable), Err(Unavailable), Err(WrongContext)]
+		and now == [Ok(-5), Err(Unavailable), Err(WrongContext)]
+		and mono == [Ok(System.Mark.(42)), Err(Unavailable), Err(WrongContext)]
+}
 expect System.Mark.elapsed_ms_since(System.Mark.(3), System.Mark.(12)) == Err(OutOfOrder)
 
 expect read_monotonic(Answered({ tag: 44, payload: ServiceWire.put_u64([0], 98765), handles: [] })) == Ok(System.Mark.(98765))

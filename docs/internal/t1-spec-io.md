@@ -59,6 +59,10 @@ check, then, if the effect is not live in spec mode, the simulation.
 
 ## Job-side random and clocks (N5)
 
+Built as described here; `n5-job-inputs.md` records how (the ordinal is
+the request's `arrival_seq`; the virtual clocks reach worker threads
+through a mirror in `spec::io`; `spec::io::fail` fails the spec).
+
 The UI side's simulated entropy is a held request answered by a
 `(random-bytes N fixture)` step. A job's `random_bytes!` is synchronous,
 so it cannot use that model without a step per draw. In spec mode N5

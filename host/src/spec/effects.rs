@@ -169,7 +169,14 @@ impl Simulated {
             .ok_or("monotonic clock overflow")?;
         self.now = now;
         self.mono = mono;
+        crate::spec::io::publish_clocks(self.now, self.mono);
         Ok(())
+    }
+
+    /// `set-wall-time`: the wall clock jumps; the monotonic clock stays.
+    pub(crate) fn set_wall_time(&mut self, now: i64) {
+        self.now = now;
+        crate::spec::io::publish_clocks(self.now, self.mono);
     }
 
     pub(crate) fn next_timeout(&mut self) -> Option<u32> {

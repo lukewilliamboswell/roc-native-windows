@@ -277,7 +277,8 @@ The native caps on timestamps and entropy also apply under simulation.
 == Simulate connections and processes
 
 NOTE: The runner reads and checks these setup forms and their fixtures
-today. They take effect once the `Tcp` and `Cmd` modules land.
+today. `job-inputs` takes effect now; the connection and process
+fixtures take effect once the `Tcp` and `Cmd` modules land.
 
 A spec opens no real socket and starts no real process. A worker job's
 `Tcp` connections and `Cmd` processes are served from fixtures you
@@ -406,9 +407,13 @@ to an app reading only stdout stalls in the spec as it would for real.
 A worker job's `System.random_bytes!`, `System.now_ms!` and
 `System.monotonic_ms!` are deterministic in a spec. Random bytes come
 from a fixed generator, separate for each job. The first worker job the
-spec starts is job 1. The clocks read the spec's virtual time. To replay
-a recorded exchange that depends on them, such as an NTLM authenticate
-message, pin them with a `job-inputs` fixture:
+spec starts is job 1, in the order the page issued its requests, and a
+job the host runs again draws the same values. The clocks read the
+spec's virtual time: `initial-time`, `set-wall-time` and `advance-time`.
+`(live-effects time)` and `(live-effects entropy)` make them read
+Windows, as they do for the page. To replay a recorded exchange that
+depends on them, such as an NTLM authenticate message, pin them with a
+`job-inputs` fixture:
 
 [source,text]
 ----
@@ -419,9 +424,10 @@ random hex 8f2a11d04c3be790
 now 1733650000000
 ----
 
-A listed job draws exactly these bytes. Drawing more fails the spec with
-`Unavailable(163)`. Its clock readings take the `now` and `monotonic`
-lines in order, then virtual time.
+A listed job draws exactly these bytes. Drawing more answers the job
+`Unavailable` and fails the spec at the end of the current step, naming
+the job. Its clock readings take the `now` and `monotonic` lines in
+order, then virtual time.
 
 === Record a fixture
 

@@ -53,10 +53,14 @@ pub enum Effect {
     Registration,
     /// The job file effects, `roc_task_*`: a preparation or a task.
     JobFile,
+    /// A job's clocks and random bytes, `roc_job_clock_*` and
+    /// `roc_job_random_*` (N5): a task only. A preparation's state must be a
+    /// function of its input, which a clock or random bytes would break.
+    JobInput,
 }
 
 impl Effect {
-    pub const ALL: [Self; 2] = [Self::Registration, Self::JobFile];
+    pub const ALL: [Self; 3] = [Self::Registration, Self::JobFile, Self::JobInput];
 
     /// Whether code running in `context` may call this effect.
     pub const fn permits(self, context: Context) -> bool {
@@ -64,6 +68,7 @@ impl Effect {
             (self, context),
             (Self::Registration, Context::Startup)
                 | (Self::JobFile, Context::Preparation | Context::Task)
+                | (Self::JobInput, Context::Task)
         )
     }
 
@@ -85,6 +90,7 @@ impl fmt::Display for Effect {
         f.write_str(match self {
             Self::Registration => "a feature registration",
             Self::JobFile => "a job file effect",
+            Self::JobInput => "a job clock or random effect",
         })
     }
 }
@@ -134,6 +140,7 @@ mod tests {
             permitted(Effect::JobFile),
             [Context::Preparation, Context::Task]
         );
+        assert_eq!(permitted(Effect::JobInput), [Context::Task]);
         for effect in Effect::ALL {
             assert!(!effect.permits(Context::Elsewhere));
         }

@@ -235,10 +235,11 @@ distributed app.
 
 App code runs in one of four places: the startup pass, a page turn, a
 worker preparation and a worker task. Each effect permits a fixed set of
-them. A registration belongs to the startup pass alone, and the job file
-effects to a preparation or a task. Called anywhere else, an effect does
-nothing and answers the same typed error, `WrongContext`, with the same
-code across the platform.
+them. A registration belongs to the startup pass alone, the job file
+effects to a preparation or a task, and a job's clocks and random bytes
+to a task alone, since a preparation's state must depend on its input.
+Called anywhere else, an effect does nothing and answers the same typed
+error, `WrongContext`, with the same code across the platform.
 
 [#host-enforcement]
 === Enforce the boundary in the host

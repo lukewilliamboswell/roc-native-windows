@@ -479,6 +479,19 @@ Zero returns an empty list. Handle `TooLarge`, `Unavailable`, and
 request and still offers Copy request details when the reference is
 unavailable.
 
+A worker task reads the same sources directly, with no request:
+`System.random_bytes!(count)` draws up to 65,536 bytes from CNG,
+`System.now_ms!()` reads the wall clock in signed Unix milliseconds,
+and `System.monotonic_ms!()` answers a `System.Mark` on the same scale
+as the page's marks, so a mark from a job compares with one from the
+page. They answer at once and never wait. A worker preparation and the
+page get `WrongContext` and nothing happens, because a preparation's
+state must depend on its input alone. A job that calls one is no longer
+a function of its input alone either: run again, it may answer
+differently. In a spec each job draws from its own deterministic stream
+and reads the spec's virtual time; see "Pin a job's random bytes and
+clock" in the spec runner guide.
+
 These services read the clock, language and format preferences, and OS
 entropy for the current app. They need no external-resource grant and
 give the app no ability to change settings or query machine or account

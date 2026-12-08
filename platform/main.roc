@@ -26,6 +26,9 @@ platform ""
 		"roc_engine_work": work_for_host!,
 	}
 	hosted {
+		"roc_job_clock_monotonic": JobInputHost.monotonic!,
+		"roc_job_clock_now": JobInputHost.now!,
+		"roc_job_random_bytes": JobInputHost.random!,
 		"roc_task_append": Hosted.append!,
 		"roc_task_append_file": Hosted.append_file!,
 		"roc_task_finish": Hosted.finish!,
@@ -56,6 +59,7 @@ import FeatureHost
 import Features
 import Files
 import Hosted
+import JobInputHost
 import Layout
 import ProgramCore
 import System

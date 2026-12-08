@@ -31,6 +31,18 @@ request that carries them, and the page's own handle stops working.
 preparation, whose state outlives the request. Files are copied, not
 moved, as before.
 
+== Clocks and random bytes in worker tasks
+
+* A worker task can call `System.random_bytes!(count)` (up to 65,536
+bytes from Windows CNG), `System.now_ms!()` (signed Unix milliseconds)
+and `System.monotonic_ms!()` (a `System.Mark` that compares with the
+page's `System.monotonic` marks). They answer at once. A worker
+preparation and the page get `WrongContext`. A job that calls one is no
+longer a function of its input alone.
+* In a spec they are deterministic: each job has its own random stream,
+the clocks read the spec's virtual time, and a `job-inputs` fixture pins
+both. A job that draws past its fixture fails the spec.
+
 == Simulated connections and processes in specs
 
 * Specs accept `(tcp-fixture "host" PORT "path")`,

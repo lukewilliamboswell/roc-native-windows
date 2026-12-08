@@ -4,7 +4,9 @@ This fixture exercises mouse capture, paced and ordinary movement, navigation
 keys, mount retirement, and the native trackbar through the behavior runner.
 The bitmap gives each input surface a stable client area. A third spec
 checks that setup reads and carries simulated connection, process and
-job-input fixtures.
+job-input fixtures, and that a worker task's random bytes and clocks
+answer what its `job-inputs` fixture pins. A fourth shows a task's own
+random stream and the spec's virtual time without a fixture.
 
 From the repository root, prepare the host with `blueprint run bundle`. Then
 run the fixture from its app directory on a Windows desktop.

@@ -106,7 +106,7 @@ fn align_up_page(bytes: usize) -> usize {
 
 /// Conservative arena commit reservation for a byte list of `len` bytes.
 #[inline]
-fn reserve_bytes_for_list(len: usize) -> usize {
+pub(super) fn reserve_bytes_for_list(len: usize) -> usize {
     let total = WORD.saturating_add(len);
     if total <= arena::SMALL_MAX {
         // Worst case: a fresh segment header page + span pages touched by this block.
@@ -149,7 +149,7 @@ pub(crate) struct JobRequest {
     /// `0` means `Unlimited` (§3.1).
     pub(crate) memory_limit_mib: u32,
     /// Monotonic arrival sequence number; preserved across evictions (§5.3).
-    #[allow(dead_code)]
+    /// A spec's job-side draws (N5) key on it: the requests' issue order.
     pub(crate) arrival_seq: u64,
 }
 
@@ -348,6 +348,12 @@ pub(crate) struct JobRun {
     /// Half-written temporary file during chunked `roc_task_finish` (§4.4, R5).
     /// Dropped automatically if the job is abandoned or evicted mid-write.
     pending_temp: Option<Entry>,
+    /// The attempt's request in issue order (its `arrival_seq`), which keys
+    /// a spec's job-side draws (N5); 0 outside a request.
+    pub(super) ordinal: u64,
+    /// The attempt's spec-mode random and clock draws (N5), from its first
+    /// simulated read. A re-run is a new attempt and draws them again.
+    pub(super) draws: Option<host_spec_io::inputs::Draws>,
 }
 
 impl JobRun {
@@ -374,12 +380,15 @@ impl JobRun {
             output: Vec::new(),
             output_files: Vec::new(),
             pending_temp: None,
+            ordinal: 0,
+            draws: None,
         }
     }
 
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
         self.pending_temp = None;
+        self.draws = None;
         self.ledger.retire_all();
         self.handles.clear();
         self.output.clear();
@@ -460,7 +469,7 @@ impl JobRun {
 
 /// A hosted job effect: `f` inside the host-call guard, then publish the
 /// attempt's dropped boxes.
-fn job_effect<R>(f: impl FnOnce() -> R) -> R {
+pub(super) fn job_effect<R>(f: impl FnOnce() -> R) -> R {
     preempt::host_call(|| {
         let answer = f();
         if handles::heap().job_drops_pending() {
@@ -501,6 +510,7 @@ impl JobBody for RequestBody {
 
 /// Run `request` on the current worker job fiber, obeying Rules R1–R5.
 fn call_request_on_fiber(request: &JobRequest) -> JobCallResult {
+    with_job_run(|run| run.ordinal = request.arrival_seq);
     let (input, inputs, prepared) = if let Some((name, len, count)) = &request.prep {
         let prep_input = &request.input[..*len];
         let prep_files = &request.files[..*count];
@@ -690,7 +700,7 @@ thread_local! {
     static WORKER: RefCell<JobRun> = RefCell::new(JobRun::new());
 }
 
-fn with_job_run<R>(f: impl FnOnce(&mut JobRun) -> R) -> R {
+pub(super) fn with_job_run<R>(f: impl FnOnce(&mut JobRun) -> R) -> R {
     if preempt::has_active_job() {
         preempt::with_active_job_state::<JobRun, R>(|run, _arena| f(run))
             .expect("active job state must be JobRun")
@@ -2513,6 +2523,8 @@ mod tests {
             // SAFETY: Each answer is a fresh list only this test holds.
             unsafe { answer.release_bytes() };
         }
+        // A job's clocks and random bytes: a task only (N5).
+        super::super::job_input::tests::answers_in(context);
         let mut installed = false;
         let code = register(Feature::Taskbar, || installed = true);
         if Effect::Registration.permits(context) {
