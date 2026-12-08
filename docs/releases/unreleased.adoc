@@ -122,11 +122,21 @@ in the app guide.
 * Specs accept `(tcp-fixture "host" PORT "path")`,
 `(process-fixture "name" "path")`, `(process-fixture (asset "alias") "path")`
 and `(job-inputs "path")` in `setup`, and `(live-effects tcp)` and
-`(live-effects cmd)`. The runner checks them and their fixtures now; they
-take effect once the `Tcp` and `Cmd` modules land. A spec opens no real
-socket and starts no real process unless it names `tcp` or `cmd` in
-`live-effects`. See "Simulate connections and processes" in the spec
-runner guide for the fixture format.
+`(live-effects cmd)`. A spec opens no real socket and starts no real
+process unless it names `tcp` or `cmd` in `live-effects`. See "Simulate
+connections and processes" in the spec runner guide for the fixture
+format.
+* Process fixtures take effect: in a spec, `Win.Cmd` runs the program a
+fixture scripts, through the same output buffers and `stderr` setting as
+a real one. A scripted `wait` runs on the spec's virtual time, so
+`advance-time` paces output, and `await-work` returns once every job left
+is waiting on that time. The app's grant still applies first, so a fixture
+cannot stand in for `Win.Features.cmd`. A granted program with no fixture
+answers `Unavailable(160)`. Connection fixtures take effect once the
+`Tcp` module lands.
+* A process fixture names an `arg_asset` argument as `arg asset "alias"`
+and an `arg_file` argument as `arg file "name"`, since their real paths
+differ between machines.
 
 == Build variants
 

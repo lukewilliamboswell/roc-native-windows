@@ -276,9 +276,9 @@ The native caps on timestamps and entropy also apply under simulation.
 [#simulate-connections-and-processes]
 == Simulate connections and processes
 
-NOTE: The runner reads and checks these setup forms and their fixtures
-today. `job-inputs` takes effect now; the connection and process
-fixtures take effect once the `Tcp` and `Cmd` modules land.
+NOTE: Process fixtures and `job-inputs` take effect now. The runner
+reads and checks connection fixtures today; they take effect once the
+`Tcp` module lands.
 
 A spec opens no real socket and starts no real process. A worker job's
 `Tcp` connections and `Cmd` processes are served from fixtures you
@@ -404,6 +404,32 @@ it, the child runs until it is killed.
 Output goes through the same bounded buffers and `stderr` setting as a
 real child. A child that writes more error output than the buffer holds
 to an app reading only stdout stalls in the spec as it would for real.
+
+A simulated program is checked as a real launch is, in the same order:
+the caller must be a worker task, the app must register
+`Win.Features.cmd`, and the shell's own refusals still apply (a batch
+file, a NUL in an argument, a slice of a file passed to `arg_file`, a
+packaged file the catalog does not declare). Only then is the fixture
+asked. Its process is a `Process` like any other: it moves when a task
+sends it, and a stop, `kill!` or the last reference dropped ends it with
+exit code 1.
+
+A `wait` pauses the child on the spec's virtual time, which only
+`advance-time` moves. `await-work` returns once every job still running
+is waiting on that time, or on something only a stop ends, such as a
+child that waits for input. The next step can then advance the clock.
+A `demo`, or a spec with `(live-effects time)`, runs the `wait` in real
+time instead.
+
+[source,scheme]
+----
+(click (button "Follow"))
+(await-work)
+(expect-visible (text "one"))
+(advance-time 100)
+(await-work)
+(expect-visible (text "two"))
+----
 
 === Pin a job's random bytes and clock
 

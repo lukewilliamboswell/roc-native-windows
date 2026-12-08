@@ -1214,6 +1214,19 @@ impl WorkerCoordinator {
             && self.state.active_callbacks.load(Ordering::Acquire) == 0
     }
 
+    /// Whether every admitted job is one of `parked` jobs waiting detached,
+    /// with nothing queued, active or calling back. The caller counted
+    /// `parked` before this lock: a job that woke since is still in the
+    /// waiting set, ready, and a job that parked since makes the counts
+    /// differ, so the answer errs towards "not settled".
+    pub(super) fn only_parked(&self, parked: usize) -> bool {
+        let inner = CoordInner::lock_err_recover(&self.state.inner);
+        inner.scheduler.active_count() == 0
+            && inner.scheduler.queued_count() == 0
+            && inner.scheduler.waiting_count() == parked
+            && self.state.active_callbacks.load(Ordering::Acquire) == 0
+    }
+
     pub(super) fn pending_delivering(&self) -> usize {
         CoordInner::lock_err_recover(&self.state.inner)
             .requests

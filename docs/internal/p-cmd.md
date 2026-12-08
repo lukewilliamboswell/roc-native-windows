@@ -48,10 +48,13 @@ Every hosted call checks, in order:
    or the call gets 253 `NotPermitted`. A host test runs the echo fixture
    with a trace file and proves the file is never written without the
    grant.
-3. **Simulation.** In a spec without `(live-effects cmd)`, a launch
-   answers 160 (no fixture) until T2 connects the process simulator. The
-   hook is `cmd::Admitted`, the proof type `host_spec_io::process` asks
-   for.
+3. **Simulation.** In a spec without `(live-effects cmd)`, the process
+   simulator plays the program (`cmd/simulated.rs`, T2). Only `admit`
+   makes `cmd::Admitted`, the proof `host_spec_io::process` asks for, so
+   a fixture cannot grant. The shell's refusals that need no machine
+   (program name, batch file, NUL argument, file argument, settings, an
+   undeclared packaged file) come first; then the fixture decides,
+   and a program with no fixture answers 160.
 
 Calls on a process the job already holds check only the context: a
 process exists only if the grant admitted its launch.
@@ -237,14 +240,16 @@ locally (`cargo test -p roc-native-windows --lib a_thousand -- --ignored`).
 It starts 2,000 processes.
 
 `tests/native-input`'s `cmd.scm` runs `cmd.exe` from a task through the
-whole Roc API, with `(live-effects cmd)`. It also checks that a spec
-without it answers `Unavailable(160)`.
+whole Roc API, with `(live-effects cmd)`. The `cmd-*.scm` specs beside
+it run on simulated processes: the same task with exact arguments and a
+non-zero exit, paced lines on virtual time in a streaming task, a
+failure to start, a kill, and a program with no fixture
+(`Unavailable(160)`). `tests/cmd-ungranted` checks that a process
+fixture does not stand in for the grant. The simulated host tests are
+at the end of `cmd/tests.rs`.
 
 ## Not yet
 
-- **T2's process simulator.** Simulated launches answer 160 until T2
-  connects it.
-- **`examples/cmd`.** It is Stage 3.
 - **MSI.** Installing an MSI that packages an executable and a script is
   a stop-and-ask item and has not been done.
 - **ARM64 fixtures.** The `gnullvm` targets need a MinGW linker

@@ -126,15 +126,45 @@ pub(crate) fn simulate_job_inputs(time: bool, entropy: bool, now: i64, mono: u64
         clocks: time.then_some((now, mono)),
         entropy,
     };
+    if time {
+        crate::effects::simulation_time(mono);
+    }
 }
 
 /// The spec's virtual clocks moved, at a step. A run that does not
-/// simulate time keeps reading Windows.
+/// simulate time keeps reading Windows. Jobs parked on a simulated process
+/// or connection until the new time wake.
 pub(crate) fn publish_clocks(now: i64, mono: u64) {
     let mut simulation = job_simulation_lock();
     if simulation.clocks.is_some() {
         simulation.clocks = Some((now, mono));
+        drop(simulation);
+        crate::effects::simulation_time(mono);
     }
+}
+
+/// When a spec runs with real clocks (`(live-effects time)`), simulated
+/// processes and connections count time from here.
+static REAL_ORIGIN: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
+/// The time a simulated process or connection runs on, in milliseconds:
+/// the spec's virtual monotonic clock, or with real clocks, the time since
+/// the first reading.
+pub(crate) fn simulation_now() -> u64 {
+    match job_simulation().clocks {
+        Some((_, mono)) => mono,
+        None => REAL_ORIGIN.elapsed().as_millis() as u64,
+    }
+}
+
+/// With real clocks, the instant a simulation's millisecond `at` falls on;
+/// `None` when the spec's clock is virtual, and only `advance-time` moves it.
+pub(crate) fn real_instant(at: u64) -> Option<std::time::Instant> {
+    job_simulation()
+        .clocks
+        .is_none()
+        .then(|| *REAL_ORIGIN + std::time::Duration::from_millis(at))
 }
 
 /// What a job's clock or random effect reads now.
@@ -143,6 +173,11 @@ pub(crate) fn job_simulation() -> JobSimulation {
 }
 
 static FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Held by host tests that fail the spec and read the failure back, so
+/// one does not take another's: the failure is process-wide.
+#[cfg(test)]
+pub(crate) static FAILURE_TESTS: Mutex<()> = Mutex::new(());
 
 /// A simulation found that the spec no longer describes the app
 /// (`host_spec_io::codes::SimFailure::fails_spec`), on whatever thread. The
@@ -175,8 +210,8 @@ pub(crate) fn install(io: SpecIo) -> Result<()> {
 }
 
 /// Runs `f` on the spec's simulation, if this process runs a spec. The
-/// job-side clocks and random (N5) call it now; T2's TCP and `Cmd` hosted
-/// functions will.
+/// job-side clocks and random (N5) and `Cmd` call it; T2's TCP wiring
+/// will.
 pub(crate) fn with<R>(f: impl FnOnce(&mut SpecIo) -> R) -> Option<R> {
     let io = SPEC_IO.get()?;
     let mut io = io.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

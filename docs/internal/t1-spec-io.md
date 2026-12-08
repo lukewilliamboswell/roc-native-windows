@@ -41,8 +41,8 @@ check, then, if the effect is not live in spec mode, the simulation.
   on the other `Until`s until `io_timeout`. A `SimConnection` is the
   connection resource's payload in H's heap, so it moves like a real one.
   T2 canonicalises the spec's host names with N's function when binding.
-- **P.** The `Cmd` grant check implements
-  `host_spec_io::process::CmdAdmitted`. `Programs::launch` takes the
+- **P** (wired in T2: `host/src/effects/cmd/simulated.rs`). The `Cmd`
+  grant check implements `host_spec_io::process::CmdAdmitted`. `Programs::launch` takes the
   program as the app named it (`Program::Named` / `Program::Asset`), the
   arguments, the `stderr` setting and `Consumer::Stream` (`spawn!`) or
   `Consumer::Collect` (`output!`). `SimProcess::{read, write, close_input,
@@ -56,6 +56,25 @@ check, then, if the effect is not live in spec mode, the simulation.
   and fixture line.
 - The simulator drives `host_net::conn::Connection` and `host_cmd::Pipes`
   themselves, so a change to those cores changes the simulation with them.
+
+## Waiting on the simulation (T2)
+
+A simulator that answers `Pending` parks the job through
+`effects::waits::park_on_simulation(deadline)`: a waiter list beside the
+reactor's, keyed by virtual millisecond. `spec::io::publish_clocks`
+(each `advance-time`) calls `effects::simulation_time(mono)`, which wakes
+the due waiters outside the list's lock. `None` is a wait only a stop
+ends. Under real clocks (`demo`, `(live-effects time)`),
+`spec::io::real_instant` turns a virtual deadline into a reactor
+deadline instead. `spec::io::simulation_now` is the time the simulator
+is asked at. N's TCP wiring uses the same three calls.
+
+`await-work` (`Effects::work_settled`) returns when the work is done or
+when every admitted job is parked on the simulation
+(`waits::parked_on_simulation` against the scheduler's waiting set, with
+nothing active, queued or calling back). The count is taken before the
+scheduler's lock, and any race makes the counts differ, so it errs
+towards waiting.
 
 ## Job-side random and clocks (N5)
 

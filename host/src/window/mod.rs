@@ -1118,11 +1118,14 @@ impl App {
         changed
     }
 
+    /// A spec's `await-work`: nothing left to run until another step. Jobs
+    /// parked on a simulated process count as settled
+    /// (`Effects::work_settled`).
     fn work_done(&self) -> bool {
         self.pump_state == PumpState::Idle
             && self.pending_events.is_empty()
             && self.private.is_empty()
-            && self.effects.work_done()
+            && self.effects.work_settled()
             && self.rasters.ready()
             && crate::shader::ready()
     }

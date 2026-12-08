@@ -55,6 +55,7 @@ use crate::work::{self, Span};
 use crate::{Event, Result};
 
 pub(crate) use pickers::parse_filters;
+pub(crate) use waits::simulation_time;
 
 const EFFECT_NODE: u32 = u32::MAX;
 const MAX_TIMEOUT: u32 = 600_000;
@@ -891,15 +892,35 @@ impl Effects {
     }
 
     pub(crate) fn work_done(&self) -> bool {
+        self.host_work_done()
+            && self
+                .workers
+                .as_ref()
+                .is_none_or(worker_coordinator::WorkerCoordinator::work_done)
+    }
+
+    fn host_work_done(&self) -> bool {
         self.queued.is_empty()
             && self.running.load(Ordering::Acquire) == 0
             && self.saving.load(Ordering::Acquire) == 0
             && self.local.as_ref().is_none_or(storage::Store::idle)
             && self.streams.quiet()
+    }
+
+    /// A spec's `await-work`: the work is done, or every job still live is
+    /// parked on the spec's simulation (a simulated process waiting for
+    /// virtual time, or for a stop), which only a later step can move.
+    pub(crate) fn work_settled(&self) -> bool {
+        if self.work_done() {
+            return true;
+        }
+        let parked = waits::parked_on_simulation();
+        parked > 0
+            && self.host_work_done()
             && self
                 .workers
                 .as_ref()
-                .is_none_or(worker_coordinator::WorkerCoordinator::work_done)
+                .is_some_and(|workers| workers.only_parked(parked))
     }
 
     pub(crate) fn pending(&self) -> usize {

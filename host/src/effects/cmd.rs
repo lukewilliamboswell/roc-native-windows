@@ -11,17 +11,18 @@
 //! 2. the grant: `Win.Features.cmd` in the sealed table, or 253
 //!    `NotPermitted`, and no process is created;
 //! 3. in a spec, whether `Cmd` is live (`(live-effects cmd)`). Otherwise the
-//!    spec's process simulation answers (T2 wires it; until then a
-//!    simulated launch answers 160, no fixture).
+//!    spec's process simulator plays the program ([`simulated`]), given the
+//!    proof the grant check passed; a program with no fixture answers 160.
 //!
 //! A process is an exclusive handle of kind 40 in the heap
-//! ([`process::TABLE`]). `spawn!` mints an empty slot first
-//! (`roc_cmd_mint`), so Roc holds the box, then fills it; `output!` mints
-//! and retires a slot of its own, so a stop ends its child too (D6).
+//! ([`process::TABLE`]), real or simulated. `spawn!` mints an empty slot
+//! first (`roc_cmd_mint`), so Roc holds the box, then fills it; `output!`
+//! mints and retires a slot of its own, so a stop ends its child too (D6).
 //! Both mark the run (D7): a job that started a process is never re-run.
 
 mod launch;
 mod process;
+mod simulated;
 
 use super::handles;
 use super::preempt::{self, StopCause};
@@ -32,6 +33,7 @@ use host_cmd::{Consumer, Stream};
 use host_handles::token::Token;
 use host_policy::context::{Effect, WrongContext};
 use host_policy::grants::Feature;
+use process::Child;
 use std::ptr::null_mut;
 
 /// The answer codes of `Cmd`'s hosted functions: P's range of job effect
@@ -68,10 +70,6 @@ pub(crate) const CLOSED: u8 = 48;
 /// The app did not register `Win.Features.cmd` (D16).
 pub(crate) const NOT_PERMITTED: u8 = 253;
 pub(crate) const WRONG_CONTEXT: u8 = WrongContext::CODE;
-/// A simulated launch with no fixture (T's range): until T2 wires the
-/// process simulator in, every launch in a spec without
-/// `(live-effects cmd)` answers it.
-const NO_FIXTURE: u8 = host_spec_io::codes::NO_FIXTURE;
 
 /// The most `output!` collects from each stream.
 pub(crate) const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
@@ -89,6 +87,31 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn grant_for_test(on: bool) {
     TEST_GRANT.set(on);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A spec's simulation that host tests on this thread stand in for.
+    /// Tests install no process-wide spec.
+    static TEST_SPEC: std::cell::RefCell<Option<std::sync::Arc<std::sync::Mutex<crate::spec::io::SpecIo>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Stand in for a spec without `(live-effects cmd)` on this thread.
+#[cfg(test)]
+pub(crate) fn simulate_for_test(
+    io: Option<std::sync::Arc<std::sync::Mutex<crate::spec::io::SpecIo>>>,
+) {
+    TEST_SPEC.with(|spec| *spec.borrow_mut() = io);
+}
+
+/// Runs `f` on the spec's simulation, if this process runs a spec.
+fn with_spec_io<R>(f: impl FnOnce(&mut crate::spec::io::SpecIo) -> R) -> Option<R> {
+    #[cfg(test)]
+    if let Some(io) = TEST_SPEC.with(|spec| spec.borrow().clone()) {
+        return Some(f(&mut io.lock().unwrap_or_else(|p| p.into_inner())));
+    }
+    crate::spec::io::with(f)
 }
 
 /// Whether the app registered `Win.Features.cmd`.
@@ -193,22 +216,28 @@ fn too_many() -> Failure {
     }
 }
 
-/// The checks before anything happens: context, grant, simulation.
+/// The checks before anything happens: context, then grant. The proof
+/// they passed is what a simulated launch needs.
 fn admit() -> Result<Admitted, u8> {
     crate::context::check(Effect::Wait).map_err(|_| WRONG_CONTEXT)?;
     if !granted() {
         return Err(NOT_PERMITTED);
-    }
-    if simulated() {
-        // TODO(T2): ask `spec::io`'s `Programs::launch` with the proof.
-        return Err(NO_FIXTURE);
     }
     Ok(Admitted(()))
 }
 
 /// Whether this process runs a spec that simulates `Cmd`.
 fn simulated() -> bool {
-    crate::spec::io::with(|io| !io.live_cmd).unwrap_or(false)
+    with_spec_io(|io| !io.live_cmd).unwrap_or(false)
+}
+
+/// Start `request` for real, or in a spec that simulates `Cmd`, as the
+/// process simulator plays it. Admission has passed.
+fn start(admitted: &Admitted, request: Request, consumer: Consumer) -> Result<Child, Failure> {
+    if simulated() {
+        return simulated::launch(admitted, &request, consumer);
+    }
+    Ok(Child::Real(launch::launch(request, consumer)?))
 }
 
 /// The checks for a call on a process the job already holds: only the
@@ -300,20 +329,21 @@ extern "C" fn roc_cmd_spawn(token: u64, request: RocList) -> RocList {
 }
 
 fn spawn(token: u64, decoded: Result<Request, Malformed>) -> Result<Answer, Failure> {
-    admit()?;
+    let admitted = admit()?;
     let request = decoded.map_err(|_| Failure::from(CONTRACT))?;
     if Token(token).kind() != process::KIND {
         return Err(too_many());
     }
     preempt::mark_active_run();
-    let shared = launch::launch(
+    let child = start(
+        &admitted,
         request,
         Consumer::Stream {
             capacity: host_cmd::pipes::STREAM_CAPACITY,
         },
     )?;
-    process::fill(token, shared).map_err(|shared| {
-        shared.kill();
+    process::fill(token, child).map_err(|child| {
+        child.kill();
         Failure::from(CLOSED)
     })?;
     Ok(done())
@@ -333,47 +363,55 @@ extern "C" fn roc_cmd_output(request: RocList) -> RocList {
 }
 
 fn output(decoded: Result<Request, Malformed>) -> Result<Answer, Failure> {
-    admit()?;
+    let admitted = admit()?;
     let request = decoded.map_err(|_| Failure::from(CONTRACT))?;
     preempt::mark_active_run();
     let token = mint().ok_or_else(too_many)?;
-    let result = collect(token.0, request);
+    let result = collect(&admitted, token.0, request);
     // The child has ended, or is ended now: the slot goes to the reaper.
     with_job_run(|run| handles::heap().retire_owned(token.slot_ref(), run.owner()));
     result
 }
 
-fn collect(token: u64, request: Request) -> Result<Answer, Failure> {
-    let shared = launch::launch(
+fn collect(admitted: &Admitted, token: u64, request: Request) -> Result<Answer, Failure> {
+    let child = start(
+        admitted,
         request,
         Consumer::Collect {
             limit: OUTPUT_LIMIT,
         },
     )?;
-    process::fill(token, shared).map_err(|shared| {
-        shared.kill();
+    let real = matches!(child, Child::Real(_));
+    process::fill(token, child).map_err(|child| {
+        child.kill();
         Failure::from(CLOSED)
     })?;
     let reserve = |size| preempt::gate_reserve(reserve_bytes_for_list(9 + size));
-    match process::collect(token, reserve)? {
-        process::Collected::Done {
-            exit,
-            stdout,
-            stderr,
-        } => {
-            let mut out = Vec::with_capacity(9 + stdout.len() + stderr.len());
-            out.push(0);
-            out.extend(exit.to_le_bytes());
-            out.extend((stdout.len() as u32).to_le_bytes());
-            out.extend(stdout);
-            out.extend(stderr);
-            Ok(Answer::Reserved(out))
+    let (exit, stdout, stderr) = if real {
+        match process::collect(token, reserve)? {
+            process::Collected::Done {
+                exit,
+                stdout,
+                stderr,
+            } => (exit, stdout, stderr),
+            process::Collected::TooLarge { limit } => {
+                return Err(Failure {
+                    code: TOO_LARGE,
+                    detail: Detail::U64(limit as u64),
+                });
+            }
         }
-        process::Collected::TooLarge { limit } => Err(Failure {
-            code: TOO_LARGE,
-            detail: Detail::U64(limit as u64),
-        }),
-    }
+    } else {
+        let collected = simulated::collect(token, reserve)?;
+        (collected.exit, collected.stdout, collected.stderr)
+    };
+    let mut out = Vec::with_capacity(9 + stdout.len() + stderr.len());
+    out.push(0);
+    out.extend(exit.to_le_bytes());
+    out.extend((stdout.len() as u32).to_le_bytes());
+    out.extend(stdout);
+    out.extend(stderr);
+    Ok(Answer::Reserved(out))
 }
 
 /// `roc_cmd_read`: up to `max` bytes of the child's stdout (`stream` 0)
@@ -393,6 +431,17 @@ fn read(token: u64, stream: u64, max: u64) -> Result<Answer, Failure> {
     };
     let max = usize::try_from(max).unwrap_or(usize::MAX).min(READ_CHUNK);
     let reserve = |n| preempt::gate_reserve(reserve_bytes_for_list(1 + n));
+    if let Child::Simulated(_) = process::lookup_child(token)? {
+        return Ok(match simulated::read(token, stream, max, reserve)? {
+            simulated::Read::Bytes(bytes) => {
+                let mut out = Vec::with_capacity(1 + bytes.len());
+                out.push(0);
+                out.extend(bytes);
+                Answer::Reserved(out)
+            }
+            simulated::Read::End => Answer::Small(Small::of(&[1])),
+        });
+    }
     Ok(match process::read(token, stream, max, reserve)? {
         process::Read::Bytes(bytes) => {
             let mut out = Vec::with_capacity(1 + bytes.len());
@@ -419,9 +468,11 @@ extern "C" fn roc_cmd_write(token: u64, bytes: RocList) -> RocList {
         // SAFETY: The caller transferred one reference to `bytes`.
         unsafe { bytes.release_bytes() };
         respond(in_task().map_err(Failure::from).and_then(|()| {
-            process::write(token, copy)
-                .map(|()| done())
-                .map_err(Failure::from)
+            match process::lookup_child(token)? {
+                Child::Simulated(_) => simulated::write(token, &copy)?,
+                Child::Real(_) => process::write(token, copy)?,
+            }
+            Ok(done())
         }))
     })
 }
@@ -431,11 +482,13 @@ extern "C" fn roc_cmd_write(token: u64, bytes: RocList) -> RocList {
 #[unsafe(no_mangle)]
 extern "C" fn roc_cmd_close_input(token: u64) -> RocList {
     job_effect(|| {
-        respond(in_task().map_err(Failure::from).map(|()| {
-            if let Ok(shared) = process::lookup(token) {
-                shared.close_input();
+        respond(in_task().map_err(Failure::from).and_then(|()| {
+            match process::lookup_child(token) {
+                Ok(Child::Real(shared)) => shared.close_input(),
+                Ok(Child::Simulated(_)) => simulated::close_input(token)?,
+                Err(_) => {}
             }
-            done()
+            Ok(done())
         }))
     })
 }
@@ -447,13 +500,16 @@ extern "C" fn roc_cmd_wait(token: u64) -> RocList {
     job_effect(|| {
         respond(
             in_task()
-                .and_then(|()| process::wait(token))
+                .map_err(Failure::from)
+                .and_then(|()| match process::lookup_child(token)? {
+                    Child::Simulated(_) => simulated::wait(token),
+                    Child::Real(_) => process::wait(token).map_err(Failure::from),
+                })
                 .map(|code| {
                     let mut out = Small::of(&[0]);
                     out.extend(&code.to_le_bytes());
                     Answer::Small(out)
-                })
-                .map_err(Failure::from),
+                }),
         )
     })
 }
@@ -464,8 +520,8 @@ extern "C" fn roc_cmd_wait(token: u64) -> RocList {
 extern "C" fn roc_cmd_kill(token: u64) -> RocList {
     job_effect(|| {
         respond(in_task().map_err(Failure::from).map(|()| {
-            if let Ok(shared) = process::lookup(token) {
-                shared.kill();
+            if let Ok(child) = process::lookup_child(token) {
+                child.kill();
             }
             done()
         }))

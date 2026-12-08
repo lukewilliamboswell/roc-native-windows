@@ -13,7 +13,7 @@ use host_handles::reap::CapWake;
 use host_handles::token::Kind;
 use host_policy::context::{Effect, WrongContext};
 use host_reactor::latch::{Fire, Latch};
-use host_reactor::wait::{AttemptKey, FireCause, WaitToken, WakeCause};
+use host_reactor::wait::{AttemptKey, FireCause, LatchState, WaitToken, WakeCause};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -115,6 +115,111 @@ pub(crate) fn wait_for_slot(
 #[cfg(test)]
 pub(crate) fn cap_waiting(kind: Kind) -> usize {
     cap_waiters().get(&kind.0).map_or(0, Vec::len)
+}
+
+/// A job parked on a spec's simulation (T2): a simulated process or
+/// connection that answered `Pending`.
+struct SimWaiter {
+    /// The virtual millisecond that wakes it, or `None` for a wait only a
+    /// stop ends (the child waits for input the job will not write).
+    deadline: Option<u64>,
+    seq: u32,
+    job_id: u64,
+    latch: Arc<Latch>,
+    sink: Arc<dyn GateHook>,
+}
+
+impl SimWaiter {
+    /// Still waiting on this registration: armed or parked, not fired.
+    fn live(&self) -> bool {
+        matches!(
+            self.latch.state(),
+            (seq, Some(LatchState::Armed | LatchState::Parked)) if seq == self.seq
+        )
+    }
+
+    fn wake(self) {
+        let fired = self
+            .latch
+            .fire(self.seq, FireCause::Wake(WakeCause::Deadline));
+        if let Fire::Delivered { was_parked: true } = fired {
+            self.sink.woken(self.job_id);
+        }
+    }
+}
+
+/// The jobs parked on a spec's simulation, and the virtual monotonic time
+/// last published. Empty outside a spec.
+static SIM_WAITERS: Mutex<(Vec<SimWaiter>, u64)> = Mutex::new((Vec::new(), 0));
+
+fn sim_waiters() -> std::sync::MutexGuard<'static, (Vec<SimWaiter>, u64)> {
+    SIM_WAITERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Park the active worker job on the spec's virtual clock until it reaches
+/// `deadline` (`advance-time`), or, with `None`, until a stop. A wait on a
+/// simulation never reads Windows' clock, so a spec is deterministic. Call
+/// inside a host call with no owned value on the frame; a stop while parked
+/// never returns.
+pub(crate) fn park_on_simulation(deadline: Option<u64>) -> Result<(), WaitRegister> {
+    let registration = preempt::wait_register()?;
+    let seq = registration.seq;
+    let waiter = SimWaiter {
+        deadline,
+        seq,
+        job_id: registration.job_id,
+        latch: registration.latch,
+        sink: registration.sink,
+    };
+    let due = {
+        let mut waiters = sim_waiters();
+        // The clock may have moved since the simulation answered.
+        let now = waiters.1;
+        if deadline.is_some_and(|at| at <= now) {
+            Some(waiter)
+        } else {
+            waiters.0.push(waiter);
+            None
+        }
+    };
+    if let Some(waiter) = due {
+        waiter.wake();
+    }
+    // Nothing owned lives across the switch (Rule R2).
+    let _ = preempt::wait_park(seq);
+    Ok(())
+}
+
+/// The spec's virtual monotonic clock moved to `now`: wake every job
+/// parked on the simulation until then. Wakes outside the list's lock, so
+/// the scheduler's lock is never taken under it.
+pub(crate) fn simulation_time(now: u64) {
+    let due: Vec<SimWaiter> = {
+        let mut waiters = sim_waiters();
+        waiters.1 = now;
+        let (list, _) = &mut *waiters;
+        list.retain(SimWaiter::live);
+        let (due, keep) = std::mem::take(list)
+            .into_iter()
+            .partition(|w| w.deadline.is_some_and(|at| at <= now));
+        *list = keep;
+        due
+    };
+    for waiter in due {
+        waiter.wake();
+    }
+}
+
+/// How many jobs are parked on the spec's simulation now: work that only a
+/// spec step (`advance-time`, a stop) can move on.
+pub(crate) fn parked_on_simulation() -> usize {
+    let mut waiters = sim_waiters();
+    waiters.0.retain(SimWaiter::live);
+    waiters
+        .0
+        .iter()
+        .filter(|w| matches!(w.latch.state().1, Some(LatchState::Parked)))
+        .count()
 }
 
 /// The longest sleep `System.sleep!` asks for, in milliseconds (about 49.7

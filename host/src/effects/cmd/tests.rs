@@ -792,3 +792,244 @@ fn a_thousand_cancelled_jobs_leave_nothing() {
         .find(|(kind, _)| *kind == process::KIND);
     assert_eq!(live.map(|(_, counts)| counts.resources), None);
 }
+
+// ---------------------------------------------------------- simulated ----
+//
+// T2: in a spec without `(live-effects cmd)`, the process simulator plays
+// the program. These jobs stand in for such a spec (`simulate_for_test`);
+// its clocks are Windows' here, as under `(live-effects time)`, since a
+// host test runs no spec steps. The specs in `tests/native-input` cover
+// virtual time.
+
+/// A spec's simulation with `fixture` bound to the program `tool`.
+fn simulation(fixture: &str) -> Arc<Mutex<crate::spec::io::SpecIo>> {
+    let mut io = crate::spec::io::SpecIo::default();
+    let text = format!("roc-spec-io 1 process\n{fixture}");
+    io.setup(
+        "setup-process-fixture",
+        &["named", "tool", "tool.run"],
+        |_| Ok(text.clone()),
+    )
+    .unwrap();
+    Arc::new(Mutex::new(io))
+}
+
+impl Jobs {
+    /// Run `body` as a job in a spec that simulates `Cmd` with `io`.
+    fn run_simulated(
+        &self,
+        granted: bool,
+        io: &Arc<Mutex<crate::spec::io::SpecIo>>,
+        mut body: impl FnMut() + Send + 'static,
+    ) -> JobFinishStats {
+        let io = io.clone();
+        self.run(granted, move || {
+            simulate_for_test(Some(io.clone()));
+            body();
+            simulate_for_test(None);
+        })
+    }
+}
+
+/// A fixture cannot grant: without `Win.Features.cmd`, a program the spec
+/// scripts still answers `NotPermitted`, and its run is not used.
+#[test]
+fn a_fixture_cannot_grant() {
+    let io = simulation("process\nstdout text \"hi\"\nexit 0");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = answers.clone();
+    Jobs::new(1).run_simulated(false, &io, move || {
+        let request = command("tool", &[]);
+        seen.lock()
+            .unwrap()
+            .push((output(&request), spawn(&request).err()));
+    });
+    assert_eq!(
+        answers.lock().unwrap().as_slice(),
+        [(vec![NOT_PERMITTED], Some(vec![NOT_PERMITTED]))]
+    );
+    assert_eq!(io.lock().unwrap().programs.unused().len(), 1);
+}
+
+/// A granted program the spec scripts nothing for answers 160, the same
+/// every time; no real program starts, even one on `PATH`.
+#[test]
+fn a_program_without_a_fixture_is_unavailable() {
+    let io = simulation("process\nexit 0");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = answers.clone();
+    Jobs::new(1).run_simulated(true, &io, move || {
+        let request = command("cmd.exe", &["/c", "exit 0"]);
+        seen.lock()
+            .unwrap()
+            .push((output(&request), spawn(&request).err()));
+    });
+    let none = vec![host_spec_io::codes::NO_FIXTURE];
+    assert_eq!(
+        answers.lock().unwrap().as_slice(),
+        [(none.clone(), Some(none))]
+    );
+}
+
+/// `output!` and `spawn!` play the fixture's runs in order: exact
+/// arguments, output on each stream, a non-zero exit, a failure to start,
+/// and the fixture running out.
+#[test]
+fn simulated_runs_play_their_fixture() {
+    let io = simulation(
+        "process\narg text \"a b\"\nstdout text \"out\"\nstderr text \"err\"\nexit 3\n\
+         process\nno-args\nstdout text \"one\\ntwo\\n\"\nexit 0\n\
+         process\nstart not-found",
+    );
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = answers.clone();
+    Jobs::new(1).run_simulated(true, &io, move || {
+        let collected_ = collected(&output(&command("tool", &["a b"])));
+        let token = spawn(&command("tool", &[])).expect("spawned");
+        let lines = (read_line(token), read_line(token));
+        let end = take(roc_cmd_read(token, 0, 64));
+        let exit = wait(token);
+        let missing = spawn(&command("tool", &[])).err();
+        let exhausted = output(&command("tool", &[]));
+        seen.lock()
+            .unwrap()
+            .push((collected_, lines, end, exit, missing, exhausted));
+    });
+    let answers = answers.lock().unwrap();
+    let (collected_, lines, end, exit, missing, exhausted) = &answers[0];
+    assert_eq!(collected_, &(3, b"out".to_vec(), b"err".to_vec()));
+    assert_eq!(lines, &("one".to_owned(), "two".to_owned()));
+    assert_eq!(end, &[1]);
+    assert_eq!(*exit, 0);
+    assert_eq!(missing, &Some(vec![NOT_FOUND]));
+    assert_eq!(exhausted, &[host_spec_io::codes::FIXTURE_EXHAUSTED]);
+}
+
+/// Arguments that differ from the fixture answer 162 and fail the spec,
+/// naming the fixture and the argument.
+#[test]
+fn a_different_argument_fails_the_spec() {
+    let io = simulation("process\narg text \"--short\"\nexit 0");
+    let _failures = crate::spec::io::FAILURE_TESTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = answers.clone();
+    Jobs::new(1).run_simulated(true, &io, move || {
+        seen.lock()
+            .unwrap()
+            .push(output(&command("tool", &["--long"])));
+    });
+    assert_eq!(
+        answers.lock().unwrap().as_slice(),
+        [vec![host_spec_io::codes::MISMATCH]]
+    );
+    let failure = crate::spec::io::check_failure().unwrap_err();
+    assert!(failure.contains("tool.run"), "{failure}");
+    assert!(failure.contains("\"--long\""), "{failure}");
+}
+
+/// The checks the shell makes without the machine still apply: a batch
+/// file, a NUL in an argument, a bad setting and a missing packaged file
+/// are refused before the fixture is asked.
+#[test]
+fn simulated_launches_keep_the_shells_refusals() {
+    let io = simulation("process\nexit 0");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = answers.clone();
+    Jobs::new(1).run_simulated(true, &io, move || {
+        let mut bad_cwd = command("tool", &[]);
+        bad_cwd.cwd = Some(String::new());
+        let mut packaged = command("tool", &[]);
+        packaged.args.push(Arg::Asset("missing".into()));
+        seen.lock().unwrap().extend([
+            output(&command("run.bat", &[])),
+            output(&command("tool", &["ok", "a\0b"])),
+            output(&bad_cwd),
+            output(&packaged),
+        ]);
+    });
+    assert_eq!(
+        answers.lock().unwrap().as_slice(),
+        [
+            vec![BATCH_FILE],
+            [vec![INVALID_ARGUMENT], 1u32.to_le_bytes().to_vec()].concat(),
+            vec![INVALID_SETTING],
+            vec![NOT_FOUND],
+        ]
+    );
+    assert_eq!(io.lock().unwrap().programs.unused().len(), 1);
+}
+
+/// Paced output: a scripted `wait` parks the job until its time, and
+/// `kill!` ends a child that would run until killed, whose exit code is
+/// then 1.
+#[test]
+fn simulated_output_is_paced_and_a_child_can_be_killed() {
+    let io = simulation(
+        "process\nstdout text \"first\\n\"\nwait 150\nstdout text \"second\\n\"\nexit 0\n\
+         process\nstdout text \"tick\\n\"\nwait 60000\nstdout text \"never\\n\"",
+    );
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = answers.clone();
+    Jobs::new(1).run_simulated(true, &io, move || {
+        let token = spawn(&command("tool", &[])).expect("spawned");
+        let first = read_line(token);
+        let began = Instant::now();
+        let second = read_line(token);
+        let paced = began.elapsed();
+        let exit = wait(token);
+        let looping = spawn(&command("tool", &[])).expect("spawned");
+        let tick = read_line(looping);
+        take(roc_cmd_kill(looping));
+        let killed = wait(looping);
+        let rest = take(roc_cmd_read(looping, 0, 64));
+        seen.lock()
+            .unwrap()
+            .push((first, second, paced, exit, tick, killed, rest));
+    });
+    let answers = answers.lock().unwrap();
+    let (first, second, paced, exit, tick, killed, rest) = &answers[0];
+    assert_eq!((first.as_str(), second.as_str()), ("first", "second"));
+    assert!(*paced >= Duration::from_millis(100), "{paced:?}");
+    assert_eq!(*exit, 0);
+    assert_eq!(tick, "tick");
+    assert_eq!(*killed, process::KILLED_EXIT_CODE);
+    assert_eq!(rest, &[1]);
+}
+
+/// A simulated child is an exclusive process handle like a real one: sent
+/// away, the sender's token is dead, and the receiver carries on where the
+/// child was.
+#[test]
+fn a_simulated_child_moves_between_jobs() {
+    use host_handles::slot::Owner;
+    let io = simulation("process\nstdout text \"one\\ntwo\\n\"\nexit 5");
+    let moved = Arc::new(Mutex::new(None));
+    let jobs = Jobs::new(1);
+    let out = moved.clone();
+    jobs.run_simulated(true, &io, move || {
+        let token = spawn(&command("tool", &[])).expect("spawned");
+        assert_eq!(read_line(token), "one");
+        let sent = process::TABLE
+            .send(Token(token), &|_| true, Owner::Page, |_| {
+                unreachable!("exclusive")
+            })
+            .expect("sent");
+        assert_eq!(take(roc_cmd_read(token, 0, 64)), [CLOSED]);
+        *out.lock().unwrap() = Some(sent);
+    });
+    let sent = moved.lock().unwrap().take().expect("a sent token");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = answers.clone();
+    jobs.run_simulated(true, &io, move || {
+        let owner = with_job_run(|run| run.owner());
+        let received = process::TABLE
+            .send(sent, &|o| o == Owner::Page, owner, |_| unreachable!())
+            .expect("received");
+        let line = read_line(received.0);
+        let exit = wait(received.0);
+        seen.lock().unwrap().push((line, exit));
+    });
+    assert_eq!(answers.lock().unwrap().as_slice(), [("two".to_owned(), 5)]);
+}

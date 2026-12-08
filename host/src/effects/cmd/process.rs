@@ -22,6 +22,7 @@
 //! terminating the process's own job object, and never blocks.
 
 use super::launch::Launched;
+use super::simulated::Sim;
 use super::{CLOSED, UNAVAILABLE, WRONG_CONTEXT};
 use crate::effects::handles::{heap, memory};
 use crate::effects::preempt::{self, GateHook};
@@ -85,20 +86,31 @@ pub(crate) static TABLE: LazyLock<Arc<KindTable<Process>>> = LazyLock::new(|| {
 
 /// A process slot's resource: empty until `spawn!` started a child in it.
 pub(crate) struct Process {
-    shared: Option<Arc<Shared>>,
+    child: Option<Child>,
+}
+
+/// The child in a process slot: a real one, or in a spec, one the process
+/// simulator plays (`super::simulated`). Both are exclusive and move the
+/// same way.
+#[derive(Clone)]
+pub(crate) enum Child {
+    Real(Arc<Shared>),
+    Simulated(Arc<Sim>),
 }
 
 impl Process {
     pub(crate) fn empty() -> Self {
-        Process { shared: None }
+        Process { child: None }
     }
 }
 
 impl Destroy for Process {
     /// End the child and its descendants. Runs on the reaper; never blocks.
     fn destroy(self: Box<Self>) {
-        if let Some(shared) = self.shared {
-            shared.terminate();
+        match self.child {
+            Some(Child::Real(shared)) => shared.terminate(),
+            Some(Child::Simulated(sim)) => sim.kill(),
+            None => {}
         }
     }
 }
@@ -414,6 +426,15 @@ impl IoTarget for Shared {
 /// another kind, a stale or moved one, and an empty slot (a `spawn!` that
 /// failed) answer `Closed`.
 pub(crate) fn lookup(token: u64) -> Result<Arc<Shared>, u8> {
+    match lookup_child(token)? {
+        Child::Real(shared) => Ok(shared),
+        Child::Simulated(_) => Err(CLOSED),
+    }
+}
+
+/// The child `token` names, real or simulated, if the running job holds
+/// it.
+pub(crate) fn lookup_child(token: u64) -> Result<Child, u8> {
     let token = Token(token);
     if token.kind() != KIND {
         return Err(CLOSED);
@@ -421,7 +442,7 @@ pub(crate) fn lookup(token: u64) -> Result<Arc<Shared>, u8> {
     with_job_run(|run| {
         TABLE
             .with(token, &|owner| run.may_use(token.0, owner), |process| {
-                process.shared.clone()
+                process.child.clone()
             })
             .ok()
             .flatten()
@@ -577,18 +598,28 @@ pub(crate) fn collect(token: u64, reserve: impl Fn(usize)) -> Result<Collected, 
 
 /// Put a started child in the empty slot `token` names. Answers the child
 /// back if the slot is not the running job's or not empty.
-pub(crate) fn fill(token: u64, shared: Arc<Shared>) -> Result<(), Arc<Shared>> {
+pub(crate) fn fill(token: u64, child: Child) -> Result<(), Child> {
     let token = Token(token);
-    let mut shared = Some(shared);
+    let mut child = Some(child);
     let _ = with_job_run(|run| {
         TABLE.with(token, &|owner| run.may_use(token.0, owner), |process| {
-            if process.shared.is_none() {
-                process.shared = shared.take();
+            if process.child.is_none() {
+                process.child = child.take();
             }
         })
     });
-    match shared {
+    match child {
         None => Ok(()),
-        Some(shared) => Err(shared),
+        Some(child) => Err(child),
+    }
+}
+
+impl Child {
+    /// End the child, as `kill!` does.
+    pub(crate) fn kill(&self) {
+        match self {
+            Child::Real(shared) => shared.kill(),
+            Child::Simulated(sim) => sim.kill(),
+        }
     }
 }

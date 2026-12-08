@@ -140,13 +140,21 @@ fn kill_on_close_job() -> Result<OwnedHandle, u32> {
 /// A packaged file's path: `assets/<path>` beside the executable, by its
 /// catalog alias.
 fn asset_path(alias: &str) -> Option<PathBuf> {
-    let reference = format!("asset-ref:{alias}");
-    let relative = crate::asset_catalog::resolve(&reference).ok()?;
+    let relative = asset_relative(alias)?;
     let mut path = std::env::current_exe().ok()?.with_file_name("assets");
     for part in relative.split('/') {
         path.push(part);
     }
     Some(path)
+}
+
+/// A packaged file's path under `assets/`, by its catalog alias, if the
+/// catalog declares it.
+pub(super) fn asset_relative(alias: &str) -> Option<String> {
+    let reference = format!("asset-ref:{alias}");
+    crate::asset_catalog::resolve(&reference)
+        .ok()
+        .map(str::to_owned)
 }
 
 /// The file `CreateProcessW` will run, as a full path.

@@ -271,6 +271,9 @@ pub(super) mod tests {
             clocks: Some((5, 0)),
             entropy: true,
         };
+        let _failures = crate::spec::io::FAILURE_TESTS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         std::thread::spawn(move || {
             let _guard = crate::context::stand_in(Context::Task);
             let fixture =
