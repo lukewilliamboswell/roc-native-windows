@@ -319,17 +319,25 @@ static REAL_ORIGIN: std::sync::LazyLock<std::time::Instant> =
 pub(crate) fn simulation_now() -> u64 {
     match job_simulation().clocks {
         Some((_, mono)) => mono,
-        None => REAL_ORIGIN.elapsed().as_millis() as u64,
+        None => live_now(),
     }
 }
 
 /// With real clocks, the instant a simulation's millisecond `at` falls on;
 /// `None` when the spec's clock is virtual, and only `advance-time` moves it.
 pub(crate) fn real_instant(at: u64) -> Option<std::time::Instant> {
-    job_simulation()
-        .clocks
-        .is_none()
-        .then(|| *REAL_ORIGIN + std::time::Duration::from_millis(at))
+    job_simulation().clocks.is_none().then(|| live_instant(at))
+}
+
+/// A simulation's time under real clocks: milliseconds since the first
+/// reading.
+pub(crate) fn live_now() -> u64 {
+    REAL_ORIGIN.elapsed().as_millis() as u64
+}
+
+/// The instant a simulation's millisecond `at` falls on under real clocks.
+pub(crate) fn live_instant(at: u64) -> std::time::Instant {
+    *REAL_ORIGIN + std::time::Duration::from_millis(at)
 }
 
 /// What a job's clock or random effect reads now.

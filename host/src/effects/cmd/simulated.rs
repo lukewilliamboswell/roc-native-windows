@@ -156,7 +156,7 @@ pub(super) fn launch(
     consumer: Consumer,
 ) -> Result<Child, Failure> {
     let (program, args) = check(request)?;
-    let now = crate::spec::io::simulation_now();
+    let now = super::simulation_now();
     let launched = super::with_spec_io(|io| {
         io.programs.launch(
             admitted,
@@ -203,7 +203,7 @@ fn park(until: Until) -> Result<(), Failure> {
         Until::Time(at) => Some(at),
         Until::Input { .. } | Until::InputClosed | Until::Stalled(_) | Until::Running => None,
     };
-    let parked = match deadline.and_then(crate::spec::io::real_instant) {
+    let parked = match deadline.and_then(super::simulation_instant) {
         Some(at) => waits::sleep_until(at),
         None => waits::park_on_simulation(deadline),
     };
@@ -226,7 +226,7 @@ fn settle<T>(
     mut op: impl FnMut(&mut SimState, u64) -> ProcAnswer<T>,
 ) -> Result<Settled<T>, Failure> {
     loop {
-        let now = crate::spec::io::simulation_now();
+        let now = super::simulation_now();
         let answer = {
             let sim = lookup(token)?;
             let mut state = sim.lock();

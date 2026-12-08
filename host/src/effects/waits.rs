@@ -148,11 +148,10 @@ impl SimWaiter {
     }
 }
 
-/// The jobs parked on a spec's simulation, and the virtual monotonic time
-/// last published. Empty outside a spec.
-static SIM_WAITERS: Mutex<(Vec<SimWaiter>, u64)> = Mutex::new((Vec::new(), 0));
+/// The jobs parked on a spec's simulation. Empty outside a spec.
+static SIM_WAITERS: Mutex<Vec<SimWaiter>> = Mutex::new(Vec::new());
 
-fn sim_waiters() -> std::sync::MutexGuard<'static, (Vec<SimWaiter>, u64)> {
+fn sim_waiters() -> std::sync::MutexGuard<'static, Vec<SimWaiter>> {
     SIM_WAITERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -173,12 +172,15 @@ pub(crate) fn park_on_simulation(deadline: Option<u64>) -> Result<(), WaitRegist
     };
     let due = {
         let mut waiters = sim_waiters();
-        // The clock may have moved since the simulation answered.
-        let now = waiters.1;
+        // The clock may have moved since the simulation answered. Read the
+        // clock the simulation is asked at, under the list's lock: a step
+        // moves the clock before it takes the lock to wake the list, so a
+        // waiter either sees the new time here or is in the list it wakes.
+        let now = crate::spec::io::simulation_now();
         if deadline.is_some_and(|at| at <= now) {
             Some(waiter)
         } else {
-            waiters.0.push(waiter);
+            waiters.push(waiter);
             None
         }
     };
@@ -195,9 +197,7 @@ pub(crate) fn park_on_simulation(deadline: Option<u64>) -> Result<(), WaitRegist
 /// the scheduler's lock is never taken under it.
 pub(crate) fn simulation_time(now: u64) {
     let due: Vec<SimWaiter> = {
-        let mut waiters = sim_waiters();
-        waiters.1 = now;
-        let (list, _) = &mut *waiters;
+        let list = &mut *sim_waiters();
         list.retain(SimWaiter::live);
         let (due, keep) = std::mem::take(list)
             .into_iter()
@@ -214,9 +214,8 @@ pub(crate) fn simulation_time(now: u64) {
 /// spec step (`advance-time`, a stop) can move on.
 pub(crate) fn parked_on_simulation() -> usize {
     let mut waiters = sim_waiters();
-    waiters.0.retain(SimWaiter::live);
+    waiters.retain(SimWaiter::live);
     waiters
-        .0
         .iter()
         .filter(|w| matches!(w.latch.state().1, Some(LatchState::Parked)))
         .count()
