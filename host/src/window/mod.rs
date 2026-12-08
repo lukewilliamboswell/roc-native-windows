@@ -142,12 +142,12 @@ impl App {
         let pump = create_pump()?;
         let title = app_name();
         let display_settings = DisplaySettings::new();
-        let declarations = Declarations::decode(&Engine::declarations()?)?;
         // The startup pass: the app's registrations run here, before any
-        // effect exists and before mount. It seals the grant table for the
-        // life of the process, and a bad or repeated registration stops
-        // startup.
+        // other Roc code runs, before any effect exists, and before mount. It
+        // seals the grant table for the life of the process, and a bad or
+        // repeated registration stops startup.
         crate::grants::startup(Engine::register)?;
+        let declarations = Declarations::decode(&Engine::declarations()?)?;
         let effects = Effects::new(send, declarations.clone())?;
         let mut app = Self {
             executor: TurnExecutor::default(),

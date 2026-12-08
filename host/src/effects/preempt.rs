@@ -2,8 +2,6 @@
 //! Tier 1 (special user APC with context) and Tier 3 (suspend, inspect, redirect
 //! with XState) delivery, retry ticker, dedicated Windows fiber worker pool,
 //! claim + maintenance upkeep protocol, and fiber stack recycling.
-//!
-//! See `wip/worker-design.md` sections 4.1–4.9.
 
 #[cfg(test)]
 use super::arena::{self, PAGE_SIZE};
@@ -53,7 +51,7 @@ pub(crate) const MAX_WORKER_THREADS: usize = 32;
 const CONTROL_SLOT_CAPACITY: usize = 128;
 /// Initial stack commit for each worker job fiber (16 KiB). The stack grows
 /// on demand past it to the reservation; a waiting job holds only what it
-/// used (W2, measured in docs/internal/w-bench-results.md).
+/// used.
 pub(crate) const FIBER_COMMIT_BYTES: usize = 16 << 10;
 /// Virtual stack reservation for each worker job fiber (8 MiB, §4.2).
 pub(crate) const FIBER_RESERVE_BYTES: usize = 8 << 20;
@@ -77,7 +75,7 @@ const QUEUE_USER_APC_CALLBACK_DATA_CONTEXT: u32 = 0x0001_0000;
 
 /// Turns clock preemption (Tier 1) on or off on ARM64: `1` on, `0` off,
 /// unset leaves [`ARM64_CLOCK_PREEMPTION_DEFAULT`]. Read once, by the
-/// startup self-test (W7, `docs/internal/w0-workers-that-wait.md`).
+/// startup self-test.
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) const ARM64_PREEMPT_ENV: &str = "ROC_WINDOWS_ARM64_PREEMPT";
 /// ARM64 stays on the cooperative tier until the host's preemption tests
@@ -138,7 +136,7 @@ pub(crate) enum JobPhase {
     Paused,
     Parked,
     /// Parked on the wait primitive: its latch is `Parked` and a waker or
-    /// a stop will fire it (`docs/internal/w0-workers-that-wait.md`).
+    /// a stop will fire it.
     Waiting,
     Finished,
     Abandoned,
@@ -3339,7 +3337,11 @@ impl WorkerPool {
                 .filter(|(_, j)| {
                     matches!(
                         j.phase,
-                        JobPhase::Queued | JobPhase::Running | JobPhase::Paused | JobPhase::Parked
+                        JobPhase::Queued
+                            | JobPhase::Running
+                            | JobPhase::Paused
+                            | JobPhase::Parked
+                            | JobPhase::Waiting
                     )
                 })
                 .map(|(&id, _)| id)
@@ -5895,5 +5897,50 @@ mod tests {
         // Roc code runs at depth 0; the guarded free at depth 1; the tail
         // lowers it again.
         assert_eq!(*depths.lock().unwrap(), vec![0, 1, 0]);
+    }
+
+    #[test]
+    fn shutdown_stops_waiting_jobs_without_hanging() {
+        let pool = Arc::new(test_pool(1, None));
+        let gate = resume_gate(&pool);
+        let parked = Arc::new(AtomicBool::new(false));
+        let parked_t = Arc::clone(&parked);
+        let handle = pool.submit(
+            (),
+            FnBody(move || {
+                enter_roc();
+                parked_t.store(true, Ordering::Release);
+                let _ = host_call(|| {
+                    super::super::waits::sleep_until(Instant::now() + Duration::from_secs(60))
+                });
+                unreachable!("a job stopped by shutdown resumed");
+            }),
+            None,
+            gate,
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        while (!parked.load(Ordering::Acquire)
+            || pool.job_phase(handle.id()) != Some(JobPhase::Waiting))
+            && Instant::now() < until
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(pool.job_phase(handle.id()), Some(JobPhase::Waiting));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let pool_t = Arc::clone(&pool);
+        let join = std::thread::spawn(move || {
+            pool_t.shutdown();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("WorkerPool::shutdown hung on a JobPhase::Waiting job");
+        join.join().unwrap();
+
+        let stats = handle
+            .wait_timeout(Duration::from_secs(2))
+            .expect("waiting job finished on shutdown");
+        assert_eq!(stats.outcome, Some(JobOutcome::Cancelled));
     }
 }

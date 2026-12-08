@@ -1,7 +1,6 @@
-//! The shell of the typed heap of host-owned handles (`host-handles`,
-//! `docs/internal/h0-host-owned-handles.md`): the reserved address range,
-//! the one heap, the reaper thread, and the `roc_dealloc` hook's half that
-//! recognises a slot.
+//! The shell of the typed heap of host-owned handles (`host-handles`): the
+//! reserved address range, the one heap, the reaper thread, and the
+//! `roc_dealloc` hook's half that recognises a slot.
 //!
 //! Every handle box, on the page and in a job, is a 16-byte slot of one
 //! reservation: Roc's refcount word, then the token. `roc_dealloc`

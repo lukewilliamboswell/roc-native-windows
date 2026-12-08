@@ -92,12 +92,38 @@ impl Drop for MovedHandle {
     }
 }
 
+/// A page-owned handle carried in a job's answer. Dropping it without taking
+/// ownership via [`Self::into_token`] retires its `Owner::Page` slot so partial
+/// decode failures, cancelled `on_cancel: Finish` jobs, or dropped completion
+/// queues never leak live OS handles.
+pub(crate) struct AnsweredHandle(Option<u64>);
+
+impl AnsweredHandle {
+    pub(crate) fn new(token: u64) -> Self {
+        Self(Some(token))
+    }
+
+    /// Take ownership of the page token for delivery to the page without
+    /// retiring it on drop.
+    pub(crate) fn into_token(mut self) -> u64 {
+        self.0.take().expect("answered handle already taken")
+    }
+}
+
+impl Drop for AnsweredHandle {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            handles::heap().retire_owned(Token(token).slot_ref(), Owner::Page);
+        }
+    }
+}
+
 /// What a job's answer hands the page, in the order the answer lists them.
 pub(crate) enum Answered {
     /// A file, for the page to mint its own handle on.
     File(Entry),
-    /// A handle already moved to the page, by its page token.
-    Handle(u64),
+    /// A handle already moved to the page, retired on drop unless delivered.
+    Handle(AnsweredHandle),
 }
 
 #[inline]
@@ -222,10 +248,15 @@ impl JobRequest {
                     .filter(|c| matches!(c, Carried::Moved(m) if m.page.kind() == kind))
                     .count();
                 handles::heap().kind(kind).is_some_and(|table| {
-                    !table.room_for(
-                        Owner::Request(key),
-                        u32::try_from(wanted).unwrap_or(u32::MAX),
-                    )
+                    let wanted_u32 = u32::try_from(wanted).unwrap_or(u32::MAX);
+                    if table.spec().sharing == Sharing::Exclusive {
+                        // Moving an exclusive handle transfers an existing
+                        // resource without increasing the global count, and
+                        // `Owner::Request(key)` is fresh (holds 0 slots).
+                        wanted_u32 > table.spec().per_owner_cap
+                    } else {
+                        !table.room_for(Owner::Request(key), wanted_u32)
+                    }
                 })
             };
             if files
@@ -399,7 +430,7 @@ impl JobRun {
         self
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.pending_temp = None;
         self.draws = None;
@@ -479,8 +510,14 @@ impl JobRun {
     /// for a builder, a file a job built (it lives in temporary storage and
     /// has no path of its own), or a token that names no file here.
     pub(super) fn file_path(&self, token: u64) -> Option<std::path::PathBuf> {
+        self.file_path_and_size(token).map(|(path, _)| path)
+    }
+
+    /// The path and size of a file this attempt holds. `None` for a builder,
+    /// a temporary built file, or an unknown token.
+    pub(super) fn file_path_and_size(&self, token: u64) -> Option<(std::path::PathBuf, u64)> {
         match self.handles.get(&token) {
-            Some(Resource::File(entry)) => entry.path.clone(),
+            Some(Resource::File(entry)) => entry.path.clone().map(|path| (path, entry.size)),
             _ => None,
         }
     }
@@ -496,7 +533,7 @@ impl JobRun {
     /// and files of the handles that retired. Called as each hosted effect
     /// returns: Roc may free a box just before the effect that makes the
     /// handle's last use, so not before it.
-    fn publish(&mut self) {
+    pub(super) fn publish(&mut self) {
         if self.ledger.publish() == 0 {
             return;
         }
@@ -678,23 +715,27 @@ fn decode_answer_into_run(bytes: &[u8]) -> std::result::Result<(), u8> {
     let tail_len = bytes.len().checked_sub(4 + 8 * count).ok_or(CONTRACT)?;
     let tail = reader.raw(tail_len).map_err(|_| CONTRACT)?;
     with_job_run(|run| {
+        let mut decoded = Vec::with_capacity(tokens.len());
         for token in tokens {
             if Token(token).kind() == files::KIND {
                 let Some(Resource::File(file)) = run.handles.get(&token) else {
                     return Err(CONTRACT);
                 };
-                run.output_files.push(Answered::File(file.clone()));
+                decoded.push(Answered::File(file.clone()));
                 continue;
             }
             // Any other kind moves to the page, which receives a new handle.
+            // If a later token fails, `decoded` drops and retires every
+            // already-moved `Owner::Page` slot automatically.
             let table = handles::heap().kind(Token(token).kind()).ok_or(CONTRACT)?;
             let allowed = |owner| run.may_use(token, owner);
             match table.move_to(Token(token), &allowed, Owner::Page) {
-                Ok(page) => run.output_files.push(Answered::Handle(page.0)),
+                Ok(page) => decoded.push(Answered::Handle(AnsweredHandle::new(page.0))),
                 Err(SendRefused::Unusable(_)) => return Err(CONTRACT),
                 Err(SendRefused::AtCap) => return Err(RESOURCE_LIMIT),
             }
         }
+        run.output_files.extend(decoded);
         run.output.extend_from_slice(tail);
         preempt::note_host_bytes(tail.len() as isize);
         Ok(())
@@ -1131,6 +1172,11 @@ extern "C" fn roc_task_open(
 ) -> RocList {
     job_effect(|| {
         if let Err(refusal) = job_file_context() {
+            // SAFETY: Caller transferred one reference to `name` and `mime`.
+            unsafe {
+                name.release_bytes();
+                mime.release_bytes();
+            }
             return wrong_context(refusal);
         }
         let name_len = name.bytes().len();
@@ -1380,6 +1426,8 @@ fn append(token: u64, bytes: &[u8]) -> std::result::Result<(), Refusal> {
 extern "C" fn roc_task_append(token: u64, bytes: RocList) -> RocList {
     job_effect(|| {
         if let Err(refusal) = job_file_context() {
+            // SAFETY: Caller transferred one reference to `bytes`.
+            unsafe { bytes.release_bytes() };
             return wrong_context(refusal);
         }
         let extra = bytes.bytes().len() as u64;
@@ -1966,7 +2014,7 @@ mod tests {
         assert_eq!(decode_answer_into_run(&answer), Ok(()));
         WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
         let page = match run.output_files.pop() {
-            Some(Answered::Handle(page)) => page,
+            Some(Answered::Handle(page)) => page.into_token(),
             _ => panic!("the answer holds the moved handle"),
         };
         assert!(page_may_use(page));
@@ -3016,7 +3064,7 @@ mod tests {
         assert_eq!(decode_answer_into_run(&answer), Ok(()));
         WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
         let returned = match run.output_files.pop() {
-            Some(Answered::Handle(page)) => page,
+            Some(Answered::Handle(page)) => page.into_token(),
             _ => panic!("the answer holds the moved handle"),
         };
         drop(run);
@@ -3036,6 +3084,146 @@ mod tests {
         handles::heap().retire_owned(Token(returned).slot_ref(), Owner::Page);
         wait_destroyed(&destroyed, 1);
     }
+
+    #[test]
+    fn partial_answer_decode_failure_retires_already_moved_page_handles() {
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sent = probe(&destroyed);
+        let request = read(&[sent], &carrying(1, None)).expect("no fault");
+        request.admit();
+
+        let mut run = JobRun::for_request(75);
+        let held = run.take_carried(&request.files).expect("carried")[0];
+        // First handle is valid and moves to Owner::Page; second is a bogus token
+        // so decoding fails with CONTRACT. The first handle must be retired on drop.
+        let mut answer = 2u32.to_le_bytes().to_vec();
+        answer.extend(held.to_le_bytes());
+        answer.extend(0u64.to_le_bytes());
+        WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
+        assert_eq!(decode_answer_into_run(&answer), Err(CONTRACT));
+        WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
+
+        assert!(run.output_files.is_empty());
+        drop(run);
+        drop(request);
+        wait_destroyed(&destroyed, 1);
+    }
+
+    #[test]
+    fn dropping_undelivered_answered_handle_retires_its_page_slot() {
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let page_token = probe(&destroyed);
+        let answered = Answered::Handle(AnsweredHandle::new(page_token));
+        assert_eq!(destroyed.load(Ordering::Acquire), 0);
+        drop(answered);
+        wait_destroyed(&destroyed, 1);
+    }
+
+    #[test]
+    fn exclusive_move_succeeds_at_global_cap_and_enforces_per_owner_cap() {
+        use host_handles::slot::KindSpec;
+        use host_handles::table::{KindOps, KindTable};
+        use host_handles::token::Kind;
+        use std::sync::LazyLock;
+
+        static CAPPED_TABLE: LazyLock<Arc<KindTable<handles::probe::Probe>>> =
+            LazyLock::new(|| {
+                let table = Arc::new(KindTable::new(
+                    KindSpec {
+                        kind: Kind(250),
+                        global_cap: 3,
+                        per_owner_cap: 2,
+                        sharing: Sharing::Exclusive,
+                        resource_byte_cap: 0,
+                    },
+                    handles::memory(),
+                ));
+                handles::heap().register(table.clone());
+                table
+            });
+
+        let destroyed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mint = || {
+            CAPPED_TABLE
+                .mint(
+                    Owner::Page,
+                    handles::probe::Probe {
+                        destroyed: Arc::clone(&destroyed),
+                        linger: Duration::ZERO,
+                        hold: None,
+                    },
+                )
+                .ok()
+                .expect("room in capped table")
+                .0
+        };
+        // Fill the kind's global_cap (3 / 3).
+        let (h1, h2, h3) = (mint(), mint(), mint());
+        assert_eq!(CAPPED_TABLE.counts().resources, 3);
+
+        // Carrying 3 handles exceeds per_owner_cap (2) -> RESOURCE_LIMIT.
+        assert_eq!(
+            read(&[h1, h2, h3], &carrying(3, None)).err(),
+            Some(RESOURCE_LIMIT)
+        );
+
+        // Carrying 2 handles at global_cap must succeed because exclusive moves
+        // do not increase the global resource count.
+        let request = read(&[h1, h2], &carrying(2, None))
+            .expect("exclusive move at global_cap should not hit RESOURCE_LIMIT");
+        request.admit();
+        assert_eq!(CAPPED_TABLE.counts().resources, 3);
+
+        let mut run = JobRun::for_request(76);
+        let carried = run.take_carried(&request.files).expect("carried");
+        assert_eq!(carried.len(), 2);
+
+        // Moving them back to Owner::Page also succeeds at global_cap.
+        let mut answer = 2u32.to_le_bytes().to_vec();
+        answer.extend(carried[0].to_le_bytes());
+        answer.extend(carried[1].to_le_bytes());
+        WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
+        assert_eq!(decode_answer_into_run(&answer), Ok(()));
+        WORKER.with(|worker| std::mem::swap(&mut *worker.borrow_mut(), &mut run));
+        assert_eq!(run.output_files.len(), 2);
+
+        // Dropping the returned Answered handles and h3 cleans up all 3 slots.
+        drop(run);
+        drop(request);
+        handles::heap().retire_owned(Token(h3).slot_ref(), Owner::Page);
+        wait_destroyed(&destroyed, 3);
+    }
+
+    #[test]
+    fn wrong_context_releases_input_lists_in_open_and_append() {
+        let leaked = std::thread::spawn(|| {
+            let _guard = crate::context::stand_in(Context::PageTurn);
+            let account = super::super::heap::Account::open().expect("a free ledger");
+            let _charging = account.enter();
+
+            let open_ans = roc_task_open(
+                0,
+                RocList::owned_bytes(b"report.txt"),
+                RocList::owned_bytes(b"text/plain"),
+                0,
+                0,
+                0,
+            );
+            assert_eq!(open_ans.bytes(), [WrongContext::CODE]);
+            // SAFETY: Sole reference to the returned list.
+            unsafe { open_ans.release_bytes() };
+
+            let append_ans = roc_task_append(0, RocList::owned_bytes(b"payload bytes"));
+            assert_eq!(append_ans.bytes(), [WrongContext::CODE]);
+            // SAFETY: Sole reference to the returned list.
+            unsafe { append_ans.release_bytes() };
+
+            account.live()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(leaked, 0, "RocList inputs leaked on WrongContext");
+    }
 }
 
 /// The page's side of a job answering with an exclusive handle and a
@@ -3052,7 +3240,7 @@ pub(super) mod handoff {
         answer.extend(token.to_le_bytes());
         assert_eq!(decode_answer_into_run(&answer), Ok(()));
         with_job_run(|run| match run.output_files.pop() {
-            Some(Answered::Handle(page)) => page,
+            Some(Answered::Handle(page)) => page.into_token(),
             _ => panic!("the answer moved the handle to the page"),
         })
     }

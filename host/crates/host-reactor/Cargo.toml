@@ -9,8 +9,10 @@ description = "Deadlines, wake latches and cancellation for the Windows host: a 
 proptest = { workspace = true }
 
 # `loom` checks the lock-free protocols. It runs only with `--cfg loom`
-# (docs/contributing.adoc, "Host crates").
-[target.'cfg(loom)'.dev-dependencies]
+# (docs/contributing.adoc, "Host crates"). The latch takes its atomics
+# through `src/sync.rs`, so under that flag the library itself uses loom;
+# no build without the flag links it.
+[target.'cfg(loom)'.dependencies]
 loom = { workspace = true }
 
 [lints]

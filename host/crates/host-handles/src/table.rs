@@ -352,6 +352,9 @@ impl<T: Destroy + Send + 'static> KindTable<T> {
                 meta.count -= 1;
                 if let Some(n) = meta.owners.get_mut(&from) {
                     *n -= 1;
+                    if *n == 0 {
+                        meta.owners.remove(&from);
+                    }
                 }
                 return Ok(self.place(&mut meta, fresh, to, resource));
             }
@@ -514,4 +517,56 @@ impl<T: Destroy + Send + 'static> KindOps for KindTable<T> {
 /// The kind a table serves.
 pub fn kind_of(ops: &dyn KindOps) -> Kind {
     ops.spec().kind
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::memory::NoMemory;
+    use crate::slot::{AttemptKey, RequestKey};
+
+    #[derive(Debug)]
+    struct Dummy;
+    impl Destroy for Dummy {
+        fn destroy(self: Box<Self>) {}
+    }
+
+    #[test]
+    fn exclusive_send_removes_zero_count_owner_entries() {
+        let table = KindTable::new(
+            KindSpec {
+                kind: Kind(9),
+                global_cap: 8,
+                per_owner_cap: 4,
+                sharing: Sharing::Exclusive,
+                resource_byte_cap: 0,
+            },
+            Arc::new(NoMemory),
+        );
+        let mut token = table.mint(Owner::Page, Dummy).expect("mint on page");
+        for i in 1..=100u32 {
+            let req = Owner::Request(RequestKey(i));
+            token = table
+                .send(token, &|o| o == Owner::Page, req, |_| unreachable!())
+                .expect("move page -> request");
+            assert!(!table.lock().owners.contains_key(&Owner::Page));
+            assert_eq!(table.lock().owners.len(), 1);
+
+            let attempt = Owner::Attempt(AttemptKey {
+                request: RequestKey(i),
+                generation: u64::from(i),
+            });
+            token = table
+                .send(token, &|o| o == req, attempt, |_| unreachable!())
+                .expect("move request -> attempt");
+            assert!(!table.lock().owners.contains_key(&req));
+            assert_eq!(table.lock().owners.len(), 1);
+
+            token = table
+                .send(token, &|o| o == attempt, Owner::Page, |_| unreachable!())
+                .expect("move attempt -> page");
+            assert!(!table.lock().owners.contains_key(&attempt));
+            assert_eq!(table.lock().owners.len(), 1);
+        }
+    }
 }

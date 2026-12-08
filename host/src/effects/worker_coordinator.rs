@@ -1823,4 +1823,73 @@ mod tests {
         );
         drop(db);
     }
+
+    #[test]
+    fn cancelled_finish_on_cancel_job_retires_returned_page_handles() {
+        use crate::effects::handles;
+        use crate::effects::workers::{Answered, AnsweredHandle};
+        use host_handles::slot::Owner;
+        use std::sync::atomic::AtomicBool;
+
+        let mut coord = WorkerCoordinator::new(32, 1, true);
+
+        let destroyed = Arc::new(AtomicUsize::new(0));
+        let destroyed_job = Arc::clone(&destroyed);
+        let started = Arc::new(AtomicBool::new(false));
+        let started_job = Arc::clone(&started);
+        let allow_finish = Arc::new(AtomicBool::new(false));
+        let allow_finish_job = Arc::clone(&allow_finish);
+
+        let mut req = make_request("cancel/finish/handle", b"", 1, 0);
+        req.finish_on_cancel = true;
+
+        let maker = BodyMaker::Closure(Arc::new(move |_req, slot| {
+            let destroyed = Arc::clone(&destroyed_job);
+            let started = Arc::clone(&started_job);
+            let allow_finish = Arc::clone(&allow_finish_job);
+            Box::new(ClosureBody(move || {
+                started.store(true, Ordering::Release);
+                while !allow_finish.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let page_token = handles::probe::TABLE
+                    .mint(
+                        Owner::Page,
+                        handles::probe::Probe {
+                            destroyed: Arc::clone(&destroyed),
+                            linger: Duration::ZERO,
+                            hold: None,
+                        },
+                    )
+                    .ok()
+                    .expect("room for probe")
+                    .0;
+                *slot.lock().unwrap() = Some(Ok((
+                    Vec::new(),
+                    vec![Answered::Handle(AnsweredHandle::new(page_token))],
+                )));
+            }))
+        }));
+
+        assert!(coord.submit(1, req, maker));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(started.load(Ordering::Acquire));
+
+        // Cancel a `finish_on_cancel` job: it runs to completion, but `live.delivers`
+        // is false so its returned `Answered::Handle` must be retired on drop.
+        coord.cancel(1);
+        allow_finish.store(true, Ordering::Release);
+
+        while (!coord.work_done() || destroyed.load(Ordering::Acquire) < 1)
+            && Instant::now() < deadline
+        {
+            let _ = coord.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(coord.work_done());
+        assert_eq!(destroyed.load(Ordering::Acquire), 1);
+    }
 }

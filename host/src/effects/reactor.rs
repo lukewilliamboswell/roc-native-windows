@@ -1,5 +1,4 @@
-//! The reactor thread: the Win32 shell around `host_reactor`'s pure core
-//! (`docs/internal/w0-workers-that-wait.md`, "The reactor").
+//! The reactor thread: the Win32 shell around `host_reactor`'s pure core.
 //!
 //! One thread per process blocks in `GetQueuedCompletionStatusEx` on an I/O
 //! completion port, with the earliest deadline of the deadline heap as its
@@ -354,7 +353,7 @@ impl Reactor {
             let timeout = self.timeout_ms(&mut armed);
             let mut taken = 0u32;
             // SAFETY: `packets` is a valid buffer of `BATCH` entries.
-            unsafe {
+            let ok = unsafe {
                 GetQueuedCompletionStatusEx(
                     self.port,
                     packets.as_mut_ptr(),
@@ -362,25 +361,28 @@ impl Reactor {
                     &mut taken,
                     timeout,
                     0,
-                );
-            }
+                )
+            };
             // Doorbells and timer packets carry nothing: the timeout is
             // recomputed below.
             // Operations go back to their targets outside every lock.
-            for packet in &packets[..taken as usize] {
-                if packet.lpCompletionKey == KEY_IO && !packet.lpOverlapped.is_null() {
-                    // SAFETY: Only `IoOp::into_raw` hands the kernel or a
-                    // post an `OVERLAPPED` keyed `KEY_IO`, and its packet is
-                    // dequeued exactly once.
-                    let op = unsafe { IoOp::from_raw(packet.lpOverlapped) };
-                    let status = op.overlapped.Internal as NTSTATUS;
-                    let outcome = if status == 0 {
-                        Ok(packet.dwNumberOfBytesTransferred as usize)
-                    } else {
-                        // SAFETY: A pure conversion of a status code.
-                        Err(unsafe { RtlNtStatusToDosError(status) })
-                    };
-                    held::deliver(op, outcome);
+            if ok != 0 {
+                let count = (taken as usize).min(BATCH);
+                for packet in &packets[..count] {
+                    if packet.lpCompletionKey == KEY_IO && !packet.lpOverlapped.is_null() {
+                        // SAFETY: Only `IoOp::into_raw` hands the kernel or a
+                        // post an `OVERLAPPED` keyed `KEY_IO`, and its packet is
+                        // dequeued exactly once.
+                        let op = unsafe { IoOp::from_raw(packet.lpOverlapped) };
+                        let status = op.overlapped.Internal as NTSTATUS;
+                        let outcome = if status == 0 {
+                            Ok(packet.dwNumberOfBytesTransferred as usize)
+                        } else {
+                            // SAFETY: A pure conversion of a status code.
+                            Err(unsafe { RtlNtStatusToDosError(status) })
+                        };
+                        held::deliver(op, outcome);
+                    }
                 }
             }
             {
