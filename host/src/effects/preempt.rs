@@ -4798,7 +4798,18 @@ mod tests {
         gate
     }
 
-    /// Two jobs on one worker thread: while one sleeps, the other runs.
+    /// Two jobs on one worker thread: while one sleeps, the other runs, and
+    /// the woken sleeper takes the thread back from it.
+    ///
+    /// What it proves is an order, not a wall-clock bound: the sleeper never
+    /// wakes early, the other job progresses while it sleeps, and the
+    /// sleeper resumes while the other job is still computing (a lost wake,
+    /// or a wake that waited for the thread to fall idle, would leave the
+    /// runner to its cap). How late a wake lands is the crawl benchmark's
+    /// to measure (local only, D26): under a full parallel test run on a
+    /// loaded machine the OS can leave this thread, or the reactor's,
+    /// unscheduled for over a second, which made the old 700 ms bound
+    /// flaky.
     #[test]
     fn a_sleeping_job_leaves_its_thread_to_another() {
         let pool = Arc::new(test_pool(1, None));
@@ -4807,6 +4818,7 @@ mod tests {
         let slept = Arc::new(Mutex::new(None::<Duration>));
         let progress_while_asleep = Arc::new(AtomicU64::new(0));
         let asleep = Arc::new(AtomicBool::new(false));
+        let woken_while_running = Arc::new(AtomicBool::new(false));
 
         let slept_t = Arc::clone(&slept);
         let asleep_t = Arc::clone(&asleep);
@@ -4827,16 +4839,20 @@ mod tests {
         let progress_t = Arc::clone(&progress_while_asleep);
         let asleep_r = Arc::clone(&asleep);
         let slept_r = Arc::clone(&slept);
+        let woken_r = Arc::clone(&woken_while_running);
         let runner = pool.submit(
             (),
             FnBody(move || {
                 enter_roc();
-                let until = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < until {
+                // Compute until the sleeper has woken and run; the cap only
+                // ends a test whose wake was lost.
+                let cap = Instant::now() + Duration::from_secs(30);
+                while Instant::now() < cap {
                     if asleep_r.load(Ordering::Acquire) {
                         progress_t.fetch_add(1, Ordering::Relaxed);
                     }
                     if host_call(|| slept_r.lock().unwrap().is_some()) {
+                        woken_r.store(true, Ordering::Release);
                         break;
                     }
                 }
@@ -4845,16 +4861,18 @@ mod tests {
             gate,
         );
         let s = sleeper
-            .wait_timeout(Duration::from_secs(5))
+            .wait_timeout(Duration::from_secs(40))
             .expect("sleeper");
-        let r = runner.wait_timeout(Duration::from_secs(5)).expect("runner");
+        let r = runner
+            .wait_timeout(Duration::from_secs(40))
+            .expect("runner");
         assert_eq!(s.outcome, Some(JobOutcome::Ok));
         assert_eq!(r.outcome, Some(JobOutcome::Ok));
         let slept = slept.lock().unwrap().expect("the sleeper woke");
         assert!(slept >= sleep_for, "woke early: {slept:?}");
         assert!(
-            slept < sleep_for + Duration::from_millis(500),
-            "woke late: {slept:?}"
+            woken_while_running.load(Ordering::Acquire),
+            "the sleeper did not take the thread back from the running job"
         );
         assert!(
             progress_while_asleep.load(Ordering::Relaxed) > 0,
