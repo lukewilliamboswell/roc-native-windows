@@ -14,8 +14,9 @@
 //! thread, which plays the UI thread with a 16 ms heartbeat, against Rust
 //! job bodies that do what a crawler's job does before its first read:
 //! allocate a few hundred KiB, free it, and wait. Beside them run
-//! `cores - 1` spinning CPU jobs. Phases: baseline, ramp, hold, herd (all
-//! wake at once), and cancel-all of a second batch. It prints one
+//! `cores - 1` spinning CPU jobs. Phases: baseline, single wakes on an
+//! idle pool, ramp, hold (with single wakes beside the spinners), herd
+//! (all wake at once), and cancel-all of a second batch. It prints one
 //! `crawl-result` line of `key=value` pairs that the script turns into the
 //! table in `docs/internal/w-bench-results.md`.
 
@@ -28,6 +29,9 @@ use std::time::{Duration, Instant};
 
 const HEARTBEAT: Duration = Duration::from_millis(16);
 const SCRATCH_BYTES: usize = 300 << 10;
+/// Single wakes measured per phase: one job sleeps this many times, one
+/// sleep at a time.
+const SINGLE_WAKES: u32 = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitHow {
@@ -39,6 +43,8 @@ struct Shared {
     how: WaitHow,
     /// Wake latencies in microseconds: resume time minus the deadline.
     latencies: Mutex<Vec<u64>>,
+    /// The single-wake job's latencies, in microseconds.
+    single: Mutex<Vec<u64>>,
     resumed: AtomicUsize,
     spin_iterations: AtomicU64,
     spinning: AtomicBool,
@@ -122,6 +128,27 @@ fn waiter(shared: &Arc<Shared>, deadline: Instant) -> BodyMaker {
                     .push(late.as_micros() as u64);
                 shared.resumed.fetch_add(1, Ordering::AcqRel);
                 *slot.lock().unwrap() = Some(Ok((vec![7], Vec::new())));
+            }))
+        },
+    ))
+}
+
+/// One job that sleeps [`SINGLE_WAKES`] times, 1 to 5 ms each, so every
+/// wake is the only one due: the plan's "one wake" latency.
+fn single_waker(shared: &Arc<Shared>) -> BodyMaker {
+    let shared = Arc::clone(shared);
+    BodyMaker::Closure(Arc::new(
+        move |_req, slot: Arc<Mutex<Option<JobCallResult>>>| {
+            let shared = Arc::clone(&shared);
+            Box::new(Body(move || {
+                preempt::enter_roc();
+                for i in 0..SINGLE_WAKES {
+                    let deadline = Instant::now() + Duration::from_millis(u64::from(i % 5 + 1));
+                    wait_until(shared.how, deadline);
+                    let late = Instant::now().saturating_duration_since(deadline);
+                    shared.single.lock().unwrap().push(late.as_micros() as u64);
+                }
+                *slot.lock().unwrap() = Some(Ok((vec![1], Vec::new())));
             }))
         },
     ))
@@ -225,6 +252,34 @@ impl Ui {
     }
 }
 
+/// Run the single-wake job to its end, beating meanwhile, and record its
+/// latencies under `key`.
+fn single_wakes(
+    ui: &mut Ui,
+    shared: &Arc<Shared>,
+    id: u32,
+    key: &str,
+    put: &mut impl FnMut(&str, String),
+) {
+    shared.single.lock().unwrap().clear();
+    let before = ui.finished;
+    if !ui.coord.submit(id, request("single"), single_waker(shared)) {
+        put(&format!("{key}_refused"), "true".into());
+        return;
+    }
+    let until = Instant::now() + Duration::from_secs(60);
+    while ui.finished == before && Instant::now() < until {
+        ui.beat();
+    }
+    let mut lat = shared.single.lock().unwrap().clone();
+    for (name, p) in [("p50", 0.5), ("p99", 0.99), ("max", 1.0)] {
+        put(
+            &format!("{key}_{name}_ms"),
+            format!("{:.2}", percentile(&mut lat, p) as f64 / 1e3),
+        );
+    }
+}
+
 fn percentile(values: &mut [u64], p: f64) -> u64 {
     if values.is_empty() {
         return 0;
@@ -251,6 +306,7 @@ fn crawl_benchmark() {
     let shared = Arc::new(Shared {
         how,
         latencies: Mutex::new(Vec::new()),
+        single: Mutex::new(Vec::new()),
         resumed: AtomicUsize::new(0),
         spin_iterations: AtomicU64::new(0),
         spinning: AtomicBool::new(true),
@@ -282,6 +338,9 @@ fn crawl_benchmark() {
     while ui.finished < spinners as usize {
         ui.beat();
     }
+    // One wake at a time, on an idle pool.
+    single_wakes(&mut ui, &shared, next_id, "single_idle", &mut put);
+    next_id += 1;
     let memory_before = private_bytes();
     let handles_before = handle_count();
 
@@ -341,6 +400,9 @@ fn crawl_benchmark() {
         "spinners_refused",
         (spinners - spinners_accepted).to_string(),
     );
+    // One wake at a time with every worker busy.
+    single_wakes(&mut ui, &shared, next_id, "single_busy", &mut put);
+    next_id += 1;
     let until_herd = herd_at.saturating_duration_since(Instant::now());
     let window = until_herd.saturating_sub(Duration::from_millis(200));
     ui.beat_for(window.min(Duration::from_millis(500)));
