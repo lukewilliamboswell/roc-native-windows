@@ -312,15 +312,18 @@ the door into a typed error (`Tcp.roc`, `Cmd.roc`, `System.roc`), with an
 `expect` for each code. App code matches on the tag and never reads a
 message.
 
-A spec replaces the outside world after the policy check. A process
-fixture plays a program, and `job-inputs` pins a job's random bytes and
-clock. The simulators are in `host-spec-io`. A simulated process is a
-`host_cmd::Pipes` fed from the fixture, so the pipe stall is decided by
-the code that decides it for real; a simulated connection is likewise a
-`host_net::conn::Connection`. A spec opens no socket and starts no
-program unless it names `tcp` or `cmd` in `live-effects`. Today a
-simulated `Win.Tcp` does not play connection fixtures yet: a granted
-connect answers `Unavailable(160)`. See
+A spec replaces the outside world after the policy check. A connection
+fixture plays an endpoint, a process fixture plays a program, and
+`job-inputs` pins a job's random bytes and clock. A granted target with
+no fixture answers `Unavailable(160)`. The simulators are in
+`host-spec-io`, with their shells in `host/src/effects/tcp/simulated.rs`
+and `host/src/effects/cmd/simulated.rs`. A simulated connection is the
+real `host_net::conn::Connection` and a simulated process the real
+`host_cmd::Pipes`, fed from the fixture, so the read bound, the StartTLS
+guard and the pipe stall are decided by the code that decides them for
+real. A paced reply waits on the spec's virtual clock. A spec opens no
+socket and starts no program unless it names `tcp` or `cmd` in
+`live-effects`. See
 xref:spec-runner.adoc#simulate-connections-and-processes[Simulate
 connections and processes].
 

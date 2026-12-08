@@ -963,10 +963,11 @@ your range in `docs/internal/allocations.adoc`.
   edit it by hand). The `extern "C"` functions stay in the host crate.
   Then extend `check_linked_features!` in `scripts/build.roc` so it
   shows that an app without the feature does not link it.
-  TCP: `platform/TcpHost.roc`, `roc_tcp_*`; an app without `Win.Tcp`
-  imports neither `secur32` nor `crypt32`.
-  Cmd: `platform/CmdHost.roc`, `roc_cmd_*`; an app without `Win.Cmd`
-  contains no `CreateProcessW`.
+  TCP: `platform/TcpHost.roc`, `roc_tcp_*`; the starter, HTTP and files
+  examples import neither `secur32` nor `crypt32`, and `examples/tcp`
+  imports both.
+  Cmd: `platform/CmdHost.roc`, `roc_cmd_*`; those examples contain no
+  `CreateProcessW`, and `examples/programs` does.
 . *Roc decoding at the door.* The API module turns each answer into a
   typed result in one place, with an `expect` for every code, and
   crashes on an answer the contract does not allow. Document the
@@ -975,22 +976,25 @@ your range in `docs/internal/allocations.adoc`.
 . *Spec simulation.* Put the simulator in `host-spec-io`, built on the
   pure crate so it decides what the real code decides. It is reached
   only after the policy check: its entry points take a proof that only
-  the host's check makes. A spec runs the real effect only with
-  `live-effects`.
+  the host's check makes, so a fixture cannot grant. A spec runs the
+  real effect only with `live-effects`.
+  TCP: `host_spec_io::net`, reached from
+  `host/src/effects/tcp/simulated.rs`, with `tcp-fixture` specs in
+  `examples/tcp/tests/specs` and `tests/native-input`.
   Cmd: `host_spec_io::process`, reached from
   `host/src/effects/cmd/simulated.rs`, with `process-fixture` specs in
-  `tests/native-input` and `tests/cmd-ungranted`.
-  TCP: `host_spec_io::net` reads connection fixtures; the hosted
-  functions do not play them yet, and a granted connect answers
-  `Unavailable(160)` in a spec.
+  `examples/programs/tests/specs`, `tests/native-input` and
+  `tests/cmd-ungranted`.
 . *Security discussion.* Add the feature's section to
   xref:architecture.adoc#feature-security[Security of each feature], as
   <<review-host-authority>> describes.
 . *Docs.* The app's guide in `docs/apps.adoc`, the spec forms in
   `docs/spec-runner.adoc`, a design note in `docs/internal/`, the model
   in `models/README.md`, and the change in
-  `docs/releases/unreleased.adoc`. TCP's note is
-  `docs/internal/n-tcp.md`; Cmd's is `docs/internal/p-cmd.md`.
+  `docs/releases/unreleased.adoc`, and an example under `examples/`
+  with specs on fixtures. TCP: `examples/tcp` and
+  `docs/internal/n-tcp.md`. Cmd: `examples/programs` and
+  `docs/internal/p-cmd.md`.
 
 [#review-host-authority]
 == Review each feature's security model
