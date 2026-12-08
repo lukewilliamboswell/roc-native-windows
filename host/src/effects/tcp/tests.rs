@@ -205,6 +205,10 @@ fn connect(tls: bool, host: &str, port: u16, io_ms: Option<u32>) -> Result<u64, 
     connect_with(tls, host, port, io_ms, None)
 }
 
+/// The connect budget the helpers ask for: 5 s, or more for a test that
+/// reaches the internet.
+static CONNECT_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(5_000);
+
 fn connect_with(
     tls: bool,
     host: &str,
@@ -214,7 +218,11 @@ fn connect_with(
 ) -> Result<u64, Vec<u8>> {
     let mut request = vec![u8::from(tls)];
     request.extend(port.to_le_bytes());
-    request.extend(5_000u32.to_le_bytes());
+    request.extend(
+        CONNECT_MS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_le_bytes(),
+    );
     match io_ms {
         Some(ms) => {
             request.push(0);
@@ -754,4 +762,81 @@ fn a_thousand_jobs_stopped_mid_read_leave_no_connection() {
         t0.elapsed()
     );
     drop(server.join().unwrap());
+}
+
+/// badssl.com's test hosts, through the hosted functions with the bytes
+/// `Tcp.roc` sends: a good chain connects and speaks HTTPS, and each bad
+/// one is refused with its typed failure. Contacts the public internet,
+/// so local only (the owner allows badssl.com there).
+#[test]
+#[ignore = "contacts badssl.com: local only"]
+fn badssl_chains_are_checked() {
+    let _serial = serial();
+    *POLICY.lock().unwrap() = Some(
+        Policy::from_entries(
+            &[
+                "badssl.com",
+                "expired.badssl.com",
+                "wrong.host.badssl.com",
+                "self-signed.badssl.com",
+                "untrusted-root.badssl.com",
+            ]
+            .map(|host| Written::Exact(host.into(), 443)),
+        )
+        .expect("a valid grant"),
+    );
+    CONNECT_MS.store(30_000, std::sync::atomic::Ordering::Relaxed);
+    let jobs = Jobs::new(1);
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answers);
+    let handle = jobs.run(JobRun::new(), move || {
+        let mut answers = seen.lock().unwrap();
+        let token = connect(true, "badssl.com", 443, Some(30_000)).expect("badssl.com connects");
+        let head = write(token, b"HEAD / HTTP/1.0\r\nHost: badssl.com\r\n\r\n");
+        let reply = read(token, 64);
+        answers.push((head, reply.get(..8).map(<[u8]>::to_vec)));
+        let _ = roc_tcp_close(token);
+        for host in [
+            "expired.badssl.com",
+            "wrong.host.badssl.com",
+            "self-signed.badssl.com",
+            "untrusted-root.badssl.com",
+        ] {
+            // The hosts are reached over the internet: a connect that times
+            // out or is reset is the network, not the chain, so try again.
+            let network = [code::CONNECT_TIMED_OUT, code::RESET, code::TIMED_OUT];
+            let mut answer = Vec::new();
+            for _ in 0..3 {
+                let t0 = Instant::now();
+                answer = connect(true, host, 443, Some(30_000))
+                    .err()
+                    .unwrap_or_default();
+                eprintln!("{host}: {answer:?} in {:?}", t0.elapsed());
+                if !matches!(answer.as_slice(), [code] if network.contains(code)) {
+                    break;
+                }
+            }
+            answers.push((answer, None));
+        }
+    });
+    let outcome = handle
+        .wait_timeout(Duration::from_secs(300))
+        .expect("the job ended")
+        .outcome
+        .expect("an outcome");
+    CONNECT_MS.store(5_000, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(outcome, JobOutcome::Ok);
+    let answers = answers.lock().unwrap();
+    assert_eq!(answers[0], (ok(&[]), Some(b"\0HTTP/1.".to_vec())));
+    let failures: Vec<&[u8]> = answers[1..].iter().map(|(a, _)| a.as_slice()).collect();
+    assert_eq!(
+        failures,
+        [
+            &[code::EXPIRED][..],
+            &[code::NAME_MISMATCH][..],
+            &[code::UNKNOWN_ISSUER][..],
+            &[code::UNKNOWN_ISSUER][..],
+        ]
+    );
+    wait_for_no_connections();
 }
