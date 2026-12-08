@@ -1,6 +1,6 @@
 //! Core value types, wire enums, events, and damage tracking for `host-scene`.
 
-use kurbo::Rect;
+use kurbo::{Affine, Rect};
 use peniko::Color;
 
 /// Stable node identifier within a `Scene`.
@@ -188,6 +188,82 @@ pub enum InputMode {
     #[default]
     Plain,
     Password,
+}
+
+/// Decomposed 2D node transform (`transform` wire attr): translate, rotate
+/// and scale about an origin given as fractions of the node's layout box.
+///
+/// Applied after layout (Taffy never sees it), like CSS `transform`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform2D {
+    pub tx: f32,
+    pub ty: f32,
+    pub rotate_rad: f32,
+    pub sx: f32,
+    pub sy: f32,
+    pub origin_x_frac: f32,
+    pub origin_y_frac: f32,
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Transform2D {
+    /// The identity transform with a centred origin.
+    pub const IDENTITY: Self = Self {
+        tx: 0.0,
+        ty: 0.0,
+        rotate_rad: 0.0,
+        sx: 1.0,
+        sy: 1.0,
+        origin_x_frac: 0.5,
+        origin_y_frac: 0.5,
+    };
+
+    /// True when the transform moves no point (the origin is irrelevant).
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.tx == 0.0
+            && self.ty == 0.0
+            && self.rotate_rad == 0.0
+            && self.sx == 1.0
+            && self.sy == 1.0
+    }
+
+    /// The affine mapping of this transform for a node laid out at `rect`:
+    /// `T(origin) * T(tx, ty) * R(rotate) * S(sx, sy) * T(-origin)`.
+    #[must_use]
+    pub fn to_affine(&self, rect: Rect) -> Affine {
+        if self.is_identity() {
+            return Affine::IDENTITY;
+        }
+        let ox = rect.x0 + rect.width() * f64::from(self.origin_x_frac);
+        let oy = rect.y0 + rect.height() * f64::from(self.origin_y_frac);
+        Affine::translate((ox, oy))
+            * Affine::translate((f64::from(self.tx), f64::from(self.ty)))
+            * Affine::rotate(f64::from(self.rotate_rad))
+            * Affine::scale_non_uniform(f64::from(self.sx), f64::from(self.sy))
+            * Affine::translate((-ox, -oy))
+    }
+
+    /// Interpolate each decomposed component linearly (the origin snaps to
+    /// `other`).
+    #[must_use]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            tx: mix(self.tx, other.tx),
+            ty: mix(self.ty, other.ty),
+            rotate_rad: mix(self.rotate_rad, other.rotate_rad),
+            sx: mix(self.sx, other.sx),
+            sy: mix(self.sy, other.sy),
+            origin_x_frac: other.origin_x_frac,
+            origin_y_frac: other.origin_y_frac,
+        }
+    }
 }
 
 /// Four-sided edge widths in DIPs (`top, right, bottom, left`).

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Invalid, Live, Node, NodeId as AkNodeId, Rect as AkRect,
-    Role, SortDirection, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, Affine as AkAffine, Invalid, Live, Node, NodeId as AkNodeId,
+    Rect as AkRect, Role, SortDirection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 use host_scene::{
     A11yChecked, A11yLive, A11yRole, A11ySort, InputMode, NodeId, NodeKind, Scene, SceneEvent,
@@ -137,6 +137,11 @@ impl A11yTree {
             x1: f64::from(vw.max(0.0)),
             y1: f64::from(vh.max(0.0)),
         });
+        // Scene coordinates are DIPs; AccessKit expects physical pixels.
+        let dpi = f64::from(scene.scale());
+        if (dpi - 1.0).abs() > f64::EPSILON {
+            window_node.set_transform(AkAffine::scale(dpi));
+        }
 
         let mut active_text_edits = Vec::new();
         if let Some(root_id) = scene.root()
@@ -221,7 +226,8 @@ impl A11yTree {
         let Some((
             kind,
             children,
-            local_rect,
+            abs_rect,
+            local_affine,
             a11y,
             text_content,
             text_edit_props,
@@ -232,7 +238,8 @@ impl A11yTree {
             (
                 n.kind,
                 n.children.clone(),
-                n.local_rect,
+                n.abs_rect,
+                n.local_affine(),
                 n.a11y.clone(),
                 n.text_content.clone(),
                 n.text_edit_props.clone(),
@@ -253,12 +260,27 @@ impl A11yTree {
         );
         let mut ak_node = Node::new(role);
 
-        // AccessKit child bounds are in the parent's coordinate space.
+        // AccessKit bounds live in the space of the nearest transformed
+        // ancestor. Scene nodes report absolute DIP rects and add their own
+        // `transform`/`scale` as an AccessKit transform; text owners also
+        // move the origin to their top-left so text-run bounds stay local.
+        let has_runs = matches!(kind, NodeKind::Text | NodeKind::TextEdit);
+        let (transform, bounds) = if has_runs {
+            (
+                local_affine * kurbo::Affine::translate((abs_rect.x0, abs_rect.y0)),
+                kurbo::Rect::new(0.0, 0.0, abs_rect.width(), abs_rect.height()),
+            )
+        } else {
+            (local_affine, abs_rect)
+        };
+        if transform != kurbo::Affine::IDENTITY {
+            ak_node.set_transform(AkAffine::new(transform.as_coeffs()));
+        }
         ak_node.set_bounds(AkRect {
-            x0: local_rect.x0,
-            y0: local_rect.y0,
-            x1: local_rect.x1,
-            y1: local_rect.y1,
+            x0: bounds.x0,
+            y0: bounds.y0,
+            x1: bounds.x1,
+            y1: bounds.y1,
         });
 
         if let Some(name) = a11y.name.as_deref() {

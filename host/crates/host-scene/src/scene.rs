@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use kurbo::{BezPath, Point, Rect, RoundedRect, Shape};
+use kurbo::{Affine, BezPath, Point, Rect, RoundedRect, Shape};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Layout, LayoutContext,
     StyleProperty,
@@ -17,14 +17,15 @@ use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
     apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
     parse_elevation_border, parse_f32, parse_inset, parse_justify, parse_length_pct_auto,
-    parse_shadows, parse_shape_bars, parse_signed_edges, parse_transitions, resolve_font_stack,
+    parse_shadows, parse_shape_bars, parse_signed_edges, parse_transform, parse_transitions,
+    resolve_font_stack,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
     A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, InputMode, Key,
     LayoutDir, Modifiers, NodeId, NodeKind, PointerButton, SceneEvent, ScrollAxis, ShapeKind,
-    TextAlign, TextWrap,
+    TextAlign, TextWrap, Transform2D,
 };
 
 /// One retained node in a `Scene`.
@@ -65,6 +66,10 @@ pub struct SceneNode {
     /// Bumped whenever the node's placement changes (layout rect or
     /// transform) without changing its content.
     pub transform_rev: u64,
+    /// Combined transform of all ancestors (identity unless an ancestor has
+    /// a `transform` or `scale`), mapping this node's layout space to the
+    /// viewport in DIPs.
+    pub parent_affine: Affine,
 }
 
 impl SceneNode {
@@ -97,6 +102,7 @@ impl SceneNode {
             shape_path: None,
             content_rev: 0,
             transform_rev: 0,
+            parent_affine: Affine::IDENTITY,
         }
     }
 
@@ -196,35 +202,65 @@ impl SceneNode {
         self.input_props.focusable || self.kind == NodeKind::TextEdit
     }
 
-    /// Compute the visual damage bounds of this node (inflated for scale/stroke).
+    /// Effective decomposed transform (including an active transition).
+    #[must_use]
+    pub fn effective_transform(&self) -> Transform2D {
+        if let Some(AnimValue::Transform(t)) =
+            self.transitions.current_value(TransitionProp::Transform)
+        {
+            return t;
+        }
+        self.paint_props.transform
+    }
+
+    /// This node's own paint transform in viewport DIPs: its `transform`
+    /// followed by its legacy centre `scale`. Children inherit it.
+    #[must_use]
+    pub fn local_affine(&self) -> Affine {
+        let rect = self.abs_rect;
+        let transform = self.effective_transform().to_affine(rect);
+        let scale = self.effective_scale();
+        if (scale - 1.0).abs() > f32::EPSILON {
+            let cx = (rect.x0 + rect.x1) * 0.5;
+            let cy = (rect.y0 + rect.y1) * 0.5;
+            transform
+                * Affine::translate((cx, cy))
+                * Affine::scale(f64::from(scale))
+                * Affine::translate((-cx, -cy))
+        } else {
+            transform
+        }
+    }
+
+    /// The full transform from this node's layout space to the viewport.
+    #[must_use]
+    pub fn world_affine(&self) -> Affine {
+        self.parent_affine * self.local_affine()
+    }
+
+    /// Compute the visual damage bounds of this node in viewport DIPs
+    /// (inflated for stroke/border and shadows, through every transform).
     #[must_use]
     pub fn damage_bounds(&self) -> Rect {
-        let mut r = self.abs_rect;
-        let scale = self.effective_scale();
-        if scale > 1.0 {
-            let cx = (r.x0 + r.x1) * 0.5;
-            let cy = (r.y0 + r.y1) * 0.5;
-            let hw = r.width() * 0.5 * f64::from(scale);
-            let hh = r.height() * 0.5 * f64::from(scale);
-            r = Rect::new(cx - hw, cy - hh, cx + hw, cy + hh);
-        }
+        let r = self.abs_rect;
         let pad = f64::from(
             self.effective_border_width()
                 .max_side()
                 .max(self.shape_props.stroke_width),
         ) + 2.0;
         let mut bounds = r.inflate(pad, pad);
-        // Drop shadows paint outside the node; they scale with the node.
-        let shadow_scale = f64::from(scale.max(1.0));
+        // Drop shadows paint outside the node.
         for layer in &self.paint_props.shadows {
-            let extent = f64::from(layer.extent()) * shadow_scale + 2.0;
-            let shadow = r + kurbo::Vec2::new(
-                f64::from(layer.offset_x) * shadow_scale,
-                f64::from(layer.offset_y) * shadow_scale,
-            );
+            let extent = f64::from(layer.extent()) + 2.0;
+            let shadow = r + kurbo::Vec2::new(f64::from(layer.offset_x), f64::from(layer.offset_y));
             bounds = bounds.union(shadow.inflate(extent, extent));
         }
-        bounds
+        let affine = self.world_affine();
+        if affine == Affine::IDENTITY {
+            bounds
+        } else {
+            affine.transform_rect_bbox(bounds).inflate(1.0, 1.0)
+        }
     }
 }
 
@@ -651,12 +687,16 @@ impl Scene {
     /// transition, and `a11y-*` attributes from the shared wire contract.
     pub fn set_attr(&mut self, id: NodeId, key: &str, value: &str) {
         let now_ms = self.now_ms;
+        // A transform moves the whole subtree, so damage covers all of it.
+        let old_subtree_bounds =
+            matches!(key, "transform" | "scale").then(|| self.subtree_damage_bounds(id));
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
         };
         let old_bounds = node.damage_bounds();
         let mut layout_changed = false;
         let mut visual_changed = false;
+        let mut affine_changed = false;
         let mut input_policy_changed = false;
 
         if apply_a11y_attr(&mut node.a11y, key, value) {
@@ -925,8 +965,22 @@ impl Scene {
                             AnimValue::Scalar(sc),
                             now_ms,
                         );
-                        visual_changed = true;
+                        affine_changed = true;
                     }
+                }
+            }
+            "transform" => {
+                let transform = parse_transform(value).unwrap_or(Transform2D::IDENTITY);
+                if node.paint_props.transform != transform {
+                    let prev = node.effective_transform();
+                    node.paint_props.transform = transform;
+                    node.transitions.start_or_retarget(
+                        TransitionProp::Transform,
+                        AnimValue::Transform(prev),
+                        AnimValue::Transform(transform),
+                        now_ms,
+                    );
+                    affine_changed = true;
                 }
             }
             "clip" => {
@@ -1209,6 +1263,9 @@ impl Scene {
         if visual_changed {
             node.content_rev += 1;
         }
+        if affine_changed {
+            node.transform_rev += 1;
+        }
         let new_bounds = node.damage_bounds();
         if layout_changed {
             self.layout_dirty = true;
@@ -1217,8 +1274,55 @@ impl Scene {
             self.damage.mark_rect(old_bounds);
             self.damage.mark_rect(new_bounds);
         }
+        if affine_changed {
+            self.refresh_affines_below(id);
+            if let Some(old) = old_subtree_bounds {
+                self.damage.mark_rect(old);
+            }
+            let new = self.subtree_damage_bounds(id);
+            self.damage.mark_rect(new);
+        }
         if input_policy_changed {
             self.reconcile_input_state();
+        }
+    }
+
+    /// Union of the damage bounds of `id` and all of its descendants.
+    #[must_use]
+    pub fn subtree_damage_bounds(&self, id: NodeId) -> Rect {
+        let Some(node) = self.nodes.get(&id) else {
+            return Rect::ZERO;
+        };
+        let mut bounds = node.damage_bounds();
+        if node.kind != NodeKind::Text && node.kind != NodeKind::TextEdit {
+            for &child in &node.children {
+                let child_bounds = self.subtree_damage_bounds(child);
+                if child_bounds.area() > 0.0 {
+                    bounds = bounds.union(child_bounds);
+                }
+            }
+        }
+        bounds
+    }
+
+    /// Recompute `parent_affine` for every descendant of `id` from `id`'s
+    /// current world transform.
+    fn refresh_affines_below(&mut self, id: NodeId) {
+        let Some((world, children)) = self
+            .nodes
+            .get(&id)
+            .map(|n| (n.world_affine(), n.children.clone()))
+        else {
+            return;
+        };
+        for child in children {
+            if let Some(node) = self.nodes.get_mut(&child)
+                && node.parent_affine != world
+            {
+                node.parent_affine = world;
+                node.transform_rev += 1;
+            }
+            self.refresh_affines_below(child);
         }
     }
 
@@ -1333,7 +1437,7 @@ impl Scene {
             }
         }
 
-        self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0);
+        self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0, Affine::IDENTITY);
         self.refresh_text_caches(root_id);
         self.flush_pending_scroll_events();
     }
@@ -1413,6 +1517,7 @@ impl Scene {
         node_id: NodeId,
         origin_x: f64,
         origin_y: f64,
+        parent_affine: Affine,
     ) {
         let Some(&tid) = id_map.get(&node_id) else {
             return;
@@ -1434,16 +1539,17 @@ impl Scene {
             origin_y + local.y1,
         );
 
-        let (kind, children, scroll_x, scroll_y) = {
+        let (kind, children, scroll_x, scroll_y, world) = {
             let Some(node) = self.nodes.get_mut(&node_id) else {
                 return;
             };
             node.local_rect = local;
-            if node.abs_rect != abs {
+            if node.abs_rect != abs || node.parent_affine != parent_affine {
                 // A node moved or resized by layout repaints where it was
                 // and where it is now (damage-clipped rendering relies on it).
                 let old_bounds = node.damage_bounds();
                 node.abs_rect = abs;
+                node.parent_affine = parent_affine;
                 node.transform_rev += 1;
                 self.damage.mark_rect(old_bounds);
                 self.damage.mark_rect(node.damage_bounds());
@@ -1453,6 +1559,7 @@ impl Scene {
                 node.children.clone(),
                 node.scroll_x,
                 node.scroll_y,
+                node.world_affine(),
             )
         };
 
@@ -1486,11 +1593,11 @@ impl Scene {
             let child_ox = abs.x0 - f64::from(clamped_x);
             let child_oy = abs.y0 - f64::from(clamped_y);
             for cid in children {
-                self.apply_taffy_layout(taffy, id_map, cid, child_ox, child_oy);
+                self.apply_taffy_layout(taffy, id_map, cid, child_ox, child_oy, world);
             }
         } else {
             for cid in children {
-                self.apply_taffy_layout(taffy, id_map, cid, abs.x0, abs.y0);
+                self.apply_taffy_layout(taffy, id_map, cid, abs.x0, abs.y0, world);
             }
         }
     }
@@ -1628,6 +1735,7 @@ impl Scene {
         let children = node.children.clone();
         for cid in children {
             self.offset_subtree_rects(cid, -f64::from(dx), -f64::from(dy));
+            self.refresh_affines_below(cid);
         }
         self.damage.mark_rect(bounds);
         self.push_scroll_event(scroll_node);
@@ -1675,7 +1783,7 @@ impl Scene {
 
     fn hit_test_node(&self, node_id: NodeId, pt: Point) -> Option<NodeId> {
         let node = self.nodes.get(&node_id)?;
-        let local_pt = unscale_point(pt, node.abs_rect, node.effective_scale());
+        let local_pt = untransform_point(pt, node.local_affine())?;
         let inside_box = point_in_node_bounds(node, local_pt);
         let clips = node.paint_props.clip || node.kind == NodeKind::Scroll;
         if clips && !inside_box {
@@ -2426,6 +2534,20 @@ impl Scene {
         let mut any_active = false;
         let mut damaged_rects = Vec::new();
         let mut refresh_text_ids = Vec::new();
+        // Animated transforms move whole subtrees: damage before and after.
+        let affine_ids: Vec<NodeId> =
+            self.nodes
+                .values()
+                .filter(|n| {
+                    n.transitions.active.iter().any(|a| {
+                        matches!(a.prop, TransitionProp::Transform | TransitionProp::Scale)
+                    })
+                })
+                .map(|n| n.id)
+                .collect();
+        for &id in &affine_ids {
+            damaged_rects.push(self.subtree_damage_bounds(id));
+        }
 
         for node in self.nodes.values_mut() {
             if !node.transitions.has_active() {
@@ -2450,6 +2572,13 @@ impl Scene {
             }
         }
 
+        for &id in &affine_ids {
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.transform_rev += 1;
+            }
+            self.refresh_affines_below(id);
+            damaged_rects.push(self.subtree_damage_bounds(id));
+        }
         for r in damaged_rects {
             self.damage.mark_rect(r);
         }
@@ -2602,15 +2731,21 @@ impl Scene {
         let Some(node) = self.nodes.get(&node_id) else {
             return (0.0, 0.0);
         };
+        // Fractions are in the node's own (untransformed) layout box.
+        let local = untransform_point(
+            Point::new(f64::from(x_dip), f64::from(y_dip)),
+            node.world_affine(),
+        )
+        .unwrap_or(Point::new(f64::from(x_dip), f64::from(y_dip)));
         let w = node.abs_rect.width() as f32;
         let h = node.abs_rect.height() as f32;
         let xf = if w > 0.0 {
-            ((x_dip - node.abs_rect.x0 as f32) / w).clamp(0.0, 1.0)
+            ((local.x as f32 - node.abs_rect.x0 as f32) / w).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let yf = if h > 0.0 {
-            ((y_dip - node.abs_rect.y0 as f32) / h).clamp(0.0, 1.0)
+            ((local.y as f32 - node.abs_rect.y0 as f32) / h).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -2722,14 +2857,17 @@ fn parse_shape_path(value: &str) -> Option<BezPath> {
     BezPath::from_svg(value).ok()
 }
 
-fn unscale_point(pt: Point, rect: Rect, scale: f32) -> Point {
-    if (scale - 1.0).abs() <= f32::EPSILON {
-        return pt;
+/// Map a point through the inverse of `affine`; `None` when the transform is
+/// degenerate (zero scale collapses the node, so nothing can hit it).
+fn untransform_point(pt: Point, affine: Affine) -> Option<Point> {
+    if affine == Affine::IDENTITY {
+        return Some(pt);
     }
-    let cx = (rect.x0 + rect.x1) * 0.5;
-    let cy = (rect.y0 + rect.y1) * 0.5;
-    let inv = 1.0 / f64::from(scale.max(0.001));
-    Point::new(cx + (pt.x - cx) * inv, cy + (pt.y - cy) * inv)
+    let det = affine.determinant();
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    Some(affine.inverse() * pt)
 }
 
 fn point_in_node_bounds(node: &SceneNode, pt: Point) -> bool {

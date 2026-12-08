@@ -945,3 +945,40 @@ fn tab_combo_listbox_and_toolbar_roles_and_selected_state() {
         Role::Toolbar
     );
 }
+
+#[test]
+fn bounds_are_absolute_and_transforms_reach_accesskit() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "400"), ("layout-h", "200")]);
+    scene.set_attr(root, "layout-pad", "10");
+    let inner = add_node(&mut scene, 2, &[("layout-pad", "5")]);
+    let leaf = add_node(&mut scene, 3, &[("layout-w", "10"), ("layout-h", "10")]);
+    scene.set_children(root, &[inner]);
+    scene.set_children(inner, &[leaf]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 200.0, 1.5);
+    let mut tree = A11yTree::new();
+    let _initial = tree.build_initial_update(&mut scene, "Test Window");
+
+    // DIPs scale to physical pixels at the window root only.
+    let window = tree.emitted_node(WINDOW_NODE_ID).expect("window");
+    assert_eq!(window.transform().map(|t| t.as_coeffs()[0]), Some(1.5));
+    // Nested nodes report rects relative to the window, not their parent.
+    let leaf_bounds = ak_node(&tree, leaf).bounds().expect("bounds");
+    assert_eq!((leaf_bounds.x0, leaf_bounds.y0), (15.0, 15.0));
+    assert!(ak_node(&tree, leaf).transform().is_none());
+
+    scene.set_attr(inner, "transform", "translate(30,0)");
+    let diff = tree
+        .diff(&mut scene, "Test Window")
+        .expect("transform diff");
+    let inner_node = diff
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == scene_to_a11y_id(inner))
+        .map(|(_, node)| node)
+        .expect("inner re-emitted");
+    let coeffs = inner_node.transform().expect("transform").as_coeffs();
+    assert_eq!(coeffs[4], 30.0);
+    assert_eq!(coeffs[5], 0.0);
+}

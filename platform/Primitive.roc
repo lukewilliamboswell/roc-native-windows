@@ -76,6 +76,20 @@ Primitive := [].{
 		is_eq : _
 	}
 
+	## Post-layout 2D transform (`transform`): translate, rotate (degrees)
+	## and scale about an origin given in percent of the node's layout box.
+	Transform2D := {
+		tx : F32 ?? 0.0,
+		ty : F32 ?? 0.0,
+		rotate_deg : F32 ?? 0.0,
+		sx : F32 ?? 1.0,
+		sy : F32 ?? 1.0,
+		origin_x_pct : F32 ?? 50.0,
+		origin_y_pct : F32 ?? 50.0,
+	}.{
+		is_eq : _
+	}
+
 	## Visual paint properties for `prim-box` and `prim-shape`.
 	Paint := {
 		fill : [NoFill, Color(Rgba)] ?? NoFill,
@@ -87,6 +101,7 @@ Primitive := [].{
 		clip : Bool ?? Bool.False,
 		cursor : Cursor ?? Default,
 		transitions : List(Transition) ?? [],
+		transform : Transform2D ?? Transform2D.{ tx: 0.0, ty: 0.0, rotate_deg: 0.0, sx: 1.0, sy: 1.0, origin_x_pct: 50.0, origin_y_pct: 50.0 },
 	}.{
 		is_eq : _
 	}
@@ -134,6 +149,7 @@ Primitive := [].{
 		scale : F32 ?? 1.0,
 		cursor : Cursor ?? Default,
 		transitions : List(Transition) ?? [],
+		transform : Transform2D ?? Transform2D.{ tx: 0.0, ty: 0.0, rotate_deg: 0.0, sx: 1.0, sy: 1.0, origin_x_pct: 50.0, origin_y_pct: 50.0 },
 	}.{
 		is_eq : _
 	}
@@ -529,6 +545,13 @@ Primitive := [].{
 		NsResize => "ns-resize"
 	}
 
+	## True when the transform moves no point (the origin is then irrelevant).
+	is_identity_transform : Transform2D -> Bool
+	is_identity_transform = |t| t.tx == 0.0 and t.ty == 0.0 and t.rotate_deg == 0.0 and t.sx == 1.0 and t.sy == 1.0
+
+	encode_transform : Transform2D -> Str
+	encode_transform = |t| "translate(${t.tx.to_str()},${t.ty.to_str()}) rotate(${t.rotate_deg.to_str()}) scale(${t.sx.to_str()},${t.sy.to_str()}) origin(${t.origin_x_pct.to_str()}%,${t.origin_y_pct.to_str()}%)"
+
 	encode_ease : Ease -> Str
 	encode_ease = |ease| match ease {
 		Linear => "linear"
@@ -782,6 +805,9 @@ has_border_width = |bw| match bw {
 optional_str : Str -> [Absent, Present(Str)]
 optional_str = |s| if (s.is_empty()) Absent else Present(s)
 
+optional_transform : Primitive.Transform2D -> [Absent, Present(Str)]
+optional_transform = |t| if (Primitive.is_identity_transform(t)) Absent else Present(Primitive.encode_transform(t))
+
 optional_dim : Primitive.Dim -> [Absent, Present(Str)]
 optional_dim = |d| match d {
 	Auto => Absent
@@ -840,6 +866,7 @@ paint_attrs = |sig| [
 	Engine.attr_presence("clip", sig.map(|p| if (p.clip) Present("true") else Absent)),
 	Engine.attr_presence("cursor", sig.map(|p| if (p.cursor != Default) Present(Primitive.encode_cursor(p.cursor)) else Absent)),
 	Engine.attr_presence("transition", sig.map(|p| if (p.transitions.is_empty()) Absent else Present(Primitive.encode_transitions(p.transitions)))),
+	Engine.attr_presence("transform", sig.map(|p| optional_transform(p.transform))),
 ]
 
 text_paint_attrs : Signal(ctx, Primitive.TextPaint) -> List(Attr(ctx))
@@ -905,6 +932,7 @@ shape_paint_attrs = |sig| [
 	Engine.attr_presence("scale", sig.map(|s| if (s.scale != 1.0) Present(s.scale.to_str()) else Absent)),
 	Engine.attr_presence("cursor", sig.map(|s| if (s.cursor != Default) Present(Primitive.encode_cursor(s.cursor)) else Absent)),
 	Engine.attr_presence("transition", sig.map(|s| if (s.transitions.is_empty()) Absent else Present(Primitive.encode_transitions(s.transitions)))),
+	Engine.attr_presence("transform", sig.map(|s| optional_transform(s.transform))),
 ]
 
 a11y_attrs : Signal(ctx, Primitive.A11y) -> List(Attr(ctx))
@@ -1151,6 +1179,17 @@ expect {
 		and actions == "click,focus,set-value,increment,decrement"
 		and axes == ["y", "x", "both"]
 		and captures == ["none", "on-press"]
+}
+
+## Transforms encode every component in host `parse_transform` syntax and identity is omitted.
+expect {
+	rotated = Primitive.Transform2D.{ rotate_deg: 90.0 }
+	moved = Primitive.Transform2D.{ tx: 4.0, ty: -2.5, sx: 2.0, sy: 3.0, origin_x_pct: 0.0, origin_y_pct: 100.0 }
+	Primitive.encode_transform(rotated) == "translate(0,0) rotate(90) scale(1,1) origin(50%,50%)"
+		and Primitive.encode_transform(moved) == "translate(4,-2.5) rotate(0) scale(2,3) origin(0%,100%)"
+		and Primitive.is_identity_transform(Primitive.Transform2D.{})
+		and Primitive.is_identity_transform(Primitive.Transform2D.{ origin_x_pct: 0.0 })
+		and !Primitive.is_identity_transform(rotated)
 }
 
 ## Pointer event decoder parses fractional/DIP coordinates and button index and rejects malformed payloads.

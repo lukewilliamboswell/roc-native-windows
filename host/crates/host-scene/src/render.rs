@@ -141,11 +141,11 @@ fn paint_subtree(
     node_id: NodeId,
     parent_transform: Affine,
 ) {
-    let Some((opacity, scale, rect, radius, clip, kind, children)) =
+    let Some((opacity, local_affine, rect, radius, clip, kind, children)) =
         scene.nodes.get(&node_id).map(|n| {
             (
                 n.effective_opacity(),
-                n.effective_scale(),
+                n.local_affine(),
                 n.abs_rect,
                 n.effective_radius(),
                 n.paint_props.clip || n.kind == NodeKind::Scroll || n.kind == NodeKind::TextEdit,
@@ -161,16 +161,8 @@ fn paint_subtree(
         return;
     }
 
-    let node_transform = if (scale - 1.0).abs() > f32::EPSILON {
-        let cx = (rect.x0 + rect.x1) * 0.5;
-        let cy = (rect.y0 + rect.y1) * 0.5;
-        parent_transform
-            * Affine::translate((cx, cy))
-            * Affine::scale(f64::from(scale))
-            * Affine::translate((-cx, -cy))
-    } else {
-        parent_transform
-    };
+    // `transform` then centre `scale`, both applied after layout.
+    let node_transform = parent_transform * local_affine;
 
     let pushed_opacity = opacity < 1.0;
     if pushed_opacity {

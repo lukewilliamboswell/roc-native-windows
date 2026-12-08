@@ -11,7 +11,7 @@ use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
     A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, CursorKind,
     EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, InputMode,
-    LayoutDir, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap,
+    LayoutDir, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap, Transform2D,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -180,6 +180,8 @@ pub struct PaintProps {
     /// Drop-shadow layers painted behind the node, bottom-most first
     /// (`paint-shadow`).
     pub shadows: Vec<ShadowLayer>,
+    /// Post-layout node transform (`transform`).
+    pub transform: Transform2D,
 }
 
 impl Default for PaintProps {
@@ -195,6 +197,7 @@ impl Default for PaintProps {
             cursor: CursorKind::Default,
             elevation_border: None,
             shadows: Vec::new(),
+            transform: Transform2D::IDENTITY,
         }
     }
 }
@@ -700,6 +703,54 @@ pub fn parse_shadows(value: &str) -> Vec<ShadowLayer> {
         }
     }
     layers
+}
+
+/// Parse a `transform` attribute: space-separated `translate(tx,ty)`,
+/// `rotate(deg)`, `scale(s)` or `scale(sx,sy)` and `origin(ox%,oy%)`
+/// functions in any order. Empty text is the identity; any malformed
+/// function or non-finite number rejects the whole value.
+#[must_use]
+pub fn parse_transform(value: &str) -> Option<Transform2D> {
+    let mut transform = Transform2D::IDENTITY;
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let close = rest.find(')')?;
+        if close < open {
+            return None;
+        }
+        let name = rest[..open].trim();
+        let args: Vec<f32> = rest[open + 1..close]
+            .split(',')
+            .map(|arg| {
+                let arg = arg.trim();
+                let arg = arg.strip_suffix('%').unwrap_or(arg);
+                arg.parse::<f32>().ok().filter(|v| v.is_finite())
+            })
+            .collect::<Option<Vec<f32>>>()?;
+        match (name, args.as_slice()) {
+            ("translate", [x, y]) => {
+                transform.tx = *x;
+                transform.ty = *y;
+            }
+            ("rotate", [deg]) => transform.rotate_rad = deg.to_radians(),
+            ("scale", [s]) => {
+                transform.sx = *s;
+                transform.sy = *s;
+            }
+            ("scale", [sx, sy]) => {
+                transform.sx = *sx;
+                transform.sy = *sy;
+            }
+            ("origin", [ox, oy]) => {
+                transform.origin_x_frac = ox / 100.0;
+                transform.origin_y_frac = oy / 100.0;
+            }
+            _ => return None,
+        }
+        rest = rest[close + 1..].trim_start();
+    }
+    Some(transform)
 }
 
 /// Parse a non-negative integer attribute (`a11y-row-index`, `a11y-level`, ...).

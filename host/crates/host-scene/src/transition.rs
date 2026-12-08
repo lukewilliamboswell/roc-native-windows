@@ -2,7 +2,7 @@
 
 use peniko::Color;
 
-use crate::types::EdgeWidths;
+use crate::types::{EdgeWidths, Transform2D};
 
 /// Animatable properties supported by the `transition` wire attribute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -14,6 +14,8 @@ pub enum TransitionProp {
     Scale,
     Radius,
     BorderWidth,
+    /// The decomposed node `transform` (translate, rotate, scale).
+    Transform,
 }
 
 impl TransitionProp {
@@ -28,6 +30,7 @@ impl TransitionProp {
             "scale" => Some(Self::Scale),
             "radius" => Some(Self::Radius),
             "border-width" => Some(Self::BorderWidth),
+            "transform" => Some(Self::Transform),
             _ => None,
         }
     }
@@ -120,6 +123,7 @@ pub enum AnimValue {
     Color(Color),
     Scalar(f32),
     Edges(EdgeWidths),
+    Transform(Transform2D),
 }
 
 impl AnimValue {
@@ -130,6 +134,7 @@ impl AnimValue {
             (Self::Color(a), Self::Color(b)) => Self::Color(lerp_color(a, b, t)),
             (Self::Scalar(a), Self::Scalar(b)) => Self::Scalar(a + (b - a) * t),
             (Self::Edges(a), Self::Edges(b)) => Self::Edges(a.lerp(b, t)),
+            (Self::Transform(a), Self::Transform(b)) => Self::Transform(a.lerp(b, t)),
             (_, dst) => dst,
         }
     }
