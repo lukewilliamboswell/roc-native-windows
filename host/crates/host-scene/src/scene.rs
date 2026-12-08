@@ -250,6 +250,9 @@ pub struct Scene {
     scale: f32,
     now_ms: u64,
     damage: DamageTracker,
+    /// Scroll nodes whose offset `scroll_to` set while layout was stale; their
+    /// `SceneEvent::Scroll` is emitted once the next `layout` clamps them.
+    pending_scroll_events: Vec<NodeId>,
 }
 
 impl Default for Scene {
@@ -290,6 +293,7 @@ impl Scene {
             scale: 1.0,
             now_ms: 0,
             damage: DamageTracker::default(),
+            pending_scroll_events: Vec::new(),
         }
     }
 
@@ -1300,6 +1304,7 @@ impl Scene {
 
         self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0);
         self.refresh_text_caches(root_id);
+        self.flush_pending_scroll_events();
     }
 
     fn build_taffy_subtree(
@@ -1512,6 +1517,105 @@ impl Scene {
         for cid in children {
             self.refresh_text_caches(cid);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Programmatic Scrolling (virtualized lists, trees, and grids)
+    // -------------------------------------------------------------------------
+
+    /// Current vertical viewport of a `prim-scroll` node as
+    /// `(scroll_y, viewport_height)` in DIPs, or `None` if `scroll_node` is not
+    /// a scroll container in this scene.
+    #[must_use]
+    pub fn visible_scroll_range(&self, scroll_node: NodeId) -> Option<(f32, f32)> {
+        let node = self.nodes.get(&scroll_node)?;
+        (node.kind == NodeKind::Scroll).then(|| (node.scroll_y, node.abs_rect.height() as f32))
+    }
+
+    /// Scroll a `prim-scroll` node to offset `(x, y)` DIPs, clamped to
+    /// `0..=content - viewport` along each axis its `scroll-axis` allows (the
+    /// other axis keeps its offset). Emits `SceneEvent::Scroll` when the offset
+    /// changes. Called before the next `layout`, the request is clamped and
+    /// reported once that layout has measured the content.
+    pub fn scroll_to(&mut self, scroll_node: NodeId, x: f32, y: f32) {
+        let layout_stale = self.layout_dirty;
+        let Some(node) = self.nodes.get_mut(&scroll_node) else {
+            return;
+        };
+        if node.kind != NodeKind::Scroll || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let (allow_x, allow_y) = match node.scroll_props.axis {
+            ScrollAxis::Y => (false, true),
+            ScrollAxis::X => (true, false),
+            ScrollAxis::Both => (true, true),
+        };
+        let (max_x, max_y) = if layout_stale {
+            (f32::INFINITY, f32::INFINITY)
+        } else {
+            (
+                (node.content_w - node.abs_rect.width() as f32).max(0.0),
+                (node.content_h - node.abs_rect.height() as f32).max(0.0),
+            )
+        };
+        let next_x = if allow_x {
+            x.clamp(0.0, max_x)
+        } else {
+            node.scroll_x
+        };
+        let next_y = if allow_y {
+            y.clamp(0.0, max_y)
+        } else {
+            node.scroll_y
+        };
+        if (next_x - node.scroll_x).abs() <= f32::EPSILON
+            && (next_y - node.scroll_y).abs() <= f32::EPSILON
+        {
+            return;
+        }
+        let dx = next_x - node.scroll_x;
+        let dy = next_y - node.scroll_y;
+        node.scroll_x = next_x;
+        node.scroll_y = next_y;
+        if layout_stale {
+            // `layout` clamps the offset and positions the children.
+            if !self.pending_scroll_events.contains(&scroll_node) {
+                self.pending_scroll_events.push(scroll_node);
+            }
+            self.damage.mark_full();
+            return;
+        }
+        let bounds = node.damage_bounds();
+        let children = node.children.clone();
+        for cid in children {
+            self.offset_subtree_rects(cid, -f64::from(dx), -f64::from(dy));
+        }
+        self.damage.mark_rect(bounds);
+        self.push_scroll_event(scroll_node);
+    }
+
+    fn flush_pending_scroll_events(&mut self) {
+        for id in std::mem::take(&mut self.pending_scroll_events) {
+            self.push_scroll_event(id);
+        }
+    }
+
+    fn push_scroll_event(&mut self, scroll_node: NodeId) {
+        let Some(node) = self.nodes.get(&scroll_node) else {
+            return;
+        };
+        if node.kind != NodeKind::Scroll {
+            return;
+        }
+        self.events.push(SceneEvent::Scroll {
+            node: scroll_node,
+            x: node.scroll_x,
+            y: node.scroll_y,
+            view_w: node.abs_rect.width() as f32,
+            view_h: node.abs_rect.height() as f32,
+            content_w: node.content_w,
+            content_h: node.content_h,
+        });
     }
 
     // -------------------------------------------------------------------------

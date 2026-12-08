@@ -334,6 +334,78 @@ fn layout_stack_below_flips_row_to_column_when_narrow() {
 }
 
 #[test]
+fn visible_scroll_range_and_scroll_to_clamp() {
+    let mut scene = Scene::new();
+    let scroll = NodeId(1);
+    scene.create_node(scroll, NodeKind::Scroll);
+    scene.set_attr(scroll, "layout-w", "200");
+    scene.set_attr(scroll, "layout-h", "100");
+    scene.set_attr(scroll, "scroll-axis", "y");
+    let tall = make_box(&mut scene, 2, "200", "350");
+    scene.set_children(scroll, &[tall]);
+    scene.set_root(Some(scroll));
+
+    // Requested before the first layout: clamped and reported once measured.
+    scene.scroll_to(scroll, 0.0, 1000.0);
+    assert!(scene.drain_events().is_empty());
+    scene.layout(200.0, 100.0, 1.0);
+    assert_eq!(scene.visible_scroll_range(scroll), Some((250.0, 100.0)));
+    assert_eq!(scene.node(tall).unwrap().abs_rect.y0, -250.0);
+    let scroll_ys = |events: Vec<SceneEvent>| -> Vec<f32> {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                SceneEvent::Scroll { node, y, .. } if node == scroll => Some(y),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(scroll_ys(scene.drain_events()), vec![250.0]);
+
+    // In range: applied directly, children follow, hit-testing tracks them.
+    scene.scroll_to(scroll, 0.0, 120.0);
+    assert_eq!(scene.visible_scroll_range(scroll), Some((120.0, 100.0)));
+    assert_eq!(scene.node(tall).unwrap().abs_rect.y0, -120.0);
+    assert_eq!(scroll_ys(scene.drain_events()), vec![120.0]);
+
+    // Clamped at both ends; the disallowed x axis is left alone.
+    scene.scroll_to(scroll, 50.0, -40.0);
+    assert_eq!(scene.visible_scroll_range(scroll), Some((0.0, 100.0)));
+    assert_eq!(scene.node(scroll).unwrap().scroll_x, 0.0);
+    assert_eq!(scroll_ys(scene.drain_events()), vec![0.0]);
+    scene.scroll_to(scroll, 0.0, 9999.0);
+    assert_eq!(scene.visible_scroll_range(scroll), Some((250.0, 100.0)));
+    assert_eq!(scroll_ys(scene.drain_events()), vec![250.0]);
+
+    // No change, non-finite, and non-scroll targets emit nothing.
+    scene.scroll_to(scroll, 0.0, 400.0);
+    scene.scroll_to(scroll, 0.0, f32::NAN);
+    scene.scroll_to(tall, 0.0, 10.0);
+    assert!(scene.drain_events().is_empty());
+    assert_eq!(scene.visible_scroll_range(tall), None);
+    assert_eq!(scene.visible_scroll_range(NodeId(99)), None);
+}
+
+#[test]
+fn resize_cursors_parse_from_wire_names() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "100", "100");
+    scene.set_attr(root, "layout-dir", "row");
+    let ew = make_box(&mut scene, 2, "50", "100");
+    scene.set_attr(ew, "cursor", "ew-resize");
+    let ns = make_box(&mut scene, 3, "50", "100");
+    scene.set_attr(ns, "cursor", "ns-resize");
+    scene.set_children(root, &[ew, ns]);
+    scene.set_root(Some(root));
+    scene.layout(100.0, 100.0, 1.0);
+
+    scene.pointer_move(25.0, 50.0, PointerButton::None);
+    assert_eq!(scene.cursor(), CursorKind::EwResize);
+    scene.pointer_move(75.0, 50.0, PointerButton::None);
+    assert_eq!(scene.cursor(), CursorKind::NsResize);
+}
+
+#[test]
 fn elevation_border_wire_values_parse() {
     let control = parse_elevation_border("control-light").unwrap();
     assert_eq!(
