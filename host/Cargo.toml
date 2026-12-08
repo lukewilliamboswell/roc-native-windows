@@ -19,8 +19,8 @@ proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 loom = "=0.7.3"
 kurbo = "=0.13.1"
 peniko = "=0.6.1"
-taffy = "=0.16.1"
-vello_cpu = "=0.4.0"
+taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
+vello_cpu = { version = "=0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 parley = { version = "=0.13.0", default-features = false, features = ["std"] }
 accesskit = "=0.25.2"
 
@@ -107,6 +107,9 @@ proptest = { workspace = true }
 host-scheduler = { path = "crates/host-scheduler", features = ["test-support"] }
 
 [profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
 panic = "abort"
 
 [profile.release.package.vello_cpu]

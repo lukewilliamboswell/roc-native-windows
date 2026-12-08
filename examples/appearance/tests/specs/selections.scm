@@ -19,12 +19,13 @@
     (set-slider (slider "Accent hue") 120)
     ; A hue tick recolours only the accent controls: nothing moves, the
     ; frame is not redrawn and only the changed caption colour reaches
-    ; DWM. A new palette restyles every control, but only the slider is
-    ; synced, nothing is laid out and the window plan is reused (before:
+    ; DWM. A new palette restyles every control, while only the slider and
+    ; the pure-Roc progress bar (via `roc-system-facts`) are synced,
+    ; nothing is laid out and the window plan is reused (before:
     ; sync-visit=90 layout-visit=65 arrange=1 plan-visit=105 dwm-set=2).
     (expect-work
       (measure-text = 0)
-      (sync-visit <= 1)
+      (sync-visit <= 2)
       (style-visit <= 127)
       (layout-visit = 0)
       (arrange = 0)

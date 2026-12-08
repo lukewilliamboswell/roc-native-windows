@@ -556,7 +556,7 @@ stage! = |target| {
 	scratch = "build/link-inputs/${target.roc}"
 	mkdir!(dir)?
 	mkdir!(scratch)?
-	step!("cargo", ["build", "--manifest-path", "host/Cargo.toml", "--release", "--locked", "--target", target.rust])?
+	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust])?
 	copy!("host/target/${target.rust}/release/libroc_native_windows.a", "${dir}/libhost.a")?
 	resource = command("zig", ["rc", "windows.rc", "../../${dir}/windows.res"]).cwd(Path.utf8("host/windows"))
 	# The resource compiler resolves the manifest relative to the source's directory.
