@@ -1,6 +1,6 @@
 # Formal Models (`models/`)
 
-This directory holds [Quint](https://quint-lang.org/) (0.35.0) state-machine models for the Windows host's control planes (`host/src/`).
+This directory holds [Quint](https://quint-lang.org/) (0.35.0) state-machine models for the Windows host's control planes: the pure crates under `host/crates/` and the code that stays in the host crate (`host/src/`).
 
 ## Role alongside `host/src/oracle/`
 
@@ -11,7 +11,7 @@ This directory holds [Quint](https://quint-lang.org/) (0.35.0) state-machine mod
 
 - One model per host subsystem: `models/<subsystem>.qnt`, with a matching module name `<subsystem>`.
 - **One model, one crate.** A model of code extracted into a workspace crate (`host/crates/`) names that one crate, not a list of files, and its actions share names with the crate's public transitions. A model of code that stays in the host crate names its files.
-- Anchor state variables and actions with doc comments naming the corresponding Rust symbols in `host/src/`.
+- Anchor state variables and actions with doc comments naming the corresponding Rust symbols in the crate or in `host/src/`.
 - Structure every model into six sections:
   1. **Types & Constants**: small bounded domains so simulation and bounded verification reach deep corner cases quickly.
   2. **State Variables (`var`)**: projections of host struct fields plus minimal ghost observers.
@@ -19,6 +19,21 @@ This directory holds [Quint](https://quint-lang.org/) (0.35.0) state-machine mod
   4. **Actions (`action`)**: `init`, parameterized transitions, and a top-level `step` grouped by subsystem (`any { uiStep, workerStep, ... }`) so rare interleavings are sampled evenly.
   5. **Safety Invariants (`val inv...` + `val allInvariants`)**: individual named invariants combined into `allInvariants`.
   6. **Witness Tests (`run ...Test = ...`)**: deterministic scenarios named with the `Test` suffix for automatic discovery by `quint test`.
+
+## Models and crates
+
+Each model of a pure crate is checked three ways: the model checks the design, a property test in the crate drives the Rust code with the model's action names and asserts its invariants (in `cargo test --workspace`), and `loom` checks the lock-free protocols (in `blueprint run check`). The architecture guide's "Host structure" chapter (`docs/architecture.adoc`) has the same table.
+
+| Model | Crate | Property test | `loom` |
+|---|---|---|---|
+| `http_policy.qnt` | `host-policy` (`http.rs`) | `host-policy/tests/http_policy_model.rs` | none |
+| `tcp_policy.qnt` | `host-policy` (`tcp.rs`) | `host-policy/tests/tcp_policy_model.rs` | none |
+| `worker_scheduler.qnt` | `host-scheduler` (`scheduler.rs`) | `host-scheduler/src/wait_model.rs` | none |
+| `stream_delivery.qnt` | `host-scheduler` (`stream.rs`) | `host-scheduler/src/stream_model.rs` | none |
+| `host_reactor.qnt` | `host-reactor` | `host-reactor/tests/latch_model.rs` | `loom_tests` in `latch.rs` and `ops.rs` |
+| `host_handles.qnt` | `host-handles` | `host-handles/tests/model.rs` | `host-handles/tests/loom.rs` |
+
+`host-net`, `host-cmd` and `host-spec-io` have no model; they have property tests only. Every other model describes code that stays in the host crate and names its files in the inventory below. `worker_preempt.qnt` covers `preempt.rs`, which is not extracted.
 
 ## Running Quint Locally
 
