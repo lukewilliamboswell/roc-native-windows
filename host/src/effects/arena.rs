@@ -1137,6 +1137,12 @@ impl Arena {
         self.credit_remaining
     }
 
+    /// Give up the unspent credit, so the scheduler can lower `charged` by
+    /// it: a job entering a wait holds only what it has used (W2).
+    pub(crate) fn take_credit(&mut self) -> usize {
+        std::mem::take(&mut self.credit_remaining)
+    }
+
     /// Take any bytes decommitted inline (e.g. during large-block shrinks) so
     /// the scheduler can lower `charged` under lock.
     #[inline]

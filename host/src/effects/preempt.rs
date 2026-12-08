@@ -2522,12 +2522,13 @@ pub(crate) fn wait_park(seq: u32) -> WakeCause {
         let run = &mut *ptr;
         let pending = run.arena.take_pending_decommitted();
         let freed = run.arena.purge_free_pages();
+        // Unspent credit was charged but never used: give it back too.
+        let unspent = run.arena.take_credit() + std::mem::take(&mut run.pre_reserved_credit);
         let gate = Arc::clone(&run.gate);
-        if pending + freed > 0 {
-            gate.note_decommit(run.job_id, pending + freed);
+        if pending + freed + unspent > 0 {
+            gate.note_decommit(run.job_id, pending + freed + unspent);
         }
         drop(gate);
-        run.pre_reserved_credit = 0;
     }
     yield_to_scheduler(YieldReason::Wait { seq });
     // SAFETY: resumed on the job fiber with `ptr` still ours.
