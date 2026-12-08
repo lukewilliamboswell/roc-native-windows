@@ -28,9 +28,10 @@
 //! simulated and, having no fixture, answers 160. Real time is not
 //! recorded as `wait` (`host_spec_io::record`).
 //!
-//! T2 also passes endpoint names through the TCP policy's canonical form
-//! (case, trailing dot) when it binds a fixture and when it connects, so
-//! the two agree; until then names are kept as the spec writes them.
+//! Endpoint names pass through the TCP policy's canonical form
+//! (`host_policy::tcp::Host`: case, a trailing dot, IPv6 brackets) when a
+//! fixture is bound, as the admitted endpoint does at a connect, so the two
+//! agree.
 
 use crate::Result;
 use host_spec_io::fixture::{
@@ -141,6 +142,13 @@ pub(crate) fn recording_requested() -> bool {
     std::env::var("ROC_WINDOWS_SPEC_RECORD_FIXTURES").is_ok_and(|value| value == "1")
 }
 
+/// A host as a fixture or an admitted endpoint names it: the TCP policy's
+/// canonical form, or the text as written when it is not a host (no grant
+/// admits such a name, so its fixture is never asked).
+pub(crate) fn canonical_host(host: &str) -> String {
+    host_policy::tcp::Host::parse(host).map_or_else(|| host.to_owned(), |h| h.text())
+}
+
 impl SpecIo {
     /// A spec's simulation, recording its process fixtures if `record`.
     pub(crate) fn new(record: bool) -> Self {
@@ -217,7 +225,7 @@ impl SpecIo {
                 let fixture =
                     TcpFixture::parse(&read(path)?).map_err(|e| format!("{path}: {e}"))?;
                 self.network
-                    .script(host, port, path, fixture)
+                    .script(&canonical_host(host), port, path, fixture)
                     .map_err(|_| format!("{host}:{port} already has a fixture"))?;
                 self.scripted_tcp = true;
             }
@@ -345,6 +353,26 @@ pub(crate) fn job_simulation() -> JobSimulation {
     *job_simulation_lock()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A spec's simulation that host tests on this thread stand in for.
+    /// Tests install no process-wide spec.
+    static TEST_SPEC: std::cell::RefCell<Option<Arc<Mutex<SpecIo>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Stand in for a spec's simulation on this thread: [`with`] runs on `io`.
+#[cfg(test)]
+pub(crate) fn stand_in_for_test(io: Option<Arc<Mutex<SpecIo>>>) {
+    TEST_SPEC.with(|spec| *spec.borrow_mut() = io);
+}
+
+/// Whether a test stands in for a spec on this thread.
+#[cfg(test)]
+pub(crate) fn standing_in_for_test() -> bool {
+    TEST_SPEC.with(|spec| spec.borrow().is_some())
+}
+
 static FAILURE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Held by host tests that fail the spec and read the failure back, so
@@ -383,9 +411,12 @@ pub(crate) fn install(io: SpecIo) -> Result<()> {
 }
 
 /// Runs `f` on the spec's simulation, if this process runs a spec. The
-/// job-side clocks and random (N5) and `Cmd` call it; T2's TCP half
-/// will.
+/// job-side clocks and random (N5), `Cmd` and TCP call it.
 pub(crate) fn with<R>(f: impl FnOnce(&mut SpecIo) -> R) -> Option<R> {
+    #[cfg(test)]
+    if let Some(io) = TEST_SPEC.with(|spec| spec.borrow().clone()) {
+        return Some(f(&mut io.lock().unwrap_or_else(|p| p.into_inner())));
+    }
     let io = SPEC_IO.get()?;
     let mut io = io.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     Some(f(&mut io))

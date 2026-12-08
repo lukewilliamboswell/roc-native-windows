@@ -1,5 +1,5 @@
 # A spec binds this transcript to an endpoint. The runner parses it at
-# setup; the Tcp module will serve it.
+# setup, and a granted connect to it plays this transcript.
 roc-spec-io 1 tcp
 
 connection

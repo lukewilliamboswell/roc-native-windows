@@ -20,6 +20,11 @@
 //! established TLS session sends `close_notify` without waiting, then the
 //! socket closes gracefully so that record goes out; otherwise it closes
 //! abortively. The operations' memory lives on until their packets come.
+//!
+//! In a spec that simulates TCP, the slot holds a
+//! `host_spec_io::net::SimConnection` instead of a socket
+//! ([`super::simulated`]): the same kind, so it moves and is destroyed like
+//! a real one.
 
 use super::super::handles;
 use super::super::pool::Pool;
@@ -37,6 +42,7 @@ use host_net::conn::{CloseStep, Connection, PeerSignal, StartTlsRefusal, Transpo
 use host_net::io::{Inbound, IoFailure, LineStep, Outbound, READ_LIMIT, ReadStep, WriteStep};
 use host_net::tls::TlsFailure;
 use host_reactor::wait::{AttemptKey, WaitToken, WakeCause};
+use host_spec_io::net::SimConnection;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -56,7 +62,7 @@ const TAKE: usize = 64 * 1024;
 /// `SEC_E_INCOMPLETE_MESSAGE`: the peer ended the stream mid-handshake.
 const ENDED_MID_HANDSHAKE: u32 = 0x8009_0318;
 /// `E_INVALIDARG`.
-const E_INVALIDARG: u32 = 0x8007_0057;
+pub(super) const E_INVALIDARG: u32 = 0x8007_0057;
 
 /// Why an effect on a connection failed, before it is encoded for Roc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,7 +160,7 @@ pub(crate) struct Conn {
     state: Mutex<State>,
 }
 
-struct State {
+pub(super) struct State {
     socket: Option<Socket>,
     conn: Connection,
     tls: Option<TlsClient>,
@@ -173,10 +179,13 @@ struct State {
     boxed: bool,
     /// A read's bytes while the job reserves memory for its answer.
     answer: Vec<u8>,
+    /// In a spec that simulates TCP: the scripted connection that stands
+    /// in for the socket.
+    pub(super) sim: Option<Box<SimConnection>>,
 }
 
 impl Conn {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -184,6 +193,10 @@ impl Conn {
     /// blocks; safe to call twice.
     fn close(&self) {
         let mut state = self.lock();
+        if let Some(sim) = state.sim.as_mut() {
+            sim.close(super::simulated::now());
+            return;
+        }
         if let Some(lookup) = state.lookup.take() {
             lookup.cancel();
         }
@@ -238,7 +251,7 @@ pub(crate) static TABLE: LazyLock<Arc<KindTable<ConnRes>>> = LazyLock::new(|| {
 });
 
 /// The connection behind `token`, if the active job may use it.
-fn get(token: u64) -> Result<Arc<Conn>, Failure> {
+pub(super) fn get(token: u64) -> Result<Arc<Conn>, Failure> {
     TABLE
         .with(
             Token(token),
@@ -259,8 +272,9 @@ pub(crate) struct Opening {
     pub(crate) roots: Option<Arc<TrustAnchors>>,
 }
 
-/// Take a slot for a new connection, owned by the job's attempt.
-pub(crate) fn mint(opening: &Opening) -> Result<Token, Failure> {
+/// Take a slot for a new connection, owned by the job's attempt: a real
+/// one, or in a spec, `sim`.
+pub(crate) fn mint(opening: &Opening, sim: Option<Box<SimConnection>>) -> Result<Token, Failure> {
     #[cfg(test)]
     super::tests::touched(super::tests::Touch::Slot);
     let transport = if opening.tls {
@@ -284,11 +298,22 @@ pub(crate) fn mint(opening: &Opening) -> Result<Token, Failure> {
             early: Vec::new(),
             boxed: false,
             answer: Vec::new(),
+            sim,
         }),
     });
     workers::mint_for_job(&TABLE, ConnRes(conn)).map_err(|Refused::AtCap { .. }| {
         Failure::TooManyConnections(u64::from(PER_OWNER_CAP.min(GLOBAL_CAP)))
     })
+}
+
+/// The connection's `io_timeout`.
+pub(super) fn io_timeout(token: u64) -> Result<IoTimeout, Failure> {
+    Ok(get(token)?.lock().io_timeout)
+}
+
+/// Whether `token` names a simulated connection the job may use.
+fn simulated(token: u64) -> Result<bool, Failure> {
+    Ok(get(token)?.lock().sim.is_some())
 }
 
 /// Give up a slot a failed connect took, closing what it opened.
@@ -791,6 +816,9 @@ pub(crate) enum ReadKind {
 /// Read: what is buffered, or receive until there is something.
 pub(crate) fn read(token: u64, kind: ReadKind) -> Result<Vec<u8>, Failure> {
     preempt::mark_active_run();
+    if simulated(token)? {
+        return super::simulated::read(token, kind);
+    }
     loop {
         let step = {
             let conn = get(token)?;
@@ -918,6 +946,9 @@ fn failure_code(failure: TlsFailure) -> u32 {
 /// `write!`: send `bytes` in chunks, checking for a stop before each.
 pub(crate) fn write(token: u64, bytes: &[u8]) -> Result<(), Failure> {
     preempt::mark_active_run();
+    if simulated(token)? {
+        return super::simulated::write(token, bytes);
+    }
     let timeout = {
         let conn = get(token)?;
         let state = conn.lock();
@@ -970,6 +1001,9 @@ pub(crate) fn write(token: u64, bytes: &[u8]) -> Result<(), Failure> {
 /// failed handshake closes the connection.
 pub(crate) fn start_tls(token: u64) -> Result<(), Failure> {
     preempt::mark_active_run();
+    if simulated(token)? {
+        return super::simulated::start_tls(token);
+    }
     let timeout = {
         let conn = get(token)?;
         let mut state = conn.lock();
@@ -977,15 +1011,7 @@ pub(crate) fn start_tls(token: u64) -> Result<(), Failure> {
         let roots = state.roots.clone();
         let client = TlsClient::start_tls(&mut state.conn, &state.host, roots).map_err(
             |error| match error {
-                StartTlsError::Refused(refusal) => match refusal {
-                    StartTlsRefusal::UnreadPlaintext { bytes } => {
-                        Failure::UnreadPlaintext(bytes as u64)
-                    }
-                    StartTlsRefusal::AlreadyTls => Failure::AlreadyTls,
-                    StartTlsRefusal::ReceiveInFlight
-                    | StartTlsRefusal::InputEnded
-                    | StartTlsRefusal::Closed => Failure::Io(IoFailure::Closed),
-                },
+                StartTlsError::Refused(refusal) => refused(refusal),
                 StartTlsError::Failed(failure) => Failure::Tls(failure),
             },
         )?;
@@ -999,6 +1025,17 @@ pub(crate) fn start_tls(token: u64) -> Result<(), Failure> {
         conn.close();
     }
     result
+}
+
+/// What the StartTLS guard's refusal answers, real or simulated.
+pub(super) fn refused(refusal: StartTlsRefusal) -> Failure {
+    match refusal {
+        StartTlsRefusal::UnreadPlaintext { bytes } => Failure::UnreadPlaintext(bytes as u64),
+        StartTlsRefusal::AlreadyTls => Failure::AlreadyTls,
+        StartTlsRefusal::ReceiveInFlight
+        | StartTlsRefusal::InputEnded
+        | StartTlsRefusal::Closed => Failure::Io(IoFailure::Closed),
+    }
 }
 
 /// `close!`: close now. The handle stays until Roc drops it; every later

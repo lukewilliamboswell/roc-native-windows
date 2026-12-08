@@ -3,9 +3,9 @@
 Status: built in the Stage 2 T1 shard, 2026-12-08. Code:
 `host/crates/host-spec-io` (the pure core), `host/src/spec/io.rs` (the
 carry path), `cli/windows.roc` (`spec_setup`, `spec_check_setup`). User
-docs: `docs/spec-runner.adoc#simulate-connections-and-processes`. T2 wires
-this into the TCP and `Cmd` hosted functions after N and P land, and adds
-the recorder.
+docs: `docs/spec-runner.adoc#simulate-connections-and-processes`. T2 wired
+this into the `Cmd` and TCP hosted functions
+(`host/src/effects/tcp/simulated.rs` for TCP).
 
 ## Spec forms and plan steps
 
@@ -31,16 +31,25 @@ spec opens no socket and starts no process.
 Order in every hosted function: caller context (G6), then the grant
 check, then, if the effect is not live in spec mode, the simulation.
 
-- **N.** The TCP policy's admitted endpoint implements
-  `host_spec_io::net::Admitted` (name in canonical form). `Network::connect`
-  returns `Opening::At { at, outcome }` (park until virtual `at`) or
-  `Opening::Silent` (the `connect_timeout` budget decides in virtual time).
-  `SimConnection::{read, read_line, write, start_tls, close}` answer
-  `Answer::{Ready, Failed(IoFailure), Pending(Until), Mismatch}`; park on
-  `Until::Time(t)` until virtual `t` or `io_timeout`, whichever first, and
-  on the other `Until`s until `io_timeout`. A `SimConnection` is the
-  connection resource's payload in H's heap, so it moves like a real one.
-  T2 canonicalises the spec's host names with N's function when binding.
+- **N** (wired in T2: `host/src/effects/tcp/simulated.rs`). The TCP
+  policy's admitted endpoint (`tcp::Admitted`, made only by `tcp::admit`)
+  implements `host_spec_io::net::Admitted`, with the host in the policy's
+  canonical form (`Host::text`); `SpecIo::setup` binds a fixture under the
+  same form (`spec::io::canonical_host`). `Network::connect` returns
+  `Opening::At { at, outcome }` or `Opening::Silent`; the shell takes the
+  slot at once (so nothing owned waits on the fiber), then parks until
+  virtual `at`, or answers `TimedOut` at the `connect_timeout` budget in
+  virtual time for a later or silent answer, giving the slot back. The
+  `SimConnection` is held in the same kind-24 slot as a real connection
+  (`conn::State::sim`), so it is exclusive and moves between jobs like a
+  real one; `conn::{read, write, start_tls, close}` dispatch on it.
+  `SimConnection::{read, read_line, write, start_tls}` answer `Pending`
+  with an `Until`; the job parks until `Until::Time(t)` or the
+  `io_timeout` deadline (taken at the call's start), whichever first, and
+  on the other `Until`s until `io_timeout` or a stop. Host tests: a
+  connection moved between jobs mid-transcript, a fixture for an
+  ungranted endpoint, a mismatch naming its offset, declared handshakes and
+  virtual timeouts (`effects::tcp::tests`).
 - **P** (wired in T2: `host/src/effects/cmd/simulated.rs`). The `Cmd`
   grant check implements `host_spec_io::process::CmdAdmitted`. `Programs::launch` takes the
   program as the app named it (`Program::Named` / `Program::Asset`), the
@@ -67,7 +76,7 @@ the due waiters outside the list's lock. `None` is a wait only a stop
 ends. Under real clocks (`demo`, `(live-effects time)`),
 `spec::io::real_instant` turns a virtual deadline into a reactor
 deadline instead. `spec::io::simulation_now` is the time the simulator
-is asked at. T2's TCP half (not built) will use the same three calls.
+is asked at. TCP's simulation uses the same three calls.
 
 `await-work` (`Effects::work_settled`) returns when the work is done or
 when every admitted job is parked on the simulation

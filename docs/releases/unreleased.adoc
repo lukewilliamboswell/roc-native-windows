@@ -136,8 +136,18 @@ a real one. A scripted `wait` runs on the spec's virtual time, so
 `advance-time` paces output, and `await-work` returns once every job left
 is waiting on that time. The app's grant still applies first, so a fixture
 cannot stand in for `Win.Features.cmd`. A granted program with no fixture
-answers `Unavailable(160)`. Connection fixtures are read and checked, but a
-simulated `Win.Tcp` is not connected yet.
+answers `Unavailable(160)`.
+* Connection fixtures take effect: in a spec, `Win.Tcp` plays the
+endpoint a `tcp-fixture` scripts. A simulated connection is a
+`Connection` like a real one: it moves between tasks and carries on
+mid-transcript, its reads have the real bounds, `connect_tls!` and
+`start_tls!` end as the fixture declares, and a paced reply waits on the
+spec's virtual time or the connection's `io_timeout`. The app's grant
+applies first, so a fixture for an endpoint the app was not granted
+still answers `NotPermitted`. A client write that differs from the
+transcript answers `Unavailable(162)` and fails the spec, naming the
+fixture, the connection and the byte offset. A granted endpoint with no
+fixture answers `Unavailable(160)`.
 * A process fixture names an `arg_asset` argument as `arg asset "alias"`
 and an `arg_file` argument as `arg file "name"`, since their real paths
 differ between machines.

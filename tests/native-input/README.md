@@ -14,7 +14,9 @@ task with `Win.Cmd`, to its end and then line by line, with
 the same task against a fixture with exact arguments and a non-zero exit,
 a streaming task following paced lines on virtual time, a program that
 fails to start, a program killed while it runs, and a program with no
-fixture, which is unavailable.
+fixture, which is unavailable. The `dial` specs open no real socket: a
+granted endpoint with no fixture is unavailable, and one the grant does
+not list is refused even when the spec scripts a fixture for it.
 Two more follow a streaming task:
 its three paced updates arrive one turn each, in order, before the end;
 a stream that fails part way keeps the updates before the failure; and one

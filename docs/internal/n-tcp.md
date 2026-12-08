@@ -27,8 +27,8 @@ endpoints", "Open TCP connections").
    `Policy::admits`): `NotPermitted` (253). Nothing has been looked up,
    opened or taken; a host test counts lookups, sockets and slots on the
    job's thread to prove it (`without_a_grant_nothing_is_resolved_opened_or_taken`).
-4. In a spec that has not made TCP live, the simulation (T2). Today it
-   answers `NO_FIXTURE` (160) for every granted endpoint; see "T2" below.
+4. In a spec that has not made TCP live, the simulation (T2; see "T2"
+   below): the spec's fixture for the endpoint, or `NO_FIXTURE` (160).
 5. A slot of kind 24, owned by the attempt and in its ledger:
    `TooManyConnections` (68) at a cap.
 6. Resolve: an address as written; `localhost` as `::1` then `127.0.0.1`
@@ -168,12 +168,13 @@ that `tests/native-input`, which uses `Win.Tcp`, imports both and
 
 The spec hook sits where the plan puts it: after the policy, before
 anything real (`admit` in `mod.rs`). In a spec without
-`(live-effects tcp)` every granted connect answers `NO_FIXTURE` (160), so
-a spec never opens a real socket. Serving a scripted endpoint means
-storing a `host_spec_io::net::SimConnection` in the slot beside the real
-kind, and parking a job until the transcript's virtual `Until`; that is
-T2's work. `Admitted` in `mod.rs` is the policy's proof the simulation
-asks for.
+`(live-effects tcp)` a granted connect is served by the spec's network
+(`simulated.rs`), so a spec never opens a real socket: the slot (kind
+24, as for a real connection) holds a `host_spec_io::net::SimConnection`
+in place of a socket, `conn.rs`'s steps dispatch on it, and a job parks
+on the simulation's clock until the transcript's `Until` or its
+`io_timeout`. `Admitted` in `mod.rs` is the policy's proof the
+simulation asks for.
 
 ## Measurements
 

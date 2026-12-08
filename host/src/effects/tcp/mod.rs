@@ -8,15 +8,17 @@
 //! Every call runs in this order: the context check (a task only, G6);
 //! for a connect, the TCP policy on the name as written (`host-policy`'s
 //! `tcp`), before any lookup, socket, slot or simulation; then, in a spec
-//! that has not made TCP live, the simulation (T2); then the real thing.
-//! A connection is a slot of kind 24 in H's heap ([`conn`]), and every
-//! wait parks the job's fiber through W's primitive.
+//! that has not made TCP live, the simulation ([`simulated`], T2); then the
+//! real thing. A connection is a slot of kind 24 in H's heap ([`conn`]),
+//! real or simulated, and every wait parks the job's fiber through W's
+//! primitive.
 //!
 //! Answers are byte lists: `0` then the payload, or one failure code and
 //! its payload. `platform/Tcp.roc` decodes them, in one place.
 
 mod conn;
 mod lookup;
+mod simulated;
 mod socket;
 
 #[cfg(test)]
@@ -260,23 +262,41 @@ fn decode(bytes: &[u8]) -> Option<Request<'_>> {
     })
 }
 
-/// The policy's verdict, made before anything else touches the network.
-struct Admitted(Target);
+/// The policy's verdict, made before anything else touches the network:
+/// the proof the spec's simulated network asks for. Only [`admit`] makes
+/// one, after the policy admitted the endpoint as written.
+pub(crate) struct Admitted {
+    target: Target,
+    /// The host in the policy's canonical form, as a fixture is bound to.
+    text: String,
+}
 
 impl host_spec_io::net::Admitted for Admitted {
     fn endpoint(&self) -> (&str, u16) {
-        // A name in canonical form; an address is never scripted by name.
-        match &self.0.host {
-            host_policy::tcp::Host::Name(name) => (name, self.0.port),
-            _ => ("", self.0.port),
-        }
+        (&self.text, self.target.port)
     }
 }
 
-/// Decode, check the context and the policy, and take a slot. Answers the
-/// slot's token and what the connect then needs, all `Copy`, so nothing
-/// owned stays on the job's stack while it waits (Rule R2).
-fn admit(request: &[u8]) -> Result<(u64, bool, u16, u32), Failure> {
+/// What a connect does once admitted: all `Copy`, so nothing owned stays
+/// on the job's stack while it waits (Rule R2).
+enum Admission {
+    /// A real connection in the slot `token`.
+    Real {
+        token: u64,
+        tls: bool,
+        port: u16,
+        connect_timeout_ms: u32,
+    },
+    /// A spec's simulated connection, answered at a simulated time.
+    Simulated {
+        decided: simulated::Decided,
+        connect_timeout_ms: u32,
+    },
+}
+
+/// Decode, check the context and the policy, then take a slot: a real
+/// connection's, or in a spec that simulates TCP, the simulation's.
+fn admit(request: &[u8]) -> Result<Admission, Failure> {
     context()?;
     let request = decode(request).ok_or(Failure::ConnectUnavailable(conn_invalid()))?;
     let target = Target::parse(request.host, request.port).ok_or(Failure::NotPermitted)?;
@@ -284,15 +304,11 @@ fn admit(request: &[u8]) -> Result<(u64, bool, u16, u32), Failure> {
     if !policy.admits(&target) {
         return Err(Failure::NotPermitted);
     }
-    let admitted = Admitted(target);
-    // T2's hook: in a spec, TCP is simulated unless the spec made it
-    // live, and a spec opens no real socket. The simulation's connections
-    // (`host_spec_io::net::Network::connect` with `admitted`) are T2's to
-    // serve here; until then every simulated connect answers that the
-    // spec scripted nothing for it.
-    if crate::spec::io::with(|io| !io.live_tcp) == Some(true) {
-        return Err(Failure::Sim(host_spec_io::codes::NO_FIXTURE));
-    }
+    let text = target.host.text();
+    let admitted = Admitted { target, text };
+    // In a spec, TCP is simulated unless the spec made it live: a spec
+    // opens no real socket.
+    let simulate = simulated::simulates();
     let roots = match request.roots {
         None => None,
         Some(pem) => Some(TrustAnchors::from_pem(pem).map_err(|error| {
@@ -309,19 +325,25 @@ fn admit(request: &[u8]) -> Result<(u64, bool, u16, u32), Failure> {
     };
     let opening = Opening {
         tls: request.tls,
-        host: admitted.0.host,
+        host: admitted.target.host.clone(),
         port: request.port,
         connect_timeout_ms: request.connect_timeout_ms,
         io_timeout: request.io_timeout,
         roots,
     };
-    let token = conn::mint(&opening)?;
-    Ok((
-        token.0,
-        opening.tls,
-        opening.port,
-        opening.connect_timeout_ms,
-    ))
+    if simulate {
+        return Ok(Admission::Simulated {
+            decided: simulated::open(&admitted, &opening),
+            connect_timeout_ms: opening.connect_timeout_ms,
+        });
+    }
+    let token = conn::mint(&opening, None)?;
+    Ok(Admission::Real {
+        token: token.0,
+        tls: opening.tls,
+        port: opening.port,
+        connect_timeout_ms: opening.connect_timeout_ms,
+    })
 }
 
 /// `E_INVALIDARG`, for a request the platform encoded wrongly.
@@ -330,7 +352,18 @@ const fn conn_invalid() -> u32 {
 }
 
 fn connect(request: &[u8]) -> Result<u64, Failure> {
-    let (token, tls, port, timeout) = admit(request)?;
+    let (token, tls, port, timeout) = match admit(request)? {
+        Admission::Real {
+            token,
+            tls,
+            port,
+            connect_timeout_ms,
+        } => (token, tls, port, connect_timeout_ms),
+        Admission::Simulated {
+            decided,
+            connect_timeout_ms,
+        } => return simulated::connect(decided, connect_timeout_ms),
+    };
     match conn::connect(token, tls, port, timeout) {
         Ok(()) => Ok(token),
         Err(failure) => {

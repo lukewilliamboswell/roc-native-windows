@@ -77,6 +77,8 @@ const MANY: u16 = 47205;
 const NOBODY: u16 = 47206;
 const DENIED: u16 = 47207;
 const LOOKUP: u16 = 47208;
+/// A simulated endpoint: nothing listens there.
+const SIMULATED: u16 = 47212;
 const LDAP: u16 = 47850;
 const LDAPS: u16 = 47851;
 
@@ -104,6 +106,7 @@ fn serial() -> (
         exact("127.0.0.1", MANY),
         exact("127.0.0.1", NOBODY),
         exact("name.invalid", LOOKUP),
+        exact("sim.test", SIMULATED),
         exact("localhost", LDAP),
         exact("localhost", LDAPS),
         exact("127.0.0.1", LDAPS),
@@ -836,6 +839,253 @@ fn badssl_chains_are_checked() {
             &[code::NAME_MISMATCH][..],
             &[code::UNKNOWN_ISSUER][..],
             &[code::UNKNOWN_ISSUER][..],
+        ]
+    );
+    wait_for_no_connections();
+}
+
+// ---------------------------------------------------------- simulated ----
+//
+// T2: in a spec without `(live-effects tcp)`, the spec's network plays the
+// endpoint from its fixture. These jobs stand in for such a spec
+// (`spec::io::stand_in_for_test`); its clocks are Windows' here, as under
+// `(live-effects time)`, since a host test runs no spec steps. The specs in
+// `tests/native-input` and `examples/tcp` cover virtual time.
+
+/// A spec's simulation with `fixture` bound to `sim.test` on
+/// [`SIMULATED`], written as the spec may write it, and a fixture for an
+/// endpoint the app was not granted.
+fn simulation(fixture: &str) -> Arc<Mutex<crate::spec::io::SpecIo>> {
+    let mut io = crate::spec::io::SpecIo::default();
+    let text = format!("roc-spec-io 1 tcp\n{fixture}");
+    io.setup(
+        "setup-tcp-fixture",
+        &["Sim.Test.", &SIMULATED.to_string(), "sim.tcp"],
+        |_| Ok(text.clone()),
+    )
+    .unwrap();
+    io.setup(
+        "setup-tcp-fixture",
+        &["127.0.0.1", &DENIED.to_string(), "denied.tcp"],
+        |_| Ok("roc-spec-io 1 tcp\nconnection\nrecv text \"hi\"\n".into()),
+    )
+    .unwrap();
+    Arc::new(Mutex::new(io))
+}
+
+impl Jobs {
+    /// Run `body` as a job in a spec that simulates TCP with `io`.
+    fn run_simulated(
+        &self,
+        run: JobRun,
+        io: &Arc<Mutex<crate::spec::io::SpecIo>>,
+        mut body: impl FnMut() + Send + 'static,
+    ) -> JobHandle {
+        let io = io.clone();
+        self.run(run, move || {
+            crate::spec::io::stand_in_for_test(Some(io.clone()));
+            body();
+            crate::spec::io::stand_in_for_test(None);
+        })
+    }
+}
+
+/// A fixture cannot grant: one scripted for an endpoint the app was not
+/// granted still answers `NotPermitted`, and is never used. A granted
+/// endpoint with no fixture answers 160, and nothing real is touched.
+#[test]
+fn a_fixture_cannot_grant_and_no_fixture_opens_nothing() {
+    let _serial = serial();
+    let io = simulation("connection");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answers);
+    let jobs = Jobs::new(1);
+    let handle = jobs.run_simulated(JobRun::new(), &io, move || {
+        let before = touches();
+        let denied = connect(false, "127.0.0.1", DENIED, None);
+        let unscripted = connect(true, "127.0.0.1", NOBODY, None);
+        let after = touches();
+        *seen.lock().unwrap() = vec![
+            denied,
+            unscripted,
+            Err(vec![
+                (after[0] - before[0]) as u8,
+                (after[1] - before[1]) as u8,
+            ]),
+        ];
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert_eq!(
+        *answers.lock().unwrap(),
+        [
+            Err(vec![code::NOT_PERMITTED]),
+            Err(vec![host_spec_io::codes::NO_FIXTURE]),
+            Err(vec![0, 0]),
+        ],
+        "no lookup and no socket"
+    );
+    let unused = io.lock().unwrap().network.unused();
+    assert!(
+        unused
+            .iter()
+            .any(|(host, port, served, _)| host == "127.0.0.1" && *port == DENIED && *served == 0)
+    );
+}
+
+/// A connection opened in one job and answered to the page is sent to the
+/// next job, which carries on mid-conversation from the same fixture: the
+/// second line was already delivered, a paced reply waits its time, and
+/// the server's end is a clean close.
+#[test]
+fn a_simulated_connection_moves_between_jobs() {
+    let _serial = serial();
+    let io = simulation(
+        "connection\nsend text \"HELLO\\r\\n\"\nrecv text \"one\\r\\ntwo\\r\\n\"\n\
+         send text \"MORE\\r\\n\"\nwait 150\nrecv text \"three\\r\\n\"\nend clean",
+    );
+    let jobs = Jobs::new(1);
+    let page = Arc::new(Mutex::new(None));
+    let answered = Arc::clone(&page);
+    let first = jobs.run_simulated(JobRun::new(), &io, move || {
+        // The name as the spec wrote it and as the app writes it meet in
+        // the policy's canonical form.
+        let token = connect(false, "sim.test", SIMULATED, Some(5_000)).expect("connected");
+        let boxed = roc_tcp_box(token);
+        // SAFETY: a box's payload is the token.
+        assert_eq!(unsafe { boxed.cast::<u64>().read() }, token);
+        assert_eq!(write(token, b"HELLO\r\n"), ok(&[]));
+        assert_eq!(read_line(token), ok(b"one"));
+        *answered.lock().unwrap() = Some(handoff::answer(token));
+        assert_eq!(read(token, 1), [code::DEAD]);
+    });
+    assert_eq!(finished(&first), JobOutcome::Ok);
+    let page = page.lock().unwrap().expect("the page's handle");
+    let (request, run, token) = handoff::carry(page);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&log);
+    let second = jobs.run_simulated(run, &io, move || {
+        let mut log = vec![
+            read_line(token) == ok(b"two"),
+            write(token, b"MORE\r\n") == ok(&[]),
+        ];
+        let began = Instant::now();
+        log.push(read_line(token) == ok(b"three"));
+        log.push(began.elapsed() >= Duration::from_millis(100));
+        log.push(read(token, 8) == [code::CLOSED]);
+        *seen.lock().unwrap() = log;
+    });
+    assert_eq!(finished(&second), JobOutcome::Ok);
+    assert_eq!(*log.lock().unwrap(), vec![true; 5]);
+    drop(request);
+    wait_for_no_connections();
+    let unused = io.lock().unwrap().network.unused();
+    assert!(
+        unused.iter().all(|(host, _, _, _)| host != "sim.test"),
+        "{unused:?}"
+    );
+}
+
+/// A client frame that differs from the transcript answers 162 and fails
+/// the spec, naming the fixture, the connection and the byte offset.
+#[test]
+fn a_differing_client_frame_fails_the_spec() {
+    let _serial = serial();
+    let _failures = crate::spec::io::FAILURE_TESTS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let io = simulation("connection\nsend text \"HELLO\"\nrecv text \"ok\"");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answers);
+    let jobs = Jobs::new(1);
+    let handle = jobs.run_simulated(JobRun::new(), &io, move || {
+        let token = connect(false, "sim.test", SIMULATED, Some(5_000)).expect("connected");
+        let mut found = vec![write(token, b"HEL"), write(token, b"P")];
+        // The connection is dead after a mismatch, as after a reset.
+        found.push(read(token, 8));
+        *seen.lock().unwrap() = found;
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert_eq!(
+        *answers.lock().unwrap(),
+        [
+            ok(&[]),
+            vec![host_spec_io::codes::MISMATCH],
+            vec![code::RESET]
+        ]
+    );
+    let failure = crate::spec::io::check_failure().unwrap_err();
+    assert!(
+        failure.starts_with("sim.tcp: connection 1, byte 3 (line 3): expected"),
+        "{failure}"
+    );
+    wait_for_no_connections();
+}
+
+/// A fixture declares each handshake's outcome: `connect_tls!` answers
+/// it, and `start_tls!` upgrades at a `starttls` line, or fails there and
+/// closes. A silent connect times out on the connect budget, and a reply
+/// that never comes on the read timeout.
+#[test]
+fn simulated_handshakes_and_timeouts_follow_the_fixture() {
+    let _serial = serial();
+    let io = simulation(
+        "connection\ntls expired\n\
+         connection\nsend text \"STARTTLS\\r\\n\"\nrecv text \"220 go\\r\\n\"\nstarttls ok\n\
+         send text \"secret\"\nrecv text \"ok\"\nend clean\n\
+         connection\nstarttls name-mismatch\n\
+         connection\nconnect timed-out\n\
+         connection\ntls ok\nsend text \"Q\"",
+    );
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answers);
+    let jobs = Jobs::new(1);
+    let handle = jobs.run_simulated(JobRun::new(), &io, move || {
+        let mut found = vec![connect(true, "sim.test", SIMULATED, None).err()];
+        let token = connect(false, "sim.test", SIMULATED, None).expect("connected");
+        found.extend([
+            Some(write(token, b"STARTTLS\r\n")),
+            Some(read_line(token)),
+            Some(bytes_of(roc_tcp_start_tls(token))),
+            // Upgraded: a second upgrade is refused by the real guard.
+            Some(bytes_of(roc_tcp_start_tls(token))),
+            Some(write(token, b"secret")),
+            Some(read(token, 8)),
+            // A TLS peer that sent close_notify ended cleanly.
+            Some(read(token, 8)),
+        ]);
+        let failing = connect(false, "sim.test", SIMULATED, None).expect("connected");
+        found.push(Some(bytes_of(roc_tcp_start_tls(failing))));
+        found.push(Some(write(failing, b"x")));
+        CONNECT_MS.store(200, std::sync::atomic::Ordering::Relaxed);
+        let began = Instant::now();
+        found.push(connect(false, "sim.test", SIMULATED, None).err());
+        CONNECT_MS.store(5_000, std::sync::atomic::Ordering::Relaxed);
+        found.push(Some(vec![u8::from(
+            began.elapsed() >= Duration::from_millis(150),
+        )]));
+        let quiet = connect(true, "sim.test", SIMULATED, Some(100)).expect("connected");
+        found.push(Some(write(quiet, b"Q")));
+        found.push(Some(read(quiet, 8)));
+        *seen.lock().unwrap() = found;
+    });
+    assert_eq!(finished(&handle), JobOutcome::Ok);
+    assert_eq!(
+        *answers.lock().unwrap(),
+        [
+            Some(vec![code::EXPIRED]),
+            Some(ok(&[])),
+            Some(ok(b"220 go")),
+            Some(ok(&[])),
+            Some(vec![code::ALREADY_TLS]),
+            Some(ok(&[])),
+            Some(ok(b"ok")),
+            Some(vec![code::CLOSED]),
+            Some(vec![code::NAME_MISMATCH]),
+            Some(vec![code::CLOSED]),
+            Some(vec![code::CONNECT_TIMED_OUT]),
+            Some(vec![1]),
+            Some(ok(&[])),
+            Some(vec![code::TIMED_OUT]),
         ]
     );
     wait_for_no_connections();

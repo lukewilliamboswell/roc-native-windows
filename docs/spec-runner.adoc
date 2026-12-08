@@ -276,11 +276,6 @@ The native caps on timestamps and entropy also apply under simulation.
 [#simulate-connections-and-processes]
 == Simulate connections and processes
 
-NOTE: Process fixtures and `job-inputs` take effect now. The runner
-reads and checks connection fixtures today. A simulated `Win.Tcp`,
-which would play them, is not connected yet: a granted connection in a
-spec without `(live-effects tcp)` answers `Unavailable(160)`.
-
 A spec opens no real socket and starts no real process. A worker job's
 `Tcp` connections and `Cmd` processes are served from fixtures you
 name in `setup`. Unlike HTTP, time and entropy, they stay simulated in
@@ -301,7 +296,8 @@ a `demo` and under a bare `(live-effects)`.
 ----
 
 `tcp-fixture` serves an endpoint, by the host and port the app connects
-to. `process-fixture` serves a program, by the name the app passes to
+to. The host is compared in the same form as the app's grant: case and a
+trailing dot do not matter, and `[::1]` is `::1`. `process-fixture` serves a program, by the name the app passes to
 `Cmd.new`, or by `(asset "alias")` for `Cmd.asset`. Each target takes one
 fixture, which can serve several connections or runs in order. Fixture
 paths are relative to the app.
@@ -315,6 +311,16 @@ its fixture holds fails with `Unavailable(161)`. Nothing real is opened.
 Use `(live-effects tcp)` or `(live-effects cmd)` to use real sockets or
 processes, for example against a loopback test server. A spec that makes
 an effect live cannot also script a fixture for it.
+
+A simulated connection is a `Connection` like any other. A task can
+return it, the page can keep it in state, and the next task that is sent
+it carries on mid-transcript, as a real one carries on mid-conversation.
+Its reads have the real bounds, `start_tls!` has the real StartTLS guard,
+and `close!`, a stop or the last reference dropped closes it. A read
+that the transcript answers later waits on the spec's virtual time, or
+until the connection's `io_timeout` in virtual time, whichever comes
+first; `await-work` returns once every job left is waiting so. A demo,
+or a spec with `(live-effects time)`, waits in real time instead.
 
 === Write a connection fixture
 
@@ -487,7 +493,7 @@ runs until it is killed. The time between output is not recorded: add
 `wait` lines by hand to pace a replay. Comments are not kept, so add
 them again after recording over a commented fixture.
 
-A recorder for connection fixtures will follow the simulated `Tcp`. It will
+A recorder for connection fixtures will follow. It will
 record only loopback endpoints unless you name another host. Record
 against the test containers, and keep only their seeded test accounts in
 a fixture. A fixture holds everything that crossed the wire, passwords
