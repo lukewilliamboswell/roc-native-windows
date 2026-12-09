@@ -38,6 +38,9 @@
     )
 )]
 
+#[path = "overlay_bridge.rs"]
+pub(crate) mod bridge;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -74,9 +77,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MOUSEHOOKSTRUCT, PostMessageW, RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME,
     SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowsHookExW,
     ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WA_INACTIVE, WH_CALLWNDPROC,
-    WH_KEYBOARD, WH_MOUSE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WH_KEYBOARD, WH_MOUSE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCXBUTTONDOWN, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN,
     WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
@@ -933,6 +936,8 @@ pub(crate) enum DismissReason {
     ParentDismissed,
     /// The overlay's DPI changed (*Our rule*: close and let the user reopen).
     DpiChanged,
+    /// The window received `WM_CLOSE` (for example Alt+F4 on a dialog).
+    CloseRequest,
     /// The app closed it.
     Programmatic,
 }
@@ -1573,6 +1578,10 @@ pub(crate) struct OverlayRequest {
     pub(crate) allow_dcomp: bool,
     /// `DWMWA_USE_IMMERSIVE_DARK_MODE`, so the transient backdrop tints dark.
     pub(crate) dark: bool,
+    /// Request DWM transient acrylic backdrop when supported by the system.
+    pub(crate) transient_backdrop: bool,
+    /// Disable the owner window while this overlay is open (true for modal dialogs).
+    pub(crate) modal: bool,
 }
 
 impl OverlayRequest {
@@ -1595,6 +1604,8 @@ impl OverlayRequest {
             focusable: kind != OverlayKind::Tooltip,
             allow_dcomp: true,
             dark: false,
+            transient_backdrop: kind != OverlayKind::Dialog,
+            modal: kind == OverlayKind::Dialog,
         }
     }
 
@@ -1928,6 +1939,7 @@ pub(crate) struct OverlaySurface {
     owner: HWND,
     kind: OverlayKind,
     activating: bool,
+    modal: bool,
     backdrop: OverlayBackdrop,
     placed: Option<PlacedOverlay>,
     scene: Option<SceneHandle>,
@@ -1941,6 +1953,7 @@ impl OverlaySurface {
         title: String,
         owner: HWND,
         activating: bool,
+        modal: bool,
         dark: bool,
         transient_backdrop: bool,
         allow_dcomp: bool,
@@ -1998,6 +2011,7 @@ impl OverlaySurface {
             owner,
             kind,
             activating,
+            modal,
             backdrop,
             placed: None,
             scene: Some(scene),
@@ -2015,8 +2029,9 @@ impl OverlaySurface {
             request.title.clone(),
             owner,
             request.activating(),
+            request.modal,
             request.dark,
-            true,
+            request.transient_backdrop,
             request.allow_dcomp,
             OverlayBinding::Stack(stack),
         )
@@ -2041,6 +2056,7 @@ impl OverlaySurface {
             title,
             owner,
             focusable,
+            false,
             dark_mode,
             transient_backdrop,
             allow_dcomp,
@@ -2163,9 +2179,9 @@ impl OverlaySurface {
         self.present()
     }
 
-    /// Show the window (disabling a dialog's owner first) and present.
+    /// Show the window (disabling a modal overlay's owner first) and present.
     fn show(&mut self) -> Result<(), OverlayError> {
-        if self.kind == OverlayKind::Dialog && self.owner_guard.is_none() && !self.owner.is_null() {
+        if self.modal && self.owner_guard.is_none() && !self.owner.is_null() {
             self.owner_guard = Some(OwnerDisableGuard::engage(Win32Owner::new(self.owner)));
         }
         self.show_and_present()
@@ -2347,19 +2363,38 @@ impl OverlayStack {
         request: &OverlayRequest,
         build: impl FnOnce(&mut SceneHost),
     ) -> Result<OverlayId, OverlayError> {
+        self.open_measured(request, |host| {
+            build(host);
+            Ok((request.size_dip, None))
+        })
+    }
+
+    /// Create, build and measure (`build_and_measure`), place and show an
+    /// overlay, raising any UIA events outside every `RefCell` borrow.
+    pub(crate) fn open_measured(
+        &self,
+        request: &OverlayRequest,
+        build_and_measure: impl FnOnce(
+            &mut SceneHost,
+        ) -> Result<
+            ((f32, f32), Option<accesskit_windows::QueuedEvents>),
+            String,
+        >,
+    ) -> Result<OverlayId, OverlayError> {
         let owner = self
             .inner
             .try_borrow()
             .map_err(|_| OverlayError::StackBusy)?
             .owner;
         let mut surface = OverlaySurface::create(request, owner, Rc::downgrade(&self.inner))?;
-        let _ = surface.with_host(build);
-        let placed = surface.place(
-            request.anchor,
-            request.size_dip,
-            request.placement,
-            request.metrics,
-        )?;
+        let built = surface
+            .with_host(build_and_measure)
+            .ok_or(OverlayError::StackBusy)?;
+        let (size_dip, a11y_events) = built.map_err(|detail| OverlayError::Present { detail })?;
+        if let Some(events) = a11y_events {
+            events.raise();
+        }
+        let placed = surface.place(request.anchor, size_dip, request.placement, request.metrics)?;
 
         let (id, _) = stack_op(&self.inner, |manager| {
             match manager.open(
@@ -2398,6 +2433,75 @@ impl OverlayStack {
         drop(leftover);
         sync_hooks();
         Ok(id)
+    }
+
+    /// Re-measure and reposition an already-open overlay surface, syncing its
+    /// manager rect and presenting if dirty.
+    pub(crate) fn reposition(
+        &self,
+        id: OverlayId,
+        anchor: OverlayRect,
+        size_dip: (f32, f32),
+        placement: OverlayPlacement,
+        metrics: Option<PlacementMetrics>,
+    ) -> Result<PlacedOverlay, OverlayError> {
+        let (placed, scene) = {
+            let mut inner = self
+                .inner
+                .try_borrow_mut()
+                .map_err(|_| OverlayError::StackBusy)?;
+            let Some(surface) = inner.surfaces.get_mut(&id) else {
+                return Err(OverlayError::UnknownParent { parent: id });
+            };
+            let placed = surface.place(anchor, size_dip, placement, metrics)?;
+            let scene = surface.scene.as_ref().map(|s| s.inner().clone());
+            inner.manager.set_rect(id, placed.rect);
+            (placed, scene)
+        };
+        if let Some(scene) = scene
+            && let Ok(mut host) = scene.try_borrow_mut()
+        {
+            let _ = host.present_if_dirty();
+        }
+        Ok(placed)
+    }
+
+    /// Close every open overlay in this stack (including dialogs).
+    pub(crate) fn dismiss_all(&self, reason: DismissReason) -> Vec<OverlayEvent> {
+        stack_op(&self.inner, |manager| (manager.dismiss_all(reason), ()))
+            .map(|(events, ())| events)
+            .unwrap_or_default()
+    }
+
+    /// Close every open tooltip in this stack.
+    pub(crate) fn dismiss_tooltips(&self, reason: DismissReason) -> Vec<OverlayEvent> {
+        stack_op(&self.inner, |manager| {
+            (manager.dismiss_tooltips(reason), ())
+        })
+        .map(|(events, ())| events)
+        .unwrap_or_default()
+    }
+
+    /// Clone the `Rc<RefCell<SceneHost>>` backing an open overlay.
+    pub(crate) fn scene_rc(&self, id: OverlayId) -> Option<Rc<RefCell<SceneHost>>> {
+        self.inner
+            .try_borrow()
+            .ok()?
+            .surfaces
+            .get(&id)?
+            .scene
+            .as_ref()
+            .map(|handle| handle.inner().clone())
+    }
+
+    /// The parent `OverlayId` of an open overlay entry, if nested.
+    pub(crate) fn entry_parent(&self, id: OverlayId) -> Option<OverlayId> {
+        self.inner
+            .try_borrow()
+            .ok()?
+            .manager
+            .get(id)
+            .and_then(|entry| entry.parent)
     }
 
     /// Close `id` and its nested overlays.
@@ -2848,6 +2952,27 @@ unsafe extern "system" fn overlay_proc(
                 let _ = stack_deactivate(&stack, reason);
             }
             return 0;
+        }
+        WM_CLOSE => {
+            if let Some(stack) = stack_for(hwnd) {
+                let target_id = stack.try_borrow().ok().and_then(|inner| {
+                    inner
+                        .surfaces
+                        .iter()
+                        .find(|(_, surface)| surface.hwnd == hwnd)
+                        .map(|(&id, _)| id)
+                });
+                if let Some(id) = target_id {
+                    let _ = stack_op(&stack, |manager| {
+                        (manager.dismiss(id, DismissReason::CloseRequest), ())
+                    });
+                }
+                return 0;
+            }
+            if is_popup_overlay(hwnd) {
+                trigger_popup_dismiss(hwnd, DismissReason::CloseRequest, true);
+                return 0;
+            }
         }
         WM_NCDESTROY => {
             OVERLAY_WINDOWS.with(|map| {
