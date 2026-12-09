@@ -1134,6 +1134,11 @@ Engine := [].{
 	boot_storage : Boot, Str -> Try(Str, [Missing])
 	boot_storage = HostBoot.boot_storage
 
+	## The boot value of a declared environment variable, or `Missing` if it was
+	## unset (or undeclared). Distinguishes an empty string `Ok("")` from `Err(Missing)`.
+	boot_env : Boot, Str -> Try(Str, [Missing])
+	boot_env = HostBoot.boot_env
+
 	## A declared media query's first-paint value, or Undeclared for a query
 	## absent from ProgramProps.media. Test that error in the app's pure logic.
 	boot_media : Boot, Str -> Try(Bool, [Undeclared])
@@ -1408,17 +1413,19 @@ Engine := [].{
 	program : (() -> Elem(Root)) -> Program({})
 	program = ProgramCore.program
 
-	## Declare values the app reads at boot. Every field has a default, so
-	## callers name only what differs. Worker tasks use `with_workers` on the
-	## resulting program. `zone_days` asks for that many days of zone offsets on
-	## each side of mount (default 366, at most 7305); zero asks only for the
-	## offset at mount.
+	## Declare values the app reads at boot (`storage_keys`, `session_keys`,
+	## `env_vars`, `media`, `zone_days`, `max_inflight`). Every field has a
+	## default, so callers name only what differs. Worker tasks use `with_workers`
+	## on the resulting program. `zone_days` asks for that many days of zone
+	## offsets on each side of mount (default 366, at most 7305); zero asks only
+	## for the offset at mount.
 	ProgramProps : HostBoot.ProgramProps
 
 	## The [Program] for an app that reads boot data: the host reads
-	## `storage_keys` from local storage before mount, and `view` receives them in
-	## the [Boot] with the URL and connectivity. `max_inflight` bounds the awaited
-	## requests in flight at once.
+	## `storage_keys` from local storage, `session_keys` from session storage and
+	## `env_vars` from the process environment before mount, and `view` receives
+	## them in the [Boot] with the URL and connectivity. `max_inflight` bounds the
+	## awaited requests in flight at once.
 	program_boot : ProgramProps, (Boot -> Elem(Root)) -> Program({})
 	program_boot = ProgramCore.program_boot
 

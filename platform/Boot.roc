@@ -90,8 +90,11 @@ Boot := [].{
 	## Validation errors for declared media queries.
 	MediaCatalogueError : [TooManyQueries(Str), InvalidQueryLength(Str), DuplicateQuery(Str)]
 
-	## Validation errors for boot storage keys against declarations.
-	KeyCheckError : [UndeclaredLocalKey(Str), UndeclaredSessionKey(Str)]
+	## Validation errors for declared environment variable names.
+	EnvCatalogueError : [TooManyVars(Str), InvalidVarName(Str), DuplicateVar(Str)]
+
+	## Validation errors for boot storage and environment keys against declarations.
+	KeyCheckError : [UndeclaredLocalKey(Str), UndeclaredSessionKey(Str), UndeclaredEnvVar(Str)]
 
 	## Format a [ZoneError] for a contract diagnostic.
 	format_zone_error : ZoneError -> Str
@@ -130,11 +133,20 @@ Boot := [].{
 		DuplicateQuery(query) => "contract: media query \"${query}\" is declared twice"
 	}
 
+	## Format an [EnvCatalogueError] for a contract diagnostic.
+	format_env_catalogue_error : EnvCatalogueError -> Str
+	format_env_catalogue_error = |err| match err {
+		TooManyVars(name) => "contract: more than 64 declared environment variables (variable ${Str.inspect(name)} is over the bound)"
+		InvalidVarName(name) => "contract: environment variable ${Str.inspect(name)} must be 1 to 256 UTF-8 bytes, contain no '=' or NUL, and not start with ROC_WINDOWS_SPEC"
+		DuplicateVar(name) => "contract: environment variable ${Str.inspect(name)} is declared twice"
+	}
+
 	## Format a [KeyCheckError] for a contract diagnostic.
 	format_key_check_error : KeyCheckError -> Str
 	format_key_check_error = |err| match err {
 		UndeclaredLocalKey(key) => "contract: boot section 2 (local-storage) pair for undeclared key \"${key}\""
 		UndeclaredSessionKey(key) => "contract: boot section 11 (session-storage) pair for undeclared key ${Str.inspect(key)}"
+		UndeclaredEnvVar(name) => "contract: boot section 12 (env) pair for undeclared variable ${Str.inspect(name)}"
 	}
 
 	## For boot and its harnesses: the zone a checked table describes, or
@@ -158,11 +170,12 @@ Boot := [].{
 	## Facts decoded for a boot-based first render or an environment result:
 	## the initial route, declared storage keys' values (missing keys are absent),
 	## connectivity and visibility flags, declared media query values, wall time,
-	## entropy seed, languages and time zone. All fields have defaults: a URL of
+	## entropy seed, languages, time zone, declared session keys' values and
+	## declared environment variables' values. All fields have defaults: a URL of
 	## `/`, empty available storage, online and visible, with no media queries,
-	## wall time and seed zero, en-US and full-range UTC. Each returned record is
-	## an immutable sample; another environment request samples again, and timers
-	## supply time through Fired.
+	## wall time and seed zero, en-US, full-range UTC and empty environment
+	## variables. Each returned record is an immutable sample; another
+	## environment request samples again, and timers supply time through Fired.
 	Facts := {
 		url : Str ?? "/",
 		storage : List((Str, Str)) ?? [],
@@ -171,6 +184,7 @@ Boot := [].{
 		storage_available : Bool ?? True,
 		session : List((Str, Str)) ?? [],
 		session_available : Bool ?? True,
+		env : List((Str, Str)) ?? [],
 		media : List((Str, Bool)) ?? [],
 		now_ms : I64 ?? 0,
 		seed : U128 ?? 0,
@@ -187,7 +201,7 @@ Boot := [].{
 	## `with_workers`. Defaults let a caller name only what differs. `zone_days`
 	## declares the zone probe span on each side of mount (default 366, at most
 	## 7305); zero requests only the offset at mount.
-	ProgramProps := { storage_keys : List(Str) ?? [], max_inflight : U64 ?? 32, media : List(Str) ?? [], zone_days : U16 ?? 366, session_keys : List(Str) ?? [] }
+	ProgramProps := { storage_keys : List(Str) ?? [], max_inflight : U64 ?? 32, media : List(Str) ?? [], zone_days : U16 ?? 366, session_keys : List(Str) ?? [], env_vars : List(Str) ?? [] }
 
 	## Decode app-visible boot sections after the engine framing has been separated.
 	read_environment : List(U8), List(Str) -> Try(Facts, EnvironmentError)
@@ -243,7 +257,9 @@ Boot := [].{
 		}
 		zone_bytes = put_section(put_section(seed, 9, languages), 10, $offsets)
 		body = boot.session.fold(put_u32([if (boot.session_available) 1 else 0], boot.session.len().to_u32_wrap()), |bytes, (key, value)| put_str(put_str(bytes, key), value))
-		put_section(zone_bytes, 11, body)
+		session_bytes = put_section(zone_bytes, 11, body)
+		env_body = boot.env.fold(put_u32([], boot.env.len().to_u32_wrap()), |bytes, (key, value)| put_str(put_str(bytes, key), value))
+		put_section(session_bytes, 12, env_body)
 	}
 
 	## The boot value of a declared storage key, or `Missing` if it has none.
@@ -256,6 +272,14 @@ Boot := [].{
 	## The session draft read before mount, or `Missing` when that key was absent.
 	boot_session : Facts, Str -> Try(Str, [Missing])
 	boot_session = |boot, key| match boot.session.find_first(|(name, _)| name == key) {
+		Ok((_, value)) => Ok(value)
+		Err(_) => Err(Missing)
+	}
+
+	## The boot value of a declared environment variable, or `Missing` if it was
+	## unset (or undeclared). Distinguishes an empty string `Ok("")` from `Err(Missing)`.
+	boot_env : Facts, Str -> Try(Str, [Missing])
+	boot_env = |boot, name| match boot.env.find_first(|(k, _)| k == name) {
 		Ok((_, value)) => Ok(value)
 		Err(_) => Err(Missing)
 	}
@@ -288,14 +312,41 @@ Boot := [].{
 		Ok(queries)
 	}
 
-	## Check storage membership after parsing, while the declared key sets are
-	## available. The boot decoder never invents a key or value.
-	check_keys : Facts, { local_keys : List(Str), session_keys : List(Str) } -> Try({}, KeyCheckError)
-	check_keys = |boot, { local_keys, session_keys }| {
+	## Validate declared environment variable names before mounting: at most 64
+	## distinct names (ASCII case-insensitively), each 1 to 256 UTF-8 bytes,
+	## containing no '=' or NUL byte, and not starting with `ROC_WINDOWS_SPEC`.
+	env_catalogue : List(Str) -> Try(List(Str), EnvCatalogueError)
+	env_catalogue = |names| {
+		var $seen = []
+		for name in names {
+			if $seen.len() >= 64 {
+				return Err(TooManyVars(name))
+			}
+			if !valid_env_name(name) {
+				return Err(InvalidVarName(name))
+			}
+			folded = ascii_upper(name)
+			if $seen.contains(folded) {
+				return Err(DuplicateVar(name))
+			}
+			$seen = $seen.append(folded)
+		}
+		Ok(names)
+	}
+
+	## Check storage and environment variable membership after parsing, while the
+	## declared key sets are available. The boot decoder never invents a key or value.
+	check_keys : Facts, { local_keys : List(Str), session_keys : List(Str), env_vars : List(Str) } -> Try({}, KeyCheckError)
+	check_keys = |boot, { local_keys, session_keys, env_vars }| {
 		check_boot_keys(boot, local_keys) ? |UndeclaredLocalKey(key)| UndeclaredLocalKey(key)
 		for (key, _) in boot.session {
 			if !session_keys.contains(key) {
 				return Err(UndeclaredSessionKey(key))
+			}
+		}
+		for (name, _) in boot.env {
+			if !env_vars.contains(name) {
+				return Err(UndeclaredEnvVar(name))
 			}
 		}
 		Ok({})
@@ -492,6 +543,25 @@ boot_sections = |queries| [
 			Ok({ ..boot, session: $pairs, session_available: available })
 		},
 	},
+	{
+		tag: 12,
+		name: "env",
+		read: |boot, body| {
+			count = (boot_u32(body, 0) ? |_| TruncatedLength).to_u64()
+			var $at = 4.U64
+			var $pairs = []
+			var $index = 0.U64
+			while $index < count {
+				(key, next) = boot_str(body, $at) ? lift_str_err
+				(value, end) = boot_str(body, next) ? lift_str_err
+				$pairs = $pairs.append((key, value))
+				$at = end
+				$index = $index + 1
+			}
+			boot_end(body, $at) ? |_| TrailingBytes
+			Ok({ ..boot, env: $pairs })
+		},
+	},
 ]
 
 lift_str_err : [TruncatedLength, TruncatedText, InvalidUtf8] -> Boot.SectionBodyError
@@ -589,6 +659,18 @@ check_boot_keys = |boot, keys| {
 		}
 	}
 	Ok({})
+}
+
+ascii_upper : Str -> Str
+ascii_upper = |text| Str.from_utf8(text.to_utf8().map(|byte| if (byte >= 'a' and byte <= 'z') byte - 32 else byte)) ?? crash "internal: Boot.ascii_upper: ASCII case conversion preserves UTF-8"
+
+valid_env_name : Str -> Bool
+valid_env_name = |name| {
+	bytes = name.to_utf8()
+	!bytes.is_empty()
+		and bytes.len() <= 256
+		and !bytes.any(|byte| byte == 0 or byte == '=')
+		and !ascii_upper(name).starts_with("ROC_WINDOWS_SPEC")
 }
 
 ## Empty boot bytes and a partial Facts record share the public defaults.
@@ -723,6 +805,84 @@ expect {
 expect {
 	boot = read_default(Boot.write_environment({ storage: [("saved", "old")], session: [("draft", "new λ")] }))?
 	{ session: Boot.boot_session(boot, "draft"), local: Boot.boot_storage(boot, "saved"), missing: Boot.boot_session(boot, "absent"), unavailable: read_default(Boot.write_environment({ session_available: False, session: [("draft", "x")] })).is_err() } == { session: Ok("new λ"), local: Ok("old"), missing: Err(Missing), unavailable: True }
+}
+
+## Declared environment variables round-trip section 12, distinguishing empty from unset.
+expect {
+	boot : Boot.Facts
+	boot = { env: [("APP_EXPERIMENTAL_FEATURES", "1"), ("APP_EMPTY", ""), ("APP_UTF8", "βeta")] }
+	encoded = Boot.write_environment(boot)
+	decoded = read_default(encoded)?
+	{
+		round_trip: decoded == boot,
+		bytes_match: Boot.write_environment(decoded) == encoded,
+		flag: Boot.boot_env(decoded, "APP_EXPERIMENTAL_FEATURES"),
+		empty: Boot.boot_env(decoded, "APP_EMPTY"),
+		utf8: Boot.boot_env(decoded, "APP_UTF8"),
+		missing: Boot.boot_env(decoded, "APP_ABSENT"),
+	} == {
+		round_trip: True,
+		bytes_match: True,
+		flag: Ok("1"),
+		empty: Ok(""),
+		utf8: Ok("βeta"),
+		missing: Err(Missing),
+	}
+}
+
+## Boot key checks reject undeclared environment variables alongside storage keys.
+expect {
+	boot : Boot.Facts
+	boot = { env: [("APP_FLAG", "1")] }
+	{
+		declared: Boot.check_keys(boot, { local_keys: [], session_keys: [], env_vars: ["APP_FLAG"] }),
+		undeclared: Boot.check_keys(boot, { local_keys: [], session_keys: [], env_vars: [] }).map_err(Boot.format_key_check_error),
+	} == {
+		declared: Ok({}),
+		undeclared: Err("contract: boot section 12 (env) pair for undeclared variable \"APP_FLAG\""),
+	}
+}
+
+## The env catalogue enforces bounds, forbidden bytes, reserved prefixes and case-insensitive uniqueness.
+expect {
+	var $vars = []
+	for index in 0.U64..<64 {
+		$vars = $vars.append("APP_VAR_${index.to_str()}")
+	}
+	vars = $vars
+	with_nul = Str.from_utf8([65, 0, 66]) ?? ""
+	{
+		full: Boot.env_catalogue(vars).is_ok(),
+		excess: match Boot.env_catalogue(vars.append("APP_OVER")) {
+			Err(TooManyVars("APP_OVER")) => True
+			_ => False
+		},
+		empty: Boot.env_catalogue([""]) == Err(InvalidVarName("")),
+		max_len: Boot.env_catalogue([Str.repeat("A", 256)]).is_ok(),
+		too_long: Boot.env_catalogue([Str.repeat("A", 257)]).is_err(),
+		equals: Boot.env_catalogue(["A=B"]) == Err(InvalidVarName("A=B")),
+		hidden_drive: Boot.env_catalogue(["=C:"]) == Err(InvalidVarName("=C:")),
+		nul: Boot.env_catalogue([with_nul]) == Err(InvalidVarName(with_nul)),
+		reserved_upper: Boot.env_catalogue(["ROC_WINDOWS_SPEC"]) == Err(InvalidVarName("ROC_WINDOWS_SPEC")),
+		reserved_prefix: Boot.env_catalogue(["roc_windows_spec_verify"]) == Err(InvalidVarName("roc_windows_spec_verify")),
+		reserved_mixed: Boot.env_catalogue(["Roc_Windows_Spec_Foo"]) == Err(InvalidVarName("Roc_Windows_Spec_Foo")),
+		dup_exact: Boot.env_catalogue(["APP_FLAG", "APP_FLAG"]) == Err(DuplicateVar("APP_FLAG")),
+		dup_case: Boot.env_catalogue(["APP_FLAG", "app_flag"]) == Err(DuplicateVar("app_flag")),
+	} == {
+		full: True,
+		excess: True,
+		empty: True,
+		max_len: True,
+		too_long: True,
+		equals: True,
+		hidden_drive: True,
+		nul: True,
+		reserved_upper: True,
+		reserved_prefix: True,
+		reserved_mixed: True,
+		dup_exact: True,
+		dup_case: True,
+	}
 }
 
 read_default : List(U8) -> Try(Boot.Facts, Boot.EnvironmentError)

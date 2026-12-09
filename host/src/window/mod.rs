@@ -174,8 +174,11 @@ impl App {
             .effects
             .snapshot(true)
             .map_err(|fact| fact.to_string())?;
-        let boot =
-            declarations.boot(&facts, |session, key| app.effects.boot_value(session, key))?;
+        let boot = declarations.boot(
+            &facts,
+            |session, key| app.effects.boot_value(session, key),
+            |key| app.effects.boot_env(key),
+        )?;
         let _tick = recording::tick(crate::observe::TickKind::Deliver);
         let turn = recording::turn(None, false);
         // Mount stays on the window thread, where the startup pass set the
@@ -5604,6 +5607,7 @@ mod turn_tests {
                 output: spec_dir.join("output"),
                 local: Vec::new(),
                 session: Vec::new(),
+                env: Vec::new(),
                 initial_time: 0,
                 live_time: false,
                 live_http: false,
@@ -6051,6 +6055,7 @@ mod turn_tests {
                 output: spec_dir.join("output"),
                 local: Vec::new(),
                 session: Vec::new(),
+                env: Vec::new(),
                 initial_time: 0,
                 live_time: false,
                 live_http: false,

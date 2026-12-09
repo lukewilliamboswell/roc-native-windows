@@ -169,6 +169,33 @@ and 121 (`bind_buffer`) are used by core services.
 | Unassigned | 24–39, 64–119, 122–123, 208 and above
 |===
 
+== Boot and declaration sections
+
+Each declared boot input uses a matching section tag byte in both
+`roc_engine_keys` (program declarations) and `roc_engine_init` /
+`Engine.environment` (boot and snapshot payloads).
+
+[cols="1,2,2,4",options="header"]
+|===
+| Tag | Declaration (`roc_engine_keys`) | Boot / snapshot (`Boot.read_environment`) | Notes
+| 1 | — | `location` | Initial route URL string.
+| 2 | `storage_keys` | `local-storage` | Local storage availability flag and key-value pairs.
+| 3 | — | `connectivity` | Online flag.
+| 4 | — | `visibility` | Visibility flag.
+| 5 | — | — | Unused.
+| 6 | `media` | `media` | Declared media query match flags.
+| 7 | — | `time` | Signed 64-bit Unix millisecond timestamp.
+| 8 | — | `seed` | 128-bit entropy seed.
+| 9 | — | `languages` | Preferred BCP-47 language list (1–16 entries).
+| 10 | `zone_days` | `time-zone` | Time-zone probe span (`u16` days) and offset table.
+| 11 | `session_keys` | `session-storage` | Session storage availability flag and key-value pairs.
+| 12 | `env_vars` | `env` | Declared environment variables (`count` + key-value string pairs; max 64 vars, 256-byte names, 32,768-byte values).
+| 13 | — | `root` | Engine mount root framing.
+| 14 | `startup` | `startup` | Engine startup profile framing.
+| 15 | `worker_budget_mib` | — | Pool-wide worker memory budget (`u32` MiB, 0 for `Auto`).
+| 16–255 | Unassigned | Unassigned |
+|===
+
 == Loopback ports
 
 Ports on `127.0.0.1` for test servers, fixtures, and benchmarks. The

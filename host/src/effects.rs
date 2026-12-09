@@ -48,7 +48,7 @@ use crate::observe::{self, Detail, EffectEvent};
 use crate::regional::{self, Snapshot, Unsampled};
 use crate::spec::effects::{self as spec_effects, Simulated};
 use crate::spec::plan::valid_file_name;
-use crate::wire::{Declarations, Reader, service_answer};
+use crate::wire::{Declarations, MAX_ENV_VALUE_BYTES, Reader, service_answer};
 use crate::work::{self, Span};
 use crate::{Event, Result};
 
@@ -716,6 +716,7 @@ pub(crate) struct SpecOptions {
     pub(crate) output: PathBuf,
     pub(crate) local: Vec<(String, String)>,
     pub(crate) session: Vec<(String, String)>,
+    pub(crate) env: Vec<(String, String)>,
     pub(crate) initial_time: i64,
     pub(crate) live_time: bool,
     pub(crate) live_http: bool,
@@ -778,6 +779,7 @@ pub(crate) struct Effects {
     streams: streams::Streams,
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
+    env: HashMap<String, String>,
     local: Option<storage::Store>,
     bookmarks: Option<bookmarks::Store>,
     /// Save As copies running off the UI thread, and their failures.
@@ -807,6 +809,7 @@ impl Effects {
         let local_root = storage::Local::discover();
         let bookmarks = local_root.clone().map(bookmarks::Store::new);
         let local = local_root.map(storage::Store::start);
+        let env = read_declared_env(&declarations.env_vars);
         Ok(Self {
             started: job_input::epoch(),
             declarations,
@@ -822,6 +825,7 @@ impl Effects {
             streams: streams::Streams::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
+            env,
             local,
             bookmarks,
             saving: Arc::default(),
@@ -858,6 +862,19 @@ impl Effects {
         for (key, value) in std::mem::take(&mut options.session) {
             self.storage(3, &key, Some(value))?;
         }
+        let mut spec_env = HashMap::new();
+        for (raw_key, value) in std::mem::take(&mut options.env) {
+            if value.len() <= MAX_ENV_VALUE_BYTES
+                && let Some(declared) = self
+                    .declarations
+                    .env_vars
+                    .iter()
+                    .find(|k| k.eq_ignore_ascii_case(&raw_key))
+            {
+                spec_env.insert(declared.clone(), value);
+            }
+        }
+        self.env = spec_env;
         self.spec = Some(SpecState::new(options));
         self.workers = None;
         Ok(())
@@ -2152,16 +2169,21 @@ impl Effects {
         };
         let local = sampled(false, &declarations.local_keys);
         let session = sampled(true, &declarations.session_keys);
+        let env = self.env.clone();
         let encode = move |facts: std::result::Result<Snapshot, Unsampled>| match facts {
             Ok(facts) => {
-                let body = declarations.environment(&facts, |is_session, key| {
-                    if is_session {
-                        session.get(key)
-                    } else {
-                        local.get(key)
-                    }
-                    .cloned()
-                });
+                let body = declarations.environment(
+                    &facts,
+                    |is_session, key| {
+                        if is_session {
+                            session.get(key)
+                        } else {
+                            local.get(key)
+                        }
+                        .cloned()
+                    },
+                    |key| env.get(key).cloned(),
+                );
                 service_answer(true, ENVIRONMENT_SNAPSHOT, 0, &body)
             }
             Err(fact) => service_answer(true, ENVIRONMENT_UNSAMPLED, 0, &[fact as u8]),
@@ -2240,6 +2262,10 @@ impl Effects {
             return self.session.get(key).cloned();
         }
         self.local.as_ref()?.read(key).ok()
+    }
+
+    pub(crate) fn boot_env(&self, key: &str) -> Option<String> {
+        self.env.get(key).cloned()
     }
 
     pub(crate) fn storage(&mut self, op: u8, key: &str, value: Option<String>) -> Result<()> {
@@ -2681,6 +2707,26 @@ fn put_string(output: &mut Vec<u8>, string: &str) {
     output.extend(string.as_bytes());
 }
 
+fn read_declared_env(declared: &[String]) -> HashMap<String, String> {
+    read_declared_env_with(declared, |key| std::env::var_os(key))
+}
+
+fn read_declared_env_with(
+    declared: &[String],
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for key in declared {
+        if let Some(raw) = lookup(key)
+            && let Some(text) = raw.to_str()
+            && text.len() <= MAX_ENV_VALUE_BYTES
+        {
+            out.insert(key.clone(), text.to_owned());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2691,6 +2737,7 @@ mod tests {
             output: PathBuf::new(),
             local: Vec::new(),
             session: Vec::new(),
+            env: Vec::new(),
             initial_time: 0,
             live_time: false,
             live_http: false,
@@ -3053,6 +3100,7 @@ mod tests {
             output: PathBuf::new(),
             local: Vec::new(),
             session: Vec::new(),
+            env: Vec::new(),
             initial_time: 0,
             live_time: false,
             live_http: false,
@@ -3831,5 +3879,105 @@ offset 100 60",
             spec_override.get(&4),
             Some(&system::machine_id_answer(0, "other-machine-fingerprint"))
         );
+    }
+
+    #[test]
+    fn declared_env_reads_allowlist_only_and_handles_edge_cases() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let declared = vec![
+            "APP_FLAG".to_owned(),
+            "APP_EMPTY".to_owned(),
+            "APP_UNSET".to_owned(),
+            "APP_MAX".to_owned(),
+            "APP_TOO_LARGE".to_owned(),
+            "APP_BAD_UTF16".to_owned(),
+        ];
+        let mut queried = Vec::new();
+        let exact_max = "x".repeat(MAX_ENV_VALUE_BYTES);
+        let over_max = "x".repeat(MAX_ENV_VALUE_BYTES + 1);
+        let env = read_declared_env_with(&declared, |key| {
+            queried.push(key.to_owned());
+            match key {
+                "APP_FLAG" => Some(OsString::from("1")),
+                "APP_EMPTY" => Some(OsString::new()),
+                "APP_UNSET" => None,
+                "APP_MAX" => Some(OsString::from(exact_max.as_str())),
+                "APP_TOO_LARGE" => Some(OsString::from(over_max.as_str())),
+                "APP_BAD_UTF16" => Some(OsString::from_wide(&[0xD800])),
+                _ => panic!("queried undeclared key: {key}"),
+            }
+        });
+        assert_eq!(queried, declared);
+        assert_eq!(env.get("APP_FLAG").map(String::as_str), Some("1"));
+        assert_eq!(env.get("APP_EMPTY").map(String::as_str), Some(""));
+        assert_eq!(env.get("APP_UNSET"), None);
+        assert_eq!(
+            env.get("APP_MAX").map(String::len),
+            Some(MAX_ENV_VALUE_BYTES)
+        );
+        assert_eq!(env.get("APP_TOO_LARGE"), None);
+        assert_eq!(env.get("APP_BAD_UTF16"), None);
+    }
+
+    #[test]
+    fn declared_env_live_reads_and_spec_isolation() {
+        let live_windir = std::env::var("WINDIR").expect("WINDIR is always set on Windows");
+        let declarations = Declarations {
+            env_vars: vec![
+                "WinDir".into(),
+                "APP_EXPERIMENTAL_FEATURES".into(),
+                "APP_EMPTY".into(),
+            ],
+            ..Declarations::default()
+        };
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, declarations).unwrap();
+
+        // Live startup reads only declared keys case-insensitively and preserves declared spelling.
+        assert_eq!(effects.boot_env("WinDir"), Some(live_windir));
+        assert_eq!(effects.boot_env("WINDIR"), None);
+        assert_eq!(effects.boot_env("PATH"), None);
+
+        // Configuring spec mode completely clears host process env and maps only declared spec env.
+        let mut options = spec_options(1);
+        options.env = vec![
+            ("app_experimental_features".into(), "1".into()),
+            ("APP_EMPTY".into(), String::new()),
+            ("UNDECLARED_SECRET".into(), "must-not-leak".into()),
+        ];
+        effects.configure_spec(options).unwrap();
+
+        assert_eq!(effects.boot_env("WinDir"), None);
+        assert_eq!(
+            effects.boot_env("APP_EXPERIMENTAL_FEATURES"),
+            Some("1".into())
+        );
+        assert_eq!(effects.boot_env("APP_EMPTY"), Some(String::new()));
+        assert_eq!(effects.boot_env("UNDECLARED_SECRET"), None);
+
+        // Environment refresh (service kind 22) carries the exact same declared env snapshot in section 12.
+        effects.start(7, 22, 0, &[], &mut Reader::new(&[])).unwrap();
+        let reply = answers(&mut effects, &receive, 1);
+        let bytes = reply.get(&7).unwrap();
+        assert!(bytes.starts_with(&[32, 1, 31, 0]));
+        let mut frame = Reader::new(&bytes[12..]);
+        let mut section_12 = None;
+        while !frame.done() {
+            let tag = frame.u8().unwrap();
+            let len = frame.u32().unwrap() as usize;
+            let body = frame.raw(len).unwrap();
+            if tag == 12 {
+                section_12 = Some(body);
+            }
+        }
+        let mut pairs = Reader::new(section_12.expect("missing section 12 in snapshot"));
+        assert_eq!(pairs.u32().unwrap(), 2);
+        assert_eq!(pairs.str().unwrap(), "APP_EXPERIMENTAL_FEATURES");
+        assert_eq!(pairs.str().unwrap(), "1");
+        assert_eq!(pairs.str().unwrap(), "APP_EMPTY");
+        assert_eq!(pairs.str().unwrap(), "");
+        assert!(pairs.done());
     }
 }

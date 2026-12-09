@@ -164,6 +164,7 @@ fn read_setup(
         output: output.to_owned(),
         local: Vec::new(),
         session: Vec::new(),
+        env: Vec::new(),
         initial_time: 0,
         live_time: demo,
         live_http: demo,
@@ -214,6 +215,12 @@ fn read_setup(
             }
             ("setup-session-storage", [key, value]) => {
                 options.session.push(((*key).into(), (*value).into()))
+            }
+            ("setup-env", [key, value]) => {
+                if key.is_empty() || key.contains('=') || key.contains('\0') {
+                    return Err(step.problem("env name must be nonempty and contain no '=' or NUL"));
+                }
+                options.env.push(((*key).into(), (*value).into()));
             }
             ("setup-worker-pool", [count]) => {
                 options.worker_limit = number(count).map_err(parse)?;

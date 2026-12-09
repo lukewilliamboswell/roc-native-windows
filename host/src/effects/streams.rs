@@ -293,6 +293,7 @@ mod tests {
             output: PathBuf::new(),
             local: Vec::new(),
             session: Vec::new(),
+            env: Vec::new(),
             initial_time: 0,
             live_time: false,
             live_http: false,
