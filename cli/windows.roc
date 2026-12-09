@@ -1138,6 +1138,12 @@ spec_setup = |expr| {
 		}
 		Form([Word(verb, _), Quoted(key, _), Quoted(value, _)], _) if ["local-storage", "session-storage"].contains(verb) =>
 			Ok(("setup-${verb}", [key, value]))
+		Form([Word("env", _), Quoted(key, key_pos), Quoted(value, _)], _) => {
+			if key.is_empty() or key.contains("=") or key.to_utf8().contains(0) {
+				return Err(spec_error(key_pos, "Expected a nonempty environment variable name without '=' or NUL"))
+			}
+			Ok(("setup-env", [key, value]))
+		}
 		_ => Err(spec_error(at, "Unknown setup form or invalid arguments"))
 	}?
 	Ok({ pos: at, op, fields })
@@ -1604,7 +1610,15 @@ spec_check_setup = |setup| {
 	live = setup.keep_if(|step| step.op == "setup-live-effects").fold([], |scopes, step| scopes.concat(step.fields))
 	var $seen = []
 	var $paths = []
+	var $env_names = []
 	for step in setup {
+		if step.op == "setup-env" {
+			name = ascii_lower(step.fields.first() ?? "")
+			if $env_names.contains(name) {
+				return Err(spec_error(step.pos, "This environment variable is already set in this setup"))
+			}
+			$env_names = $env_names.append(name)
+		}
 		(effect, target, path) = match step.op {
 			"setup-tcp-fixture" => ("tcp", step.fields.take_first(2), step.fields.last() ?? "")
 			"setup-process-fixture" => ("cmd", step.fields.take_first(2), step.fields.last() ?? "")
@@ -3600,4 +3614,38 @@ expect {
 		"(test \"a\" (steps (folder (within (folder-button \"Pick\") (dialog \"D\")) \"dir\")))",
 	]
 	invalid.keep_if(|source| spec_parse("bad-pickers.scm", source).is_ok()) == []
+}
+
+## Setup (env "KEY" "VALUE") lowers to setup-env and allows empty values.
+expect {
+	source =
+		\\(test "env"
+		\\  (setup
+		\\    (env "APP_EXPERIMENTAL_FEATURES" "1")
+		\\    (env "APP_EMPTY" ""))
+		\\  (steps
+		\\    (expect-visible (window "Main"))))
+	actual = match spec_parse("env.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	actual == [
+		("setup-env", ["APP_EXPERIMENTAL_FEATURES", "1"]),
+		("setup-env", ["APP_EMPTY", ""]),
+		("expect-visible", ["1", "window", "Main"]),
+	]
+}
+
+## Setup (env ...) rejects empty names, '=' in names, wrong shapes and ASCII case-insensitive duplicates.
+expect {
+	invalid = [
+		"(test \"a\" (setup (env \"\" \"1\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"A=B\" \"1\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"APP_FLAG\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env APP_FLAG \"1\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"APP_FLAG\" 1)) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"APP_FLAG\" \"1\") (env \"APP_FLAG\" \"2\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"APP_FLAG\" \"1\") (env \"app_flag\" \"2\")) (steps (expect-visible (window \"Main\"))))",
+	]
+	invalid.keep_if(|source| spec_parse("bad-env.scm", source).is_ok()) == []
 }

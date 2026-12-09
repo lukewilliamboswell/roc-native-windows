@@ -144,6 +144,13 @@ pub(crate) fn put_str(bytes: &mut Vec<u8>, text: &str) {
 
 /// Maximum declared worker memory budget in MiB (1 TiB).
 pub(crate) const MAX_WORKER_BUDGET_MIB: u32 = 1_048_576;
+/// Maximum number of declared environment variables (section 12).
+pub(crate) const MAX_ENV_VARS: usize = 64;
+/// Maximum UTF-8 byte length of a declared environment variable name.
+pub(crate) const MAX_ENV_KEY_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of a declared environment variable value.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_ENV_VALUE_BYTES: usize = 32_768;
 
 #[derive(Clone, Default)]
 pub(crate) struct Declarations {
@@ -151,6 +158,7 @@ pub(crate) struct Declarations {
     pub(crate) media_queries: Vec<String>,
     pub(crate) zone_days: u16,
     pub(crate) session_keys: Vec<String>,
+    pub(crate) env_vars: Vec<String>,
     pub(crate) startup: Vec<u8>,
     /// Declared worker memory budget in MiB, or 0 for `Auto` (section 15).
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -161,7 +169,7 @@ impl Declarations {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let mut out = Self::default();
         let mut reader = Reader::new(bytes);
-        for expected in [2, 6, 10, 11, 14] {
+        for expected in [2, 6, 10, 11, 12, 14] {
             let tag = reader.u8()?;
             let len = reader.u32()? as usize;
             let section = reader.raw(len)?;
@@ -174,6 +182,7 @@ impl Declarations {
                 6 => out.media_queries = read_strings(&mut body)?,
                 10 => out.zone_days = body.u16()?,
                 11 => out.session_keys = read_strings(&mut body)?,
+                12 => out.env_vars = read_env_vars(&mut body)?,
                 14 => {
                     out.startup = section.to_vec();
                     continue;
@@ -213,6 +222,7 @@ impl Declarations {
         &self,
         snapshot: &Snapshot,
         mut lookup: impl FnMut(bool, &str) -> Option<String>,
+        env_lookup: impl FnMut(&str) -> Option<String>,
     ) -> Vec<u8> {
         let mut result = Vec::new();
         let mut url = Vec::new();
@@ -250,6 +260,7 @@ impl Declarations {
             11,
             &storage_pairs(&self.session_keys, |key| lookup(true, key)),
         );
+        put_section(&mut result, 12, &env_pairs(&self.env_vars, env_lookup));
         result
     }
 
@@ -257,8 +268,9 @@ impl Declarations {
         &self,
         snapshot: &Snapshot,
         lookup: impl FnMut(bool, &str) -> Option<String>,
+        env_lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Vec<u8>> {
-        let mut result = self.environment(snapshot, lookup);
+        let mut result = self.environment(snapshot, lookup, env_lookup);
         let mut startup = Reader::new(&self.startup);
         match startup.u8()? {
             0 => {
@@ -290,6 +302,43 @@ fn read_strings(reader: &mut Reader<'_>) -> Result<Vec<String>> {
     (0..reader.u32()?).map(|_| reader.str()).collect()
 }
 
+fn read_env_vars(reader: &mut Reader<'_>) -> Result<Vec<String>> {
+    let count = reader.u32()? as usize;
+    if count > MAX_ENV_VARS {
+        return Err(format!(
+            "declared environment variables ({count}) exceed {MAX_ENV_VARS}"
+        ));
+    }
+    let mut vars = Vec::with_capacity(count);
+    let mut seen = BTreeSet::new();
+    for _ in 0..count {
+        let name = reader.str()?;
+        if name.is_empty() || name.len() > MAX_ENV_KEY_BYTES {
+            return Err(format!(
+                "declared environment variable {name:?} must be 1 to {MAX_ENV_KEY_BYTES} UTF-8 bytes"
+            ));
+        }
+        if name.contains('\0') || name.contains('=') {
+            return Err(format!(
+                "declared environment variable {name:?} must not contain '=' or NUL"
+            ));
+        }
+        let upper = name.to_ascii_uppercase();
+        if upper.starts_with("ROC_WINDOWS_SPEC") {
+            return Err(format!(
+                "declared environment variable {name:?} uses reserved ROC_WINDOWS_SPEC prefix"
+            ));
+        }
+        if !seen.insert(upper) {
+            return Err(format!(
+                "declared environment variable {name:?} is duplicated"
+            ));
+        }
+        vars.push(name);
+    }
+    Ok(vars)
+}
+
 fn storage_pairs(keys: &[String], mut get: impl FnMut(&str) -> Option<String>) -> Vec<u8> {
     let mut bytes = vec![1, 0, 0, 0, 0];
     let mut count = 0_u32;
@@ -301,6 +350,20 @@ fn storage_pairs(keys: &[String], mut get: impl FnMut(&str) -> Option<String>) -
         }
     }
     bytes[1..5].copy_from_slice(&count.to_le_bytes());
+    bytes
+}
+
+fn env_pairs(keys: &[String], mut get: impl FnMut(&str) -> Option<String>) -> Vec<u8> {
+    let mut bytes = vec![0, 0, 0, 0];
+    let mut count = 0_u32;
+    for key in keys {
+        if let Some(value) = get(key) {
+            put_str(&mut bytes, key);
+            put_str(&mut bytes, &value);
+            count += 1;
+        }
+    }
+    bytes[0..4].copy_from_slice(&count.to_le_bytes());
     bytes
 }
 
@@ -1887,15 +1950,25 @@ mod tests {
     fn boot_read_copies_declared_storage_and_frames_sections() {
         let source = Declarations {
             local_keys: vec!["key".into()],
+            env_vars: vec!["APP_FLAG".into(), "APP_EMPTY".into(), "APP_UNSET".into()],
             startup: vec![0],
             ..Declarations::default()
         };
         let bytes = source
-            .boot(&Snapshot::simulated(123, 3), |session, key| {
-                assert!(!session);
-                assert_eq!(key, "key");
-                Some("value".into())
-            })
+            .boot(
+                &Snapshot::simulated(123, 3),
+                |session, key| {
+                    assert!(!session);
+                    assert_eq!(key, "key");
+                    Some("value".into())
+                },
+                |key| match key {
+                    "APP_FLAG" => Some("1".into()),
+                    "APP_EMPTY" => Some(String::new()),
+                    "APP_UNSET" => None,
+                    other => panic!("unexpected env lookup: {other}"),
+                },
+            )
             .unwrap();
         let mut frame = Reader::new(&bytes);
         let mut tags = Vec::new();
@@ -1911,23 +1984,42 @@ mod tests {
                 assert_eq!(values.str().unwrap(), "key");
                 assert_eq!(values.str().unwrap(), "value");
             }
+            if tag == 12 {
+                let mut values = Reader::new(section);
+                assert_eq!(values.u32().unwrap(), 2);
+                assert_eq!(values.str().unwrap(), "APP_FLAG");
+                assert_eq!(values.str().unwrap(), "1");
+                assert_eq!(values.str().unwrap(), "APP_EMPTY");
+                assert_eq!(values.str().unwrap(), "");
+                assert!(values.done());
+            }
         }
-        assert_eq!(tags, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14]);
+        assert_eq!(tags, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
 
-        let mut keys = Vec::new();
-        for (tag, body) in [
-            (2_u8, vec![0; 4]),
-            (6, vec![0; 4]),
-            (10, vec![3, 0]),
-            (11, vec![0; 4]),
-            (14, vec![0]),
-        ] {
-            keys.push(tag);
-            ints(&mut keys, &[body.len() as u32]);
-            keys.extend(body);
-        }
+        let build_declarations = |env_names: &[&str]| {
+            let mut env_body = (env_names.len() as u32).to_le_bytes().to_vec();
+            for name in env_names {
+                put_str(&mut env_body, name);
+            }
+            let mut keys = Vec::new();
+            for (tag, body) in [
+                (2_u8, vec![0; 4]),
+                (6, vec![0; 4]),
+                (10, vec![3, 0]),
+                (11, vec![0; 4]),
+                (12, env_body),
+                (14, vec![0]),
+            ] {
+                keys.push(tag);
+                ints(&mut keys, &[body.len() as u32]);
+                keys.extend(body);
+            }
+            keys
+        };
+        let keys = build_declarations(&["APP_FLAG", "MY_FEATURE_FLAG"]);
         let decoded = Declarations::decode(&keys).unwrap();
         assert_eq!(decoded.zone_days, 3);
+        assert_eq!(decoded.env_vars, ["APP_FLAG", "MY_FEATURE_FLAG"]);
         assert_eq!(decoded.worker_budget_mib, 0);
 
         let with_section_15 = |body: &[u8]| {
@@ -1961,6 +2053,31 @@ mod tests {
         );
         assert!(Declarations::decode(&with_section_15(&[1, 2])).is_err());
         assert!(Declarations::decode(&with_section_15(&[0, 0, 0, 0, 0])).is_err());
+
+        // Section 12 validation enforces bounds, forbidden characters, reserved prefix, and uniqueness.
+        let max_names: Vec<String> = (0..MAX_ENV_VARS).map(|i| format!("APP_VAR_{i}")).collect();
+        let max_refs: Vec<&str> = max_names.iter().map(String::as_str).collect();
+        assert_eq!(
+            Declarations::decode(&build_declarations(&max_refs))
+                .unwrap()
+                .env_vars
+                .len(),
+            MAX_ENV_VARS
+        );
+        let mut over_refs = max_refs;
+        over_refs.push("APP_OVER");
+        assert!(Declarations::decode(&build_declarations(&over_refs)).is_err());
+        assert!(Declarations::decode(&build_declarations(&[""])).is_err());
+        let ok_len = "A".repeat(MAX_ENV_KEY_BYTES);
+        let too_long = "A".repeat(MAX_ENV_KEY_BYTES + 1);
+        assert!(Declarations::decode(&build_declarations(&[&ok_len])).is_ok());
+        assert!(Declarations::decode(&build_declarations(&[&too_long])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["A=B"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["=C:"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["A\0B"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["ROC_WINDOWS_SPEC"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["roc_windows_spec_verify"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["APP_FLAG", "app_flag"])).is_err());
     }
 
     // A firing that could not read the wall clock once reused the empty

@@ -159,11 +159,16 @@ wrap = |props, shared| {
 		Ok(queries) => queries
 		Err(err) => crash Boot.format_media_catalogue_error(err)
 	}
+	env_vars = match Boot.env_catalogue(props.env_vars) {
+		Ok(vars) => vars
+		Err(err) => crash Boot.format_env_catalogue_error(err)
+	}
 	declarations = [
 		{ section: 2, bytes: names(props.storage_keys), entries: [] },
 		{ section: 6, bytes: names(media), entries: [] },
 		{ section: 10, bytes: [props.zone_days.to_u8_wrap(), props.zone_days.shr_zf_wrap(8).to_u8_wrap()], entries: [] },
 		{ section: 11, bytes: names(props.session_keys), entries: [] },
+		{ section: 12, bytes: names(env_vars), entries: [] },
 	]
 	declared = declarations.fold(shared, EngineHost.with_declaration)
 	# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
@@ -218,7 +223,7 @@ boot_facts = |props, bytes| {
 		Ok(boot) => boot
 		Err(err) => crash Boot.format_environment_error(err)
 	}
-	match Boot.check_keys(facts, { local_keys: props.storage_keys, session_keys: props.session_keys }) {
+	match Boot.check_keys(facts, { local_keys: props.storage_keys, session_keys: props.session_keys, env_vars: props.env_vars }) {
 		Ok(_) => facts
 		Err(err) => crash Boot.format_key_check_error(err)
 	}
@@ -257,7 +262,21 @@ expect {
 	budgeted_tags = tags(budgeted_keys)
 	default_15 = default_tags.find_first(|(tag, _)| tag == 15)
 	budgeted_15 = budgeted_tags.find_first(|(tag, _)| tag == 15)
-	default_tags.map(|(tag, _)| tag) == [2, 6, 10, 11, 14, 15]
+	default_tags.map(|(tag, _)| tag) == [2, 6, 10, 11, 12, 14, 15]
 		and default_15 == Ok((15, [0, 0, 0, 0]))
 		and budgeted_15 == Ok((15, [0, 2, 0, 0]))
+}
+
+## Boot section 12 (env) passes cleanly through EngineHost section splitting before root (13).
+expect {
+	env_program = ProgramCore.program_boot(
+		{ env_vars: ["APP_FLAG"] },
+		|boot| Shared.text(Boot.boot_env(boot, "APP_FLAG") ?? "missing"),
+	)
+	driver = ProgramCore.driver(env_program)
+	put_section = |bytes, tag, body| ServiceWire.put_u32(bytes.append(tag), body.len().to_u32_wrap()).concat(body)
+	root_body = ServiceWire.put_str(ServiceWire.put_str([0], ""), "div")
+	boot_bytes = put_section(put_section(Boot.write_environment({ env: [("APP_FLAG", "enabled")] }), 13, root_body), 14, [0])
+	(_, cmds, _) = (driver.init)(boot_bytes)
+	!cmds.is_empty()
 }

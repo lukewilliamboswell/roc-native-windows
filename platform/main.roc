@@ -114,9 +114,10 @@ Handle : Box(EngineHost.App(Store))
 version_for_host : () -> U32
 version_for_host = || (ProgramCore.driver(main)).version
 
-## The program's declaration sections (2, 6, 10, 11, 14 and 15), which tell the
-## host what to read before mount: storage keys, media queries, the zone span,
-## the startup profile and the worker memory budget.
+## The program's declaration sections (2, 6, 10, 11, 12, 14 and 15), which tell
+## the host what to read before mount: storage keys, media queries, the zone
+## span, session keys, declared environment variables, the startup profile and
+## the worker memory budget.
 keys_for_host : () -> List(U8)
 keys_for_host = || ((ProgramCore.driver(main)).keys)()
 

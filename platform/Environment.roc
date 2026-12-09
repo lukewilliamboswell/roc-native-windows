@@ -93,9 +93,9 @@ Environment := [].{
 
 	## Build the immutable validation prefix a snapshot reader needs. Flags on
 	## the wire have no query names. The declaration is the only authority for
-	## their order and for the local/session keys a sampler may return.
+	## their order and for the local, session and environment keys a sampler may return.
 	snapshot_declarations : Boot.ProgramProps -> List(U8)
-	snapshot_declarations = |props| named_list(named_list(named_list([], props.media), props.storage_keys), props.session_keys)
+	snapshot_declarations = |props| named_list(named_list(named_list(named_list([], props.media), props.storage_keys), props.session_keys), props.env_vars)
 
 	## Attach immutable declaration facts at the platform-to-engine boundary.
 	## Reject malformed original framing before forwarding it to the engine.
@@ -151,22 +151,25 @@ read_snapshot = |payload| {
 	(media, after_media) = take_names(payload, 0) ? |err| Wire(err)
 	(local_keys, after_local) = take_names(payload, after_media) ? |err| Wire(err)
 	(session_keys, after_session) = take_names(payload, after_local) ? |err| Wire(err)
-	if after_session == payload.len() {
+	(env_vars, after_env) = take_names(payload, after_session) ? |err| Wire(err)
+	if after_env == payload.len() {
 		return Err(MissingBody)
 	}
-	facts = Boot.read_environment(payload.drop_first(after_session), media) ? |err| Boot(err)
-	Boot.check_keys(facts, { local_keys, session_keys }) ? |err| Keys(err)
+	facts = Boot.read_environment(payload.drop_first(after_env), media) ? |err| Boot(err)
+	Boot.check_keys(facts, { local_keys, session_keys, env_vars }) ? |err| Keys(err)
 	Ok(facts)
 }
 
 expect {
 	props : Boot.ProgramProps
-	props = { media: ["(color)"], storage_keys: ["theme"], session_keys: ["draft"] }
+	props = { media: ["(color)"], storage_keys: ["theme"], session_keys: ["draft"], env_vars: ["APP_FLAG"] }
 	facts : Boot.Facts
-	facts = { url: "/route?query#fragment", now_ms: -7, seed: 41, media: [("(color)", True)], storage: [("theme", "dark")], session: [("draft", "x")] }
+	facts = { url: "/route?query#fragment", now_ms: -7, seed: 41, media: [("(color)", True)], storage: [("theme", "dark")], session: [("draft", "x")], env: [("APP_FLAG", "1")] }
 	prefix = Environment.snapshot_declarations(props)
 	bytes = Boot.write_environment(facts)
+	undeclared_bytes = Boot.write_environment({ ..facts, env: [("OTHER_FLAG", "1")] })
 	read_snapshot(prefix.concat(bytes)) == Ok(facts)
+		and read_snapshot(prefix.concat(undeclared_bytes)) == Err(Keys(UndeclaredEnvVar("OTHER_FLAG")))
 }
 
 ## Refresh failures decode to the fact or condition the host reported.
