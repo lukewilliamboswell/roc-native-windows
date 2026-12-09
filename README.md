@@ -79,7 +79,7 @@ More examples in [`examples/`](examples/): [**Variants**](examples/variants/), [
 
 ## Architecture
 
-`roc-native-windows` splits UI into three testable layers: pure Roc Fluent 2 controls built from eight primitives, a Win32-free Rust scene and accessibility core, and a thin single-surface Windows host shell with zero per-control child HWNDs. See the [architecture guide](docs/architecture.adoc) for the full design.
+`roc-native-windows` splits UI into three testable layers: pure Roc Fluent 2 controls built from eight primitives, a portable Rust scene and accessibility engine, and a native Windows host presenting each window on a single DirectComposition surface with Windows UI Automation and Mica/Acrylic backdrops. See the [architecture guide](docs/architecture.adoc) for the full design.
 
 ```mermaid
 flowchart LR
