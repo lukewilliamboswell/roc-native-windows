@@ -42,6 +42,8 @@ pub enum NodeKind {
     Canvas,
     /// `prim-layer`: columnar marks inside a `prim-canvas`.
     Layer,
+    /// `prim-image`: retained premultiplied RGBA8 bitmap.
+    Image,
 }
 
 impl NodeKind {
@@ -56,6 +58,7 @@ impl NodeKind {
             "prim-text-edit" => Some(Self::TextEdit),
             "prim-canvas" => Some(Self::Canvas),
             "prim-layer" => Some(Self::Layer),
+            "prim-image" => Some(Self::Image),
             _ => None,
         }
     }
@@ -71,6 +74,7 @@ impl NodeKind {
             Self::TextEdit => "prim-text-edit",
             Self::Canvas => "prim-canvas",
             Self::Layer => "prim-layer",
+            Self::Image => "prim-image",
         }
     }
 }
@@ -297,6 +301,15 @@ pub enum ScrollAxis {
     Y,
     X,
     Both,
+}
+
+/// Bitmap scaling mode for `prim-image` (`image-fit` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageFit {
+    #[default]
+    Contain,
+    Cover,
+    Fill,
 }
 
 /// Input masking mode for `prim-text-edit` (`input-mode` wire attr).

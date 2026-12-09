@@ -12,8 +12,8 @@ use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
     A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, CursorKind,
     EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule,
-    GridColumns, InputMode, LayoutDir, PickMode, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind,
-    StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
+    GridColumns, ImageFit, InputMode, LayoutDir, PickMode, ScrollAxis, ShadowLayer, ShapeBar,
+    ShapeKind, StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -1007,6 +1007,16 @@ pub fn parse_stroke_scaling(value: &str) -> Option<StrokeScaling> {
         "world" => Some(StrokeScaling::World),
         "screen" => Some(StrokeScaling::Screen),
         _ => None,
+    }
+}
+
+/// Parse `image-fit` (`contain` | `cover` | `fill`).
+#[must_use]
+pub fn parse_image_fit(value: &str) -> ImageFit {
+    match value.trim() {
+        "cover" => ImageFit::Cover,
+        "fill" => ImageFit::Fill,
+        _ => ImageFit::Contain,
     }
 }
 

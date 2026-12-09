@@ -1319,3 +1319,52 @@ fn large_layers_expose_a_window_around_the_focused_mark() {
         [mark_node_id(bars, 11), mark_node_id(bars, 12)]
     );
 }
+
+#[test]
+fn prim_image_defaults_to_image_role_and_honors_override_and_hidden() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "200"), ("layout-h", "100")]);
+
+    let photo = NodeId(2);
+    scene.create_node(photo, NodeKind::Image);
+    scene.set_attr(photo, "layout-w", "48");
+    scene.set_attr(photo, "layout-h", "48");
+    scene.set_attr(photo, "a11y-name", "Company logo");
+
+    let overridden = NodeId(3);
+    scene.create_node(overridden, NodeKind::Image);
+    scene.set_attr(overridden, "layout-w", "48");
+    scene.set_attr(overridden, "layout-h", "48");
+    scene.set_attr(overridden, "a11y-role", "figure");
+    scene.set_attr(overridden, "a11y-name", "Hero figure");
+
+    let decorative = NodeId(4);
+    scene.create_node(decorative, NodeKind::Image);
+    scene.set_attr(decorative, "layout-w", "48");
+    scene.set_attr(decorative, "layout-h", "48");
+    scene.set_attr(decorative, "a11y-hidden", "true");
+
+    scene.set_children(root, &[photo, overridden, decorative]);
+    scene.set_root(Some(root));
+    scene.layout(200.0, 100.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Images");
+
+    let ak_photo = ak_node(&tree, photo);
+    assert_eq!(ak_photo.role(), Role::Image);
+    assert_eq!(ak_photo.label(), Some("Company logo"));
+
+    let ak_overridden = ak_node(&tree, overridden);
+    assert_eq!(ak_overridden.role(), Role::Figure);
+    assert_eq!(ak_overridden.label(), Some("Hero figure"));
+
+    assert!(
+        tree.emitted_node(scene_to_a11y_id(decorative)).is_none(),
+        "decorative a11y-hidden image must be omitted from the accessibility tree"
+    );
+    assert_eq!(
+        ak_node(&tree, root).children(),
+        [scene_to_a11y_id(photo), scene_to_a11y_id(overridden)]
+    );
+}

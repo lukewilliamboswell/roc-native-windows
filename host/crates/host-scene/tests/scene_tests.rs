@@ -1435,3 +1435,206 @@ fn layout_wrap_honors_independent_col_gap_and_row_gap() {
     assert_eq!(r2.x0, 80.0, "explicit col-gap=0 overrides layout-gap");
     assert_eq!(r3.y0, 30.0, "cleared row-gap falls back to layout-gap=10");
 }
+
+/// Build a 4x2 premultiplied RGBA8 test image: outer columns (x=0,3) are blue,
+/// inner columns (x=1,2) are red.
+fn make_4x2_banded_rgba() -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(4 * 2 * 4);
+    for _y in 0..2 {
+        for x in 0..4 {
+            if x == 1 || x == 2 {
+                pixels.extend_from_slice(&[255, 0, 0, 255]);
+            } else {
+                pixels.extend_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+    pixels
+}
+
+#[test]
+fn image_tag_validation_and_natural_aspect_ratio_layout() {
+    assert_eq!(NodeKind::from_tag("prim-image"), Some(NodeKind::Image));
+    assert_eq!(NodeKind::Image.as_tag(), "prim-image");
+
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "300", "200");
+    scene.set_attr(root, "layout-dir", "column");
+    scene.set_attr(root, "layout-align", "start");
+
+    let img = NodeId(2);
+    scene.create_node(img, NodeKind::Image);
+    scene.set_children(root, &[img]);
+    scene.set_root(Some(root));
+
+    // Empty image measures 0x0 when auto-sized.
+    scene.layout(300.0, 200.0, 1.0);
+    assert_eq!(scene.image_natural_size(img), None);
+    let empty_rect = scene.node(img).unwrap().abs_rect;
+    assert_eq!((empty_rect.width(), empty_rect.height()), (0.0, 0.0));
+
+    // Invalid inputs are rejected cleanly without mutating state.
+    assert!(!scene.set_image_premul_rgba(img, 0, 4, Vec::new()));
+    assert!(!scene.set_image_premul_rgba(img, 4, 0, Vec::new()));
+    assert!(!scene.set_image_premul_rgba(img, 4, 2, vec![0; 12]));
+    assert!(!scene.set_image_premul_rgba(root, 4, 2, make_4x2_banded_rgba()));
+    assert!(!scene.set_image_premul_rgba(NodeId(999), 4, 2, make_4x2_banded_rgba()));
+    assert_eq!(scene.image_natural_size(img), None);
+
+    // Valid 40x20 bitmap measures at its natural DIP size (40x20).
+    let pixels_40x20 = vec![255u8; 40 * 20 * 4];
+    assert!(scene.set_image_premul_rgba(img, 40, 20, pixels_40x20));
+    assert_eq!(scene.image_natural_size(img), Some((40, 20)));
+    scene.layout(300.0, 200.0, 1.0);
+    let nat = scene.node(img).unwrap().abs_rect;
+    assert_eq!((nat.width(), nat.height()), (40.0, 20.0));
+
+    // Definite width + auto height preserves 2:1 aspect ratio -> 100x50.
+    scene.set_attr(img, "layout-w", "100");
+    scene.set_attr(img, "layout-h", "auto");
+    scene.layout(300.0, 200.0, 1.0);
+    let by_w = scene.node(img).unwrap().abs_rect;
+    assert!((by_w.width() - 100.0).abs() < 0.1);
+    assert!((by_w.height() - 50.0).abs() < 0.1);
+
+    // Auto width + definite height preserves 2:1 aspect ratio -> 60x30.
+    scene.set_attr(img, "layout-w", "auto");
+    scene.set_attr(img, "layout-h", "30");
+    scene.layout(300.0, 200.0, 1.0);
+    let by_h = scene.node(img).unwrap().abs_rect;
+    assert!((by_h.width() - 60.0).abs() < 0.1);
+    assert!((by_h.height() - 30.0).abs() < 0.1);
+
+    // Non-multiple-of-4 capacity Vec<u8> is handled safely without panicking.
+    let mut odd_cap = Vec::with_capacity(33);
+    odd_cap.extend_from_slice(&make_4x2_banded_rgba());
+    assert!(scene.set_image_premul_rgba(img, 4, 2, odd_cap));
+    assert_eq!(scene.image_natural_size(img), Some((4, 2)));
+}
+
+#[test]
+fn image_fit_modes_radius_opacity_and_clear_render_correctly() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "60", "60");
+    scene.set_attr(root, "layout-dir", "stack");
+
+    // 40x40 image box positioned at (10, 10)..(50, 50) inside a 60x60 frame.
+    let img = NodeId(2);
+    scene.create_node(img, NodeKind::Image);
+    scene.set_attr(img, "layout-pos", "absolute");
+    scene.set_attr(img, "layout-inset", "10,,,10");
+    scene.set_attr(img, "layout-w", "40");
+    scene.set_attr(img, "layout-h", "40");
+    assert!(scene.set_image_premul_rgba(img, 4, 2, make_4x2_banded_rgba()));
+    assert_eq!(
+        scene.node(img).unwrap().image_fit,
+        host_scene::types::ImageFit::Contain
+    );
+
+    scene.set_children(root, &[img]);
+    scene.set_root(Some(root));
+    scene.layout(60.0, 60.0, 1.0);
+
+    let mut renderer = host_scene::SceneRenderer::new(60, 60);
+
+    // 1. Default `Contain`: 4x2 scaled by 10 -> 40x20 centered at y = 20..40.
+    let contain = renderer.render_rgba(&mut scene, 60, 60);
+    assert_eq!(
+        px(&contain.pixels, 60, 30, 30),
+        [255, 0, 0, 255],
+        "contain center is red"
+    );
+    assert_eq!(
+        px(&contain.pixels, 60, 14, 30),
+        [0, 0, 255, 255],
+        "contain left band is blue"
+    );
+    assert_eq!(
+        px(&contain.pixels, 60, 30, 14),
+        [0, 0, 0, 0],
+        "contain top letterbox is empty"
+    );
+    assert_eq!(
+        px(&contain.pixels, 60, 30, 46),
+        [0, 0, 0, 0],
+        "contain bottom letterbox is empty"
+    );
+
+    // 2. `Cover`: 4x2 scaled by 20 -> 80x40 centered at x = -10..70, clipped to 10..50.
+    //    Only the middle red columns (x=1,2 -> 20 DIP each -> 10..50) remain inside the box!
+    scene.set_attr(img, "image-fit", "cover");
+    let cover = renderer.render_rgba(&mut scene, 60, 60);
+    assert_eq!(
+        px(&cover.pixels, 60, 30, 30),
+        [255, 0, 0, 255],
+        "cover center is red"
+    );
+    assert_eq!(
+        px(&cover.pixels, 60, 30, 14),
+        [255, 0, 0, 255],
+        "cover fills top edge (no letterbox)"
+    );
+    assert_eq!(
+        px(&cover.pixels, 60, 22, 30),
+        [255, 0, 0, 255],
+        "cover crops side blue bands"
+    );
+    let cover_near_edge = px(&cover.pixels, 60, 14, 30);
+    assert!(
+        cover_near_edge[0] > cover_near_edge[2] && cover_near_edge[3] == 255,
+        "cover shifts blue band out past left edge: {cover_near_edge:?}"
+    );
+    assert_eq!(
+        px(&cover.pixels, 60, 5, 30),
+        [0, 0, 0, 0],
+        "cover clips left overflow"
+    );
+    assert_eq!(
+        px(&cover.pixels, 60, 55, 30),
+        [0, 0, 0, 0],
+        "cover clips right overflow"
+    );
+
+    // 3. `Fill`: 4x2 stretched to 40x40 (sx=10, sy=20) -> left quarter blue, center red, no letterbox.
+    scene.set_attr(img, "image-fit", "fill");
+    let fill = renderer.render_rgba(&mut scene, 60, 60);
+    assert_eq!(
+        px(&fill.pixels, 60, 30, 14),
+        [255, 0, 0, 255],
+        "fill top center is red"
+    );
+    assert_eq!(
+        px(&fill.pixels, 60, 14, 14),
+        [0, 0, 255, 255],
+        "fill top-left band is blue"
+    );
+    assert_eq!(
+        px(&fill.pixels, 60, 14, 46),
+        [0, 0, 255, 255],
+        "fill bottom-left band is blue"
+    );
+
+    // 4. `radius` clip and `opacity` modulation.
+    scene.set_attr(img, "radius", "16");
+    scene.set_attr(img, "opacity", "0.5");
+    let styled = renderer.render_rgba(&mut scene, 60, 60);
+    assert_eq!(
+        px(&styled.pixels, 60, 10, 10),
+        [0, 0, 0, 0],
+        "rounded corner clips top-left pixel"
+    );
+    let center_half = px(&styled.pixels, 60, 30, 30);
+    assert_near(center_half[0], 128, "half-opacity premul red");
+    assert_eq!(center_half[1], 0);
+    assert_eq!(center_half[2], 0);
+    assert_near(center_half[3], 128, "half-opacity alpha");
+
+    // 5. `clear_image` removes pixels, resets natural size, and marks damage.
+    scene.clear_damage();
+    scene.clear_image(img);
+    assert_eq!(scene.image_natural_size(img), None);
+    assert!(scene.damage().is_dirty(), "clear_image must mark damage");
+    let cleared = renderer.render_rgba(&mut scene, 60, 60);
+    assert_eq!(px(&cleared.pixels, 60, 30, 30), [0, 0, 0, 0]);
+    assert!(cleared.pixels.iter().all(|&b| b == 0));
+}
