@@ -22,7 +22,7 @@ zig_probe_cache = "build/link-inputs/zig-cache"
 # `bench` is the host benchmark app (scripts/bench.roc). It is checked and
 # built with the examples but not shipped or listed in the README. Its
 # scenarios run only through the local `bench` task, never in test-native.
-examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "programs", "tcp", "graphics", "bench"]
+examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "programs", "tcp", "graphics", "fluent", "bench"]
 
 # Specs that need a build variant other than release: the app, the spec
 # folder and the variant. The TCP example's recorded specs talk to its dev

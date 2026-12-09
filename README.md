@@ -71,7 +71,11 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       <a href="examples/graphics/"><strong>Graphics</strong></a><br>
       Retained vector canvases: time series, node graph, and region map.
     </td>
-    <td width="33%" valign="top"></td>
+    <td width="33%" valign="top">
+      <a href="examples/fluent/"><img src="docs/images/fluent.gif" width="100%" alt="Fluent 2 Gallery showcases all controls, themes, and light and dark modes"></a><br>
+      <a href="examples/fluent/"><strong>Fluent 2 Gallery</strong></a><br>
+      WinUI 3-style reference of every control, token, and curated theme.
+    </td>
   </tr>
 </table>
 
