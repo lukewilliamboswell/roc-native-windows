@@ -4,18 +4,22 @@
 //! (`render_bgra_premul`, matching DirectComposition `DXGI_FORMAT_B8G8R8A8_UNORM`
 //! with `DXGI_ALPHA_MODE_PREMULTIPLIED`).
 
+use std::sync::Arc;
+
 use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, RoundedRectRadii, Shape, Stroke};
 use parley::{Layout, PositionedLayoutItem};
-use peniko::{Fill, Gradient};
-use vello_cpu::{Glyph, PaintType, Pixmap, RasterizerSettings, RenderContext, Resources};
+use peniko::{Fill, Gradient, ImageSampler};
+use vello_cpu::{
+    Glyph, Image, ImageSource, PaintType, Pixmap, RasterizerSettings, RenderContext, Resources,
+};
 
 use crate::attrs::TextProps;
 use crate::canvas::{CanvasTransform, LayerPaint, LayerSpace, LayerTarget, paint_layer};
 use crate::layer_cache::{CachePlan, LayerCacheDecision, LayerCacheStats, LayerCaches};
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
 use crate::types::{
-    ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, FillRule, NodeId,
-    NodeKind, ShadowLayer, ShapeKind, StrokeScaling, TextAlign, TextWrap,
+    ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, FillRule, ImageFit,
+    NodeId, NodeKind, ShadowLayer, ShapeKind, StrokeScaling, TextAlign, TextWrap,
 };
 
 /// Rendered premultiplied pixel buffer.
@@ -728,10 +732,20 @@ fn paint_node_self(
         NodeKind::TextEdit => {
             paint_text_edit(ctx, resources, scene, node_id, transform);
         }
+        NodeKind::Image => {
+            if let Some(node) = scene.nodes.get(&node_id) {
+                paint_image(ctx, node, transform);
+            }
+        }
     }
 }
 
 fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
+    paint_box_background(ctx, node, transform);
+    paint_box_border(ctx, node, transform);
+}
+
+fn paint_box_background(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
     let rect = node.abs_rect;
     let radius = node.effective_radius();
 
@@ -749,7 +763,11 @@ fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine
             ctx.fill_path(&path);
         }
     }
+}
 
+fn paint_box_border(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
+    let rect = node.abs_rect;
+    let radius = node.effective_radius();
     let bw = node.effective_border_width();
     if let Some(elevation) = node.paint_props.elevation_border
         && !bw.is_zero()
@@ -816,6 +834,69 @@ fn fill_paint(node: &SceneNode, bounds: Rect) -> Option<PaintType> {
         return Some(gradient.to_gradient(bounds, 1.0).into());
     }
     node.effective_fill().map(PaintType::from)
+}
+
+fn paint_image(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
+    paint_box_background(ctx, node, transform);
+
+    let rect = node.abs_rect;
+    let box_w = rect.width();
+    let box_h = rect.height();
+    if let Some(img) = node.image.as_ref()
+        && box_w > 0.0
+        && box_h > 0.0
+    {
+        let img_w = f64::from(img.width);
+        let img_h = f64::from(img.height);
+        let (dst_x, dst_y, sx, sy) = match node.image_fit {
+            ImageFit::Fill => (rect.x0, rect.y0, box_w / img_w, box_h / img_h),
+            ImageFit::Contain => {
+                let scale = (box_w / img_w).min(box_h / img_h);
+                let draw_w = img_w * scale;
+                let draw_h = img_h * scale;
+                (
+                    rect.x0 + (box_w - draw_w) * 0.5,
+                    rect.y0 + (box_h - draw_h) * 0.5,
+                    scale,
+                    scale,
+                )
+            }
+            ImageFit::Cover => {
+                let scale = (box_w / img_w).max(box_h / img_h);
+                let draw_w = img_w * scale;
+                let draw_h = img_h * scale;
+                (
+                    rect.x0 + (box_w - draw_w) * 0.5,
+                    rect.y0 + (box_h - draw_h) * 0.5,
+                    scale,
+                    scale,
+                )
+            }
+        };
+
+        let radius = node.effective_radius();
+        let needs_clip = radius > 0.0 || node.image_fit == ImageFit::Cover;
+        if needs_clip {
+            ctx.set_transform(transform);
+            let clip_path = rounded_rect_path(rect, radius);
+            ctx.push_clip_layer(&clip_path);
+        }
+
+        let img_transform =
+            transform * Affine::translate((dst_x, dst_y)) * Affine::scale_non_uniform(sx, sy);
+        ctx.set_transform(img_transform);
+        ctx.set_paint(PaintType::Image(Image {
+            image: ImageSource::Pixmap(Arc::clone(&img.pixmap)),
+            sampler: ImageSampler::default(),
+        }));
+        ctx.fill_rect(&Rect::new(0.0, 0.0, img_w, img_h));
+
+        if needs_clip {
+            ctx.pop_layer();
+        }
+    }
+
+    paint_box_border(ctx, node, transform);
 }
 
 fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine, dpi: f64) {

@@ -834,6 +834,7 @@ fn resolve_role(
             // see `build_subtree`) is promoted to a graphics document.
             NodeKind::Canvas => Role::Image,
             NodeKind::Layer => Role::GraphicsObject,
+            NodeKind::Image => Role::Image,
         },
     }
 }

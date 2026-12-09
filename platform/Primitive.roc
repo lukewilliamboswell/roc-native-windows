@@ -7,7 +7,7 @@ import SystemFacts
 
 ## Platform-private typed builders and wire codecs for the composable UI
 ## primitive elements (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`,
-## `prim-text-edit`).
+## `prim-text-edit`, `prim-image`).
 Primitive := [].{
 
 	## Straight-alpha sRGB color (`#RRGGBBAA` on the wire).
@@ -562,6 +562,35 @@ Primitive := [].{
 				.concat(a11y_attrs(effective_a11y))
 				.concat(props.extra_attrs)
 		Engine.element("prim-text-edit", attrs, [])
+	}
+
+	## Bitmap scaling mode for `prim-image` (`image-fit`).
+	ImageFit : [Contain, Cover, Fill]
+
+	## Props for `Primitive.image` (`prim-image`).
+	ImageProps(ctx) := {
+		fit : ImageFit ?? Contain,
+		layout : Signal(ctx, Layout) ?? Engine.const({}),
+		paint : Signal(ctx, Paint) ?? Engine.const({}),
+		a11y : Signal(ctx, A11y) ?? Engine.const({}),
+		input : Input(ctx) ?? {},
+		reference : Str ?? "",
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Emit a `prim-image` retained bitmap element.
+	image : ImageProps(ctx) -> Elem(ctx)
+	image = |props| {
+		ref_attr = if (props.reference.is_empty()) [] else [Engine.ref(props.reference)]
+		attrs =
+			ref_attr
+				.concat([Engine.attr("image-fit", encode_image_fit(props.fit))])
+				.concat(layout_attrs(props.layout))
+				.concat(paint_attrs(props.paint))
+				.concat(a11y_attrs(props.a11y))
+				.concat(input_attrs(props.input))
+				.concat(props.extra_attrs)
+		Engine.element("prim-image", attrs, [])
 	}
 
 	# --- Vector canvas (`prim-canvas`, `prim-layer`) ---
@@ -1354,6 +1383,13 @@ Primitive := [].{
 	encode_capture = |capture| match capture {
 		NoCapture => "none"
 		CaptureOnPress => "on-press"
+	}
+
+	encode_image_fit : ImageFit -> Str
+	encode_image_fit = |fit| match fit {
+		Contain => "contain"
+		Cover => "cover"
+		Fill => "fill"
 	}
 
 	encode_canvas_fit : CanvasFit -> Str
@@ -2947,4 +2983,32 @@ expect {
 		and fixed.col_gap == 12.0
 		and fixed.row_gap == 8.0
 		and bytes > 0
+}
+
+## `Primitive.image` encodes `image-fit` words and mounts cleanly with layout, paint, a11y, input, reference, and extra attrs.
+expect {
+	fits = [Contain, Cover, Fill].map(Primitive.encode_image_fit)
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Primitive.box(
+				{},
+				[
+					Primitive.image({}),
+					Primitive.image({
+						fit: Cover,
+						layout: Engine.const({ w: Px(64.0), h: Px(64.0) }),
+						paint: Engine.const({ radius: 8.0, opacity: 0.9 }),
+						a11y: Engine.const({ name: "Avatar" }),
+						reference: "avatar-ref",
+						extra_attrs: [Engine.attr("img-src", "logo.png")],
+					}),
+					Primitive.image({
+						fit: Fill,
+						a11y: Engine.const({ hidden: Bool.True }),
+					}),
+				],
+			),
+		),
+	)
+	fits == ["contain", "cover", "fill"] and bytes > 0
 }

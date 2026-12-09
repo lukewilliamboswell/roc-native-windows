@@ -11,15 +11,16 @@ use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontFeature, FontFeatures, FontStyle,
     FontWeight, Layout, LayoutContext, LineHeight, StyleProperty,
 };
-use peniko::Color;
+use peniko::{Color, ImageAlphaType};
 use taffy::prelude::{AvailableSpace, Size, TaffyTree};
+use vello_cpu::{PixelMetadata, Pixmap};
 
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
     apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
     parse_elevation_border, parse_f32, parse_fill_rule, parse_gradient, parse_grid_columns,
-    parse_inset, parse_justify, parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars,
-    parse_signed_edges, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
+    parse_image_fit, parse_inset, parse_justify, parse_length_pct_auto, parse_pick, parse_shadows,
+    parse_shape_bars, parse_signed_edges, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
     parse_stroke_scaling, parse_transform, parse_transitions, resolve_font_stack,
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
@@ -31,14 +32,22 @@ use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
     A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, FillRule,
-    GridColumns, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode,
-    PointerButton, PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign, TextWrap,
+    GridColumns, ImageFit, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind,
+    PickMode, PointerButton, PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign, TextWrap,
     Transform2D,
 };
 use crate::viewport::{
     GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, Motion, ViewportChange, ViewportFrame,
     ViewportGesture, ViewportPhase, ViewportState, WHEEL_ZOOM_PER_NOTCH, WheelMode,
 };
+
+/// Premultiplied RGBA8 raster payload attached to a `NodeKind::Image` node.
+#[derive(Clone, Debug)]
+pub struct SceneImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixmap: Arc<Pixmap>,
+}
 
 /// One retained node in a `Scene`.
 pub struct SceneNode {
@@ -96,6 +105,10 @@ pub struct SceneNode {
     pub observes_size: bool,
     /// Last `(width, height)` in rounded DIPs emitted via `SceneEvent::Size`.
     last_reported_size: Option<(u32, u32)>,
+    /// Bitmap scaling mode for `NodeKind::Image` (`image-fit` wire attr).
+    pub image_fit: ImageFit,
+    /// Premultiplied RGBA8 bitmap attached to a `NodeKind::Image` node.
+    pub image: Option<SceneImage>,
 }
 
 impl SceneNode {
@@ -136,6 +149,8 @@ impl SceneNode {
             viewport: (kind == NodeKind::Canvas).then(Box::default),
             observes_size: false,
             last_reported_size: None,
+            image_fit: ImageFit::default(),
+            image: None,
         }
     }
 
@@ -885,6 +900,89 @@ impl Scene {
         }
     }
 
+    /// Attach a premultiplied RGBA8 bitmap to a `NodeKind::Image` node.
+    ///
+    /// Validates `width > 0`, `height > 0`, `u16` pixmap bounds, and
+    /// `pixels.len() == width * height * 4`. Marks node damage and dirties
+    /// layout whenever the natural size changes.
+    pub fn set_image_premul_rgba(
+        &mut self,
+        id: NodeId,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let (Ok(w16), Ok(h16)) = (u16::try_from(width), u16::try_from(height)) else {
+            return false;
+        };
+        let Some(expected_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        if pixels.len() != expected_len {
+            return false;
+        }
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return false;
+        };
+        if node.kind != NodeKind::Image {
+            return false;
+        }
+        let pixmap = if pixels.capacity().is_multiple_of(4) {
+            Pixmap::from_parts(
+                pixels,
+                w16,
+                h16,
+                PixelMetadata::new(ImageAlphaType::AlphaPremultiplied, true),
+            )
+        } else {
+            let mut pm = Pixmap::new(w16, h16);
+            pm.data_as_u8_slice_mut().copy_from_slice(&pixels);
+            pm.set_may_have_transparency(true);
+            pm
+        };
+        let old_size = node.image.as_ref().map(|img| (img.width, img.height));
+        let bounds = node.damage_bounds();
+        node.image = Some(SceneImage {
+            width,
+            height,
+            pixmap: Arc::new(pixmap),
+        });
+        node.content_rev += 1;
+        if old_size != Some((width, height)) {
+            self.layout_dirty = true;
+        }
+        self.damage.mark_rect(bounds);
+        true
+    }
+
+    /// Remove any bitmap attached to node `id`, marking node damage and layout
+    /// dirty if an image was present.
+    pub fn clear_image(&mut self, id: NodeId) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if node.image.take().is_some() {
+            let bounds = node.damage_bounds();
+            node.content_rev += 1;
+            self.layout_dirty = true;
+            self.damage.mark_rect(bounds);
+        }
+    }
+
+    /// Return the natural pixel dimensions `(width, height)` of the bitmap
+    /// currently attached to `id`, if any.
+    #[must_use]
+    pub fn image_natural_size(&self, id: NodeId) -> Option<(u32, u32)> {
+        let node = self.nodes.get(&id)?;
+        node.image.as_ref().map(|img| (img.width, img.height))
+    }
+
     /// Set a wire attribute on node `id`.
     ///
     /// Handles all layout, paint, text, shape, scroll, text-edit, input,
@@ -1551,6 +1649,15 @@ impl Scene {
                 }
             }
 
+            // --- Image attrs ---
+            "image-fit" => {
+                let fit = parse_image_fit(value);
+                if node.image_fit != fit {
+                    node.image_fit = fit;
+                    visual_changed = true;
+                }
+            }
+
             // --- Text-edit attrs ---
             "value" | "edit-value" => {
                 node.text_edit_props.value = value.to_owned();
@@ -1927,7 +2034,11 @@ impl Scene {
         if node.children.is_empty()
             || matches!(
                 node.kind,
-                NodeKind::Text | NodeKind::TextEdit | NodeKind::Shape | NodeKind::Canvas
+                NodeKind::Text
+                    | NodeKind::TextEdit
+                    | NodeKind::Shape
+                    | NodeKind::Canvas
+                    | NodeKind::Image
             )
         {
             let tid = taffy
@@ -4238,6 +4349,9 @@ fn measure_scene_node(
         NodeKind::TextEdit => {
             measure_text_edit_node(node, inputs.known_dimensions, inputs.available_space)
         }
+        NodeKind::Image => {
+            measure_image_node(node, inputs.known_dimensions, inputs.available_space, style)
+        }
         _ => {
             use taffy::MaybeResolve;
             let avail_w = match inputs.available_space.width {
@@ -4459,6 +4573,84 @@ fn measure_text_edit_node(
     Size {
         width: known_dims.width.unwrap_or(default_w),
         height: known_dims.height.unwrap_or(default_h),
+    }
+}
+
+fn measure_image_node(
+    node: &SceneNode,
+    known_dims: Size<Option<f32>>,
+    avail_space: Size<AvailableSpace>,
+    style: &taffy::Style,
+) -> Size<f32> {
+    use taffy::MaybeResolve;
+    let avail_w = match avail_space.width {
+        AvailableSpace::Definite(w) => Some(w),
+        _ => None,
+    };
+    let avail_h = match avail_space.height {
+        AvailableSpace::Definite(h) => Some(h),
+        _ => None,
+    };
+    let width = known_dims
+        .width
+        .or_else(|| style.size.width.maybe_resolve(avail_w, |_, _| 0.0));
+    let height = known_dims
+        .height
+        .or_else(|| style.size.height.maybe_resolve(avail_h, |_, _| 0.0));
+
+    let Some(img) = node.image.as_ref() else {
+        return Size {
+            width: width.unwrap_or(0.0).max(0.0),
+            height: height.unwrap_or(0.0).max(0.0),
+        };
+    };
+
+    let nat_w = img.width as f32;
+    let nat_h = img.height as f32;
+    let pad_h = node.layout_props.pad.left
+        + node.layout_props.pad.right
+        + node.paint_props.border_width.left
+        + node.paint_props.border_width.right;
+    let pad_v = node.layout_props.pad.top
+        + node.layout_props.pad.bottom
+        + node.paint_props.border_width.top
+        + node.paint_props.border_width.bottom;
+
+    match (width, height) {
+        (Some(w), Some(h)) => Size {
+            width: w.max(0.0),
+            height: h.max(0.0),
+        },
+        (Some(w), None) => {
+            let w = w.max(0.0);
+            let inner_w = (w - pad_h).max(0.0);
+            let inner_h = if nat_w > 0.0 {
+                inner_w * (nat_h / nat_w)
+            } else {
+                0.0
+            };
+            Size {
+                width: w,
+                height: inner_h + pad_v,
+            }
+        }
+        (None, Some(h)) => {
+            let h = h.max(0.0);
+            let inner_h = (h - pad_v).max(0.0);
+            let inner_w = if nat_h > 0.0 {
+                inner_h * (nat_w / nat_h)
+            } else {
+                0.0
+            };
+            Size {
+                width: inner_w + pad_h,
+                height: h,
+            }
+        }
+        (None, None) => Size {
+            width: nat_w + pad_h,
+            height: nat_h + pad_v,
+        },
     }
 }
 
