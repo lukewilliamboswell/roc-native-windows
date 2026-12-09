@@ -1637,7 +1637,13 @@ fn probe_tier1_apc(queue_apc2: QueueUserApc2Fn) -> bool {
                 let rip = unsafe { context_pc(data.context_record) };
                 if ip_in_image(rip) {
                     PROBE_OK.store(true, Ordering::Release);
+                    PROBE_DONE.store(true, Ordering::Release);
                 }
+                // If the APC caught the probe thread while it was still
+                // returning from ntdll/kernelbase (e.g. condvar notify), leave
+                // `PROBE_DONE` false so the next iteration samples it inside
+                // the spin loop instead of poisoning the probe.
+                return;
             }
         }
         PROBE_DONE.store(true, Ordering::Release);
@@ -1648,6 +1654,8 @@ fn probe_tier1_apc(queue_apc2: QueueUserApc2Fn) -> bool {
 
     let ready = Arc::new((Mutex::new(None::<usize>), Condvar::new()));
     let ready_t = Arc::clone(&ready);
+    let in_spin = Arc::new(AtomicBool::new(false));
+    let in_spin_t = Arc::clone(&in_spin);
     let stop_probe = Arc::new(AtomicBool::new(false));
     let stop_t = Arc::clone(&stop_probe);
 
@@ -1661,6 +1669,7 @@ fn probe_tier1_apc(queue_apc2: QueueUserApc2Fn) -> bool {
                 ready_t.1.notify_one();
             }
             // Spin in image code (no syscalls) until the special APC fires or timeout.
+            in_spin_t.store(true, Ordering::Release);
             let mut acc = 0u64;
             while !stop_t.load(Ordering::Relaxed) && !PROBE_DONE.load(Ordering::Acquire) {
                 acc = std::hint::black_box(acc.wrapping_add(1));
@@ -1685,7 +1694,10 @@ fn probe_tier1_apc(queue_apc2: QueueUserApc2Fn) -> bool {
         return false;
     }
 
-    let deadline = Instant::now() + Duration::from_millis(200);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !in_spin.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
     while !PROBE_DONE.load(Ordering::Acquire) && Instant::now() < deadline {
         // SAFETY: `thread_handle` is a valid duplicated thread handle for the probe thread.
         let ok = unsafe {
