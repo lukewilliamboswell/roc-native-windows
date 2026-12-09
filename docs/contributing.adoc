@@ -74,6 +74,48 @@ project generated from that preview on Windows x64 with a fresh Roc cache.
 Run xref:accessibility.adoc#verify-uia[the accessibility probe and desktop
 walkthroughs] before recording accessibility verification for a release.
 
+[#local-downstream-checkout]
+=== Develop a downstream app against a local checkout
+
+When developing or testing a downstream application against a local sibling
+`roc-native-windows` checkout or git worktree, avoid rewriting relative
+platform paths in `src/main.roc` or duplicating `scripts/build.roc`'s Zig
+link-library staging in downstream scripts. Instead, stage the platform once
+in your `roc-native-windows` checkout and point the app launcher at it with
+`ROC_WINDOWS_PLATFORM_SOURCE` and `ROC_WINDOWS_PLATFORM_BUNDLE`:
+
+. In the `roc-native-windows` checkout, build the platform bundle (which
+  compiles the host static library and generates the MinGW link inputs):
++
+[source,powershell]
+----
+blueprint run bundle
+----
+. Serve `dist/platform` locally over loopback (or copy the generated
+  `targets/` folder into `platform/` if targeting a local checkout directly):
++
+[source,powershell]
+----
+blueprint run serve -- dist/platform
+----
+. From the downstream app directory (including a git worktree at a different
+  directory depth), set `ROC_WINDOWS_PLATFORM_SOURCE` to the exact platform
+  path or URL declared in the app's `src/main.roc` and
+  `ROC_WINDOWS_PLATFORM_BUNDLE` to the loopback bundle URL (or local
+  `platform/main.roc` path), then run the normal launcher commands:
++
+[source,powershell]
+----
+$env:ROC_WINDOWS_PLATFORM_SOURCE = "../roc-native-windows/platform/main.roc"
+$env:ROC_WINDOWS_PLATFORM_BUNDLE = "http://127.0.0.1:8000/<HASH>.tar.zst"
+roc windows.roc -- test --profile size --observe
+roc windows.roc -- build --profile size --target x64mingw
+----
+
+The launcher forwards both variables to Roc as `--replace-dep`, so `build`,
+`dev`, `test`, and `package` all share the staged host without modifying app
+source files or maintaining separate linker scripts in CI.
+
 [#windows-handoff]
 == Windows handoff checks
 

@@ -70,7 +70,7 @@ waits at most 2 seconds.
 
 ----
 roc-native-windows: observatory capture saved
-  file          C:\Users\me\AppData\Local\Cubit\observatory\20261203T110104Z-8340.db
+  file          %LOCALAPPDATA%\Todos\observatory\20261203T110104Z-8340.db
   recorded      29.1 s, standard detail, 26,018 rows, 1.0 MiB
   status        complete, 1 record lost (effects)
 
@@ -204,6 +204,30 @@ released, and the allocations by size class. `turns` and `ticks` carry
 each turn's and tick's totals, and every sample has the live and peak
 Roc heap.
 
+[IMPORTANT]
+====
+`alloc_totals` stores rows for **both** the `ui` thread and every
+`roc-worker-N` thread. Summing `allocated_bytes` across the whole table
+mixes UI-thread allocation churn with healthy parallel worker throughput.
+Join `threads` and filter `WHERE t.name = 'ui'` when gating UI allocations:
+
+[source,sql]
+----
+SELECT
+    COUNT(*) AS ui_rows,
+    ROUND(SUM(a.allocated_bytes) / 1048576.0, 2) AS ui_alloc_mib,
+    ROUND(MAX(a.allocated_bytes) / 1048576.0, 2) AS max_turn_alloc_mib
+FROM alloc_totals a
+JOIN threads t ON t.id = a.thread_id
+WHERE t.name = 'ui';
+----
+
+When profiling with `roc windows.roc -- test --observe`, pass
+`--profile size` (see xref:apps.adoc#build-profiles[Choose a build profile]);
+the default `--profile dev` backend allocates substantially more per turn
+than a shipping build.
+====
+
 At `full` detail the `allocations` table adds rows for individual
 calls, for a sample of blocks chosen by a hash of their address: one in
 `metadata.alloc_sample_rate`, set by `--host-observe-alloc-sample`, plus
@@ -234,10 +258,10 @@ refer to. `host/src/observe/schema.sql` defines every column.
 |`threads` |Each thread that recorded: `ui`, `engine`, `roc-worker-N`, `roc-effect`, `roc-image-prepare`, `roc-windows-shader-assets`, `roc-windows-d3d11`, `roc-storage`, `roc-save` and `roc-observe`, and `exited_ns`, when a sample found it exited. An exited thread is sampled no more.
 |`ticks` |One row per unit of UI-thread work: a pump tick (`poll`), or a delivery (`deliver`), paint (`paint`) or other sync, such as a resize (`other`), outside one. The time in its turns, applies, syncs, layout, arrange and paint, its command bytes, effects, image jobs and Roc allocation.
 |`turns` |One row per Roc turn: its kind, the node and handler of the event, the effect it answered, payload and command bytes, time and allocation.
-|`syncs`, `sync_work` |One row per native sync, with the nodes it changed and up to eight of their tag paths, and its work counters by `expect-work` name.
+|`syncs`, `sync_work` |One row per native sync, with `is_mount` (`1` for a window's initial mount, `0` for steady-state syncs), the nodes it changed and up to eight of their tag paths, and its work counters by `expect-work` name.
 |`findings` |The budget sentry's judgement of each sync after the mount, made whenever recording, whether or not the sentry logs. See xref:contributing.adoc#budget-sentry[Watch a running app's budget].
 |`effects` |Each effect's lifecycle: requested, queued, started, progress, completed, delivered, cancelled or timed out. A completed `ok` means the effect produced an answer, which may itself be an error the app handles. Other outcomes are `refused`, `unavailable`, `cancelled`, and `error` for timers. A timed-out job records `completed` `cancelled` when its thread returns.
-|`spans` |Timed phases on any thread: `effect-job` for effect jobs, `roc-work` for Roc worker jobs, `raster-decode`, `shader-render`, `storage-write`, `save-job`, `scene-raster` and `scene-upload` for the primitive scene's damage-clipped raster and swap-chain upload, and `buffer-prepare` for reading and decoding one `prim-layer` buffer on the buffer worker. `arg` is the effect id for jobs and the message id for `message` spans.
+|`spans` |Timed phases on any thread: `effect-job` for effect jobs, `roc-work` for Roc worker jobs, `raster-decode`, `shader-render`, `storage-write`, `save-job`, `d3d11-init`, `font-load`, and `shader-bake` for one-time mount initialization, `scene-raster` and `scene-upload` for the primitive scene's damage-clipped raster and swap-chain upload, and `buffer-prepare` for reading and decoding one `prim-layer` buffer on the buffer worker. `arg` is the effect id for jobs and the message id for `message` spans.
 |`worker_jobs` |One row per Roc worker job attempt when it finishes, is evicted, or is abandoned: its task, when it was queued, started and ended, why it waited (`none`, `cpu` or `memory`), `outcome` (`ok`, `failed`, `cancelled`, `timeout`, `evicted`, `lost-crash`, or `lost-memory`), declared and reserved bytes, `peak_bytes` (peak usable arena bytes plus host bytes held for the job, replacing the old 16-byte-header heap ledger footprint), `retained_bytes` (live usable arena bytes still held when the arena was released), slice/restart/delivery counters, cancel timestamps, arena/host/stack peaks, and whether the owner thread or a claimant released it.
 |`worker_slices` |Full detail: one row per worker execution slice with `start_ns`, `end_ns`, `end_reason` (`finished`, `slice`, `parked`, `cancelled`, `timeout`, `evicted`, `upkeep`, `crashed`, or `out-of-memory`), and interrupted instruction pointer `ip` (0 when ended synchronously).
 |`preempt_ticker` |Summary detail: preemption ticker counter snapshots (`attempts`, `deliveries`, refusal counts by cause, `retries`, `upkeep`, and `apc_failures`).
@@ -318,12 +342,46 @@ A turn names its handler by the node and handler ids in the app's view,
 not by name. To find a hot handler, note its node, then look for that
 node's changed paths in `syncs.sql` or reproduce the turn in a spec.
 
+=== Cold-mount syncs vs. steady-state syncs and CI regression gates
+
+A window's first sync (`syncs.is_mount = 1`) includes one-time host
+initialization—creating the Direct3D 11 / DirectComposition device
+(`d3d11-init`), loading system and packaged fonts (`font-load`), and baking
+initial shaders (`shader-bake`). On a cold start that single mount sync can
+take hundreds of milliseconds even when steady-state interactive syncs take a
+few milliseconds. Filter `WHERE is_mount = 0` when budgeting interactive sync
+latency, and inspect the `d3d11-init`, `font-load`, and `shader-bake` spans
+in `spans` separately when tracking startup time.
+
+A minimal CI regression gate over an `--profile size --observe` capture
+checks five invariants in one query: capture integrity, zero unexpected
+sentry findings, zero crashed or out-of-memory worker jobs, steady-state sync
+latency (`is_mount = 0`), and UI-thread turn and allocation budgets
+(`t.name = 'ui'`):
+
+[source,sql]
+----
+SELECT
+    (SELECT value FROM metadata WHERE key = 'final_state') AS final_state,
+    (SELECT value FROM metadata WHERE key = 'clean_shutdown') AS clean_shutdown,
+    (SELECT COUNT(*) FROM measurement_status WHERE status = 'partial') AS partial_families,
+    (SELECT COUNT(*) FROM findings WHERE kind IN ('whole-redraw', 'paint-in-sync')) AS severe_findings,
+    (SELECT COUNT(*) FROM worker_jobs WHERE outcome IN ('lost-crash', 'lost-memory')) AS failed_workers,
+    (SELECT ROUND(COALESCE(MAX((end_ns - start_ns) / 1e6), 0), 2)
+     FROM syncs WHERE is_mount = 0) AS max_steady_sync_ms,
+    (SELECT ROUND(COALESCE(MAX((end_ns - start_ns) / 1e6), 0), 2)
+     FROM turns) AS max_ui_turn_ms,
+    (SELECT ROUND(COALESCE(SUM(a.allocated_bytes) / 1048576.0, 0), 2)
+     FROM alloc_totals a JOIN threads t ON t.id = a.thread_id
+     WHERE t.name = 'ui') AS total_ui_alloc_mib;
+----
+
 [#observatory-privacy]
 == Privacy
 
-A capture holds no event payloads, typed text, file contents, file names,
-URLs or HTTP bodies. It does hold the text of the app's own `dbg` calls
-and failed `expect` messages, and the paths of the executable and the
-capture. It reveals the app's structure and timing: the shape of its
-view, the handlers that ran and the effects it used. Check what an app
-prints with `dbg` before you share a capture from it.
+A capture holds no event payloads, typed text, declared environment variable
+values, file contents, file names, URLs or HTTP bodies. It does hold the
+text of the app's own `dbg` calls and failed `expect` messages, and the paths
+of the executable and the capture. It reveals the app's structure and timing:
+the shape of its view, the handlers that ran and the effects it used. Check
+what an app prints with `dbg` before you share a capture from it.

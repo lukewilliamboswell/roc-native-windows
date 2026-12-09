@@ -42,12 +42,39 @@ and return a `Ui.window` from each row. A managed window requires
 close. Remove the declaration to accept the request. Closing the last
 independent window ends the app once the turn settles.
 
-`Ui.dialog({ title, open, on_close_request }, content)` mounts an owned
-modal dialog while its open signal is true. Its owner is the enclosing
-window. Close and Escape request dismissal, and the app accepts by
-clearing the open signal. Save and Cancel can update state and dismiss
-in one turn. The dialog's controls can set their own default Enter action.
-Opening or closing the dialog leaves the owner's layout in place.
+`Ui.dialog({ title, open, on_close_request, subtitle, footer }, content)` mounts
+an owned modal dialog while its `open` signal is true. Its owner is the enclosing
+window. Close and Escape request dismissal, and the app accepts by clearing the
+`open` signal. Save and Cancel can update state and dismiss in one turn. The
+dialog's controls can set their own default Enter action. Opening or closing the
+dialog leaves the owner's layout in place.
+
+Supplying the optional `subtitle` signal or `footer: Footer(elem)` frames the
+dialog in Fluent `ContentDialog` structure, adding the title/subtitle header and
+a divided footer bar automatically without hand-rolling dividers:
+
+[source,roc]
+----
+Ui.dialog(
+	{
+		title: Engine.const("Export orders"),
+		subtitle: Engine.const("Choose columns and output format."),
+		open: cells.export_open.signal(),
+		on_close_request: close_export,
+		footer: Footer(
+			Ui.hstack(
+				{ spacing: 8, padding: 0, align: Center },
+				[
+					Ui.spacer(),
+					Ui.button(Engine.const("Cancel"), { on_press: close_export }),
+					Ui.button(Engine.const("Export"), { emphasis: Accent, enter_action: WindowDefault, on_press: run_export }),
+				],
+			),
+		),
+	},
+	export_form,
+)
+----
 
 [#window-chrome]
 == Window chrome
@@ -74,9 +101,51 @@ values. A handler sends writes to the state the view reads. See the
 https://github.com/lukewilliamboswell/roc-signals[Roc Signals manual]
 for state, stores, and worker tasks.
 
+[WARNING]
+====
+*Keep `Engine.store` at or below 64 cells.*
+`roc-signals` tracks dirty store cells in a 64-bit bitmask (`cell_id % 64`,
+tracked in https://github.com/lukewilliamboswell/roc-signals/issues/331[roc-signals#331]).
+If a store registers more than 64 `Engine.cell` entries, writes to one cell
+silently collide with the cell 64 indices away, triggering false-positive
+signal recomputations and severe UI-thread turn and allocation blowups.
+
+Group related UI or feature fields into record cells instead of declaring
+one cell per field:
+
+[source,roc]
+----
+# Prefer grouped record cells over dozens of flat scalar cells:
+clean_ui: Engine.cell({
+	search: "",
+	selected_row: NoSelection,
+	sort: Unsorted,
+	page: 0,
+}),
+filters: Engine.cell({
+	status: "all",
+	min_total: 0,
+	max_total: 1000,
+}),
+----
+====
+
+[NOTE]
+====
+*Conditional rendering and layout stability.*
+Use `Ui.empty()` as the zero-node placeholder for the false branch of
+`Engine.when(...)` rather than `Engine.text_s(Engine.const(""))`. When
+frequently toggling transient indicators such as a thin `progress_bar` or a
+bottom status strip inside a `vstack`, prefer keeping the control mounted at
+a fixed height (for example showing `Idle` progress or an empty status text)
+instead of mounting and unmounting it so downstream content does not jump or
+re-layout on every state transition.
+====
+
 [cols="1,2,3",options="header"]
 |===
 | Builder | Native role | Inputs
+| `Ui.empty` | Zero-node placeholder | Takes `()`; renders nothing—use as the false branch of `Engine.when`
 | `Ui.vstack` | Vertical layout | Children, `spacing`, `padding` (`Uniform`, `Axes`, `Edges`), cross-axis `align`, and main-axis `justify` (`Start`, `Center`, `End`, `SpaceBetween`)
 | `Ui.hstack` | Horizontal layout | Children, `spacing`, `padding`, `stack_below`, cross-axis `align`, and main-axis `justify`
 | `Ui.spacer` | Flexible space | Expands to absorb leftover main-axis space inside a stack without painting a visual element
@@ -97,12 +166,12 @@ for state, stores, and worker tasks.
 | `Ui.menu_button` | Dropdown action button | Title, optional `enabled`, `emphasis`, `tooltip`, and a list of `MenuItem` actions/separators
 | `Ui.context_menu` | Context popup menu wrapper | List of `MenuItem` actions/separators and target child content
 | `Ui.toolbar` | Command toolbar | Group label, ordered commands (with optional `icon` and `tooltip`) and separators
-| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder`, `enabled`, `input_mode` (`PlainText`, `Password`), `feedback`, and `tooltip`
+| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder`, `enabled`, `input_mode` (`PlainText`, `Password`), `feedback`, `tooltip`, and `width` (`SizeSpec`: `Natural`, `Fixed(U32)`, `Fill`)
 | `Ui.search_box` | Search input with clear action | Query signal, `label`, `on_input`, optional `placeholder`, `on_submit`, and `enabled`
 | `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `height`, `enabled`, `mode`, `feedback`, and `reference`
 | `Ui.checkbox` | Check box | Title, `checked`, `on_change`, optional `enabled`
 | `Ui.toggle_switch` | On/off switch (a check box to assistive technology) | Title, `checked`, `on_change`, optional `enabled`
-| `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, and its options as children
+| `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, `width` (`SizeSpec`: `Natural`, `Fixed(U32)`, `Fill`), and its options as children
 | `Ui.list_box` | Single-selection list | `label`, `selected`, `on_select`, optional `enabled`, `visible_rows` (default 6), `height`, and its options as children
 | `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`
 | `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`
@@ -120,12 +189,16 @@ for state, stores, and worker tasks.
 | `Ui.canvas` | Retained vector canvas | World rectangle, `fit`, `y_axis`, optional `interaction` / `cache`, and `Ui.CanvasLayer` mark layers (`Rects`, `Lines`, `Shapes`, `Symbols`, `Labels`)
 | `Ui.shader_view` | Shader-drawn surface | Packaged pixel shader, `description`, size, optional textures and parameter signals
 | `Ui.slider` | Horizontal trackbar | Integer value signal, accessible `label`, `on_change`, optional range, step and focus reference
+| `Ui.range_slider` | Dual-handle range trackbar | `Ui.RangeValue` (`{ low, high }`) signal, `on_change`, optional `label`, `range`, `step`, histogram `bins` preview signal, `enabled`, and `reference`
 |===
 
 Stack spacing, padding and image dimensions use device-independent pixels.
 Set `stack_below` on a horizontal stack to lay its children out vertically
 when the available width in device-independent pixels drops below that
 value. The default of 0 keeps a horizontal layout at every width.
+`Ui.combo_box` and `Ui.text_field` accept an optional `width` (`Ui.SizeSpec`:
+`Natural`, `Fixed(dip)`, or `Fill`) directly, so fixed-width toolbar inputs
+and dropdowns do not need a wrapper `Ui.panel`.
 An image path is relative to the app's `assets/` directory. Give each
 interactive control a meaningful caption or label. The test runner uses
 those names to locate controls.
@@ -395,17 +468,32 @@ Use `Fixed(width)` for a positive width in device-independent pixels, or
 across flex columns with no trailing header gap. Set `density` to `Compact`
 (24 DIP), `Standard` (34 DIP, default), or `Comfortable` (42 DIP).
 The list scrolls independently. Set `visible_rows` to budget space for
-1–64 rows. The default is eight.
+1–64 rows (the default is eight), or set `height` (`Ui.ControlHeight`) to
+`AutoRows` (default, derived from `visible_rows`), `Fixed(dip)` for an exact
+height in device-independent pixels, or `Fill` to expand into remaining
+vertical space in a stack or split pane. `Ui.tree_view`, `Ui.list_box`, and
+`Ui.data_grid` accept the same `ControlHeight` prop.
 
 Build rows with `Ui.list_row({ key }, cells)` and
 `Ui.list_cell(value, { column, tone, presentation })`. Give each row a
 stable, unique, nonempty key and one cell per column. The column key
 determines where the cell appears. Optional `tone` (`Primary`, `Secondary`,
-`Accent`, `Positive`, `Warning`, `Critical`) and `presentation` (`Plain` or
-`Pill` badge) signals style individual cells in both `list_view` and
-`data_grid` while preserving WCAG AA text contrast in light and dark modes.
+`Accent`, `Positive`, `Warning`, `Critical`) and `presentation` (`Plain`,
+`Pill` badge, or sequential heatmap shades `Heat1` through `Heat6`) signals
+style individual cells in both `list_view` and `data_grid` while preserving
+WCAG AA text contrast in light and dark modes.
 For dynamic rows, pass the element produced by `Engine.each` or
 `Engine.table_view` in the list's child array.
+
+[TIP]
+====
+*Paginate or window large tables (>200 rows).*
+Although `host-scene` virtualizes painting to the visible viewport,
+`Engine.each` still materializes every mounted row's Roc signals on the UI
+thread. For datasets larger than roughly 200 rows, either slice pages (in
+Roc or in a worker task) or back the table with a windowed
+`Engine.table_view` so only the active page's signals exist at once.
+====
 
 Supply a `selected` signal of type `Ui.Selection` and write its new value
 from `on_select`. The selection is `NoSelection` or `Selected(key)`.
@@ -873,3 +961,25 @@ Set `range` and positive `step` to change them. The handler receives a
 requested position. Update the signal to commit the value. Use
 `reference` with a `Focus` command to move focus to the slider when
 a user drags its companion graphic.
+
+`Ui.range_slider(value, props)` selects an inclusive integer interval using
+a `Ui.RangeValue` (`{ low : I32, high : I32 }`) signal, with optional
+`label`, `range` (default `{ min: 0, max: 100 }`), `step` (default `1`),
+`enabled`, `reference`, and an optional reactive `bins : Signal(ctx, List(U32))`
+histogram preview rendered directly above the track:
+
+[source,roc]
+----
+Ui.range_slider(
+	cells.filters.signal().map(|f| Ui.RangeValue.{ low: f.min_weight, high: f.max_weight }),
+	{
+		label: Engine.const("Weight band (kg)"),
+		range: { min: 0, max: 500 },
+		step: 10,
+		bins: cells.weight_histogram.signal(),
+		on_change: Engine.handle(|next| [
+			cells.filters.update(|f| { ..f, min_weight: next.low, max_weight: next.high }),
+		]),
+	},
+)
+----

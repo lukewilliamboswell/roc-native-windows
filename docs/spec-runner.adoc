@@ -52,7 +52,7 @@ keyboard traversal and physical mouse capture checks.
 Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `text`,
 `file-button`, `folder-button`, `file-drop-target`, `image`, `combo-box`, `list-box`, `radio-group`, `list-view`,
 `date-field`, `time-field`, `data-grid`, `tabs`, `toolbar`, `toolbar-button`,
-`progress-bar`, `progress-ring`, and `tree-view`.
+`progress-bar`, `progress-ring`, `tree-view`, `slider`, `range-slider`, and `shader-view`.
 `(test-id "chart")` finds the element that the app marks with
 `Engine.test_id("chart")`. Use `(within OUTER INNER)` to narrow a
 selector to a row or container. An action needs a unique match. Use
@@ -126,7 +126,9 @@ Custom surfaces accept `pointer-down`, `pointer-move`, `pointer-up` and
 normalized to 0–10000 per axis. Use `outside` for a move or release
 outside the zone. Send several positions in one move step to exercise
 latest-only delivery. A native slider accepts `set-slider`,
-`expect-slider` and navigation via `key-press`.
+`expect-slider` and navigation via `key-press`. A dual-handle range slider
+uses the `(range-slider "Label")` locator with `(set-range LOCATOR LOW HIGH)`
+and `(expect-range LOCATOR LOW HIGH)`:
 
 [source,scheme]
 ----
@@ -135,6 +137,8 @@ latest-only delivery. A native slider accepts `set-slider`,
 (pointer-up (shader-view "Image comparison") outside)
 (expect-slider (slider "Comparison divider") 70)
 (key-press (slider "Comparison divider") "ArrowLeft")
+(set-range (range-slider "Weight band (kg)") 50 250)
+(expect-range (range-slider "Weight band (kg)") 50 250)
 (await-work)
 (expect-shader (shader-view "Image comparison") "rendered")
 ----
@@ -246,10 +250,34 @@ Omitting the assertion makes an early application exit a failed scenario.
 
 == Simulate and run effects
 
-Tests start with isolated storage and hold HTTP requests, timers and
-intervals by default. An optional `setup` form can seed
-`local-storage` or `session-storage`, set `initial-time` in milliseconds,
-or set a `worker-pool` limit. The HTTP example checks a submitted request
+Tests start with isolated storage, an empty declared environment, and held
+HTTP requests, timers and intervals by default. An optional `setup` form can
+seed `local-storage` or `session-storage`, seed declared environment variables
+with `(env "KEY" "VALUE")`, pin `System.machine_id({})` with
+`(machine-id "VALUE")` (any nonempty string), set `initial-time` in
+milliseconds, or set a `worker-pool` limit.
+
+Because every spec starts with an empty environment completely isolated from
+the developer's shell or CI runner, environment variables set in your
+terminal never leak into tests. `(env "KEY" "VALUE")` matches ASCII
+case-insensitively against the app's declared `ProgramProps.env_vars`
+allowlist and delivers the value under the declared key spelling; undeclared
+keys are ignored and cannot widen the allowlist, and `(env "KEY" "")`
+delivers `Ok("")` as distinct from unset `Err(Missing)`. Duplicate `(env ...)`
+entries for the same variable (case-insensitive) in one `setup` block are
+rejected.
+
+[source,scheme]
+----
+(test "experimental panel appears when declared env flag is enabled"
+  (setup
+    (env "APP_EXPERIMENTAL_FEATURES" "1")
+    (machine-id "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+  (steps
+    (expect-visible (button "Experimental"))))
+----
+
+The HTTP example checks a submitted request
 and answers it explicitly.
 
 [source,scheme]
@@ -298,10 +326,20 @@ first argument:
 ----
 
 Fixture paths are relative to the app.
-`(await-work)` waits for file, Roc worker, image and shader work to settle with a
-real-time bound. Use `(setup (live-effects http))` to exercise the real
-HTTP adapter or `(setup (live-effects time))` for real timers. Use a
-loopback HTTP fixture for an integration test that can run independently.
+`(await-work)` waits for currently queued or running file, Roc worker, image
+and shader work to settle with a real-time bound (returning once every
+remaining job is either finished or parked on virtual time / external input).
+When a single user action triggers a multi-stage chain of effects—for example
+a folder pick whose answer queues file reads, whose answers then dispatch
+worker jobs—`(await-work)` can settle between stages if the event pump drains
+before the follow-up outbox command is queued on a subsequent tick. For demos
+or multi-stage async workflows that need a real-time pause between stages,
+`(wait MS)` pauses the runner for `0` through `30000` milliseconds while
+continuing to pump messages; pair `(wait MS)` with `(await-work)` and keep
+waits short so specs remain fast. Use `(setup (live-effects http))` to
+exercise the real HTTP adapter or `(setup (live-effects time))` for real
+timers. Use a loopback HTTP fixture for an integration test that can run
+independently.
 
 In spec mode, worker scheduling and UI turns stay deterministic:
 

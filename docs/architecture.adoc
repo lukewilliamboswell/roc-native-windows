@@ -85,12 +85,18 @@ arrive shows them at its laid-out size, and the sync visits nothing else
 in the window.
 
 The full walk, `Surface::sync`, is the reference. It visits every node,
-restyles every control and lays the window out again. A surface's first
-sync uses it, and so do the spec verify mode's fresh twins.
-`ROC_WINDOWS_FULL_SYNC=1` makes every batch use it, to tell an
-incremental sync bug from an app bug or to measure what incremental sync
-saves. The differential test in `host/src/sync_differential.rs` and the
-spec verify mode check that both give the same native state. See
+restyles every control and lays the window out again. On a surface's initial
+mount, `SceneHost` builds the retained primitive scene and runs one-time host
+initialization—creating the Direct3D 11 / DirectComposition device
+(`d3d11-init`), loading system and packaged fonts (`font-load`), and baking
+initial shaders (`shader-bake`). Observatory marks that first sync with
+`is_mount = 1` in `syncs` and records those initialization phases in `spans`
+so cold-mount time stays distinct from steady-state incremental syncs
+(`Surface::sync_changed`). `ROC_WINDOWS_FULL_SYNC=1` forces every batch onto
+the full walk `Surface::sync`, to tell an incremental sync bug from an app
+bug or to measure what incremental sync saves. The differential test in
+`host/src/sync_differential.rs` and the spec verify mode's fresh twins check
+that incremental sync and the full walk produce the same native state. See
 xref:contributing.adoc#host-oracles[Check the host against oracles].
 
 [#event-pump]
@@ -697,7 +703,8 @@ Omitting it grants no unattended external authority.
 
 The host validates the grant in the startup pass and seals it before the
 app runs. A malformed or unsupported grant stops startup. Nothing
-extends it afterwards: launch flags, environment variables, the package
+extends it afterwards: launch flags, environment variables (including
+declared `ProgramProps.env_vars`, <<security-boot-env>>), the package
 manifest and mutable files beside the executable carry no policy in a
 distributed app.
 
@@ -1027,6 +1034,35 @@ still applies. A sleeping job holds no worker thread and counts toward
 the 10,000 waiting jobs.
 
 See xref:apps.adoc#system-services[Read time and regional settings].
+
+[#security-boot-env]
+=== Declared environment variables
+
+*What the author declares.* An explicit allowlist `ProgramProps.env_vars` in
+`src/main.roc` (`List(Str) ?? []`). Omitting it exposes no environment
+variables to the application.
+
+*Host enforcement and capability boundary.* At startup the host queries only
+the exact names declared in `env_vars` (never enumerating the process
+environment block), using Windows case-insensitive lookup while always
+encoding the declared key spelling on the wire. Invalid UTF-16 values and
+values exceeding the byte cap are omitted rather than repaired or truncated.
+Declared environment variables are read-only application data delivered in
+`Boot.Facts` and `Engine.environment({})` snapshots; they never grant or
+modify `Win.Features` capabilities (`http`, `tcp`, `cmd` or `files`), and
+their values are never written to Observatory `metadata` or `spec_steps`.
+
+*Spec isolation.* Every behaviour spec starts with an empty environment
+completely isolated from the launching shell. `(env "KEY" "VALUE")` in
+`(setup ...)` matches declared names case-insensitively and ignores
+undeclared keys, so a spec cannot widen the app's allowlist.
+
+*Bounds.* At most 64 declared variables (`MAX_ENV_VARS`); each name is 1 to
+256 UTF-8 bytes (`MAX_ENV_KEY_BYTES`) with no `=`, NUL, `ROC_WINDOWS_SPEC`
+prefix (case-insensitive), or ASCII case-insensitive duplicate; each value
+is at most 32,768 UTF-8 bytes (`MAX_ENV_VALUE_BYTES`).
+
+See xref:apps.adoc#boot-env[Read declared environment variables].
 
 [#redistributable-inputs]
 == What the bundle contains
