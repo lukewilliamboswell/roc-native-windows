@@ -255,3 +255,6 @@ unnecessary_join = "warn"
 unnecessary_safety_doc = "warn"
 verbose_bit_mask = "warn"
 zero_sized_map_values = "warn"
+
+[patch.crates-io]
+accesskit_windows = { path = "third_party/accesskit_windows" }
