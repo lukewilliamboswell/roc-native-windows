@@ -1,0 +1,7 @@
+{
+  "id": "com.example.counter",
+  "version": "0.1.0",
+  "publisher": "Local development",
+  "display_name": "Counter",
+  "icon": "app-icon"
+}
