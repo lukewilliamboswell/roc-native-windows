@@ -624,7 +624,7 @@ FluentControls := [].{
 				layout: Engine.const(
 					Primitive.Layout.{
 						dir: Column,
-						gap: 4.0,
+						gap: 2.0,
 						grow: 1.0,
 						shrink: 1.0,
 					},
@@ -663,10 +663,10 @@ FluentControls := [].{
 					Primitive.Layout.{
 						dir: Row,
 						gap: 14.0,
-						pad: Primitive.Edges.{ top: 14.0, right: 12.0, bottom: 14.0, left: 16.0 },
+						pad: Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 16.0 },
 						align: Center,
 						w: Pct(100.0),
-						min_h: Px(50.0),
+						min_h: Px(44.0),
 					},
 				),
 				paint: outer_paint,
@@ -816,11 +816,11 @@ FluentControls := [].{
 						Primitive.Layout.{
 							dir: Row,
 							gap: 20.0,
-							pad: Primitive.Edges.{ top: 8.0, right: 8.0, bottom: 8.0, left: 16.0 },
+							pad: Primitive.Edges.{ top: 5.0, right: 8.0, bottom: 5.0, left: 16.0 },
 							align: Center,
 							justify: Between,
 							w: Pct(100.0),
-							min_h: Px(48.0),
+							min_h: Px(42.0),
 						},
 					),
 					paint: header_paint,
@@ -888,9 +888,9 @@ FluentControls := [].{
 					layout: Engine.const(
 						Primitive.Layout.{
 							dir: Column,
-							pad: Primitive.edges_all(16.0),
+							pad: Primitive.Edges.{ top: 12.0, right: 16.0, bottom: 12.0, left: 16.0 },
 							w: Pct(100.0),
-							min_h: Px(48.0),
+							min_h: Px(42.0),
 						},
 					),
 					paint: tokens.map(
@@ -1492,7 +1492,7 @@ FluentControls := [].{
 	}
 
 	## Pure-Roc Fluent 2 single-line text field (`text-field.md`) with optional header
-	## (8 DIP gap), 32 DIP box, 2 DIP focus/error bottom underline (2 DIP all sides in HC),
+	## (4 DIP gap), 32 DIP box, 2 DIP focus/error bottom underline (2 DIP all sides in HC),
 	## snapped transitions, focused clear button (`U+E894`), and validation feedback.
 	text_field : Signal(ctx, Str), TextFieldProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	text_field = |value, props, tokens| text_field_view(value, props, Bool.True, tokens)
@@ -2446,7 +2446,7 @@ FluentControls := [].{
 				|| Primitive.text(
 					label_l,
 					{
-						layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 8.0, left: 0.0 } }),
+						layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } }),
 						style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
 							|{ enabled, tokens: t }|
 								text_paint_from_preset(
@@ -3340,23 +3340,12 @@ button_view = |title, action, enabled, enter_action, icon, emphasis, tooltip, on
 		visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
 		paint = visual.map(
 			|{ local: s, enabled: en, tokens: t }| {
-				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
-				is_default_std = emphasis == Standard and enter_action == WindowDefault and en
-				border_color = if s.focused {
-					Color(t.focus_outer)
-				} else if t.high_contrast {
-					Color(state.border)
-				} else if is_default_std {
-					Color(t.accent_fill)
-				} else if state.border.a > 0 {
-					Color(state.border)
-				} else {
-					NoBorder
-				}
+				visual_state = FluentControls.control_visual_state(en, s.hovered, s.pressed)
+				surface = button_surface_paint(t, emphasis, enter_action, visual_state, s.focused)
 				border_width = Uniform(if (s.focused) 2.0 else 1.0)
 				Primitive.Paint.{
-					fill: if (state.fill.a > 0) Color(state.fill) else NoFill,
-					border_color,
+					fill: surface.fill,
+					border_color: surface.border_color,
 					border_width,
 					radius: 4.0,
 					clip: Bool.True,
@@ -3683,7 +3672,7 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 			|| Primitive.text(
 				label_l,
 				{
-					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 8.0, left: 0.0 } }),
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } }),
 					style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
 						|{ enabled, tokens: t }|
 							text_paint_from_preset(
@@ -3916,7 +3905,7 @@ text_area_view = |value, props, emit_spec_root, tokens| Engine.state(
 			|| Primitive.text(
 				label_l,
 				{
-					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 8.0, left: 0.0 } }),
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } }),
 					style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
 						|{ enabled, tokens: t }|
 							text_paint_from_preset(
@@ -4030,6 +4019,51 @@ button_state_tokens = |tokens, emphasis, state| {
 		Critical => tokens.button.critical
 	}
 	variant_state_tokens(variant, state)
+}
+
+disabled_standard_button_border : FluentTokens.Tokens -> SystemFacts.Rgba
+disabled_standard_button_border = |t|
+	if t.dark {
+		SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x24)
+	} else {
+		SystemFacts.rgba(0x00, 0x00, 0x00, 0x24)
+	}
+
+disabled_standard_button_fill : FluentTokens.Tokens -> SystemFacts.Rgba
+disabled_standard_button_fill = |t|
+	if t.dark {
+		t.button.standard.disabled.fill
+	} else {
+		SystemFacts.rgba(0x00, 0x00, 0x00, 0x08)
+	}
+
+button_surface_paint : FluentTokens.Tokens, FluentControls.ButtonEmphasis, [Standard, WindowDefault], FluentControls.ControlVisualState, Bool -> { fill : [NoFill, Color(SystemFacts.Rgba)], border_color : [NoBorder, Color(SystemFacts.Rgba)] }
+button_surface_paint = |t, emphasis, enter_action, visual_state, focused| {
+	state = button_state_tokens(t, emphasis, visual_state)
+	enabled = visual_state != Disabled
+	is_default_std = emphasis == Standard and enter_action == WindowDefault and enabled
+	is_disabled_std = emphasis == Standard and !enabled and !t.high_contrast
+	border_color = if focused {
+		Color(t.focus_outer)
+	} else if t.high_contrast {
+		Color(state.border)
+	} else if is_default_std {
+		Color(t.accent_fill)
+	} else if is_disabled_std {
+		Color(disabled_standard_button_border(t))
+	} else if state.border.a > 0 {
+		Color(state.border)
+	} else {
+		NoBorder
+	}
+	fill = if is_disabled_std {
+		Color(disabled_standard_button_fill(t))
+	} else if state.fill.a > 0 {
+		Color(state.fill)
+	} else {
+		NoFill
+	}
+	{ fill, border_color }
 }
 
 variant_state_tokens : FluentTokens.ButtonVariantTokens, FluentControls.ControlVisualState -> FluentTokens.ButtonStateTokens
@@ -5687,4 +5721,37 @@ expect {
 		and light_pill_hex != "#005FB8FF"
 		and find_attr(cb_dark_pairs, "choice-hover-fill") == ""
 		and find_attr(cb_dark_pairs, "choice-item-hover-fill") == FluentTokens.format_rgba(dark_iris.choice_list.hover_fill)
+}
+
+## Disabled Standard buttons retain a visible subtle border and fill (light & dark), while disabled Subtle buttons stay borderless and HC uses system palette.
+expect {
+	aquatic = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x20, 0x20, 0x20),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
+		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
+		button: SystemFacts.rgb(0x20, 0x20, 0x20),
+		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	}
+	light = FluentTokens.default_light
+	dark = FluentTokens.default_dark
+	hc = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(aquatic) })
+
+	std_light = button_surface_paint(light, Standard, Standard, Disabled, Bool.False)
+	std_dark = button_surface_paint(dark, Standard, Standard, Disabled, Bool.False)
+	subtle_light = button_surface_paint(light, Subtle, Standard, Disabled, Bool.False)
+	subtle_dark = button_surface_paint(dark, Subtle, Standard, Disabled, Bool.False)
+	std_hc = button_surface_paint(hc, Standard, Standard, Disabled, Bool.False)
+
+	std_light.border_color == Color(SystemFacts.rgba(0x00, 0x00, 0x00, 0x24))
+		and std_light.fill == Color(SystemFacts.rgba(0x00, 0x00, 0x00, 0x08))
+		and std_dark.border_color == Color(SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x24))
+		and std_dark.fill == Color(dark.button.standard.disabled.fill)
+		and subtle_light.border_color == NoBorder
+		and subtle_light.fill == NoFill
+		and subtle_dark.border_color == NoBorder
+		and subtle_dark.fill == NoFill
+		and std_hc.border_color == Color(aquatic.gray_text)
 }
