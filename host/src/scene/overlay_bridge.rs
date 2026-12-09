@@ -38,6 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::Result;
 use crate::wire::{Key as WireKey, Kind as WireKind, Node as WireNode, Tree as WireTree};
 
+use super::super::system_facts::SystemFacts;
+use super::super::tokens::SceneTokens;
 use super::super::{SceneHost, SceneWireEvent};
 #[cfg(test)]
 use super::{BackdropEnvironment, OverlayBackdrop, PlacedOverlay, choose_backdrop};
@@ -229,8 +231,22 @@ pub(crate) fn is_overlay_node(tree: &WireTree, key: WireKey) -> bool {
 }
 
 /// Parse all `overlay-*`, `tooltip-*`, `paint-shadow`, title, and live
-/// `spec-kind="overlay-theme"` carrier attributes from `tree.node(key)`.
+/// `spec-kind="overlay-theme"` carrier attributes from `tree.node(key)`,
+/// defaulting `dark` to `false` when no explicit theme attribute is present.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_overlay_spec(tree: &WireTree, key: WireKey) -> Option<WireOverlaySpec> {
+    parse_overlay_spec_with_default(tree, key, false)
+}
+
+/// Parse all `overlay-*`, `tooltip-*`, `paint-shadow`, title, and live
+/// `spec-kind="overlay-theme"` carrier attributes from `tree.node(key)`,
+/// falling back to `default_dark` when no explicit `overlay-theme` carrier or
+/// `overlay-dark` / `paint-shadow` attribute is present.
+pub(crate) fn parse_overlay_spec_with_default(
+    tree: &WireTree,
+    key: WireKey,
+    default_dark: bool,
+) -> Option<WireOverlaySpec> {
     if !tree.contains(key) {
         return None;
     }
@@ -270,7 +286,7 @@ pub(crate) fn parse_overlay_spec(tree: &WireTree, key: WireKey) -> Option<WireOv
                 .or_else(|| node.attr("paint-shadow"))
                 .map(|shadow| shadow.trim().ends_with("-dark"))
         })
-        .unwrap_or(false);
+        .unwrap_or(default_dark);
 
     let tooltip_trigger = match node.attr("tooltip-trigger").map(str::trim) {
         Some("controlled") => WireTooltipTrigger::Controlled,
@@ -546,6 +562,8 @@ pub(crate) struct OverlayBridge {
     attr_tooltips: HashMap<WireKey, String>,
     /// Current surface dark theme state for plain attribute tooltips.
     dark: bool,
+    /// Host-owned semantic Fluent 2 tokens propagated to every overlay `SceneHost`.
+    tokens: SceneTokens,
     start_instant: Instant,
     allow_dcomp: bool,
 }
@@ -565,14 +583,56 @@ impl OverlayBridge {
             tooltip_timer_armed: false,
             attr_tooltips: HashMap::new(),
             dark: false,
+            tokens: SceneTokens::default_light(),
             start_instant: Instant::now(),
             allow_dcomp: true,
         }
     }
 
-    /// Update the surface's dark-theme flag used by attribute-backed tooltips.
+    /// Borrow the active semantic token table used by overlay surfaces.
+    #[allow(dead_code)]
+    pub(crate) fn tokens(&self) -> &SceneTokens {
+        &self.tokens
+    }
+
+    /// Update the surface's dark-theme flag used by attribute-backed tooltips
+    /// and overlays without an explicit `overlay-theme` carrier.
     pub(crate) fn set_dark(&mut self, dark: bool) {
         self.dark = dark;
+        if self.tokens.dark != dark && !self.tokens.high_contrast {
+            let next = SceneTokens::derive(
+                dark,
+                self.tokens.accent_input,
+                self.tokens.reduced_motion,
+                Some(&self.tokens.ui_font),
+                self.tokens.contrast_palette,
+            );
+            self.set_tokens(next);
+        }
+    }
+
+    /// Update `OverlayBridge` and all currently live overlay `SceneHost`s from
+    /// a `SystemFacts` snapshot without triggering any Roc turns.
+    #[allow(dead_code)]
+    pub(crate) fn set_system_facts(&mut self, facts: &SystemFacts) {
+        self.set_tokens(SceneTokens::from_system_facts(facts));
+    }
+
+    /// Update the semantic token table and propagate it to every currently live
+    /// overlay `SceneHost` with zero Roc turns.
+    pub(crate) fn set_tokens(&mut self, tokens: SceneTokens) {
+        if self.tokens == tokens {
+            self.dark = tokens.dark;
+            return;
+        }
+        self.dark = tokens.dark;
+        self.tokens = tokens;
+        for entry in self.active.values() {
+            if let Ok(mut host) = entry.host.try_borrow_mut() {
+                host.set_tokens(self.tokens.clone());
+                let _ = host.present_if_dirty();
+            }
+        }
     }
 
     /// Register, update, or clear a control's plain `tooltip` attribute text.
@@ -661,7 +721,7 @@ impl OverlayBridge {
             if !seen.insert(key) {
                 continue;
             }
-            if let Some(spec) = parse_overlay_spec(tree, key) {
+            if let Some(spec) = parse_overlay_spec_with_default(tree, key, self.tokens.dark) {
                 parsed.push((key, spec));
             }
         }
@@ -809,6 +869,7 @@ impl OverlayBridge {
                         .map_err(|_| "overlay scene host is busy".to_owned())?;
                     host.set_dpi(dpi);
                     host.set_title(&spec.title);
+                    host.set_tokens(self.tokens.clone());
                     let a11y = host.sync_wire_tree(tree, key)?;
                     let size = measure_overlay_dip(&mut host, wire_node, &spec, metrics);
                     (size, a11y)
@@ -862,6 +923,7 @@ impl OverlayBridge {
                 .open_measured(&request, |host| {
                     host.set_dpi(dpi);
                     host.set_title(&spec.title);
+                    host.set_tokens(self.tokens.clone());
                     let a11y = host.sync_wire_tree(tree, key)?;
                     let size = measure_overlay_dip(host, wire_node, &spec, metrics);
                     Ok((size, a11y))
@@ -920,6 +982,7 @@ impl OverlayBridge {
                         .try_borrow_mut()
                         .map_err(|_| "overlay scene host is busy".to_owned())?;
                     host.set_dpi(dpi);
+                    host.set_tokens(self.tokens.clone());
                     host.sync_plain_tooltip(&tip_text, dark)
                 };
                 if let Some(events) = a11y_events {
@@ -950,6 +1013,7 @@ impl OverlayBridge {
                     .stack
                     .open_measured(&request, |host| {
                         host.set_dpi(dpi);
+                        host.set_tokens(self.tokens.clone());
                         Ok(host.sync_plain_tooltip(&tip_text, dark))
                     })
                     .map_err(|err| err.to_string())?;

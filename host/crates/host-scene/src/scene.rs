@@ -16,12 +16,13 @@ use taffy::prelude::{AvailableSpace, Size, TaffyTree};
 use vello_cpu::{PixelMetadata, Pixmap};
 
 use crate::attrs::{
-    InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
-    apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
+    InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, StateInherit, TextEditProps,
+    TextProps, apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
     parse_elevation_border, parse_f32, parse_fill_rule, parse_gradient, parse_grid_columns,
     parse_image_fit, parse_inset, parse_justify, parse_length_pct_auto, parse_pick, parse_shadows,
-    parse_shape_bars, parse_signed_edges, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
-    parse_stroke_scaling, parse_transform, parse_transitions, resolve_font_stack,
+    parse_shape_bars, parse_signed_edges, parse_state_inherit, parse_stroke_cap, parse_stroke_dash,
+    parse_stroke_join, parse_stroke_scaling, parse_transform, parse_transitions,
+    resolve_font_stack,
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
@@ -123,6 +124,14 @@ pub struct SceneNode {
     pub image_fit: ImageFit,
     /// Premultiplied RGBA8 bitmap attached to a `NodeKind::Image` node.
     pub image: Option<SceneImage>,
+    /// Whether the pointer is currently hovering this node (or inherited from parent).
+    pub is_hovered: bool,
+    /// Whether a primary press is currently active on this node (or inherited from parent).
+    pub is_pressed: bool,
+    /// Whether keyboard focus is currently on this node (or inherited from parent).
+    pub is_focused: bool,
+    /// Whether an ancestor's disabled state is inherited by this node.
+    pub is_disabled_inherited: bool,
 }
 
 impl SceneNode {
@@ -167,6 +176,10 @@ impl SceneNode {
             last_reported_size: None,
             image_fit: ImageFit::default(),
             image: None,
+            is_hovered: false,
+            is_pressed: false,
+            is_focused: false,
+            is_disabled_inherited: false,
         }
     }
 
@@ -239,16 +252,98 @@ impl SceneNode {
         self.viewport.as_deref()
     }
 
-    /// Effective fill color (including any active `fill` transition).
+    /// Whether this node is disabled either directly or via inherited parent state.
+    #[must_use]
+    pub fn is_effectively_disabled(&self) -> bool {
+        !self.is_enabled() || self.is_disabled_inherited
+    }
+
+    /// Whether this node owns interactive state that auto-inheriting child
+    /// `prim-text` nodes should follow.
+    #[must_use]
+    pub(crate) const fn is_interactive_state_owner(&self) -> bool {
+        self.paint_props.has_state_overrides()
+            || matches!(self.paint_props.state_inherit, StateInherit::Parent)
+            || self.input_props.focusable
+            || !matches!(self.input_props.capture_pointer, CapturePolicy::None)
+            || matches!(self.kind, NodeKind::TextEdit)
+    }
+
+    /// Active interactive state fill override (`disabled > pressed > hovered > focused`).
+    #[must_use]
+    pub fn state_fill_override(&self) -> Option<Color> {
+        if self.is_effectively_disabled()
+            && let Some(c) = self.paint_props.disabled_fill
+        {
+            return Some(c);
+        }
+        if self.is_pressed
+            && let Some(c) = self.paint_props.pressed_fill
+        {
+            return Some(c);
+        }
+        if self.is_hovered
+            && let Some(c) = self.paint_props.hover_fill
+        {
+            return Some(c);
+        }
+        if self.is_focused
+            && let Some(c) = self.paint_props.focus_fill
+        {
+            return Some(c);
+        }
+        None
+    }
+
+    /// Target fill color before transitions (state override, else base `fill`).
+    #[must_use]
+    pub fn target_fill(&self) -> Option<Color> {
+        self.state_fill_override().or(self.paint_props.fill)
+    }
+
+    /// Effective fill color (including active `fill` transition and state overrides).
     #[must_use]
     pub fn effective_fill(&self) -> Option<Color> {
         if let Some(AnimValue::Color(c)) = self.transitions.current_value(TransitionProp::Fill) {
             return Some(c);
         }
-        self.paint_props.fill
+        self.target_fill()
     }
 
-    /// Effective border color (including any active `border-color` transition).
+    /// Active interactive state border-color override (`disabled > pressed > hovered > focused`).
+    #[must_use]
+    pub fn state_border_color_override(&self) -> Option<Color> {
+        if self.is_effectively_disabled()
+            && let Some(c) = self.paint_props.disabled_border_color
+        {
+            return Some(c);
+        }
+        if self.is_pressed
+            && let Some(c) = self.paint_props.pressed_border_color
+        {
+            return Some(c);
+        }
+        if self.is_hovered
+            && let Some(c) = self.paint_props.hover_border_color
+        {
+            return Some(c);
+        }
+        if self.is_focused
+            && let Some(c) = self.paint_props.focus_border_color
+        {
+            return Some(c);
+        }
+        None
+    }
+
+    /// Target border color before transitions (state override, else base `border_color`).
+    #[must_use]
+    pub fn target_border_color(&self) -> Option<Color> {
+        self.state_border_color_override()
+            .or(self.paint_props.border_color)
+    }
+
+    /// Effective border color (including active `border-color` transition and state overrides).
     #[must_use]
     pub fn effective_border_color(&self) -> Option<Color> {
         if let Some(AnimValue::Color(c)) =
@@ -256,16 +351,49 @@ impl SceneNode {
         {
             return Some(c);
         }
-        self.paint_props.border_color
+        self.target_border_color()
     }
 
-    /// Effective text color (including any active `color` transition).
+    /// Active interactive state text-color override (`disabled > pressed > hovered > focused`).
+    #[must_use]
+    pub fn state_text_color_override(&self) -> Option<Color> {
+        if self.is_effectively_disabled()
+            && let Some(c) = self.text_props.disabled_color
+        {
+            return Some(c);
+        }
+        if self.is_pressed
+            && let Some(c) = self.text_props.pressed_color
+        {
+            return Some(c);
+        }
+        if self.is_hovered
+            && let Some(c) = self.text_props.hover_color
+        {
+            return Some(c);
+        }
+        if self.is_focused
+            && let Some(c) = self.text_props.focus_color
+        {
+            return Some(c);
+        }
+        None
+    }
+
+    /// Target text color before transitions (state override, else base `text_props.color`).
+    #[must_use]
+    pub fn target_text_color(&self) -> Color {
+        self.state_text_color_override()
+            .unwrap_or(self.text_props.color)
+    }
+
+    /// Effective text color (including active `color` transition and state overrides).
     #[must_use]
     pub fn effective_text_color(&self) -> Color {
         if let Some(AnimValue::Color(c)) = self.transitions.current_value(TransitionProp::Color) {
             return c;
         }
-        self.text_props.color
+        self.target_text_color()
     }
 
     /// Effective opacity clamped to `0.0..=1.0` (including active transition).
@@ -763,6 +891,9 @@ impl Scene {
         }
         self.root = root;
         self.reconcile_input_state();
+        if let Some(root_id) = self.root {
+            self.sync_interactive_states_subtree(root_id);
+        }
         self.layout_dirty = true;
         self.damage.mark_full();
     }
@@ -845,6 +976,7 @@ impl Scene {
         if self.pending_move.as_ref().is_some_and(|m| m.node == id) {
             self.pending_move = None;
         }
+        self.sync_interactive_states(None, None, None);
         self.validate_marks();
         self.layout_dirty = true;
         self.damage.mark_full();
@@ -906,6 +1038,7 @@ impl Scene {
             p.children = new_children;
         }
         self.reconcile_input_state();
+        self.sync_interactive_states_subtree(parent);
         self.layout_dirty = true;
         self.damage.mark_full();
     }
@@ -1046,17 +1179,29 @@ impl Scene {
         let mut visual_changed = false;
         let mut affine_changed = false;
         let mut input_policy_changed = false;
+        let mut state_inherit_changed = false;
 
+        let prev_a11y_disabled = node.a11y.disabled;
         if apply_a11y_attr(&mut node.a11y, key, value) {
-            if key == "a11y-disabled" {
+            if key == "a11y-disabled" && node.a11y.disabled != prev_a11y_disabled {
                 input_policy_changed = true;
+                if node.paint_props.disabled_fill.is_some()
+                    || node.paint_props.disabled_border_color.is_some()
+                    || node.text_props.disabled_color.is_some()
+                {
+                    node.content_rev += 1;
+                    let bounds = node.damage_bounds();
+                    self.damage.mark_rect(bounds);
+                }
             }
             if key == "a11y-read-only" && node.kind == NodeKind::TextEdit {
                 apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
             }
-            // A11y metadata does not alter geometry, only semantic tree.
+            // A11y metadata does not alter geometry, only semantic tree
+            // (and disabled state paint overrides).
             if input_policy_changed {
                 self.reconcile_input_state();
+                self.sync_interactive_states_subtree(id);
             }
             return;
         }
@@ -1296,43 +1441,135 @@ impl Scene {
                     visual_changed = true;
                 }
                 if node.paint_props.fill != next {
+                    let prev_target = node.target_fill();
                     let prev = node.effective_fill().unwrap_or(Color::TRANSPARENT);
                     node.paint_props.fill = next;
-                    if let Some(target) = next
-                        && !was_gradient
-                    {
-                        node.transitions.start_or_retarget(
-                            TransitionProp::Fill,
-                            AnimValue::Color(prev),
-                            AnimValue::Color(target),
-                            now_ms,
-                        );
-                    } else {
-                        node.transitions
-                            .active
-                            .retain(|a| a.prop != TransitionProp::Fill);
+                    let next_target = node.target_fill();
+                    if prev_target != next_target {
+                        if let Some(target) = next_target
+                            && !was_gradient
+                        {
+                            node.transitions.start_or_retarget(
+                                TransitionProp::Fill,
+                                AnimValue::Color(prev),
+                                AnimValue::Color(target),
+                                now_ms,
+                            );
+                        } else {
+                            node.transitions
+                                .active
+                                .retain(|a| a.prop != TransitionProp::Fill);
+                        }
+                        visual_changed = true;
                     }
-                    visual_changed = true;
+                }
+            }
+            "hover-fill" | "pressed-fill" | "disabled-fill" | "focus-fill" => {
+                let next = parse_color(value);
+                let slot = match key {
+                    "hover-fill" => &mut node.paint_props.hover_fill,
+                    "pressed-fill" => &mut node.paint_props.pressed_fill,
+                    "disabled-fill" => &mut node.paint_props.disabled_fill,
+                    _ => &mut node.paint_props.focus_fill,
+                };
+                if *slot != next {
+                    let prev_target = node.target_fill();
+                    let prev = node.effective_fill().unwrap_or(Color::TRANSPARENT);
+                    let slot = match key {
+                        "hover-fill" => &mut node.paint_props.hover_fill,
+                        "pressed-fill" => &mut node.paint_props.pressed_fill,
+                        "disabled-fill" => &mut node.paint_props.disabled_fill,
+                        _ => &mut node.paint_props.focus_fill,
+                    };
+                    *slot = next;
+                    let next_target = node.target_fill();
+                    if prev_target != next_target {
+                        if let Some(target) = next_target {
+                            node.transitions.start_or_retarget(
+                                TransitionProp::Fill,
+                                AnimValue::Color(prev),
+                                AnimValue::Color(target),
+                                now_ms,
+                            );
+                        } else {
+                            node.transitions
+                                .active
+                                .retain(|a| a.prop != TransitionProp::Fill);
+                        }
+                        visual_changed = true;
+                    }
+                    state_inherit_changed = true;
                 }
             }
             "border-color" => {
                 let next = parse_color(value);
                 if node.paint_props.border_color != next {
+                    let prev_target = node.target_border_color();
                     let prev = node.effective_border_color().unwrap_or(Color::TRANSPARENT);
                     node.paint_props.border_color = next;
-                    if let Some(target) = next {
-                        node.transitions.start_or_retarget(
-                            TransitionProp::BorderColor,
-                            AnimValue::Color(prev),
-                            AnimValue::Color(target),
-                            now_ms,
-                        );
-                    } else {
-                        node.transitions
-                            .active
-                            .retain(|a| a.prop != TransitionProp::BorderColor);
+                    let next_target = node.target_border_color();
+                    if prev_target != next_target {
+                        if let Some(target) = next_target {
+                            node.transitions.start_or_retarget(
+                                TransitionProp::BorderColor,
+                                AnimValue::Color(prev),
+                                AnimValue::Color(target),
+                                now_ms,
+                            );
+                        } else {
+                            node.transitions
+                                .active
+                                .retain(|a| a.prop != TransitionProp::BorderColor);
+                        }
+                        visual_changed = true;
                     }
-                    visual_changed = true;
+                }
+            }
+            "hover-border-color"
+            | "pressed-border-color"
+            | "disabled-border-color"
+            | "focus-border-color" => {
+                let next = parse_color(value);
+                let current = match key {
+                    "hover-border-color" => node.paint_props.hover_border_color,
+                    "pressed-border-color" => node.paint_props.pressed_border_color,
+                    "disabled-border-color" => node.paint_props.disabled_border_color,
+                    _ => node.paint_props.focus_border_color,
+                };
+                if current != next {
+                    let prev_target = node.target_border_color();
+                    let prev = node.effective_border_color().unwrap_or(Color::TRANSPARENT);
+                    let slot = match key {
+                        "hover-border-color" => &mut node.paint_props.hover_border_color,
+                        "pressed-border-color" => &mut node.paint_props.pressed_border_color,
+                        "disabled-border-color" => &mut node.paint_props.disabled_border_color,
+                        _ => &mut node.paint_props.focus_border_color,
+                    };
+                    *slot = next;
+                    let next_target = node.target_border_color();
+                    if prev_target != next_target {
+                        if let Some(target) = next_target {
+                            node.transitions.start_or_retarget(
+                                TransitionProp::BorderColor,
+                                AnimValue::Color(prev),
+                                AnimValue::Color(target),
+                                now_ms,
+                            );
+                        } else {
+                            node.transitions
+                                .active
+                                .retain(|a| a.prop != TransitionProp::BorderColor);
+                        }
+                        visual_changed = true;
+                    }
+                    state_inherit_changed = true;
+                }
+            }
+            "state-inherit" => {
+                let next = parse_state_inherit(value);
+                if node.paint_props.state_inherit != next {
+                    node.paint_props.state_inherit = next;
+                    state_inherit_changed = true;
                 }
             }
             "border-width" => {
@@ -1525,22 +1762,57 @@ impl Scene {
             "color" => {
                 if let Some(c) = parse_color(value) {
                     if node.text_props.color != c {
+                        let prev_target = node.target_text_color();
                         let prev = node.effective_text_color();
                         node.text_props.color = c;
-                        node.transitions.start_or_retarget(
-                            TransitionProp::Color,
-                            AnimValue::Color(prev),
-                            AnimValue::Color(c),
-                            now_ms,
-                        );
-                        node.invalidate_text_layout();
-                        visual_changed = true;
+                        let next_target = node.target_text_color();
+                        if prev_target != next_target {
+                            node.transitions.start_or_retarget(
+                                TransitionProp::Color,
+                                AnimValue::Color(prev),
+                                AnimValue::Color(next_target),
+                                now_ms,
+                            );
+                            node.invalidate_text_layout();
+                            visual_changed = true;
+                        }
                     }
                     if node.text_edit_props.color != c {
                         node.text_edit_props.color = c;
                         apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
                         visual_changed = true;
                     }
+                }
+            }
+            "hover-color" | "pressed-color" | "disabled-color" | "focus-color" => {
+                let next = parse_color(value);
+                let current = match key {
+                    "hover-color" => node.text_props.hover_color,
+                    "pressed-color" => node.text_props.pressed_color,
+                    "disabled-color" => node.text_props.disabled_color,
+                    _ => node.text_props.focus_color,
+                };
+                if current != next {
+                    let prev_target = node.target_text_color();
+                    let prev = node.effective_text_color();
+                    let slot = match key {
+                        "hover-color" => &mut node.text_props.hover_color,
+                        "pressed-color" => &mut node.text_props.pressed_color,
+                        "disabled-color" => &mut node.text_props.disabled_color,
+                        _ => &mut node.text_props.focus_color,
+                    };
+                    *slot = next;
+                    let next_target = node.target_text_color();
+                    if prev_target != next_target {
+                        node.transitions.start_or_retarget(
+                            TransitionProp::Color,
+                            AnimValue::Color(prev),
+                            AnimValue::Color(next_target),
+                            now_ms,
+                        );
+                        visual_changed = true;
+                    }
+                    state_inherit_changed = true;
                 }
             }
             "text-align" => {
@@ -1757,19 +2029,19 @@ impl Scene {
                     visual_changed = true;
                 }
             }
-            "placeholder-color" => {
+            "placeholder-color" | "text-edit-placeholder-color" => {
                 if let Some(c) = parse_color(value) {
                     node.text_edit_props.placeholder_color = c;
                     visual_changed = true;
                 }
             }
-            "selection-color" => {
+            "selection-color" | "text-edit-selection" => {
                 if let Some(c) = parse_color(value) {
                     node.text_edit_props.selection_color = c;
                     visual_changed = true;
                 }
             }
-            "caret-color" => {
+            "caret-color" | "text-edit-caret" => {
                 if let Some(c) = parse_color(value) {
                     node.text_edit_props.caret_color = c;
                     visual_changed = true;
@@ -1837,6 +2109,9 @@ impl Scene {
         }
         if input_policy_changed {
             self.reconcile_input_state();
+            self.sync_interactive_states_subtree(id);
+        } else if state_inherit_changed {
+            self.sync_interactive_states_subtree(id);
         }
     }
 
@@ -2483,7 +2758,8 @@ impl Scene {
         if self.mark_focus.is_some_and(|m| Some(m.canvas) != target) {
             self.set_mark_focus(None);
         }
-        if let Some(old) = self.focused {
+        let old_focused = self.focused;
+        if let Some(old) = old_focused {
             if let Some(old_node) = self.nodes.get(&old) {
                 self.damage.mark_rect(old_node.damage_bounds());
             }
@@ -2502,6 +2778,7 @@ impl Scene {
                 focused: true,
             });
         }
+        self.sync_interactive_states(None, None, old_focused);
         true
     }
 
@@ -2580,7 +2857,10 @@ impl Scene {
         }
 
         let Some(hit) = self.hit_test(x_dip, y_dip) else {
-            self.pressed = None;
+            let old_pressed = self.pressed.take();
+            if old_pressed.is_some() {
+                self.sync_interactive_states(None, old_pressed, None);
+            }
             return;
         };
 
@@ -2619,7 +2899,10 @@ impl Scene {
 
         let target = capture_target.unwrap_or(hit);
         if !self.nodes.get(&target).is_some_and(SceneNode::is_enabled) {
-            self.pressed = None;
+            let old_pressed = self.pressed.take();
+            if old_pressed.is_some() {
+                self.sync_interactive_states(None, old_pressed, None);
+            }
             return;
         }
 
@@ -2627,7 +2910,10 @@ impl Scene {
             self.captured = Some(cap);
         }
         if button == PointerButton::Primary {
-            self.pressed = Some(target);
+            let old_pressed = self.pressed.replace(target);
+            if old_pressed != self.pressed {
+                self.sync_interactive_states(None, old_pressed, None);
+            }
         }
 
         let (x_frac, y_frac) = self.normalized_coords(target, x_dip, y_dip);
@@ -2748,6 +3034,9 @@ impl Scene {
         let hit = self.hit_test(x_dip, y_dip);
         let was_captured = self.captured.take();
         let was_pressed = self.pressed.take();
+        if was_pressed.is_some() {
+            self.sync_interactive_states(None, was_pressed, None);
+        }
         let pressed_mark = self.mark_press.take();
         let released_mark = hit.and_then(|h| self.pick_mark(h, x_dip, y_dip));
 
@@ -2806,7 +3095,10 @@ impl Scene {
         if let Some((_, last)) = self.pan_drag {
             self.pan_drag_step(ViewportPhase::Cancel, last.x as f32, last.y as f32);
         }
-        self.pressed = None;
+        let old_pressed = self.pressed.take();
+        if old_pressed.is_some() {
+            self.sync_interactive_states(None, old_pressed, None);
+        }
         if let Some(cap) = self.captured.take() {
             self.events.push(SceneEvent::PointerCancel { node: cap });
         }
@@ -4222,7 +4514,8 @@ impl Scene {
         if self.hovered == next {
             return;
         }
-        if let Some(old) = self.hovered {
+        let old_hovered = self.hovered;
+        if let Some(old) = old_hovered {
             self.events.push(SceneEvent::HoverChange {
                 node: old,
                 hovered: false,
@@ -4235,6 +4528,7 @@ impl Scene {
                 hovered: true,
             });
         }
+        self.sync_interactive_states(old_hovered, None, None);
     }
 
     fn reconcile_input_state(&mut self) {
@@ -4244,25 +4538,36 @@ impl Scene {
         {
             self.cancel_capture();
         }
+        let mut old_focused = None;
         if let Some(f) = self.focused {
             let valid = self.is_live_in_tree(f)
                 && self.nodes.get(&f).is_some_and(SceneNode::is_focus_eligible);
             if !valid {
-                self.focused = None;
+                old_focused = self.focused.take();
                 self.events.push(SceneEvent::FocusChange {
                     node: f,
                     focused: false,
                 });
             }
         }
+        let mut old_hovered = None;
         if let Some(h) = self.hovered
             && !self.is_live_in_tree(h)
         {
-            self.hovered = None;
+            old_hovered = self.hovered.take();
             self.events.push(SceneEvent::HoverChange {
                 node: h,
                 hovered: false,
             });
+        }
+        let mut old_pressed = None;
+        if let Some(p) = self.pressed
+            && (!self.is_live_in_tree(p) || !self.nodes.get(&p).is_some_and(SceneNode::is_enabled))
+        {
+            old_pressed = self.pressed.take();
+        }
+        if old_hovered.is_some() || old_pressed.is_some() || old_focused.is_some() {
+            self.sync_interactive_states(old_hovered, old_pressed, old_focused);
         }
         if let Some(ime) = self.ime_node {
             let valid = self.is_live_in_tree(ime)
@@ -4272,6 +4577,230 @@ impl Scene {
                     .is_some_and(|n| n.kind == NodeKind::TextEdit && n.is_enabled());
             if !valid {
                 self.ime_node = None;
+            }
+        }
+    }
+
+    /// Collect `start` and all of its ancestors up to the scene root.
+    fn ancestor_chain(&self, start: Option<NodeId>) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut cur = start;
+        let max_depth = self.nodes.len();
+        while let Some(id) = cur {
+            if out.len() > max_depth || out.contains(&id) {
+                break;
+            }
+            out.push(id);
+            cur = self.nodes.get(&id).and_then(|n| n.parent);
+        }
+        out
+    }
+
+    /// Synchronize `is_hovered`, `is_pressed`, `is_focused`, and
+    /// `is_disabled_inherited` on affected branches in O(depth) when pointer
+    /// hover, press, or focus changes, starting any configured state-paint
+    /// transitions and marking exact node damage.
+    fn sync_interactive_states(
+        &mut self,
+        old_hovered: Option<NodeId>,
+        old_pressed: Option<NodeId>,
+        old_focused: Option<NodeId>,
+    ) {
+        let Some(root_id) = self.root else {
+            return;
+        };
+        let hovered_chain = self.ancestor_chain(self.hovered);
+        let pressed_chain = self.ancestor_chain(self.pressed);
+        let mut dirty_branches: Vec<NodeId> = Vec::new();
+        for seed in [
+            old_hovered,
+            self.hovered,
+            old_pressed,
+            self.pressed,
+            old_focused,
+            self.focused,
+        ] {
+            for id in self.ancestor_chain(seed) {
+                if !dirty_branches.contains(&id) {
+                    dirty_branches.push(id);
+                }
+            }
+        }
+        self.sync_interactive_node(
+            root_id,
+            None,
+            &hovered_chain,
+            &pressed_chain,
+            Some(&dirty_branches),
+            false,
+        );
+    }
+
+    /// Synchronize interactive & inherited disabled state for the entire
+    /// subtree rooted at `start_id` (used after `set_children`, `a11y-disabled`,
+    /// or `state-inherit` changes).
+    fn sync_interactive_states_subtree(&mut self, start_id: NodeId) {
+        if !self.nodes.contains_key(&start_id) {
+            return;
+        }
+        let hovered_chain = self.ancestor_chain(self.hovered);
+        let pressed_chain = self.ancestor_chain(self.pressed);
+        let parent_id = self.nodes.get(&start_id).and_then(|n| n.parent);
+        self.sync_interactive_node(
+            start_id,
+            parent_id,
+            &hovered_chain,
+            &pressed_chain,
+            None,
+            true,
+        );
+    }
+
+    fn sync_interactive_node(
+        &mut self,
+        node_id: NodeId,
+        parent_id: Option<NodeId>,
+        hovered_chain: &[NodeId],
+        pressed_chain: &[NodeId],
+        dirty_branches: Option<&[NodeId]>,
+        force_descend: bool,
+    ) {
+        let parent_info = parent_id.and_then(|pid| {
+            self.nodes.get(&pid).map(|p| {
+                (
+                    pid,
+                    p.is_hovered,
+                    p.is_pressed,
+                    p.is_focused,
+                    p.is_effectively_disabled(),
+                    p.is_interactive_state_owner(),
+                )
+            })
+        });
+
+        let own_hovered = hovered_chain.contains(&node_id);
+        let own_pressed = pressed_chain.contains(&node_id);
+        let own_focused = self.focused == Some(node_id);
+
+        let now_ms = self.now_ms;
+        let (children, state_changed, was_active, now_active) = {
+            let Some(node) = self.nodes.get_mut(&node_id) else {
+                return;
+            };
+            let (inh_hovered, inh_pressed, inh_focused, inh_disabled) =
+                match (node.paint_props.state_inherit, parent_info) {
+                    (StateInherit::Parent, Some((_, ph, pp, pf, pd, _))) => (ph, pp, pf, pd),
+                    (StateInherit::Auto, Some((pid, ph, pp, pf, pd, p_owner)))
+                        if node.kind == NodeKind::Text && node.text_props.has_state_overrides() =>
+                    {
+                        let h = self.hovered == Some(pid) || (p_owner && ph);
+                        let p = self.pressed == Some(pid) || (p_owner && pp);
+                        let f = self.focused == Some(pid) || (p_owner && pf);
+                        (h, p, f, pd)
+                    }
+                    _ => (false, false, false, false),
+                };
+
+            let next_hovered = own_hovered || inh_hovered;
+            let next_pressed = own_pressed || inh_pressed;
+            let next_focused = own_focused || inh_focused;
+            let next_disabled_inh = inh_disabled;
+
+            let was_active =
+                node.is_hovered || node.is_pressed || node.is_focused || node.is_disabled_inherited;
+            let now_active = next_hovered || next_pressed || next_focused || next_disabled_inh;
+            let state_changed = node.is_hovered != next_hovered
+                || node.is_pressed != next_pressed
+                || node.is_focused != next_focused
+                || node.is_disabled_inherited != next_disabled_inh;
+
+            if state_changed {
+                let prev_target_fill = node.target_fill();
+                let prev_eff_fill = node.effective_fill().unwrap_or(Color::TRANSPARENT);
+                let prev_target_border = node.target_border_color();
+                let prev_eff_border = node.effective_border_color().unwrap_or(Color::TRANSPARENT);
+                let prev_target_text = node.target_text_color();
+                let prev_eff_text = node.effective_text_color();
+
+                node.is_hovered = next_hovered;
+                node.is_pressed = next_pressed;
+                node.is_focused = next_focused;
+                node.is_disabled_inherited = next_disabled_inh;
+
+                let next_target_fill = node.target_fill();
+                let next_target_border = node.target_border_color();
+                let next_target_text = node.target_text_color();
+                let mut visual_changed = false;
+
+                if prev_target_fill != next_target_fill {
+                    if let Some(target) = next_target_fill {
+                        node.transitions.start_or_retarget(
+                            TransitionProp::Fill,
+                            AnimValue::Color(prev_eff_fill),
+                            AnimValue::Color(target),
+                            now_ms,
+                        );
+                    } else {
+                        node.transitions
+                            .active
+                            .retain(|a| a.prop != TransitionProp::Fill);
+                    }
+                    visual_changed = true;
+                }
+                if prev_target_border != next_target_border {
+                    if let Some(target) = next_target_border {
+                        node.transitions.start_or_retarget(
+                            TransitionProp::BorderColor,
+                            AnimValue::Color(prev_eff_border),
+                            AnimValue::Color(target),
+                            now_ms,
+                        );
+                    } else {
+                        node.transitions
+                            .active
+                            .retain(|a| a.prop != TransitionProp::BorderColor);
+                    }
+                    visual_changed = true;
+                }
+                if prev_target_text != next_target_text {
+                    node.transitions.start_or_retarget(
+                        TransitionProp::Color,
+                        AnimValue::Color(prev_eff_text),
+                        AnimValue::Color(next_target_text),
+                        now_ms,
+                    );
+                    visual_changed = true;
+                }
+                if visual_changed {
+                    node.content_rev += 1;
+                    let bounds = node.damage_bounds();
+                    self.damage.mark_rect(bounds);
+                }
+            }
+            (node.children.clone(), state_changed, was_active, now_active)
+        };
+
+        for cid in children {
+            let should_visit = force_descend
+                || state_changed
+                || dirty_branches.is_none_or(|b| b.contains(&cid))
+                || (was_active || now_active)
+                    && self.nodes.get(&cid).is_some_and(|c| {
+                        c.is_hovered
+                            || c.is_pressed
+                            || c.is_focused
+                            || c.paint_props.state_inherit == StateInherit::Parent
+                            || (c.kind == NodeKind::Text && c.text_props.has_state_overrides())
+                    });
+            if should_visit {
+                self.sync_interactive_node(
+                    cid,
+                    Some(node_id),
+                    hovered_chain,
+                    pressed_chain,
+                    dirty_branches,
+                    force_descend,
+                );
             }
         }
     }
@@ -4860,5 +5389,253 @@ fn apply_node_text_edit_props(
         let mut effective = node.text_edit_props.clone();
         effective.read_only = effective.read_only || node.a11y.read_only;
         edit.apply_props(&effective, font_cx, layout_cx);
+    }
+}
+
+#[cfg(test)]
+mod state_paint_tests {
+    use super::*;
+
+    fn rgba_at(frame: &crate::render::RenderedFrame, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * frame.width + x) * 4) as usize;
+        [
+            frame.pixels[idx],
+            frame.pixels[idx + 1],
+            frame.pixels[idx + 2],
+            frame.pixels[idx + 3],
+        ]
+    }
+
+    #[test]
+    fn state_paint_precedence_disabled_pressed_hovered_focused_base() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        scene.create_node(root, NodeKind::Box);
+        scene.set_root(Some(root));
+        scene.set_attr(root, "layout-w", "100");
+        scene.set_attr(root, "layout-h", "40");
+        scene.set_attr(root, "focusable", "true");
+        scene.set_attr(root, "capture-pointer", "on-press");
+        scene.set_attr(root, "fill", "#102030FF");
+        scene.set_attr(root, "focus-fill", "#405060FF");
+        scene.set_attr(root, "hover-fill", "#20AA20FF");
+        scene.set_attr(root, "pressed-fill", "#CC3311FF");
+        scene.set_attr(root, "disabled-fill", "#777777FF");
+        scene.set_attr(root, "border-width", "2");
+        scene.set_attr(root, "border-color", "#010203FF");
+        scene.set_attr(root, "focus-border-color", "#040506FF");
+        scene.set_attr(root, "hover-border-color", "#070809FF");
+        scene.set_attr(root, "pressed-border-color", "#0A0B0CFF");
+        scene.set_attr(root, "disabled-border-color", "#0D0E0FFF");
+        scene.layout(100.0, 40.0, 1.0);
+        scene.clear_damage();
+
+        // Base state
+        assert_eq!(
+            scene.node(root).unwrap().effective_fill(),
+            parse_color("#102030FF")
+        );
+        assert_eq!(
+            scene.node(root).unwrap().effective_border_color(),
+            parse_color("#010203FF")
+        );
+        let base_frame = scene.render_rgba(100, 40);
+        assert_eq!(rgba_at(&base_frame, 50, 20), [0x10, 0x20, 0x30, 0xFF]);
+
+        // Focused > Base
+        assert!(scene.set_focus(Some(root)));
+        assert!(scene.node(root).unwrap().is_focused);
+        assert_eq!(
+            scene.node(root).unwrap().effective_fill(),
+            parse_color("#405060FF")
+        );
+        assert_eq!(
+            scene.node(root).unwrap().effective_border_color(),
+            parse_color("#040506FF")
+        );
+
+        // Hovered > Focused
+        scene.clear_damage();
+        scene.pointer_move(50.0, 20.0, PointerButton::None);
+        assert!(scene.damage().is_dirty());
+        assert!(scene.node(root).unwrap().is_hovered);
+        assert_eq!(
+            scene.node(root).unwrap().effective_fill(),
+            parse_color("#20AA20FF")
+        );
+        assert_eq!(
+            scene.node(root).unwrap().effective_border_color(),
+            parse_color("#070809FF")
+        );
+        let hover_frame = scene.render_rgba(100, 40);
+        assert_eq!(rgba_at(&hover_frame, 50, 20), [0x20, 0xAA, 0x20, 0xFF]);
+
+        // Pressed > Hovered
+        scene.clear_damage();
+        scene.pointer_down(50.0, 20.0, PointerButton::Primary);
+        assert!(scene.damage().is_dirty());
+        assert!(scene.node(root).unwrap().is_pressed);
+        assert_eq!(
+            scene.node(root).unwrap().effective_fill(),
+            parse_color("#CC3311FF")
+        );
+        assert_eq!(
+            scene.node(root).unwrap().effective_border_color(),
+            parse_color("#0A0B0CFF")
+        );
+        let pressed_frame = scene.render_rgba(100, 40);
+        assert_eq!(rgba_at(&pressed_frame, 50, 20), [0xCC, 0x33, 0x11, 0xFF]);
+
+        // Disabled > Pressed > Hovered > Focused
+        scene.clear_damage();
+        scene.set_attr(root, "a11y-disabled", "true");
+        assert!(scene.damage().is_dirty());
+        assert_eq!(
+            scene.node(root).unwrap().effective_fill(),
+            parse_color("#777777FF")
+        );
+        assert_eq!(
+            scene.node(root).unwrap().effective_border_color(),
+            parse_color("#0D0E0FFF")
+        );
+        let disabled_frame = scene.render_rgba(100, 40);
+        assert_eq!(rgba_at(&disabled_frame, 50, 20), [0x77, 0x77, 0x77, 0xFF]);
+
+        // Re-enabling returns to hovered (since pointer is still over it, press was cancelled)
+        scene.set_attr(root, "a11y-disabled", "false");
+        assert_eq!(
+            scene.node(root).unwrap().effective_fill(),
+            parse_color("#20AA20FF")
+        );
+
+        // Pointer leave returns to base
+        scene.pointer_leave();
+        assert_eq!(
+            scene.node(root).unwrap().effective_fill(),
+            parse_color("#102030FF")
+        );
+    }
+
+    #[test]
+    fn parent_state_inherits_to_child_text_and_explicit_inherit_without_sibling_leak() {
+        let mut scene = Scene::new();
+        let container = NodeId(1);
+        let btn_a = NodeId(2);
+        let label_a = NodeId(3);
+        let badge_a = NodeId(4);
+        let opt_out_text = NodeId(5);
+        let sibling_text = NodeId(6);
+
+        for (id, kind) in [
+            (container, NodeKind::Box),
+            (btn_a, NodeKind::Box),
+            (label_a, NodeKind::Text),
+            (badge_a, NodeKind::Box),
+            (opt_out_text, NodeKind::Text),
+            (sibling_text, NodeKind::Text),
+        ] {
+            scene.create_node(id, kind);
+        }
+        scene.set_root(Some(container));
+        scene.set_attr(container, "layout-dir", "column");
+        scene.set_attr(container, "layout-w", "200");
+        scene.set_attr(container, "layout-h", "120");
+
+        scene.set_attr(btn_a, "layout-dir", "row");
+        scene.set_attr(btn_a, "layout-w", "200");
+        scene.set_attr(btn_a, "layout-h", "50");
+        scene.set_attr(btn_a, "layout-pad", "10");
+        scene.set_attr(btn_a, "capture-pointer", "on-press");
+        scene.set_attr(btn_a, "focusable", "true");
+        scene.set_attr(btn_a, "fill", "#111111FF");
+        scene.set_attr(btn_a, "hover-fill", "#222222FF");
+        scene.set_attr(btn_a, "pressed-fill", "#333333FF");
+        scene.set_attr(btn_a, "disabled-fill", "#444444FF");
+
+        // Auto-inheriting child `prim-text` (has state color overrides)
+        scene.set_attr(label_a, "color", "#FFFFFFFF");
+        scene.set_attr(label_a, "hover-color", "#00FF00FF");
+        scene.set_attr(label_a, "pressed-color", "#FF0000FF");
+        scene.set_attr(label_a, "disabled-color", "#888888FF");
+        scene.set_attr(label_a, "focus-color", "#0000FFFF");
+        scene.set_text(label_a, "Save");
+
+        // Explicit `state-inherit="parent"` box inside button
+        scene.set_attr(badge_a, "layout-w", "20");
+        scene.set_attr(badge_a, "layout-h", "20");
+        scene.set_attr(badge_a, "state-inherit", "parent");
+        scene.set_attr(badge_a, "fill", "#AAAAAAFF");
+        scene.set_attr(badge_a, "hover-fill", "#BBBBBBFF");
+        scene.set_attr(badge_a, "pressed-fill", "#CCCCCCFF");
+
+        // Explicit `state-inherit="none"` child `prim-text`
+        scene.set_attr(opt_out_text, "state-inherit", "none");
+        scene.set_attr(opt_out_text, "color", "#FFFFFFFF");
+        scene.set_attr(opt_out_text, "hover-color", "#00FF00FF");
+        scene.set_text(opt_out_text, "Static");
+
+        // Sibling `prim-text` under non-interactive `container`
+        scene.set_attr(sibling_text, "layout-h", "40");
+        scene.set_attr(sibling_text, "color", "#EEEEEEFF");
+        scene.set_attr(sibling_text, "hover-color", "#FF00FFFF");
+        scene.set_text(sibling_text, "Other");
+
+        scene.set_children(btn_a, &[label_a, badge_a, opt_out_text]);
+        scene.set_children(container, &[btn_a, sibling_text]);
+        scene.layout(200.0, 120.0, 1.0);
+
+        // Hover over btn_a padding (x=5, y=5): btn_a is directly hovered.
+        scene.pointer_move(5.0, 5.0, PointerButton::None);
+        assert_eq!(
+            scene.node(btn_a).unwrap().effective_fill(),
+            parse_color("#222222FF")
+        );
+        assert_eq!(
+            scene.node(label_a).unwrap().effective_text_color(),
+            parse_color("#00FF00FF").unwrap()
+        );
+        assert_eq!(
+            scene.node(badge_a).unwrap().effective_fill(),
+            parse_color("#BBBBBBFF")
+        );
+        // Opt-out child does not inherit parent hover.
+        assert_eq!(
+            scene.node(opt_out_text).unwrap().effective_text_color(),
+            parse_color("#FFFFFFFF").unwrap()
+        );
+        // Sibling text under container must NOT falsely hover!
+        assert_eq!(
+            scene.node(sibling_text).unwrap().effective_text_color(),
+            parse_color("#EEEEEEFF").unwrap()
+        );
+
+        // Press btn_a: both label_a and badge_a inherit pressed state.
+        scene.pointer_down(5.0, 5.0, PointerButton::Primary);
+        assert_eq!(
+            scene.node(btn_a).unwrap().effective_fill(),
+            parse_color("#333333FF")
+        );
+        assert_eq!(
+            scene.node(label_a).unwrap().effective_text_color(),
+            parse_color("#FF0000FF").unwrap()
+        );
+        assert_eq!(
+            scene.node(badge_a).unwrap().effective_fill(),
+            parse_color("#CCCCCCFF")
+        );
+
+        // Release and disable btn_a: disabled cascades to label_a.
+        scene.pointer_up(5.0, 5.0, PointerButton::Primary);
+        scene.set_attr(btn_a, "a11y-disabled", "true");
+        assert_eq!(
+            scene.node(btn_a).unwrap().effective_fill(),
+            parse_color("#444444FF")
+        );
+        assert_eq!(
+            scene.node(label_a).unwrap().effective_text_color(),
+            parse_color("#888888FF").unwrap()
+        );
+        assert!(scene.node(label_a).unwrap().is_effectively_disabled());
+        assert!(!scene.node(sibling_text).unwrap().is_effectively_disabled());
     }
 }

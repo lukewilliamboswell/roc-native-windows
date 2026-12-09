@@ -15,6 +15,7 @@ use crate::Result;
 use crate::wire::{Key as WireKey, Kind as WireKind, Node as WireNode, Tree as WireTree};
 
 use super::popup::{PopupConfig, ScenePopup};
+use super::tokens::SceneTokens;
 use super::{SceneHost, SceneWireEvent};
 
 /// High-bit tag (bit 62, distinct from `host-a11y`'s bit 63 `TEXT_RUN_TAG`)
@@ -147,49 +148,94 @@ pub(crate) struct ChoicePalette {
 impl ChoicePalette {
     /// Resolve palette attributes from `theme_node` (if present), falling back to
     /// `owner_node` and Fluent 2 light defaults.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn from_wire(owner_node: &WireNode, theme_node: Option<&WireNode>) -> Self {
+        Self::from_wire_with_tokens(
+            owner_node,
+            theme_node,
+            ChoiceKind::ComboBox,
+            &SceneTokens::default_light(),
+        )
+        .0
+    }
+
+    /// Resolve palette attributes from `theme_node` (if present) and `owner_node`,
+    /// falling back to `tokens.choice_palette(kind)`. Returns `(palette, has_explicit_theme)`.
+    #[must_use]
+    pub(crate) fn from_wire_with_tokens(
+        owner_node: &WireNode,
+        theme_node: Option<&WireNode>,
+        kind: ChoiceKind,
+        tokens: &SceneTokens,
+    ) -> (Self, bool) {
+        let defaults = tokens.choice_palette(kind);
+        let explicit = std::cell::Cell::new(theme_node.is_some());
+        let resolve_val = |raw: &str| -> String {
+            if raw.starts_with('@')
+                && let Some(hex) = tokens.resolve_color(raw)
+            {
+                return hex;
+            }
+            raw.to_owned()
+        };
         let pick = |names: &[&str], default: &str| -> String {
             for &name in names {
                 if let Some(v) = theme_node
                     .and_then(|t| t.attr(name))
                     .filter(|s| !s.is_empty())
                 {
-                    return v.to_owned();
+                    explicit.set(true);
+                    return resolve_val(v);
                 }
             }
             for &name in names {
                 if let Some(v) = owner_node.attr(name).filter(|s| !s.is_empty()) {
-                    return v.to_owned();
+                    explicit.set(true);
+                    return resolve_val(v);
                 }
             }
             default.to_owned()
         };
 
-        let fill = pick(&["choice-bg", "choice-fill", "fill"], "#FFFFFFB3");
-        let border = pick(&["choice-border", "choice-border-color"], "#00000014");
+        let fill = pick(&["choice-bg", "choice-fill", "fill"], &defaults.fill);
+        let border = pick(&["choice-border", "choice-border-color"], &defaults.border);
         let focus_border = pick(
             &["choice-focus-border", "choice-accent", "choice-pill"],
-            "#005FB8FF",
+            &defaults.focus_border,
         );
         let text = pick(
             &["choice-text", "choice-fg", "choice-text-color"],
-            "#000000E4",
+            &defaults.text,
         );
-        let hover_fill = pick(&["choice-hover-fill", "choice-hover-bg"], "#F9F9F980");
-        let high_contrast = pick(&["choice-hc"], "false") == "true";
+        let hover_fill = pick(
+            &["choice-hover-fill", "choice-hover-bg"],
+            &defaults.hover_fill,
+        );
+        let hc_default = if defaults.high_contrast {
+            "true"
+        } else {
+            "false"
+        };
+        let high_contrast = pick(&["choice-hc"], hc_default) == "true";
 
-        Self {
+        let palette = Self {
             hover_fill: hover_fill.clone(),
-            pressed_fill: pick(&["choice-pressed-fill", "choice-pressed-bg"], "#F9F9F94D"),
-            disabled_fill: pick(&["choice-disabled-fill", "choice-disabled-bg"], "#F9F9F94D"),
+            pressed_fill: pick(
+                &["choice-pressed-fill", "choice-pressed-bg"],
+                &defaults.pressed_fill,
+            ),
+            disabled_fill: pick(
+                &["choice-disabled-fill", "choice-disabled-bg"],
+                &defaults.disabled_fill,
+            ),
             bottom_border: pick(
                 &[
                     "choice-bottom-border",
                     "choice-elevation-border",
                     "choice-border",
                 ],
-                "#00000073",
+                &defaults.bottom_border,
             ),
             chevron: pick(
                 &[
@@ -198,21 +244,35 @@ impl ChoicePalette {
                     "choice-secondary-text",
                     "choice-muted-text",
                 ],
-                "#0000009B",
+                &defaults.chevron,
             ),
-            disabled_text: pick(&["choice-disabled-text", "choice-disabled-fg"], "#0000005C"),
+            disabled_text: pick(
+                &["choice-disabled-text", "choice-disabled-fg"],
+                &defaults.disabled_text,
+            ),
             label_text: pick(
                 &["choice-label-color", "choice-label-text", "choice-text"],
-                &text,
+                if explicit.get() {
+                    &text
+                } else {
+                    &defaults.label_text
+                },
             ),
-            selected_fill: pick(&["choice-selected-fill", "choice-selected-bg"], "#00000009"),
+            selected_fill: pick(
+                &["choice-selected-fill", "choice-selected-bg"],
+                &defaults.selected_fill,
+            ),
             selected_text: pick(
                 &["choice-selected-text", "choice-selected-fg", "choice-text"],
-                &text,
+                if explicit.get() {
+                    &text
+                } else {
+                    &defaults.selected_text
+                },
             ),
             item_hover_fill: pick(
                 &["choice-item-hover-fill", "choice-hover-fill"],
-                "#00000009",
+                &defaults.item_hover_fill,
             ),
             accent_pill: pick(
                 &[
@@ -221,7 +281,7 @@ impl ChoicePalette {
                     "choice-indicator",
                     "choice-focus-border",
                 ],
-                &focus_border,
+                &defaults.accent_pill,
             ),
             popup_fill: pick(
                 &[
@@ -230,17 +290,21 @@ impl ChoicePalette {
                     "choice-bg",
                     "choice-fill",
                 ],
-                "#F9F9F9FA",
+                &defaults.popup_fill,
             ),
-            popup_border: pick(&["choice-popup-border", "choice-border"], &border),
-            font_family: pick(&["choice-font-family"], "Segoe UI Variable Text"),
-            font_size: pick(&["choice-font-size"], "14"),
+            popup_border: pick(
+                &["choice-popup-border", "choice-border"],
+                &defaults.popup_border,
+            ),
+            font_family: pick(&["choice-font-family"], &defaults.font_family),
+            font_size: pick(&["choice-font-size"], &defaults.font_size),
             fill,
             border,
             focus_border,
             text,
             high_contrast,
-        }
+        };
+        (palette, explicit.get())
     }
 
     /// Estimate whether this palette is dark (used for popup `DWMWA_USE_IMMERSIVE_DARK_MODE`).
@@ -351,6 +415,7 @@ pub(crate) struct ChoiceWidget {
     pub(crate) visible_rows: u32,
     pub(crate) height_mode: ChoiceHeightMode,
     pub(crate) palette: ChoicePalette,
+    pub(crate) uses_host_tokens: bool,
     pub(crate) options: Vec<ChoiceOption>,
     pub(crate) hovered_header: bool,
     pub(crate) hovered_row: Option<usize>,
@@ -374,6 +439,7 @@ impl ChoiceWidget {
             visible_rows: 6,
             height_mode: ChoiceHeightMode::AutoRows,
             palette,
+            uses_host_tokens: true,
             options: Vec::new(),
             hovered_header: false,
             hovered_row: None,
@@ -410,16 +476,31 @@ impl ChoiceWidget {
 
     /// Sync wire attributes and options into this widget, updating only the
     /// minimal set of synthetic nodes inside `scene`.
+    #[allow(dead_code)]
     pub(crate) fn sync_from_wire(
         &mut self,
         tree: &WireTree,
         scene: &mut Scene,
         synth_targets: &mut HashMap<NodeId, ChoiceTarget>,
     ) -> Result<()> {
+        self.sync_from_wire_with_tokens(tree, scene, synth_targets, &SceneTokens::default_light())
+    }
+
+    /// Sync wire attributes and options using `tokens` whenever no explicit
+    /// `choice-theme` carrier or `choice-*` overrides are present.
+    pub(crate) fn sync_from_wire_with_tokens(
+        &mut self,
+        tree: &WireTree,
+        scene: &mut Scene,
+        synth_targets: &mut HashMap<NodeId, ChoiceTarget>,
+        tokens: &SceneTokens,
+    ) -> Result<()> {
         let node = tree.node(self.owner_wire_key);
         let (theme_key, options) = collect_wire_choices(tree, self.owner_wire_key)?;
         let theme_node = theme_key.map(|k| tree.node(k));
-        let palette = ChoicePalette::from_wire(node, theme_node);
+        let (palette, explicit_theme) =
+            ChoicePalette::from_wire_with_tokens(node, theme_node, self.kind, tokens);
+        self.uses_host_tokens = !explicit_theme;
 
         let a11y_name = node
             .attr("a11y-name")
@@ -504,6 +585,29 @@ impl ChoiceWidget {
         }
         self.initialized = true;
         Ok(())
+    }
+
+    /// Re-apply host `SceneTokens` onto this widget when no explicit wire theme
+    /// overrides are active (zero Roc turns on appearance change).
+    pub(crate) fn apply_host_tokens(
+        &mut self,
+        tokens: &SceneTokens,
+        scene: &mut Scene,
+        synth_targets: &mut HashMap<NodeId, ChoiceTarget>,
+    ) -> bool {
+        if !self.uses_host_tokens {
+            return false;
+        }
+        let next = tokens.choice_palette(self.kind);
+        if self.palette == next {
+            return false;
+        }
+        self.palette = next;
+        match self.kind {
+            ChoiceKind::ComboBox => self.rebuild_combo_scene(scene, synth_targets),
+            ChoiceKind::ListBox => self.rebuild_listbox_scene(scene, synth_targets),
+        }
+        true
     }
 
     /// Remove all synthetic nodes owned by this widget from `scene` and `synth_targets`.

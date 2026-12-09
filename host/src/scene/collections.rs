@@ -21,6 +21,7 @@ use crate::Result;
 use crate::wire::{Key as WireKey, Kind as WireKind, Node as WireNode, Tree as WireTree};
 
 use super::SceneWireEvent;
+use super::tokens::SceneTokens;
 
 /// Host registration entry point for `Win.Features.grid`.
 ///
@@ -566,43 +567,69 @@ pub(crate) struct ListViewPalette {
 impl ListViewPalette {
     /// Resolve `lv-*` tokens from the `spec-kind="collection-theme"` carrier if
     /// present, falling back to `owner_node` and Fluent 2 light defaults.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn from_wire(owner_node: &WireNode, theme_node: Option<&WireNode>) -> Self {
-        let pick =
-            |name: &str, default: &str| pick_theme_attr(owner_node, theme_node, name, default);
-        Self {
-            bg: pick("lv-bg", "#FFFFFFB3"),
-            border: pick("lv-border", "#0000000F"),
-            header_bg: pick("lv-header-bg", "#FFFFFF00"),
-            header_text: pick("lv-header-text", "#0000009E"),
-            header_sortable_bg: pick("lv-header-sortable-bg", "#FFFFFF00"),
-            header_sortable_text: pick("lv-header-sortable-text", "#0000009E"),
-            header_hover: pick("lv-header-hover", "#00000009"),
-            header_pressed: pick("lv-header-pressed", "#00000006"),
-            header_hover_text: pick("lv-header-hover-text", "#0000009E"),
-            header_border: pick("lv-header-border", "#0000000F"),
-            row_bg: pick("lv-row-bg", "#FFFFFF00"),
-            row_hover: pick("lv-row-hover", "#00000009"),
-            row_pressed: pick("lv-row-pressed", "#00000006"),
-            row_selected: pick("lv-row-selected", "#00000009"),
-            row_selected_hover: pick("lv-row-selected-hover", "#00000006"),
-            row_selected_pressed: pick("lv-row-selected-pressed", "#00000009"),
-            pill: pick("lv-pill-color", "#005FB8FF"),
-            pill_disabled: pick("lv-pill-disabled", "#00000037"),
-            text: pick("lv-text", "#000000E4"),
-            hover_text: pick("lv-hover-text", "#000000E4"),
-            selected_text: pick("lv-selected-text", "#000000E4"),
-            secondary_text: pick("lv-secondary-text", "#0000009E"),
-            disabled_text: pick("lv-disabled-text", "#0000005C"),
-            group_header_bg: pick("lv-group-header-bg", "#FFFFFF00"),
-            group_header_text: pick("lv-group-header-text", "#000000E4"),
-            divider: pick("lv-divider", "#0000000F"),
-            sort_glyph: pick("lv-sort-glyph", "#000000E4"),
-            focus_outer: pick("lv-focus-outer", "#000000E4"),
-            focus_inner: pick("lv-focus-inner", "#FFFFFFB3"),
-            high_contrast: pick("lv-hc", "false") == "true",
-            font_family: pick("lv-font-family", "Segoe UI Variable Text"),
-        }
+        Self::from_wire_with_tokens(owner_node, theme_node, &SceneTokens::default_light()).0
+    }
+
+    /// Resolve `lv-*` tokens from `theme_node` and `owner_node`, falling back
+    /// to `tokens.list_view_palette()`. Returns `(palette, has_explicit_theme)`.
+    #[must_use]
+    pub(crate) fn from_wire_with_tokens(
+        owner_node: &WireNode,
+        theme_node: Option<&WireNode>,
+        tokens: &SceneTokens,
+    ) -> (Self, bool) {
+        let defaults = tokens.list_view_palette();
+        let mut explicit = theme_node.is_some();
+        let mut pick = |name: &str, default: &str| {
+            let (val, was_explicit) =
+                pick_theme_attr_with_tokens(owner_node, theme_node, name, default, tokens);
+            if was_explicit {
+                explicit = true;
+            }
+            val
+        };
+        let hc_default = if defaults.high_contrast {
+            "true"
+        } else {
+            "false"
+        };
+        let palette = Self {
+            bg: pick("lv-bg", &defaults.bg),
+            border: pick("lv-border", &defaults.border),
+            header_bg: pick("lv-header-bg", &defaults.header_bg),
+            header_text: pick("lv-header-text", &defaults.header_text),
+            header_sortable_bg: pick("lv-header-sortable-bg", &defaults.header_sortable_bg),
+            header_sortable_text: pick("lv-header-sortable-text", &defaults.header_sortable_text),
+            header_hover: pick("lv-header-hover", &defaults.header_hover),
+            header_pressed: pick("lv-header-pressed", &defaults.header_pressed),
+            header_hover_text: pick("lv-header-hover-text", &defaults.header_hover_text),
+            header_border: pick("lv-header-border", &defaults.header_border),
+            row_bg: pick("lv-row-bg", &defaults.row_bg),
+            row_hover: pick("lv-row-hover", &defaults.row_hover),
+            row_pressed: pick("lv-row-pressed", &defaults.row_pressed),
+            row_selected: pick("lv-row-selected", &defaults.row_selected),
+            row_selected_hover: pick("lv-row-selected-hover", &defaults.row_selected_hover),
+            row_selected_pressed: pick("lv-row-selected-pressed", &defaults.row_selected_pressed),
+            pill: pick("lv-pill-color", &defaults.pill),
+            pill_disabled: pick("lv-pill-disabled", &defaults.pill_disabled),
+            text: pick("lv-text", &defaults.text),
+            hover_text: pick("lv-hover-text", &defaults.hover_text),
+            selected_text: pick("lv-selected-text", &defaults.selected_text),
+            secondary_text: pick("lv-secondary-text", &defaults.secondary_text),
+            disabled_text: pick("lv-disabled-text", &defaults.disabled_text),
+            group_header_bg: pick("lv-group-header-bg", &defaults.group_header_bg),
+            group_header_text: pick("lv-group-header-text", &defaults.group_header_text),
+            divider: pick("lv-divider", &defaults.divider),
+            sort_glyph: pick("lv-sort-glyph", &defaults.sort_glyph),
+            focus_outer: pick("lv-focus-outer", &defaults.focus_outer),
+            focus_inner: pick("lv-focus-inner", &defaults.focus_inner),
+            high_contrast: pick("lv-hc", hc_default) == "true",
+            font_family: pick("lv-font-family", &defaults.font_family),
+        };
+        (palette, explicit)
     }
 }
 
@@ -931,6 +958,7 @@ pub(crate) struct ListViewWidget {
     pub(crate) columns: Vec<ListColumn>,
     pub(crate) items: Vec<ListItem>,
     pub(crate) palette: ListViewPalette,
+    pub(crate) uses_host_tokens: bool,
     pub(crate) scroll_y: f32,
     pub(crate) viewport_height: f32,
     pub(crate) viewport_width: f32,
@@ -959,6 +987,7 @@ impl ListViewWidget {
             columns: Vec::new(),
             items: Vec::new(),
             palette,
+            uses_host_tokens: true,
             scroll_y: 0.0,
             viewport_height: 8.0 * COLLECTION_ROW_HEIGHT_DIP,
             viewport_width: 0.0,
@@ -1005,18 +1034,33 @@ impl ListViewWidget {
 
     /// Sync wire attributes, theme carrier, columns, and rows into this widget
     /// and materialize ONLY the visible viewport slice in `scene`.
+    #[allow(dead_code)]
     pub(crate) fn sync_from_wire(
         &mut self,
         tree: &WireTree,
         scene: &mut Scene,
         targets: &mut HashMap<NodeId, CollectionTarget>,
     ) -> Result<()> {
+        self.sync_from_wire_with_tokens(tree, scene, targets, &SceneTokens::default_light())
+    }
+
+    /// Sync wire attributes using `tokens` whenever no explicit `collection-theme`
+    /// carrier or `lv-*` overrides are present.
+    pub(crate) fn sync_from_wire_with_tokens(
+        &mut self,
+        tree: &WireTree,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+        tokens: &SceneTokens,
+    ) -> Result<()> {
         let node = tree.node(self.owner_wire_key);
         let declared_columns = parse_lv_columns(node.attr("lv-columns").unwrap_or(""))?;
         let (theme_key, fallback_columns, items) =
             collect_wire_list_items(tree, self.owner_wire_key, &declared_columns)?;
         let theme_node = theme_key.map(|k| tree.node(k));
-        let palette = ListViewPalette::from_wire(node, theme_node);
+        let (palette, explicit_theme) =
+            ListViewPalette::from_wire_with_tokens(node, theme_node, tokens);
+        self.uses_host_tokens = !explicit_theme;
         let columns = if declared_columns.is_empty() {
             fallback_columns
         } else {
@@ -1097,6 +1141,26 @@ impl ListViewWidget {
 
         self.rebuild_scene(scene, targets);
         Ok(())
+    }
+
+    /// Re-apply host `SceneTokens` onto this `ListViewWidget` when no explicit
+    /// wire theme overrides are active.
+    pub(crate) fn apply_host_tokens(
+        &mut self,
+        tokens: &SceneTokens,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        if !self.uses_host_tokens {
+            return false;
+        }
+        let next = tokens.list_view_palette();
+        if self.palette == next {
+            return false;
+        }
+        self.palette = next;
+        self.rebuild_scene(scene, targets);
+        true
     }
 
     /// Update scroll offset / viewport height and re-materialize only the new visible slice.
@@ -2028,41 +2092,82 @@ pub(crate) struct TreeViewPalette {
 impl TreeViewPalette {
     /// Resolve `tv-*` tokens from `spec-kind="collection-theme"` child if present,
     /// falling back to `owner_node` and Fluent 2 light defaults.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn from_wire(owner_node: &WireNode, theme_node: Option<&WireNode>) -> Self {
-        let pick =
-            |name: &str, default: &str| pick_theme_attr(owner_node, theme_node, name, default);
-        Self {
-            bg: pick("tv-bg", "#FFFFFF00"),
-            border: pick("tv-border", "#FFFFFF00"),
-            hover_border: pick("tv-hover-border", "#FFFFFF00"),
-            pressed_border: pick("tv-pressed-border", "#FFFFFF00"),
-            selected_border: pick("tv-selected-border", "#FFFFFF00"),
-            selected_hover_border: pick("tv-selected-hover-border", "#FFFFFF00"),
-            selected_pressed_border: pick("tv-selected-pressed-border", "#FFFFFF00"),
-            disabled_border: pick("tv-disabled-border", "#FFFFFF00"),
-            selected_disabled_border: pick("tv-selected-disabled-border", "#FFFFFF00"),
-            item_hover: pick("tv-item-hover", "#00000009"),
-            item_pressed: pick("tv-item-pressed", "#00000006"),
-            item_selected: pick("tv-item-selected", "#00000009"),
-            item_selected_hover: pick("tv-item-selected-hover", "#00000006"),
-            item_selected_pressed: pick("tv-item-selected-pressed", "#00000009"),
-            item_disabled: pick("tv-item-disabled", "#FFFFFF00"),
-            pill: pick("tv-pill-color", "#005FB8FF"),
-            pill_disabled: pick("tv-pill-disabled", "#0000005C"),
-            text: pick("tv-text", "#000000E4"),
-            hover_text: pick("tv-hover-text", "#000000E4"),
-            pressed_text: pick("tv-pressed-text", "#0000009E"),
-            selected_text: pick("tv-selected-text", "#000000E4"),
-            selected_hover_text: pick("tv-selected-hover-text", "#000000E4"),
-            selected_pressed_text: pick("tv-selected-pressed-text", "#0000009E"),
-            chevron: pick("tv-chevron-color", "#000000E4"),
-            disabled_text: pick("tv-disabled-text", "#0000005C"),
-            focus_outer: pick("tv-focus-outer", "#000000E4"),
-            focus_inner: pick("tv-focus-inner", "#FFFFFFB3"),
-            high_contrast: pick("tv-hc", "false") == "true",
-            font_family: pick("tv-font-family", "Segoe UI Variable Text"),
-        }
+        Self::from_wire_with_tokens(owner_node, theme_node, &SceneTokens::default_light()).0
+    }
+
+    /// Resolve `tv-*` tokens from `theme_node` and `owner_node`, falling back to
+    /// `tokens.tree_view_palette()`. Returns `(palette, has_explicit_theme)`.
+    #[must_use]
+    pub(crate) fn from_wire_with_tokens(
+        owner_node: &WireNode,
+        theme_node: Option<&WireNode>,
+        tokens: &SceneTokens,
+    ) -> (Self, bool) {
+        let defaults = tokens.tree_view_palette();
+        let mut explicit = theme_node.is_some();
+        let mut pick = |name: &str, default: &str| {
+            let (val, was_explicit) =
+                pick_theme_attr_with_tokens(owner_node, theme_node, name, default, tokens);
+            if was_explicit {
+                explicit = true;
+            }
+            val
+        };
+        let hc_default = if defaults.high_contrast {
+            "true"
+        } else {
+            "false"
+        };
+        let palette = Self {
+            bg: pick("tv-bg", &defaults.bg),
+            border: pick("tv-border", &defaults.border),
+            hover_border: pick("tv-hover-border", &defaults.hover_border),
+            pressed_border: pick("tv-pressed-border", &defaults.pressed_border),
+            selected_border: pick("tv-selected-border", &defaults.selected_border),
+            selected_hover_border: pick(
+                "tv-selected-hover-border",
+                &defaults.selected_hover_border,
+            ),
+            selected_pressed_border: pick(
+                "tv-selected-pressed-border",
+                &defaults.selected_pressed_border,
+            ),
+            disabled_border: pick("tv-disabled-border", &defaults.disabled_border),
+            selected_disabled_border: pick(
+                "tv-selected-disabled-border",
+                &defaults.selected_disabled_border,
+            ),
+            item_hover: pick("tv-item-hover", &defaults.item_hover),
+            item_pressed: pick("tv-item-pressed", &defaults.item_pressed),
+            item_selected: pick("tv-item-selected", &defaults.item_selected),
+            item_selected_hover: pick("tv-item-selected-hover", &defaults.item_selected_hover),
+            item_selected_pressed: pick(
+                "tv-item-selected-pressed",
+                &defaults.item_selected_pressed,
+            ),
+            item_disabled: pick("tv-item-disabled", &defaults.item_disabled),
+            pill: pick("tv-pill-color", &defaults.pill),
+            pill_disabled: pick("tv-pill-disabled", &defaults.pill_disabled),
+            text: pick("tv-text", &defaults.text),
+            hover_text: pick("tv-hover-text", &defaults.hover_text),
+            pressed_text: pick("tv-pressed-text", &defaults.pressed_text),
+            selected_text: pick("tv-selected-text", &defaults.selected_text),
+            selected_hover_text: pick("tv-selected-hover-text", &defaults.selected_hover_text),
+            selected_pressed_text: pick(
+                "tv-selected-pressed-text",
+                &defaults.selected_pressed_text,
+            ),
+            chevron: pick("tv-chevron-color", &defaults.chevron),
+            disabled_text: pick("tv-disabled-text", &defaults.disabled_text),
+            focus_outer: pick("tv-focus-outer", &defaults.focus_outer),
+            focus_inner: pick("tv-focus-inner", &defaults.focus_inner),
+            high_contrast: pick("tv-hc", hc_default) == "true",
+            font_family: pick("tv-font-family", &defaults.font_family),
+        };
+        (palette, explicit)
     }
 }
 
@@ -2296,6 +2401,7 @@ pub(crate) struct TreeViewWidget {
     pub(crate) visible_rows_pref: u32,
     pub(crate) height_mode: CollectionHeightMode,
     pub(crate) palette: TreeViewPalette,
+    pub(crate) uses_host_tokens: bool,
     pub(crate) entries: Vec<TreeNodeEntry>,
     pub(crate) visible_rows: Vec<VisibleTreeRow>,
     parent_map: HashMap<String, Option<String>>,
@@ -2321,6 +2427,7 @@ impl TreeViewWidget {
             visible_rows_pref: 8,
             height_mode: CollectionHeightMode::AutoRows,
             palette,
+            uses_host_tokens: true,
             entries: Vec::new(),
             visible_rows: Vec::new(),
             parent_map: HashMap::new(),
@@ -2384,17 +2491,30 @@ impl TreeViewWidget {
     /// Sync wire attributes, theme carrier, and `ui-tree-node` children into
     /// this widget, enforcing `invForestWellFormed`, `invNoDanglingSelection`,
     /// `invCollapseHidesFocusSafely`, and `invViewportBounds`.
+    #[allow(dead_code)]
     pub(crate) fn sync_from_wire(
         &mut self,
         tree: &WireTree,
         scene: &mut Scene,
         targets: &mut HashMap<NodeId, CollectionTarget>,
     ) -> Result<()> {
+        self.sync_from_wire_with_tokens(tree, scene, targets, &SceneTokens::default_light())
+    }
+
+    pub(crate) fn sync_from_wire_with_tokens(
+        &mut self,
+        tree: &WireTree,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+        tokens: &SceneTokens,
+    ) -> Result<()> {
         let node = tree.node(self.owner_wire_key);
         let (theme_key, entries) = collect_wire_tree_nodes(tree, self.owner_wire_key)?;
         let next_visible = flatten_visible_tree(&entries)?;
         let theme_node = theme_key.map(|k| tree.node(k));
-        let palette = TreeViewPalette::from_wire(node, theme_node);
+        let (palette, explicit_theme) =
+            TreeViewPalette::from_wire_with_tokens(node, theme_node, tokens);
+        self.uses_host_tokens = !explicit_theme;
 
         let next_parent_map: HashMap<String, Option<String>> = entries
             .iter()
@@ -2492,6 +2612,26 @@ impl TreeViewWidget {
 
         self.rebuild_scene(scene, targets);
         Ok(())
+    }
+
+    /// Re-apply host `SceneTokens` onto this `TreeViewWidget` when no explicit
+    /// wire theme overrides are active.
+    pub(crate) fn apply_host_tokens(
+        &mut self,
+        tokens: &SceneTokens,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        if !self.uses_host_tokens {
+            return false;
+        }
+        let next = tokens.tree_view_palette();
+        if self.palette == next {
+            return false;
+        }
+        self.palette = next;
+        self.rebuild_scene(scene, targets);
+        true
     }
 
     /// Update scroll offset / viewport height and re-materialize visible rows.
@@ -3340,36 +3480,62 @@ pub(crate) struct DataGridPalette {
 impl DataGridPalette {
     /// Resolve `dg-*` tokens from `spec-kind="grid-theme"` child if present,
     /// falling back to `owner_node` and Fluent 2 light defaults (`FluentDataGrid.roc`).
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn from_wire(owner_node: &WireNode, theme_node: Option<&WireNode>) -> Self {
-        let pick =
-            |name: &str, default: &str| pick_theme_attr(owner_node, theme_node, name, default);
-        Self {
-            bg: pick("dg-bg", "#FFFFFF00"),
-            border: pick("dg-border", "#0000000F"),
-            header_bg: pick("dg-header-bg", "#FFFFFF00"),
-            header_text: pick("dg-header-text", "#0000009E"),
-            header_hover: pick("dg-header-hover", "#00000009"),
-            header_hover_text: pick("dg-header-hover-text", "#0000009E"),
-            header_pressed: pick("dg-header-pressed", "#00000006"),
-            gridline: pick("dg-gridline", "#0000000F"),
-            row_bg: pick("dg-row-bg", "#FFFFFF00"),
-            row_alt_bg: pick("dg-row-alt-bg", "#00000006"),
-            row_hover: pick("dg-row-hover", "#00000009"),
-            cell_selected_bg: pick("dg-cell-selected-bg", "#00000009"),
-            cell_selected_text: pick("dg-cell-selected-text", "#000000E4"),
-            cell_focus_border: pick("dg-cell-focus-border", "#005FB8FF"),
-            editor_bg: pick("dg-editor-bg", "#FFFFFFFF"),
-            editor_border: pick("dg-editor-border", "#0000000F"),
-            editor_accent: pick("dg-editor-accent", "#005FB8FF"),
-            invalid_border: pick("dg-invalid-border", "#C42B1CFF"),
-            invalid_bg: pick("dg-invalid-bg", "#FDE7E9FF"),
-            invalid_text: pick("dg-invalid-text", "#C42B1CFF"),
-            text: pick("dg-text", "#000000E4"),
-            disabled_text: pick("dg-disabled-text", "#0000005C"),
-            high_contrast: pick("dg-hc", "false") == "true",
-            font_family: pick("dg-font-family", "Segoe UI Variable Text"),
-        }
+        Self::from_wire_with_tokens(owner_node, theme_node, &SceneTokens::default_light()).0
+    }
+
+    /// Resolve `dg-*` tokens from `theme_node` and `owner_node`, falling back to
+    /// `tokens.data_grid_palette()`. Returns `(palette, has_explicit_theme)`.
+    #[must_use]
+    pub(crate) fn from_wire_with_tokens(
+        owner_node: &WireNode,
+        theme_node: Option<&WireNode>,
+        tokens: &SceneTokens,
+    ) -> (Self, bool) {
+        let defaults = tokens.data_grid_palette();
+        let mut explicit = theme_node.is_some();
+        let mut pick = |name: &str, default: &str| {
+            let (val, was_explicit) =
+                pick_theme_attr_with_tokens(owner_node, theme_node, name, default, tokens);
+            if was_explicit {
+                explicit = true;
+            }
+            val
+        };
+        let hc_default = if defaults.high_contrast {
+            "true"
+        } else {
+            "false"
+        };
+        let palette = Self {
+            bg: pick("dg-bg", &defaults.bg),
+            border: pick("dg-border", &defaults.border),
+            header_bg: pick("dg-header-bg", &defaults.header_bg),
+            header_text: pick("dg-header-text", &defaults.header_text),
+            header_hover: pick("dg-header-hover", &defaults.header_hover),
+            header_hover_text: pick("dg-header-hover-text", &defaults.header_hover_text),
+            header_pressed: pick("dg-header-pressed", &defaults.header_pressed),
+            gridline: pick("dg-gridline", &defaults.gridline),
+            row_bg: pick("dg-row-bg", &defaults.row_bg),
+            row_alt_bg: pick("dg-row-alt-bg", &defaults.row_alt_bg),
+            row_hover: pick("dg-row-hover", &defaults.row_hover),
+            cell_selected_bg: pick("dg-cell-selected-bg", &defaults.cell_selected_bg),
+            cell_selected_text: pick("dg-cell-selected-text", &defaults.cell_selected_text),
+            cell_focus_border: pick("dg-cell-focus-border", &defaults.cell_focus_border),
+            editor_bg: pick("dg-editor-bg", &defaults.editor_bg),
+            editor_border: pick("dg-editor-border", &defaults.editor_border),
+            editor_accent: pick("dg-editor-accent", &defaults.editor_accent),
+            invalid_border: pick("dg-invalid-border", &defaults.invalid_border),
+            invalid_bg: pick("dg-invalid-bg", &defaults.invalid_bg),
+            invalid_text: pick("dg-invalid-text", &defaults.invalid_text),
+            text: pick("dg-text", &defaults.text),
+            disabled_text: pick("dg-disabled-text", &defaults.disabled_text),
+            high_contrast: pick("dg-hc", hc_default) == "true",
+            font_family: pick("dg-font-family", &defaults.font_family),
+        };
+        (palette, explicit)
     }
 }
 
@@ -3800,6 +3966,7 @@ pub(crate) struct DataGridWidget {
     pub(crate) selection: GridSelection,
     pub(crate) editor: GridEditorState,
     pub(crate) palette: DataGridPalette,
+    pub(crate) uses_host_tokens: bool,
     pub(crate) revision: u64,
     pub(crate) scroll_y: f32,
     pub(crate) viewport_height: f32,
@@ -3830,6 +3997,7 @@ impl DataGridWidget {
             selection: GridSelection::NoCell,
             editor: GridEditorState::Closed,
             palette,
+            uses_host_tokens: true,
             revision: 0,
             scroll_y: 0.0,
             viewport_height: 8.0 * COLLECTION_ROW_HEIGHT_DIP,
@@ -3945,18 +4113,31 @@ impl DataGridWidget {
     /// Sync wire attributes, theme carrier, columns, and rows into this grid,
     /// reconciling selection and editor per `models/data_grid.qnt` (`reconcileSelection`
     /// and `reconcileEditor`) and materializing only the visible rows in `scene`.
+    #[allow(dead_code)]
     pub(crate) fn sync_from_wire(
         &mut self,
         tree: &WireTree,
         scene: &mut Scene,
         targets: &mut HashMap<NodeId, CollectionTarget>,
     ) -> Result<()> {
+        self.sync_from_wire_with_tokens(tree, scene, targets, &SceneTokens::default_light())
+    }
+
+    pub(crate) fn sync_from_wire_with_tokens(
+        &mut self,
+        tree: &WireTree,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+        tokens: &SceneTokens,
+    ) -> Result<()> {
         let node = tree.node(self.owner_wire_key);
         let declared_columns = parse_dg_columns(node.attr("dg-columns").unwrap_or(""))?;
         let (theme_key, columns, rows) =
             collect_wire_grid_data(tree, self.owner_wire_key, &declared_columns)?;
         let theme_node = theme_key.map(|k| tree.node(k));
-        let palette = DataGridPalette::from_wire(node, theme_node);
+        let (palette, explicit_theme) =
+            DataGridPalette::from_wire_with_tokens(node, theme_node, tokens);
+        self.uses_host_tokens = !explicit_theme;
 
         self.a11y_name = node
             .attr("a11y-name")
@@ -4011,6 +4192,26 @@ impl DataGridWidget {
 
         self.rebuild_scene(scene, targets);
         Ok(())
+    }
+
+    /// Re-apply host `SceneTokens` onto this `DataGridWidget` when no explicit
+    /// wire theme overrides are active.
+    pub(crate) fn apply_host_tokens(
+        &mut self,
+        tokens: &SceneTokens,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        if !self.uses_host_tokens {
+            return false;
+        }
+        let next = tokens.data_grid_palette();
+        if self.palette == next {
+            return false;
+        }
+        self.palette = next;
+        self.rebuild_scene(scene, targets);
+        true
     }
 
     /// Reconcile `selection` and `editor` against the current `rows`, `columns`,
@@ -5445,22 +5646,31 @@ fn ensure_node(scene: &mut Scene, id: NodeId, kind: NodeKind) {
     }
 }
 
-fn pick_theme_attr(
+fn pick_theme_attr_with_tokens(
     owner_node: &WireNode,
     theme_node: Option<&WireNode>,
     name: &str,
     default: &str,
-) -> String {
+    tokens: &SceneTokens,
+) -> (String, bool) {
+    let resolve = |raw: &str| -> String {
+        if raw.starts_with('@')
+            && let Some(hex) = tokens.resolve_color(raw)
+        {
+            return hex;
+        }
+        raw.to_owned()
+    };
     if let Some(v) = theme_node
         .and_then(|t| t.attr(name))
         .filter(|s| !s.is_empty())
     {
-        return v.to_owned();
+        return (resolve(v), true);
     }
     if let Some(v) = owner_node.attr(name).filter(|s| !s.is_empty()) {
-        return v.to_owned();
+        return (resolve(v), true);
     }
-    default.to_owned()
+    (default.to_owned(), false)
 }
 
 fn wire_node_text(tree: &WireTree, node_key: WireKey) -> String {

@@ -17,6 +17,7 @@ use crate::attrs::TextProps;
 use crate::canvas::{CanvasTransform, LayerPaint, LayerSpace, LayerTarget, paint_layer};
 use crate::layer_cache::{CachePlan, LayerCacheDecision, LayerCacheStats, LayerCaches};
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
+use crate::transition::TransitionProp;
 use crate::types::{
     ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, FillRule, ImageFit,
     NodeId, NodeKind, ShadowLayer, ShapeKind, StrokeScaling, TextAlign, TextWrap,
@@ -722,7 +723,9 @@ fn paint_node_self(
                     ctx.push_clip_layer(&clip_path);
                 }
                 if let Some(layout) = node.cached_text_layout.as_ref() {
-                    draw_text_layout(ctx, resources, layout, transform, origin, true);
+                    let paint = PaintType::from(node.effective_text_color());
+                    let text_transform = transform * Affine::translate((origin.x, origin.y));
+                    draw_glyph_runs(ctx, resources, layout, text_transform, true, Some(&paint));
                 }
                 if clip_ellipsis {
                     ctx.pop_layer();
@@ -827,9 +830,17 @@ fn paint_box_border(ctx: &mut RenderContext, node: &SceneNode, transform: Affine
     }
 }
 
-/// The node's fill over `bounds`: its gradient, else its (transitioning)
-/// colour.
+/// The node's fill over `bounds`: active state override / transition, else its
+/// gradient, else its base fill colour.
 fn fill_paint(node: &SceneNode, bounds: Rect) -> Option<PaintType> {
+    if node
+        .transitions
+        .current_value(TransitionProp::Fill)
+        .is_some()
+        || node.state_fill_override().is_some()
+    {
+        return node.effective_fill().map(PaintType::from);
+    }
     if let Some(gradient) = node.paint_props.fill_gradient.as_ref() {
         return Some(gradient.to_gradient(bounds, 1.0).into());
     }
