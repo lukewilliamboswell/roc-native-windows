@@ -17,7 +17,10 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use host_scene::{Key as SceneKey, Modifiers, NodeId, NodeKind, Scene, SceneEvent};
+use host_scene::{
+    Key as SceneKey, Modifiers, NodeId, NodeKind, PickMode, Scene, SceneEvent, TextAlign, TextWrap,
+    parse_color,
+};
 use windows::Win32::Foundation::HWND as WinRsHwnd;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
@@ -2144,4 +2147,663 @@ fn scene_host_data_grid_edit_commit_cancel_blur_tab_char_scroll_helpers_and_remo
     assert!(host.scene().node(scroll_id).is_none());
     assert!(host.scene().node(row30_id).is_none());
     assert!(host.collection_grid_cell_text(owner_id, 0, "qty").is_none());
+}
+
+// =============================================================================
+// 7. Visual Fidelity Regression Tests (Clipping, Alignment, Tones/Pills/Heat,
+//    TreeView Icons, Dividers, Surface Defaults, and Scrollbar Overlays)
+// =============================================================================
+
+#[test]
+fn list_view_and_data_grid_clip_ellipsize_and_align_columns_pixel_for_pixel() {
+    // --- ListView ---
+    let mut lv_tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("list-view"))
+        .attr(1, "a11y-name", Some("Shipments"))
+        .attr(
+            1,
+            "lv-columns",
+            Some(
+                "carrier,140,60,start,proportional,Incumbent Carrier;dg,60,40,center,proportional,DG;charge,100,60,end,tabular,Charge",
+            ),
+        )
+        .attr(1, "spec-selected", Some("r1"))
+        .attr(1, "visible-rows", Some("4"))
+        .element(10, 1, 0, "ui-list-row")
+        .attr(10, "list-key", Some("r1"))
+        .element(11, 10, 0, "ui-list-cell")
+        .attr(11, "list-key", Some("carrier"))
+        .text(
+            12,
+            11,
+            0,
+            "INCUMBENT CARRIER VERY LONG NAME THAT MUST NEVER BLEED ACROSS COLUMNS",
+        )
+        .element(13, 10, 0, "ui-list-cell")
+        .attr(13, "list-key", Some("dg"))
+        .text(14, 13, 0, "Y")
+        .element(15, 10, 0, "ui-list-cell")
+        .attr(15, "list-key", Some("charge"))
+        .text(16, 15, 0, "$154.50");
+    c.apply(&mut lv_tree).unwrap();
+
+    let lv_owner = lv_tree.key(1).unwrap();
+    let mut lv_scene = make_scene_with_owner(lv_owner);
+    let mut lv_targets = HashMap::new();
+    let mut lv = ListViewWidget::new(
+        lv_owner,
+        ListViewPalette::from_wire(lv_tree.node(lv_owner), None),
+    );
+    lv.sync_from_wire(&lv_tree, &mut lv_scene, &mut lv_targets)
+        .expect("sync list-view");
+    lv_scene.layout(360.0, 240.0, 1.0);
+
+    let expected_aligns = [TextAlign::Start, TextAlign::Center, TextAlign::End];
+    for (col_idx, expected_align) in expected_aligns.iter().enumerate() {
+        let hdr_cell_id = collection_synth_id(lv_owner, 64 + (col_idx as u64) * 4);
+        let hdr_text_id = collection_synth_id(lv_owner, 64 + (col_idx as u64) * 4 + 1);
+        let body_cell_id = collection_synth_id(lv_owner, 4096 + 2 + (col_idx as u64) * 2);
+        let body_text_id = collection_synth_id(lv_owner, 4096 + 3 + (col_idx as u64) * 2);
+
+        let hdr_cell = lv_scene.node(hdr_cell_id).expect("header cell");
+        let hdr_text = lv_scene.node(hdr_text_id).expect("header text");
+        let body_cell = lv_scene.node(body_cell_id).expect("body cell");
+        let body_text = lv_scene.node(body_text_id).expect("body text");
+
+        assert!(hdr_cell.paint_props.clip, "header col {col_idx} must clip");
+        assert!(body_cell.paint_props.clip, "body col {col_idx} must clip");
+        assert_eq!(hdr_text.text_props.wrap, TextWrap::Ellipsis);
+        assert_eq!(body_text.text_props.wrap, TextWrap::Ellipsis);
+        assert_eq!(hdr_text.text_props.align, *expected_align);
+        assert_eq!(body_text.text_props.align, *expected_align);
+
+        // Header and body column edges must line up pixel-for-pixel.
+        assert!(
+            (hdr_cell.abs_rect.x0 - body_cell.abs_rect.x0).abs() < 0.5,
+            "col {col_idx} x0 mismatch: hdr={} body={}",
+            hdr_cell.abs_rect.x0,
+            body_cell.abs_rect.x0
+        );
+        assert!(
+            (hdr_cell.abs_rect.x1 - body_cell.abs_rect.x1).abs() < 0.5,
+            "col {col_idx} x1 mismatch: hdr={} body={}",
+            hdr_cell.abs_rect.x1,
+            body_cell.abs_rect.x1
+        );
+        // Text must never bleed past its cell's right boundary.
+        assert!(
+            body_text.abs_rect.x1 <= body_cell.abs_rect.x1 + 0.5,
+            "col {col_idx} text overflowed cell: text.x1={} cell.x1={}",
+            body_text.abs_rect.x1,
+            body_cell.abs_rect.x1
+        );
+    }
+
+    // Center column ("Y") is actually centered horizontally; End column ("$154.50") is right-aligned.
+    let dg_cell = lv_scene
+        .node(collection_synth_id(lv_owner, 4096 + 4))
+        .unwrap();
+    let dg_text = lv_scene
+        .node(collection_synth_id(lv_owner, 4096 + 5))
+        .unwrap();
+    let left_gap = dg_text.abs_rect.x0 - dg_cell.abs_rect.x0;
+    let right_gap = dg_cell.abs_rect.x1 - dg_text.abs_rect.x1;
+    assert!(
+        (left_gap - right_gap).abs() < 2.0,
+        "center col should be horizontally centered: left_gap={left_gap}, right_gap={right_gap}"
+    );
+
+    let charge_cell = lv_scene
+        .node(collection_synth_id(lv_owner, 4096 + 6))
+        .unwrap();
+    let charge_text = lv_scene
+        .node(collection_synth_id(lv_owner, 4096 + 7))
+        .unwrap();
+    assert!(
+        charge_text.abs_rect.x0 > charge_cell.abs_rect.x0 + 12.0,
+        "end col text should sit near right edge, got x0={} vs cell.x0={}",
+        charge_text.abs_rect.x0,
+        charge_cell.abs_rect.x0
+    );
+    assert!(
+        (charge_cell.abs_rect.x1 - charge_text.abs_rect.x1) <= 12.5,
+        "end col text should flush to right padding, got gap={}",
+        charge_cell.abs_rect.x1 - charge_text.abs_rect.x1
+    );
+
+    // Selected row has bottom 1px divider AND non-transparent selection tint.
+    let row0 = lv_scene.node(collection_synth_id(lv_owner, 4096)).unwrap();
+    assert_eq!(row0.paint_props.border_width.bottom, 1.0);
+    assert!(
+        row0.paint_props.fill.is_some_and(|c| c.to_rgba8().a > 0),
+        "selected row must paint a non-transparent selection tint"
+    );
+
+    // --- DataGrid ---
+    let mut dg_tree = WireTree::new();
+    let mut gc = Commands::new();
+    gc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("data-grid"))
+        .attr(1, "a11y-name", Some("Rates"))
+        .attr(
+            1,
+            "dg-columns",
+            Some(
+                "lane\u{001F}140\u{001F}start\u{001F}fixed\u{001F}Lane\u{001E}dg\u{001F}60\u{001F}center\u{001F}fixed\u{001F}DG\u{001E}rate\u{001F}100\u{001F}end\u{001F}sortable\u{001F}Rate",
+            ),
+        )
+        .attr(1, "visible-rows", Some("3"))
+        .element(10, 1, 0, "ui-grid-row")
+        .attr(10, "list-key", Some("r1"))
+        .element(11, 10, 0, "ui-grid-cell")
+        .attr(11, "list-key", Some("lane"))
+        .attr(
+            11,
+            "value",
+            Some("MELBOURNE METROPOLITAN EXPRESS OVERFLOWING DESCRIPTION"),
+        )
+        .element(12, 10, 0, "ui-grid-cell")
+        .attr(12, "list-key", Some("dg"))
+        .attr(12, "value", Some("N"))
+        .element(13, 10, 0, "ui-grid-cell")
+        .attr(13, "list-key", Some("rate"))
+        .attr(13, "value", Some("42.00"));
+    gc.apply(&mut dg_tree).unwrap();
+
+    let dg_owner = dg_tree.key(1).unwrap();
+    let mut dg_scene = make_scene_with_owner(dg_owner);
+    let mut dg_targets = HashMap::new();
+    let mut dg = DataGridWidget::new(
+        dg_owner,
+        DataGridPalette::from_wire(dg_tree.node(dg_owner), None),
+    );
+    dg.sync_from_wire(&dg_tree, &mut dg_scene, &mut dg_targets)
+        .expect("sync data-grid");
+    dg_scene.layout(360.0, 240.0, 1.0);
+
+    for (col_idx, expected_align) in expected_aligns.iter().enumerate() {
+        let hdr_cell = dg_scene
+            .node(collection_synth_id(dg_owner, 64 + (col_idx as u64) * 4))
+            .unwrap();
+        let hdr_text = dg_scene
+            .node(collection_synth_id(dg_owner, 64 + (col_idx as u64) * 4 + 1))
+            .unwrap();
+        let body_cell = dg_scene
+            .node(collection_synth_id(
+                dg_owner,
+                4096 + 1 + (col_idx as u64) * 2,
+            ))
+            .unwrap();
+        let body_text = dg_scene
+            .node(collection_synth_id(
+                dg_owner,
+                4096 + 2 + (col_idx as u64) * 2,
+            ))
+            .unwrap();
+
+        assert!(hdr_cell.paint_props.clip);
+        assert!(body_cell.paint_props.clip);
+        assert_eq!(hdr_text.text_props.wrap, TextWrap::Ellipsis);
+        assert_eq!(body_text.text_props.wrap, TextWrap::Ellipsis);
+        assert_eq!(hdr_text.text_props.align, *expected_align);
+        assert_eq!(body_text.text_props.align, *expected_align);
+        assert!((hdr_cell.abs_rect.x0 - body_cell.abs_rect.x0).abs() < 0.5);
+        assert!((hdr_cell.abs_rect.x1 - body_cell.abs_rect.x1).abs() < 0.5);
+        assert!(body_text.abs_rect.x1 <= body_cell.abs_rect.x1 + 0.5);
+    }
+
+    // DataGrid default fallback surface must be crisp opaque card surface (never transparent/black).
+    let dg_container = dg_scene.node(NodeId(dg_owner as u64)).unwrap();
+    assert_eq!(dg_container.paint_props.fill, parse_color("#FFFFFFFF"));
+}
+
+#[test]
+fn list_view_cell_tone_and_presentation_plain_pill_heat_light_and_dark() {
+    for dark in [false, true] {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "spec-kind", Some("list-view"))
+            .attr(1, "a11y-name", Some("Audit"))
+            .attr(
+                1,
+                "lv-columns",
+                Some(
+                    "c0,80,40,start,proportional,C0;c1,80,40,start,proportional,C1;c2,80,40,start,proportional,C2;c3,80,40,start,proportional,C3;c4,80,40,start,proportional,C4;c5,80,40,start,proportional,C5",
+                ),
+            )
+            .attr(1, "visible-rows", Some("4"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "spec-kind", Some("collection-theme"))
+            .attr(2, "lv-bg", Some(if dark { "#FFFFFF0D" } else { "#FFFFFFB3" }))
+            .attr(
+                2,
+                "lv-text",
+                Some(if dark { "#FFFFFFFF" } else { "#000000E4" }),
+            )
+            .attr(
+                2,
+                "lv-secondary-text",
+                Some(if dark { "#FFFFFFC5" } else { "#0000009E" }),
+            )
+            .attr(2, "lv-pill-color", Some("#6E56CFFF"));
+
+        // Row 0: Plain presentation across all 6 tones.
+        c.element(10, 1, 0, "ui-list-row")
+            .attr(10, "list-key", Some("plain"));
+        let tones = [
+            "primary",
+            "secondary",
+            "accent",
+            "positive",
+            "warning",
+            "critical",
+        ];
+        for (i, tone) in tones.iter().enumerate() {
+            let cid = 100 + (i as u32) * 2;
+            c.element(cid, 10, 0, "ui-list-cell")
+                .attr(cid, "list-key", Some(&format!("c{i}")))
+                .attr(cid, "cell-tone", Some(tone))
+                .attr(cid, "cell-presentation", Some("plain"))
+                .text(cid + 1, cid, 0, tone);
+        }
+
+        // Row 1: Pill presentation across tones.
+        c.element(20, 1, 0, "ui-list-row")
+            .attr(20, "list-key", Some("pills"));
+        for (i, tone) in tones.iter().enumerate() {
+            let cid = 200 + (i as u32) * 2;
+            c.element(cid, 20, 0, "ui-list-cell")
+                .attr(cid, "list-key", Some(&format!("c{i}")))
+                .attr(cid, "cell-tone", Some(tone))
+                .attr(cid, "cell-presentation", Some("pill"))
+                .text(cid + 1, cid, 0, tone);
+        }
+
+        // Row 2: Heat 1..=6 presentation.
+        c.element(30, 1, 0, "ui-list-row")
+            .attr(30, "list-key", Some("heat"));
+        for i in 0..6u32 {
+            let cid = 300 + i * 2;
+            c.element(cid, 30, 0, "ui-list-cell")
+                .attr(cid, "list-key", Some(&format!("c{i}")))
+                .attr(cid, "cell-tone", Some("primary"))
+                .attr(cid, "cell-presentation", Some(&format!("heat-{}", i + 1)))
+                .text(cid + 1, cid, 0, &format!("{}", (i + 1) * 10));
+        }
+
+        c.apply(&mut tree).unwrap();
+        let owner = tree.key(1).unwrap();
+        let mut scene = make_scene_with_owner(owner);
+        let mut targets = HashMap::new();
+        let mut lv = ListViewWidget::new(owner, ListViewPalette::from_wire(tree.node(owner), None));
+        lv.sync_from_wire(&tree, &mut scene, &mut targets)
+            .expect("sync styled list-view");
+
+        // Dark mode with translucent #FFFFFF0D upgrades to crisp #20222AFF card surface.
+        let container = scene.node(NodeId(owner as u64)).unwrap();
+        if dark {
+            assert_eq!(container.paint_props.fill, parse_color("#20222AFF"));
+        }
+
+        // Row 0: Plain semantic colors are distinct across primary, accent, positive, warning, critical.
+        let plain_colors: Vec<_> = (0..6u64)
+            .map(|col| {
+                scene
+                    .node(collection_synth_id(owner, 4096 + 3 + col * 2))
+                    .unwrap()
+                    .text_props
+                    .color
+            })
+            .collect();
+        assert_ne!(plain_colors[0], plain_colors[2], "accent != primary");
+        assert_ne!(plain_colors[0], plain_colors[3], "positive != primary");
+        assert_ne!(plain_colors[0], plain_colors[4], "warning != primary");
+        assert_ne!(plain_colors[0], plain_colors[5], "critical != primary");
+        assert_ne!(plain_colors[3], plain_colors[4], "positive != warning");
+        assert_ne!(plain_colors[4], plain_colors[5], "warning != critical");
+
+        // Row 1: Pill cells wrap text inside a rounded, clipped pill box with distinct tone fills.
+        let mut pill_fills = Vec::new();
+        for col in 0..6u64 {
+            let cell_box = scene
+                .node(collection_synth_id(owner, 4096 + 128 + 2 + col * 2))
+                .unwrap();
+            assert_eq!(cell_box.children.len(), 1);
+            let pill_node = scene.node(cell_box.children[0]).unwrap();
+            assert_eq!(pill_node.kind, NodeKind::Box);
+            assert_eq!(pill_node.paint_props.radius, 4.0);
+            assert!(pill_node.paint_props.clip);
+            let fill = pill_node.paint_props.fill.expect("pill fill");
+            assert_eq!(fill.to_rgba8().a, 255);
+            pill_fills.push(fill);
+        }
+        // Accent, Positive, Warning, Critical, Secondary all have distinct pill fills.
+        assert_ne!(pill_fills[2], pill_fills[3]);
+        assert_ne!(pill_fills[3], pill_fills[4]);
+        assert_ne!(pill_fills[4], pill_fills[5]);
+        assert_ne!(pill_fills[1], pill_fills[2]);
+
+        // Row 2: Heat 1..=6 produces 6 strictly distinct progressive fills + high-contrast ink.
+        let mut heat_fills = Vec::new();
+        let mut heat_inks = Vec::new();
+        for col in 0..6u64 {
+            let cell_box = scene
+                .node(collection_synth_id(owner, 4096 + 2 * 128 + 2 + col * 2))
+                .unwrap();
+            let heat_node = scene.node(cell_box.children[0]).unwrap();
+            assert_eq!(heat_node.kind, NodeKind::Box);
+            assert_eq!(heat_node.paint_props.radius, 3.0);
+            heat_fills.push(heat_node.paint_props.fill.expect("heat fill"));
+            let text_node = scene.node(heat_node.children[0]).unwrap();
+            heat_inks.push(text_node.text_props.color);
+        }
+        for i in 0..5 {
+            assert_ne!(
+                heat_fills[i],
+                heat_fills[i + 1],
+                "heat-{} and heat-{} must have distinct fills (dark={dark})",
+                i + 1,
+                i + 2
+            );
+        }
+        if !dark {
+            // Light mode heat-1 is light pastel (dark ink) and heat-6 is deep iris (white ink).
+            assert_eq!(heat_inks[0], parse_color("#18181BFF").unwrap());
+            assert_eq!(heat_inks[5], parse_color("#FFFFFFFF").unwrap());
+        } else {
+            // Dark mode iris heat cells switch to white ink for contrast.
+            assert_eq!(heat_inks[5], parse_color("#FFFFFFFF").unwrap());
+        }
+    }
+}
+
+#[test]
+fn data_grid_cell_tone_and_presentation_pill_and_heat_styling() {
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("data-grid"))
+        .attr(1, "a11y-name", Some("Heatmap"))
+        .attr(
+            1,
+            "dg-columns",
+            Some(
+                "zone\u{001F}120\u{001F}start\u{001F}fixed\u{001F}Zone\u{001E}w1\u{001F}60\u{001F}end\u{001F}fixed\u{001F}1\u{001E}w6\u{001F}60\u{001F}end\u{001F}fixed\u{001F}800",
+            ),
+        )
+        .attr(1, "visible-rows", Some("3"))
+        .element(2, 1, 0, "prim-box")
+        .attr(2, "spec-kind", Some("grid-theme"))
+        .attr(2, "dg-cell-focus-border", Some("#6E56CFFF"))
+        .element(10, 1, 0, "ui-grid-row")
+        .attr(10, "list-key", Some("z1"))
+        .element(11, 10, 0, "ui-grid-cell")
+        .attr(11, "list-key", Some("zone"))
+        .attr(11, "value", Some("TOTAL"))
+        .attr(11, "cell-tone", Some("accent"))
+        .attr(11, "cell-presentation", Some("pill"))
+        .element(12, 10, 0, "ui-grid-cell")
+        .attr(12, "list-key", Some("w1"))
+        .attr(12, "value", Some("12.40"))
+        .attr(12, "cell-presentation", Some("heat-1"))
+        .element(13, 10, 0, "ui-grid-cell")
+        .attr(13, "list-key", Some("w6"))
+        .attr(13, "value", Some("89.00"))
+        .attr(13, "cell-presentation", Some("heat-6"));
+    c.apply(&mut tree).unwrap();
+
+    let owner = tree.key(1).unwrap();
+    let mut scene = make_scene_with_owner(owner);
+    let mut targets = HashMap::new();
+    let mut grid = DataGridWidget::new(owner, DataGridPalette::from_wire(tree.node(owner), None));
+    grid.sync_from_wire(&tree, &mut scene, &mut targets)
+        .expect("sync styled data-grid");
+
+    let zone_cell = scene.node(collection_synth_id(owner, 4096 + 1)).unwrap();
+    let zone_pill = scene.node(zone_cell.children[0]).unwrap();
+    assert_eq!(zone_pill.kind, NodeKind::Box);
+    assert_eq!(zone_pill.paint_props.radius, 4.0);
+    assert!(zone_pill.paint_props.fill.is_some());
+
+    let w1_cell = scene.node(collection_synth_id(owner, 4096 + 3)).unwrap();
+    let w6_cell = scene.node(collection_synth_id(owner, 4096 + 5)).unwrap();
+    let w1_heat = scene.node(w1_cell.children[0]).unwrap();
+    let w6_heat = scene.node(w6_cell.children[0]).unwrap();
+    assert_ne!(w1_heat.paint_props.fill, w6_heat.paint_props.fill);
+    let w6_text = scene.node(w6_heat.children[0]).unwrap();
+    assert_eq!(w6_text.text_props.color, parse_color("#FFFFFFFF").unwrap());
+}
+
+#[test]
+fn tree_view_parses_command_icon_glyphs_ellipsizes_labels_and_paints_card_surface() {
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("tree-view"))
+        .attr(1, "a11y-name", Some("Workspace"))
+        .attr(1, "spec-selected", Some("home"))
+        .attr(1, "visible-rows", Some("6"))
+        .element(10, 1, 0, "ui-tree-node")
+        .attr(10, "key", Some("home"))
+        .attr(10, "label", Some("Home"))
+        .attr(10, "parent", Some(""))
+        .attr(10, "expanded", Some("true"))
+        .attr(10, "command-icon", Some("glyph:e80f"))
+        .element(11, 1, 0, "ui-tree-node")
+        .attr(11, "key", Some("warn"))
+        .attr(
+            11,
+            "label",
+            Some("wattle_road_consignments_super_long_workbook_2026.xlsx"),
+        )
+        .attr(11, "parent", Some("1home"))
+        .attr(11, "expanded", Some("false"))
+        .attr(11, "command-icon", Some("glyph:E7BA"))
+        .element(12, 1, 0, "ui-tree-node")
+        .attr(12, "key", Some("plain"))
+        .attr(12, "label", Some("Plain Leaf"))
+        .attr(12, "parent", Some("1home"))
+        .attr(12, "expanded", Some("false"))
+        .attr(12, "command-icon", Some(""));
+    c.apply(&mut tree).unwrap();
+
+    let owner = tree.key(1).unwrap();
+    let mut scene = make_scene_with_owner(owner);
+    let mut targets = HashMap::new();
+    let mut tv = TreeViewWidget::new(owner, TreeViewPalette::from_wire(tree.node(owner), None));
+    tv.sync_from_wire(&tree, &mut scene, &mut targets)
+        .expect("sync tree with icons");
+    scene.layout(200.0, 240.0, 1.0);
+
+    // Parsed icon glyphs.
+    assert_eq!(tv.visible_rows[0].icon_glyph, Some('\u{E80F}'));
+    assert_eq!(tv.visible_rows[1].icon_glyph, Some('\u{E7BA}'));
+    assert_eq!(tv.visible_rows[2].icon_glyph, None);
+
+    // Row 0 icon node at base + 5 uses Segoe Fluent Icons with U+E80F.
+    let home_icon = scene
+        .node(collection_synth_id(owner, 4096 + 5))
+        .expect("home icon node");
+    assert_eq!(home_icon.kind, NodeKind::Text);
+    assert_eq!(home_icon.text_props.font_family, "Segoe Fluent Icons");
+    assert_eq!(home_icon.text_props.font_size, 14.0);
+    assert_eq!(home_icon.text_content, "\u{E80F}");
+    assert!(home_icon.a11y.hidden);
+
+    // Row 1 warning icon U+E7BA gets warning ink (distinct from standard icon color).
+    let warn_icon = scene
+        .node(collection_synth_id(owner, 4096 + 128 + 5))
+        .expect("warn icon node");
+    assert_eq!(warn_icon.text_content, "\u{E7BA}");
+    assert_ne!(warn_icon.text_props.color, home_icon.text_props.color);
+
+    // Row 2 has no icon -> icon node not materialized.
+    assert!(
+        scene
+            .node(collection_synth_id(owner, 4096 + 2 * 128 + 5))
+            .is_none()
+    );
+
+    // Long filename label clips and ellipsizes cleanly inside the 200 DIP row.
+    let warn_row = scene.node(collection_synth_id(owner, 4096 + 128)).unwrap();
+    let warn_label = scene
+        .node(collection_synth_id(owner, 4096 + 128 + 4))
+        .unwrap();
+    assert_eq!(warn_label.text_props.wrap, TextWrap::Ellipsis);
+    assert!(warn_label.paint_props.clip);
+    assert!(warn_label.abs_rect.x1 <= warn_row.abs_rect.x1 + 0.5);
+
+    // TreeView container upgrades transparent default bg/border to subtle Fluent 2 card + 1px border.
+    let container = scene.node(NodeId(owner as u64)).unwrap();
+    assert!(
+        container
+            .paint_props
+            .fill
+            .is_some_and(|c| c.to_rgba8().a > 0)
+    );
+    assert!(
+        container
+            .paint_props
+            .border_color
+            .is_some_and(|c| c.to_rgba8().a > 0)
+    );
+    assert_eq!(container.paint_props.border_width.top, 1.0);
+}
+
+#[test]
+fn collections_project_vertical_and_horizontal_scrollbar_thumbs_only_on_overflow() {
+    // 1. ListView: fits vertically & horizontally -> no scrollbars.
+    let mut fit_tree = WireTree::new();
+    let mut fc = Commands::new();
+    fc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("list-view"))
+        .attr(1, "lv-columns", Some("a,100,40,start,proportional,A"))
+        .attr(1, "visible-rows", Some("5"))
+        .element(10, 1, 0, "ui-list-row")
+        .attr(10, "list-key", Some("r0"))
+        .attr(10, "label", Some("Only Row"));
+    fc.apply(&mut fit_tree).unwrap();
+    let fit_owner = fit_tree.key(1).unwrap();
+    let mut fit_scene = make_scene_with_owner(fit_owner);
+    fit_scene.layout(400.0, 300.0, 1.0);
+    let mut fit_targets = HashMap::new();
+    let mut fit_lv = ListViewWidget::new(
+        fit_owner,
+        ListViewPalette::from_wire(fit_tree.node(fit_owner), None),
+    );
+    fit_lv
+        .sync_from_wire(&fit_tree, &mut fit_scene, &mut fit_targets)
+        .unwrap();
+    let vthumb_slot = 8;
+    let hthumb_slot = 9;
+    assert!(
+        fit_scene
+            .node(collection_synth_id(fit_owner, vthumb_slot))
+            .is_none(),
+        "no vertical scrollbar when rows fit"
+    );
+    assert!(
+        fit_scene
+            .node(collection_synth_id(fit_owner, hthumb_slot))
+            .is_none(),
+        "no horizontal scrollbar when columns fit"
+    );
+
+    // 2. ListView: overflows BOTH vertically (20 rows in 4-row viewport) and horizontally
+    //    (8 x 120 = 960 DIPs in 360 DIP viewport) -> both thumbs appear with pick=none & a11y-hidden!
+    let mut ov_tree = WireTree::new();
+    let mut oc = Commands::new();
+    let cols_spec = (0..8)
+        .map(|i| format!("c{i},120,60,end,tabular,Col{i}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    oc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("list-view"))
+        .attr(1, "lv-columns", Some(&cols_spec))
+        .attr(1, "visible-rows", Some("4"));
+    for i in 0..20u32 {
+        oc.element(10 + i, 1, 0, "ui-list-row")
+            .attr(10 + i, "list-key", Some(&format!("r{i}")))
+            .attr(10 + i, "label", Some(&format!("Row {i}")));
+    }
+    oc.apply(&mut ov_tree).unwrap();
+    let ov_owner = ov_tree.key(1).unwrap();
+    let mut ov_scene = make_scene_with_owner(ov_owner);
+    ov_scene.layout(360.0, 260.0, 1.0);
+    let mut ov_targets = HashMap::new();
+    let mut ov_lv = ListViewWidget::new(
+        ov_owner,
+        ListViewPalette::from_wire(ov_tree.node(ov_owner), None),
+    );
+    ov_lv
+        .sync_from_wire(&ov_tree, &mut ov_scene, &mut ov_targets)
+        .unwrap();
+    ov_scene.layout(360.0, 260.0, 1.0);
+
+    let vthumb = ov_scene
+        .node(collection_synth_id(ov_owner, vthumb_slot))
+        .expect("vertical scrollbar thumb on overflow");
+    assert_eq!(vthumb.input_props.pick, PickMode::None);
+    assert!(vthumb.a11y.hidden);
+    assert_eq!(vthumb.paint_props.radius, 2.0);
+    let initial_top = vthumb.abs_rect.y0;
+
+    let hthumb = ov_scene
+        .node(collection_synth_id(ov_owner, hthumb_slot))
+        .expect("horizontal scrollbar thumb on wide columns");
+    assert_eq!(hthumb.input_props.pick, PickMode::None);
+    assert!(hthumb.a11y.hidden);
+    assert_eq!(hthumb.paint_props.radius, 2.0);
+
+    // Scrolling down moves the vertical thumb downward proportionally.
+    ov_lv.set_viewport(320.0, 128.0, &mut ov_scene, &mut ov_targets);
+    ov_scene.layout(360.0, 260.0, 1.0);
+    let moved_top = ov_scene
+        .node(collection_synth_id(ov_owner, vthumb_slot))
+        .unwrap()
+        .abs_rect
+        .y0;
+    assert!(
+        moved_top > initial_top + 10.0,
+        "vertical thumb should track scroll offset: initial={initial_top} moved={moved_top}"
+    );
+
+    // 3. TreeView vertical scrollbar appears on overflow and vanishes when rows fit.
+    let mut tv_tree = WireTree::new();
+    let mut tc = Commands::new();
+    tc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("tree-view"))
+        .attr(1, "visible-rows", Some("3"));
+    for i in 0..10u32 {
+        tc.element(10 + i, 1, 0, "ui-tree-node")
+            .attr(10 + i, "key", Some(&format!("k{i}")))
+            .attr(10 + i, "label", Some(&format!("Node {i}")))
+            .attr(10 + i, "parent", Some(""));
+    }
+    tc.apply(&mut tv_tree).unwrap();
+    let tv_owner = tv_tree.key(1).unwrap();
+    let mut tv_scene = make_scene_with_owner(tv_owner);
+    let mut tv_targets = HashMap::new();
+    let mut tv = TreeViewWidget::new(
+        tv_owner,
+        TreeViewPalette::from_wire(tv_tree.node(tv_owner), None),
+    );
+    tv.sync_from_wire(&tv_tree, &mut tv_scene, &mut tv_targets)
+        .unwrap();
+    assert!(
+        tv_scene
+            .node(collection_synth_id(tv_owner, vthumb_slot))
+            .is_some(),
+        "tree-view must show vertical scrollbar thumb on overflow"
+    );
+    tv.set_viewport(0.0, 400.0, &mut tv_scene, &mut tv_targets);
+    assert!(
+        tv_scene
+            .node(collection_synth_id(tv_owner, vthumb_slot))
+            .is_none(),
+        "tree-view vertical scrollbar must vanish when all rows fit"
+    );
 }
