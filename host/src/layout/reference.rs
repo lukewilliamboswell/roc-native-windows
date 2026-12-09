@@ -1369,7 +1369,14 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     None => max_width,
                 };
                 let h = match height_spec {
-                    HeightSpec::Auto => dip(height.clamp(0, 4096)).max(1),
+                    HeightSpec::Auto => {
+                        if width.is_none() {
+                            m.scene_height(key, max_width, dpi)
+                                .unwrap_or_else(|| dip(height.clamp(0, 4096)).max(1))
+                        } else {
+                            dip(height.clamp(0, 4096)).max(1)
+                        }
+                    }
                     HeightSpec::Fixed(fh) => dip(fh.clamp(0, 4096)).max(1),
                     HeightSpec::Fill => match avail_height {
                         Some(ah) => ah.max(dip(44)),

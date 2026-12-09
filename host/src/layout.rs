@@ -73,6 +73,12 @@ pub(crate) trait Measure {
     fn scrollbar_height(&mut self, dpi: u32) -> i32 {
         scale(dpi, 17).max(1)
     }
+    /// Height of a full-width auto-height `Control::Scene` measured at `width`
+    /// physical pixels (so wrapping controls like `InfoBar` do not reserve
+    /// extra vertical space computed at a narrower fallback width).
+    fn scene_height(&mut self, _key: Key, _width: i32, _dpi: u32) -> Option<i32> {
+        None
+    }
 }
 
 /// Per-edge padding in device-independent pixels (or scaled pixels after `scale`).
@@ -3252,7 +3258,14 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     None => (max_width, false),
                 };
                 let h = match height_spec {
-                    HeightSpec::Auto => dip(height.clamp(0, 4096)).max(1),
+                    HeightSpec::Auto => {
+                        if width.is_none() {
+                            m.scene_height(key, max_width, dpi)
+                                .unwrap_or_else(|| dip(height.clamp(0, 4096)).max(1))
+                        } else {
+                            dip(height.clamp(0, 4096)).max(1)
+                        }
+                    }
                     HeightSpec::Fixed(fh) => dip(fh.clamp(0, 4096)).max(1),
                     HeightSpec::Fill => {
                         height_rigid = false;
@@ -3588,6 +3601,10 @@ impl<M: Measure> Measure for Cached<'_, M> {
 
     fn scrollbar_height(&mut self, dpi: u32) -> i32 {
         self.inner.scrollbar_height(dpi)
+    }
+
+    fn scene_height(&mut self, key: Key, width: i32, dpi: u32) -> Option<i32> {
+        self.inner.scene_height(key, width, dpi)
     }
 }
 

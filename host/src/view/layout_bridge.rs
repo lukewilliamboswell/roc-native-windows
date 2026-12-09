@@ -17,6 +17,7 @@ impl Surface {
             dc,
             selected: self.font,
             views: &self.views,
+            tree,
         };
         let (_, height) =
             Layout::new(&nodes, &mut measure, self.dpi).measure_root(self.content, width);
@@ -183,6 +184,7 @@ impl Surface {
                 dc,
                 selected: self.font,
                 views: &self.views,
+                tree,
             },
             cache: &mut self.text_cache,
         };
@@ -609,7 +611,7 @@ impl Source for Nodes<'_> {
                     .as_ref()
                     .and_then(|s| s.inner().try_borrow_mut().ok())
                     .map_or((128.0, 36.0), |mut host| {
-                        host.measure_preferred_dip(480.0, avail_h)
+                        host.measure_preferred_dip(1280.0, avail_h)
                     });
                 let h = if is_list_box && height_spec == HeightSpec::Fill {
                     let has_label = node.attr("label-visibility") != Some("accessible-only")
@@ -709,6 +711,7 @@ pub(super) struct Hdc<'a> {
     /// The font now selected into `dc`.
     pub(super) selected: HFONT,
     pub(super) views: &'a BTreeMap<Key, View>,
+    pub(super) tree: &'a Tree,
 }
 
 impl Hdc<'_> {
@@ -762,6 +765,26 @@ impl Measure for Hdc<'_> {
             windows_sys::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CYHSCROLL, dpi.max(96))
         };
         if h > 0 { h } else { scale(dpi, 17).max(1) }
+    }
+
+    fn scene_height(&mut self, key: Key, width: i32, dpi: u32) -> Option<i32> {
+        let view = self.views.get(&key)?;
+        if view.kind != Control::Scene || !self.tree.contains(key) {
+            return None;
+        }
+        let spec_kind = self.tree.node(key).attr("spec-kind");
+        if matches!(
+            spec_kind,
+            Some("list-box" | "list-view" | "tree-view" | "data-grid")
+        ) {
+            return None;
+        }
+        let scale = (dpi.max(96) as f32) / 96.0;
+        let avail_w_dip = (width.max(1) as f32) / scale;
+        let scene = view.scene.as_ref()?;
+        let mut host = scene.inner().try_borrow_mut().ok()?;
+        let (_, h_dip) = host.measure_preferred_dip(avail_w_dip, 4096.0);
+        Some((h_dip * scale).ceil().max(1.0) as i32)
     }
 }
 
