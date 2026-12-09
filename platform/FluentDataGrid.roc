@@ -601,15 +601,10 @@ FluentDataGrid := [].{
 
 	# --- Fluent 2 tokens ---
 
-	## Resolve DataGrid tokens for Light, Dark, or the active High Contrast palette.
+	## Resolve DataGrid tokens for Light, Dark, or the active High Contrast palette
+	## from [FluentTokens.derive].
 	data_grid_tokens : SystemFacts -> DataGridTokens
-	data_grid_tokens = |facts| {
-		font_family = FluentTokens.derive(facts).typography.body.font_family
-		match facts.high_contrast {
-			HighContrast(palette) => high_contrast_tokens(palette, font_family)
-			Off => standard_tokens(facts.scheme == Dark, facts.accent, font_family)
-		}
-	}
+	data_grid_tokens = |facts| from_fluent_tokens(FluentTokens.derive(facts))
 
 	## Default Windows 11 Light DataGrid tokens.
 	default_light_tokens : DataGridTokens
@@ -881,108 +876,35 @@ align_word = |align| match align {
 color_attr : Engine.AttrName, Signal(ctx, DataGridTokens), (DataGridTokens -> FluentTokens.Rgba) -> Attr(ctx)
 color_attr = |name, tokens, pick| Engine.attr_s(name, tokens.map(|t| FluentTokens.format_rgba(pick(t))))
 
-hex : U32 -> FluentTokens.Rgba
-hex = |value| FluentTokens.rgba(
-	(value // 0x1000000).to_u8_wrap(),
-	((value // 0x10000) % 0x100).to_u8_wrap(),
-	((value // 0x100) % 0x100).to_u8_wrap(),
-	(value % 0x100).to_u8_wrap(),
-)
-
-## Light/Dark tokens from `tokens.json` (`subtle.*`, `stroke.divider.default`,
-## `text.*`, `control.inputActive`, `stroke.control.default`, `system.critical*`)
-## with `accent.default` read from the live accent palette (Dark1 / Light2).
-standard_tokens : Bool, FluentTokens.Rgba, Str -> DataGridTokens
-standard_tokens = |dark, accent, font_family| {
-	palette = FluentTokens.derive_accent_palette(accent)
-	if dark {
-		{
-			bg: hex(0xFFFFFF00),
-			border: hex(0xFFFFFF15),
-			header_bg: hex(0xFFFFFF00),
-			header_text: hex(0xFFFFFFC5),
-			header_hover: hex(0xFFFFFF0F),
-			header_hover_text: hex(0xFFFFFFC5),
-			header_pressed: hex(0xFFFFFF0A),
-			gridline: hex(0xFFFFFF15),
-			row_bg: hex(0xFFFFFF00),
-			row_alt_bg: hex(0xFFFFFF0A),
-			row_hover: hex(0xFFFFFF0F),
-			cell_selected_bg: hex(0xFFFFFF0F),
-			cell_selected_text: hex(0xFFFFFFFF),
-			cell_focus_border: palette.light2,
-			editor_bg: hex(0x1E1E1EB3),
-			editor_border: hex(0xFFFFFF12),
-			editor_accent: palette.light2,
-			invalid_border: hex(0xFF99A4FF),
-			invalid_bg: hex(0x442726FF),
-			invalid_text: hex(0xFF99A4FF),
-			text: hex(0xFFFFFFFF),
-			disabled_text: hex(0xFFFFFF5D),
-			high_contrast: Bool.False,
-			font_family,
-		}
-	} else {
-		{
-			bg: hex(0xFFFFFF00),
-			border: hex(0x0000000F),
-			header_bg: hex(0xFFFFFF00),
-			header_text: hex(0x0000009E),
-			header_hover: hex(0x00000009),
-			header_hover_text: hex(0x0000009E),
-			header_pressed: hex(0x00000006),
-			gridline: hex(0x0000000F),
-			row_bg: hex(0xFFFFFF00),
-			row_alt_bg: hex(0x00000006),
-			row_hover: hex(0x00000009),
-			cell_selected_bg: hex(0x00000009),
-			cell_selected_text: hex(0x000000E4),
-			cell_focus_border: palette.dark1,
-			editor_bg: hex(0xFFFFFFFF),
-			editor_border: hex(0x0000000F),
-			editor_accent: palette.dark1,
-			invalid_border: hex(0xC42B1CFF),
-			invalid_bg: hex(0xFDE7E9FF),
-			invalid_text: hex(0xC42B1CFF),
-			text: hex(0x000000E4),
-			disabled_text: hex(0x0000005C),
-			high_contrast: Bool.False,
-			font_family,
-		}
+from_fluent_tokens : FluentTokens.Tokens -> FluentDataGrid.DataGridTokens
+from_fluent_tokens = |t| {
+	dg = t.data_grid
+	{
+		bg: dg.bg,
+		border: dg.border,
+		header_bg: dg.header_bg,
+		header_text: dg.header_text,
+		header_hover: dg.header_hover,
+		header_hover_text: dg.header_hover_text,
+		header_pressed: dg.header_pressed,
+		gridline: dg.gridline,
+		row_bg: dg.row_bg,
+		row_alt_bg: dg.row_alt_bg,
+		row_hover: dg.row_hover,
+		cell_selected_bg: dg.cell_selected_bg,
+		cell_selected_text: dg.cell_selected_text,
+		cell_focus_border: dg.cell_focus_border,
+		editor_bg: dg.editor_bg,
+		editor_border: dg.editor_border,
+		editor_accent: dg.editor_accent,
+		invalid_border: dg.invalid_border,
+		invalid_bg: dg.invalid_bg,
+		invalid_text: dg.invalid_text,
+		text: dg.text,
+		disabled_text: dg.disabled_text,
+		high_contrast: t.high_contrast,
+		font_family: t.typography.body.font_family,
 	}
-}
-
-## High Contrast tokens (`data-grid.md` §4): rows and headers `window` /
-## `windowText`; hover, pressed and selected `highlight` / `highlightText`;
-## gridlines and outer border `grayText`; disabled text `grayText`. The editor
-## follows the focused TextBox (`button` fill, `highlight` border) and
-## validation errors map `system.critical` to `windowText`.
-high_contrast_tokens : SystemFacts.ContrastPalette, Str -> DataGridTokens
-high_contrast_tokens = |hc, font_family| {
-	bg: hc.window,
-	border: hc.gray_text,
-	header_bg: hc.window,
-	header_text: hc.window_text,
-	header_hover: hc.highlight,
-	header_hover_text: hc.highlight_text,
-	header_pressed: hc.highlight,
-	gridline: hc.gray_text,
-	row_bg: hc.window,
-	row_alt_bg: hc.window,
-	row_hover: hc.highlight,
-	cell_selected_bg: hc.highlight,
-	cell_selected_text: hc.highlight_text,
-	cell_focus_border: hc.highlight_text,
-	editor_bg: hc.button,
-	editor_border: hc.highlight,
-	editor_accent: hc.highlight,
-	invalid_border: hc.window_text,
-	invalid_bg: hc.window,
-	invalid_text: hc.window_text,
-	text: hc.window_text,
-	disabled_text: hc.gray_text,
-	high_contrast: Bool.True,
-	font_family,
 }
 
 lift_sort_handler : [Ignore, Handle(HandlerOf(ctx, Str))] -> [Ignore, Handle(HandlerOf(Engine.In(ctx, s), Str))]
