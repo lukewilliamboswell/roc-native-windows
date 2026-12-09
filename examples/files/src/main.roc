@@ -21,6 +21,11 @@ PreviewBytes : [NoPreview, Loaded(List(U8))]
 
 Photo : [Waiting, PreviewReady(Win.Ui.Raster), PreviewRefused(Str)]
 
+PickNotice : { text : Str, severity : Win.Ui.InfoBarSeverity }
+
+no_notice : PickNotice
+no_notice = { text: "", severity: Informational }
+
 WindowEntry := { key : Str, file : Selection }.{
 	# A session keeps the same file for the lifetime of its key.
 	is_eq : WindowEntry, WindowEntry -> Bool
@@ -56,7 +61,8 @@ store = Engine.store(
 		group_selection: Engine.cell(Win.Ui.Selection.NoSelection),
 		expanded: Engine.cell(Set.empty()),
 		folder: Engine.cell(no_folder),
-		pick_status: Engine.cell(""),
+		reading_folder: Engine.cell(Bool.False),
+		pick_status: Engine.cell(no_notice),
 		windows: Engine.cell([main_window]),
 		next_window: Engine.cell(1.U64),
 	}.Engine.Cells,
@@ -73,6 +79,32 @@ view = || Win.Ui.windows(
 		|entry| entry.key,
 		|row| {
 			entry = row.item()
+			queue = cells.queue.signal()
+			grouped = cells.grouped.signal()
+			detail = cells.detail.signal()
+			status_main = { window: entry, queue }.Signal.map(
+				|{ window, queue: entries }| match window.file {
+					None =>
+						if entries.len() == 0 {
+							"Ready — drop files or choose from disk"
+						} else {
+							"${queue_count_label(entries)} in queue"
+						}
+					Selected(file) => "Comparing ${file.name()}"
+				},
+			)
+			status_view = { window: entry, grouped }.Signal.map(
+				|{ window, grouped: is_grouped }| match window.file {
+					None => if (is_grouped) "Grouped view" else "Flat queue"
+					Selected(file) => "${file.size().to_str()} bytes"
+				},
+			)
+			status_tab = { window: entry, detail }.Signal.map(
+				|{ window, detail: tab_key }| match window.file {
+					None => if (tab_key == "fingerprint") "Fingerprint" else "Preview"
+					Selected(_) => "Comparison"
+				},
+			)
 			Win.Ui.window(
 				{
 					appearance: Engine.const(design.appearance),
@@ -82,6 +114,13 @@ view = || Win.Ui.windows(
 							Selected(file) => Title("Compare ${file.name()}")
 						},
 					),
+					status_bar: StatusBar({
+						text: status_main,
+						trailing: [
+							{ text: status_view, width: 112 },
+							{ text: status_tab, width: 100 },
+						],
+					}),
 					close: Handle(Engine.handle_by(row.key(), |key, _| close_window(key))),
 				},
 				Engine.when(row.key().map(|key| key == "main"), || main_inspector(), || comparison(entry)),
@@ -105,9 +144,24 @@ main_inspector = || {
 	selected = cells.selected.signal()
 	format = cells.format.signal()
 	detail = cells.detail.signal()
+	pick_status = cells.pick_status.signal()
+	reading_folder = cells.reading_folder.signal()
 	on_files = Engine.handle_by(cells.next_key.signal(), receive)
 	selection = { queue, selected }.Signal.map(|{ queue: entries, selected: key }| active(entries, key))
 	comparison_input = { selection, windows: cells.windows.signal(), serial: cells.next_window.signal() }.Signal.map(|value| value)
+	can_open_window = comparison_input.map(
+		|current| match current.selection {
+			Selected(_) => current.windows.len() == 1
+			None => Bool.False
+		},
+	)
+	open_window_writes = |current, _| match current.selection {
+		Selected(file) if current.windows.len() == 1 => [
+			cells.windows.update(|windows| windows.append(WindowEntry.{ key: current.serial.to_str(), file: Selected(file) })),
+			cells.next_window.set(current.serial + 1),
+		]
+		_ => []
+	}
 	group_selection = cells.group_selection.signal()
 	tree_selected = { selected, group_selection }.Signal.map(
 		|value|
@@ -131,56 +185,109 @@ main_inspector = || {
 			_ => state.preview
 		},
 	)
-	queue_pane = Win.Ui.file_drop_target(
-		{ label: "Drop files here", on_files },
-		Win.Ui.vstack(
-			{},
-			[
-				Win.Ui.checkbox(
-					"Group by file type",
-					{ checked: cells.grouped.signal(), on_change: Engine.handle_by(selection, toggle_grouped) },
-				),
-				Engine.when(
-					cells.grouped.signal(),
-					|| Win.Ui.vstack(
-						{},
+	queue_menu_items : List(Win.Ui.MenuItem(_))
+	queue_menu_items = [
+		MenuAction({
+			key: "open-window",
+			label: Engine.const("Open in New Window"),
+			enabled: can_open_window,
+			on_select: Engine.handle_by(comparison_input, open_window_writes),
+		}),
+		MenuAction({
+			key: "toggle-group",
+			label: Engine.const("Group by file type"),
+			checked: cells.grouped.signal(),
+			on_select: Engine.handle_by(
+				{ grouped: cells.grouped.signal(), selection }.Signal.map(|value| value),
+				|current, _| toggle_grouped(current.selection, !current.grouped),
+			),
+		}),
+		MenuSeparator,
+		MenuAction({
+			key: "clear-queue",
+			label: Engine.const("Clear Queue"),
+			enabled: queue.map(|entries| entries.len() > 0),
+			on_select: Engine.handle(|_| reset(Clear)),
+		}),
+	]
+	queue_body = Win.Ui.vstack(
+		{ spacing: 8, align: Stretch },
+		[
+			Win.Ui.hstack(
+				design.queue_header,
+				[
+					Win.Ui.text_with("Queue", design.queue_title),
+					Win.Ui.hstack(
+						design.progress_row,
 						[
-							Win.Ui.tree_view(
-								{
-									label: "Picked files",
-									selected: tree_selected,
-									on_select: Engine.handle_by(queue, select_tree),
-									on_expand: Engine.handle(expand_group),
-									visible_rows: 5,
-								},
-								Win.Ui.tree_nodes(queue.map(group_nodes), cells.expanded.signal()),
+							Engine.when(
+								reading_folder,
+								|| Win.Ui.progress_ring(Engine.const(Indeterminate), { label: Engine.const("Reading folder"), size: 16 }),
+								|| Win.Ui.vstack({}, []),
 							),
-							Engine.when(group_summary.map(|title| !title.is_empty()), || Win.Ui.text(group_summary), || Win.Ui.vstack({}, [])),
+							Win.Ui.badge(
+								queue.map(queue_count_label),
+								{ tone: queue.map(|entries| if (entries.len() == 0) Secondary else Accent) },
+							),
 						],
 					),
-					|| Win.Ui.list_box(
-						{
-							label: "Picked files",
-							selected,
-							on_select: Engine.handle_by(queue, select),
-							visible_rows: 4,
-						},
-						Win.Ui.rows_by(
-							cells.queue,
-							|key, _| key,
-							|key, file| Win.Ui.option(file.signal().map(|picked| picked.name()), { key: key.map(U64.to_str) }),
+				],
+			),
+			Win.Ui.checkbox(
+				"Group by file type",
+				{ checked: cells.grouped.signal(), on_change: Engine.handle_by(selection, toggle_grouped) },
+			),
+			Engine.when(
+				cells.grouped.signal(),
+				|| Win.Ui.vstack(
+					{ spacing: 6, align: Stretch },
+					[
+						Win.Ui.tree_view(
+							{
+								label: "Picked files",
+								selected: tree_selected,
+								on_select: Engine.handle_by(queue, select_tree),
+								on_expand: Engine.handle(expand_group),
+								visible_rows: 5,
+							},
+							Win.Ui.tree_nodes(queue.map(group_nodes), cells.expanded.signal()),
 						),
+						Engine.when(group_summary.map(|title| !title.is_empty()), || Win.Ui.text(group_summary), || Win.Ui.vstack({}, [])),
+					],
+				),
+				|| Win.Ui.list_box(
+					{
+						label: "Picked files",
+						selected,
+						on_select: Engine.handle_by(queue, select),
+						visible_rows: 4,
+					},
+					Win.Ui.rows_by(
+						cells.queue,
+						|key, _| key,
+						|key, file| Win.Ui.option(file.signal().map(|picked| picked.name()), { key: key.map(U64.to_str) }),
 					),
 				),
-			],
-		),
+			),
+		],
+	)
+	queue_pane = Win.Ui.file_drop_target(
+		{ label: "Drop files here", on_files },
+		Win.Ui.context_menu(queue_menu_items, queue_body),
 	)
 	details = Win.Ui.vstack(
 		design.details,
 		[
 			Engine.when(
 				display.map(|state| state.name.is_empty()),
-				|| Win.Ui.text_with(display.map(|state| state.status), design.idle_status),
+				|| Engine.when(
+					display.map(|state| state.status == "Could not open the selected file."),
+					|| Win.Ui.info_bar({
+						severity: Engine.const(Critical),
+						title: display.map(|state| state.status),
+					}),
+					|| Win.Ui.text_with(display.map(|state| state.status), design.idle_status),
+				),
 				|| file_heading(display.map(|state| state.name), display.map(|state| state.size)),
 			),
 			inspection_tabs(
@@ -190,7 +297,7 @@ main_inspector = || {
 					selection.map(is_photo),
 					|| photo_preview(),
 					|| Win.Ui.vstack(
-						{},
+						{ spacing: 8, align: Stretch },
 						[
 							Win.Ui.radio_group(
 								{
@@ -209,7 +316,7 @@ main_inspector = || {
 					),
 				),
 				|| Win.Ui.vstack(
-					{},
+					{ spacing: 8 },
 					[
 						Win.Ui.text_with(display.map(|state| state.digest), design.digest),
 						Win.Ui.copy_button(
@@ -217,6 +324,8 @@ main_inspector = || {
 							{
 								enabled: checksum.map(|text| !text.is_empty()),
 								text: checksum,
+								icon: Engine.const(IconGlyph(Copy)),
+								tooltip: Engine.const("Copy the SHA-256 digest to the clipboard"),
 								on_result: Engine.handle(|answer| [cells.copy_status.set(if (answer == Copied) "SHA-256 copied." else "Could not copy SHA-256.")]),
 							},
 						),
@@ -232,50 +341,70 @@ main_inspector = || {
 			Win.Ui.hstack(
 				design.header,
 				[
-					Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Described({ label: "A document in a folder" }), width: 36, height: 36, fit: Contain }),
+					Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Described({ label: "A document in a folder" }), width: 32, height: 32, fit: Contain }),
 					Win.Ui.text_with("Files", design.title),
 				],
 			),
 			Win.Ui.hstack(
 				design.commands,
 				[
-					Win.Ui.file_button("Choose Files…", { selection: MultipleFiles, on_files }),
-					Win.Ui.folder_button("Choose Folder…", { on_folder: Engine.handle(receive_folder) }),
-					Win.Ui.button("Clear", { on_press: Engine.handle(|_| reset(Clear)) }),
+					Win.Ui.file_button(
+						"Choose Files…",
+						{
+							selection: MultipleFiles,
+							on_files,
+							emphasis: Accent,
+							icon: Engine.const(IconGlyph(File)),
+							tooltip: Engine.const("Choose one or more files to inspect"),
+						},
+					),
+					Win.Ui.folder_button(
+						"Choose Folder…",
+						{
+							on_folder: Engine.handle(receive_folder),
+							icon: Engine.const(IconGlyph(Folder)),
+							tooltip: Engine.const("Open immediate files from a folder"),
+						},
+					),
+					Win.Ui.button(
+						"Clear",
+						{
+							on_press: Engine.handle(|_| reset(Clear)),
+							emphasis: Subtle,
+							icon: Engine.const(IconGlyph(Delete)),
+							tooltip: Engine.const("Clear the file queue and current preview"),
+						},
+					),
 					Win.Ui.button(
 						"Open in New Window",
 						{
-							enabled: comparison_input.map(
-								|current| match current.selection {
-									Selected(_) => current.windows.len() == 1
-									None => Bool.False
-								},
-							),
-							on_press: Engine.handle_by(
-								comparison_input,
-								|current, _| match current.selection {
-									Selected(file) if current.windows.len() == 1 => [
-										cells.windows.update(|windows| windows.append(WindowEntry.{ key: current.serial.to_str(), file: Selected(file) })),
-										cells.next_window.set(current.serial + 1),
-									]
-									_ => []
-								},
-							),
+							enabled: can_open_window,
+							on_press: Engine.handle_by(comparison_input, open_window_writes),
+							icon: Engine.const(IconGlyph(Eye)),
+							tooltip: Engine.const("Compare the selected file in a separate window"),
 						},
 					),
 				],
 			),
 			Engine.when(
-				cells.pick_status.signal().map(|status| !status.is_empty()),
-				|| Win.Ui.text_with(cells.pick_status.signal(), design.pick_status),
+				pick_status.map(|notice| !notice.text.is_empty()),
+				|| Win.Ui.info_bar({
+					severity: pick_status.map(|notice| notice.severity),
+					title: pick_status.map(|notice| notice.text),
+					dismiss: Dismissible(Engine.handle(|_| [cells.pick_status.set(no_notice)])),
+				}),
 				|| Win.Ui.vstack({}, []),
 			),
-			Win.Ui.hstack(
-				design.columns,
-				[
-					Win.Ui.panel(design.queue_panel, queue_pane),
-					Win.Ui.panel(design.details_panel, details),
-				],
+			Win.Ui.split_pane(
+				{
+					orientation: Horizontal,
+					initial_primary: 224,
+					min_primary: 112,
+					min_secondary: 152,
+					height: Natural,
+				},
+				Win.Ui.panel(design.queue_panel, queue_pane),
+				Win.Ui.panel(design.details_panel, details),
 			),
 			Engine.watch_latest(
 				cells.folder.signal(),
@@ -342,15 +471,18 @@ comparison = |entry| Engine.state(
 						},
 					),
 				),
-				inspection_tabs(
-					detail,
-					local.set_value(|state, key| { ..state, detail: key }),
-					|| Engine.when(
-						window.map(|value| is_photo(value.file)),
-						|| original_photo(current.map(|state| state.photo)),
-						|| Win.Ui.text_area(current.map(|state| state.display.preview), { label: "Contents" }),
+				Win.Ui.panel(
+					design.details_panel,
+					inspection_tabs(
+						detail,
+						local.set_value(|state, key| { ..state, detail: key }),
+						|| Engine.when(
+							window.map(|value| is_photo(value.file)),
+							|| original_photo(current.map(|state| state.photo)),
+							|| Win.Ui.text_area(current.map(|state| state.display.preview), { label: "Contents" }),
+						),
+						|| Win.Ui.text_with(current.map(|state| state.display.digest), design.digest),
 					),
-					|| Win.Ui.text_with(current.map(|state| state.display.digest), design.digest),
 				),
 				Engine.watch_latest(
 					window,
@@ -388,16 +520,45 @@ comparison = |entry| Engine.state(
 )
 
 file_heading : Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-file_heading = |name, size| Win.Ui.panel(
-	design.file_panel,
-	Win.Ui.vstack(
-		design.file_lines,
-		[
-			Win.Ui.text_with(name, design.file_name),
-			Win.Ui.text_with(size, design.file_size),
-		],
-	),
-)
+file_heading = |name, size| {
+	ext_badge = name.map(extension_badge)
+	Win.Ui.panel(
+		design.file_panel,
+		Win.Ui.vstack(
+			design.file_lines,
+			[
+				Win.Ui.text_with(name, design.file_name),
+				Win.Ui.hstack(
+					design.file_header,
+					[
+						Win.Ui.text_with(size, design.file_size),
+						Engine.when(
+							ext_badge.map(|label| !label.is_empty()),
+							|| Win.Ui.badge(ext_badge, { tone: Engine.const(Primary) }),
+							|| Win.Ui.vstack({}, []),
+						),
+					],
+				),
+			],
+		),
+	)
+}
+
+extension_badge : Str -> Str
+extension_badge = |name| {
+	ext = Inspector.extension(name)
+	if ext.is_empty() {
+		""
+	} else {
+		Str.from_utf8_lossy(ext.to_utf8().map(|byte| if (byte >= 'a' and byte <= 'z') byte - 32 else byte))
+	}
+}
+
+queue_count_label : Queue -> Str
+queue_count_label = |queue| {
+	count = queue.len()
+	if (count == 1) "1 file" else "${count.to_str()} files"
+}
 
 is_photo : Selection -> Bool
 is_photo = |selection| match selection {
@@ -422,7 +583,7 @@ photo_preview = || {
 	photo = cells.photo.signal()
 	mode = cells.photo_mode.signal()
 	Win.Ui.vstack(
-		{},
+		{ spacing: 6 },
 		[
 			Win.Ui.combo_box(
 				{
@@ -459,9 +620,22 @@ photo_preview = || {
 	)
 }
 
+photo_status_row : Signal(ctx, Photo) -> Elem(ctx)
+photo_status_row = |photo| Win.Ui.hstack(
+	design.progress_row,
+	[
+		Engine.when(
+			photo.map(|current| current == Waiting),
+			|| Win.Ui.progress_ring(Engine.const(Indeterminate), { label: Engine.const("Decoding image"), size: 16 }),
+			|| Win.Ui.vstack({}, []),
+		),
+		Win.Ui.text_with(photo.map(photo_status), design.caption),
+	],
+)
+
 original_photo : Signal(ctx, Photo) -> Elem(ctx)
 original_photo = |photo| Win.Ui.vstack(
-	{},
+	{ spacing: 4 },
 	[
 		Win.Ui.image(
 			photo.map(
@@ -472,7 +646,7 @@ original_photo = |photo| Win.Ui.vstack(
 			),
 			{ description: Described({ label: "Original image" }), width: 300, height: 150, fit: Contain },
 		),
-		Win.Ui.text_with(photo.map(photo_status), design.caption),
+		photo_status_row(photo),
 	],
 )
 
@@ -493,7 +667,7 @@ contrast_photo : Signal(ctx, Photo) -> Elem(ctx) where [ctx.store : () -> Engine
 contrast_photo = |photo| {
 	value = cells.contrast.signal()
 	Win.Ui.vstack(
-		{},
+		{ spacing: 6 },
 		[
 			Win.Ui.shader_view({
 				description: Described({ label: "Contrast-adjusted image" }),
@@ -504,7 +678,7 @@ contrast_photo = |photo| {
 				parameters: value.map(|percent| [{ name: "contrast", value: percent.to_f32() / 50.F32 }]),
 			}),
 			Win.Ui.slider(value, { label: "Contrast", on_change: Engine.handle(|percent| [cells.contrast.set(percent)]) }),
-			Win.Ui.text_with(photo.map(photo_status), design.caption),
+			photo_status_row(photo),
 		],
 	)
 }
@@ -532,7 +706,7 @@ compare_photo = |photo| Engine.state(
 		)
 		stop = drag.update(|_| Bool.False)
 		Win.Ui.vstack(
-			{},
+			{ spacing: 6 },
 			[
 				Win.Ui.shader_view({
 					description: Described({ label: "Image comparison" }),
@@ -602,7 +776,10 @@ calibration = {
 inspection_tabs : Signal(ctx, Str), HandlerOf(ctx, Str), (() -> Elem(ctx)), (() -> Elem(ctx)) -> Elem(ctx)
 inspection_tabs = |detail, on_select, preview, fingerprint| Win.Ui.tabs(
 	{ label: "File details", selected: detail, on_select },
-	[Win.Ui.tab("preview", "Preview"), Win.Ui.tab("fingerprint", "Fingerprint")],
+	[
+		Win.Ui.tab_with("preview", "Preview", { icon: Engine.const(IconGlyph(Eye)) }),
+		Win.Ui.tab_with("fingerprint", "Fingerprint", { icon: Engine.const(IconGlyph(Lock)) }),
+	],
 	Engine.switch(detail, ["preview", "fingerprint"], |key| if (key == "preview") preview() else fingerprint()),
 )
 
@@ -713,9 +890,9 @@ receive = |base, { files, refused }| {
 	if files.is_empty() and refused == 0 {
 		[]
 	} else {
-		status = if (refused > 0 and !files.is_empty()) "${refused.to_str()} selected files could not be opened." else ""
+		notice = if (refused > 0 and !files.is_empty()) { text: "${refused.to_str()} selected files could not be opened.", severity: Warning } else no_notice
 		action = if (refused > 0) Refused else Clear
-		[clear_folder, cells.pick_status.set(status)].concat(set_queue(base, files, action))
+		[clear_folder, cells.reading_folder.set(Bool.False), cells.pick_status.set(notice)].concat(set_queue(base, files, action))
 	}
 }
 
@@ -723,25 +900,30 @@ receive_folder : Win.Files.FolderSelection -> List(Engine.Write(_))
 receive_folder = |choice| match choice {
 	FolderChosen(folder) => [
 		cells.folder.update(|previous| FolderRequest.{ sequence: previous.sequence + 1, selected: ReadFolder(folder) }),
-		cells.pick_status.set("Reading ${folder.name()}…"),
+		cells.reading_folder.set(Bool.True),
+		cells.pick_status.set({ text: "Reading ${folder.name()}…", severity: Informational }),
 	]
-	FolderRefused(_) => [clear_folder, cells.pick_status.set("Could not open the selected folder.")]
+	FolderRefused(_) => [
+		clear_folder,
+		cells.reading_folder.set(Bool.False),
+		cells.pick_status.set({ text: "Could not open the selected folder.", severity: Critical }),
+	]
 }
 
 folder_listed : U64, FolderRequest, Try(Win.Files.FolderListing, Win.Files.FolderListError) -> List(Engine.Write(_))
 folder_listed = |base, request, answer| match (request.selected, answer) {
 	(ReadFolder(folder), Ok({ files, completeness })) => {
 		name = folder.name()
-		status = match completeness {
-			Complete if files.is_empty() => "${name} contains no files."
-			Complete => "Opened ${files.len().to_str()} files from ${name}."
-			Partial(_) => "Opened ${files.len().to_str()} files from ${name}. Some entries were omitted."
+		notice = match completeness {
+			Complete if files.is_empty() => { text: "${name} contains no files.", severity: Informational }
+			Complete => { text: "Opened ${files.len().to_str()} files from ${name}.", severity: Informational }
+			Partial(_) => { text: "Opened ${files.len().to_str()} files from ${name}. Some entries were omitted.", severity: Warning }
 		}
-		[cells.pick_status.set(status)].concat(set_queue(base, files, Clear))
+		[cells.reading_folder.set(Bool.False), cells.pick_status.set(notice)].concat(set_queue(base, files, Clear))
 	}
-	(ReadFolder(_), Err(Unavailable)) => [cells.pick_status.set("Could not read the selected folder.")]
-	(ReadFolder(_), Err(TimedOut)) => [cells.pick_status.set("Reading the selected folder took too long.")]
-	(ReadFolder(_), Err(Refused)) => [cells.pick_status.set("The folder could not be read right now. Try again.")]
+	(ReadFolder(_), Err(Unavailable)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "Could not read the selected folder.", severity: Critical })]
+	(ReadFolder(_), Err(TimedOut)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "Reading the selected folder took too long.", severity: Critical })]
+	(ReadFolder(_), Err(Refused)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "The folder could not be read right now. Try again.", severity: Critical })]
 	(NoFolder, _) => []
 }
 
@@ -769,7 +951,7 @@ change : Inspector.Action -> Engine.Write(_)
 change = |action| cells.display.update(|display| Inspector.update(display, action))
 
 reset : Inspector.Action -> List(Engine.Write(_))
-reset = |action| [clear_folder, cells.pick_status.set("")].concat(empty_queue(action))
+reset = |action| [clear_folder, cells.reading_folder.set(Bool.False), cells.pick_status.set(no_notice)].concat(empty_queue(action))
 
 clear_folder : Engine.Write(_)
 clear_folder = cells.folder.update(|previous| FolderRequest.{ sequence: previous.sequence + 1, selected: NoFolder })
@@ -785,3 +967,5 @@ empty_queue = |action| [
 	cells.copy_status.set(""),
 	change(action),
 ]
+
+expect extension_badge("inspection.png") == "PNG" and extension_badge(".profile") == ""

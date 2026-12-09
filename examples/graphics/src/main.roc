@@ -1,10 +1,11 @@
 app [main, native] { pf: platform "../../../platform/main.roc" }
 
 import Graph
+import GraphicsStyle
 import Readout
 import Regions
 import Series
-import pf.Engine exposing [Elem]
+import pf.Engine exposing [Elem, HandlerOf, Signal]
 import pf.Win
 
 main : Engine.Program(_)
@@ -25,12 +26,19 @@ store = Engine.store(
 		map_view: Engine.cell(Win.Ui.viewport_rest),
 		region_selected: Engine.cell(Win.Ui.Selection.NoSelection),
 		region_hover: Engine.cell(NoRegion),
+		rainfall_range: Engine.cell(Win.Ui.RangeValue.{ low: Regions.rainfall_min, high: Regions.rainfall_max }),
 	}.Engine.Cells,
 )
 
 cells = store.cells()
 
+design = GraphicsStyle.{}
+
 palette = Win.Ui.data_viz(Light)
+
+## Smooth viewport animation for programmatic resets; gesture echoes stay immediate.
+animated_motion : Win.Ui.ViewportMotion
+animated_motion = Animate({ duration_ms: 250, ease: EaseOut })
 
 ## Canvas colours. Each canvas paints its own paper, so the data colours read
 ## the same in either window scheme.
@@ -46,23 +54,76 @@ colors = {
 
 view : () -> Elem(Engine.StoreRoot(_))
 view = || {
+	page = cells.page.signal()
+	rainfall = cells.rainfall_range.signal()
+	matching_regions = rainfall.map(|r| Regions.all.count_if(|region| Regions.in_range(region, r.low, r.high)))
+	regions_badge = matching_regions.map(
+		|count|
+			if count == Regions.all.len() {
+				Badge(count.to_str())
+			} else {
+				Badge("${count.to_str()}/${Regions.all.len().to_str()}")
+			},
+	)
+	status_summary = { page, matching_regions }.Signal.map(
+		|{ page: active, matching_regions: shown }| match active {
+			"graph" => "Node graph · ${Graph.nodes.len().to_str()} compiler stages"
+			"regions" => "Region map · ${shown.to_str()} of ${Regions.all.len().to_str()} regions in rainfall range"
+			_ => "Time series · 12,000 samples"
+		},
+	)
+	status_zoom = {
+		page,
+		series: cells.series_view.signal(),
+		graph: cells.graph_view.signal(),
+		map: cells.map_view.signal(),
+	}.Signal.map(
+		|current| {
+			v = match current.page {
+				"graph" => current.graph
+				"regions" => current.map
+				_ => current.series
+			}
+			"Zoom ${Readout.fixed2(v.scale.to_f64())}x"
+		},
+	)
 	Win.Ui.window(
-		{ title: Engine.const(Title("Graphics")), startup: { size: Size({ width: 1000, height: 760 }) } },
+		{
+			appearance: Engine.const(design.appearance),
+			title: Engine.const(Title("Graphics")),
+			startup: { size: Size({ width: 1000, height: 760 }) },
+			status_bar: StatusBar({
+				text: status_summary,
+				trailing: [
+					{ text: status_zoom, width: 104 },
+					{ text: Engine.const("Vector Canvas"), width: 112 },
+				],
+			}),
+		},
 		Win.Ui.vstack(
-			{ padding: 24, spacing: 12 },
+			design.page,
 			[
-				Win.Ui.text_with("Graphics", { style: Title }),
-				Win.Ui.text_with("Vector canvases drawn from Roc data. Drag to pan, Ctrl+wheel or pinch to zoom, and Tab into a canvas to walk its marks with the arrow keys.", { tone: SecondaryText }),
+				Win.Ui.vstack(
+					design.header,
+					[
+						Win.Ui.text_with("Graphics", design.title),
+						Win.Ui.text_with("Vector canvases drawn from Roc data. Drag to pan, Ctrl+wheel or pinch to zoom, and Tab into a canvas to walk its marks with the arrow keys.", design.subtitle),
+					],
+				),
 				Win.Ui.tabs(
 					{
 						label: "Views",
-						selected: cells.page.signal(),
+						selected: page,
 						on_select: Engine.handle(|key| [cells.page.set(key)]),
 						style: Segmented,
 					},
-					[Win.Ui.tab("series", "Time series"), Win.Ui.tab("graph", "Node graph"), Win.Ui.tab("regions", "Region map")],
+					[
+						Win.Ui.tab_with("series", "Time series", { icon: Engine.const(IconGlyph(Eye)), badge: Engine.const(Badge("12k")) }),
+						Win.Ui.tab_with("graph", "Node graph", { icon: Engine.const(IconGlyph(Link)), badge: Engine.const(Badge(Graph.nodes.len().to_str())) }),
+						Win.Ui.tab_with("regions", "Region map", { icon: Engine.const(IconGlyph(Filter)), badge: regions_badge }),
+					],
 					Engine.switch(
-						cells.page.signal(),
+						page,
 						["series", "graph", "regions"],
 						|key| match key {
 							"graph" => graph_page()
@@ -75,6 +136,19 @@ view = || {
 		),
 	)
 }
+
+## Reset button that animates a canvas back to its fitted rest viewport.
+reset_view_button : Signal(ctx, Win.Ui.Viewport), HandlerOf(ctx, Engine.Click) -> Elem(ctx)
+reset_view_button = |viewport, on_press| Win.Ui.button(
+	"Reset view",
+	{
+		on_press,
+		enabled: viewport.map(|v| v != Win.Ui.viewport_rest),
+		emphasis: Subtle,
+		icon: Engine.const(IconGlyph(Refresh)),
+		tooltip: Engine.const("Animate smoothly back to the default view"),
+	},
+)
 
 ## Commit the viewport a gesture previews, so the readouts and the decimated
 ## line follow it.
@@ -120,101 +194,127 @@ series_page = || {
 	spark = Series.sparkline(Series.samples)
 	w = Series.chart_width
 	h = Series.chart_height
-	Win.Ui.vstack(
-		{ spacing: 8 },
-		[
-			Win.Ui.canvas(
-				{
-					description: Described({ label: Engine.const("Sensor readings"), details: Engine.const(Details("12,000 samples, decimated to the chart's width")) }),
-					width: 720,
-					height: Fixed(260),
-					world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, h)),
-					fit: Fill,
-					test_id: "series-chart",
-					interaction: Interactive({
-						viewport,
-						on_viewport: Handle(Engine.handle(|change| [cells.series_view.update(|current| commit_viewport(change, current))])),
-						zoom: Zoom({ min: 1.0, max: 40.0 }),
-						pan: Pan(ClampToWorld),
-						wheel: CtrlWheelZooms,
-						inertia: Bool.False,
-					}),
-				},
-				[
-					paper_layer({}),
+	Win.Ui.panel(
+		design.card,
+		Win.Ui.vstack(
+			{ spacing: 8, align: Stretch },
+			[
+				Win.Ui.canvas(
 					{
-						key: "normal-band",
-						kind: Rects({ x: Engine.const([0.0]), y: Same(Engine.const(120.0)), w: Same(Engine.const(w)), h: Same(Engine.const(50.0)) }),
-						fill: Same(Engine.const(Color(Win.Ui.rgba(0x00, 0x9A, 0x70, 0x26)))),
-					},
-					{
-						key: "readings",
-						kind: Lines({ x: line.map(|l| l.x), y: line.map(|l| l.y), runs: line.map(|l| [l.x.len().to_u32_wrap()]) }),
-						stroke: Same(Engine.const(Color(palette.categorical_5))),
-						stroke_width: 1.5,
-						join: Round,
-					},
-					strip("axis", w, Series.axis_height, colors.axis_strip),
-					{
-						key: "ticks",
-						kind: Labels({
-							x: ticks.map(|list| list.map(|t| t.screen_x)),
-							y: ticks.map(|list| list.map(|_| Series.axis_height / 2.0)),
-							text: ticks.map(|list| list.map(|t| t.sample.to_str())),
-							font_size: Same(Engine.const(11.0)),
-							anchor: Left,
-							offset_x: 4.0,
+						description: Described({ label: Engine.const("Sensor readings"), details: Engine.const(Details("12,000 samples, decimated to the chart's width")) }),
+						width: 720,
+						height: Fixed(260),
+						world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, h)),
+						fit: Fill,
+						test_id: "series-chart",
+						interaction: Interactive({
+							viewport,
+							motion: animated_motion,
+							on_viewport: Handle(Engine.handle(|change| [cells.series_view.update(|current| commit_viewport(change, current))])),
+							zoom: Zoom({ min: 1.0, max: 40.0 }),
+							pan: Pan(ClampToWorld),
+							wheel: CtrlWheelZooms,
+							inertia: Bool.False,
 						}),
-						fill: Same(Engine.const(Color(colors.muted_ink))),
-						space: ScreenSpace,
 					},
-					{
-						key: "tick-marks",
-						kind: Rects({
-							x: ticks.map(|list| list.map(|t| t.screen_x)),
-							y: Same(Engine.const(Series.axis_height - 6.0)),
-							w: Same(Engine.const(1.0)),
-							h: Same(Engine.const(6.0)),
-						}),
-						fill: Same(Engine.const(Color(colors.muted_ink))),
-						space: ScreenSpace,
-					},
-				],
-			),
-			Win.Ui.status_text(viewport.map(|v| "Chart: ${Readout.viewport(v)}"), {}),
-			Win.Ui.text_with(
-				viewport.map(
-					|v| {
-						range = Series.visible_range(v.tx, v.scale)
-						"Samples ${range.first.to_str()} to ${range.last.to_str()}"
-					},
+					[
+						paper_layer({}),
+						{
+							key: "normal-band",
+							kind: Rects({ x: Engine.const([0.0]), y: Same(Engine.const(120.0)), w: Same(Engine.const(w)), h: Same(Engine.const(50.0)) }),
+							fill_gradient: Engine.const(
+								Gradient(
+									Linear({
+										angle_deg: 90.0,
+										stops: [
+											{ offset: 0.0, color: Win.Ui.rgba(0x00, 0x9A, 0x70, 0x38) },
+											{ offset: 0.5, color: Win.Ui.rgba(0x00, 0x9A, 0x70, 0x1E) },
+											{ offset: 1.0, color: Win.Ui.rgba(0x00, 0x9A, 0x70, 0x0A) },
+										],
+									}),
+								),
+							),
+						},
+						{
+							key: "readings",
+							kind: Lines({ x: line.map(|l| l.x), y: line.map(|l| l.y), runs: line.map(|l| [l.x.len().to_u32_wrap()]) }),
+							stroke: Same(Engine.const(Color(palette.categorical_5))),
+							stroke_width: 1.5,
+							join: Round,
+						},
+						strip("axis", w, Series.axis_height, colors.axis_strip),
+						{
+							key: "ticks",
+							kind: Labels({
+								x: ticks.map(|list| list.map(|t| t.screen_x)),
+								y: ticks.map(|list| list.map(|_| Series.axis_height / 2.0)),
+								text: ticks.map(|list| list.map(|t| t.sample.to_str())),
+								font_size: Same(Engine.const(11.0)),
+								anchor: Left,
+								offset_x: 4.0,
+							}),
+							fill: Same(Engine.const(Color(colors.muted_ink))),
+							space: ScreenSpace,
+						},
+						{
+							key: "tick-marks",
+							kind: Rects({
+								x: ticks.map(|list| list.map(|t| t.screen_x)),
+								y: Same(Engine.const(Series.axis_height - 6.0)),
+								w: Same(Engine.const(1.0)),
+								h: Same(Engine.const(6.0)),
+							}),
+							fill: Same(Engine.const(Color(colors.muted_ink))),
+							space: ScreenSpace,
+						},
+					],
 				),
-				{ tone: SecondaryText },
-			),
-			Win.Ui.canvas(
-				{
-					description: Described({ label: Engine.const("Whole series with the visible window") }),
-					width: 720,
-					height: Fixed(48),
-					world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, Series.spark_height)),
-					fit: Fill,
-					test_id: "series-sparkline",
-				},
-				[
-					paper_layer({}),
+				Win.Ui.hstack(
+					design.toolbar_row,
+					[
+						Win.Ui.vstack(
+							design.readout_group,
+							[
+								Win.Ui.status_text(viewport.map(|v| "Chart: ${Readout.viewport(v)}"), {}),
+								Win.Ui.text_with(
+									viewport.map(
+										|v| {
+											range = Series.visible_range(v.tx, v.scale)
+											"Samples ${range.first.to_str()} to ${range.last.to_str()}"
+										},
+									),
+									design.secondary,
+								),
+							],
+						),
+						reset_view_button(viewport, Engine.handle(|_| [cells.series_view.set(Win.Ui.viewport_rest)])),
+					],
+				),
+				Win.Ui.canvas(
 					{
-						key: "window",
-						kind: Rects({ x: window.map(|win| [win.x]), y: Same(Engine.const(0.0)), w: Same(window.map(|win| win.w)), h: Same(Engine.const(Series.spark_height)) }),
-						fill: Same(Engine.const(Color(colors.spark_window))),
+						description: Described({ label: Engine.const("Whole series with the visible window") }),
+						width: 720,
+						height: Fixed(48),
+						world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, Series.spark_height)),
+						fit: Fill,
+						test_id: "series-sparkline",
 					},
-					{
-						key: "spark",
-						kind: Lines({ x: Engine.const(spark.x), y: Engine.const(spark.y), runs: Engine.const([spark.x.len().to_u32_wrap()]) }),
-						stroke: Same(Engine.const(Color(palette.categorical_5))),
-					},
-				],
-			),
-		],
+					[
+						paper_layer({}),
+						{
+							key: "window",
+							kind: Rects({ x: window.map(|win| [win.x]), y: Same(Engine.const(0.0)), w: Same(window.map(|win| win.w)), h: Same(Engine.const(Series.spark_height)) }),
+							fill: Same(Engine.const(Color(colors.spark_window))),
+						},
+						{
+							key: "spark",
+							kind: Lines({ x: Engine.const(spark.x), y: Engine.const(spark.y), runs: Engine.const([spark.x.len().to_u32_wrap()]) }),
+							stroke: Same(Engine.const(Color(palette.categorical_5))),
+						},
+					],
+				),
+			],
+		),
 	)
 }
 
@@ -245,97 +345,112 @@ graph_page = || {
 			NoNode => []
 		},
 	)
-	Win.Ui.vstack(
-		{ spacing: 8 },
-		[
-			Win.Ui.canvas(
-				{
-					description: Described({ label: Engine.const("Compiler stages"), details: Engine.const(Details("12 stages joined by 12 edges")) }),
-					width: 720,
-					height: Fixed(300),
-					world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, h)),
-					fit: Fill,
-					test_id: "graph",
-					interaction: Interactive({
-						viewport,
-						on_viewport: Handle(Engine.handle(|change| [cells.graph_view.update(|current| commit_viewport(change, current))])),
-						zoom: Zoom({ min: 0.5, max: 8.0 }),
-						pan: Pan(Unbounded),
-						wheel: WheelScrollsPage,
-						inertia: Bool.False,
-						on_mark: Handle(on_mark),
-					}),
-				},
-				[
-					paper_layer({}),
+	Win.Ui.panel(
+		design.card,
+		Win.Ui.vstack(
+			{ spacing: 8, align: Stretch },
+			[
+				Win.Ui.canvas(
 					{
-						key: "edges",
-						kind: Lines({ x: Engine.const(lines.x), y: Engine.const(lines.y), runs: Engine.const(lines.runs) }),
-						stroke: Same(Engine.const(Color(colors.edge_ink))),
-						stroke_width: 2.0,
-						stroke_scaling: Screen,
-						cap: Round,
-					},
-					{
-						key: "selection",
-						kind: Symbols({
-							symbol: Engine.const(InlineGeometry(Win.Ui.unit_circle)),
-							x: chosen.map(|list| list.map(|node| node.x)),
-							y: chosen.map(|list| list.map(|node| node.y)),
-							size: Same(Engine.const(40.0)),
+						description: Described({ label: Engine.const("Compiler stages"), details: Engine.const(Details("12 stages joined by 12 edges")) }),
+						width: 720,
+						height: Fixed(300),
+						world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, h)),
+						fit: Fill,
+						test_id: "graph",
+						interaction: Interactive({
+							viewport,
+							motion: animated_motion,
+							on_viewport: Handle(Engine.handle(|change| [cells.graph_view.update(|current| commit_viewport(change, current))])),
+							zoom: Zoom({ min: 0.5, max: 8.0 }),
+							pan: Pan(Unbounded),
+							wheel: WheelScrollsPage,
+							inertia: Bool.False,
+							on_mark: Handle(on_mark),
 						}),
-						stroke: Same(Engine.const(Color(colors.highlight))),
-						stroke_width: 3.0,
 					},
-					{
-						key: "nodes",
-						kind: Symbols({
-							symbol: Engine.const(InlineGeometry(Win.Ui.unit_circle)),
-							x: Engine.const(nodes.map(|node| node.x)),
-							y: Engine.const(nodes.map(|node| node.y)),
-							size: Same(Engine.const(26.0)),
-						}),
-						fill: PerMark(Engine.const(nodes.map(|node| Color(Win.Ui.data_viz_hue(palette, node.group))))),
-						stroke: Same(Engine.const(Color(colors.paper))),
-						stroke_width: 2.0,
-						hover: Engine.const({ stroke: Color(colors.highlight) }),
-						pick: PickFill,
-						preserve_color_in_high_contrast: Bool.True,
-						a11y: Labelled({ name: "Stages", role_description: "stage", labels: Engine.const(Graph.names) }),
-					},
-					{
-						key: "names",
-						kind: Labels({
-							x: Engine.const(nodes.map(|node| node.x)),
-							y: Engine.const(nodes.map(|node| node.y)),
-							text: Engine.const(Graph.names),
-							anchor: Top,
-							offset_y: 16.0,
-						}),
-						fill: Same(Engine.const(Color(colors.ink))),
-					},
-				],
-			),
-			Win.Ui.status_text(
-				selected.map(
-					|pick| match pick {
-						Node(id) => "Selected stage: ${Graph.name_of(id) ?? "unknown"}"
-						NoNode => "Selected stage: none"
-					},
+					[
+						paper_layer({}),
+						{
+							key: "edges",
+							kind: Lines({ x: Engine.const(lines.x), y: Engine.const(lines.y), runs: Engine.const(lines.runs) }),
+							stroke: Same(Engine.const(Color(colors.edge_ink))),
+							stroke_width: 2.0,
+							stroke_scaling: Screen,
+							cap: Round,
+						},
+						{
+							key: "selection",
+							kind: Symbols({
+								symbol: Engine.const(InlineGeometry(Win.Ui.unit_circle)),
+								x: chosen.map(|list| list.map(|node| node.x)),
+								y: chosen.map(|list| list.map(|node| node.y)),
+								size: Same(Engine.const(40.0)),
+							}),
+							stroke: Same(Engine.const(Color(colors.highlight))),
+							stroke_width: 3.0,
+						},
+						{
+							key: "nodes",
+							kind: Symbols({
+								symbol: Engine.const(InlineGeometry(Win.Ui.unit_circle)),
+								x: Engine.const(nodes.map(|node| node.x)),
+								y: Engine.const(nodes.map(|node| node.y)),
+								size: Same(Engine.const(26.0)),
+							}),
+							fill: PerMark(Engine.const(nodes.map(|node| Color(Win.Ui.data_viz_hue(palette, node.group))))),
+							stroke: Same(Engine.const(Color(colors.paper))),
+							stroke_width: 2.0,
+							hover: Engine.const({ stroke: Color(colors.highlight) }),
+							pick: PickFill,
+							preserve_color_in_high_contrast: Bool.True,
+							a11y: Labelled({ name: "Stages", role_description: "stage", labels: Engine.const(Graph.names) }),
+						},
+						{
+							key: "names",
+							kind: Labels({
+								x: Engine.const(nodes.map(|node| node.x)),
+								y: Engine.const(nodes.map(|node| node.y)),
+								text: Engine.const(Graph.names),
+								anchor: Top,
+								offset_y: 16.0,
+							}),
+							fill: Same(Engine.const(Color(colors.ink))),
+						},
+					],
 				),
-				{},
-			),
-			Win.Ui.text_with(
-				cells.graph_hover.signal().map(
-					|pick| match pick {
-						Node(id) => "Pointing at ${Graph.name_of(id) ?? "unknown"}"
-						NoNode => "Point at a stage to name it"
-					},
+				Win.Ui.hstack(
+					design.toolbar_row,
+					[
+						Win.Ui.vstack(
+							design.readout_group,
+							[
+								Win.Ui.status_text(
+									selected.map(
+										|pick| match pick {
+											Node(id) => "Selected stage: ${Graph.name_of(id) ?? "unknown"}"
+											NoNode => "Selected stage: none"
+										},
+									),
+									{},
+								),
+								Win.Ui.text_with(
+									cells.graph_hover.signal().map(
+										|pick| match pick {
+											Node(id) => "Pointing at ${Graph.name_of(id) ?? "unknown"}"
+											NoNode => "Point at a stage to name it"
+										},
+									),
+									design.secondary,
+								),
+								Win.Ui.text_with(viewport.map(|v| "Graph: ${Readout.viewport(v)}"), design.secondary),
+							],
+						),
+						reset_view_button(viewport, Engine.handle(|_| [cells.graph_view.set(Win.Ui.viewport_rest)])),
+					],
 				),
-				{ tone: SecondaryText },
-			),
-			Win.Ui.text_with(viewport.map(|v| "Graph: ${Readout.viewport(v)}"), { tone: SecondaryText }),
-		],
+			],
+		),
 	)
 }
 
@@ -345,11 +460,15 @@ regions_page : () -> Elem(Engine.StoreRoot(_))
 regions_page = || {
 	viewport = cells.map_view.signal()
 	selected = cells.region_selected.signal()
+	rainfall = cells.rainfall_range.signal()
 	geometry = Regions.geometry.map_ok(|shapes| InlineGeometry(shapes)) ?? NoGeometry
 	ramp = palette.sequential
 	fills = Regions.all.map(|region| Color(ramp.get(Regions.band(region.rainfall)) ?? palette.categorical_8))
 	# Text and markers stay readable on the two darkest bands.
 	inks = Regions.all.map(|region| Color(if (Regions.band(region.rainfall) >= 3) colors.paper else colors.ink))
+	region_opacities = rainfall.map(
+		|r| Regions.all.map(|region| if (Regions.in_range(region, r.low, r.high)) 1.0 else 0.22),
+	)
 	centres = Regions.centres
 	w = Regions.width
 	h = Regions.height
@@ -373,104 +492,138 @@ regions_page = || {
 			NoSelection => OnlyIds([])
 		},
 	)
-	# The weights give the map column its 520 DIPs at the default window
-	# size, and the table the rest.
-	Win.Ui.hstack(
-		{ spacing: 16 },
-		[
-			Win.Ui.flex(
-				13,
-				Win.Ui.vstack(
-					{ spacing: 8 },
+	filter_badge = rainfall.map(
+		|r| {
+			shown = Regions.all.count_if(|region| Regions.in_range(region, r.low, r.high))
+			"${r.low.to_str()}–${r.high.to_str()} mm (${shown.to_str()}/${Regions.all.len().to_str()})"
+		},
+	)
+	map_pane = Win.Ui.panel(
+		design.pane_card,
+		Win.Ui.vstack(
+			{ spacing: 8, align: Stretch },
+			[
+				Win.Ui.canvas(
+					{
+						description: Described({ label: Engine.const("Rainfall by region"), details: Engine.const(Details("12 regions shaded by annual rainfall")) }),
+						width: 520,
+						height: Fixed(400),
+						world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, h)),
+						test_id: "map",
+						interaction: Interactive({
+							viewport,
+							motion: animated_motion,
+							on_viewport: Handle(Engine.handle(|change| [cells.map_view.update(|current| commit_viewport(change, current))])),
+							zoom: Zoom({ min: 1.0, max: 6.0 }),
+							pan: Pan(Unbounded),
+							wheel: WheelZooms,
+							inertia: Bool.False,
+							on_mark: Handle(on_mark),
+						}),
+					},
 					[
-						Win.Ui.canvas(
-							{
-								description: Described({ label: Engine.const("Rainfall by region"), details: Engine.const(Details("12 regions shaded by annual rainfall")) }),
-								width: 520,
-								height: Fixed(400),
-								world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, h)),
-								test_id: "map",
-								interaction: Interactive({
-									viewport,
-									on_viewport: Handle(Engine.handle(|change| [cells.map_view.update(|current| commit_viewport(change, current))])),
-									zoom: Zoom({ min: 1.0, max: 6.0 }),
-									pan: Pan(Unbounded),
-									wheel: WheelZooms,
-									inertia: Bool.False,
-									on_mark: Handle(on_mark),
-								}),
-							},
-							[
-								paper_layer({}),
-								{
-									key: "regions",
-									kind: Shapes(Engine.const(geometry)),
-									fill: PerMark(Engine.const(fills)),
-									stroke: Same(Engine.const(Color(colors.paper))),
-									stroke_width: 1.5,
-									join: Round,
-									hover: Engine.const({ stroke: Color(colors.ink) }),
-									pick: PickFill,
-									preserve_color_in_high_contrast: Bool.True,
-									a11y: Labelled({ name: "Regions", role_description: "region", labels: Engine.const(Regions.all.map(|r| "${r.name}, ${r.rainfall.to_str()} mm")) }),
-								},
-								{
-									key: "selected-outline",
-									kind: Shapes(Engine.const(geometry)),
-									stroke: Same(Engine.const(Color(colors.highlight))),
-									stroke_width: 3.0,
-									join: Round,
-									visible: selected_ids,
-								},
-								{
-									key: "towns",
-									kind: Symbols({
-										symbol: Engine.const(InlineGeometry(Win.Ui.unit_square)),
-										x: Engine.const(centres.map(|c| c.0)),
-										y: Engine.const(centres.map(|c| c.1)),
-										size: Same(Engine.const(6.0)),
-										rotation: Same(Engine.const(0.785)),
-									}),
-									fill: PerMark(Engine.const(inks)),
-								},
-								{
-									key: "names",
-									kind: Labels({
-										x: Engine.const(centres.map(|c| c.0)),
-										y: Engine.const(centres.map(|c| c.1)),
-										text: Engine.const(Regions.names),
-										font_size: Same(Engine.const(11.0)),
-										anchor: Top,
-										offset_y: 6.0,
-									}),
-									fill: PerMark(Engine.const(inks)),
-								},
-							],
-						),
-						Win.Ui.status_text(
-							selected.map(
-								|selection| match selection {
-									Selected(key) => region_summary(key)
-									NoSelection => "Selected region: none"
-								},
-							),
-							{},
-						),
-						Win.Ui.text_with(
-							cells.region_hover.signal().map(
-								|pick| match pick {
-									Region(id) => "Pointing at ${Regions.find(id).map_ok(|r| r.name) ?? "unknown"}"
-									NoRegion => "Point at a region to name it"
-								},
-							),
-							{ tone: SecondaryText },
-						),
-						Win.Ui.text_with(viewport.map(|v| "Map: ${Readout.viewport(v)}"), { tone: SecondaryText }),
+						paper_layer({}),
+						{
+							key: "regions",
+							kind: Shapes(Engine.const(geometry)),
+							fill: PerMark(Engine.const(fills)),
+							opacity: PerMark(region_opacities),
+							stroke: Same(Engine.const(Color(colors.paper))),
+							stroke_width: 1.5,
+							join: Round,
+							hover: Engine.const({ stroke: Color(colors.ink) }),
+							pick: PickFill,
+							preserve_color_in_high_contrast: Bool.True,
+							a11y: Labelled({ name: "Regions", role_description: "region", labels: Engine.const(Regions.all.map(|r| "${r.name}, ${r.rainfall.to_str()} mm")) }),
+						},
+						{
+							key: "selected-outline",
+							kind: Shapes(Engine.const(geometry)),
+							stroke: Same(Engine.const(Color(colors.highlight))),
+							stroke_width: 3.0,
+							join: Round,
+							visible: selected_ids,
+						},
+						{
+							key: "towns",
+							kind: Symbols({
+								symbol: Engine.const(InlineGeometry(Win.Ui.unit_square)),
+								x: Engine.const(centres.map(|c| c.0)),
+								y: Engine.const(centres.map(|c| c.1)),
+								size: Same(Engine.const(6.0)),
+								rotation: Same(Engine.const(0.785)),
+							}),
+							fill: PerMark(Engine.const(inks)),
+						},
+						{
+							key: "names",
+							kind: Labels({
+								x: Engine.const(centres.map(|c| c.0)),
+								y: Engine.const(centres.map(|c| c.1)),
+								text: Engine.const(Regions.names),
+								font_size: Same(Engine.const(11.0)),
+								anchor: Top,
+								offset_y: 6.0,
+							}),
+							fill: PerMark(Engine.const(inks)),
+						},
 					],
 				),
-			),
-			Win.Ui.flex(
-				10,
+				Win.Ui.hstack(
+					design.toolbar_row,
+					[
+						Win.Ui.vstack(
+							design.readout_group,
+							[
+								Win.Ui.status_text(
+									selected.map(
+										|selection| match selection {
+											Selected(key) => region_summary(key)
+											NoSelection => "Selected region: none"
+										},
+									),
+									{},
+								),
+								Win.Ui.text_with(
+									cells.region_hover.signal().map(
+										|pick| match pick {
+											Region(id) => "Pointing at ${Regions.find(id).map_ok(|r| r.name) ?? "unknown"}"
+											NoRegion => "Point at a region to name it"
+										},
+									),
+									design.secondary,
+								),
+								Win.Ui.text_with(viewport.map(|v| "Map: ${Readout.viewport(v)}"), design.secondary),
+							],
+						),
+						reset_view_button(viewport, Engine.handle(|_| [cells.map_view.set(Win.Ui.viewport_rest)])),
+					],
+				),
+			],
+		),
+	)
+	table_pane = Win.Ui.panel(
+		design.pane_card,
+		Win.Ui.vstack(
+			{ spacing: 8, align: Stretch },
+			[
+				Win.Ui.hstack(
+					design.toolbar_row,
+					[
+						Win.Ui.text_with("Rainfall filter", design.section_heading),
+						Win.Ui.badge(filter_badge, { tone: Engine.const(Accent) }),
+					],
+				),
+				Win.Ui.range_slider(
+					rainfall,
+					{
+						label: Engine.const("Annual rainfall (mm)"),
+						range: { min: Regions.rainfall_min, max: Regions.rainfall_max },
+						step: Regions.rainfall_step,
+						bins: Engine.const(Regions.histogram_bins),
+						on_change: Engine.handle(|next| [cells.rainfall_range.set(next)]),
+					},
+				),
 				Win.Ui.canvas_data_table({
 					label: Engine.const("Regions"),
 					columns: [
@@ -482,9 +635,23 @@ regions_page = || {
 					selected,
 					on_select: Engine.handle(|selection| [cells.region_selected.set(selection)]),
 					visible_rows: 12,
+					density: Compact,
 				}),
-			),
-		],
+			],
+		),
+	)
+	# Default primary width gives the map pane its 520 DIPs plus card padding
+	# at the default 1000x760 window size, and the filter/table pane the rest.
+	Win.Ui.split_pane(
+		{
+			orientation: Horizontal,
+			initial_primary: 548,
+			min_primary: 360,
+			min_secondary: 260,
+			height: Natural,
+		},
+		map_pane,
+		table_pane,
 	)
 }
 
