@@ -10,6 +10,10 @@ pub(crate) mod ime;
 pub(crate) mod popup;
 pub(crate) mod system_facts;
 
+pub(crate) mod collections;
+#[cfg(test)]
+mod collections_tests;
+
 pub(crate) mod overlay;
 #[cfg(test)]
 mod overlay_tests;
