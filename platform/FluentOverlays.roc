@@ -1,4 +1,4 @@
-import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
+import Engine exposing [Attr, Elem, HandlerOf, Signal]
 import FluentControls
 import FluentTokens
 import IconInternal
@@ -241,33 +241,55 @@ FluentOverlays := [].{
 		)
 	}
 
+	## Self-hosted MenuFlyout presenter using host-resolved `@menu.*` tokens with
+	## zero `roc-system-facts` subscriptions.
+	hosted_menu_surface : MenuSurfaceProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
+	hosted_menu_surface = |props, items| {
+		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		Primitive.static_box(
+			{
+				layout: menu_open_layout(placement_inset(props.placement)),
+				paint: Primitive.Paint.{
+					fill_token: "@menu.fill",
+					border_token: "@menu.border",
+					border_width: Uniform(1.0),
+					radius: 8.0,
+				},
+				a11y: Primitive.A11y.{ role: Role(Menu) },
+				extra_attrs: hosted_overlay_root_attrs(Menu, props.open, props.placement)
+					.concat([
+						Engine.attr("spec-kind", "menu"),
+						Engine.attr_s("a11y-name", props.label),
+						Engine.on("overlay-dismiss", dismiss),
+					])
+					.concat(props.extra_attrs),
+			},
+			[
+				Engine.when(
+					props.open,
+					|| hosted_menu_tree(props.reference, items, props.on_dismiss),
+					|| empty_elem(),
+				),
+			],
+		)
+	}
+
 	## Pure-Roc Fluent 2 DropDownButton (`menu.md` §1): a Standard button body
 	## with a trailing 12 DIP down chevron (`U+E96E` fallback glyph at 8), opening
 	## its menu `BottomStart` on click, Space / Enter, Alt+Down or F4, exposing
 	## `a11y-expanded` and returning focus to the button when the menu closes.
 	menu_button : Signal(ctx, Str), MenuButtonProps(ctx), List(MenuItem(ctx)), Signal(ctx, OverlayTokens) -> Elem(ctx)
-	menu_button = |title, props, items, tokens| menu_button_view(title, props, items, tokens, NoHandler)
+	menu_button = |title, props, items, tokens| menu_button_view(title, props, items, tokens)
 
-	## Self-hosted `menu_button` that follows live `roc-system-facts` updates.
+	## Self-hosted `menu_button` styled with host-resolved `@control.*` /
+	## `@accent.*` / `@subtle.*` / `@critical.*` state-paint tokens and zero
+	## `roc-system-facts` subscriptions.
 	hosted_menu_button : Signal(ctx, Str), MenuButtonProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
-	hosted_menu_button = |title, props, items| FluentControls.with_system_facts_handler(
-		|facts, on_facts| menu_button_view(
-			title.lift(),
-			{
-				reference: props.reference,
-				enabled: props.enabled.lift(),
-				emphasis: props.emphasis,
-				tooltip: props.tooltip.lift(),
-			},
-			lift_items(items),
-			facts.map(FluentOverlays.derive),
-			Handle(on_facts),
-		),
-	)
+	hosted_menu_button = |title, props, items| hosted_menu_button_view(title, props, items)
 
 	## Self-hosted uncontrolled `menu_button` for `Ui.menu_button`: manages its
-	## own `open : Bool` state internally via `Engine.state` and follows live
-	## `roc-system-facts` updates without requiring a caller `reference`.
+	## own `open : Bool` state internally via `Engine.state` without requiring a
+	## caller `reference` or `roc-system-facts` subscription.
 	hosted_uncontrolled_menu_button : Signal(ctx, Str), UncontrolledMenuButtonProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
 	hosted_uncontrolled_menu_button = |title, props, items| FluentOverlays.hosted_menu_button(
 		title,
@@ -326,23 +348,63 @@ FluentOverlays := [].{
 		)
 	}
 
+	## Self-hosted controlled context menu using host-resolved `@menu.*` tokens
+	## with zero `roc-system-facts` subscriptions.
+	hosted_context_menu : ContextMenuProps(ctx), List(MenuItem(ctx)), Elem(ctx) -> Elem(ctx)
+	hosted_context_menu = |props, items, content| {
+		on_pointer = props.on_open_change.from_payload_by(
+			props.open,
+			|open, ev| match ev {
+				Ok(ptr) if ptr.button == 2 => Bool.True
+				_ => open
+			},
+		)
+		on_key = props.on_open_change.from_payload_by(
+			props.open,
+			|open, ev| match ev {
+				Ok(key_ev) if FluentOverlays.is_context_menu_key(key_ev) => Bool.True
+				_ => open
+			},
+		)
+		close = props.on_open_change.from_payload_by(Engine.const({}), |_, _| Bool.False)
+		Primitive.static_box(
+			{
+				input: {
+					on_pointer_down: Handle(on_pointer),
+					on_key_down: Handle(on_key),
+				},
+				extra_attrs: [Engine.attr("spec-kind", "context-menu")],
+			},
+			[
+				content,
+				FluentOverlays.hosted_menu_surface(
+					{
+						reference: props.reference,
+						open: props.open,
+						on_dismiss: close,
+						label: props.label,
+						placement: Cursor,
+					},
+					items,
+				),
+			],
+		)
+	}
+
 	## Self-hosted uncontrolled context menu for `Ui.context_menu`. Keeps
-	## `content : Elem(ctx)` directly in `ctx` while managing open state and
-	## live `roc-system-facts` tokens inside its child menu surface
-	## (`overlay-placement="cursor"`), opening on `overlay-open-request` or
-	## `context-menu` and closing on `overlay-dismiss` or item selection.
+	## `content : Elem(ctx)` directly in `ctx` while managing open state inside
+	## its token-styled child menu surface (`overlay-placement="cursor"`),
+	## opening on `overlay-open-request` or `context-menu` and closing on
+	## `overlay-dismiss` or item selection with zero `roc-system-facts`.
 	hosted_uncontrolled_context_menu : List(MenuItem(ctx)), Elem(ctx) -> Elem(ctx)
 	hosted_uncontrolled_context_menu = |items, content| {
 		menu_carrier = Engine.state(
-			{ open: Bool.False, facts: SystemFacts.default_light },
+			Bool.False,
 			|local| {
-				state = local.signal()
-				open = state.map(|s| s.open)
-				tokens = state.map(|s| FluentOverlays.derive(s.facts))
-				on_open = local.set_value(|s, _| { ..s, open: Bool.True })
-				on_dismiss = local.set_value(|s, _| { ..s, open: Bool.False })
-				on_facts = local.set_value(|s, payload| { ..s, facts: SystemFacts.decode(payload) ?? s.facts })
-				FluentOverlays.menu_surface(
+				open = local.signal()
+				on_open = local.set_value(|_, _| Bool.True)
+				on_dismiss = local.set_value(|_, _| Bool.False)
+				FluentOverlays.hosted_menu_surface(
 					{
 						reference: "",
 						open,
@@ -351,17 +413,14 @@ FluentOverlays := [].{
 						extra_attrs: [
 							Engine.on("overlay-open-request", on_open),
 							Engine.on("context-menu", on_open),
-							Engine.on("roc-system-facts", on_facts),
 						],
 					},
 					lift_items(items),
-					tokens,
 				)
 			},
 		)
-		Primitive.box(
+		Primitive.static_box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column }),
 				extra_attrs: [Engine.attr("spec-kind", "context-menu")],
 			},
 			[content, menu_carrier],
@@ -385,6 +444,33 @@ FluentOverlays := [].{
 				extra_attrs: overlay_root_attrs(Flyout, props.open, props.placement, tokens)
 					.concat([
 						Engine.attr("spec-kind", "flyout"),
+						Engine.on("overlay-dismiss", dismiss),
+					]),
+			},
+			[Engine.when(props.open, || content, || empty_elem())],
+		)
+	}
+
+	## Self-hosted Flyout using host-resolved `@menu.fill` / `@menu.border`
+	## tokens with zero `roc-system-facts` subscriptions.
+	hosted_flyout : FlyoutProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_flyout = |props, content| {
+		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		Primitive.static_box(
+			{
+				layout: flyout_open_layout(placement_inset(props.placement)),
+				paint: Primitive.Paint.{
+					fill_token: "@menu.fill",
+					border_token: "@menu.border",
+					border_width: Uniform(1.0),
+					radius: 8.0,
+					clip: Bool.True,
+				},
+				a11y: Primitive.A11y.{ role: Role(Group) },
+				extra_attrs: hosted_overlay_root_attrs(Flyout, props.open, props.placement)
+					.concat([
+						Engine.attr("spec-kind", "flyout"),
+						Engine.attr_s("a11y-name", props.label),
 						Engine.on("overlay-dismiss", dismiss),
 					]),
 			},
@@ -459,6 +545,65 @@ FluentOverlays := [].{
 		)
 	}
 
+	## Self-hosted ToolTip attached to `owner` using host-resolved `@tooltip.*`
+	## tokens with zero `roc-system-facts` subscriptions.
+	hosted_tooltip : TooltipProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_tooltip = |props, owner| {
+		open = match props.visibility {
+			Automatic => Engine.const(Bool.False)
+			Controlled(signal) => signal
+		}
+		has_text = props.text.map(|text| !text.is_empty())
+		trigger = match props.visibility {
+			Automatic => "automatic"
+			Controlled(_) => "controlled"
+		}
+		surface = Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Column,
+					pos: Absolute,
+					inset: placement_inset(props.placement),
+					pad: Primitive.Edges.{ top: 6.0, right: 9.0, bottom: 8.0, left: 9.0 },
+					max_w: Px(320.0),
+				},
+				paint: Primitive.Paint.{
+					fill_token: "@tooltip.fill",
+					border_token: "@tooltip.border",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+				},
+				a11y: Primitive.A11y.{ role: Role(Tooltip) },
+				extra_attrs: hosted_overlay_root_attrs(Tooltip, open, props.placement)
+					.concat([
+						Engine.attr("spec-kind", "tooltip"),
+						Engine.attr_s("a11y-name", props.text),
+						Engine.attr("tooltip-trigger", trigger),
+						Engine.attr("tooltip-delay-ms", props.show_delay_ms.to_str()),
+						Engine.attr("tooltip-reshow-ms", props.reshow_delay_ms.to_str()),
+						Engine.attr("tooltip-hide-ms", FluentTokens.control_faster_ms.to_str()),
+					]),
+			},
+			[
+				Primitive.static_text(
+					props.text,
+					{
+						style: Primitive.TextPaint.{
+							text_style: "caption",
+							color_token: "@tooltip.text",
+						},
+					},
+				),
+			],
+		)
+		Primitive.static_box(
+			{
+				extra_attrs: [Engine.attr("spec-kind", "tooltip-owner")],
+			},
+			[owner, Engine.when(has_text, || surface, || empty_elem())],
+		)
+	}
+
 	## Pure-Roc Fluent 2 ContentDialog (`dialog.md`): modal, centred over a
 	## `background.smoke.default` smoke layer, 320..548 wide and 184..756 tall,
 	## radius 8, 1 DIP `stroke.surface.default` border (2 DIP `windowText` in HC),
@@ -466,19 +611,14 @@ FluentOverlays := [].{
 	## optional `text.secondary` subtitle, and a separated 24 DIP command area on
 	## `background.solid.base` with 8 DIP between buttons.
 	dialog : DialogProps(ctx), Elem(ctx), Signal(ctx, OverlayTokens) -> Elem(ctx)
-	dialog = |props, content, tokens| dialog_view(props, content, tokens, [])
+	dialog = |props, content, tokens| dialog_view(props, content, tokens)
 
 	## Self-hosted Fluent 2 ContentDialog for `Ui.dialog`. Keeps `content` and
-	## optional `footer` directly in `ctx` with static light defaults on the root
-	## `prim-box` while carrying live `roc-system-facts` tokens on a zero-sized
-	## `spec-kind="overlay-theme"` child.
+	## optional `footer` directly in `ctx` and styles every region with
+	## host-resolved `@dialog.*` / `@smoke` tokens (`OverlayBridge` supplies live
+	## `SceneTokens` automatically with zero `roc-system-facts` subscriptions).
 	hosted_dialog : DialogProps(ctx), Elem(ctx) -> Elem(ctx)
-	hosted_dialog = |props, content| dialog_view(
-		props,
-		content,
-		Engine.const(FluentOverlays.default_light),
-		[overlay_theme_carrier(Dialog)],
-	)
+	hosted_dialog = |props, content| hosted_dialog_view(props, content)
 
 	# --- Pure helpers (exported for unit testing) ---
 
@@ -677,7 +817,7 @@ bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
 
 empty_elem : () -> Elem(ctx)
-empty_elem = || Primitive.box({ layout: Engine.const(Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) }) }, [])
+empty_elem = || Primitive.static_box({ layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) } }, [])
 
 text_paint : FluentTokens.TextStyle, SystemFacts.Rgba, Primitive.TextWrap -> Primitive.TextPaint
 text_paint = |preset, color, wrap| text_paint_aligned(preset, color, Start, wrap)
@@ -723,6 +863,18 @@ overlay_root_attrs = |kind, open, placement, tokens| [
 			},
 		),
 	),
+]
+
+## Static wire markers for hosted overlay roots (`OverlayBridge` supplies live
+## dark/HC/shadow palette from `SceneTokens` automatically).
+hosted_overlay_root_attrs : FluentOverlays.OverlayKind, Signal(ctx, Bool), FluentOverlays.Placement -> List(Attr(ctx))
+hosted_overlay_root_attrs = |kind, open, placement| [
+	Engine.attr("overlay-kind", FluentOverlays.encode_kind(kind)),
+	Engine.attr_s("overlay-open", open.map(bool_word)),
+	Engine.attr("overlay-placement", FluentOverlays.encode_placement(placement)),
+	Engine.attr("overlay-backdrop", if (kind == Dialog) "smoke" else "acrylic"),
+	Engine.attr("overlay-dismiss-on-outside", bool_word(FluentOverlays.dismisses_on_outside(kind))),
+	Engine.attr("overlay-modal", bool_word(kind == Dialog)),
 ]
 
 ## In-scene fallback position of an overlay root relative to its anchor parent.
@@ -1449,8 +1601,8 @@ MenuButtonState : {
 	focused : Bool,
 }
 
-menu_button_view : Signal(ctx, Str), FluentOverlays.MenuButtonProps(ctx), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, FluentOverlays.OverlayTokens), [NoHandler, Handle(Handler(ctx))] -> Elem(ctx)
-menu_button_view = |title, props, items, tokens, on_system_facts| Engine.state(
+menu_button_view : Signal(ctx, Str), FluentOverlays.MenuButtonProps(ctx), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
+menu_button_view = |title, props, items, tokens| Engine.state(
 	{ open: Bool.False, hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
 	|local| {
 		title_l = title.lift()
@@ -1597,12 +1749,7 @@ menu_button_view = |title, props, items, tokens, on_system_facts| Engine.state(
 				extra_attrs: [
 					Engine.attr("spec-kind", "menu-button"),
 					Engine.attr_s("tooltip", tooltip_l),
-				].concat(
-					match on_system_facts {
-						NoHandler => []
-						Handle(handler) => [Engine.on("roc-system-facts", handler.lift())]
-					},
-				),
+				],
 			},
 			[
 				Primitive.text(title_l, { style: visual.map(|v| text_paint_aligned(v.t.base.typography.body, v.colors.text, Center, Ellipsis)) }),
@@ -1622,47 +1769,710 @@ menu_button_view = |title, props, items, tokens, on_system_facts| Engine.state(
 	},
 )
 
-## Zero-sized `spec-kind="overlay-theme"` carrier subscribing to live
-## `roc-system-facts` updates when an overlay's root `prim-box` must stay in
-## the caller's context `ctx` (e.g. because it hosts an `Elem(ctx)` child).
-overlay_theme_carrier : FluentOverlays.OverlayKind -> Elem(ctx)
-overlay_theme_carrier = |kind| FluentControls.with_system_facts(
-	|facts, facts_attr| {
-		tokens = facts.map(FluentOverlays.derive)
-		Primitive.box(
-			{
-				layout: Engine.const(Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) }),
-				extra_attrs: [
-					Engine.attr("spec-kind", "overlay-theme"),
-					facts_attr,
-					Engine.attr_s("overlay-dark", tokens.map(|t| bool_word(t.dark))),
-					Engine.attr_s("overlay-high-contrast", tokens.map(|t| bool_word(t.high_contrast))),
-					Engine.attr_s("overlay-backdrop", tokens.map(|t| FluentOverlays.encode_backdrop(FluentOverlays.backdrop_for(kind, t)))),
-					Engine.attr_s("overlay-smoke", tokens.map(|t| FluentTokens.format_rgba(t.dialog.smoke))),
-					Engine.attr_s("dialog-fill", tokens.map(|t| FluentTokens.format_rgba(t.dialog.fill))),
-					Engine.attr_s("dialog-border", tokens.map(|t| FluentTokens.format_rgba(t.dialog.border))),
-					Engine.attr_s("dialog-content-fill", tokens.map(|t| FluentTokens.format_rgba(t.dialog.content_fill))),
-					Engine.attr_s("dialog-separator", tokens.map(|t| FluentTokens.format_rgba(t.dialog.separator))),
-					Engine.attr_s("dialog-title-color", tokens.map(|t| FluentTokens.format_rgba(t.dialog.title))),
-					Engine.attr_s("dialog-subtitle-color", tokens.map(|t| FluentTokens.format_rgba(t.dialog.subtitle))),
-					Engine.attr_presence(
-						"paint-shadow",
-						tokens.map(
-							|t| match FluentOverlays.shadow_preset(kind, t) {
-								Shadow(name) => Present(name)
-								NoShadow => Absent
-							},
-						),
-					),
-				],
+## Token-driven menu tree (root presenter plus cascading submenus) with zero
+## `roc-system-facts` subscriptions.
+hosted_menu_tree : Str, List(FluentOverlays.MenuItem(ctx)), HandlerOf(ctx, {}) -> Elem(ctx)
+hosted_menu_tree = |reference, items, on_dismiss| Engine.state(
+	initial_nav,
+	|local| {
+		items_l = lift_items(items)
+		dismiss_l = on_dismiss.lift()
+		nav = local.signal()
+		focus_site = Engine.watch(
+			nav.map(|current| focus_target(reference, current)),
+			|target| match target {
+				Target(name) => [Engine.command(Focus(name))]
+				NoTarget => []
 			},
-			[],
+			Engine.ignore({}),
+		)
+		hover_site = Engine.watch_latest(
+			nav.map(|current| current.pending),
+			|pending| match pending {
+				PendingAt(_) => [Engine.timer(FluentOverlays.menu_show_delay_ms)]
+				NoPending => []
+			},
+			local.on_result(
+				|current, pending, result| match (pending, result) {
+					(PendingAt(path), Ok(_)) => nav_hover_elapsed(current, path)
+					_ => current
+				},
+			),
+		)
+		Primitive.static_box(
+			{},
+			[hosted_menu_panel(reference, local, [], items_l, dismiss_l), focus_site, hover_site],
 		)
 	},
 )
 
-dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx), Signal(ctx, FluentOverlays.OverlayTokens), List(Elem(ctx)) -> Elem(ctx)
-dialog_view = |props, content, tokens, theme_carriers| {
+hosted_menu_panel : Str, Engine.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), HandlerOf(ctx, {}) -> Elem(ctx)
+hosted_menu_panel = |reference, local, chain, items, dismiss| {
+	entries = entries_signal(items)
+	on_key = local.set_value_by(
+		entries,
+		|nav, current_entries, ev| match ev {
+			Ok(key_ev) => nav_on_key(nav, chain, current_entries, key_ev)
+			Err(_) => nav
+		},
+	)
+	columns = { has_check: items.any(is_toggle_item), has_icon: items.any(has_item_icon) }
+	var $rows = List.with_capacity(items.len())
+	var $idx = 0.U64
+	for item in items {
+		$rows = $rows.append(hosted_menu_row(reference, local, chain.append($idx), item, columns, entries, dismiss))
+		$idx = $idx + 1
+	}
+	Primitive.static_box(
+		{
+			input: { focusable: Focusable, on_key_down: Handle(on_key) },
+			reference: panel_ref(reference, chain),
+		},
+		$rows,
+	)
+}
+
+hosted_menu_row : Str, Engine.State(ctx, MenuNav), List(U64), FluentOverlays.MenuItem(ctx), { has_check : Bool, has_icon : Bool }, Signal(ctx, List(FluentOverlays.MenuEntry)), HandlerOf(ctx, {}) -> Elem(ctx)
+hosted_menu_row = |reference, local, path, item, columns, entries, dismiss| {
+	dismiss_click = dismiss.from_payload_by(Engine.const({}), |_, _| {})
+	match item {
+		MenuSeparator => hosted_menu_separator({})
+		MenuAction(p) =>
+			hosted_menu_item_box(
+				{ reference, local, path, columns, entries },
+				{
+					label: p.label,
+					enabled: p.enabled,
+					icon: p.icon,
+					shortcut: p.shortcut,
+					checked: NoCheck,
+					on_click: p.on_select.from_payload_by(Engine.const({}), |_, _| {}).also(dismiss_click),
+					submenu: NoSubmenu,
+				},
+				dismiss,
+			)
+		MenuToggle(p) =>
+			hosted_menu_item_box(
+				{ reference, local, path, columns, entries },
+				{
+					label: p.label,
+					enabled: p.enabled,
+					icon: NoIcon,
+					shortcut: p.shortcut,
+					checked: CheckOf(p.checked),
+					on_click: p.on_toggle.from_payload_by(p.checked, |checked, _| !checked).also(dismiss_click),
+					submenu: NoSubmenu,
+				},
+				dismiss,
+			)
+		MenuSubmenu(p) =>
+			hosted_menu_item_box(
+				{ reference, local, path, columns, entries },
+				{
+					label: p.label,
+					enabled: p.enabled,
+					icon: p.icon,
+					shortcut: "",
+					checked: NoCheck,
+					on_click: local.set_value(|nav, _| nav_open_sub(nav, path)),
+					submenu: Submenu(p.items),
+				},
+				dismiss,
+			)
+	}
+}
+
+hosted_menu_separator : {} -> Elem(ctx)
+hosted_menu_separator = |{}| Primitive.static_box(
+	{
+		layout: Primitive.Layout.{
+			h: Px(1.0),
+			min_h: Px(1.0),
+			shrink: 0.0,
+			layout_margin: Primitive.Edges.{ top: 1.0, bottom: 1.0 },
+		},
+		paint: Primitive.Paint.{ fill_token: "@menu.separator" },
+		extra_attrs: [Engine.attr("a11y-role", "separator")],
+	},
+	[],
+)
+
+hosted_menu_item_box :
+	{
+		reference : Str,
+		local : Engine.State(ctx, MenuNav),
+		path : List(U64),
+		columns : { has_check : Bool, has_icon : Bool },
+		entries : Signal(ctx, List(FluentOverlays.MenuEntry)),
+	},
+	{
+		label : Signal(ctx, Str),
+		enabled : Signal(ctx, Bool),
+		icon : IconInternal.CommandIcon,
+		shortcut : Str,
+		checked : [NoCheck, CheckOf(Signal(ctx, Bool))],
+		on_click : HandlerOf(ctx, Engine.Click),
+		submenu : [NoSubmenu, Submenu(List(FluentOverlays.MenuItem(ctx)))],
+	},
+	HandlerOf(ctx, {}) -> Elem(ctx)
+hosted_menu_item_box = |site, row, dismiss| {
+	{ reference, local, path, columns, entries } = site
+	chain = path.drop_last(1)
+	is_submenu = match row.submenu {
+		Submenu(_) => Bool.True
+		NoSubmenu => Bool.False
+	}
+	checked = match row.checked {
+		CheckOf(signal) => signal
+		NoCheck => Engine.const(Bool.False)
+	}
+	nav = local.signal()
+	sub_open = nav.map(|current| is_submenu and has_prefix(current.open, path))
+
+	on_hover = local.set_value(|current, hovered| nav_hover(current, path, is_submenu, hovered))
+	on_key = local.set_value_by(
+		entries,
+		|current, current_entries, ev| match ev {
+			Ok(key_ev) => nav_on_key(current, chain, current_entries, key_ev)
+			Err(_) => current
+		},
+	)
+
+	check_slot =
+		if columns.has_check {
+			[
+				Primitive.static_text(
+					checked.map(|on| if (on) "\u(E73E)" else ""),
+					{
+						layout: Primitive.Layout.{
+							w: Px(12.0),
+							shrink: 0.0,
+							layout_margin: Primitive.Edges.{ right: 16.0 },
+						},
+						style: Primitive.TextPaint.{
+							font_family: "Segoe Fluent Icons",
+							font_size: 12.0,
+							color_token: "@text.primary",
+							disabled_color: "@text.disabled",
+							align: Center,
+							wrap: NoWrap,
+						},
+					},
+				),
+			]
+		} else {
+			[]
+		}
+	icon_glyph = match row.icon {
+		IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+		_ => ""
+	}
+	icon_attrs = match row.icon {
+		IconAsset(asset) if !asset.is_empty() => [Engine.attr("command-icon", asset)]
+		_ => []
+	}
+	icon_slot =
+		if columns.has_icon {
+			[
+				Primitive.static_box(
+					{
+						layout: Primitive.Layout.{
+							w: Px(16.0),
+							h: Px(16.0),
+							shrink: 0.0,
+							align: Center,
+							justify: Center,
+							layout_margin: Primitive.Edges.{ right: 12.0 },
+						},
+						extra_attrs: icon_attrs,
+					},
+					[
+						Primitive.static_text_literal(
+							icon_glyph,
+							{
+								style: Primitive.TextPaint.{
+									font_family: "Segoe Fluent Icons",
+									font_size: 16.0,
+									color_token: "@text.primary",
+									disabled_color: "@text.disabled",
+									align: Center,
+									wrap: NoWrap,
+								},
+							},
+						),
+					],
+				),
+			]
+		} else {
+			[]
+		}
+	label_elem = Primitive.static_text(
+		row.label,
+		{
+			layout: Primitive.Layout.{ grow: 1.0 },
+			style: Primitive.TextPaint.{
+				text_style: "body",
+				text_tone: "primary",
+				wrap: NoWrap,
+				disabled_color: "@text.disabled",
+			},
+		},
+	)
+	accelerator_top = match row.checked {
+		CheckOf(_) => 0.0
+		NoCheck => 4.0
+	}
+	trailing =
+		if is_submenu {
+			[
+				Primitive.static_text_literal(
+					"\u(E974)",
+					{
+						layout: Primitive.Layout.{
+							w: Px(12.0),
+							shrink: 0.0,
+							layout_margin: Primitive.Edges.{ left: 24.0, bottom: -1.0 },
+						},
+						style: Primitive.TextPaint.{
+							font_family: "Segoe Fluent Icons",
+							font_size: 12.0,
+							color_token: "@text.secondary",
+							disabled_color: "@text.disabled",
+							align: Center,
+							wrap: NoWrap,
+						},
+					},
+				),
+			]
+		} else if row.shortcut.is_empty() {
+			[]
+		} else {
+			[
+				Primitive.static_text_literal(
+					row.shortcut,
+					{
+						layout: Primitive.Layout.{
+							shrink: 0.0,
+							layout_margin: Primitive.Edges.{ top: accelerator_top, left: 24.0 },
+						},
+						style: Primitive.TextPaint.{
+							text_style: "caption",
+							text_tone: "secondary",
+							align: End,
+							wrap: NoWrap,
+							disabled_color: "@text.disabled",
+						},
+					},
+				),
+			]
+		}
+	submenu_elems = match row.submenu {
+		Submenu(sub_items) => [hosted_submenu_overlay(reference, local, path, sub_items, row.label, sub_open, dismiss)]
+		NoSubmenu => []
+	}
+	checked_attr = match row.checked {
+		CheckOf(sig) => [Engine.attr_s("a11y-checked", sig.map(|on| if (on) "checked" else "unchecked"))]
+		NoCheck => []
+	}
+	expanded_attr = if is_submenu {
+		[Engine.attr_s("a11y-expanded", sub_open.map(bool_word))]
+	} else {
+		[]
+	}
+
+	Primitive.static_box(
+		{
+			layout: Primitive.Layout.{
+				dir: Row,
+				align: Center,
+				layout_margin: Primitive.Edges.{ top: 2.0, right: 4.0, bottom: 2.0, left: 4.0 },
+				pad: Primitive.Edges.{ top: 2.0, right: 9.0, bottom: 3.0, left: 9.0 },
+				min_h: Px(29.0),
+			},
+			paint: Primitive.Paint.{
+				border_width: Uniform(2.0),
+				radius: 4.0,
+				hover_fill: "@menu.item.hover",
+				pressed_fill: "@menu.item.pressed",
+				disabled_fill: "@subtle.disabled",
+				focus_fill: "@menu.item.hover",
+				focus_border: "@stroke.focus.outer",
+				transitions: [{ prop: "fill", duration_ms: FluentTokens.control_faster_ms, ease: EaseOut }],
+			},
+			a11y: Primitive.A11y.{ role: Role(MenuItem) },
+			input: {
+				focusable: FocusableS(row.enabled),
+				capture_pointer: CaptureOnPress,
+				on_click: OnClick(row.on_click),
+				on_hover_change: Handle(on_hover),
+				on_key_down: Handle(on_key),
+			},
+			reference: item_ref(reference, path),
+			extra_attrs: [
+				Engine.attr_s("a11y-name", row.label),
+				Engine.attr_presence("a11y-disabled", row.enabled.map(|en| if (en) Absent else Present("true"))),
+				Engine.attr_presence("a11y-actions", row.enabled.map(|en| if (en) Present("click,focus") else Absent)),
+				Engine.attr_presence("fill", sub_open.map(|open| if (open) Present("@menu.item.hover") else Absent)),
+			]
+				.concat(checked_attr)
+				.concat(expanded_attr),
+		},
+		check_slot.concat(icon_slot).concat([label_elem]).concat(trailing).concat(submenu_elems),
+	)
+}
+
+hosted_submenu_overlay : Str, Engine.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, Str), Signal(ctx, Bool), HandlerOf(ctx, {}) -> Elem(ctx)
+hosted_submenu_overlay = |reference, local, path, items, label, open, dismiss| Primitive.static_box(
+	{
+		layout: menu_open_layout(placement_inset(RightStart)),
+		paint: Primitive.Paint.{
+			fill_token: "@menu.fill",
+			border_token: "@menu.border",
+			border_width: Uniform(1.0),
+			radius: 8.0,
+		},
+		a11y: Primitive.A11y.{ role: Role(Menu) },
+		extra_attrs: hosted_overlay_root_attrs(Menu, open, RightStart)
+			.concat([
+				Engine.attr("spec-kind", "menu"),
+				Engine.attr_s("a11y-name", label),
+				Engine.on("overlay-dismiss", local.set_value(|nav, _| nav_close_sub(nav, path))),
+			]),
+	},
+	[
+		Engine.when(
+			open,
+			|| hosted_menu_panel(reference, local, path, items, dismiss),
+			|| empty_elem(),
+		),
+	],
+)
+
+HostedMenuButtonTokens : {
+	box_paint : Primitive.Paint,
+	text_paint : Primitive.TextPaint,
+	chevron_paint : Primitive.TextPaint,
+}
+
+hosted_menu_button_tokens : FluentControls.ButtonEmphasis -> HostedMenuButtonTokens
+hosted_menu_button_tokens = |emphasis| {
+	transitions = [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]
+	match emphasis {
+		Standard => {
+			box_paint: Primitive.Paint.{
+				fill_token: "@control.default",
+				border_token: "@stroke.control.default",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				hover_fill: "@control.secondary",
+				pressed_fill: "@control.tertiary",
+				disabled_fill: "@control.disabled",
+				hover_border: "@stroke.control.default",
+				pressed_border: "@stroke.control.default",
+				disabled_border: "@stroke.control.disabled",
+				focus_border: "@stroke.focus.outer",
+				transitions,
+			},
+			text_paint: Primitive.TextPaint.{
+				text_style: "body",
+				color_token: "@text.primary",
+				hover_color: "@text.primary",
+				pressed_color: "@text.secondary",
+				disabled_color: "@text.disabled",
+				align: Center,
+				wrap: Ellipsis,
+			},
+			chevron_paint: Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 8.0,
+				color_token: "@text.secondary",
+				hover_color: "@text.secondary",
+				pressed_color: "@text.tertiary",
+				disabled_color: "@text.disabled",
+				align: Center,
+				wrap: NoWrap,
+			},
+		}
+		Accent => {
+			box_paint: Primitive.Paint.{
+				fill_token: "@accent.default",
+				border_token: "@stroke.control.on-accent.default",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				hover_fill: "@accent.secondary",
+				pressed_fill: "@accent.tertiary",
+				disabled_fill: "@accent.disabled",
+				hover_border: "@stroke.control.on-accent.default",
+				pressed_border: "@stroke.control.on-accent.secondary",
+				disabled_border: "@stroke.control.disabled",
+				focus_border: "@stroke.focus.outer",
+				transitions,
+			},
+			text_paint: Primitive.TextPaint.{
+				text_style: "body",
+				color_token: "@text.on-accent",
+				hover_color: "@text.on-accent",
+				pressed_color: "@text.on-accent.secondary",
+				disabled_color: "@text.on-accent.disabled",
+				align: Center,
+				wrap: Ellipsis,
+			},
+			chevron_paint: Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 8.0,
+				color_token: "@text.on-accent",
+				hover_color: "@text.on-accent",
+				pressed_color: "@text.on-accent.secondary",
+				disabled_color: "@text.on-accent.disabled",
+				align: Center,
+				wrap: NoWrap,
+			},
+		}
+		Subtle => {
+			box_paint: Primitive.Paint.{
+				fill_token: "@subtle.transparent",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				hover_fill: "@subtle.secondary",
+				pressed_fill: "@subtle.tertiary",
+				disabled_fill: "@subtle.disabled",
+				focus_border: "@stroke.focus.outer",
+				transitions,
+			},
+			text_paint: Primitive.TextPaint.{
+				text_style: "body",
+				color_token: "@text.primary",
+				hover_color: "@text.primary",
+				pressed_color: "@text.secondary",
+				disabled_color: "@text.disabled",
+				align: Center,
+				wrap: Ellipsis,
+			},
+			chevron_paint: Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 8.0,
+				color_token: "@text.secondary",
+				hover_color: "@text.secondary",
+				pressed_color: "@text.tertiary",
+				disabled_color: "@text.disabled",
+				align: Center,
+				wrap: NoWrap,
+			},
+		}
+		Critical => {
+			box_paint: Primitive.Paint.{
+				fill_token: "@critical.default",
+				border_token: "@stroke.control.on-accent.default",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				hover_fill: "@critical.secondary",
+				pressed_fill: "@critical.tertiary",
+				disabled_fill: "@critical.disabled",
+				hover_border: "@stroke.control.on-accent.default",
+				pressed_border: "@stroke.control.on-accent.secondary",
+				disabled_border: "@stroke.control.disabled",
+				focus_border: "@stroke.focus.outer",
+				transitions,
+			},
+			text_paint: Primitive.TextPaint.{
+				text_style: "body",
+				color_token: "@critical.text",
+				hover_color: "@critical.text",
+				pressed_color: "@critical.text.secondary",
+				disabled_color: "@text.on-accent.disabled",
+				align: Center,
+				wrap: Ellipsis,
+			},
+			chevron_paint: Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 8.0,
+				color_token: "@critical.text",
+				hover_color: "@critical.text",
+				pressed_color: "@critical.text.secondary",
+				disabled_color: "@text.on-accent.disabled",
+				align: Center,
+				wrap: NoWrap,
+			},
+		}
+	}
+}
+
+hosted_menu_button_view : Signal(ctx, Str), FluentOverlays.MenuButtonProps(ctx), List(FluentOverlays.MenuItem(ctx)) -> Elem(ctx)
+hosted_menu_button_view = |title, props, items| Engine.state(
+	Bool.False,
+	|local| {
+		title_l = title.lift()
+		enabled_l = props.enabled.lift()
+		tooltip_l = props.tooltip.lift()
+		open_sig = local.signal()
+		chrome = hosted_menu_button_tokens(props.emphasis)
+
+		on_click = local.set_value_by(enabled_l, |open, enabled, _| if (enabled) !open else open)
+		on_key = local.set_value_by(
+			enabled_l,
+			|open, enabled, ev| match ev {
+				Ok(key_ev) if enabled and FluentOverlays.is_menu_open_key(key_ev) => Bool.True
+				_ => open
+			},
+		)
+		on_dismiss = local.set_value(|_, _| Bool.False)
+		a11y_name = { title: title_l, tooltip: tooltip_l }.Engine.Signal.map(|{ title: name, tooltip: desc }| if (name.is_empty()) desc else name)
+		focus_return = Engine.watch_changes(
+			open_sig,
+			|open| if (open or props.reference.is_empty()) [] else [Engine.command(Focus(props.reference))],
+			Engine.ignore({}),
+		)
+		menu = FluentOverlays.hosted_menu_surface(
+			{
+				reference: if (props.reference.is_empty()) "" else "${props.reference}/menu",
+				open: open_sig,
+				on_dismiss,
+				label: title_l,
+				placement: BottomStart,
+			},
+			lift_items(items),
+		)
+
+		Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Row,
+					gap: 8.0,
+					pad: Primitive.Edges.{ top: 5.0, right: 11.0, bottom: 6.0, left: 11.0 },
+					align: Center,
+					justify: Center,
+					min_h: Px(32.0),
+				},
+				paint: chrome.box_paint,
+				a11y: Primitive.A11y.{ role: Role(Button) },
+				input: {
+					focusable: FocusableS(enabled_l),
+					capture_pointer: CaptureOnPress,
+					on_click: OnClick(on_click),
+					on_key_down: Handle(on_key),
+				},
+				reference: props.reference,
+				extra_attrs: [
+					Engine.attr("spec-kind", "menu-button"),
+					Engine.attr_s("tooltip", tooltip_l),
+					Engine.attr_s("a11y-name", a11y_name),
+					Engine.attr_presence("a11y-description", tooltip_l.map(|desc| if (desc.is_empty()) Absent else Present(desc))),
+					Engine.attr_presence("a11y-disabled", enabled_l.map(|en| if (en) Absent else Present("true"))),
+					Engine.attr_s("a11y-expanded", open_sig.map(bool_word)),
+					Engine.attr_presence("a11y-actions", enabled_l.map(|en| if (en) Present("click,focus") else Absent)),
+				],
+			},
+			[
+				Primitive.static_text(title_l, { style: chrome.text_paint }),
+				# AnimatedChevronDownSmall fallback: U+E96E at 8 in a 12 x 12 box (`menu.md` §1).
+				Primitive.static_text_literal(
+					"\u(E96E)",
+					{
+						layout: Primitive.Layout.{ w: Px(12.0), h: Px(12.0), shrink: 0.0 },
+						style: chrome.chevron_paint,
+					},
+				),
+				menu,
+				focus_return,
+			],
+		)
+	},
+)
+
+hosted_dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx) -> Elem(ctx)
+hosted_dialog_view = |props, content| {
+	close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
+	has_footer = match props.footer {
+		NoFooter => Bool.False
+		Footer(_) => Bool.True
+	}
+	has_subtitle = props.subtitle.map(|text| !text.is_empty())
+	title_elem = Primitive.static_text(
+		props.title,
+		{ style: Primitive.TextPaint.{ text_style: "subtitle", text_tone: "primary" } },
+	)
+	subtitle_elem = Engine.when(
+		has_subtitle,
+		|| Primitive.static_text(
+			props.subtitle,
+			{ style: Primitive.TextPaint.{ text_style: "body", text_tone: "secondary" } },
+		),
+		|| empty_elem(),
+	)
+	header = Primitive.static_box(
+		{ layout: Primitive.Layout.{ dir: Column, gap: 4.0 } },
+		[title_elem, subtitle_elem],
+	)
+	content_area = Primitive.static_box(
+		{
+			layout: Primitive.Layout.{
+				dir: Column,
+				gap: 12.0,
+				pad: Primitive.edges_all(24.0),
+				grow: 1.0,
+			},
+			paint: Primitive.Paint.{
+				fill_token: "@dialog.content",
+				border_token: if (has_footer) "@dialog.separator" else "",
+				border_width: PerEdge(Primitive.Edges.{ bottom: if (has_footer) 1.0 else 0.0 }),
+			},
+		},
+		[header, content],
+	)
+	areas = match props.footer {
+		NoFooter => [content_area]
+		Footer(footer) => [
+			content_area,
+			Primitive.static_box(
+				{
+					layout: Primitive.Layout.{
+						dir: Row,
+						gap: 8.0,
+						pad: Primitive.edges_all(24.0),
+						align: Center,
+						justify: End,
+					},
+					paint: Primitive.Paint.{ fill_token: "@dialog.footer" },
+					extra_attrs: [Engine.attr("spec-kind", "dialog-footer")],
+				},
+				[footer],
+			),
+		]
+	}
+	body = Engine.when(
+		props.open,
+		|| Primitive.static_box({ layout: Primitive.Layout.{ dir: Column, grow: 1.0 } }, areas),
+		|| empty_elem(),
+	)
+	Primitive.static_box(
+		{
+			layout: dialog_open_layout(placement_inset(Center)),
+			paint: Primitive.Paint.{
+				fill_token: "@dialog.fill",
+				border_token: "@dialog.border",
+				border_width: Uniform(1.0),
+				radius: 8.0,
+				clip: Bool.True,
+			},
+			a11y: Primitive.A11y.{ role: Role(Dialog) },
+			extra_attrs: hosted_overlay_root_attrs(Dialog, props.open, Center)
+				.concat([
+					Engine.attr("spec-kind", "dialog"),
+					Engine.attr("a11y-modal", "true"),
+					Engine.attr_s("a11y-name", props.title),
+					Engine.attr_s("dialog-title", props.title),
+					Engine.attr_s("dialog-subtitle", props.subtitle),
+					Engine.attr("overlay-smoke", "@smoke"),
+					Engine.on("overlay-dismiss", close),
+					Engine.on("close-request", close),
+				]),
+		},
+		[body],
+	)
+}
+
+dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
+dialog_view = |props, content, tokens| {
 	close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
 	has_footer = match props.footer {
 		NoFooter => Bool.False
@@ -1746,7 +2556,7 @@ dialog_view = |props, content, tokens, theme_carriers| {
 					Engine.on("overlay-dismiss", close),
 				]),
 		},
-		theme_carriers.append(body),
+		[body],
 	)
 }
 
@@ -2185,6 +2995,73 @@ expect {
 		),
 	)
 	menu_btn_bytes > 0 and ctx_menu_bytes > 0 and dialog_bytes > 0
+}
+
+## Zero-facts hosted overlays (`hosted_menu_button`, `hosted_menu_surface`,
+## `hosted_context_menu`, `hosted_flyout`, `hosted_tooltip`, `hosted_dialog`) use
+## host-resolved `@token` state-paint attributes and mount cleanly.
+expect {
+	std = hosted_menu_button_tokens(Standard)
+	acc = hosted_menu_button_tokens(Accent)
+	sub = hosted_menu_button_tokens(Subtle)
+	crit = hosted_menu_button_tokens(Critical)
+	hosted_bytes = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				{ open: Bool.True, grid: Bool.False, count: 0.U32 },
+				|local| {
+					on_unit = local.set_value(|s, _| { ..s, count: s.count + 1 })
+					on_grid = local.set_value(|s, grid| { ..s, grid })
+					on_open = local.set_value(|s, open| { ..s, open })
+					close = local.set_value(|s, _| { ..s, open: Bool.False })
+					open = local.signal().map(|s| s.open)
+					items = sample_items(on_unit, on_grid, local.signal().map(|s| s.grid))
+					Primitive.static_box(
+						{ layout: { dir: Column, gap: 8.0 } },
+						[
+							FluentOverlays.hosted_menu_button(Engine.const("Standard"), { reference: "h-std" }, items),
+							FluentOverlays.hosted_menu_button(Engine.const("Accent"), { reference: "h-acc", emphasis: Accent }, items),
+							FluentOverlays.hosted_menu_button(Engine.const("Subtle"), { reference: "h-sub", emphasis: Subtle }, items),
+							FluentOverlays.hosted_menu_button(Engine.const("Danger"), { reference: "h-crit", emphasis: Critical }, items),
+							FluentOverlays.hosted_menu_surface({ reference: "h-menu", open, on_dismiss: close, label: Engine.const("Actions") }, items),
+							FluentOverlays.hosted_context_menu(
+								{ reference: "h-ctx", open, on_open_change: on_open, label: Engine.const("Context") },
+								items,
+								Primitive.static_text_literal("Context target", {}),
+							),
+							FluentOverlays.hosted_flyout(
+								{ open, on_dismiss: close, label: Engine.const("Flyout"), placement: BottomStart },
+								Primitive.static_text_literal("Body", {}),
+							),
+							FluentOverlays.hosted_tooltip(
+								{ text: Engine.const("Tooltip hint"), visibility: Controlled(open), placement: Top },
+								Primitive.static_text_literal("Hover target", {}),
+							),
+							FluentOverlays.hosted_dialog(
+								{
+									title: Engine.const("Hosted dialog"),
+									subtitle: Engine.const("Zero facts"),
+									open,
+									on_close_request: close,
+									footer: Footer(Primitive.static_text_literal("Close", {})),
+								},
+								Primitive.static_text_literal("Dialog body", {}),
+							),
+						],
+					)
+				},
+			),
+		),
+	)
+	(std.box_paint.fill_token, std.box_paint.hover_fill, std.box_paint.pressed_fill, std.box_paint.disabled_fill, std.box_paint.border_token)
+		== ("@control.default", "@control.secondary", "@control.tertiary", "@control.disabled", "@stroke.control.default")
+		and (acc.box_paint.fill_token, acc.box_paint.hover_fill, acc.text_paint.color_token)
+			== ("@accent.default", "@accent.secondary", "@text.on-accent")
+		and (sub.box_paint.fill_token, sub.box_paint.hover_fill, sub.box_paint.border_token)
+			== ("@subtle.transparent", "@subtle.secondary", "")
+		and (crit.box_paint.fill_token, crit.box_paint.hover_fill, crit.text_paint.color_token)
+			== ("@critical.default", "@critical.secondary", "@critical.text")
+		and hosted_bytes > 0
 }
 
 aquatic_palette : SystemFacts.ContrastPalette
