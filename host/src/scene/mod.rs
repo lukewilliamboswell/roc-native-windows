@@ -11,6 +11,7 @@ pub(crate) mod ime;
 pub(crate) mod input;
 pub(crate) mod manipulation;
 pub(crate) mod popup;
+pub(crate) mod split_pane;
 pub(crate) mod system_facts;
 
 pub(crate) mod collections;
