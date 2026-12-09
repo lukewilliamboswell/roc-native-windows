@@ -769,6 +769,62 @@ binary attachment and is converted to premultiplied BGRA for presentation.
 The Files example uses one decoded image in an ordinary view and in a
 shader and supplies a second raster generated in Roc.
 
+[#vector-graphics]
+== Vector graphics canvases
+
+Use `Ui.canvas(props, layers)` for charts, maps and diagrams. Each layer
+is drawn on the host's retained scene. A view change then sends only the
+columns that changed, without a Roc turn per frame. `world` is the
+rectangle of world coordinates the canvas shows at rest. `fit` maps it
+into the box (`Contain` by default), and `y_axis: YUp` makes y increase
+upwards, as on a chart.
+
+Each layer is a `Ui.CanvasLayer` record with a `key` and a `kind`:
+
+* `Rects` takes `x`, `y`, `w` and `h` columns, and `Lines` takes `x`/`y`
+  columns split into polylines by `runs`.
+* `Shapes` takes RGEO geometry built with `Ui.geometry`,
+  `Ui.geometry_from_svg` or `Ui.geometry_from_bytes`.
+* `Symbols` stamps one geometry at each `x`/`y`, sized in screen DIPs or
+  world units.
+* `Labels` places text at each `x`/`y` with an anchor and an offset.
+  Labels never scale with zoom. When two labels overlap, the one with the
+  higher priority is drawn.
+
+A column is a `Same` constant or a per-mark list, and large lists travel
+as binary buffers. `fill` and `stroke` take colours, and `fill_gradient`
+takes a `Linear` or `Radial` gradient instead of a fill colour.
+`Ui.data_viz(Light)` and `Ui.data_viz(Dark)` give eight categorical
+colours and sequential and diverging ramps, each at least 3:1 against the
+window and card surfaces.
+
+A canvas is `ReadOnly` by default. Use
+`interaction: Interactive({ pan, zoom, wheel, on_viewport, on_mark, ... })`
+to let the user explore it. The host moves a live preview of the viewport
+on every frame of a drag, wheel, `Ctrl`+wheel, touch pinch or
+precision-touchpad gesture, and then reports it to `on_viewport` as
+`Begin`, `Update`, `End` or `Cancel`. Commit the reported viewport to the
+`viewport` signal to keep it. `inertia` lets a released pan coast, except
+when Windows animations are turned off. `motion: Animate(...)` animates
+viewport jumps set by the app. With focus on the canvas, `+`, `-` and `0`
+zoom and reset, and `Ctrl`+arrows pan.
+
+Marks report `Enter`, `Leave`, `Press`, `Click`, `Context` and `Focus`
+events, with the layer key and the mark id, to `on_mark`. Arrows move
+keyboard focus between marks, `Ctrl`+Up/Down change layer, and Enter or
+Space clicks the focused mark. A layer's `a11y` labels expose each mark
+to UI Automation as a graphics symbol with its own bounds. Large layers
+expose a window of marks around focus (500 by default, set with
+`a11y_threshold`), and the layer's description reports the total count.
+Pair a dense canvas with `Ui.canvas_data_table` so every value can also
+be read as a row.
+
+World layers are cached as pixels while the content is unchanged. A pan
+shifts the cached image and draws only the exposed strips. A zoom scales
+the image until the gesture ends, then redraws it sharp. Use
+`cache: NoCache` for content that changes on every frame. The Graphics
+example draws a time series, a node graph and a region map this way.
+
 [#shader-views]
 == Shader views
 

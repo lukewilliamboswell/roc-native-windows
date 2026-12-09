@@ -52,8 +52,9 @@ keyboard traversal and physical mouse capture checks.
 Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `text`,
 `file-button`, `folder-button`, `file-drop-target`, `image`, `combo-box`, `list-box`, `radio-group`, `list-view`,
 `date-field`, `time-field`, `data-grid`, `tabs`, `toolbar`, `toolbar-button`,
-`progress-bar`, and `tree-view`.
-Use `(within OUTER INNER)` to narrow a
+`progress-bar`, `progress-ring`, and `tree-view`.
+`(test-id "chart")` finds the element that the app marks with
+`Engine.test_id("chart")`. Use `(within OUTER INNER)` to narrow a
 selector to a row or container. An action needs a unique match. Use
 `expect-text`, `expect-visible`, `expect-absent`, `expect-disabled` and
 `expect-checked` to inspect the current control state. Keep control
@@ -143,9 +144,60 @@ work before checking a frame or capturing it with `screenshot`.
 Use `(expect-shader-pixel LOCATOR X Y "RRGGBB" TOLERANCE)` to check a
 committed frame at an integer pixel coordinate from the upper left.
 
+Primitive scenes, such as a canvas, take wheel, pinch and drag gestures.
+They go through the same normalization as real input, with no OS
+in between. The locator names the primitive, usually with
+`(test-id ...)` matching `Ui.canvas`'s `test_id` or `Engine.test_id`.
+Positions are permille of its box, 0–1000 per axis. Note that this
+differs from the 0–10000 used by the pointer steps above.
+
+* `(wheel LOCATOR X Y DX DY)` scrolls by whole DIPs. Positive values
+scroll right and down, and 48 DIPs is one notch.
+* `(ctrl-wheel LOCATOR X Y NOTCHES)` holds `Ctrl` and turns the wheel.
+Positive notches turn it away from the user, which zooms in.
+* `(pinch LOCATOR X Y SCALE)` places two touch contacts on either side
+of the position, spreads them by `SCALE` in one frame, then lifts them.
+`SCALE` is a decimal from 0.05 through 20. The position must be on an
+interactive canvas.
+* `(drag LOCATOR X0 Y0 X1 Y1 STEPS)` presses the primary button, makes
+`STEPS` equal moves (1–1000) and releases.
+* `(key-press LOCATOR KEY)` focuses the primitive, then presses and
+releases `KEY` through its scene. Focus already inside the primitive
+stays where it is. Otherwise it goes to the node inside that listens
+for keys, or else to the first node inside that Tab would reach. The
+scene's own keys therefore run as they do on the desktop: arrows, `Home`
+and `End` move between a canvas's marks, `Enter` and `Space` click the
+focused mark, button or toggle, and `Escape` leaves the marks. On an
+interactive canvas, `+`, `-` and `0` zoom and reset the view, and
+`Ctrl+` with an arrow pans it. `KEY` is one of `ArrowLeft`, `ArrowRight`,
+`ArrowUp`, `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown`, `Enter`,
+`Space`, `Escape`, `+`, `-` or `0`. It can have `Ctrl+`, `Shift+` and
+`Alt+` prefixes, as in `"Ctrl+ArrowUp"`. Custom surfaces take only the
+navigation keys, without prefixes.
+
+The runner holds the clock still for the whole of each gesture, so the
+results never depend on its speed: a pinch or drag leaves no inertia.
+The app receives what the scene reports, such as `viewport-change`,
+`pointer-*` and `click`, as it would from the desktop.
+`(expect-canvas-pixel LOCATOR X Y "#RRGGBB" TOLERANCE)` checks the
+deterministic offscreen render of the primitive's window. `X` and `Y`
+are device pixels from the upper-left corner of the primitive's box,
+and follow its transforms.
+
+[source,scheme]
+----
+(ctrl-wheel (test-id "chart") 500 500 2)
+(pinch (test-id "chart") 250 500 1.5)
+(drag (test-id "chart") 200 500 800 500 10)
+(wheel (test-id "chart") 500 500 0 48)
+(key-press (test-id "chart") "ArrowRight")
+(key-press (test-id "chart") "Enter")
+(expect-canvas-pixel (test-id "chart") 12 40 "#2266CC" 8)
+----
+
 Use `(expect-progress (progress-bar "Request progress") indeterminate)`
-while a request is held. An assertion can also check `idle` or
-`(determinate COMPLETED TOTAL)`. It reads the native bar's visibility,
+while a request is held. `(progress-ring LABEL)` works the same way. An
+assertion can also check `idle` or `(determinate COMPLETED TOTAL)`. It reads the native bar's visibility,
 mode and determinate position. `(expect-taskbar-progress indeterminate)`
 checks the requested window progress. It works without a Windows
 taskbar button.
@@ -577,10 +629,15 @@ native calls. Use
 `sync-visit`, `style-visit`, `layout-visit` and `arrange` for the host's
 tree walks. Use `tree-scan` and `tree-shift` for the wire tree's own
 child-list searches and moves, `plan-visit` for window plan rebuilds and
-`bridge-visit` for the nodes the raster bridge checks. Use `roc-turn` for
-Roc turns, `command-bytes` for the view command bytes they returned, and
-`raster-queued`, `raster-dropped` and `raster-backlog` for image jobs and
-queue pressure. Use
+`bridge-visit` for the nodes the raster and buffer bridges check. Use
+`roc-turn` for Roc turns, `command-bytes` for the view command bytes
+they returned, and `raster-queued`, `raster-dropped` and
+`raster-backlog` for image jobs and queue pressure, and `scene-raster`
+and `scene-upload` for the pixels the primitive scene rasterized and the
+bytes it uploaded. Use `buffer-prepare` and `geometry-prepare` for the
+`prim-layer` buffers and the geometry the buffer worker decoded, and
+`layer-cache-hit` and `layer-cache-miss` for canvas frames that reused
+or redrew their cached world layers. Use
 `invalidate-rect` for partial invalidations, and the `list-*`,
 `choice-*`, `tree-*`, `uia-*` and `collection-scan` counters for list
 views, data grids, option lists, tab strips and tree views. The

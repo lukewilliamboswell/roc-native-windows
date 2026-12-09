@@ -49,6 +49,9 @@ windows = { version = "=0.62.2", default-features = false, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectComposition",
+    # Precision touchpad pinch and pan (scene/manipulation.rs). COM only:
+    # created with CoCreateInstance, so no new static DLL import.
+    "Win32_Graphics_DirectManipulation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Imaging",
@@ -94,6 +97,8 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Ime",
+    # Touch pinch and pan: GetPointerInfo and GetPointerType (user32).
+    "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     # Cmd (P): job objects and named pipes for running other programs.

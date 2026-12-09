@@ -12,11 +12,13 @@ use crate::surface_input::Phase;
 use crate::surfaces::{OwnedWindow, SurfaceRegistry};
 use crate::view::Control;
 use crate::wire::{Key, Kind};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -627,12 +629,12 @@ fn perform(
         }
         ("expect-work", triples) => {
             // Let the previous step's work settle before reading it. Images
-            // the step queued count as its work, so wait for them: when the
-            // worker finishes is timing, what it does is not.
+            // and buffers the step queued count as its work, so wait for
+            // them: when the worker finishes is timing, what it does is not.
             pump(windows, capture, started)?;
             let begin = Instant::now();
             while !windows.exited
-                && !with_app(|app| Ok(app.rasters.ready()))?
+                && !with_app(|app| Ok(app.rasters.ready() && app.buffers.ready()))?
                 && begin.elapsed() < WORK_LIMIT
             {
                 settle();
@@ -1014,6 +1016,9 @@ impl App {
                 _,
             ) => self.control_step(step),
             ("expect-shader" | "expect-shader-pixel", _) => self.control_step(step),
+            ("wheel" | "ctrl-wheel" | "pinch" | "drag" | "expect-canvas-pixel", _) => {
+                self.control_step(step)
+            }
             _ => Err("unknown step or invalid arguments".into()),
         }
     }
@@ -1150,7 +1155,14 @@ impl App {
                 }
                 Ok(())
             }
-            ("key-press", [name]) => self.spec_key(key, name),
+            ("key-press", [name]) => {
+                if matches!(&self.tree.node(key).kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+                {
+                    self.spec_scene_key(&surface, key, name)
+                } else {
+                    self.spec_key(key, name)
+                }
+            }
             ("expect-slider", [value]) => {
                 let (_, actual) = self.surface.active()?.spec_slider(&self.tree, key)?;
                 expect(actual, number(value)?)
@@ -1198,22 +1210,18 @@ impl App {
                     .surface
                     .active()?
                     .shader_pixel(key, number(x)?, number(y)?)?;
-                let hex = hex.strip_prefix('#').unwrap_or(hex);
-                if hex.len() != 6 || !hex.bytes().all(|value| value.is_ascii_hexdigit()) {
-                    return Err("shader color must be six RGB hex digits".into());
-                }
-                let wanted = [0, 2, 4].map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap());
-                let tolerance: u8 = number(tolerance)?;
-                if pixel
-                    .iter()
-                    .zip(wanted)
-                    .any(|(&actual, wanted)| actual.abs_diff(wanted) > tolerance)
-                {
-                    return Err(format!(
-                        "expected shader pixel {wanted:?} Â± {tolerance}, got {pixel:?}"
-                    ));
-                }
-                Ok(())
+                expect_pixel("shader", pixel, hex, tolerance)
+            }
+            ("wheel" | "ctrl-wheel" | "pinch" | "drag", _) => {
+                self.spec_canvas_gesture(&surface, key, step.command, args)
+            }
+            ("expect-canvas-pixel", [x, y, hex, tolerance]) => {
+                let host = self.spec_scene_host(&surface, key)?;
+                let pixel = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .spec_pixel(host_scene::NodeId(key as u64), number(x)?, number(y)?)?;
+                expect_pixel("canvas", pixel, hex, tolerance)
             }
             ("expect-visible", []) => Ok(()),
             ("drop-files", files) => self.spec_drop(Some(key), files),
@@ -1487,6 +1495,103 @@ impl App {
         }
     }
 
+    /// The primitive scene holding located element `key`: the nearest
+    /// embedded scene around it, else the surface's own.
+    fn spec_scene_host(
+        &self,
+        surface: &SpecSurface,
+        key: Key,
+    ) -> Result<Rc<RefCell<crate::scene::SceneHost>>> {
+        let node = host_scene::NodeId(key as u64);
+        let holds = |host: &Rc<RefCell<crate::scene::SceneHost>>| {
+            host.try_borrow().is_ok_and(|host| host.contains_node(node))
+        };
+        let active = self.surface.active()?;
+        let mut cursor = Some(key);
+        while let Some(at) = cursor {
+            if let Some(host) = active
+                .spec_handle(at)
+                .and_then(crate::scene::lookup_host)
+                .filter(holds)
+            {
+                return Ok(host);
+            }
+            cursor = self.tree.parent(at);
+        }
+        crate::scene::lookup_host(surface.handle)
+            .filter(holds)
+            .ok_or_else(|| "the locator does not name a primitive in a scene".into())
+    }
+
+    /// `wheel`, `ctrl-wheel`, `pinch` and `drag` on a primitive: drive its
+    /// scene directly, as normalized input would, and deliver what it
+    /// reports. Positions are permille of the element's box.
+    fn spec_canvas_gesture(
+        &mut self,
+        surface: &SpecSurface,
+        key: Key,
+        command: &str,
+        args: &[&str],
+    ) -> Result<()> {
+        let host = self.spec_scene_host(surface, key)?;
+        let node = host_scene::NodeId(key as u64);
+        let events = {
+            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            match (command, args) {
+                ("wheel", [x, y, dx, dy]) => host.spec_wheel(
+                    node,
+                    (permille(x)?, permille(y)?),
+                    (number(dx)?, number(dy)?),
+                    false,
+                )?,
+                ("ctrl-wheel", [x, y, notches]) => {
+                    // A notch away from the user scrolls up 48 DIPs.
+                    let notches: i16 = number(notches)?;
+                    let dy = -f32::from(notches) * crate::scene::input::DIPS_PER_NOTCH as f32;
+                    host.spec_wheel(node, (permille(x)?, permille(y)?), (0.0, dy), true)?;
+                }
+                ("pinch", [x, y, factor]) => {
+                    host.spec_pinch(node, (permille(x)?, permille(y)?), number(factor)?)?;
+                }
+                ("drag", [x0, y0, x1, y1, steps]) => {
+                    let steps: u32 = number(steps)?;
+                    if !(1..=1000).contains(&steps) {
+                        return Err("a drag takes 1 to 1000 steps".into());
+                    }
+                    host.spec_drag(
+                        node,
+                        (permille(x0)?, permille(y0)?),
+                        (permille(x1)?, permille(y1)?),
+                        steps,
+                    )?;
+                }
+                _ => return Err("unknown step or invalid arguments".into()),
+            }
+            host.drain_wire_events()
+        };
+        self.deliver_scene_events(events)
+    }
+
+    /// `key-press` on a primitive: focus it and press the key through its
+    /// scene, as keyboard input would, so the scene's own keys (mark
+    /// navigation, canvas zoom and pan, Enter and Space activation) run
+    /// before the app sees `key-down`.
+    fn spec_scene_key(&mut self, surface: &SpecSurface, key: Key, name: &str) -> Result<()> {
+        let (scene_key, mods) = scene_key(name)?;
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
+            return Err("control is disabled".into());
+        }
+        let host = self.spec_scene_host(surface, key)?;
+        let prefer = crate::view::spec_scene_key_target(&self.tree, key)
+            .map(|listener| host_scene::NodeId(listener as u64));
+        let events = {
+            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            host.spec_key(host_scene::NodeId(key as u64), prefer, scene_key, mods)?;
+            host.drain_wire_events()
+        };
+        self.deliver_scene_events(events)
+    }
+
     fn grid_step(&mut self, key: Key, command: &str, args: &[&str]) -> Result<()> {
         let active = self.surface.active_mut()?;
         let (root, font) = active.grid_coordinates();
@@ -1731,7 +1836,8 @@ impl App {
                 }
                 walk.extend(&node.children);
                 let matches = if kind == "test-id" {
-                    !label.is_empty() && node.attr("test-id") == Some(label)
+                    // `Engine.test_id` writes `data-testid`.
+                    !label.is_empty() && node.attr("data-testid") == Some(label)
                 } else {
                     let expected = match kind {
                         "image" => "asset-image",
@@ -1753,6 +1859,7 @@ impl App {
                             && matches!(
                                 kind,
                                 "progress-bar"
+                                    | "progress-ring"
                                     | "range-slider"
                                     | "link"
                                     | "expander"
@@ -1848,6 +1955,74 @@ fn number<T: FromStr>(value: &str) -> Result<T> {
     value
         .parse()
         .map_err(|_| format!("invalid value {value:?}"))
+}
+
+/// A position along an element's box in permille (0 through 1000).
+fn permille(value: &str) -> Result<f64> {
+    let value: u16 = number(value)?;
+    if value > 1000 {
+        return Err("positions are permille of the element, 0 through 1000".into());
+    }
+    Ok(f64::from(value) / 1000.0)
+}
+
+/// A `key-press` key name, after any `Ctrl+`, `Shift+` and `Alt+`
+/// prefixes, as the key and modifiers a scene receives.
+fn scene_key(name: &str) -> Result<(host_scene::Key, host_scene::Modifiers)> {
+    use host_scene::Key as K;
+    let mut mods = host_scene::Modifiers::default();
+    let mut rest = name;
+    loop {
+        let key = match rest {
+            "ArrowLeft" => K::ArrowLeft,
+            "ArrowRight" => K::ArrowRight,
+            "ArrowUp" => K::ArrowUp,
+            "ArrowDown" => K::ArrowDown,
+            "Home" => K::Home,
+            "End" => K::End,
+            "PageUp" => K::PageUp,
+            "PageDown" => K::PageDown,
+            "Enter" => K::Enter,
+            "Space" => K::Space,
+            "Escape" => K::Escape,
+            "+" | "-" | "0" => K::Character(rest.to_owned()),
+            _ => {
+                let (flag, tail) = if let Some(tail) = rest.strip_prefix("Ctrl+") {
+                    (&mut mods.ctrl, tail)
+                } else if let Some(tail) = rest.strip_prefix("Shift+") {
+                    (&mut mods.shift, tail)
+                } else if let Some(tail) = rest.strip_prefix("Alt+") {
+                    (&mut mods.alt, tail)
+                } else {
+                    return Err(format!("unsupported key {name:?}"));
+                };
+                *flag = true;
+                rest = tail;
+                continue;
+            }
+        };
+        return Ok((key, mods));
+    }
+}
+
+/// Compare an RGB `pixel` with `#RRGGBB` within `tolerance` per channel.
+fn expect_pixel(what: &str, pixel: [u8; 3], hex: &str, tolerance: &str) -> Result<()> {
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if hex.len() != 6 || !hex.bytes().all(|value| value.is_ascii_hexdigit()) {
+        return Err(format!("{what} color must be six RGB hex digits"));
+    }
+    let wanted = [0, 2, 4].map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap());
+    let tolerance: u8 = number(tolerance)?;
+    if pixel
+        .iter()
+        .zip(wanted)
+        .any(|(&actual, wanted)| actual.abs_diff(wanted) > tolerance)
+    {
+        return Err(format!(
+            "expected {what} pixel {wanted:?} within {tolerance}, got {pixel:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn expect<T: PartialEq + Debug>(actual: T, expected: T) -> Result<()> {
@@ -1967,5 +2142,61 @@ mod tests {
         empty_text.push('\0');
         let empty_plan = Plan::read(&empty_text).unwrap();
         assert!(read_setup(&empty_plan, Path::new("."), Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn canvas_positions_are_permille_and_pixels_compare_within_tolerance() {
+        assert_eq!(permille("0").unwrap(), 0.0);
+        assert_eq!(permille("250").unwrap(), 0.25);
+        assert_eq!(permille("1000").unwrap(), 1.0);
+        assert!(permille("1001").is_err());
+        assert!(permille("-1").is_err());
+        assert!(permille("0.5").is_err());
+
+        assert!(expect_pixel("canvas", [0x10, 0x80, 0xF0], "#1080F0", "0").is_ok());
+        assert!(expect_pixel("canvas", [0x12, 0x7E, 0xF0], "#1080f0", "2").is_ok());
+        let error = expect_pixel("canvas", [0x13, 0x80, 0xF0], "#1080F0", "2").unwrap_err();
+        assert!(error.starts_with("expected canvas pixel [16, 128, 240]"));
+        assert!(expect_pixel("canvas", [0; 3], "#10800", "0").is_err());
+        assert!(expect_pixel("canvas", [0; 3], "#10800G", "0").is_err());
+        assert!(expect_pixel("canvas", [0; 3], "#000000", "256").is_err());
+    }
+
+    #[test]
+    fn key_press_names_map_to_scene_keys_and_modifiers() {
+        use host_scene::{Key as K, Modifiers};
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            scene_key("ArrowUp").unwrap(),
+            (K::ArrowUp, Modifiers::default())
+        );
+        assert_eq!(
+            scene_key("Enter").unwrap(),
+            (K::Enter, Modifiers::default())
+        );
+        assert_eq!(scene_key("Space").unwrap().0, K::Space);
+        assert_eq!(scene_key("Escape").unwrap().0, K::Escape);
+        assert_eq!(scene_key("+").unwrap().0, K::Character("+".into()));
+        assert_eq!(
+            scene_key("Ctrl++").unwrap(),
+            (K::Character("+".into()), ctrl)
+        );
+        assert_eq!(scene_key("Ctrl+ArrowLeft").unwrap(), (K::ArrowLeft, ctrl));
+        let (key, mods) = scene_key("Ctrl+Shift+Alt+0").unwrap();
+        assert_eq!(key, K::Character("0".into()));
+        assert!(mods.ctrl && mods.shift && mods.alt && !mods.meta);
+        for bad in [
+            "",
+            "Ctrl+",
+            "Tab",
+            "ctrl+ArrowUp",
+            "Meta+ArrowUp",
+            "ArrowUp+Ctrl",
+        ] {
+            assert!(scene_key(bad).is_err(), "{bad:?}");
+        }
     }
 }

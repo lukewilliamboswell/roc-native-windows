@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Invalid, Live, Node, NodeId as AkNodeId, Rect as AkRect,
-    Role, SortDirection, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, Affine as AkAffine, Invalid, Live, Node, NodeId as AkNodeId,
+    Rect as AkRect, Role, SortDirection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 use host_scene::{
     A11yChecked, A11yLive, A11yRole, A11ySort, InputMode, NodeId, NodeKind, Scene, SceneEvent,
+    SceneNode,
 };
 
 use crate::bridge::ParleyAccessBridge;
@@ -18,6 +19,34 @@ pub const WINDOW_NODE_ID: AkNodeId = AkNodeId(1);
 /// High-bit tag reserving the top half of the 64-bit `accesskit::NodeId` space
 /// for generated `Role::TextRun` children so they never collide with scene nodes.
 const TEXT_RUN_TAG: u64 = 1 << 63;
+
+/// Tag (`0b11` in bits 63..62) of virtual `GraphicsSymbol` mark children;
+/// text runs use `0b10`.
+const MARK_TAG: u64 = 0b11 << 62;
+
+/// Layer summary for layers with more labelled marks than are exposed.
+fn too_many_marks(total: usize) -> String {
+    format!("{total} items; use arrow keys or companion data table")
+}
+
+/// `accesskit::NodeId` of mark `mark_id` of `layer`.
+#[must_use]
+pub const fn mark_node_id(layer: NodeId, mark_id: u32) -> AkNodeId {
+    AkNodeId(MARK_TAG | ((layer.0 & 0x3FFF_FFFF) << 32) | (mark_id as u64))
+}
+
+/// The `(layer, mark id)` of a virtual mark node.
+#[must_use]
+pub const fn a11y_to_mark_id(id: AkNodeId) -> Option<(NodeId, u32)> {
+    if id.0 & MARK_TAG == MARK_TAG {
+        Some((
+            NodeId((id.0 >> 32) & 0x3FFF_FFFF),
+            (id.0 & 0xFFFF_FFFF) as u32,
+        ))
+    } else {
+        None
+    }
+}
 
 /// Convert a `host_scene::NodeId` into its deterministic `accesskit::NodeId`.
 #[must_use]
@@ -79,6 +108,16 @@ pub enum SceneAction {
     Collapse {
         node: NodeId,
     },
+    /// Click a canvas mark (`GraphicsSymbol`).
+    MarkClick {
+        layer: NodeId,
+        mark_id: u32,
+    },
+    /// Focus a canvas mark (`GraphicsSymbol`).
+    MarkFocus {
+        layer: NodeId,
+        mark_id: u32,
+    },
 }
 
 /// Pure retained accessibility tree mirroring a `host_scene::Scene`.
@@ -137,10 +176,15 @@ impl A11yTree {
             x1: f64::from(vw.max(0.0)),
             y1: f64::from(vh.max(0.0)),
         });
+        // Scene coordinates are DIPs; AccessKit expects physical pixels.
+        let dpi = f64::from(scene.scale());
+        if (dpi - 1.0).abs() > f64::EPSILON {
+            window_node.set_transform(AkAffine::scale(dpi));
+        }
 
         let mut active_text_edits = Vec::new();
         if let Some(root_id) = scene.root()
-            && scene.node(root_id).is_some()
+            && scene.node(root_id).is_some_and(is_exposed)
         {
             window_node.set_children(vec![scene_to_a11y_id(root_id)]);
             self.build_subtree(
@@ -158,9 +202,15 @@ impl A11yTree {
             .retain(|nid, _| active_text_edits.contains(nid));
 
         let focus_ak = scene
-            .focused()
-            .map(scene_to_a11y_id)
+            .focused_mark()
+            .map(|(layer, id)| mark_node_id(layer, id))
             .filter(|id| current_nodes.contains_key(id))
+            .or_else(|| {
+                scene
+                    .focused()
+                    .map(scene_to_a11y_id)
+                    .filter(|id| current_nodes.contains_key(id))
+            })
             .unwrap_or(WINDOW_NODE_ID);
 
         if !self.initialized {
@@ -221,7 +271,8 @@ impl A11yTree {
         let Some((
             kind,
             children,
-            local_rect,
+            abs_rect,
+            local_affine,
             a11y,
             text_content,
             text_edit_props,
@@ -232,7 +283,8 @@ impl A11yTree {
             (
                 n.kind,
                 n.children.clone(),
-                n.local_rect,
+                n.abs_rect,
+                n.local_affine(),
                 n.a11y.clone(),
                 n.text_content.clone(),
                 n.text_edit_props.clone(),
@@ -245,20 +297,38 @@ impl A11yTree {
             return;
         };
 
-        let role = resolve_role(
+        let role = match resolve_role(
             kind,
             a11y.role,
             text_edit_props.input_mode,
             text_edit_props.multiline,
-        );
+        ) {
+            Role::Image if kind == NodeKind::Canvas && focus_eligible => Role::GraphicsDocument,
+            role => role,
+        };
         let mut ak_node = Node::new(role);
 
-        // AccessKit child bounds are in the parent's coordinate space.
+        // AccessKit bounds live in the space of the nearest transformed
+        // ancestor. Scene nodes report absolute DIP rects and add their own
+        // `transform`/`scale` as an AccessKit transform; text owners also
+        // move the origin to their top-left so text-run bounds stay local.
+        let has_runs = matches!(kind, NodeKind::Text | NodeKind::TextEdit);
+        let (transform, bounds) = if has_runs {
+            (
+                local_affine * kurbo::Affine::translate((abs_rect.x0, abs_rect.y0)),
+                kurbo::Rect::new(0.0, 0.0, abs_rect.width(), abs_rect.height()),
+            )
+        } else {
+            (local_affine, abs_rect)
+        };
+        if transform != kurbo::Affine::IDENTITY {
+            ak_node.set_transform(AkAffine::new(transform.as_coeffs()));
+        }
         ak_node.set_bounds(AkRect {
-            x0: local_rect.x0,
-            y0: local_rect.y0,
-            x1: local_rect.x1,
-            y1: local_rect.y1,
+            x0: bounds.x0,
+            y0: bounds.y0,
+            x1: bounds.x1,
+            y1: bounds.y1,
         });
 
         if let Some(name) = a11y.name.as_deref() {
@@ -266,6 +336,11 @@ impl A11yTree {
         }
         if let Some(desc) = a11y.description.as_deref() {
             ak_node.set_description(desc);
+        }
+        if let Some(role_description) = a11y.role_description.as_deref() {
+            ak_node.set_role_description(role_description);
+        } else if kind == NodeKind::Layer {
+            ak_node.set_role_description("layer");
         }
         match a11y.live {
             A11yLive::Off => {}
@@ -425,16 +500,58 @@ impl A11yTree {
                 out.insert(run_id, run_node);
             }
         } else if kind != NodeKind::Text {
-            let child_ak_ids: Vec<AkNodeId> = children
+            // Decorative (`a11y-hidden`) subtrees are left out entirely.
+            let exposed: Vec<NodeId> = children
                 .iter()
-                .filter(|&&cid| scene.node(cid).is_some())
-                .map(|&cid| scene_to_a11y_id(cid))
+                .copied()
+                .filter(|&cid| scene.node(cid).is_some_and(is_exposed))
                 .collect();
-            if !child_ak_ids.is_empty() {
-                ak_node.set_children(child_ak_ids);
+            if !exposed.is_empty() {
+                ak_node.set_children(
+                    exposed
+                        .iter()
+                        .map(|&cid| scene_to_a11y_id(cid))
+                        .collect::<Vec<_>>(),
+                );
             }
-            for cid in children {
+            for cid in exposed {
                 self.build_subtree(scene, cid, id_lookup, out, active_text_edits);
+            }
+        }
+
+        if kind == NodeKind::Layer {
+            // Labelled marks become virtual `GraphicsSymbol` children, at
+            // most `canvas-a11y-threshold` of them around the focused mark.
+            let (marks, total) = scene.layer_a11y_marks(node_id);
+            if marks.len() < total && a11y.description.is_none() {
+                ak_node.set_description(too_many_marks(total));
+            }
+            if !marks.is_empty() {
+                ak_node.set_children(
+                    marks
+                        .iter()
+                        .map(|m| mark_node_id(node_id, m.id))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            for m in marks {
+                let mut mark = Node::new(Role::GraphicsSymbol);
+                mark.set_label(m.label);
+                if let Some(b) = m.bounds {
+                    mark.set_bounds(AkRect {
+                        x0: b.x0,
+                        y0: b.y0,
+                        x1: b.x1,
+                        y1: b.y1,
+                    });
+                }
+                mark.set_position_in_set(m.position);
+                mark.set_size_of_set(total);
+                if enabled {
+                    mark.add_action(Action::Click);
+                    mark.add_action(Action::Focus);
+                }
+                out.insert(mark_node_id(node_id, m.id), mark);
             }
         }
 
@@ -444,6 +561,13 @@ impl A11yTree {
     /// Translate an incoming `accesskit::ActionRequest` into a `SceneAction`.
     #[must_use]
     pub fn translate_action(&self, request: &ActionRequest) -> Option<SceneAction> {
+        if let Some((layer, mark_id)) = a11y_to_mark_id(request.target_node) {
+            return match request.action {
+                Action::Click => Some(SceneAction::MarkClick { layer, mark_id }),
+                Action::Focus => Some(SceneAction::MarkFocus { layer, mark_id }),
+                _ => None,
+            };
+        }
         let node = a11y_to_scene_id(request.target_node)?;
         match request.action {
             Action::Click => Some(SceneAction::Click { node }),
@@ -489,6 +613,25 @@ impl A11yTree {
     /// corresponding `SceneEvent`s (`Click`, `FocusChange`, `TextInput`, `A11yAction`).
     pub fn apply_action(&self, scene: &mut Scene, action: &SceneAction) {
         match action {
+            SceneAction::MarkClick { layer, mark_id }
+            | SceneAction::MarkFocus { layer, mark_id } => {
+                let click = matches!(action, SceneAction::MarkClick { .. });
+                let Some((canvas, key)) = scene
+                    .node(*layer)
+                    .and_then(|n| Some((n.parent?, n.layer_props.as_ref()?.key.clone())))
+                else {
+                    return;
+                };
+                let done = if click {
+                    scene.click_mark(*layer, *mark_id)
+                } else {
+                    scene.focus_mark(*layer, *mark_id)
+                };
+                if done {
+                    let verb = if click { "click" } else { "focus" };
+                    scene.push_a11y_action(canvas, format!("mark:{key}:{mark_id}:{verb}"));
+                }
+            }
             SceneAction::Click { node } => {
                 if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
                 {
@@ -595,10 +738,21 @@ impl A11yTree {
     }
 }
 
+/// Whether a scene node appears in the AccessKit tree: decorative
+/// (`a11y-hidden`) subtrees and unlabelled canvas layers are left out.
+fn is_exposed(node: &SceneNode) -> bool {
+    !node.a11y.hidden
+        && (node.kind != NodeKind::Layer
+            || node.a11y.name.as_deref().is_some_and(|n| !n.is_empty()))
+}
+
 fn collect_a11y_ids(scene: &Scene, node_id: NodeId, out: &mut HashMap<String, AkNodeId>) {
     let Some(node) = scene.node(node_id) else {
         return;
     };
+    if !is_exposed(node) {
+        return;
+    }
     if let Some(ref a11y_id) = node.a11y.id {
         out.insert(a11y_id.clone(), scene_to_a11y_id(node_id));
     }
@@ -664,12 +818,22 @@ fn resolve_role(
         Some(A11yRole::ListBox) => Role::ListBox,
         Some(A11yRole::ListBoxOption) => Role::ListBoxOption,
         Some(A11yRole::Toolbar) => Role::Toolbar,
+        Some(A11yRole::GraphicsDocument) => Role::GraphicsDocument,
+        Some(A11yRole::GraphicsObject) => Role::GraphicsObject,
+        Some(A11yRole::GraphicsSymbol) => Role::GraphicsSymbol,
+        Some(A11yRole::Figure) => Role::Figure,
+        Some(A11yRole::List) => Role::List,
+        Some(A11yRole::ListItem) => Role::ListItem,
         Some(A11yRole::Generic) => Role::GenericContainer,
         None => match kind {
             NodeKind::Text => Role::Label,
             NodeKind::TextEdit => text_input_role(input_mode, multiline),
             NodeKind::Scroll => Role::ScrollView,
             NodeKind::Box | NodeKind::Shape => Role::GenericContainer,
+            // A read-only canvas is a picture; an interactive one (focusable,
+            // see `build_subtree`) is promoted to a graphics document.
+            NodeKind::Canvas => Role::Image,
+            NodeKind::Layer => Role::GraphicsObject,
         },
     }
 }

@@ -85,6 +85,7 @@ import FluentDataGrid
 import FluentLayout
 import FluentOverlays
 import FluentPickers
+import Geometry
 import Hosted
 import JobInputHost
 import Layout

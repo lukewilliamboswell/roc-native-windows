@@ -1224,6 +1224,39 @@ spec_step = |expr| {
 			delta = spec_number(tolerance, "channel tolerance", 0, 255)?
 			Ok(parts.concat([left, top, hex, delta]))
 		}
+		("expect-canvas-pixel", [locator, x, y, Quoted(hex, _), tolerance]) => {
+			parts = spec_locator(locator)?
+			left = spec_number(x, "pixel column", 0, 4095)?
+			top = spec_number(y, "pixel row", 0, 4095)?
+			delta = spec_number(tolerance, "channel tolerance", 0, 255)?
+			Ok(parts.concat([left, top, hex, delta]))
+		}
+		("wheel", [locator, x, y, dx, dy]) => {
+			parts = spec_locator(locator)?
+			position = spec_permille_pair(x, y)?
+			across = spec_number(dx, "horizontal scroll in DIPs", -10000, 10000)?
+			down = spec_number(dy, "vertical scroll in DIPs", -10000, 10000)?
+			Ok(parts.concat(position).concat([across, down]))
+		}
+		("ctrl-wheel", [locator, x, y, notches]) => {
+			parts = spec_locator(locator)?
+			position = spec_permille_pair(x, y)?
+			count = spec_number(notches, "wheel notches", -100, 100)?
+			Ok(parts.concat(position).append(count))
+		}
+		("pinch", [locator, x, y, factor]) => {
+			parts = spec_locator(locator)?
+			position = spec_permille_pair(x, y)?
+			scale = spec_scale(factor)?
+			Ok(parts.concat(position).append(scale))
+		}
+		("drag", [locator, x0, y0, x1, y1, steps]) => {
+			parts = spec_locator(locator)?
+			start = spec_permille_pair(x0, y0)?
+			finish = spec_permille_pair(x1, y1)?
+			count = spec_number(steps, "drag steps", 1, 1000)?
+			Ok(parts.concat(start).concat(finish).append(count))
+		}
 		("expect-list-rows", [locator, .. as keys]) => {
 			parts = spec_locator(locator)?
 			rows = spec_texts(keys, "Expected nonempty row keys in quotes")?
@@ -1311,8 +1344,7 @@ spec_step = |expr| {
 		}
 		("pointer-cancel", [locator]) => spec_locator(locator)
 		("key-press", [locator, Quoted(key, key_at)]) => {
-			allowed = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]
-			if (!allowed.contains(key)) return Err(spec_error(key_at, "Expected a named navigation key"))
+			if (!spec_key_name(key)) return Err(spec_error(key_at, "Expected a named key such as \"ArrowLeft\", \"Enter\" or \"Ctrl+ArrowUp\""))
 			spec_locator(locator).map_ok(|parts| parts.append(key))
 		}
 		("set-slider", [locator, value]) | ("expect-slider", [locator, value]) => {
@@ -1430,6 +1462,27 @@ spec_pointer_pair = |x, y| {
 	Ok([sample_x, sample_y])
 }
 
+## A position along a primitive's box in permille, for the canvas gestures.
+spec_permille_pair : SpecExpr, SpecExpr -> Try(List(Str), SpecIssue)
+spec_permille_pair = |x, y| {
+	across = spec_number(x, "x in permille", 0, 1000)?
+	down = spec_number(y, "y in permille", 0, 1000)?
+	Ok([across, down])
+}
+
+## A pinch's scale factor, kept as written for the host to parse.
+spec_scale : SpecExpr -> Try(Str, SpecIssue)
+spec_scale = |expr| {
+	bad = spec_error(spec_position(expr), "Expected a pinch scale factor from 0.05 through 20")
+	match expr {
+		Word(word, _) => {
+			scale = F64.from_str(word) ? |_| bad
+			if (scale >= 0.05 and scale <= 20.0) Ok(word) else Err(bad)
+		}
+		_ => Err(bad)
+	}
+}
+
 spec_pointer_points : List(SpecExpr), List(Str) -> Try(List(Str), SpecIssue)
 spec_pointer_points = |parts, collected| match parts {
 	[] => Ok(collected)
@@ -1466,6 +1519,21 @@ spec_texts = |nodes, problem| {
 		}
 	}
 	Ok($fields)
+}
+
+## A `key-press` key: a navigation or activation key, or `+`, `-` or `0`,
+## after any `Ctrl+`, `Shift+` and `Alt+` prefixes.
+spec_key_name : Str -> Bool
+spec_key_name = |key| {
+	keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Enter", "Space", "Escape", "+", "-", "0"]
+	if keys.contains(key) {
+		Bool.True
+	} else {
+		match ["Ctrl+", "Shift+", "Alt+"].find_first(|prefix| key.starts_with(prefix) and key != prefix) {
+			Ok(prefix) => spec_key_name(key.drop_prefix(prefix))
+			Err(_) => Bool.False
+		}
+	}
 }
 
 spec_locator : SpecExpr -> Try(List(Str), SpecIssue)
@@ -1562,7 +1630,7 @@ spec_screenshot_name = |name, pos|
 
 spec_locator_parts : SpecExpr -> Try(List(Str), SpecIssue)
 spec_locator_parts = |expr| {
-	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
+	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "progress-ring", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
 	match expr {
 		Form([Word("within", _), outer, inner], _) => {
 			left = spec_locator_parts(outer)?
@@ -3423,9 +3491,73 @@ expect {
 		"(test \"a\" (steps (pointer-move (image \"Preview\"))))",
 		"(test \"a\" (steps (pointer-up (image \"Preview\") outside outside)))",
 		"(test \"a\" (steps (key-press (image \"Preview\") \"Tab\")))",
+		"(test \"a\" (steps (key-press (test-id \"graph\") \"Ctrl+\")))",
+		"(test \"a\" (steps (key-press (test-id \"graph\") \"Meta+ArrowUp\")))",
+		"(test \"a\" (steps (key-press (test-id \"graph\") \"ctrl+ArrowUp\")))",
 		"(test \"a\" (steps (set-slider (slider \"Value\") 2147483648)))",
 	]
 	invalid.all(|source| spec_parse("input.scm", source).is_err())
+}
+
+## Key presses also name activation keys, the canvas zoom keys and
+## modifier combinations, and lower to the locator and the key.
+expect {
+	source =
+		\\(test "keys"
+		\\  (steps
+		\\    (key-press (test-id "graph") "Enter")
+		\\    (key-press (test-id "graph") "+")
+		\\    (key-press (test-id "graph") "Ctrl++")
+		\\    (key-press (test-id "graph") "Ctrl+Shift+ArrowUp")))
+	actual = match spec_parse("keys.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	expected = [
+		("key-press", ["1", "test-id", "graph", "Enter"]),
+		("key-press", ["1", "test-id", "graph", "+"]),
+		("key-press", ["1", "test-id", "graph", "Ctrl++"]),
+		("key-press", ["1", "test-id", "graph", "Ctrl+Shift+ArrowUp"]),
+	]
+	actual == expected
+}
+
+## Canvas gestures lower to a locator, permille positions and their amounts.
+expect {
+	source =
+		\\(test "chart"
+		\\  (steps
+		\\    (wheel (test-id "chart") 500 500 0 48)
+		\\    (ctrl-wheel (test-id "chart") 250 750 -2)
+		\\    (pinch (test-id "chart") 500 500 1.5)
+		\\    (drag (test-id "chart") 100 500 900 500 10)
+		\\    (expect-canvas-pixel (test-id "chart") 4 8 "#1080F0" 2)))
+	actual = match spec_parse("chart.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	expected = [
+		("wheel", ["1", "test-id", "chart", "500", "500", "0", "48"]),
+		("ctrl-wheel", ["1", "test-id", "chart", "250", "750", "-2"]),
+		("pinch", ["1", "test-id", "chart", "500", "500", "1.5"]),
+		("drag", ["1", "test-id", "chart", "100", "500", "900", "500", "10"]),
+		("expect-canvas-pixel", ["1", "test-id", "chart", "4", "8", "#1080F0", "2"]),
+	]
+	actual == expected
+}
+
+## Canvas gestures reject positions outside the box, bad scales and step counts.
+expect {
+	invalid = [
+		"(test \"a\" (steps (wheel (test-id \"c\") 1001 0 0 48)))",
+		"(test \"a\" (steps (wheel (test-id \"c\") 0 0 48)))",
+		"(test \"a\" (steps (ctrl-wheel (test-id \"c\") 0 0 1.5)))",
+		"(test \"a\" (steps (pinch (test-id \"c\") 500 500 0)))",
+		"(test \"a\" (steps (pinch (test-id \"c\") 500 500 big)))",
+		"(test \"a\" (steps (drag (test-id \"c\") 0 0 1000 1000 0)))",
+		"(test \"a\" (steps (expect-canvas-pixel (test-id \"c\") 0 0 \"#000000\" 256)))",
+	]
+	invalid.keep_if(|source| spec_parse("bad-chart.scm", source).is_ok()) == []
 }
 
 ## Bare and located files/folder steps lower to the expected operations and locator fields.

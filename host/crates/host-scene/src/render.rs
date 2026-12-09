@@ -6,14 +6,16 @@
 
 use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, RoundedRectRadii, Shape, Stroke};
 use parley::{Layout, PositionedLayoutItem};
-use peniko::{Color, Fill, Gradient};
-use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
+use peniko::{Fill, Gradient};
+use vello_cpu::{Glyph, PaintType, Pixmap, RasterizerSettings, RenderContext, Resources};
 
 use crate::attrs::TextProps;
+use crate::canvas::{CanvasTransform, LayerPaint, LayerSpace, LayerTarget, paint_layer};
+use crate::layer_cache::{CachePlan, LayerCacheDecision, LayerCacheStats, LayerCaches};
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
 use crate::types::{
-    ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, NodeId, NodeKind,
-    ShadowLayer, ShapeKind, TextAlign, TextWrap,
+    ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, FillRule, NodeId,
+    NodeKind, ShadowLayer, ShapeKind, StrokeScaling, TextAlign, TextWrap,
 };
 
 /// Rendered premultiplied pixel buffer.
@@ -25,13 +27,83 @@ pub struct RenderedFrame {
     pub pixels: Vec<u8>,
 }
 
-/// Reusable `vello_cpu` rasterizer holding cached glyph/paint resources.
+/// Damage covering more than this fraction of the frame repaints it all:
+/// a single full raster is cheaper than many large tiles.
+pub const FULL_FRAME_DAMAGE_RATIO: f64 = 0.65;
+
+/// An integer rectangle of physical pixels in a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl PixelRect {
+    /// Number of pixels covered.
+    #[must_use]
+    pub const fn area(&self) -> u64 {
+        self.w as u64 * self.h as u64
+    }
+
+    fn touches(&self, other: &Self) -> bool {
+        self.x <= other.x + other.w
+            && other.x <= self.x + self.w
+            && self.y <= other.y + other.h
+            && other.y <= self.y + self.h
+    }
+
+    fn union(&self, other: &Self) -> Self {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self {
+            x,
+            y,
+            w: (self.x + self.w).max(other.x + other.w) - x,
+            h: (self.y + self.h).max(other.y + other.h) - y,
+        }
+    }
+}
+
+/// What `SceneRenderer::render_damage_bgra` changed in its retained frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DamageRender {
+    /// The whole frame was rasterized (first frame, resize, full damage or
+    /// damage above `FULL_FRAME_DAMAGE_RATIO`).
+    pub full: bool,
+    /// Disjoint pixel rectangles whose contents changed (the whole frame
+    /// when `full`; empty when nothing was damaged).
+    pub dirty: Vec<PixelRect>,
+    /// Pixels rasterized to produce this frame.
+    pub rasterized_px: u64,
+    /// Canvases whose cached world-layer raster was composited this frame
+    /// (`Op::LayerCacheHit`).
+    pub layer_cache_hits: u64,
+    /// Canvases whose world layers were (re-)rasterized into their cache
+    /// this frame (`Op::LayerCacheMiss`).
+    pub layer_cache_misses: u64,
+    /// Newly exposed edge-strip pixels rasterized into canvas layer caches
+    /// during cached pans this frame (`Op::ExposedStripPx`).
+    pub exposed_strip_px: u64,
+}
+
+/// Reusable `vello_cpu` rasterizer holding cached glyph/paint resources and
+/// the last rendered frame, so later frames rasterize only their damage.
 pub struct SceneRenderer {
     ctx: RenderContext,
     resources: Resources,
     pixmap: Pixmap,
     width: u16,
     height: u16,
+    /// BGRA mirror of `pixmap` for the presenter.
+    bgra: Vec<u8>,
+    /// `pixmap` and `bgra` hold the complete current frame.
+    retained: bool,
+    /// Reused scratch target for damage tiles.
+    tile: Pixmap,
+    /// World-layer raster caches of `prim-canvas` nodes.
+    caches: LayerCaches,
 }
 
 impl SceneRenderer {
@@ -46,7 +118,33 @@ impl SceneRenderer {
             pixmap: Pixmap::new(w, h),
             width: w,
             height: h,
+            bgra: Vec::new(),
+            retained: false,
+            tile: Pixmap::new(1, 1),
+            caches: LayerCaches::new(),
         }
+    }
+
+    /// World-layer cache hits and misses since this renderer was created.
+    #[must_use]
+    pub const fn layer_cache_stats(&self) -> LayerCacheStats {
+        self.caches.total()
+    }
+
+    /// The last world-layer cache decision for `canvas`, if it is cached.
+    #[must_use]
+    pub fn layer_cache_decision(&self, canvas: NodeId) -> Option<LayerCacheDecision> {
+        self.caches.decision(canvas)
+    }
+
+    /// Start a frame: drop caches of canvases that are gone or uncached.
+    fn begin_frame(&mut self, scene: &Scene) {
+        self.caches.begin_frame(self.width, self.height, |id| {
+            scene
+                .nodes
+                .get(&id)
+                .is_some_and(|n| n.kind == NodeKind::Canvas && n.canvas_props.cache)
+        });
     }
 
     fn ensure_size(&mut self, width: u16, height: u16) {
@@ -57,6 +155,7 @@ impl SceneRenderer {
             self.pixmap = Pixmap::new(w, h);
             self.width = w;
             self.height = h;
+            self.retained = false;
         }
     }
 
@@ -86,14 +185,7 @@ impl SceneRenderer {
         self.rasterize(scene, width_px, height_px);
         let rgba = self.pixmap.data_as_u8_slice();
         let mut bgra = vec![0u8; rgba.len()];
-        let (dst_chunks, _) = bgra.as_chunks_mut::<4>();
-        let (src_chunks, _) = rgba.as_chunks::<4>();
-        for (dst, src) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
-        }
+        swizzle_rgba_to_bgra(rgba, &mut bgra);
         RenderedFrame {
             width: u32::from(self.width),
             height: u32::from(self.height),
@@ -103,6 +195,16 @@ impl SceneRenderer {
 
     fn rasterize(&mut self, scene: &mut Scene, width_px: u16, height_px: u16) {
         self.ensure_size(width_px, height_px);
+        // One-shot renders replace the pixels without updating the mirror.
+        self.retained = false;
+        self.begin_frame(scene);
+        self.encode(scene, None);
+        self.ctx.render(&mut self.pixmap, &mut self.resources);
+    }
+
+    /// Record the scene's draw commands, skipping subtrees that cannot paint
+    /// inside `cull` (viewport DIPs) when given.
+    fn encode(&mut self, scene: &mut Scene, cull: Option<Rect>) {
         self.ctx.reset();
         let scale = f64::from(scene.scale());
         if let Some(root_id) = scene.root() {
@@ -113,10 +215,180 @@ impl SceneRenderer {
                 scene,
                 root_id,
                 root_transform,
+                cull,
+                &mut self.caches,
             );
         }
         self.ctx.flush();
-        self.ctx.render(&mut self.pixmap, &mut self.resources);
+    }
+
+    /// Bring the retained premultiplied BGRA8 frame up to date with `scene`
+    /// at `(width_px, height_px)`, rasterizing only its damage when possible.
+    ///
+    /// Damage-clipped tiles are bit-identical to a full-frame raster: the
+    /// tile renders the full-size scene with a negative rasterizer offset, so
+    /// every pixel sees the same strips and coverage. Read the result with
+    /// `bgra_frame`.
+    pub fn render_damage_bgra(
+        &mut self,
+        scene: &mut Scene,
+        width_px: u16,
+        height_px: u16,
+    ) -> DamageRender {
+        self.ensure_size(width_px, height_px);
+        self.begin_frame(scene);
+        let (w, h) = (u32::from(self.width), u32::from(self.height));
+        let tiles = if self.retained && !scene.damage().is_full() {
+            damage_tiles(scene, w, h)
+        } else {
+            None
+        };
+        let Some(tiles) = tiles else {
+            self.encode(scene, None);
+            self.ctx.render(&mut self.pixmap, &mut self.resources);
+            self.bgra.resize(self.pixmap.data_as_u8_slice().len(), 0);
+            swizzle_rgba_to_bgra(self.pixmap.data_as_u8_slice(), &mut self.bgra);
+            self.retained = true;
+            let all = PixelRect { x: 0, y: 0, w, h };
+            let cache = self.caches.this_frame();
+            return DamageRender {
+                full: true,
+                dirty: vec![all],
+                rasterized_px: all.area(),
+                layer_cache_hits: cache.hits,
+                layer_cache_misses: cache.misses,
+                exposed_strip_px: cache.exposed_strip_px,
+            };
+        };
+        let mut rasterized_px = 0;
+        for tile in &tiles {
+            self.render_tile(scene, *tile);
+            rasterized_px += tile.area();
+        }
+        let cache = self.caches.this_frame();
+        DamageRender {
+            full: false,
+            dirty: tiles,
+            rasterized_px,
+            layer_cache_hits: cache.hits,
+            layer_cache_misses: cache.misses,
+            exposed_strip_px: cache.exposed_strip_px,
+        }
+    }
+
+    /// The retained premultiplied BGRA8 frame `(width, height, pixels)`, if
+    /// `render_damage_bgra` produced one.
+    #[must_use]
+    pub fn bgra_frame(&self) -> Option<(u32, u32, &[u8])> {
+        self.retained.then_some((
+            u32::from(self.width),
+            u32::from(self.height),
+            self.bgra.as_slice(),
+        ))
+    }
+
+    fn render_tile(&mut self, scene: &mut Scene, tile: PixelRect) {
+        let scale = f64::from(scene.scale());
+        let cull = Rect::new(
+            f64::from(tile.x) / scale,
+            f64::from(tile.y) / scale,
+            f64::from(tile.x + tile.w) / scale,
+            f64::from(tile.y + tile.h) / scale,
+        );
+        self.encode(scene, Some(cull));
+        // Tile sizes are clamped to the frame, which fits in u16.
+        let (tw, th) = (tile.w as u16, tile.h as u16);
+        if self.tile.width() != tw || self.tile.height() != th {
+            self.tile = Pixmap::new(tw, th);
+        }
+        self.ctx.render_with(
+            &mut self.tile,
+            &mut self.resources,
+            RasterizerSettings {
+                offset: (-(tile.x as i32), -(tile.y as i32)),
+                ..RasterizerSettings::default()
+            },
+        );
+        let stride = usize::from(self.width) * 4;
+        let row_len = usize::from(tw) * 4;
+        let src = self.tile.data_as_u8_slice();
+        let dst = self.pixmap.data_as_u8_slice_mut();
+        for row in 0..usize::from(th) {
+            let from = row * row_len;
+            let to = (tile.y as usize + row) * stride + tile.x as usize * 4;
+            dst[to..to + row_len].copy_from_slice(&src[from..from + row_len]);
+            swizzle_rgba_to_bgra(&src[from..from + row_len], &mut self.bgra[to..to + row_len]);
+        }
+    }
+}
+
+/// Convert each damaged DIP rect to clamped, merged physical-pixel tiles.
+/// `None` asks for a full-frame raster (damage too large); an empty list
+/// means nothing changed.
+fn damage_tiles(scene: &Scene, width: u32, height: u32) -> Option<Vec<PixelRect>> {
+    let scale = f64::from(scene.scale());
+    let mut tiles: Vec<PixelRect> = Vec::new();
+    for rect in scene.damage().rects() {
+        let x0 = (rect.x0 * scale).floor().clamp(0.0, f64::from(width)) as u32;
+        let y0 = (rect.y0 * scale).floor().clamp(0.0, f64::from(height)) as u32;
+        let x1 = (rect.x1 * scale).ceil().clamp(0.0, f64::from(width)) as u32;
+        let y1 = (rect.y1 * scale).ceil().clamp(0.0, f64::from(height)) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let mut tile = PixelRect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        };
+        // Merge until disjoint, so no pixel is rasterized or uploaded twice.
+        while let Some(i) = tiles.iter().position(|t| t.touches(&tile)) {
+            tile = tile.union(&tiles.swap_remove(i));
+        }
+        tiles.push(tile);
+    }
+    let area: u64 = tiles.iter().map(PixelRect::area).sum();
+    let frame = u64::from(width) * u64::from(height);
+    (area as f64 <= frame as f64 * FULL_FRAME_DAMAGE_RATIO).then_some(tiles)
+}
+
+/// Rectangles to upload into a flip-model back buffer before presenting.
+///
+/// A two-buffer `FLIP_SEQUENTIAL` swap chain hands back the buffer presented
+/// two frames ago, so it must receive both this frame's and the previous
+/// frame's changes. `None` asks for a full upload: after creation or a
+/// resize (`needs_full`), on a full-frame render, or when the union would
+/// cover more than `FULL_FRAME_DAMAGE_RATIO` of the frame.
+#[must_use]
+pub fn flip_upload_rects(
+    current: &DamageRender,
+    previous: &[PixelRect],
+    needs_full: bool,
+    width: u32,
+    height: u32,
+) -> Option<Vec<PixelRect>> {
+    if needs_full || current.full {
+        return None;
+    }
+    let mut rects: Vec<PixelRect> = Vec::new();
+    for rect in current.dirty.iter().chain(previous) {
+        let mut rect = *rect;
+        while let Some(i) = rects.iter().position(|r| r.touches(&rect)) {
+            rect = rect.union(&rects.swap_remove(i));
+        }
+        rects.push(rect);
+    }
+    let area: u64 = rects.iter().map(PixelRect::area).sum();
+    let frame = u64::from(width) * u64::from(height);
+    (area as f64 <= frame as f64 * FULL_FRAME_DAMAGE_RATIO).then_some(rects)
+}
+
+fn swizzle_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
+    let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+    let (src_chunks, _) = src.as_chunks::<4>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+        *d = [s[2], s[1], s[0], s[3]];
     }
 }
 
@@ -140,37 +412,38 @@ fn paint_subtree(
     scene: &mut Scene,
     node_id: NodeId,
     parent_transform: Affine,
+    cull: Option<Rect>,
+    caches: &mut LayerCaches,
 ) {
-    let Some((opacity, scale, rect, radius, clip, kind, children)) =
+    let Some((opacity, local_affine, rect, radius, clip, kind, children, bounds)) =
         scene.nodes.get(&node_id).map(|n| {
             (
                 n.effective_opacity(),
-                n.effective_scale(),
+                n.local_affine(),
                 n.abs_rect,
                 n.effective_radius(),
                 n.paint_props.clip || n.kind == NodeKind::Scroll || n.kind == NodeKind::TextEdit,
                 n.kind,
                 n.children.clone(),
+                n.damage_bounds(),
             )
         })
     else {
         return;
     };
+    // `damage_bounds` covers everything the node itself paints; a clipping
+    // node also bounds its children.
+    let paints_into_cull = cull.is_none_or(|c| c.overlaps(bounds));
+    if !paints_into_cull && (clip || children.is_empty()) {
+        return;
+    }
 
     if opacity <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
 
-    let node_transform = if (scale - 1.0).abs() > f32::EPSILON {
-        let cx = (rect.x0 + rect.x1) * 0.5;
-        let cy = (rect.y0 + rect.y1) * 0.5;
-        parent_transform
-            * Affine::translate((cx, cy))
-            * Affine::scale(f64::from(scale))
-            * Affine::translate((-cx, -cy))
-    } else {
-        parent_transform
-    };
+    // `transform` then centre `scale`, both applied after layout.
+    let node_transform = parent_transform * local_affine;
 
     let pushed_opacity = opacity < 1.0;
     if pushed_opacity {
@@ -178,7 +451,9 @@ fn paint_subtree(
     }
 
     // Paint node's own background / shape / text / text-edit content.
-    paint_node_self(ctx, resources, scene, node_id, node_transform);
+    if paints_into_cull {
+        paint_node_self(ctx, resources, scene, node_id, node_transform);
+    }
 
     // Clip children if requested or scroll container.
     let pushed_clip = clip && !children.is_empty();
@@ -188,9 +463,11 @@ fn paint_subtree(
         ctx.push_clip_layer(&clip_path);
     }
 
-    if kind != NodeKind::Text && kind != NodeKind::TextEdit {
+    if kind == NodeKind::Canvas {
+        paint_canvas_layers(ctx, resources, scene, node_id, node_transform, cull, caches);
+    } else if kind != NodeKind::Text && kind != NodeKind::TextEdit {
         for cid in children {
-            paint_subtree(ctx, resources, scene, cid, node_transform);
+            paint_subtree(ctx, resources, scene, cid, node_transform, cull, caches);
         }
     }
 
@@ -200,6 +477,205 @@ fn paint_subtree(
     if pushed_opacity {
         ctx.pop_layer();
     }
+}
+
+/// Which marks a pass over a canvas's layers paints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerPass {
+    /// Every mark, the hovered one in its hover style.
+    Full,
+    /// Every mark in its own style (the cached raster).
+    Plain,
+    /// Only hovered marks with a hover style (over the cached raster).
+    HoverOnly,
+}
+
+/// Paint `layers` of a canvas, each inside its own opacity.
+fn paint_layer_list(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    layers: &[NodeId],
+    target: &LayerTarget<'_>,
+    pass: LayerPass,
+) {
+    for &layer in layers {
+        let Some(resolved) = scene.resolved_layer(layer) else {
+            continue;
+        };
+        let hovered = scene
+            .hovered_mark(layer)
+            .and_then(|id| resolved.index_of(id));
+        let Some(node) = scene.nodes.get(&layer) else {
+            continue;
+        };
+        let Some(props) = node.layer_props.as_deref() else {
+            continue;
+        };
+        let (hovered, only) = match pass {
+            LayerPass::Full => (hovered, None),
+            LayerPass::Plain => (None, None),
+            LayerPass::HoverOnly => {
+                let styled = props.hover_fill.is_some() || props.hover_stroke.is_some();
+                match hovered.filter(|_| styled) {
+                    Some(i) => (Some(i), Some(i)),
+                    None => continue,
+                }
+            }
+        };
+        let opacity = node.effective_opacity();
+        if opacity <= 0.0 {
+            continue;
+        }
+        if opacity < 1.0 {
+            ctx.push_opacity_layer(opacity);
+        }
+        let paint = LayerPaint {
+            props,
+            resolved: &resolved,
+            hovered,
+            only,
+            forced: scene.forced_colors().filter(|_| !props.hc_preserve_color),
+        };
+        paint_layer(ctx, resources, &paint, target);
+        if opacity < 1.0 {
+            ctx.pop_layer();
+        }
+    }
+}
+
+/// Combined content revision of a canvas's world layers: which layers, in
+/// which order, at which content revision and opacity, under which forced
+/// colours.
+fn world_content_rev(scene: &Scene, layers: &[NodeId]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    if let Some(f) = scene.forced_colors() {
+        for c in [f.window, f.text, f.highlight] {
+            c.to_rgba8().to_u32().hash(&mut h);
+        }
+    }
+    for id in layers {
+        id.hash(&mut h);
+        if let Some(n) = scene.nodes.get(id) {
+            n.content_rev.hash(&mut h);
+            n.effective_opacity().to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Paint the layers of canvas `canvas_id` clipped to its content box:
+/// world layers (through the canvas's raster cache when `canvas-cache` is
+/// `auto`), then screen layers above them, then the focused-mark ring.
+/// `transform` maps the canvas's layout space (DIPs) to device pixels.
+fn paint_canvas_layers(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    canvas_id: NodeId,
+    transform: Affine,
+    cull: Option<Rect>,
+    caches: &mut LayerCaches,
+) {
+    let dpi = f64::from(scene.scale());
+    let Some(canvas) = scene.nodes.get(&canvas_id) else {
+        return;
+    };
+    let content = canvas.content_rect();
+    let radius = canvas.effective_radius();
+    let canvas_transform = canvas.canvas_transform();
+    let use_cache = canvas.canvas_props.cache;
+    let live = canvas
+        .viewport_state()
+        .is_some_and(|v| v.gesture.is_moving());
+    let scale = canvas.live_viewport().scale;
+    // The part of the content box this pass can touch, in layout space.
+    let world_affine = canvas.world_affine();
+    let to_layout = (world_affine.determinant().abs() > 1e-12).then(|| world_affine.inverse());
+    let cull_dip = match (cull, to_layout) {
+        (Some(c), Some(inv)) => inv.transform_rect_bbox(c).intersect(content),
+        _ => content,
+    };
+    if cull_dip.width() <= 0.0 || cull_dip.height() <= 0.0 {
+        return;
+    }
+    let (world, screen): (Vec<NodeId>, Vec<NodeId>) =
+        canvas.children.iter().copied().partition(|id| {
+            scene
+                .nodes
+                .get(id)
+                .and_then(|n| n.layer_props.as_deref())
+                .is_none_or(|p| p.space == LayerSpace::World)
+        });
+    ctx.set_transform(transform);
+    ctx.push_clip_layer(&rounded_rect_path(content, radius));
+    let target = LayerTarget {
+        transform: &canvas_transform,
+        content,
+        canvas_to_device: transform,
+        cull_dip,
+        dpi,
+    };
+    let composite = if use_cache && !world.is_empty() {
+        let plan = CachePlan {
+            content_rev: world_content_rev(scene, &world),
+            scale,
+            dpi: scene.scale(),
+            live,
+            canvas_to_device: transform,
+            transform: canvas_transform,
+            content,
+        };
+        // The raster covers the whole visible content, not just this tile.
+        let mut raster =
+            |c: &mut RenderContext, r: &mut Resources, ct: &CanvasTransform, c2d: Affine| {
+                let full = LayerTarget {
+                    transform: ct,
+                    content,
+                    canvas_to_device: c2d,
+                    cull_dip: content,
+                    dpi,
+                };
+                paint_layer_list(c, r, scene, &world, &full, LayerPass::Plain);
+            };
+        caches.prepare(canvas_id, &plan, &mut raster)
+    } else {
+        caches.forget(canvas_id);
+        None
+    };
+    match composite {
+        Some(composite) => {
+            ctx.set_transform(composite.transform);
+            ctx.set_paint(composite.image);
+            ctx.fill_rect(&composite.rect);
+            paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::HoverOnly);
+        }
+        None => paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::Full),
+    }
+    paint_layer_list(ctx, resources, scene, &screen, &target, LayerPass::Full);
+    // The focused mark's 2-DIP outline: outer colour outside, inner inside.
+    let ring = scene
+        .focused_mark()
+        .filter(|&(layer, _)| {
+            scene
+                .nodes
+                .get(&layer)
+                .is_some_and(|l| l.parent == Some(canvas_id))
+        })
+        .and_then(|(layer, id)| scene.mark_dip_bounds(layer, id));
+    if let (Some(bounds), Some(canvas)) = (ring, scene.nodes.get(&canvas_id)) {
+        let (outer, inner) = canvas.canvas_props.focus_ring;
+        let local = to_layout.map_or(bounds, |inv| inv.transform_rect_bbox(bounds));
+        ctx.set_transform(transform);
+        ctx.set_stroke(Stroke::new(2.0));
+        ctx.set_paint(outer);
+        ctx.stroke_rect(&local.inflate(3.0, 3.0));
+        ctx.set_stroke(Stroke::new(1.0));
+        ctx.set_paint(inner);
+        ctx.stroke_rect(&local.inflate(1.5, 1.5));
+    }
+    ctx.pop_layer();
 }
 
 fn paint_node_self(
@@ -212,16 +688,19 @@ fn paint_node_self(
     let Some(kind) = scene.nodes.get(&node_id).map(|n| n.kind) else {
         return;
     };
+    let dpi = f64::from(scene.scale());
 
     match kind {
-        NodeKind::Box | NodeKind::Scroll => {
+        // Layers are painted by their canvas, inside its clip.
+        NodeKind::Layer => {}
+        NodeKind::Box | NodeKind::Scroll | NodeKind::Canvas => {
             if let Some(node) = scene.nodes.get(&node_id) {
                 paint_box_chrome(ctx, node, transform);
             }
         }
         NodeKind::Shape => {
             if let Some(node) = scene.nodes.get(&node_id) {
-                paint_shape(ctx, node, transform);
+                paint_shape(ctx, node, transform, dpi);
             }
         }
         NodeKind::Text => {
@@ -260,7 +739,7 @@ fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine
         paint_shadow(ctx, rect, radius, *layer, transform);
     }
 
-    if let Some(fill) = node.effective_fill() {
+    if let Some(fill) = fill_paint(node, rect) {
         ctx.set_transform(transform);
         ctx.set_paint(fill);
         if radius <= 0.0 {
@@ -330,9 +809,18 @@ fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine
     }
 }
 
-fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
+/// The node's fill over `bounds`: its gradient, else its (transitioning)
+/// colour.
+fn fill_paint(node: &SceneNode, bounds: Rect) -> Option<PaintType> {
+    if let Some(gradient) = node.paint_props.fill_gradient.as_ref() {
+        return Some(gradient.to_gradient(bounds, 1.0).into());
+    }
+    node.effective_fill().map(PaintType::from)
+}
+
+fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine, dpi: f64) {
     let rect = node.abs_rect;
-    let fill = node.effective_fill();
+    let fill = fill_paint(node, rect);
     let stroke_color = node.shape_props.stroke_color;
     let stroke_width = node.shape_props.stroke_width;
 
@@ -388,22 +876,39 @@ fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {
             }
         }
         ShapeKind::Path => {
-            if node.shape_props.path.is_empty() {
-                return;
-            }
-            if let Ok(path) = BezPath::from_svg(&node.shape_props.path) {
+            if let Some(path) = node.shape_path.as_ref() {
+                let props = &node.shape_props;
                 let path_transform = transform * Affine::translate((rect.x0, rect.y0));
                 ctx.set_transform(path_transform);
+                // The path is drawn relative to the node origin, so its
+                // gradient spans the border box moved to the origin.
+                let fill = fill_paint(node, Rect::from_origin_size(Point::ZERO, rect.size()));
                 if let Some(c) = fill {
                     ctx.set_paint(c);
-                    ctx.fill_path(&path);
+                    if props.fill_rule == FillRule::EvenOdd {
+                        ctx.set_fill_rule(Fill::EvenOdd);
+                    }
+                    ctx.fill_path(path);
+                    ctx.set_fill_rule(Fill::NonZero);
                 }
                 if let Some(sc) = stroke_color
                     && stroke_width > 0.0
                 {
                     ctx.set_paint(sc);
-                    ctx.set_stroke(Stroke::new(f64::from(stroke_width)));
-                    ctx.stroke_path(&path);
+                    match props.stroke_scaling {
+                        StrokeScaling::World => {
+                            ctx.set_stroke(props.stroke_style(f64::from(stroke_width)));
+                            ctx.stroke_path(path);
+                        }
+                        StrokeScaling::Screen => {
+                            // Stroke the device-space outline so the width
+                            // stays `stroke_width` DIPs under any transform.
+                            let device_path = path_transform * path.clone();
+                            ctx.set_transform(Affine::IDENTITY);
+                            ctx.set_stroke(props.stroke_style(f64::from(stroke_width) * dpi));
+                            ctx.stroke_path(&device_path);
+                        }
+                    }
                 }
             }
         }
@@ -656,14 +1161,36 @@ fn draw_text_layout(
     origin: Point,
     hint: bool,
 ) {
-    let base_transform = parent_transform * Affine::translate((origin.x, origin.y));
+    let transform = parent_transform * Affine::translate((origin.x, origin.y));
+    draw_glyph_runs(ctx, resources, layout, transform, hint, None);
+}
+
+/// Draw `layout` with its top-left at `transform`'s origin in `paint`
+/// instead of its brush colours (canvas labels).
+pub(crate) fn draw_layout_with_paint(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    layout: &Layout<ColorBrush>,
+    transform: Affine,
+    paint: &PaintType,
+) {
+    draw_glyph_runs(ctx, resources, layout, transform, true, Some(paint));
+}
+
+fn draw_glyph_runs(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    layout: &Layout<ColorBrush>,
+    base_transform: Affine,
+    hint: bool,
+    paint: Option<&PaintType>,
+) {
     for line in layout.lines() {
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
             let run = glyph_run.run();
-            let color: Color = glyph_run.style().brush.0;
             let coords: Vec<i16> = run
                 .normalized_coords()
                 .iter()
@@ -671,7 +1198,10 @@ fn draw_text_layout(
                 .collect();
 
             ctx.set_transform(base_transform);
-            ctx.set_paint(color);
+            match paint {
+                Some(p) => ctx.set_paint(p.clone()),
+                None => ctx.set_paint(glyph_run.style().brush.0),
+            }
 
             let mut builder = ctx
                 .glyph_run(resources, run.font())

@@ -15,6 +15,8 @@ mod accessibility;
 mod asset_catalog;
 #[cfg(any(test, windows))]
 mod backdrop;
+#[cfg(windows)]
+mod buffer_bridge;
 #[cfg(any(test, windows))]
 mod capture;
 #[cfg(any(test, windows))]

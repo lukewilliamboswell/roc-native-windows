@@ -151,13 +151,13 @@ up to 87 are used by core services.
 
 == Service kinds
 
-The `U16` kind of a service request. Kinds 1–23, 40–63, and 120 are used
-by core services.
+The `U16` kind of a service request. Kinds 1–23, 40–63, 120 (`bind_raster`)
+and 121 (`bind_buffer`) are used by core services.
 
 [cols="2,2",options="header"]
 |===
 | Subsystem | Range
-| Core | 1–23, 40–63, 120
+| Core | 1–23, 40–63, 120–121
 | Feature registration | 124–127
 | Workers and waits | 128–143
 | Host-owned handles | 144–151
@@ -166,7 +166,7 @@ by core services.
 | Streaming tasks | 184–191
 | Spec simulation | 192–199
 | Build-time values | 200–207
-| Unassigned | 24–39, 64–119, 121–123, 208 and above
+| Unassigned | 24–39, 64–119, 122–123, 208 and above
 |===
 
 == Loopback ports

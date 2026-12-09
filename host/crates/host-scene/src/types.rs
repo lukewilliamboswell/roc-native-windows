@@ -1,6 +1,6 @@
 //! Core value types, wire enums, events, and damage tracking for `host-scene`.
 
-use kurbo::Rect;
+use kurbo::{Affine, Rect};
 use peniko::Color;
 
 /// Stable node identifier within a `Scene`.
@@ -38,6 +38,10 @@ pub enum NodeKind {
     Scroll,
     /// `prim-text-edit`
     TextEdit,
+    /// `prim-canvas`: a world coordinate space drawn by its layers.
+    Canvas,
+    /// `prim-layer`: columnar marks inside a `prim-canvas`.
+    Layer,
 }
 
 impl NodeKind {
@@ -50,6 +54,8 @@ impl NodeKind {
             "prim-shape" => Some(Self::Shape),
             "prim-scroll" => Some(Self::Scroll),
             "prim-text-edit" => Some(Self::TextEdit),
+            "prim-canvas" => Some(Self::Canvas),
+            "prim-layer" => Some(Self::Layer),
             _ => None,
         }
     }
@@ -63,6 +69,8 @@ impl NodeKind {
             Self::Shape => "prim-shape",
             Self::Scroll => "prim-scroll",
             Self::TextEdit => "prim-text-edit",
+            Self::Canvas => "prim-canvas",
+            Self::Layer => "prim-layer",
         }
     }
 }
@@ -75,6 +83,53 @@ pub enum PointerButton {
     Primary,
     Secondary,
     Middle,
+}
+
+/// Device that produced a pointer event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerKind {
+    #[default]
+    Mouse,
+    Pen,
+    Touch,
+}
+
+impl PointerKind {
+    /// Wire word (`mouse`, `pen`, `touch`).
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Mouse => "mouse",
+            Self::Pen => "pen",
+            Self::Touch => "touch",
+        }
+    }
+}
+
+/// What happened to a canvas mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MarkEventKind {
+    Enter,
+    Leave,
+    Press,
+    Click,
+    Context,
+    Focus,
+}
+
+impl MarkEventKind {
+    /// Wire event name (`mark-enter`, ...).
+    #[must_use]
+    pub const fn event_name(self) -> &'static str {
+        match self {
+            Self::Enter => "mark-enter",
+            Self::Leave => "mark-leave",
+            Self::Press => "mark-press",
+            Self::Click => "mark-click",
+            Self::Context => "mark-context",
+            Self::Focus => "mark-focus",
+        }
+    }
 }
 
 /// Keyboard modifier state.
@@ -162,6 +217,57 @@ pub enum ShapeKind {
     Circle,
 }
 
+/// Stroke corner join (`stroke-join`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrokeJoin {
+    Miter,
+    #[default]
+    Round,
+    Bevel,
+}
+
+/// Stroke end cap (`stroke-cap`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrokeCap {
+    Butt,
+    #[default]
+    Round,
+    Square,
+}
+
+/// Fill rule for paths (`fill-rule`), shared by painting and picking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FillRule {
+    #[default]
+    NonZero,
+    EvenOdd,
+}
+
+/// Whether stroke width follows the node's transforms (`world`) or stays a
+/// constant DIP width on screen (`screen`) (`stroke-scaling`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrokeScaling {
+    #[default]
+    World,
+    Screen,
+}
+
+/// Pointer hit policy (`pick`, SVG `pointer-events` semantics).
+///
+/// `Auto` hits the painted geometry of `prim-shape` paths and the layout box
+/// of everything else. `None` makes the node itself transparent to the
+/// pointer while its children still receive hits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PickMode {
+    #[default]
+    Auto,
+    None,
+    Fill,
+    Stroke,
+    Bounds,
+    VisiblePainted,
+}
+
 /// One normalized bar entry parsed from `shape-bars` (`x,y,w,h,r,#RRGGBBAA`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShapeBar {
@@ -188,6 +294,82 @@ pub enum InputMode {
     #[default]
     Plain,
     Password,
+}
+
+/// Decomposed 2D node transform (`transform` wire attr): translate, rotate
+/// and scale about an origin given as fractions of the node's layout box.
+///
+/// Applied after layout (Taffy never sees it), like CSS `transform`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform2D {
+    pub tx: f32,
+    pub ty: f32,
+    pub rotate_rad: f32,
+    pub sx: f32,
+    pub sy: f32,
+    pub origin_x_frac: f32,
+    pub origin_y_frac: f32,
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Transform2D {
+    /// The identity transform with a centred origin.
+    pub const IDENTITY: Self = Self {
+        tx: 0.0,
+        ty: 0.0,
+        rotate_rad: 0.0,
+        sx: 1.0,
+        sy: 1.0,
+        origin_x_frac: 0.5,
+        origin_y_frac: 0.5,
+    };
+
+    /// True when the transform moves no point (the origin is irrelevant).
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        self.tx == 0.0
+            && self.ty == 0.0
+            && self.rotate_rad == 0.0
+            && self.sx == 1.0
+            && self.sy == 1.0
+    }
+
+    /// The affine mapping of this transform for a node laid out at `rect`:
+    /// `T(origin) * T(tx, ty) * R(rotate) * S(sx, sy) * T(-origin)`.
+    #[must_use]
+    pub fn to_affine(&self, rect: Rect) -> Affine {
+        if self.is_identity() {
+            return Affine::IDENTITY;
+        }
+        let ox = rect.x0 + rect.width() * f64::from(self.origin_x_frac);
+        let oy = rect.y0 + rect.height() * f64::from(self.origin_y_frac);
+        Affine::translate((ox, oy))
+            * Affine::translate((f64::from(self.tx), f64::from(self.ty)))
+            * Affine::rotate(f64::from(self.rotate_rad))
+            * Affine::scale_non_uniform(f64::from(self.sx), f64::from(self.sy))
+            * Affine::translate((-ox, -oy))
+    }
+
+    /// Interpolate each decomposed component linearly (the origin snaps to
+    /// `other`).
+    #[must_use]
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            tx: mix(self.tx, other.tx),
+            ty: mix(self.ty, other.ty),
+            rotate_rad: mix(self.rotate_rad, other.rotate_rad),
+            sx: mix(self.sx, other.sx),
+            sy: mix(self.sy, other.sy),
+            origin_x_frac: other.origin_x_frac,
+            origin_y_frac: other.origin_y_frac,
+        }
+    }
 }
 
 /// Four-sided edge widths in DIPs (`top, right, bottom, left`).
@@ -350,6 +532,15 @@ pub enum A11yRole {
     ListBox,
     ListBoxOption,
     Toolbar,
+    /// WAI-ARIA `graphics-document`: an interactive canvas.
+    GraphicsDocument,
+    /// WAI-ARIA `graphics-object`: a labelled group inside a graphic.
+    GraphicsObject,
+    /// WAI-ARIA `graphics-symbol`: one meaningful mark.
+    GraphicsSymbol,
+    Figure,
+    List,
+    ListItem,
     Generic,
 }
 
@@ -424,6 +615,12 @@ pub struct A11yProps {
     pub modal: bool,
     /// Column-header sort direction (`a11y-sort`).
     pub sort: Option<A11ySort>,
+    /// Decorative: the node and its subtree are omitted from the
+    /// accessibility tree (`a11y-hidden`).
+    pub hidden: bool,
+    /// Localized role name announced instead of the default
+    /// (`a11y-role-description`).
+    pub role_description: Option<String>,
 }
 
 /// Events emitted by `Scene` back to the host / Roc application.
@@ -472,6 +669,11 @@ pub enum SceneEvent {
         key: Key,
         mods: Modifiers,
     },
+    KeyUp {
+        node: NodeId,
+        key: Key,
+        mods: Modifiers,
+    },
     TextInput {
         node: NodeId,
         text: String,
@@ -488,6 +690,34 @@ pub enum SceneEvent {
     A11yAction {
         node: NodeId,
         payload: String,
+    },
+    /// A pointer interaction with a mark of one of the canvas's layers.
+    Mark {
+        /// The `prim-canvas`.
+        node: NodeId,
+        kind: MarkEventKind,
+        layer_key: String,
+        mark_id: u32,
+        world_x: f64,
+        world_y: f64,
+        x_dip: f32,
+        y_dip: f32,
+        button: PointerButton,
+        mods: Modifiers,
+        pointer: PointerKind,
+    },
+    /// A layer column was refused (`buffer-error`, payload `<slot>:<word>`).
+    BufferError {
+        /// The `prim-layer`.
+        node: NodeId,
+        slot: u16,
+        code: crate::buffer::BufferErrorCode,
+    },
+    /// The live viewport of a `prim-canvas` moved (`viewport-change`,
+    /// payload `<phase>,<tx>,<ty>,<scale>,<source>,<momentum>`).
+    ViewportChange {
+        node: NodeId,
+        change: crate::viewport::ViewportChange,
     },
 }
 

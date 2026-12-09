@@ -4,9 +4,10 @@ use accesskit::{
     Action, ActionData, ActionRequest, Live, Role, SortDirection, TextSelection, Toggled, TreeId,
 };
 use host_a11y::{
-    A11yTree, ParleyAccessBridge, SceneAction, WINDOW_NODE_ID, a11y_to_scene_id, scene_to_a11y_id,
+    A11yTree, ParleyAccessBridge, SceneAction, WINDOW_NODE_ID, a11y_to_mark_id, a11y_to_scene_id,
+    mark_node_id, scene_to_a11y_id,
 };
-use host_scene::{ColorBrush, NodeId, NodeKind, Scene, SceneEvent};
+use host_scene::{ColorBrush, Key, Modifiers, NodeId, NodeKind, Scene, SceneEvent};
 use parley::{FontContext, LayoutContext, PlainEditor};
 use proptest::prelude::*;
 
@@ -943,5 +944,378 @@ fn tab_combo_listbox_and_toolbar_roles_and_selected_state() {
     assert_eq!(
         tree.emitted_node(scene_to_a11y_id(toolbar)).unwrap().role(),
         Role::Toolbar
+    );
+}
+
+#[test]
+fn bounds_are_absolute_and_transforms_reach_accesskit() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "400"), ("layout-h", "200")]);
+    scene.set_attr(root, "layout-pad", "10");
+    let inner = add_node(&mut scene, 2, &[("layout-pad", "5")]);
+    let leaf = add_node(&mut scene, 3, &[("layout-w", "10"), ("layout-h", "10")]);
+    scene.set_children(root, &[inner]);
+    scene.set_children(inner, &[leaf]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 200.0, 1.5);
+    let mut tree = A11yTree::new();
+    let _initial = tree.build_initial_update(&mut scene, "Test Window");
+
+    // DIPs scale to physical pixels at the window root only.
+    let window = tree.emitted_node(WINDOW_NODE_ID).expect("window");
+    assert_eq!(window.transform().map(|t| t.as_coeffs()[0]), Some(1.5));
+    // Nested nodes report rects relative to the window, not their parent.
+    let leaf_bounds = ak_node(&tree, leaf).bounds().expect("bounds");
+    assert_eq!((leaf_bounds.x0, leaf_bounds.y0), (15.0, 15.0));
+    assert!(ak_node(&tree, leaf).transform().is_none());
+
+    scene.set_attr(inner, "transform", "translate(30,0)");
+    let diff = tree
+        .diff(&mut scene, "Test Window")
+        .expect("transform diff");
+    let inner_node = diff
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == scene_to_a11y_id(inner))
+        .map(|(_, node)| node)
+        .expect("inner re-emitted");
+    let coeffs = inner_node.transform().expect("transform").as_coeffs();
+    assert_eq!(coeffs[4], 30.0);
+    assert_eq!(coeffs[5], 0.0);
+}
+
+#[test]
+fn hidden_subtrees_are_omitted_and_graphics_roles_map() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "200"), ("layout-h", "100")]);
+    let chart = add_node(
+        &mut scene,
+        2,
+        &[
+            ("a11y-role", "graphics-document"),
+            ("a11y-name", "Sales"),
+            ("a11y-role-description", "chart"),
+        ],
+    );
+    let series = add_node(&mut scene, 3, &[("a11y-role", "graphics-object")]);
+    let point = add_node(&mut scene, 4, &[("a11y-role", "graphics-symbol")]);
+    let decoration = add_node(
+        &mut scene,
+        5,
+        &[("a11y-hidden", "true"), ("a11y-id", "deco")],
+    );
+    let inner = add_node(&mut scene, 6, &[("focusable", "true")]);
+    let figure = add_node(&mut scene, 7, &[("a11y-role", "figure")]);
+    let list = add_node(&mut scene, 8, &[("a11y-role", "list")]);
+    let item = add_node(&mut scene, 9, &[("a11y-role", "list-item")]);
+    scene.set_children(series, &[point]);
+    scene.set_children(chart, &[series]);
+    scene.set_children(decoration, &[inner]);
+    scene.set_children(list, &[item]);
+    scene.set_children(root, &[chart, decoration, figure, list]);
+    scene.set_root(Some(root));
+    scene.layout(200.0, 100.0, 1.0);
+    let mut tree = A11yTree::new();
+    let _initial = tree.build_initial_update(&mut scene, "Test Window");
+
+    assert_eq!(ak_node(&tree, chart).role(), Role::GraphicsDocument);
+    assert_eq!(ak_node(&tree, chart).role_description(), Some("chart"));
+    assert_eq!(ak_node(&tree, series).role(), Role::GraphicsObject);
+    assert_eq!(ak_node(&tree, point).role(), Role::GraphicsSymbol);
+    assert_eq!(ak_node(&tree, figure).role(), Role::Figure);
+    assert_eq!(ak_node(&tree, list).role(), Role::List);
+    assert_eq!(ak_node(&tree, item).role(), Role::ListItem);
+    assert!(tree.emitted_node(scene_to_a11y_id(decoration)).is_none());
+    assert!(tree.emitted_node(scene_to_a11y_id(inner)).is_none());
+    assert!(
+        !ak_node(&tree, root)
+            .children()
+            .contains(&scene_to_a11y_id(decoration))
+    );
+
+    // Focus inside a hidden subtree falls back to the window.
+    assert!(scene.set_focus(Some(inner)));
+    let diff = tree.diff(&mut scene, "Test Window");
+    assert!(diff.is_none_or(|d| d.focus == WINDOW_NODE_ID));
+
+    // Un-hiding exposes the subtree again.
+    scene.set_attr(decoration, "a11y-hidden", "false");
+    let diff = tree.diff(&mut scene, "Test Window").expect("subtree shown");
+    assert!(
+        diff.nodes
+            .iter()
+            .any(|(id, _)| *id == scene_to_a11y_id(inner))
+    );
+}
+
+#[test]
+fn canvases_are_images_or_graphics_documents_and_only_labelled_layers_show() {
+    let mut scene = Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+    scene.set_attr(root, "layout-w", "300");
+    scene.set_attr(root, "layout-h", "100");
+    scene.set_attr(root, "layout-dir", "row");
+    let picture = NodeId(2);
+    let chart = NodeId(3);
+    for (id, name) in [(picture, "Logo"), (chart, "Sales")] {
+        scene.create_node(id, NodeKind::Canvas);
+        scene.set_attr(id, "layout-w", "100");
+        scene.set_attr(id, "layout-h", "100");
+        scene.set_attr(id, "a11y-name", name);
+    }
+    scene.set_attr(chart, "focusable", "true");
+    let unlabelled = NodeId(4);
+    let series = NodeId(5);
+    for id in [unlabelled, series] {
+        scene.create_node(id, NodeKind::Layer);
+        scene.set_attr(id, "layer-kind", "rects");
+    }
+    scene.set_attr(series, "a11y-name", "Revenue");
+    scene.set_children(chart, &[unlabelled, series]);
+    scene.set_children(root, &[picture, chart]);
+    scene.set_root(Some(root));
+    scene.layout(300.0, 100.0, 1.0);
+    let mut tree = A11yTree::new();
+    let _initial = tree.build_initial_update(&mut scene, "Test Window");
+
+    assert_eq!(ak_node(&tree, picture).role(), Role::Image);
+    assert_eq!(ak_node(&tree, chart).role(), Role::GraphicsDocument);
+    assert_eq!(ak_node(&tree, series).role(), Role::GraphicsObject);
+    assert_eq!(ak_node(&tree, series).role_description(), Some("layer"));
+    assert!(tree.emitted_node(scene_to_a11y_id(unlabelled)).is_none());
+    assert_eq!(
+        ak_node(&tree, chart).children(),
+        [scene_to_a11y_id(series)],
+        "unlabelled layers are not exposed"
+    );
+}
+
+/// A focusable 300x100 chart (world 0..3 x 0..1) with a labelled layer of
+/// three bars.
+fn bar_chart(threshold: Option<&str>) -> (Scene, NodeId, NodeId) {
+    let mut scene = Scene::new();
+    let chart = NodeId(1);
+    let bars = NodeId(2);
+    scene.create_node(chart, NodeKind::Canvas);
+    for (k, v) in [
+        ("layout-w", "300"),
+        ("layout-h", "100"),
+        ("canvas-world", "0,0,3,1"),
+        ("canvas-fit", "fill"),
+        ("focusable", "true"),
+        ("a11y-name", "Sales"),
+    ] {
+        scene.set_attr(chart, k, v);
+    }
+    if let Some(t) = threshold {
+        scene.set_attr(chart, "canvas-a11y-threshold", t);
+    }
+    scene.create_node(bars, NodeKind::Layer);
+    for (k, v) in [
+        ("layer-key", "q"),
+        ("layer-kind", "rects"),
+        ("layer-x", "0,1,2"),
+        ("layer-y", "0"),
+        ("layer-w", "1"),
+        ("layer-h", "1"),
+        ("layer-ids", "10,11,12"),
+        ("layer-fill", "#FF0000FF"),
+        ("layer-a11y-labels", "Q1\nQ2\nQ3"),
+        ("a11y-name", "Revenue"),
+    ] {
+        scene.set_attr(bars, k, v);
+    }
+    scene.set_children(chart, &[bars]);
+    scene.set_root(Some(chart));
+    scene.layout(300.0, 100.0, 1.0);
+    (scene, chart, bars)
+}
+
+#[test]
+fn labelled_marks_are_graphics_symbols_with_bounds_and_set_positions() {
+    let (mut scene, _, bars) = bar_chart(None);
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Test Window");
+    assert_eq!(
+        ak_node(&tree, bars).children(),
+        [
+            mark_node_id(bars, 10),
+            mark_node_id(bars, 11),
+            mark_node_id(bars, 12)
+        ]
+    );
+    let q2 = tree.emitted_node(mark_node_id(bars, 11)).unwrap();
+    assert_eq!(q2.role(), Role::GraphicsSymbol);
+    assert_eq!(q2.label(), Some("Q2"));
+    assert_eq!(q2.position_in_set(), Some(2));
+    assert_eq!(q2.size_of_set(), Some(3));
+    let b = q2.bounds().unwrap();
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (100.0, 0.0, 200.0, 100.0));
+    assert_eq!(a11y_to_mark_id(mark_node_id(bars, 11)), Some((bars, 11)));
+    assert_eq!(a11y_to_scene_id(mark_node_id(bars, 11)), None);
+}
+
+/// `RGEO` v1 bytes of a unit square centred on the origin.
+fn unit_square_rgeo() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(b"RGEO");
+    out.extend([1, 0, 1, 0]);
+    for v in [1.0f64, 1.0, 0.0, 0.0] {
+        out.extend(v.to_le_bytes());
+    }
+    for v in [1u32, 5, 4, 0, 0] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(0.0f32.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    for v in [0u32, 0, 5, 0] {
+        out.extend(v.to_le_bytes());
+    }
+    for v in [-0.5f32, -0.5, 0.5, 0.5] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend([0, 1, 1, 1, 4]);
+    for (x, y) in [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        out.extend(x.to_le_bytes());
+        out.extend(y.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn symbols_and_labels_marks_expose_their_drawn_bounds() {
+    let mut scene = Scene::new();
+    let chart = NodeId(1);
+    let dots = NodeId(2);
+    let names = NodeId(3);
+    scene.create_node(chart, NodeKind::Canvas);
+    for (k, v) in [
+        ("layout-w", "200"),
+        ("layout-h", "100"),
+        ("canvas-world", "0,0,2,1"),
+        ("canvas-fit", "fill"),
+        ("canvas-viewport", "0,0,2"),
+        ("a11y-name", "Map"),
+    ] {
+        scene.set_attr(chart, k, v);
+    }
+    scene.create_node(dots, NodeKind::Layer);
+    for (k, v) in [
+        ("layer-kind", "symbols"),
+        ("layer-x", "0.25,0.5"),
+        ("layer-y", "0.25"),
+        ("layer-size", "10,6"),
+        ("layer-fill", "#FF0000FF"),
+        ("layer-a11y-labels", "Depot\nYard"),
+        ("a11y-name", "Sites"),
+    ] {
+        scene.set_attr(dots, k, v);
+    }
+    let square = host_scene::prepare_layer_buffer(0, &unit_square_rgeo()).unwrap();
+    scene
+        .attach_buffer(dots, 0, Some(std::sync::Arc::new(square)))
+        .unwrap();
+    scene.create_node(names, NodeKind::Layer);
+    for (k, v) in [
+        ("layer-kind", "labels"),
+        ("layer-x", "0.25"),
+        ("layer-y", "0.375"),
+        ("layer-text", "Ab"),
+        ("layer-font-size", "10"),
+        ("a11y-name", "Names"),
+    ] {
+        scene.set_attr(names, k, v);
+    }
+    scene.set_children(chart, &[dots, names]);
+    scene.set_root(Some(chart));
+    scene.layout(200.0, 100.0, 1.0);
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Test Window");
+
+    // Zoomed 2x: world (0.25, 0.25) is DIP (50, 50); symbols stay 10 DIPs.
+    let depot = tree.emitted_node(mark_node_id(dots, 0)).unwrap();
+    assert_eq!(depot.role(), Role::GraphicsSymbol);
+    assert_eq!(depot.label(), Some("Depot"));
+    let b = depot.bounds().unwrap();
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (45.0, 45.0, 55.0, 55.0));
+    let yard = tree
+        .emitted_node(mark_node_id(dots, 1))
+        .unwrap()
+        .bounds()
+        .unwrap();
+    assert_eq!(
+        (yard.x0, yard.y0, yard.x1, yard.y1),
+        (97.0, 47.0, 103.0, 53.0)
+    );
+
+    // A label's text is its accessible label; its box centres on its point
+    // (no fonts here, so the size is the 0.55 em / 1.25 em estimate).
+    let ab = tree.emitted_node(mark_node_id(names, 0)).unwrap();
+    assert_eq!(ab.label(), Some("Ab"));
+    let b = ab.bounds().unwrap();
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (44.5, 68.75, 55.5, 81.25));
+}
+
+#[test]
+fn mark_actions_focus_and_click_through_the_scene_and_report_mark_payloads() {
+    let (mut scene, chart, bars) = bar_chart(None);
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Test Window");
+    let request = |action| ActionRequest {
+        action,
+        target_tree: TreeId::ROOT,
+        target_node: mark_node_id(bars, 12),
+        data: None,
+    };
+    let focus = tree.translate_action(&request(Action::Focus)).unwrap();
+    assert_eq!(
+        focus,
+        SceneAction::MarkFocus {
+            layer: bars,
+            mark_id: 12
+        }
+    );
+    tree.apply_action(&mut scene, &focus);
+    assert_eq!(scene.focused_mark(), Some((bars, 12)));
+    let update = tree.diff(&mut scene, "Test Window").unwrap();
+    assert_eq!(
+        update.focus,
+        mark_node_id(bars, 12),
+        "UIA focus is on the mark"
+    );
+    let click = tree.translate_action(&request(Action::Click)).unwrap();
+    tree.apply_action(&mut scene, &click);
+    let payloads: Vec<String> = scene
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            SceneEvent::A11yAction { node, payload } if node == chart => Some(payload),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(payloads, ["mark:q:12:focus", "mark:q:12:click"]);
+}
+
+#[test]
+fn large_layers_expose_a_window_around_the_focused_mark() {
+    let (mut scene, chart, bars) = bar_chart(Some("2"));
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Test Window");
+    assert_eq!(
+        ak_node(&tree, bars).children(),
+        [mark_node_id(bars, 10), mark_node_id(bars, 11)]
+    );
+    assert_eq!(
+        ak_node(&tree, bars).description(),
+        Some("3 items; use arrow keys or companion data table")
+    );
+    scene.set_focus(Some(chart));
+    scene.key_down(Key::End, Modifiers::default());
+    let _ = tree.diff(&mut scene, "Test Window");
+    assert_eq!(
+        ak_node(&tree, bars).children(),
+        [mark_node_id(bars, 11), mark_node_id(bars, 12)]
     );
 }

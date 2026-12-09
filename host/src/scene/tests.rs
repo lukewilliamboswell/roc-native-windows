@@ -1659,3 +1659,378 @@ fn scene_host_delivers_expand_and_collapse_a11y_actions_on_wire() {
         ]
     );
 }
+
+#[test]
+fn compositor_rasterizes_only_damaged_pixels_after_the_first_frame() {
+    use crate::work::{self, Op};
+    let mut scene = host_scene::Scene::new();
+    let root = NodeId(1);
+    scene.create_node(root, NodeKind::Box);
+    scene.set_attr(root, "layout-w", "100%");
+    scene.set_attr(root, "layout-h", "100%");
+    scene.set_attr(root, "layout-dir", "stack");
+    let dot = NodeId(2);
+    scene.create_node(dot, NodeKind::Box);
+    scene.set_attr(dot, "layout-pos", "absolute");
+    scene.set_attr(dot, "layout-inset", "10,,,10");
+    scene.set_attr(dot, "layout-w", "16");
+    scene.set_attr(dot, "layout-h", "16");
+    scene.set_attr(dot, "fill", "#FF0000FF");
+    scene.set_children(root, &[dot]);
+    scene.set_root(Some(root));
+
+    let mut comp = Compositor::new(false);
+    let (w, h) = (400, 300);
+    let ((), first) = work::measure(|| {
+        comp.present(null_mut(), &mut scene, w, h, 1.0)
+            .expect("present");
+    });
+    assert_eq!(first.get(Op::SceneRaster), u64::from(w * h), "{first}");
+
+    scene.set_attr(dot, "fill", "#00FF00FF");
+    let ((), partial) = work::measure(|| {
+        comp.present(null_mut(), &mut scene, w, h, 1.0)
+            .expect("present");
+    });
+    let raster = partial.get(Op::SceneRaster);
+    assert!(raster > 0 && raster <= 24 * 24, "{partial}");
+    assert!(!scene.damage().is_dirty());
+}
+
+#[test]
+fn double_clicks_and_key_releases_reach_the_scene() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_F5, VK_OEM_PLUS};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
+
+    let mut host = SceneHost::new(null_mut(), false, "Input");
+    let button = NodeId(2);
+    {
+        let s = host.scene_mut();
+        let root = NodeId(1);
+        s.create_node(root, NodeKind::Box);
+        s.set_attr(root, "layout-w", "200");
+        s.set_attr(root, "layout-h", "100");
+        s.create_node(button, NodeKind::Box);
+        s.set_attr(button, "layout-w", "120");
+        s.set_attr(button, "layout-h", "36");
+        s.set_attr(button, "focusable", "true");
+        s.set_children(root, &[button]);
+        s.set_root(Some(root));
+        s.layout(200.0, 100.0, 1.0);
+    }
+    let at = (10 | (10 << 16)) as LPARAM;
+    host.handle_message(WM_LBUTTONDOWN, 1, at);
+    host.handle_message(WM_LBUTTONUP, 0, at);
+    // The second press of a double click arrives as `WM_LBUTTONDBLCLK`.
+    host.handle_message(WM_LBUTTONDBLCLK, 1, at);
+    host.handle_message(WM_LBUTTONUP, 0, at);
+    let clicks = host
+        .drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "click")
+        .count();
+    assert_eq!(clicks, 2);
+
+    assert_eq!(host.scene().focused(), Some(button));
+    let (handled, _) = host.handle_message(WM_KEYUP, usize::from(VK_F5), 0);
+    assert!(handled);
+    host.handle_message(WM_KEYUP, usize::from(VK_OEM_PLUS), 0);
+    let ups: Vec<String> = host
+        .drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "key-up")
+        // Modifiers come from the live keyboard state; check the key only.
+        .filter_map(|e| e.payload.split_once('|').map(|(key, _)| key.to_owned()))
+        .collect();
+    assert_eq!(ups, ["F5", "+"]);
+}
+
+/// A pannable 200x100 canvas with a labelled layer holding mark 4.
+fn canvas_host() -> (SceneHost, NodeId) {
+    let mut host = SceneHost::new(null_mut(), false, "Canvas");
+    let canvas = NodeId(1);
+    let bars = NodeId(2);
+    let s = host.scene_mut();
+    s.create_node(canvas, NodeKind::Canvas);
+    for (k, v) in [
+        ("layout-w", "200"),
+        ("layout-h", "100"),
+        ("canvas-world", "0,0,200,100"),
+        ("canvas-interaction", "pan"),
+    ] {
+        s.set_attr(canvas, k, v);
+    }
+    s.create_node(bars, NodeKind::Layer);
+    for (k, v) in [
+        ("layer-key", "q"),
+        ("layer-kind", "rects"),
+        ("layer-x", "150"),
+        ("layer-y", "0"),
+        ("layer-w", "20"),
+        ("layer-h", "100"),
+        ("layer-ids", "4"),
+        ("layer-a11y-labels", "Q4"),
+        ("a11y-name", "Revenue"),
+    ] {
+        s.set_attr(bars, k, v);
+    }
+    s.set_children(canvas, &[bars]);
+    s.set_root(Some(canvas));
+    s.layout(200.0, 100.0, 1.0);
+    (host, bars)
+}
+
+#[test]
+fn canvas_drags_report_viewport_changes_on_the_wire() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER,
+    };
+
+    let (mut host, _) = canvas_host();
+    let at = |x: isize| (x | (50 << 16)) as LPARAM;
+    host.handle_message(WM_LBUTTONDOWN, 1, at(10));
+    host.handle_message(WM_MOUSEMOVE, 1, at(40));
+    host.handle_message(WM_TIMER, super::SCENE_ANIM_TIMER, 0);
+    host.handle_message(WM_LBUTTONUP, 0, at(40));
+    let changes: Vec<String> = host
+        .drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "viewport-change" && e.node == 1)
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(
+        changes.first().map(String::as_str),
+        Some("begin,0,0,1,pointer,false")
+    );
+    assert_eq!(
+        changes.last().map(String::as_str),
+        Some("end,30,0,1,pointer,false")
+    );
+}
+
+#[test]
+fn uia_mark_actions_reach_the_wire() {
+    use host_a11y::SceneAction;
+
+    let (mut host, bars) = canvas_host();
+    let tree = host_a11y::A11yTree::new();
+    tree.apply_action(
+        host.scene_mut(),
+        &SceneAction::MarkClick {
+            layer: bars,
+            mark_id: 4,
+        },
+    );
+    host.collect_scene_events();
+    let actions: Vec<String> = host
+        .drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "a11y-action")
+        .map(|e| e.payload)
+        .collect();
+    assert_eq!(actions, ["mark:q:4:click"]);
+}
+
+/// `viewport-change` payloads of canvas 1, as `(phase, tx, ty, scale, source)`.
+fn viewport_changes(host: &mut SceneHost) -> Vec<(String, f64, f64, f64, String)> {
+    host.drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "viewport-change" && e.node == 1)
+        .map(|e| {
+            let f: Vec<&str> = e.payload.split(',').collect();
+            (
+                f[0].to_owned(),
+                f[1].parse().unwrap(),
+                f[2].parse().unwrap(),
+                f[3].parse().unwrap(),
+                f[4].to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn spec_pinch_wheel_and_drag_drive_a_canvas_like_real_input() {
+    let (mut host, _) = canvas_host();
+    let canvas = NodeId(1);
+    host.scene_mut()
+        .set_attr(canvas, "canvas-interaction", "pan;zoom:0.25..8;inertia");
+    host.scene_mut().layout(200.0, 100.0, 1.0);
+
+    // Two touch contacts spread to twice their distance about the middle.
+    host.spec_pinch(canvas, (0.5, 0.5), 2.0).unwrap();
+    let pinch = viewport_changes(&mut host);
+    assert_eq!(pinch.first().map(|c| c.0.as_str()), Some("begin"));
+    let (phase, tx, ty, scale, source) = pinch.last().unwrap().clone();
+    assert_eq!((phase.as_str(), source.as_str()), ("end", "touch"));
+    // The middle (100, 50) stays put: t' = r - r * 2. No inertia follows.
+    assert!((scale - 2.0).abs() < 1e-9, "{pinch:?}");
+    assert!(
+        (tx + 100.0).abs() < 1e-6 && (ty + 50.0).abs() < 1e-6,
+        "{pinch:?}"
+    );
+    assert!(!host.scene().has_active_transitions());
+
+    // Ctrl+wheel away from the user zooms in further about the pointer.
+    host.spec_wheel(canvas, (0.5, 0.5), (0.0, -48.0), true)
+        .unwrap();
+    let wheel = viewport_changes(&mut host);
+    let (phase, _, _, zoomed, source) = wheel.last().unwrap().clone();
+    assert_eq!((phase.as_str(), source.as_str()), ("end", "wheel"));
+    assert!(zoomed > scale, "{wheel:?}");
+
+    // A drag on the background pans by the pointer's travel.
+    host.spec_drag(canvas, (0.1, 0.5), (0.5, 0.5), 4).unwrap();
+    let drag = viewport_changes(&mut host);
+    let (phase, panned, _, _, source) = drag.last().unwrap().clone();
+    assert_eq!((phase.as_str(), source.as_str()), ("end", "pointer"));
+    let before = wheel.last().unwrap().1;
+    assert!((panned - before - 80.0).abs() < 1e-6, "{drag:?}");
+    assert!(!host.scene().has_active_transitions());
+
+    // A pinch needs an interactive canvas under it.
+    host.scene_mut()
+        .set_attr(canvas, "canvas-interaction", "none");
+    assert!(host.spec_pinch(canvas, (0.5, 0.5), 2.0).is_err());
+    assert!(host.spec_pinch(canvas, (0.5, 0.5), 0.0).is_err());
+    assert!(
+        host.spec_wheel(NodeId(99), (0.5, 0.5), (0.0, 48.0), false)
+            .is_err()
+    );
+}
+
+#[test]
+fn spec_canvas_pixels_read_the_deterministic_capture_from_the_box_corner() {
+    let mut host = SceneHost::new(null_mut(), false, "Pixels");
+    let (root, swatch) = (NodeId(1), NodeId(2));
+    {
+        let s = host.scene_mut();
+        s.create_node(root, NodeKind::Box);
+        for (k, v) in [
+            ("layout-w", "60"),
+            ("layout-h", "30"),
+            ("fill", "#2266CCFF"),
+        ] {
+            s.set_attr(root, k, v);
+        }
+        s.create_node(swatch, NodeKind::Box);
+        for (k, v) in [
+            ("layout-w", "20"),
+            ("layout-h", "10"),
+            ("fill", "#FF0000FF"),
+        ] {
+            s.set_attr(swatch, k, v);
+        }
+        s.set_children(root, &[swatch]);
+        s.set_root(Some(root));
+        s.layout(60.0, 30.0, 1.0);
+    }
+    let size = (60, 30);
+    assert_eq!(
+        host.spec_pixel_in(swatch, (5, 5), size).unwrap(),
+        [0xFF, 0, 0]
+    );
+    assert_eq!(
+        host.spec_pixel_in(root, (40, 20), size).unwrap(),
+        [0x22, 0x66, 0xCC]
+    );
+    assert!(host.spec_pixel_in(root, (60, 0), size).is_err());
+    assert!(host.spec_pixel_in(NodeId(9), (0, 0), size).is_err());
+}
+
+#[test]
+fn touchpad_manipulation_is_never_created_without_a_window_or_in_spec_mode() {
+    assert!(super::manipulation::Manipulation::new(null_mut()).is_none());
+    crate::set_spec_active(true);
+    let created = super::manipulation::Manipulation::new(0x1234 as HWND);
+    crate::set_spec_active(false);
+    assert!(created.is_none());
+}
+
+#[test]
+fn touchpad_manipulation_activates_and_idles_on_a_live_window() {
+    let _apartment = crate::win32::com::Apartment::sta().unwrap();
+    // SAFETY: Creates a hidden child-less test window on this thread and
+    // destroys it before returning.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("Touchpad"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            200,
+            100,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+    let mut manipulation =
+        super::manipulation::Manipulation::new(hwnd).expect("DirectManipulation is available");
+    assert!(!manipulation.active());
+    // Nothing to pump until a contact arrives.
+    assert!(manipulation.pump(1.0).is_empty());
+    drop(manipulation);
+    // SAFETY: Destroys the window created above on this thread.
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn canvas_picking_and_virtual_a11y_marks_increment_work_counters() {
+    let mut host = SceneHost::new(null_mut(), false, "Counters");
+    let (canvas, layer) = (NodeId(1), NodeId(2));
+    {
+        let s = host.scene_mut();
+        s.create_node(canvas, NodeKind::Canvas);
+        for (k, v) in [
+            ("layout-w", "100"),
+            ("layout-h", "100"),
+            ("canvas-world", "0,0,100,100"),
+            ("canvas-a11y-threshold", "3"),
+            ("a11y-name", "Chart"),
+        ] {
+            s.set_attr(canvas, k, v);
+        }
+        s.create_node(layer, NodeKind::Layer);
+        for (k, v) in [
+            ("layer-key", "bars"),
+            ("layer-kind", "rects"),
+            ("layer-x", "10,30,50,70,90"),
+            ("layer-y", "10"),
+            ("layer-w", "10"),
+            ("layer-h", "80"),
+            ("layer-fill", "#2266CCFF"),
+            ("layer-pick", "fill"),
+            ("a11y-name", "Bars"),
+            ("layer-a11y-labels", "A\nB\nC\nD\nE"),
+        ] {
+            s.set_attr(layer, k, v);
+        }
+        s.set_children(canvas, &[layer]);
+        s.set_root(Some(canvas));
+        s.layout(100.0, 100.0, 1.0);
+    }
+
+    let (_, pick_work) = crate::work::measure(|| {
+        host.spec_drag(canvas, (0.15, 0.5), (0.35, 0.5), 1).unwrap();
+    });
+    assert!(
+        pick_work.get(crate::work::Op::Pick) >= 1,
+        "expected pick counter to increment: {pick_work}"
+    );
+
+    let mut tree = host_a11y::A11yTree::new();
+    let (_, a11y_work) = crate::work::measure(|| {
+        let initial = tree.build_initial_update(host.scene_mut(), "Counters");
+        super::a11y::count_virtual_marks(&initial);
+    });
+    assert_eq!(a11y_work.get(crate::work::Op::A11yVirtualNodes), 3);
+}

@@ -356,17 +356,7 @@ impl App {
         let &(_, _) = KEYS
             .iter()
             .find(|(_, key_name)| *key_name == name)
-            .ok_or("unsupported navigation key")?;
-        if matches!(
-            &self.tree.node(key).kind,
-            crate::wire::Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
-        ) {
-            if self.surface.active()?.spec_disabled(&self.tree, key)? {
-                return Err("control is disabled".into());
-            }
-            let target = crate::view::spec_scene_key_target(&self.tree, key).unwrap_or(key);
-            return self.deliver_control_event(target, "key-down", format!("{name}|"));
-        }
+            .ok_or("custom surfaces take only navigation keys")?;
         let _hwnd = self
             .input_handle(key)
             .ok_or("key input needs a mounted control")?;

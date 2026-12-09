@@ -317,7 +317,8 @@ impl Surface {
     /// - `info-bar`: matches if `a11y-name == label` OR any descendant `prim-text`
     ///   has text equal to `label`.
     /// - Other `spec-kind` controls (`checkbox`, `toggle-switch`, `radio-group`,
-    ///   `slider`, `search-box`, `progress-bar`, `range-slider`, `link`, `expander`,
+    ///   `slider`, `search-box`, `progress-bar`, `progress-ring`, `range-slider`,
+    ///   `link`, `expander`,
     ///   `badge`): matches `a11y-name` (with optional `" (busy)"` suffix stripped),
     ///   falling back to descendant `prim-text` when `a11y-name` is absent.
     pub(crate) fn spec_label_matches(
@@ -378,7 +379,7 @@ impl Surface {
         if is_scene_node(tree, key) {
             let node = tree.node(key);
             if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
-                let label = if kind == "progress-bar" {
+                let label = if matches!(kind, "progress-bar" | "progress-ring") {
                     name.strip_suffix(" (busy)").unwrap_or(name)
                 } else {
                     name
@@ -505,8 +506,13 @@ impl Surface {
     }
 
     pub(crate) fn spec_progress(&self, tree: &Tree, key: Key, wire: &str) -> Result<()> {
-        if !is_scene_node(tree, key) || tree.node(key).attr("spec-kind") != Some("progress-bar") {
-            return Err("expect-progress requires a progress bar".into());
+        if !is_scene_node(tree, key)
+            || !matches!(
+                tree.node(key).attr("spec-kind"),
+                Some("progress-bar" | "progress-ring")
+            )
+        {
+            return Err("expect-progress requires a progress bar or ring".into());
         }
         let node = tree.node(key);
         let expected = Progress::parse(wire)?;
@@ -521,7 +527,7 @@ impl Surface {
             let name_ok = node.attr("a11y-name").is_some_and(|n| !n.is_empty());
             if !role_ok || !name_ok {
                 return Err(
-                    "expected visible busy text instead of an animated progress bar".into(),
+                    "expected visible busy text instead of an animated progress indicator".into(),
                 );
             }
         }

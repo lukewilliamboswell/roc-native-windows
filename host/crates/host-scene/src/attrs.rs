@@ -1,5 +1,6 @@
 //! Wire attribute parsing and per-primitive property structs.
 
+use kurbo::{Point, Rect};
 use peniko::Color;
 use taffy::style::{
     AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
@@ -10,8 +11,9 @@ use taffy::style_helpers::{auto, length, percent};
 use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
     A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, CursorKind,
-    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, InputMode,
-    LayoutDir, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, TextAlign, TextWrap,
+    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule,
+    InputMode, LayoutDir, PickMode, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, StrokeCap,
+    StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -167,6 +169,9 @@ impl LayoutProps {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintProps {
     pub fill: Option<Color>,
+    /// Gradient fill (`fill` given as `linear(...)` / `radial(...)`) over the
+    /// border box; `fill` is `None` while it is set.
+    pub fill_gradient: Option<GradientSpec>,
     pub border_color: Option<Color>,
     pub border_width: EdgeWidths,
     pub radius: f32,
@@ -180,12 +185,15 @@ pub struct PaintProps {
     /// Drop-shadow layers painted behind the node, bottom-most first
     /// (`paint-shadow`).
     pub shadows: Vec<ShadowLayer>,
+    /// Post-layout node transform (`transform`).
+    pub transform: Transform2D,
 }
 
 impl Default for PaintProps {
     fn default() -> Self {
         Self {
             fill: None,
+            fill_gradient: None,
             border_color: None,
             border_width: EdgeWidths::default(),
             radius: 0.0,
@@ -195,6 +203,7 @@ impl Default for PaintProps {
             cursor: CursorKind::Default,
             elevation_border: None,
             shadows: Vec::new(),
+            transform: Transform2D::IDENTITY,
         }
     }
 }
@@ -231,6 +240,36 @@ pub struct ShapeProps {
     pub bars: Vec<ShapeBar>,
     pub stroke_color: Option<Color>,
     pub stroke_width: f32,
+    pub stroke_join: StrokeJoin,
+    pub stroke_cap: StrokeCap,
+    /// Dash lengths in stroke units (empty for a solid stroke).
+    pub stroke_dash: Vec<f64>,
+    pub stroke_dash_offset: f64,
+    pub fill_rule: FillRule,
+    pub stroke_scaling: StrokeScaling,
+}
+
+impl ShapeProps {
+    /// The `kurbo` stroke style for a line of `width` units.
+    #[must_use]
+    pub fn stroke_style(&self, width: f64) -> kurbo::Stroke {
+        let join = match self.stroke_join {
+            StrokeJoin::Miter => kurbo::Join::Miter,
+            StrokeJoin::Round => kurbo::Join::Round,
+            StrokeJoin::Bevel => kurbo::Join::Bevel,
+        };
+        let cap = match self.stroke_cap {
+            StrokeCap::Butt => kurbo::Cap::Butt,
+            StrokeCap::Round => kurbo::Cap::Round,
+            StrokeCap::Square => kurbo::Cap::Square,
+        };
+        let stroke = kurbo::Stroke::new(width).with_join(join).with_caps(cap);
+        if self.stroke_dash.is_empty() {
+            stroke
+        } else {
+            stroke.with_dashes(self.stroke_dash_offset, self.stroke_dash.iter().copied())
+        }
+    }
 }
 
 /// Scroll container properties (`prim-scroll`).
@@ -280,6 +319,7 @@ impl Default for TextEditProps {
 pub struct InputProps {
     pub focusable: bool,
     pub capture_pointer: CapturePolicy,
+    pub pick: PickMode,
 }
 
 /// Resolve the requested font family to an optical-size Segoe UI Variable stack
@@ -328,6 +368,113 @@ pub fn parse_color(value: &str) -> Option<Color> {
         }
         _ => None,
     }
+}
+
+/// Where a gradient runs, in fractions of the painted bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientKind {
+    /// Through the bounds' centre at `angle_deg` (`0` left to right, `90` top
+    /// to bottom), spanning the bounds along that line (CSS
+    /// `linear-gradient` length, so the corners reach the first and last
+    /// stops).
+    Linear { angle_deg: f32 },
+    /// Centred at (`cx`, `cy`) (fractions of the width and height) with
+    /// radius `r` (a fraction of the larger side).
+    Radial { cx: f32, cy: f32, r: f32 },
+}
+
+/// A gradient fill (`linear(...)` / `radial(...)`) laid over the painted
+/// bounds: a node's border box or each layer mark's bounds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientSpec {
+    pub kind: GradientKind,
+    /// `(offset, colour)` stops, offsets in `0..=1` and non-decreasing.
+    pub stops: Vec<(f32, Color)>,
+}
+
+impl GradientSpec {
+    /// The `peniko` gradient over `bounds`, every stop's alpha multiplied by
+    /// `alpha`.
+    #[must_use]
+    pub fn to_gradient(&self, bounds: Rect, alpha: f32) -> peniko::Gradient {
+        let (w, h) = (bounds.width(), bounds.height());
+        let gradient = match self.kind {
+            GradientKind::Linear { angle_deg } => {
+                let (sin, cos) = f64::from(angle_deg).to_radians().sin_cos();
+                let half = (w * cos).abs().mul_add(0.5, (h * sin).abs() * 0.5);
+                let c = bounds.center();
+                let d = kurbo::Vec2::new(cos * half, sin * half);
+                peniko::Gradient::new_linear(c - d, c + d)
+            }
+            GradientKind::Radial { cx, cy, r } => {
+                let centre = Point::new(
+                    f64::from(cx).mul_add(w, bounds.x0),
+                    f64::from(cy).mul_add(h, bounds.y0),
+                );
+                let radius = (f64::from(r) * w.max(h)).max(f64::EPSILON) as f32;
+                peniko::Gradient::new_radial(centre, radius)
+            }
+        };
+        let stops: Vec<(f32, Color)> = self
+            .stops
+            .iter()
+            .map(|&(o, c)| (o, c.multiply_alpha(alpha)))
+            .collect();
+        gradient.with_stops(stops.as_slice())
+    }
+}
+
+/// Whether `value` is gradient syntax (`linear(` / `radial(`), valid or not.
+#[must_use]
+pub fn is_gradient_syntax(value: &str) -> bool {
+    let v = value.trim_start();
+    v.starts_with("linear(") || v.starts_with("radial(")
+}
+
+/// Parse `linear(<angle_deg>,<#RRGGBBAA>@<stop>,...)` or
+/// `radial(<cx>,<cy>,<r>,<#RRGGBBAA>@<stop>,...)`. Offsets are clamped to
+/// `0..=1` and to at least the previous stop; at least one stop is needed.
+#[must_use]
+pub fn parse_gradient(value: &str) -> Option<GradientSpec> {
+    let v = value.trim();
+    let (name, rest) = v.split_once('(')?;
+    let body = rest.strip_suffix(')')?;
+    let mut parts = body.split(',').map(str::trim);
+    let mut number = || -> Option<f32> {
+        parts
+            .next()
+            .and_then(|p| p.parse::<f32>().ok())
+            .filter(|f| f.is_finite())
+    };
+    let kind = match name.trim() {
+        "linear" => GradientKind::Linear {
+            angle_deg: number()?,
+        },
+        "radial" => {
+            let (cx, cy, r) = (number()?, number()?, number()?);
+            if r < 0.0 {
+                return None;
+            }
+            GradientKind::Radial { cx, cy, r }
+        }
+        _ => return None,
+    };
+    let skip = match kind {
+        GradientKind::Linear { .. } => 1,
+        GradientKind::Radial { .. } => 3,
+    };
+    let mut stops: Vec<(f32, Color)> = Vec::new();
+    for part in body.split(',').map(str::trim).skip(skip) {
+        let (color, offset) = part.split_once('@')?;
+        let offset = offset
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())?;
+        let floor = stops.last().map_or(0.0, |s| s.0);
+        stops.push((offset.clamp(0.0, 1.0).max(floor), parse_color(color)?));
+    }
+    (!stops.is_empty()).then_some(GradientSpec { kind, stops })
 }
 
 /// Parse a boolean wire attribute (`true` | `false`).
@@ -501,17 +648,24 @@ pub fn parse_transitions(value: &str) -> Vec<TransitionSpec> {
         ) else {
             continue;
         };
+        let looping = match parts.next().map(str::trim) {
+            None | Some("") => false,
+            Some("loop") if prop == TransitionProp::Transform => true,
+            Some(_) => continue,
+        };
         if let Some(existing) = specs
             .iter_mut()
             .find(|s: &&mut TransitionSpec| s.prop == prop)
         {
             existing.duration_ms = duration_ms;
             existing.easing = easing;
+            existing.looping = looping;
         } else {
             specs.push(TransitionSpec {
                 prop,
                 duration_ms,
                 easing,
+                looping,
             });
         }
     }
@@ -702,6 +856,135 @@ pub fn parse_shadows(value: &str) -> Vec<ShadowLayer> {
     layers
 }
 
+/// Parse a `transform` attribute: space-separated `translate(tx,ty)`,
+/// `rotate(deg)`, `scale(s)` or `scale(sx,sy)` and `origin(ox%,oy%)`
+/// functions in any order. Empty text is the identity; any malformed
+/// function or non-finite number rejects the whole value.
+#[must_use]
+pub fn parse_transform(value: &str) -> Option<Transform2D> {
+    let mut transform = Transform2D::IDENTITY;
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let close = rest.find(')')?;
+        if close < open {
+            return None;
+        }
+        let name = rest[..open].trim();
+        let args: Vec<f32> = rest[open + 1..close]
+            .split(',')
+            .map(|arg| {
+                let arg = arg.trim();
+                let arg = arg.strip_suffix('%').unwrap_or(arg);
+                arg.parse::<f32>().ok().filter(|v| v.is_finite())
+            })
+            .collect::<Option<Vec<f32>>>()?;
+        match (name, args.as_slice()) {
+            ("translate", [x, y]) => {
+                transform.tx = *x;
+                transform.ty = *y;
+            }
+            ("rotate", [deg]) => transform.rotate_rad = deg.to_radians(),
+            ("scale", [s]) => {
+                transform.sx = *s;
+                transform.sy = *s;
+            }
+            ("scale", [sx, sy]) => {
+                transform.sx = *sx;
+                transform.sy = *sy;
+            }
+            ("origin", [ox, oy]) => {
+                transform.origin_x_frac = ox / 100.0;
+                transform.origin_y_frac = oy / 100.0;
+            }
+            _ => return None,
+        }
+        rest = rest[close + 1..].trim_start();
+    }
+    Some(transform)
+}
+
+/// Parse `stroke-join` (`miter` | `round` | `bevel`).
+#[must_use]
+pub fn parse_stroke_join(value: &str) -> Option<StrokeJoin> {
+    match value.trim() {
+        "miter" => Some(StrokeJoin::Miter),
+        "round" => Some(StrokeJoin::Round),
+        "bevel" => Some(StrokeJoin::Bevel),
+        _ => None,
+    }
+}
+
+/// Parse `stroke-cap` (`butt` | `round` | `square`).
+#[must_use]
+pub fn parse_stroke_cap(value: &str) -> Option<StrokeCap> {
+    match value.trim() {
+        "butt" => Some(StrokeCap::Butt),
+        "round" => Some(StrokeCap::Round),
+        "square" => Some(StrokeCap::Square),
+        _ => None,
+    }
+}
+
+/// Parse `fill-rule` (`nonzero` | `evenodd`).
+#[must_use]
+pub fn parse_fill_rule(value: &str) -> Option<FillRule> {
+    match value.trim() {
+        "nonzero" => Some(FillRule::NonZero),
+        "evenodd" => Some(FillRule::EvenOdd),
+        _ => None,
+    }
+}
+
+/// Parse `stroke-scaling` (`world` | `screen`).
+#[must_use]
+pub fn parse_stroke_scaling(value: &str) -> Option<StrokeScaling> {
+    match value.trim() {
+        "world" => Some(StrokeScaling::World),
+        "screen" => Some(StrokeScaling::Screen),
+        _ => None,
+    }
+}
+
+/// Parse `pick` (`auto` | `none` | `fill` | `stroke` | `bounds` |
+/// `visible-painted`).
+#[must_use]
+pub fn parse_pick(value: &str) -> Option<PickMode> {
+    match value.trim() {
+        "" | "auto" => Some(PickMode::Auto),
+        "none" => Some(PickMode::None),
+        "fill" => Some(PickMode::Fill),
+        "stroke" => Some(PickMode::Stroke),
+        "bounds" => Some(PickMode::Bounds),
+        "visible-painted" => Some(PickMode::VisiblePainted),
+        _ => None,
+    }
+}
+
+/// Parse a `stroke-dash` value `a,b,...[@offset]` into `(pattern, offset)`.
+///
+/// Empty text is a solid stroke. Lengths must be finite and non-negative
+/// with a positive sum; otherwise the whole value is rejected.
+#[must_use]
+pub fn parse_stroke_dash(value: &str) -> Option<(Vec<f64>, f64)> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Some((Vec::new(), 0.0));
+    }
+    let (pattern, offset) = match value.split_once('@') {
+        Some((pattern, offset)) => (pattern, offset.trim().parse::<f64>().ok()?),
+        None => (value, 0.0),
+    };
+    let lengths = pattern
+        .split(',')
+        .map(|len| len.trim().parse::<f64>().ok())
+        .collect::<Option<Vec<f64>>>()?;
+    let valid = offset.is_finite()
+        && lengths.iter().all(|len| len.is_finite() && *len >= 0.0)
+        && lengths.iter().sum::<f64>() > 0.0;
+    valid.then_some((lengths, offset))
+}
+
 /// Parse a non-negative integer attribute (`a11y-row-index`, `a11y-level`, ...).
 #[must_use]
 pub fn parse_usize(value: &str) -> Option<usize> {
@@ -759,6 +1042,12 @@ pub fn parse_a11y_role(value: &str) -> Option<A11yRole> {
         "list-box" | "listbox" => Some(A11yRole::ListBox),
         "list-box-option" | "option" => Some(A11yRole::ListBoxOption),
         "toolbar" => Some(A11yRole::Toolbar),
+        "graphics-document" => Some(A11yRole::GraphicsDocument),
+        "graphics-object" => Some(A11yRole::GraphicsObject),
+        "graphics-symbol" => Some(A11yRole::GraphicsSymbol),
+        "figure" => Some(A11yRole::Figure),
+        "list" => Some(A11yRole::List),
+        "list-item" | "listitem" => Some(A11yRole::ListItem),
         "generic" => Some(A11yRole::Generic),
         _ => None,
     }
@@ -833,6 +1122,8 @@ pub fn apply_a11y_attr(a11y: &mut A11yProps, key: &str, value: &str) -> bool {
         "a11y-level" => a11y.level = parse_usize(value).filter(|&l| l > 0),
         "a11y-modal" => a11y.modal = parse_bool(value).unwrap_or(false),
         "a11y-sort" => a11y.sort = parse_a11y_sort(value),
+        "a11y-hidden" => a11y.hidden = parse_bool(value).unwrap_or(false),
+        "a11y-role-description" => a11y.role_description = opt_str(value),
         _ => return false,
     }
     true

@@ -127,6 +127,7 @@ impl A11yShell {
         }
         if !self.activated {
             let initial = self.tree.build_initial_update(scene, window_title);
+            count_virtual_marks(&initial);
             *self.initial_slot.borrow_mut() = Some(initial);
         }
         let mut activation = StaticActivation(Rc::clone(&self.initial_slot));
@@ -152,6 +153,7 @@ impl A11yShell {
             return None;
         }
         let update = self.tree.diff(scene, window_title)?;
+        count_virtual_marks(&update);
         self.adapter.update_if_active(|| update)
     }
 
@@ -220,5 +222,17 @@ impl A11yShell {
         self.pending_actions
             .lock()
             .is_ok_and(|guard| !guard.is_empty())
+    }
+}
+
+/// Count virtual `GraphicsSymbol` mark nodes emitted into AccessKit.
+pub(super) fn count_virtual_marks(update: &TreeUpdate) {
+    let n = update
+        .nodes
+        .iter()
+        .filter(|(id, _)| host_a11y::a11y_to_mark_id(*id).is_some())
+        .count() as u64;
+    if n > 0 {
+        crate::work::add(crate::work::Op::A11yVirtualNodes, n);
     }
 }

@@ -52,6 +52,34 @@ pub(crate) struct ContrastPalette {
 }
 
 impl ContrastPalette {
+    /// The live High Contrast palette, or `None` outside High Contrast.
+    pub(crate) fn read_live() -> Option<Self> {
+        let mut hc = HIGHCONTRASTW {
+            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            ..HIGHCONTRASTW::default()
+        };
+        // SAFETY: `SPI_GETHIGHCONTRAST` fills the sized struct.
+        let on = unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                hc.cbSize,
+                (&mut hc as *mut HIGHCONTRASTW).cast(),
+                0,
+            ) != 0
+        } && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+        on.then(Self::read_sys_colors)
+    }
+
+    /// The system colours `host-scene` forces on canvas layers.
+    pub(crate) fn forced_colors(&self) -> host_scene::ForcedColors {
+        let rgb = |c: Rgba| [c.r, c.g, c.b];
+        host_scene::ForcedColors::from_rgb(
+            rgb(self.window),
+            rgb(self.window_text),
+            rgb(self.highlight),
+        )
+    }
+
     /// Read all 8 Win32 High Contrast system color slots via `GetSysColor`.
     pub(crate) fn read_sys_colors() -> Self {
         // SAFETY: `GetSysColor` is a documented read-only Win32 query with no preconditions.
@@ -111,31 +139,17 @@ impl SystemFacts {
 
     /// Sample live Windows system facts given already-read `DisplayPreferences` and `dpi`.
     pub(crate) fn from_preferences(prefs: DisplayPreferences, dpi: u32) -> Self {
-        let mut hc = HIGHCONTRASTW {
-            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
-            ..HIGHCONTRASTW::default()
-        };
+        let high_contrast = ContrastPalette::read_live();
         let mut argb: u32 = 0;
         let mut opaque: i32 = 0;
         // SAFETY: Documented read-only Win32 system queries with valid out-pointers.
-        let (high_contrast, accent) = unsafe {
-            let hc_on = SystemParametersInfoW(
-                SPI_GETHIGHCONTRAST,
-                hc.cbSize,
-                (&mut hc as *mut HIGHCONTRASTW).cast(),
-                0,
-            ) != 0
-                && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
-
-            let palette = hc_on.then(ContrastPalette::read_sys_colors);
-
-            let accent = if DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
+        let accent = unsafe {
+            if DwmGetColorizationColor(&mut argb, &mut opaque) >= 0 {
                 let [blue, green, red, _] = argb.to_le_bytes();
                 Rgba::rgb(red, green, blue)
             } else {
                 Rgba::from_colorref(GetSysColor(COLOR_HIGHLIGHT))
-            };
-            (palette, accent)
+            }
         };
 
         let dark = crate::theme::system_dark();

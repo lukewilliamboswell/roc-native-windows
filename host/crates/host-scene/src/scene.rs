@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use kurbo::{Point, Rect, RoundedRect, Shape};
+use kurbo::{Affine, BezPath, Point, Rect, RoundedRect, Shape, Vec2};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Layout, LayoutContext,
     StyleProperty,
@@ -16,15 +16,26 @@ use taffy::prelude::{AvailableSpace, Size, TaffyTree};
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
     apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
-    parse_elevation_border, parse_f32, parse_inset, parse_justify, parse_length_pct_auto,
-    parse_shadows, parse_shape_bars, parse_signed_edges, parse_transitions, resolve_font_stack,
+    parse_elevation_border, parse_f32, parse_fill_rule, parse_gradient, parse_inset, parse_justify,
+    parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars, parse_signed_edges,
+    parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
+    parse_transitions, resolve_font_stack,
+};
+use crate::buffer::{BufferErrorCode, PreparedBuffer};
+use crate::canvas::{
+    CanvasProps, CanvasTransform, ForcedColors, LayerKind, LayerProps, MOUSE_PICK_RADIUS_DIP,
+    MarkHit, MarkSpace, ResolvedLayer, build_label_layouts, pick_layer_counted,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
-    A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, InputMode, Key,
-    LayoutDir, Modifiers, NodeId, NodeKind, PointerButton, SceneEvent, ScrollAxis, ShapeKind,
-    TextAlign, TextWrap,
+    A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, FillRule,
+    InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode, PointerButton,
+    PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign, TextWrap, Transform2D,
+};
+use crate::viewport::{
+    GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, Motion, ViewportChange, ViewportFrame,
+    ViewportGesture, ViewportPhase, ViewportState, WHEEL_ZOOM_PER_NOTCH, WheelMode,
 };
 
 /// One retained node in a `Scene`.
@@ -56,6 +67,29 @@ pub struct SceneNode {
     pub abs_rect: Rect,
     /// Cached Parley layout for `NodeKind::Text`.
     pub(crate) cached_text_layout: Option<Layout<ColorBrush>>,
+    /// `shape-path` parsed once when the attribute changes (never per paint).
+    /// `None` when the path is empty or not valid SVG path data.
+    pub shape_path: Option<BezPath>,
+    /// Bumped whenever the node's visual content changes (paint, shape,
+    /// text, style) without regard to where it is drawn.
+    pub content_rev: u64,
+    /// Bumped whenever the node's placement changes (layout rect or
+    /// transform) without changing its content.
+    pub transform_rev: u64,
+    /// Combined transform of all ancestors (identity unless an ancestor has
+    /// a `transform` or `scale`), mapping this node's layout space to the
+    /// viewport in DIPs.
+    pub parent_affine: Affine,
+    /// World space of a `prim-canvas`.
+    pub canvas_props: CanvasProps,
+    /// Columns, style and buffer slots of a `prim-layer`.
+    pub layer_props: Option<Box<LayerProps>>,
+    /// `layer_props` resolved for painting and picking, rebuilt on change.
+    pub(crate) layer_resolved: Option<Arc<ResolvedLayer>>,
+    /// Layer slots already reported as mismatched (`buffer-error`).
+    reported_mismatch: Vec<u16>,
+    /// Committed and live viewport of a `prim-canvas`.
+    pub(crate) viewport: Option<Box<ViewportState>>,
 }
 
 impl SceneNode {
@@ -85,7 +119,60 @@ impl SceneNode {
             local_rect: Rect::ZERO,
             abs_rect: Rect::ZERO,
             cached_text_layout: None,
+            shape_path: None,
+            content_rev: 0,
+            transform_rev: 0,
+            parent_affine: Affine::IDENTITY,
+            canvas_props: CanvasProps::default(),
+            layer_props: (kind == NodeKind::Layer).then(|| Box::new(LayerProps::new())),
+            layer_resolved: None,
+            reported_mismatch: Vec::new(),
+            viewport: (kind == NodeKind::Canvas).then(Box::default),
         }
+    }
+
+    /// Content box of a box-like node: the layout rect inside border and
+    /// padding.
+    #[must_use]
+    pub fn content_rect(&self) -> Rect {
+        let pad = self.layout_props.pad;
+        let border = self.paint_props.border_width;
+        let r = self.abs_rect;
+        let x0 = r.x0 + f64::from(pad.left + border.left);
+        let y0 = r.y0 + f64::from(pad.top + border.top);
+        let x1 = (r.x1 - f64::from(pad.right + border.right)).max(x0);
+        let y1 = (r.y1 - f64::from(pad.bottom + border.bottom)).max(y0);
+        Rect::new(x0, y0, x1, y1)
+    }
+
+    /// World mapping of a `prim-canvas` (layout space, DIPs).
+    #[must_use]
+    pub fn canvas_transform(&self) -> CanvasTransform {
+        CanvasTransform::compute_at(
+            self.content_rect(),
+            &self.canvas_props,
+            self.live_viewport(),
+        )
+    }
+
+    /// Viewport drawn now: the live preview of a `prim-canvas`.
+    #[must_use]
+    pub fn live_viewport(&self) -> crate::canvas::Viewport {
+        self.viewport
+            .as_ref()
+            .map_or(self.canvas_props.viewport, |v| v.preview)
+    }
+
+    /// Gesture geometry of a `prim-canvas`.
+    #[must_use]
+    pub fn viewport_frame(&self) -> ViewportFrame {
+        CanvasTransform::frame(self.content_rect(), &self.canvas_props)
+    }
+
+    /// The viewport state machine of a `prim-canvas`.
+    #[must_use]
+    pub fn viewport_state(&self) -> Option<&ViewportState> {
+        self.viewport.as_deref()
     }
 
     /// Effective fill color (including any active `fill` transition).
@@ -184,35 +271,88 @@ impl SceneNode {
         self.input_props.focusable || self.kind == NodeKind::TextEdit
     }
 
-    /// Compute the visual damage bounds of this node (inflated for scale/stroke).
+    /// Effective decomposed transform (including an active transition).
+    #[must_use]
+    pub fn effective_transform(&self) -> Transform2D {
+        if let Some(AnimValue::Transform(t)) =
+            self.transitions.current_value(TransitionProp::Transform)
+        {
+            return t;
+        }
+        self.paint_props.transform
+    }
+
+    /// This node's own paint transform in viewport DIPs: its `transform`
+    /// followed by its legacy centre `scale`. Children inherit it.
+    #[must_use]
+    pub fn local_affine(&self) -> Affine {
+        let rect = self.abs_rect;
+        let transform = self.effective_transform().to_affine(rect);
+        let scale = self.effective_scale();
+        if (scale - 1.0).abs() > f32::EPSILON {
+            let cx = (rect.x0 + rect.x1) * 0.5;
+            let cy = (rect.y0 + rect.y1) * 0.5;
+            transform
+                * Affine::translate((cx, cy))
+                * Affine::scale(f64::from(scale))
+                * Affine::translate((-cx, -cy))
+        } else {
+            transform
+        }
+    }
+
+    /// The full transform from this node's layout space to the viewport.
+    #[must_use]
+    pub fn world_affine(&self) -> Affine {
+        self.parent_affine * self.local_affine()
+    }
+
+    /// Compute the visual damage bounds of this node in viewport DIPs
+    /// (inflated for stroke/border and shadows, through every transform).
     #[must_use]
     pub fn damage_bounds(&self) -> Rect {
-        let mut r = self.abs_rect;
-        let scale = self.effective_scale();
-        if scale > 1.0 {
-            let cx = (r.x0 + r.x1) * 0.5;
-            let cy = (r.y0 + r.y1) * 0.5;
-            let hw = r.width() * 0.5 * f64::from(scale);
-            let hh = r.height() * 0.5 * f64::from(scale);
-            r = Rect::new(cx - hw, cy - hh, cx + hw, cy + hh);
-        }
+        let r = self.abs_rect;
         let pad = f64::from(
             self.effective_border_width()
                 .max_side()
                 .max(self.shape_props.stroke_width),
         ) + 2.0;
-        let mut bounds = r.inflate(pad, pad);
-        // Drop shadows paint outside the node; they scale with the node.
-        let shadow_scale = f64::from(scale.max(1.0));
-        for layer in &self.paint_props.shadows {
-            let extent = f64::from(layer.extent()) * shadow_scale + 2.0;
-            let shadow = r + kurbo::Vec2::new(
-                f64::from(layer.offset_x) * shadow_scale,
-                f64::from(layer.offset_y) * shadow_scale,
+        let mut paint_rect = r;
+        // Path data and unwrapped text may paint outside the layout box.
+        if self.kind == NodeKind::Shape
+            && self.shape_props.kind == ShapeKind::Path
+            && let Some(path) = self.shape_path.as_ref()
+        {
+            let path_box = path.bounding_box() + Vec2::new(r.x0, r.y0);
+            if path_box.is_finite() {
+                paint_rect = paint_rect.union(path_box);
+            }
+        }
+        if self.kind == NodeKind::Text
+            && let Some(layout) = self.cached_text_layout.as_ref()
+        {
+            let pad_box = self.layout_props.pad;
+            let text_box = Rect::new(
+                r.x0,
+                r.y0,
+                r.x0 + f64::from(pad_box.left + layout.full_width().max(layout.width())),
+                r.y0 + f64::from(pad_box.top + layout.height()),
             );
+            paint_rect = paint_rect.union(text_box);
+        }
+        let mut bounds = paint_rect.inflate(pad, pad);
+        // Drop shadows paint outside the node.
+        for layer in &self.paint_props.shadows {
+            let extent = f64::from(layer.extent()) + 2.0;
+            let shadow = r + Vec2::new(f64::from(layer.offset_x), f64::from(layer.offset_y));
             bounds = bounds.union(shadow.inflate(extent, extent));
         }
-        bounds
+        let affine = self.world_affine();
+        if affine == Affine::IDENTITY {
+            bounds
+        } else {
+            affine.transform_rect_bbox(bounds).inflate(1.0, 1.0)
+        }
     }
 }
 
@@ -225,6 +365,12 @@ struct PendingMove {
     x_dip: f32,
     y_dip: f32,
     button: PointerButton,
+}
+
+impl MarkRef {
+    fn same_mark(&self, other: &Self) -> bool {
+        self.canvas == other.canvas && self.layer == other.layer && self.id == other.id
+    }
 }
 
 /// Pure retained UI scene graph with layout, hit-testing, input routing,
@@ -253,6 +399,67 @@ pub struct Scene {
     /// Scroll nodes whose offset `scroll_to` set while layout was stale; their
     /// `SceneEvent::Scroll` is emitted once the next `layout` clamps them.
     pending_scroll_events: Vec<NodeId>,
+    /// The one hovered canvas mark (`mark-enter` .. `mark-leave`).
+    mark_hover: Option<MarkRef>,
+    /// The mark under the last press, matched again on release.
+    mark_press: Option<(MarkRef, PointerButton)>,
+    /// Modifiers held during the current pointer input.
+    input_mods: Modifiers,
+    /// Device of the current pointer input.
+    pointer_kind: PointerKind,
+    /// OS reduced motion: no inertia, no animated viewport jumps.
+    reduced_motion: bool,
+    /// High Contrast system colours forced on canvas layers.
+    forced_colors: Option<ForcedColors>,
+    /// A pointer drag panning a canvas, with the last pointer point.
+    pan_drag: Option<(NodeId, Point)>,
+    /// Canvases whose `canvas-viewport` changed in the current wire sync.
+    viewport_commits: Vec<NodeId>,
+    /// The keyboard-focused mark of the focused canvas.
+    mark_focus: Option<FocusedMark>,
+    /// Candidate marks tested by `pick_mark` since the last drain (`Op::Pick`).
+    pick_candidates: u64,
+}
+
+/// A keyboard- or UIA-focused mark, with its place in navigation order so
+/// focus can move to a neighbour when it disappears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FocusedMark {
+    canvas: NodeId,
+    layer: NodeId,
+    id: u32,
+    /// `(layer position, draw position)`.
+    pos: (usize, usize),
+}
+
+/// A labelled mark exposed to accessibility (`GraphicsSymbol`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct A11yMark {
+    pub id: u32,
+    pub label: String,
+    /// Bounds in the canvas's layout space (DIPs), clipped to its content.
+    pub bounds: Option<Rect>,
+    /// 1-based position among the layer's labelled shown marks.
+    pub position: usize,
+}
+
+/// One entry of a canvas's mark navigation order.
+#[derive(Clone, Copy, Debug)]
+struct NavMark {
+    layer: NodeId,
+    id: u32,
+    pos: (usize, usize),
+}
+
+/// A mark of one layer of one canvas, as reported in mark events.
+#[derive(Clone, Debug, PartialEq)]
+struct MarkRef {
+    canvas: NodeId,
+    layer: NodeId,
+    layer_key: String,
+    id: u32,
+    world: Point,
+    dip: (f32, f32),
 }
 
 impl Default for Scene {
@@ -294,6 +501,16 @@ impl Scene {
             now_ms: 0,
             damage: DamageTracker::default(),
             pending_scroll_events: Vec::new(),
+            mark_hover: None,
+            mark_press: None,
+            input_mods: Modifiers::default(),
+            pointer_kind: PointerKind::Mouse,
+            reduced_motion: false,
+            forced_colors: None,
+            pan_drag: None,
+            viewport_commits: Vec::new(),
+            mark_focus: None,
+            pick_candidates: 0,
         }
     }
 
@@ -424,7 +641,9 @@ impl Scene {
     /// True if any node currently has an active property transition.
     #[must_use]
     pub fn has_active_transitions(&self) -> bool {
-        self.nodes.values().any(|n| n.transitions.has_active())
+        self.nodes.values().any(|n| {
+            n.transitions.has_active() || n.viewport.as_ref().is_some_and(|v| v.needs_step())
+        })
     }
 
     /// Set whether the host top-level window is active.
@@ -470,7 +689,11 @@ impl Scene {
 
     /// Set the root node of the scene tree.
     pub fn set_root(&mut self, root: Option<NodeId>) {
-        self.root = root.filter(|id| self.nodes.contains_key(id));
+        let root = root.filter(|id| self.nodes.contains_key(id));
+        if root == self.root {
+            return;
+        }
+        self.root = root;
         self.reconcile_input_state();
         self.layout_dirty = true;
         self.damage.mark_full();
@@ -503,6 +726,10 @@ impl Scene {
         if self.root == Some(id) {
             self.root = None;
         }
+        if self.pan_drag.is_some_and(|(canvas, _)| canvas == id) {
+            self.pan_drag = None;
+        }
+        self.viewport_commits.retain(|&c| c != id);
         if self.captured == Some(id) {
             self.flush_pending_move();
             self.captured = None;
@@ -532,6 +759,7 @@ impl Scene {
         if self.pending_move.as_ref().is_some_and(|m| m.node == id) {
             self.pending_move = None;
         }
+        self.validate_marks();
         self.layout_dirty = true;
         self.damage.mark_full();
     }
@@ -541,11 +769,32 @@ impl Scene {
         if !self.nodes.contains_key(&parent) {
             return;
         }
+        // Deduplicate, skip missing nodes and cycles.
+        let mut seen = HashSet::with_capacity(children.len());
+        let new_children: Vec<NodeId> = children
+            .iter()
+            .copied()
+            .filter(|&child_id| {
+                child_id != parent
+                    && self.nodes.contains_key(&child_id)
+                    && seen.insert(child_id)
+                    && !self.is_ancestor_of(child_id, parent)
+            })
+            .collect();
         let old_children = self
             .nodes
             .get(&parent)
             .map(|n| n.children.clone())
             .unwrap_or_default();
+        // An unchanged child list is the common case on every wire sync: it
+        // must not dirty layout or damage the whole frame.
+        if new_children == old_children
+            && new_children
+                .iter()
+                .all(|c| self.nodes.get(c).is_some_and(|n| n.parent == Some(parent)))
+        {
+            return;
+        }
 
         for old_child in old_children {
             if let Some(child) = self.nodes.get_mut(&old_child)
@@ -554,18 +803,7 @@ impl Scene {
                 child.parent = None;
             }
         }
-
-        // Deduplicate, skip missing nodes and direct self-cycles.
-        let mut seen = HashSet::with_capacity(children.len());
-        let mut new_children = Vec::with_capacity(children.len());
-        for &child_id in children {
-            if child_id == parent
-                || !self.nodes.contains_key(&child_id)
-                || !seen.insert(child_id)
-                || self.is_ancestor_of(child_id, parent)
-            {
-                continue;
-            }
+        for &child_id in &new_children {
             // Detach from any previous parent.
             if let Some(prev_parent) = self.nodes.get(&child_id).and_then(|c| c.parent)
                 && prev_parent != parent
@@ -576,7 +814,6 @@ impl Scene {
             if let Some(child) = self.nodes.get_mut(&child_id) {
                 child.parent = Some(parent);
             }
-            new_children.push(child_id);
         }
 
         if let Some(p) = self.nodes.get_mut(&parent) {
@@ -596,9 +833,12 @@ impl Scene {
         match node.kind {
             NodeKind::Text => {
                 if node.text_content != text {
+                    // The old glyphs may overflow the box: damage them
+                    // before their layout goes. Layout damages the new ones.
+                    let bounds = node.damage_bounds();
                     node.text_content = text.to_owned();
                     node.cached_text_layout = None;
-                    let bounds = node.damage_bounds();
+                    node.content_rev += 1;
                     self.layout_dirty = true;
                     self.damage.mark_rect(bounds);
                 }
@@ -608,6 +848,7 @@ impl Scene {
                 if let Some(edit) = node.text_edit.as_mut()
                     && edit.sync_controlled_value(text, &mut self.font_cx, &mut self.layout_cx)
                 {
+                    node.content_rev += 1;
                     let bounds = node.damage_bounds();
                     self.damage.mark_rect(bounds);
                 }
@@ -624,12 +865,17 @@ impl Scene {
     /// transition, and `a11y-*` attributes from the shared wire contract.
     pub fn set_attr(&mut self, id: NodeId, key: &str, value: &str) {
         let now_ms = self.now_ms;
+        // A transform moves the whole subtree, so damage covers all of it.
+        let old_subtree_bounds = matches!(key, "transform" | "scale" | "transition")
+            .then(|| self.subtree_damage_bounds(id));
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
         };
         let old_bounds = node.damage_bounds();
+        let had_text_layout = node.cached_text_layout.is_some();
         let mut layout_changed = false;
         let mut visual_changed = false;
+        let mut affine_changed = false;
         let mut input_policy_changed = false;
 
         if apply_a11y_attr(&mut node.a11y, key, value) {
@@ -642,6 +888,43 @@ impl Scene {
             // A11y metadata does not alter geometry, only semantic tree.
             if input_policy_changed {
                 self.reconcile_input_state();
+            }
+            return;
+        }
+
+        if node.kind == NodeKind::Canvas
+            && let Some(changed) = node.canvas_props.set_attr(key, value)
+        {
+            if changed {
+                if key == "canvas-viewport" {
+                    self.viewport_commits.push(id);
+                    let v = node.canvas_props.viewport;
+                    self.with_viewport(id, |state, policy, motion, frame, now, out| {
+                        state.commit(v, policy, motion, frame, now, out)
+                    });
+                } else {
+                    node.content_rev += 1;
+                    self.damage.mark_rect(old_bounds);
+                    self.with_viewport(id, |state, policy, _, frame, _, _| {
+                        let before = state.preview;
+                        state.reclamp(policy, frame);
+                        before != state.preview
+                    });
+                }
+                self.validate_marks();
+            }
+            return;
+        }
+        if let Some(layer) = node.layer_props.as_mut()
+            && let Some(changed) = layer.set_attr(key, value)
+        {
+            if changed {
+                node.layer_resolved = None;
+                node.content_rev += 1;
+                let parent = node.parent;
+                self.damage.mark_rect(old_bounds);
+                self.touch_canvas(parent);
+                self.validate_marks();
             }
             return;
         }
@@ -799,11 +1082,25 @@ impl Scene {
 
             // --- Paint attrs ---
             "fill" => {
-                let next = parse_color(value);
+                // A gradient replaces the colour; fill transitions stay
+                // colour-only, so a gradient change never animates.
+                let gradient = parse_gradient(value);
+                let next = if gradient.is_some() {
+                    None
+                } else {
+                    parse_color(value)
+                };
+                let was_gradient = node.paint_props.fill_gradient.is_some();
+                if node.paint_props.fill_gradient != gradient {
+                    node.paint_props.fill_gradient = gradient;
+                    visual_changed = true;
+                }
                 if node.paint_props.fill != next {
                     let prev = node.effective_fill().unwrap_or(Color::TRANSPARENT);
                     node.paint_props.fill = next;
-                    if let Some(target) = next {
+                    if let Some(target) = next
+                        && !was_gradient
+                    {
                         node.transitions.start_or_retarget(
                             TransitionProp::Fill,
                             AnimValue::Color(prev),
@@ -898,8 +1195,31 @@ impl Scene {
                             AnimValue::Scalar(sc),
                             now_ms,
                         );
-                        visual_changed = true;
+                        affine_changed = true;
                     }
+                }
+            }
+            "transform" => {
+                let transform = parse_transform(value).unwrap_or(Transform2D::IDENTITY);
+                if node.paint_props.transform != transform {
+                    let looping = node
+                        .transitions
+                        .spec_for(TransitionProp::Transform)
+                        .is_some_and(|s| s.looping);
+                    // A loop always restarts from the identity transform.
+                    let prev = if looping {
+                        loop_origin(transform)
+                    } else {
+                        node.effective_transform()
+                    };
+                    node.paint_props.transform = transform;
+                    node.transitions.start_or_retarget(
+                        TransitionProp::Transform,
+                        AnimValue::Transform(prev),
+                        AnimValue::Transform(transform),
+                        now_ms,
+                    );
+                    affine_changed = true;
                 }
             }
             "clip" => {
@@ -935,7 +1255,28 @@ impl Scene {
                 };
             }
             "transition" => {
-                node.transitions.specs = parse_transitions(value);
+                node.transitions.set_specs(parse_transitions(value));
+                // A transform loop runs whenever its spec and a non-identity
+                // transform are both present, in whichever order they arrive.
+                if node
+                    .transitions
+                    .spec_for(TransitionProp::Transform)
+                    .is_some_and(|s| s.looping)
+                    && node
+                        .transitions
+                        .current_value(TransitionProp::Transform)
+                        .is_none()
+                    && !node.paint_props.transform.is_identity()
+                {
+                    let target = node.paint_props.transform;
+                    node.transitions.start_or_retarget(
+                        TransitionProp::Transform,
+                        AnimValue::Transform(loop_origin(target)),
+                        AnimValue::Transform(target),
+                        now_ms,
+                    );
+                    affine_changed = true;
+                }
             }
 
             // --- Text & shared text-edit font/color attrs ---
@@ -1042,6 +1383,7 @@ impl Scene {
             "shape-path" => {
                 if node.shape_props.path != value {
                     node.shape_props.path = value.to_owned();
+                    node.shape_path = parse_shape_path(value);
                     visual_changed = true;
                 }
             }
@@ -1066,6 +1408,44 @@ impl Scene {
                         node.shape_props.stroke_width = sw;
                         visual_changed = true;
                     }
+                }
+            }
+            "stroke-join" => {
+                let join = parse_stroke_join(value).unwrap_or_default();
+                if node.shape_props.stroke_join != join {
+                    node.shape_props.stroke_join = join;
+                    visual_changed = true;
+                }
+            }
+            "stroke-cap" => {
+                let cap = parse_stroke_cap(value).unwrap_or_default();
+                if node.shape_props.stroke_cap != cap {
+                    node.shape_props.stroke_cap = cap;
+                    visual_changed = true;
+                }
+            }
+            "stroke-dash" => {
+                let (pattern, offset) = parse_stroke_dash(value).unwrap_or_default();
+                if node.shape_props.stroke_dash != pattern
+                    || node.shape_props.stroke_dash_offset != offset
+                {
+                    node.shape_props.stroke_dash = pattern;
+                    node.shape_props.stroke_dash_offset = offset;
+                    visual_changed = true;
+                }
+            }
+            "fill-rule" => {
+                let rule = parse_fill_rule(value).unwrap_or_default();
+                if node.shape_props.fill_rule != rule {
+                    node.shape_props.fill_rule = rule;
+                    visual_changed = true;
+                }
+            }
+            "stroke-scaling" => {
+                let scaling = parse_stroke_scaling(value).unwrap_or_default();
+                if node.shape_props.stroke_scaling != scaling {
+                    node.shape_props.stroke_scaling = scaling;
+                    visual_changed = true;
                 }
             }
 
@@ -1174,11 +1554,31 @@ impl Scene {
                     input_policy_changed = true;
                 }
             }
+            "pick" => {
+                // Takes effect on the next hit test; nothing repaints.
+                node.input_props.pick = parse_pick(value).unwrap_or_default();
+            }
 
             _ => {}
         }
 
-        let new_bounds = node.damage_bounds();
+        if visual_changed {
+            node.content_rev += 1;
+        }
+        if affine_changed {
+            node.transform_rev += 1;
+        }
+        // A paint-only text change (colour, alignment) keeps the node's
+        // geometry, so no layout pass will rebuild the text it dropped.
+        let new_bounds = if had_text_layout && !layout_changed && node.cached_text_layout.is_none()
+        {
+            self.refresh_text_caches(id);
+            self.nodes
+                .get(&id)
+                .map_or(old_bounds, SceneNode::damage_bounds)
+        } else {
+            node.damage_bounds()
+        };
         if layout_changed {
             self.layout_dirty = true;
             self.damage.mark_full();
@@ -1186,8 +1586,55 @@ impl Scene {
             self.damage.mark_rect(old_bounds);
             self.damage.mark_rect(new_bounds);
         }
+        if affine_changed {
+            self.refresh_affines_below(id);
+            if let Some(old) = old_subtree_bounds {
+                self.damage.mark_rect(old);
+            }
+            let new = self.subtree_damage_bounds(id);
+            self.damage.mark_rect(new);
+        }
         if input_policy_changed {
             self.reconcile_input_state();
+        }
+    }
+
+    /// Union of the damage bounds of `id` and all of its descendants.
+    #[must_use]
+    pub fn subtree_damage_bounds(&self, id: NodeId) -> Rect {
+        let Some(node) = self.nodes.get(&id) else {
+            return Rect::ZERO;
+        };
+        let mut bounds = node.damage_bounds();
+        if node.kind != NodeKind::Text && node.kind != NodeKind::TextEdit {
+            for &child in &node.children {
+                let child_bounds = self.subtree_damage_bounds(child);
+                if child_bounds.area() > 0.0 {
+                    bounds = bounds.union(child_bounds);
+                }
+            }
+        }
+        bounds
+    }
+
+    /// Recompute `parent_affine` for every descendant of `id` from `id`'s
+    /// current world transform.
+    fn refresh_affines_below(&mut self, id: NodeId) {
+        let Some((world, children)) = self
+            .nodes
+            .get(&id)
+            .map(|n| (n.world_affine(), n.children.clone()))
+        else {
+            return;
+        };
+        for child in children {
+            if let Some(node) = self.nodes.get_mut(&child)
+                && node.parent_affine != world
+            {
+                node.parent_affine = world;
+                node.transform_rev += 1;
+            }
+            self.refresh_affines_below(child);
         }
     }
 
@@ -1302,7 +1749,7 @@ impl Scene {
             }
         }
 
-        self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0);
+        self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0, Affine::IDENTITY);
         self.refresh_text_caches(root_id);
         self.flush_pending_scroll_events();
     }
@@ -1353,7 +1800,7 @@ impl Scene {
         if node.children.is_empty()
             || matches!(
                 node.kind,
-                NodeKind::Text | NodeKind::TextEdit | NodeKind::Shape
+                NodeKind::Text | NodeKind::TextEdit | NodeKind::Shape | NodeKind::Canvas
             )
         {
             let tid = taffy
@@ -1382,6 +1829,7 @@ impl Scene {
         node_id: NodeId,
         origin_x: f64,
         origin_y: f64,
+        parent_affine: Affine,
     ) {
         let Some(&tid) = id_map.get(&node_id) else {
             return;
@@ -1403,21 +1851,43 @@ impl Scene {
             origin_y + local.y1,
         );
 
-        let (kind, children, scroll_x, scroll_y) = {
+        let (kind, children, scroll_x, scroll_y, world) = {
             let Some(node) = self.nodes.get_mut(&node_id) else {
                 return;
             };
             node.local_rect = local;
-            node.abs_rect = abs;
+            if node.abs_rect != abs || node.parent_affine != parent_affine {
+                // A node moved or resized by layout repaints where it was
+                // and where it is now (damage-clipped rendering relies on it).
+                let old_bounds = node.damage_bounds();
+                node.abs_rect = abs;
+                node.parent_affine = parent_affine;
+                node.transform_rev += 1;
+                self.damage.mark_rect(old_bounds);
+                self.damage.mark_rect(node.damage_bounds());
+            }
             (
                 node.kind,
                 node.children.clone(),
                 node.scroll_x,
                 node.scroll_y,
+                node.world_affine(),
             )
         };
 
-        if kind == NodeKind::Scroll {
+        if kind == NodeKind::Canvas {
+            // Layers are not laid out: they share the canvas's box and space.
+            for cid in children {
+                if let Some(layer) = self.nodes.get_mut(&cid)
+                    && (layer.abs_rect != abs || layer.parent_affine != world)
+                {
+                    layer.local_rect = Rect::from_origin_size(Point::ZERO, abs.size());
+                    layer.abs_rect = abs;
+                    layer.parent_affine = world;
+                    layer.transform_rev += 1;
+                }
+            }
+        } else if kind == NodeKind::Scroll {
             // Measure natural content bounds from immediate children before clamping scroll.
             let mut max_right = 0.0_f32;
             let mut max_bottom = 0.0_f32;
@@ -1447,11 +1917,11 @@ impl Scene {
             let child_ox = abs.x0 - f64::from(clamped_x);
             let child_oy = abs.y0 - f64::from(clamped_y);
             for cid in children {
-                self.apply_taffy_layout(taffy, id_map, cid, child_ox, child_oy);
+                self.apply_taffy_layout(taffy, id_map, cid, child_ox, child_oy, world);
             }
         } else {
             for cid in children {
-                self.apply_taffy_layout(taffy, id_map, cid, abs.x0, abs.y0);
+                self.apply_taffy_layout(taffy, id_map, cid, abs.x0, abs.y0, world);
             }
         }
     }
@@ -1491,7 +1961,14 @@ impl Scene {
                     1.0,
                 );
                 if let Some(node) = self.nodes.get_mut(&node_id) {
+                    // Glyphs that overflow the box widen its damage bounds.
+                    let before = node.damage_bounds();
                     node.cached_text_layout = Some(layout);
+                    let after = node.damage_bounds();
+                    if after != before {
+                        self.damage.mark_rect(before);
+                        self.damage.mark_rect(after);
+                    }
                 }
             }
             NodeKind::TextEdit => {
@@ -1589,6 +2066,7 @@ impl Scene {
         let children = node.children.clone();
         for cid in children {
             self.offset_subtree_rects(cid, -f64::from(dx), -f64::from(dy));
+            self.refresh_affines_below(cid);
         }
         self.damage.mark_rect(bounds);
         self.push_scroll_event(scroll_node);
@@ -1636,11 +2114,16 @@ impl Scene {
 
     fn hit_test_node(&self, node_id: NodeId, pt: Point) -> Option<NodeId> {
         let node = self.nodes.get(&node_id)?;
-        let local_pt = unscale_point(pt, node.abs_rect, node.effective_scale());
+        let local_pt = untransform_point(pt, node.local_affine())?;
         let inside_box = point_in_node_bounds(node, local_pt);
         let clips = node.paint_props.clip || node.kind == NodeKind::Scroll;
         if clips && !inside_box {
             return None;
+        }
+        if node.kind == NodeKind::Canvas {
+            // Marks are picked separately (`pick_mark`); the canvas itself is
+            // the hit node.
+            return (inside_box && node.input_props.pick != PickMode::None).then_some(node_id);
         }
         // Children are painted in order, so reverse order is front-to-back.
         for &child_id in node.children.iter().rev() {
@@ -1648,7 +2131,7 @@ impl Scene {
                 return Some(hit);
             }
         }
-        inside_box.then_some(node_id)
+        point_hits_node(node, local_pt, inside_box).then_some(node_id)
     }
 
     // -------------------------------------------------------------------------
@@ -1672,6 +2155,9 @@ impl Scene {
         }
         if self.focused == target {
             return true;
+        }
+        if self.mark_focus.is_some_and(|m| Some(m.canvas) != target) {
+            self.set_mark_focus(None);
         }
         if let Some(old) = self.focused {
             if let Some(old_node) = self.nodes.get(&old) {
@@ -1829,6 +2315,28 @@ impl Scene {
             y_dip,
             button,
         });
+        // Re-picked at the press itself, never taken from hover state.
+        self.mark_press = self.pick_mark(hit, x_dip, y_dip).map(|mark| {
+            self.events
+                .push(self.mark_event(MarkEventKind::Press, &mark, button));
+            (mark, button)
+        });
+        // A primary press on a pannable canvas's background (or on a mark
+        // that does not pick) starts a drag pan.
+        if button == PointerButton::Primary
+            && self.mark_press.is_none()
+            && let Some(canvas) = self.find_ancestor(hit, |n| n.kind == NodeKind::Canvas)
+            && self
+                .nodes
+                .get(&canvas)
+                .is_some_and(|n| n.is_enabled() && n.canvas_props.interaction.pan)
+        {
+            if self.captured.is_none() {
+                self.captured = Some(canvas);
+            }
+            self.pan_drag = Some((canvas, Point::new(f64::from(x_dip), f64::from(y_dip))));
+            self.pan_drag_step(ViewportPhase::Begin, x_dip, y_dip);
+        }
     }
 
     /// Dispatch a pointer move at logical DIP coordinates `(x_dip, y_dip)`.
@@ -1839,8 +2347,13 @@ impl Scene {
         if !self.input_open() {
             return;
         }
+        if self.pan_drag.is_some() {
+            self.pan_drag_step(ViewportPhase::Update, x_dip, y_dip);
+        }
         let hit = self.hit_test(x_dip, y_dip);
         self.update_hover(hit);
+        let mark = hit.and_then(|h| self.pick_mark(h, x_dip, y_dip));
+        self.set_mark_hover(mark);
 
         let target = if let Some(cap) = self.captured {
             if self.is_capture_eligible(cap) {
@@ -1904,10 +2417,15 @@ impl Scene {
         }
         // Flush any coalesced move BEFORE terminal PointerUp so order is strictly preserved.
         self.flush_pending_move();
+        if button == PointerButton::Primary && self.pan_drag.is_some() {
+            self.pan_drag_step(ViewportPhase::End, x_dip, y_dip);
+        }
 
         let hit = self.hit_test(x_dip, y_dip);
         let was_captured = self.captured.take();
         let was_pressed = self.pressed.take();
+        let pressed_mark = self.mark_press.take();
+        let released_mark = hit.and_then(|h| self.pick_mark(h, x_dip, y_dip));
 
         let target = was_captured.or(hit);
         if let Some(target) = target
@@ -1939,6 +2457,20 @@ impl Scene {
                 }
             }
         }
+        // A mark is clicked when the release lands on the pressed mark.
+        if let (Some((pressed, pressed_button)), Some(released)) = (pressed_mark, released_mark)
+            && pressed_button == button
+            && pressed.same_mark(&released)
+        {
+            let kind = match button {
+                PointerButton::Primary => Some(MarkEventKind::Click),
+                PointerButton::Secondary => Some(MarkEventKind::Context),
+                PointerButton::Middle | PointerButton::None => None,
+            };
+            if let Some(kind) = kind {
+                self.events.push(self.mark_event(kind, &released, button));
+            }
+        }
     }
 
     /// Cancel any active pointer capture (e.g. `WM_CAPTURECHANGED`, deactivation,
@@ -1947,6 +2479,9 @@ impl Scene {
     /// Emits `SceneEvent::PointerCancel` at most once per captured press.
     pub fn cancel_capture(&mut self) {
         self.flush_pending_move();
+        if let Some((_, last)) = self.pan_drag {
+            self.pan_drag_step(ViewportPhase::Cancel, last.x as f32, last.y as f32);
+        }
         self.pressed = None;
         if let Some(cap) = self.captured.take() {
             self.events.push(SceneEvent::PointerCancel { node: cap });
@@ -1956,6 +2491,863 @@ impl Scene {
     /// Clear hover when the pointer leaves the window client area.
     pub fn pointer_leave(&mut self) {
         self.update_hover(None);
+        self.set_mark_hover(None);
+    }
+
+    // -------------------------------------------------------------------------
+    // Canvas Marks & Buffers
+    // -------------------------------------------------------------------------
+
+    /// Modifiers held during the pointer input that follows (reported in
+    /// mark events).
+    pub fn set_input_modifiers(&mut self, mods: Modifiers) {
+        self.input_mods = mods;
+    }
+
+    /// Device of the pointer input that follows (sets the pick radius).
+    pub fn set_pointer_kind(&mut self, kind: PointerKind) {
+        self.pointer_kind = kind;
+    }
+
+    /// Attach (`Some`) or clear (`None`) a prepared buffer on a layer slot.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` when `layer` is not a `prim-layer`, otherwise the
+    /// slot's error (see [`LayerProps::attach`]). Unknown nodes are ignored.
+    pub fn attach_buffer(
+        &mut self,
+        layer: NodeId,
+        slot: u16,
+        buffer: Option<Arc<PreparedBuffer>>,
+    ) -> Result<(), BufferErrorCode> {
+        let Some(node) = self.nodes.get_mut(&layer) else {
+            return Ok(());
+        };
+        let Some(props) = node.layer_props.as_mut() else {
+            return Err(BufferErrorCode::Unsupported);
+        };
+        if props.attach(slot, buffer)? {
+            node.layer_resolved = None;
+            node.content_rev += 1;
+            let parent = node.parent;
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+            self.touch_canvas(parent);
+            self.validate_marks();
+        }
+        Ok(())
+    }
+
+    /// Resolved columns of `layer`, cached until its attributes or buffers
+    /// change. Newly refused columns are reported once as `BufferError`.
+    pub fn resolved_layer(&mut self, layer: NodeId) -> Option<Arc<ResolvedLayer>> {
+        let node = self.nodes.get_mut(&layer)?;
+        if let Some(resolved) = &node.layer_resolved {
+            return Some(Arc::clone(resolved));
+        }
+        let props = node.layer_props.as_ref()?;
+        let mut resolved = props.resolve();
+        if resolved.kind == Some(LayerKind::Labels) {
+            resolved.label_layouts = Some(Arc::new(build_label_layouts(
+                &mut self.font_cx,
+                &mut self.layout_cx,
+                &resolved,
+                &props.font_family,
+            )));
+        }
+        let resolved = Arc::new(resolved);
+        for &slot in &resolved.mismatched {
+            if !node.reported_mismatch.contains(&slot) {
+                self.events.push(SceneEvent::BufferError {
+                    node: layer,
+                    slot,
+                    code: BufferErrorCode::InvalidBytes,
+                });
+            }
+        }
+        node.reported_mismatch.clone_from(&resolved.mismatched);
+        node.layer_resolved = Some(Arc::clone(&resolved));
+        Some(resolved)
+    }
+
+    /// Id of the hovered mark of `layer`, if any.
+    #[must_use]
+    pub fn hovered_mark(&self, layer: NodeId) -> Option<u32> {
+        self.mark_hover
+            .as_ref()
+            .filter(|m| m.layer == layer)
+            .map(|m| m.id)
+    }
+
+    /// Bump the canvas `parent`'s content and repaint it.
+    fn touch_canvas(&mut self, parent: Option<NodeId>) {
+        if let Some(canvas) = parent.and_then(|p| self.nodes.get_mut(&p))
+            && canvas.kind == NodeKind::Canvas
+        {
+            canvas.content_rev += 1;
+            let bounds = canvas.damage_bounds();
+            self.damage.mark_rect(bounds);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Canvas Viewports
+    // -------------------------------------------------------------------------
+
+    /// Set the OS reduced-motion preference: it disables inertia and
+    /// animated viewport jumps, and ends any coast at once.
+    pub fn set_reduced_motion(&mut self, on: bool) {
+        self.reduced_motion = on;
+        let canvases: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|n| n.viewport.is_some())
+            .map(|n| n.id)
+            .collect();
+        for id in canvases {
+            self.with_viewport(id, |state, _, _, _, _, out| {
+                state.set_reduced_motion(on, out);
+                false
+            });
+        }
+    }
+
+    /// Set the High Contrast system colours canvas layers paint with
+    /// (`None` outside High Contrast). Layers with
+    /// `layer-hc-preserve-color` keep their own colours.
+    pub fn set_forced_colors(&mut self, forced: Option<ForcedColors>) {
+        if self.forced_colors != forced {
+            self.forced_colors = forced;
+            if self.nodes.values().any(|n| n.kind == NodeKind::Canvas) {
+                self.damage.mark_full();
+            }
+        }
+    }
+
+    /// High Contrast system colours forced on canvas layers.
+    #[must_use]
+    pub const fn forced_colors(&self) -> Option<ForcedColors> {
+        self.forced_colors
+    }
+
+    /// The `prim-canvas` under `(x_dip, y_dip)`, if any.
+    #[must_use]
+    pub fn canvas_at(&self, x_dip: f32, y_dip: f32) -> Option<NodeId> {
+        let hit = self.hit_test(x_dip, y_dip)?;
+        self.find_ancestor(hit, |n| n.kind == NodeKind::Canvas)
+    }
+
+    /// Feed one normalized gesture to canvas `node`'s viewport. Returns
+    /// whether its live preview moved.
+    pub fn viewport_gesture(&mut self, node: NodeId, gesture: ViewportGesture) -> bool {
+        if !self.input_open()
+            || !self.is_live_in_tree(node)
+            || !self.nodes.get(&node).is_some_and(SceneNode::is_enabled)
+        {
+            return false;
+        }
+        self.with_viewport(node, |state, policy, motion, frame, now, out| {
+            state.gesture(gesture, policy, motion, frame, now, out)
+        })
+    }
+
+    /// A wire sync finished: canvases left waiting for a commit after
+    /// `end` / `cancel` count it and reconcile after two.
+    pub fn sync_completed(&mut self) {
+        let committed = std::mem::take(&mut self.viewport_commits);
+        let canvases: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|n| n.viewport.is_some() && !committed.contains(&n.id))
+            .map(|n| n.id)
+            .collect();
+        for id in canvases {
+            self.with_viewport(id, |state, policy, motion, frame, now, _| {
+                state.sync(policy, motion, frame, now)
+            });
+        }
+    }
+
+    /// Run `f` on canvas `id`'s viewport, then report its changes and, when
+    /// the preview moved, repaint the canvas.
+    fn with_viewport(
+        &mut self,
+        id: NodeId,
+        f: impl FnOnce(
+            &mut ViewportState,
+            &crate::viewport::Interaction,
+            Motion,
+            &ViewportFrame,
+            u64,
+            &mut Vec<ViewportChange>,
+        ) -> bool,
+    ) -> bool {
+        let now = self.now_ms;
+        let reduced = self.reduced_motion;
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return false;
+        };
+        let frame = node.viewport_frame();
+        let policy = node.canvas_props.interaction;
+        let motion = Motion {
+            transition: node
+                .transitions
+                .spec_for(TransitionProp::Viewport)
+                .map(|s| (s.duration_ms, s.easing)),
+            reduced,
+        };
+        let Some(state) = node.viewport.as_mut() else {
+            return false;
+        };
+        let mut out = Vec::new();
+        let was_moving = state.gesture.is_moving();
+        let moved = f(state, &policy, motion, &frame, now, &mut out);
+        let settled = was_moving && !state.gesture.is_moving();
+        if moved {
+            node.transform_rev += 1;
+        }
+        // Coming to rest repaints too: cached rasters go crisp again.
+        if moved || settled {
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+        }
+        for change in out {
+            self.events
+                .push(SceneEvent::ViewportChange { node: id, change });
+        }
+        moved
+    }
+
+    /// Gesture source of the current pointer device.
+    const fn pointer_source(&self) -> GestureSource {
+        match self.pointer_kind {
+            PointerKind::Touch => GestureSource::Touch,
+            PointerKind::Mouse | PointerKind::Pen => GestureSource::Pointer,
+        }
+    }
+
+    fn pan_drag_step(&mut self, phase: ViewportPhase, x_dip: f32, y_dip: f32) {
+        let Some((canvas, last)) = self.pan_drag else {
+            return;
+        };
+        let at = Point::new(f64::from(x_dip), f64::from(y_dip));
+        self.pan_drag =
+            matches!(phase, ViewportPhase::Begin | ViewportPhase::Update).then_some((canvas, at));
+        let source = self.pointer_source();
+        self.viewport_gesture(
+            canvas,
+            ViewportGesture::Continuous {
+                phase,
+                anchor: at,
+                delta: at - last,
+                scale_factor: 1.0,
+                source,
+                momentum: false,
+            },
+        );
+    }
+
+    /// The wheel over a canvas zooms or pans it when its policy says so.
+    fn canvas_wheel(&mut self, x_dip: f32, y_dip: f32, dx: f32, dy: f32, mods: Modifiers) -> bool {
+        let Some(canvas) = self.canvas_at(x_dip, y_dip) else {
+            return false;
+        };
+        let Some(policy) = self.nodes.get(&canvas).map(|n| n.canvas_props.interaction) else {
+            return false;
+        };
+        let zoom = match policy.wheel {
+            WheelMode::Zoom => true,
+            WheelMode::CtrlZoom => mods.ctrl,
+            WheelMode::Scroll => false,
+        };
+        let gesture = if zoom && policy.zooms() {
+            // A notch scrolls 48 DIPs; away from the user (negative) zooms in.
+            let notches = -f64::from(dy) / 48.0;
+            ViewportGesture::DiscreteZoom {
+                anchor: Point::new(f64::from(x_dip), f64::from(y_dip)),
+                factor: (notches * WHEEL_ZOOM_PER_NOTCH).exp(),
+                source: GestureSource::Wheel,
+            }
+        } else if policy.wheel == WheelMode::Scroll && policy.pan {
+            ViewportGesture::DiscretePan {
+                delta: Vec2::new(-f64::from(dx), -f64::from(dy)),
+                source: GestureSource::Wheel,
+            }
+        } else {
+            return false;
+        };
+        self.viewport_gesture(canvas, gesture);
+        true
+    }
+
+    /// Keyboard zoom and pan on a focused interactive canvas.
+    fn canvas_key(&mut self, canvas: NodeId, key: &Key, mods: Modifiers) -> bool {
+        let Some(node) = self.nodes.get(&canvas) else {
+            return false;
+        };
+        if node.kind != NodeKind::Canvas || !node.canvas_props.interaction.interactive() {
+            return false;
+        }
+        let center = node.content_rect().center();
+        let source = GestureSource::Keyboard;
+        let gesture = match key {
+            Key::Character(c) if c == "+" || c == "=" => ViewportGesture::DiscreteZoom {
+                anchor: center,
+                factor: KEY_ZOOM_STEP,
+                source,
+            },
+            Key::Character(c) if c == "-" => ViewportGesture::DiscreteZoom {
+                anchor: center,
+                factor: 1.0 / KEY_ZOOM_STEP,
+                source,
+            },
+            Key::Character(c) if c == "0" => ViewportGesture::Reset { source },
+            Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown if mods.ctrl => {
+                let d = match key {
+                    Key::ArrowLeft => Vec2::new(KEY_PAN_DIP, 0.0),
+                    Key::ArrowRight => Vec2::new(-KEY_PAN_DIP, 0.0),
+                    Key::ArrowUp => Vec2::new(0.0, KEY_PAN_DIP),
+                    _ => Vec2::new(0.0, -KEY_PAN_DIP),
+                };
+                ViewportGesture::DiscretePan { delta: d, source }
+            }
+            _ => return false,
+        };
+        self.viewport_gesture(canvas, gesture);
+        true
+    }
+
+    /// Step coasts, animations and pending updates of every canvas viewport.
+    fn step_viewports(&mut self) -> bool {
+        let canvases: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|n| n.viewport.as_ref().is_some_and(|v| v.needs_step()))
+            .map(|n| n.id)
+            .collect();
+        let mut active = false;
+        for id in canvases {
+            self.with_viewport(id, |state, policy, motion, frame, now, out| {
+                state.step(policy, motion, frame, now, out)
+            });
+            active |= self
+                .nodes
+                .get(&id)
+                .and_then(|n| n.viewport.as_ref())
+                .is_some_and(|v| v.needs_step());
+        }
+        active
+    }
+
+    /// Drain the count of candidate marks tested by canvas picking since the
+    /// last call (`Op::Pick`).
+    pub fn take_pick_candidates(&mut self) -> u64 {
+        std::mem::take(&mut self.pick_candidates)
+    }
+
+    /// Front-most pickable mark of canvas `node` under the pointer.
+    fn pick_mark(&mut self, node: NodeId, x_dip: f32, y_dip: f32) -> Option<MarkRef> {
+        let canvas = self.nodes.get(&node)?;
+        if canvas.kind != NodeKind::Canvas || !canvas.is_enabled() {
+            return None;
+        }
+        let pt = untransform_point(
+            Point::new(f64::from(x_dip), f64::from(y_dip)),
+            canvas.world_affine(),
+        )?;
+        let content = canvas.content_rect();
+        if !content.contains(pt) {
+            return None;
+        }
+        let transform = canvas.canvas_transform();
+        let layers = canvas.children.clone();
+        let radius = match self.pointer_kind {
+            PointerKind::Mouse => MOUSE_PICK_RADIUS_DIP,
+            PointerKind::Pen => 6.0,
+            PointerKind::Touch => 20.0,
+        };
+        for layer in layers.into_iter().rev() {
+            let Some(resolved) = self.resolved_layer(layer) else {
+                continue;
+            };
+            let Some(props) = self.nodes.get(&layer).and_then(|n| n.layer_props.as_ref()) else {
+                continue;
+            };
+            let (hit, tested) =
+                pick_layer_counted(props, &resolved, &transform, content, pt, radius);
+            self.pick_candidates = self.pick_candidates.saturating_add(tested);
+            if let Some(MarkHit { id, world, .. }) = hit {
+                return Some(MarkRef {
+                    canvas: node,
+                    layer,
+                    layer_key: props.key.clone(),
+                    id,
+                    world,
+                    dip: (x_dip, y_dip),
+                });
+            }
+        }
+        None
+    }
+
+    fn mark_event(&self, kind: MarkEventKind, mark: &MarkRef, button: PointerButton) -> SceneEvent {
+        SceneEvent::Mark {
+            node: mark.canvas,
+            kind,
+            layer_key: mark.layer_key.clone(),
+            mark_id: mark.id,
+            world_x: mark.world.x,
+            world_y: mark.world.y,
+            x_dip: mark.dip.0,
+            y_dip: mark.dip.1,
+            button,
+            mods: self.input_mods,
+            pointer: self.pointer_kind,
+        }
+    }
+
+    /// Move mark hover, keeping `mark-enter` / `mark-leave` strictly paired.
+    fn set_mark_hover(&mut self, next: Option<MarkRef>) {
+        let same = match (&self.mark_hover, &next) {
+            (Some(a), Some(b)) => a.same_mark(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            if next.is_some() {
+                self.mark_hover = next;
+            }
+            return;
+        }
+        if let Some(old) = self.mark_hover.take() {
+            self.events
+                .push(self.mark_event(MarkEventKind::Leave, &old, PointerButton::None));
+            self.repaint_hover_style(&old);
+        }
+        if let Some(new) = next {
+            self.events
+                .push(self.mark_event(MarkEventKind::Enter, &new, PointerButton::None));
+            self.repaint_hover_style(&new);
+            self.mark_hover = Some(new);
+        }
+    }
+
+    fn repaint_hover_style(&mut self, mark: &MarkRef) {
+        let styled = self
+            .nodes
+            .get(&mark.layer)
+            .and_then(|n| n.layer_props.as_ref())
+            .is_some_and(|p| p.hover_fill.is_some() || p.hover_stroke.is_some());
+        if styled {
+            self.touch_canvas(Some(mark.canvas));
+        }
+    }
+
+    /// Labelled marks of `layer` for accessibility: at most the canvas's
+    /// `canvas-a11y-threshold`, in a window around the focused mark (or from
+    /// the first). Returns the window and the number of labelled shown marks.
+    pub fn layer_a11y_marks(&mut self, layer: NodeId) -> (Vec<A11yMark>, usize) {
+        let Some(canvas_id) = self.nodes.get(&layer).and_then(|n| n.parent) else {
+            return (Vec::new(), 0);
+        };
+        let Some(resolved) = self.resolved_layer(layer) else {
+            return (Vec::new(), 0);
+        };
+        let Some(labels) = resolved.labels.clone() else {
+            return (Vec::new(), 0);
+        };
+        let (Some(canvas), Some(props)) = (
+            self.nodes.get(&canvas_id),
+            self.nodes
+                .get(&layer)
+                .and_then(|n| n.layer_props.as_deref()),
+        ) else {
+            return (Vec::new(), 0);
+        };
+        let content = canvas.content_rect();
+        let space = MarkSpace::new(props.space, &canvas.canvas_transform(), content);
+        let labelled: Vec<usize> = resolved
+            .draw_order()
+            .into_iter()
+            .filter(|&i| labels.get(i).is_some_and(|l| !l.is_empty()))
+            .collect();
+        let total = labelled.len();
+        let cap = canvas.canvas_props.a11y_threshold;
+        let focused = self
+            .mark_focus
+            .filter(|m| m.layer == layer)
+            .and_then(|m| resolved.index_of(m.id))
+            .and_then(|i| labelled.iter().position(|&j| j == i));
+        let start = focused.map_or(0, |f| {
+            f.saturating_sub(cap / 2).min(total.saturating_sub(cap))
+        });
+        let marks = labelled
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(cap)
+            .map(|(pos, &i)| A11yMark {
+                id: resolved.mark_id(i),
+                label: labels[i].clone(),
+                bounds: resolved
+                    .mark_layout_bounds(i, &space)
+                    .map(|b| b.intersect(content)),
+                position: pos + 1,
+            })
+            .collect();
+        (marks, total)
+    }
+
+    /// Hover and focus follow marks that disappear.
+    fn validate_marks(&mut self) {
+        self.validate_mark_hover();
+        self.validate_mark_focus();
+    }
+
+    // -------------------------------------------------------------------------
+    // Mark Focus & Keyboard Navigation
+    // -------------------------------------------------------------------------
+
+    /// The focused mark as `(layer, mark id)`.
+    #[must_use]
+    pub fn focused_mark(&self) -> Option<(NodeId, u32)> {
+        self.mark_focus.map(|m| (m.layer, m.id))
+    }
+
+    /// Marks of canvas `canvas` that keyboard navigation visits: shown marks
+    /// of pickable or labelled layers, by layer then draw order.
+    fn nav_marks(&mut self, canvas: NodeId) -> Vec<NavMark> {
+        let layers = self
+            .nodes
+            .get(&canvas)
+            .filter(|n| n.kind == NodeKind::Canvas)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (li, layer) in layers.into_iter().enumerate() {
+            let navigable = self
+                .nodes
+                .get(&layer)
+                .and_then(|n| n.layer_props.as_deref())
+                .is_some_and(|p| p.pick != crate::canvas::LayerPick::None || p.labels.is_some());
+            if !navigable {
+                continue;
+            }
+            let Some(resolved) = self.resolved_layer(layer) else {
+                continue;
+            };
+            for (di, i) in resolved.draw_order().into_iter().enumerate() {
+                out.push(NavMark {
+                    layer,
+                    id: resolved.mark_id(i),
+                    pos: (li, di),
+                });
+            }
+        }
+        out
+    }
+
+    /// Focus mark `id` of `layer` (UIA `Focus` on a `GraphicsSymbol`), and its
+    /// canvas. Returns whether the mark is shown and took focus.
+    pub fn focus_mark(&mut self, layer: NodeId, id: u32) -> bool {
+        let Some(canvas) = self.nodes.get(&layer).and_then(|n| n.parent) else {
+            return false;
+        };
+        let Some(target) = self
+            .nav_marks(canvas)
+            .into_iter()
+            .find(|m| m.layer == layer && m.id == id)
+        else {
+            return false;
+        };
+        if !self.set_focus(Some(canvas)) {
+            return false;
+        }
+        self.set_mark_focus(Some(FocusedMark {
+            canvas,
+            layer,
+            id,
+            pos: target.pos,
+        }));
+        true
+    }
+
+    /// Move mark focus of the focused `canvas` to the next (`dir > 0`) or
+    /// previous shown mark, without wrapping; from the canvas itself, to the
+    /// first or last. Returns whether a mark is focused.
+    pub fn key_nav(&mut self, canvas: NodeId, dir: i32) -> bool {
+        let order = self.nav_marks(canvas);
+        if order.is_empty() {
+            return false;
+        }
+        let cur = self
+            .mark_focus
+            .filter(|m| m.canvas == canvas)
+            .and_then(|m| {
+                order
+                    .iter()
+                    .position(|n| n.layer == m.layer && n.id == m.id)
+            });
+        let next = match (cur, dir > 0) {
+            (None, true) => 0,
+            (None, false) => order.len() - 1,
+            (Some(i), true) => (i + 1).min(order.len() - 1),
+            (Some(i), false) => i.saturating_sub(1),
+        };
+        let n = order[next];
+        self.set_mark_focus(Some(FocusedMark {
+            canvas,
+            layer: n.layer,
+            id: n.id,
+            pos: n.pos,
+        }));
+        true
+    }
+
+    /// Jump to the first mark of the next (`dir > 0`) or previous layer.
+    fn layer_nav(&mut self, canvas: NodeId, dir: i32) -> bool {
+        let order = self.nav_marks(canvas);
+        let cur_layer = self.mark_focus.map_or(usize::MAX, |m| m.pos.0);
+        let target = if dir > 0 {
+            order
+                .iter()
+                .find(|n| cur_layer == usize::MAX || n.pos.0 > cur_layer)
+        } else {
+            let before: Vec<&NavMark> = order
+                .iter()
+                .filter(|n| cur_layer != usize::MAX && n.pos.0 < cur_layer)
+                .collect();
+            let layer = before.last().map(|n| n.pos.0);
+            before.into_iter().find(|n| Some(n.pos.0) == layer)
+        };
+        let Some(&n) = target else {
+            return false;
+        };
+        self.set_mark_focus(Some(FocusedMark {
+            canvas,
+            layer: n.layer,
+            id: n.id,
+            pos: n.pos,
+        }));
+        true
+    }
+
+    /// Arrows move mark focus, `Ctrl`+`Up` / `Down` switch layers, `Enter` /
+    /// `Space` click the focused mark, `Shift`+`F10` / the context-menu key
+    /// open its context, and `Escape` returns focus to the canvas.
+    fn mark_key(&mut self, canvas: NodeId, key: &Key, mods: Modifiers) -> bool {
+        if self
+            .nodes
+            .get(&canvas)
+            .is_none_or(|n| n.kind != NodeKind::Canvas)
+        {
+            return false;
+        }
+        let focused = self.mark_focus.filter(|m| m.canvas == canvas);
+        match key {
+            Key::ArrowUp | Key::ArrowDown if mods.ctrl => {
+                self.layer_nav(canvas, if *key == Key::ArrowDown { 1 } else { -1 })
+            }
+            Key::ArrowRight | Key::ArrowDown => self.key_nav(canvas, 1),
+            Key::ArrowLeft | Key::ArrowUp => self.key_nav(canvas, -1),
+            Key::Home | Key::End => {
+                let order = self.nav_marks(canvas);
+                let end = if *key == Key::Home {
+                    order.first()
+                } else {
+                    order.last()
+                };
+                let Some(&n) = end else {
+                    return false;
+                };
+                self.set_mark_focus(Some(FocusedMark {
+                    canvas,
+                    layer: n.layer,
+                    id: n.id,
+                    pos: n.pos,
+                }));
+                true
+            }
+            Key::Escape if focused.is_some() => {
+                self.set_mark_focus(None);
+                true
+            }
+            Key::Enter | Key::Space => focused.is_some_and(|m| {
+                self.emit_mark_key_event(m, MarkEventKind::Click, PointerButton::Primary);
+                true
+            }),
+            Key::Named(name) if (name == "F10" && mods.shift) || name == "ContextMenu" => focused
+                .is_some_and(|m| {
+                    self.emit_mark_key_event(m, MarkEventKind::Context, PointerButton::Secondary);
+                    true
+                }),
+            _ => false,
+        }
+    }
+
+    /// World centre of mark `id` of `layer` and where it is drawn, in DIPs.
+    fn mark_centre(&mut self, canvas: NodeId, layer: NodeId, id: u32) -> Option<(Point, Point)> {
+        let resolved = self.resolved_layer(layer)?;
+        let i = resolved.index_of(id)?;
+        let node = self.nodes.get(&canvas)?;
+        let layer_space = self
+            .nodes
+            .get(&layer)
+            .and_then(|n| n.layer_props.as_deref())
+            .map(|p| p.space)?;
+        let space = MarkSpace::new(layer_space, &node.canvas_transform(), node.content_rect());
+        let local = resolved.mark_layout_bounds(i, &space)?.center();
+        Some((space.from_layout * local, node.world_affine() * local))
+    }
+
+    /// Window-space bounds of mark `id` of `layer`, in DIPs.
+    #[must_use]
+    pub fn mark_dip_bounds(&self, layer: NodeId, id: u32) -> Option<Rect> {
+        let node = self.nodes.get(&layer)?;
+        let canvas = self.nodes.get(&node.parent?)?;
+        let resolved = node.layer_resolved.as_ref()?;
+        let space = MarkSpace::new(
+            node.layer_props.as_deref()?.space,
+            &canvas.canvas_transform(),
+            canvas.content_rect(),
+        );
+        let local = resolved.mark_layout_bounds(resolved.index_of(id)?, &space)?;
+        Some(canvas.world_affine().transform_rect_bbox(local))
+    }
+
+    fn mark_ref(&mut self, m: FocusedMark) -> Option<MarkRef> {
+        let (world, dip) = self.mark_centre(m.canvas, m.layer, m.id)?;
+        let layer_key = self
+            .nodes
+            .get(&m.layer)
+            .and_then(|n| n.layer_props.as_deref())
+            .map(|p| p.key.clone())?;
+        Some(MarkRef {
+            canvas: m.canvas,
+            layer: m.layer,
+            layer_key,
+            id: m.id,
+            world,
+            dip: (dip.x as f32, dip.y as f32),
+        })
+    }
+
+    fn emit_mark_key_event(&mut self, m: FocusedMark, kind: MarkEventKind, button: PointerButton) {
+        if let Some(mark) = self.mark_ref(m) {
+            let event = self.mark_event(kind, &mark, button);
+            self.events.push(event);
+        }
+    }
+
+    /// Click mark `id` of `layer` (UIA `Click` on a `GraphicsSymbol`),
+    /// focusing it when its canvas takes focus.
+    pub fn click_mark(&mut self, layer: NodeId, id: u32) -> bool {
+        let Some(canvas) = self.nodes.get(&layer).and_then(|n| n.parent) else {
+            return false;
+        };
+        if !self.is_live_in_tree(canvas)
+            || !self.nodes.get(&canvas).is_some_and(SceneNode::is_enabled)
+        {
+            return false;
+        }
+        let Some(n) = self
+            .nav_marks(canvas)
+            .into_iter()
+            .find(|m| m.layer == layer && m.id == id)
+        else {
+            return false;
+        };
+        self.focus_mark(layer, id);
+        let mark = FocusedMark {
+            canvas,
+            layer,
+            id,
+            pos: n.pos,
+        };
+        self.emit_mark_key_event(mark, MarkEventKind::Click, PointerButton::Primary);
+        true
+    }
+
+    fn set_mark_focus(&mut self, next: Option<FocusedMark>) {
+        let same = match (self.mark_focus, next) {
+            (Some(a), Some(b)) => a.canvas == b.canvas && a.layer == b.layer && a.id == b.id,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            self.mark_focus = next;
+            return;
+        }
+        if let Some(old) = self.mark_focus.take() {
+            self.touch_focus_ring(old.canvas);
+        }
+        if let Some(new) = next {
+            self.mark_focus = Some(new);
+            self.touch_focus_ring(new.canvas);
+            self.emit_mark_key_event(new, MarkEventKind::Focus, PointerButton::None);
+        }
+    }
+
+    fn touch_focus_ring(&mut self, canvas: NodeId) {
+        if let Some(node) = self.nodes.get(&canvas) {
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+        }
+    }
+
+    /// Move focus off a mark that is gone or hidden: to the next shown mark
+    /// after it, else the one before, else the canvas itself.
+    fn validate_mark_focus(&mut self) {
+        let Some(m) = self.mark_focus else {
+            return;
+        };
+        if self.focused != Some(m.canvas) || !self.is_live_in_tree(m.canvas) {
+            self.set_mark_focus(None);
+            return;
+        }
+        let order = self.nav_marks(m.canvas);
+        if let Some(n) = order.iter().find(|n| n.layer == m.layer && n.id == m.id) {
+            // Still shown; its position may have moved.
+            self.mark_focus = Some(FocusedMark { pos: n.pos, ..m });
+            return;
+        }
+        // Marks after it moved up into its (now stale) position.
+        let next = order
+            .iter()
+            .find(|n| n.pos >= m.pos)
+            .or_else(|| order.iter().rev().find(|n| n.pos < m.pos))
+            .copied();
+        self.set_mark_focus(next.map(|n| FocusedMark {
+            canvas: m.canvas,
+            layer: n.layer,
+            id: n.id,
+            pos: n.pos,
+        }));
+    }
+
+    /// Leave the hovered mark when its canvas, layer or mark is gone or
+    /// hidden, so a `mark-enter` is always followed by a `mark-leave`.
+    fn validate_mark_hover(&mut self) {
+        let Some(mark) = self.mark_hover.clone() else {
+            return;
+        };
+        let attached = self.is_live_in_tree(mark.canvas)
+            && self
+                .nodes
+                .get(&mark.layer)
+                .is_some_and(|l| l.parent == Some(mark.canvas))
+            && self
+                .nodes
+                .get(&mark.canvas)
+                .is_some_and(|c| c.kind == NodeKind::Canvas && c.children.contains(&mark.layer));
+        let shown = attached
+            && self
+                .resolved_layer(mark.layer)
+                .is_some_and(|r| r.index_of(mark.id).is_some_and(|i| r.is_visible(i)));
+        if !shown {
+            self.set_mark_hover(None);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1986,6 +3378,9 @@ impl Scene {
                 .is_some_and(SceneNode::is_focus_eligible)
         {
             self.reconcile_input_state();
+            return;
+        }
+        if self.canvas_key(focused, &key, mods) || self.mark_key(focused, &key, mods) {
             return;
         }
 
@@ -2076,6 +3471,31 @@ impl Scene {
             });
         }
         self.events.push(SceneEvent::KeyDown {
+            node: focused,
+            key,
+            mods,
+        });
+    }
+
+    /// Dispatch a key release to the focused node (`key-up`). Releases have
+    /// no built-in behaviour; they let apps end key-held interactions.
+    pub fn key_up(&mut self, key: Key, mods: Modifiers) {
+        if !self.input_open() {
+            return;
+        }
+        let Some(focused) = self.focused else {
+            return;
+        };
+        if !self.is_live_in_tree(focused)
+            || !self
+                .nodes
+                .get(&focused)
+                .is_some_and(SceneNode::is_focus_eligible)
+        {
+            self.reconcile_input_state();
+            return;
+        }
+        self.events.push(SceneEvent::KeyUp {
             node: focused,
             key,
             mods,
@@ -2331,7 +3751,20 @@ impl Scene {
         ))
     }
 
-    /// Dispatch a wheel / trackpad scroll delta at logical DIP point `(x_dip, y_dip)`.
+    /// Dispatch a normalized wheel / touchpad scroll of `(dx_dip, dy_dip)` at
+    /// logical DIP point `(x_dip, y_dip)`. The shell has already applied
+    /// `Shift` to swap axes.
+    /// Over an interactive `prim-canvas` the wheel zooms (`wheel:zoom`, or
+    /// `Ctrl` with `wheel:ctrl-zoom`) or pans (`wheel:scroll`) it instead.
+    pub fn wheel(&mut self, x_dip: f32, y_dip: f32, dx_dip: f32, dy_dip: f32, mods: Modifiers) {
+        if self.input_open() && self.canvas_wheel(x_dip, y_dip, dx_dip, dy_dip, mods) {
+            return;
+        }
+        self.scroll(x_dip, y_dip, dx_dip, dy_dip);
+    }
+
+    /// Scroll the nearest `prim-scroll` ancestor of the node under the
+    /// pointer by `(delta_x, delta_y)` DIPs.
     pub fn scroll(&mut self, x_dip: f32, y_dip: f32, delta_x: f32, delta_y: f32) {
         if !self.input_open() {
             return;
@@ -2384,9 +3817,23 @@ impl Scene {
     /// schedule another animation tick).
     pub fn step_transitions(&mut self, now_ms: u64) -> bool {
         self.now_ms = now_ms;
-        let mut any_active = false;
+        let mut any_active = self.step_viewports();
         let mut damaged_rects = Vec::new();
         let mut refresh_text_ids = Vec::new();
+        // Animated transforms move whole subtrees: damage before and after.
+        let affine_ids: Vec<NodeId> =
+            self.nodes
+                .values()
+                .filter(|n| {
+                    n.transitions.active.iter().any(|a| {
+                        matches!(a.prop, TransitionProp::Transform | TransitionProp::Scale)
+                    })
+                })
+                .map(|n| n.id)
+                .collect();
+        for &id in &affine_ids {
+            damaged_rects.push(self.subtree_damage_bounds(id));
+        }
 
         for node in self.nodes.values_mut() {
             if !node.transitions.has_active() {
@@ -2402,6 +3849,7 @@ impl Scene {
                 any_active = true;
             }
             if changed {
+                node.content_rev += 1;
                 damaged_rects.push(prev_bounds);
                 damaged_rects.push(node.damage_bounds());
                 if had_color && node.kind == NodeKind::Text {
@@ -2410,6 +3858,13 @@ impl Scene {
             }
         }
 
+        for &id in &affine_ids {
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.transform_rev += 1;
+            }
+            self.refresh_affines_below(id);
+            damaged_rects.push(self.subtree_damage_bounds(id));
+        }
         for r in damaged_rects {
             self.damage.mark_rect(r);
         }
@@ -2459,6 +3914,7 @@ impl Scene {
     }
 
     fn reconcile_input_state(&mut self) {
+        self.validate_marks();
         if let Some(cap) = self.captured
             && !self.is_capture_eligible(cap)
         {
@@ -2500,7 +3956,9 @@ impl Scene {
         self.input_open()
             && self.is_live_in_tree(id)
             && self.nodes.get(&id).is_some_and(|n| {
-                n.is_enabled() && n.input_props.capture_pointer == CapturePolicy::OnPress
+                n.is_enabled()
+                    && (n.input_props.capture_pointer == CapturePolicy::OnPress
+                        || self.pan_drag.is_some_and(|(canvas, _)| canvas == id))
             })
     }
 
@@ -2562,15 +4020,21 @@ impl Scene {
         let Some(node) = self.nodes.get(&node_id) else {
             return (0.0, 0.0);
         };
+        // Fractions are in the node's own (untransformed) layout box.
+        let local = untransform_point(
+            Point::new(f64::from(x_dip), f64::from(y_dip)),
+            node.world_affine(),
+        )
+        .unwrap_or(Point::new(f64::from(x_dip), f64::from(y_dip)));
         let w = node.abs_rect.width() as f32;
         let h = node.abs_rect.height() as f32;
         let xf = if w > 0.0 {
-            ((x_dip - node.abs_rect.x0 as f32) / w).clamp(0.0, 1.0)
+            ((local.x as f32 - node.abs_rect.x0 as f32) / w).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let yf = if h > 0.0 {
-            ((y_dip - node.abs_rect.y0 as f32) / h).clamp(0.0, 1.0)
+            ((local.y as f32 - node.abs_rect.y0 as f32) / h).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -2588,6 +4052,7 @@ impl Scene {
                 node.abs_rect.x1 + dx,
                 node.abs_rect.y1 + dy,
             );
+            node.transform_rev += 1;
             node.children.clone()
         };
         for cid in children {
@@ -2673,14 +4138,92 @@ fn measure_scene_node(
     taffy::LayoutOutput::from_outer_size(size)
 }
 
-fn unscale_point(pt: Point, rect: Rect, scale: f32) -> Point {
-    if (scale - 1.0).abs() <= f32::EPSILON {
-        return pt;
+/// Start of a transform loop: the identity, about the target's origin.
+fn loop_origin(target: Transform2D) -> Transform2D {
+    Transform2D {
+        origin_x_frac: target.origin_x_frac,
+        origin_y_frac: target.origin_y_frac,
+        ..Transform2D::IDENTITY
     }
-    let cx = (rect.x0 + rect.x1) * 0.5;
-    let cy = (rect.y0 + rect.y1) * 0.5;
-    let inv = 1.0 / f64::from(scale.max(0.001));
-    Point::new(cx + (pt.x - cx) * inv, cy + (pt.y - cy) * inv)
+}
+
+/// Parse `shape-path` SVG path data once; empty or invalid data draws nothing.
+fn parse_shape_path(value: &str) -> Option<BezPath> {
+    if value.trim().is_empty() {
+        return None;
+    }
+    BezPath::from_svg(value).ok()
+}
+
+/// Map a point through the inverse of `affine`; `None` when the transform is
+/// degenerate (zero scale collapses the node, so nothing can hit it).
+fn untransform_point(pt: Point, affine: Affine) -> Option<Point> {
+    if affine == Affine::IDENTITY {
+        return Some(pt);
+    }
+    let det = affine.determinant();
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    Some(affine.inverse() * pt)
+}
+
+/// Whether `pt` (in the node's untransformed layout space) hits the node
+/// itself under its `pick` policy. `inside_box` is the layout-box test.
+fn point_hits_node(node: &SceneNode, pt: Point, inside_box: bool) -> bool {
+    let path = (node.kind == NodeKind::Shape && node.shape_props.kind == ShapeKind::Path)
+        .then_some(node.shape_path.as_ref())
+        .flatten();
+    let hits_fill = || match path {
+        Some(path) => path_fill_contains(path, node, pt),
+        None => inside_box,
+    };
+    let hits_stroke = || match path {
+        Some(path) => path_stroke_contains(path, node, pt),
+        None => inside_box,
+    };
+    match node.input_props.pick {
+        PickMode::None => false,
+        PickMode::Bounds => inside_box,
+        PickMode::Fill => hits_fill(),
+        PickMode::Stroke => hits_stroke(),
+        PickMode::Auto | PickMode::VisiblePainted => match path {
+            Some(_) => {
+                let filled =
+                    node.effective_fill().is_some() || node.paint_props.fill_gradient.is_some();
+                let stroked =
+                    node.shape_props.stroke_color.is_some() && node.shape_props.stroke_width > 0.0;
+                (filled && hits_fill()) || (stroked && hits_stroke())
+            }
+            None if node.kind == NodeKind::Shape && node.shape_props.kind == ShapeKind::Path => {
+                false
+            }
+            None => inside_box,
+        },
+    }
+}
+
+/// Exact fill test of a `shape-path` (drawn relative to the node origin).
+fn path_fill_contains(path: &BezPath, node: &SceneNode, pt: Point) -> bool {
+    let local = Point::new(pt.x - node.abs_rect.x0, pt.y - node.abs_rect.y0);
+    let winding = path.winding(local);
+    match node.shape_props.fill_rule {
+        FillRule::NonZero => winding != 0,
+        FillRule::EvenOdd => winding % 2 != 0,
+    }
+}
+
+/// Whether `pt` lies within half the stroke width of a `shape-path` outline.
+fn path_stroke_contains(path: &BezPath, node: &SceneNode, pt: Point) -> bool {
+    use kurbo::ParamCurveNearest;
+    let half = f64::from(node.shape_props.stroke_width) * 0.5;
+    if half <= 0.0 {
+        return false;
+    }
+    let local = Point::new(pt.x - node.abs_rect.x0, pt.y - node.abs_rect.y0);
+    let limit = half * half;
+    path.segments()
+        .any(|seg| seg.nearest(local, 1e-3).distance_sq <= limit)
 }
 
 fn point_in_node_bounds(node: &SceneNode, pt: Point) -> bool {

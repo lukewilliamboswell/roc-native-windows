@@ -2602,6 +2602,40 @@ pub(crate) fn resolve_raster(
         .ok_or_else(|| "expected a raster capability".into())
 }
 
+/// A byte range of a file capability, checked on the window thread and
+/// read later on a worker (`buffer_bridge`). It holds the file open, so
+/// Roc may drop its handle once the command is sent.
+pub(crate) struct FileSlice {
+    entry: files::Entry,
+    start: u64,
+    len: u64,
+}
+
+impl FileSlice {
+    /// The number of bytes the slice reads.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Read the range. A file that shrank since the check fails.
+    pub(crate) fn read(&self) -> std::io::Result<Vec<u8>> {
+        self.entry.read_range(self.start, self.len)
+    }
+}
+
+/// The range `start..start + len` of file handle `token`. A folder, a
+/// decoded raster or a range outside the file is refused.
+pub(crate) fn resolve_file_slice(token: u64, start: u64, len: u64) -> Result<FileSlice> {
+    let entry = files::resolve(token)?;
+    if entry.folder.is_some() || entry.image.is_some() {
+        return Err("expected a file capability".into());
+    }
+    entry
+        .check_range(start, len)
+        .map_err(|error| format!("file range: {error}"))?;
+    Ok(FileSlice { entry, start, len })
+}
+
 /// Record one lifecycle event of effect `id`, if the observatory records
 /// effects. On a worker thread the turn is the job's id.
 #[inline]

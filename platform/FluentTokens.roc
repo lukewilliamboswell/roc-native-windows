@@ -444,6 +444,43 @@ FluentTokens := [].{
 		label : Rgba,
 	}
 
+	## Colours for data drawn on a canvas. The eight categorical hues are
+	## Okabe-Ito's colour-blind-safe set (grey in place of black), tuned per
+	## scheme to reach 3:1 non-text contrast on the window and card
+	## surfaces. `sequential` runs from the weakest to the strongest value
+	## and `diverging` from one extreme through a neutral midpoint to the
+	## other; both have five steps. Under High Contrast every entry is a
+	## system colour readable on the window colour.
+	DataVizTokens : {
+		categorical_1 : Rgba,
+		categorical_2 : Rgba,
+		categorical_3 : Rgba,
+		categorical_4 : Rgba,
+		categorical_5 : Rgba,
+		categorical_6 : Rgba,
+		categorical_7 : Rgba,
+		categorical_8 : Rgba,
+		sequential : List(Rgba),
+		diverging : List(Rgba),
+	}
+
+	## The eight categorical hues in order.
+	categorical_hues : DataVizTokens -> List(Rgba)
+	categorical_hues = |dv| [
+		dv.categorical_1,
+		dv.categorical_2,
+		dv.categorical_3,
+		dv.categorical_4,
+		dv.categorical_5,
+		dv.categorical_6,
+		dv.categorical_7,
+		dv.categorical_8,
+	]
+
+	## The categorical hue for series `index`, repeating after eight.
+	categorical : DataVizTokens, U64 -> Rgba
+	categorical = |dv, index| categorical_hues(dv).get(index % 8) ?? dv.categorical_1
+
 	## Complete Fluent 2 design token set derived from [SystemFacts].
 	Tokens : {
 		dark : Bool,
@@ -480,6 +517,7 @@ FluentTokens := [].{
 		progress : ProgressTokens,
 		badge : BadgeTokens,
 		typography : Typography,
+		data_viz : DataVizTokens,
 	}
 
 	## Derive the full Fluent 2 token set from a [SystemFacts] snapshot.
@@ -550,6 +588,90 @@ derive_typography = |ui_font| {
 		body_strong: { font_family: text_family, font_size: 14.0, font_weight: 600 },
 		subtitle: { font_family: display_family, font_size: 20.0, font_weight: 600 },
 		title: { font_family: display_family, font_size: 28.0, font_weight: 600 },
+	}
+}
+
+## Okabe-Ito hues darkened (light) or lightened (dark) just enough to reach
+## 3:1 on the scheme's window and card surfaces, with ColorBrewer-style
+## Blues and RdBu ramps ordered by distance from the surface.
+data_viz_standard : Bool -> FluentTokens.DataVizTokens
+data_viz_standard = |dark|
+	if dark {
+		{
+			categorical_1: SystemFacts.rgb(0xE6, 0x9F, 0x00),
+			categorical_2: SystemFacts.rgb(0x56, 0xB4, 0xE9),
+			categorical_3: SystemFacts.rgb(0x00, 0x9E, 0x73),
+			categorical_4: SystemFacts.rgb(0xF0, 0xE4, 0x42),
+			categorical_5: SystemFacts.rgb(0x26, 0x87, 0xBD),
+			categorical_6: SystemFacts.rgb(0xD5, 0x5E, 0x00),
+			categorical_7: SystemFacts.rgb(0xCC, 0x79, 0xA7),
+			categorical_8: SystemFacts.rgb(0x99, 0x99, 0x99),
+			sequential: [
+				SystemFacts.rgb(0x1B, 0x3A, 0x57),
+				SystemFacts.rgb(0x24, 0x60, 0x9A),
+				SystemFacts.rgb(0x31, 0x82, 0xBD),
+				SystemFacts.rgb(0x6B, 0xAE, 0xD6),
+				SystemFacts.rgb(0xC6, 0xDB, 0xEF),
+			],
+			diverging: [
+				SystemFacts.rgb(0xF4, 0xA5, 0x82),
+				SystemFacts.rgb(0xB6, 0x5A, 0x3E),
+				SystemFacts.rgb(0x4A, 0x4A, 0x4A),
+				SystemFacts.rgb(0x3F, 0x7F, 0xAF),
+				SystemFacts.rgb(0x92, 0xC5, 0xDE),
+			],
+		}
+	} else {
+		{
+			categorical_1: SystemFacts.rgb(0xB5, 0x7D, 0x00),
+			categorical_2: SystemFacts.rgb(0x43, 0x8E, 0xB8),
+			categorical_3: SystemFacts.rgb(0x00, 0x9A, 0x70),
+			categorical_4: SystemFacts.rgb(0x90, 0x88, 0x27),
+			categorical_5: SystemFacts.rgb(0x00, 0x72, 0xB2),
+			categorical_6: SystemFacts.rgb(0xD5, 0x5E, 0x00),
+			categorical_7: SystemFacts.rgb(0xBB, 0x6F, 0x99),
+			categorical_8: SystemFacts.rgb(0x86, 0x86, 0x86),
+			sequential: [
+				SystemFacts.rgb(0xDE, 0xEB, 0xF7),
+				SystemFacts.rgb(0x9E, 0xCA, 0xE1),
+				SystemFacts.rgb(0x6B, 0xAE, 0xD6),
+				SystemFacts.rgb(0x31, 0x82, 0xBD),
+				SystemFacts.rgb(0x08, 0x51, 0x9C),
+			],
+			diverging: [
+				SystemFacts.rgb(0xCA, 0x00, 0x20),
+				SystemFacts.rgb(0xF4, 0xA5, 0x82),
+				SystemFacts.rgb(0xD4, 0xD4, 0xD4),
+				SystemFacts.rgb(0x92, 0xC5, 0xDE),
+				SystemFacts.rgb(0x05, 0x71, 0xB0),
+			],
+		}
+	}
+
+## High Contrast data colours: the system pairs, each stepped toward
+## `window_text` until it reads at 3:1 on `window`; ramps blend from the
+## window colour toward the text and highlight colours.
+data_viz_high_contrast : SystemFacts.ContrastPalette -> FluentTokens.DataVizTokens
+data_viz_high_contrast = |hc| {
+	on_window = |color| FluentTokens.readable(color, hc.window_text, hc.window, 3.0)
+	toward = |color, pct| FluentTokens.mix(hc.window, color, pct)
+	{
+		categorical_1: on_window(hc.highlight),
+		categorical_2: on_window(hc.hotlight),
+		categorical_3: on_window(hc.window_text),
+		categorical_4: on_window(hc.gray_text),
+		categorical_5: on_window(hc.button_text),
+		categorical_6: on_window(hc.highlight_text),
+		categorical_7: on_window(hc.highlight),
+		categorical_8: on_window(hc.hotlight),
+		sequential: [20, 40, 60, 80, 100].map(|pct| toward(hc.window_text, pct)),
+		diverging: [
+			on_window(hc.highlight),
+			toward(hc.highlight, 50),
+			toward(hc.window_text, 15),
+			toward(hc.hotlight, 50),
+			on_window(hc.hotlight),
+		],
 	}
 }
 
@@ -879,6 +1001,7 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			critical: badge_sev,
 		},
 		typography,
+		data_viz: data_viz_high_contrast(hc),
 	}
 }
 
@@ -1314,6 +1437,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		progress,
 		badge,
 		typography,
+		data_viz: data_viz_standard(dark),
 	}
 }
 
@@ -1711,4 +1835,70 @@ expect {
 		and custom.caption.font_family == "Inter"
 		and custom.body.font_family == "Inter"
 		and custom.title.font_family == "Inter"
+}
+
+## Categorical data colours reach 3:1 on the window and card surfaces of both schemes, and ramps keep their order.
+expect {
+	check = |t| {
+		dv = t.data_viz
+		surfaces = [t.window, FluentTokens.blend_over(t.card, t.window), FluentTokens.blend_over(t.card_alt, t.window)]
+		contrast = |c| FluentTokens.contrast_ratio(c, t.window)
+		seq = dv.sequential.map(contrast)
+		div = dv.diverging.map(contrast)
+		mid = div.get(2) ?? 0.0
+		FluentTokens.categorical_hues(dv).all(|c| surfaces.all(|s| FluentTokens.contrast_ratio(c, s) >= 3.0))
+			and dv.sequential.len() == 5
+			and dv.diverging.len() == 5
+			and (seq.get(4) ?? 0.0) >= 3.0
+			and seq.map_with_index(|c, i| i == 0 or c > (seq.get(i - 1) ?? 0.0)).all(|ok| ok)
+			and (div.first() ?? 0.0) >= 3.0
+			and (div.last() ?? 0.0) >= 3.0
+			and div.map_with_index(|c, i| i == 2 or c > mid).all(|ok| ok)
+	}
+	check(FluentTokens.default_light) and check(FluentTokens.default_dark)
+}
+
+## The categorical hues stay distinct and repeat after eight series.
+expect {
+	dv = FluentTokens.default_light.data_viz
+	hues = FluentTokens.categorical_hues(dv)
+	distinct = hues.map_with_index(|c, i| hues.map_with_index(|d, j| i == j or c != d).all(|ok| ok)).all(|ok| ok)
+	distinct
+		and FluentTokens.categorical(dv, 0) == dv.categorical_1
+		and FluentTokens.categorical(dv, 9) == dv.categorical_2
+		and FluentTokens.default_dark.data_viz.categorical_1 != dv.categorical_1
+}
+
+## Under High Contrast every data colour reads at 3:1 on the system window colour and ramps move away from it.
+expect {
+	aquatic = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x20, 0x20, 0x20),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
+		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
+		button: SystemFacts.rgb(0x20, 0x20, 0x20),
+		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	}
+	desert = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0xFF, 0xFA, 0xEF),
+		window_text: SystemFacts.rgb(0x3D, 0x3D, 0x3D),
+		highlight: SystemFacts.rgb(0x90, 0x39, 0x09),
+		highlight_text: SystemFacts.rgb(0xFF, 0xFA, 0xEF),
+		button: SystemFacts.rgb(0xFF, 0xFA, 0xEF),
+		button_text: SystemFacts.rgb(0x3D, 0x3D, 0x3D),
+		hotlight: SystemFacts.rgb(0x1C, 0x5E, 0x75),
+		gray_text: SystemFacts.rgb(0x67, 0x67, 0x67),
+	}
+	check = |hc| {
+		dv = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(hc) }).data_viz
+		seq = dv.sequential.map(|c| FluentTokens.contrast_ratio(c, hc.window))
+		FluentTokens.categorical_hues(dv).all(|c| FluentTokens.contrast_ratio(c, hc.window) >= 3.0)
+			and (dv.diverging.first().map_ok(|c| FluentTokens.contrast_ratio(c, hc.window)) ?? 0.0) >= 3.0
+			and (dv.diverging.last().map_ok(|c| FluentTokens.contrast_ratio(c, hc.window)) ?? 0.0) >= 3.0
+			and (seq.last() ?? 0.0) >= 3.0
+			and seq.map_with_index(|c, i| i == 0 or c >= (seq.get(i - 1) ?? 0.0)).all(|ok| ok)
+	}
+	check(aquatic) and check(desert)
 }

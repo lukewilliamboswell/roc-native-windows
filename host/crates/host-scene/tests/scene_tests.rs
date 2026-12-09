@@ -1091,3 +1091,30 @@ fn wave2c_a11y_roles_and_selected_attribute_parse() {
     scene.set_attr(NodeId(3), "a11y-selected", "");
     assert_eq!(scene.node(NodeId(3)).unwrap().a11y.selected, None);
 }
+
+#[test]
+fn key_up_reaches_only_the_focused_node() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "100", "100");
+    let field = make_box(&mut scene, 2, "40", "20");
+    scene.set_attr(field, "focusable", "true");
+    scene.set_children(root, &[field]);
+    scene.set_root(Some(root));
+    scene.layout(100.0, 100.0, 1.0);
+
+    scene.key_up(Key::Named("F5".to_owned()), Modifiers::default());
+    assert!(scene.drain_events().is_empty(), "no focus, no key-up");
+
+    assert!(scene.set_focus(Some(field)));
+    scene.drain_events();
+    scene.key_up(Key::Tab, Modifiers::default());
+    assert_eq!(
+        scene.drain_events(),
+        vec![SceneEvent::KeyUp {
+            node: field,
+            key: Key::Tab,
+            mods: Modifiers::default(),
+        }]
+    );
+    assert_eq!(scene.focused(), Some(field), "releasing Tab moves nothing");
+}

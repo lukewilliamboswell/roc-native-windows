@@ -313,8 +313,12 @@ pub(crate) const ASSET_IMAGE_TAG: &str = "ui-asset-image";
 pub(crate) const RASTER_BIND_EVENT: &str = "roc-raster-bind";
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const SYSTEM_FACTS_EVENT: &str = "roc-system-facts";
+/// A `prim-layer` listens for this to learn its buffer binding (service
+/// kind 121, `buffer_bridge`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const BUFFER_BIND_EVENT: &str = "roc-buffer-bind";
 const INDEXED_TAGS: [&str; 1] = [ASSET_IMAGE_TAG];
-const INDEXED_EVENTS: [&str; 2] = [RASTER_BIND_EVENT, SYSTEM_FACTS_EVENT];
+const INDEXED_EVENTS: [&str; 3] = [RASTER_BIND_EVENT, SYSTEM_FACTS_EVENT, BUFFER_BIND_EVENT];
 
 #[derive(Clone)]
 pub(crate) enum Kind {
@@ -941,7 +945,8 @@ impl Tree {
     }
 
     /// The live nodes with a listener for an indexed event
-    /// (`RASTER_BIND_EVENT`), in key order.
+    /// (`RASTER_BIND_EVENT`, `SYSTEM_FACTS_EVENT`, `BUFFER_BIND_EVENT`), in
+    /// key order.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn listening(&self, event: &str) -> impl Iterator<Item = Key> + '_ {
         self.listening.get(event).into_iter().flatten().copied()

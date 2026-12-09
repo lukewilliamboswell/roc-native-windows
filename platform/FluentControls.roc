@@ -1,5 +1,6 @@
 import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
 import FluentTokens
+import Geometry
 import IconInternal
 import Primitive
 import SystemFacts
@@ -154,6 +155,14 @@ FluentControls := [].{
 	ProgressBarProps(ctx) := {
 		label : Signal(ctx, Str),
 		height : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.progress_ring`.
+	ProgressRingProps(ctx) := {
+		label : Signal(ctx, Str),
+		size : U32 ?? 32,
 		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
@@ -927,35 +936,7 @@ FluentControls := [].{
 		busy_caption = props.label.map(|label| if (label.is_empty()) "(busy)" else "${label} (busy)")
 
 		a11y = { state, label: props.label, tokens }.Engine.Signal.map(
-			|{ state: p, label, tokens: t }| match p {
-				Idle | Determinate({ total: 0, .. }) => Primitive.A11y.{
-					role: NoRole,
-					name: label,
-				}
-				Determinate({ completed, total }) => {
-					clamped = completed.min(total)
-					Primitive.A11y.{
-						role: Role(Progress),
-						name: label,
-						value_now: Val(clamped.to_f64()),
-						value_min: Val(0.0),
-						value_max: Val(total.to_f64()),
-						read_only: Bool.True,
-					}
-				}
-				Indeterminate =>
-					if t.reduced_motion {
-						Primitive.A11y.{
-							role: Role(Label),
-							name: if (label.is_empty()) "(busy)" else "${label} (busy)",
-						}
-					} else {
-						Primitive.A11y.{
-							role: Role(Progress),
-							name: label,
-						}
-					}
-			},
+			|{ state: p, label, tokens: t }| progress_a11y(p, label, t.reduced_motion),
 		)
 
 		bar_container_paint = { state, tokens }.Engine.Signal.map(
@@ -1104,6 +1085,39 @@ FluentControls := [].{
 		)
 	}
 
+	## Pure-Roc Fluent 2 progress ring (`progress.md`): a round-capped arc that
+	## sweeps clockwise from 12 o'clock for determinate progress, and a quarter
+	## arc spun by a host-side looping `transform` transition when
+	## indeterminate, so no frame re-sends geometry. Reduced motion holds the
+	## arc still and names it `(busy)`; Idle keeps the box and hides the ring.
+	progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	progress_ring = |state, props, tokens| {
+		size = props.size.max(16).to_f32()
+		a11y = { state, label: props.label, tokens }.Engine.Signal.map(
+			|{ state: p, label, tokens: t }| progress_a11y(p, label, t.reduced_motion),
+		)
+		ring = { state, tone: props.tone, tokens }.Engine.Signal.map(
+			|{ state: p, tone, tokens: t }| progress_ring_paint(p, size, progress_tone_color(t, tone), t.reduced_motion),
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ w: Px(size), h: Px(size) }),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "progress-ring"),
+					Engine.attr_s("spec-progress", state.map(progress_word)),
+				].concat(props.extra_attrs),
+			},
+			[
+				Primitive.shape({
+					layout: Engine.const(Primitive.Layout.{ w: Pct(100.0), h: Pct(100.0) }),
+					shape: ring,
+					input: { pick: Pick(NotPickable) },
+				}),
+			],
+		)
+	}
+
 	## Pure-Roc Fluent 2 dual-handle range slider (`range-slider.md`) with optional
 	## inline normalized histogram (`shape-bars`), centered 22 DIP thumbs over a
 	## `9..(W-9)` travel span, WinUI inner-thumb scale transitions (167/250 ms),
@@ -1212,18 +1226,36 @@ FluentControls := [].{
 
 				histogram_elem = Engine.when(
 					has_bins,
-					|| Primitive.shape({
-						layout: Engine.const(Primitive.Layout.{ w: Pct(100.0), h: Px(36.0) }),
-						shape: { bins: bins_l, value: clamped, enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
-							|{ bins, value: current, enabled, tokens: t }| {
-								active_color = if (enabled) t.slider.histogram_active else t.slider.disabled_active
-								muted_color = if (enabled) t.slider.histogram_muted else t.slider.disabled_track
-								Primitive.ShapePaint.{
-									kind: Bars(histogram_bars(bins, current, domain, active_color, muted_color)),
-								}
-							},
-						),
-					}),
+					|| Primitive.canvas(
+						{
+							layout: Engine.const(Primitive.Layout.{ w: Pct(100.0), h: Px(36.0) }),
+							a11y: Engine.const(Primitive.A11y.{ hidden: Bool.True }),
+							world: bins_l.map(histogram_world),
+							fit: Fill,
+							y_axis: YUp,
+						},
+						[
+							Primitive.layer({
+								key: "histogram",
+								kind: Rects({
+									x: bins_l.map(|bins| histogram_x(bins.len())),
+									y: Same(Engine.const(0.0)),
+									w: Same(Engine.const(histogram_bar_width)),
+									h: PerMark(bins_l.map(histogram_heights)),
+								}),
+								fill: PerMark(
+									{ count: bins_l.map(|bins| bins.len()), value: clamped, enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+										|{ count, value: current, enabled, tokens: t }| {
+											active_color = if (enabled) t.slider.histogram_active else t.slider.disabled_active
+											muted_color = if (enabled) t.slider.histogram_muted else t.slider.disabled_track
+											histogram_fills(count, current, domain, active_color, muted_color)
+										},
+									),
+								),
+								rect_radius: histogram_bar_radius,
+							}),
+						],
+					),
 					|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
 				)
 
@@ -2941,55 +2973,57 @@ FluentControls := [].{
 				clamped = rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
 				Ok(apply_thumb_value(base, thumb, clamped, domain))
 			}
-			Click | Expand | Collapse => Err(Ignored)
+			Click | Expand | Collapse | MarkClick(_) | MarkFocus(_) => Err(Ignored)
 		}
 	}
 
-	## Generate normalized `0..1` histogram `ShapeBar` geometry from `bins`, coloring
-	## bins inside `[low, high]` with `active_color` and outside bins with `muted_color`.
-	histogram_bars : List(U32), RangeValue, SliderDomain, FluentTokens.Rgba, FluentTokens.Rgba -> List(Primitive.ShapeBar)
-	histogram_bars = |bins, value, domain, active_color, muted_color| {
-		count = bins.len()
-		if count == 0 {
-			return []
-		}
-		max_bin = bins.fold(0.U32, U32.max)
-		if max_bin == 0 {
-			return []
-		}
-		low_f = frac_from_value(value.low, domain)
-		high_f = frac_from_value(value.high, domain)
-		slot : F32
-		slot = 1.0 / count.to_f32()
-		bar_w : F32
-		bar_w = slot * 0.78
-		inset_x : F32
-		inset_x = slot * 0.11
-		var $bars = List.with_capacity(count)
+	## World rectangle of a range-slider histogram: one unit per bin across
+	## and bin counts up (at least `1 x 1`).
+	histogram_world : List(U32) -> Geometry.WorldRect
+	histogram_world = |bins| Geometry.WorldRect.{
+		x: 0.0,
+		y: 0.0,
+		w: bins.len().max(1).to_f32(),
+		h: bins.fold(1.U32, U32.max).to_f32(),
+	}
+
+	## Left edge of each histogram bar: bars span the middle 78% of their bin.
+	histogram_x : U64 -> List(F32)
+	histogram_x = |count| {
+		var $xs = List.with_capacity(count)
 		var $idx = 0.U64
-		for bin in bins {
-			center : F32
-			center = ($idx.to_f32() + 0.5) * slot
-			in_range = center >= low_f and center <= high_f
-			h : F32
-			h = if bin == 0 {
-				0.0
-			} else {
-				(bin.to_f32() / max_bin.to_f32()).max(0.08)
-			}
-			$bars = $bars.append(
-				Primitive.ShapeBar.{
-					x: $idx.to_f32() * slot + inset_x,
-					y: 1.0 - h,
-					w: bar_w,
-					h,
-					r: 2.0,
-					color: if (in_range) active_color else muted_color,
-				},
-			)
+		while $idx < count {
+			$xs = $xs.append($idx.to_f32() + histogram_bar_inset)
 			$idx = $idx + 1
 		}
-		$bars
+		$xs
+	}
+
+	## Bar heights in bin counts; a non-empty bin stays at least 8% of the
+	## tallest so it remains visible.
+	histogram_heights : List(U32) -> List(F32)
+	histogram_heights = |bins| {
+		max_bin = bins.fold(0.U32, U32.max).to_f32()
+		bins.map(|bin| if (bin == 0) 0.0 else bin.to_f32().max(max_bin * 0.08))
+	}
+
+	## Per-bin fill: bins whose centre lies inside `[low, high]` use
+	## `active_color`, the rest `muted_color`. Depends on the bin count only,
+	## so dragging a thumb recolours without touching bar geometry.
+	histogram_fills : U64, RangeValue, SliderDomain, FluentTokens.Rgba, FluentTokens.Rgba -> List(Primitive.MarkColor)
+	histogram_fills = |count, value, domain, active_color, muted_color| {
+		low_f = frac_from_value(value.low, domain)
+		high_f = frac_from_value(value.high, domain)
+		var $fills = List.with_capacity(count)
+		var $idx = 0.U64
+		while $idx < count {
+			center : F32
+			center = ($idx.to_f32() + 0.5) / count.to_f32()
+			in_range = center >= low_f and center <= high_f
+			$fills = $fills.append(Color(if (in_range) active_color else muted_color))
+			$idx = $idx + 1
+		}
+		$fills
 	}
 
 	## Convert `Progress` into `Hidden`, `Indeterminate`, or clamped `Fraction(0.0..=1.0)`.
@@ -3125,7 +3159,7 @@ FluentControls := [].{
 				rounded = val.round_to_i64_try() ?? base
 				Ok(rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
 			}
-			Click | Expand | Collapse => Err(Ignored)
+			Click | Expand | Collapse | MarkClick(_) | MarkFocus(_) => Err(Ignored)
 		}
 	}
 
@@ -4014,6 +4048,85 @@ info_bar_tokens_for = |tokens, severity| match severity {
 	Critical => tokens.info_bar.error
 }
 
+## Progress semantics shared by the bar and the ring: hidden when Idle, a
+## read-only range when determinate, and `(busy)` text under reduced motion.
+progress_a11y : FluentControls.Progress, Str, Bool -> Primitive.A11y
+progress_a11y = |progress, label, reduced_motion| match progress {
+	Idle | Determinate({ total: 0, .. }) => Primitive.A11y.{
+		role: NoRole,
+		name: label,
+	}
+	Determinate({ completed, total }) => {
+		clamped = completed.min(total)
+		Primitive.A11y.{
+			role: Role(Progress),
+			name: label,
+			value_now: Val(clamped.to_f64()),
+			value_min: Val(0.0),
+			value_max: Val(total.to_f64()),
+			read_only: Bool.True,
+		}
+	}
+	Indeterminate =>
+		if reduced_motion {
+			Primitive.A11y.{
+				role: Role(Label),
+				name: if (label.is_empty()) "(busy)" else "${label} (busy)",
+			}
+		} else {
+			Primitive.A11y.{
+				role: Role(Progress),
+				name: label,
+			}
+		}
+}
+
+## One loop of the indeterminate ring, in ms: two turns per 1.6 s, the
+## Lottie's average 450 degrees per second.
+ring_spin_ms : U32
+ring_spin_ms = 1600
+
+## Ring paint for `size` DIPs (`progress.md` geometry): determinate radius
+## 0.4425 S and stroke 0.083125 S; indeterminate radius 0.4375 S and stroke
+## 0.09375 S, a quarter arc spinning unless motion is reduced.
+progress_ring_paint : FluentControls.Progress, F32, FluentTokens.Rgba, Bool -> Primitive.ShapePaint
+progress_ring_paint = |progress, size, color, reduced_motion| match FluentControls.progress_fraction(progress) {
+	Hidden => Primitive.ShapePaint.{ kind: Path(""), opacity: 0.0 }
+	Fraction(fraction) => Primitive.ShapePaint.{
+		kind: Path(progress_ring_path(size, size * 0.4425, fraction)),
+		stroke_color: Color(color),
+		stroke_width: size * 0.083125,
+		stroke_cap: Round,
+	}
+	Indeterminate => Primitive.ShapePaint.{
+		kind: Path(progress_ring_path(size, size * 0.4375, 0.25)),
+		stroke_color: Color(color),
+		stroke_width: size * 0.09375,
+		stroke_cap: Round,
+		transform: Primitive.Transform2D.{ rotate_deg: if (reduced_motion) 0.0 else 720.0 },
+		transitions: motion_transitions(reduced_motion, [{ prop: "transform", duration_ms: ring_spin_ms, ease: Linear, repeat: Loop }]),
+	}
+}
+
+## SVG path of a ring arc in a `size` box: radius `radius`, starting at 12
+## o'clock and sweeping `fraction` of a turn clockwise. A full turn is two
+## half arcs (an SVG arc cannot end where it starts); zero draws nothing.
+progress_ring_path : F32, F32, F32 -> Str
+progress_ring_path = |size, radius, fraction| {
+	c = size.to_f64() / 2.0
+	r = radius.to_f64()
+	start = "M ${c.to_str()} ${(c - r).to_str()}"
+	arc = |large, x, y| "A ${r.to_str()} ${r.to_str()} 0 ${large} 1 ${x.to_str()} ${y.to_str()}"
+	if fraction <= 0.0 {
+		""
+	} else if fraction >= 1.0 {
+		"${start} ${arc("1", c, c + r)} ${arc("1", c, c - r)}"
+	} else {
+		radians = fraction.to_f64() * F64.tau
+		"${start} ${arc(if (fraction > 0.5) "1" else "0", c + r * radians.sin(), c - r * radians.cos())}"
+	}
+}
+
 progress_tone_color : FluentTokens.Tokens, FluentControls.SemanticTone -> FluentTokens.Rgba
 progress_tone_color = |tokens, tone| match tone {
 	Accent => tokens.progress.accent
@@ -4364,6 +4477,19 @@ radio_item_view = |item, selected, group_enabled, items_enabled, on_select, toke
 		)
 	},
 )
+
+## Gap before each histogram bar, in bins (11% each side of a 78% bar).
+histogram_bar_inset : F32
+histogram_bar_inset = 0.11
+
+## Width of each histogram bar, in bins.
+histogram_bar_width : F32
+histogram_bar_width = 0.78
+
+## Histogram bar corner radius (`layer-rect-radius`). The host applies it in
+## world units, where it is clamped to half the bar width.
+histogram_bar_radius : F32
+histogram_bar_radius = 2.0
 
 indeterminate_progress_bars : FluentTokens.Rgba, F32 -> List(Primitive.ShapeBar)
 indeterminate_progress_bars = |color, radius| [
@@ -5003,21 +5129,24 @@ expect {
 		and a_click == Err(Ignored)
 }
 
-## Pure-Roc histogram bar generation normalizes heights to 0..1 and colors active vs muted bins.
+## Histogram columns: bins become unit-wide bars from the baseline, heights in bin counts with an 8% floor, colours by range.
 expect {
 	d = FluentControls.normalize_range({ min: 0, max: 100 }, 1)
 	active = SystemFacts.rgb(0, 95, 184)
 	muted = SystemFacts.rgb(180, 180, 180)
-	bars = FluentControls.histogram_bars([10, 40, 20, 0], { low: 25, high: 75 }, d, active, muted)
-	empty = FluentControls.histogram_bars([], { low: 0, high: 100 }, d, active, muted)
-	zeros = FluentControls.histogram_bars([0, 0, 0], { low: 0, high: 100 }, d, active, muted)
-	colors = bars.map(|b| b.color)
-	heights = bars.map(|b| b.h)
-	empty == []
-		and zeros == []
-		and bars.len() == 4
-		and colors == [muted, active, active, muted]
-		and heights == [0.25, 1.0, 0.5, 0.0]
+	world = FluentControls.histogram_world([10, 40, 20, 0])
+	fills = FluentControls.histogram_fills(4, { low: 25, high: 75 }, d, active, muted)
+	world == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 4.0, h: 40.0 }
+		and FluentControls.histogram_world([]) == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+		and FluentControls.histogram_world([0, 0]) == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 2.0, h: 1.0 }
+		and FluentControls.histogram_x(3) == [0.11, 1.11, 2.11]
+		and FluentControls.histogram_x(0) == []
+		and FluentControls.histogram_heights([10, 40, 20, 0]) == [10.0, 40.0, 20.0, 0.0]
+		and FluentControls.histogram_heights([1, 100]) == [8.0, 100.0]
+		and FluentControls.histogram_heights([0, 0, 0]) == [0.0, 0.0, 0.0]
+		and fills == [Color(muted), Color(active), Color(active), Color(muted)]
+		and FluentControls.histogram_fills(0, { low: 0, high: 100 }, d, active, muted) == []
+		and Primitive.encode_f32_list(FluentControls.histogram_x(3)) == "0.11,1.11,2.11"
 }
 
 ## Control helper functions map Progress, InfoBar a11y names, Expander chevron, visual state, and field a11y IDs.
@@ -5430,4 +5559,34 @@ expect {
 		and FluentControls.selection_word(Selected("alpha")) == "alpha"
 		and FluentControls.selection_from_key("") == NoSelection
 		and FluentControls.selection_from_key("alpha") == Selected("alpha")
+}
+
+## Progress rings draw nothing at zero, split a full turn into two arcs and
+## pick the large-arc flag past half a turn.
+expect {
+	empty = progress_ring_path(32.0, 14.0, 0.0)
+	full = progress_ring_path(32.0, 14.0, 1.0)
+	half = progress_ring_path(32.0, 14.0, 0.5)
+	most = progress_ring_path(32.0, 14.0, 0.75)
+	empty == ""
+		and full == "M 16 2 A 14 14 0 1 1 16 30 A 14 14 0 1 1 16 2"
+		and half.starts_with("M 16 2 A 14 14 0 0 1 ")
+		and most.starts_with("M 16 2 A 14 14 0 1 1 ")
+}
+
+## The indeterminate ring spins via a looping transform unless motion is
+## reduced; Idle hides the ring and its semantics.
+expect {
+	color = SystemFacts.rgb(0, 103, 192)
+	spinning = progress_ring_paint(Indeterminate, 32.0, color, Bool.False)
+	still = progress_ring_paint(Indeterminate, 32.0, color, Bool.True)
+	idle = progress_ring_paint(Idle, 32.0, color, Bool.False)
+	spinning.transform.rotate_deg == 720.0
+		and spinning.transitions == [{ prop: "transform", duration_ms: ring_spin_ms, ease: Linear, repeat: Loop }]
+		and spinning.stroke_width == 3.0
+		and still.transform.rotate_deg == 0.0
+		and still.transitions.is_empty()
+		and idle.opacity == 0.0
+		and progress_a11y(Indeterminate, "Sync", Bool.True).name == "Sync (busy)"
+		and progress_a11y(Idle, "Sync", Bool.False).role == NoRole
 }
