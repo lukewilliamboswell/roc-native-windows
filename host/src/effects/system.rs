@@ -7,11 +7,14 @@ use crate::wire::{Reader, put_str, service_answer};
 
 pub(super) const MACHINE_ID_KIND: u16 = 61;
 const MACHINE_ID_TAG: u16 = 86;
+pub(super) const LOCALE_INFO_KIND: u16 = 62;
+const LOCALE_INFO_TAG: u16 = 87;
 const SPEC_DEFAULT_MACHINE_ID_SEED: &str = "roc-native-windows-spec-machine";
 const MAX_FORMATTED: usize = 64;
 pub(super) const TIMEOUT_MS: u32 = 15_000;
 
-// Result codes in the first byte of regional (45), timestamp (46), or machine id (86) answers.
+// Result codes in the first byte of regional (45), timestamp (46), machine id (86),
+// or locale info (87) answers.
 const OK: u8 = 0;
 const UNAVAILABLE: u8 = 1;
 /// The host could not run the request: its work queue was full or the
@@ -79,6 +82,40 @@ pub(super) fn regional_answer(code: u8, locale: &str, zone: Option<&str>) -> Vec
         service_answer(true, 45, 0, &body)
     } else {
         service_answer(true, 45, 0, &[code])
+    }
+}
+
+pub(super) fn locale_info() -> Vec<u8> {
+    match regional::locale_info() {
+        Ok(info) => locale_info_answer(OK, Some(&info)),
+        Err(_) => locale_info_failure(UNAVAILABLE),
+    }
+}
+
+pub(super) fn locale_info_failure(code: u8) -> Vec<u8> {
+    locale_info_answer(code, None)
+}
+
+pub(super) fn locale_info_answer(code: u8, info: Option<&regional::LocaleInfo>) -> Vec<u8> {
+    if code == OK
+        && let Some(info) = info
+    {
+        let mut body = vec![OK];
+        put_str(&mut body, &info.locale_tag);
+        put_str(&mut body, &info.decimal_separator);
+        put_str(&mut body, &info.grouping_separator);
+        put_str(&mut body, &info.grouping);
+        put_str(&mut body, &info.currency_symbol);
+        body.push(info.currency_decimals);
+        body.push(info.currency_positive_format);
+        body.push(info.currency_negative_format);
+        put_str(&mut body, &info.negative_sign);
+        put_str(&mut body, &info.list_separator);
+        put_str(&mut body, &info.short_date_pattern);
+        put_str(&mut body, &info.short_time_pattern);
+        service_answer(true, LOCALE_INFO_TAG, 0, &body)
+    } else {
+        service_answer(true, LOCALE_INFO_TAG, 0, &[code])
     }
 }
 
@@ -369,5 +406,76 @@ mod tests {
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         );
+    }
+
+    #[test]
+    fn locale_info_round_trips_all_fields_and_frames_tag_87() {
+        let sample = regional::LocaleInfo {
+            locale_tag: "de-DE".into(),
+            decimal_separator: ",".into(),
+            grouping_separator: ".".into(),
+            grouping: "3;0".into(),
+            currency_symbol: "€".into(),
+            currency_decimals: 2,
+            currency_positive_format: 3,
+            currency_negative_format: 8,
+            negative_sign: "-".into(),
+            list_separator: ";".into(),
+            short_date_pattern: "dd.MM.yyyy".into(),
+            short_time_pattern: "HH:mm".into(),
+        };
+        let encoded = locale_info_answer(OK, Some(&sample));
+        assert!(encoded.starts_with(&[32, 1, 87, 0]));
+        assert_eq!(encoded[12], OK);
+
+        let mut reader = Reader::new(&encoded[13..]);
+        let decoded = regional::LocaleInfo {
+            locale_tag: reader.string().unwrap().to_owned(),
+            decimal_separator: reader.string().unwrap().to_owned(),
+            grouping_separator: reader.string().unwrap().to_owned(),
+            grouping: reader.string().unwrap().to_owned(),
+            currency_symbol: reader.string().unwrap().to_owned(),
+            currency_decimals: reader.u8().unwrap(),
+            currency_positive_format: reader.u8().unwrap(),
+            currency_negative_format: reader.u8().unwrap(),
+            negative_sign: reader.string().unwrap().to_owned(),
+            list_separator: reader.string().unwrap().to_owned(),
+            short_date_pattern: reader.string().unwrap().to_owned(),
+            short_time_pattern: reader.string().unwrap().to_owned(),
+        };
+        assert!(reader.done());
+        assert_eq!(decoded, sample);
+
+        assert_eq!(
+            locale_info_failure(UNAVAILABLE),
+            service_answer(true, 87, 0, &[1])
+        );
+        assert_eq!(
+            locale_info_failure(REFUSED),
+            service_answer(true, 87, 0, &[2])
+        );
+        assert_eq!(
+            locale_info_failure(TIMED_OUT),
+            service_answer(true, 87, 0, &[5])
+        );
+
+        let live = locale_info();
+        assert!(live.starts_with(&[32, 1, 87, 0]));
+        assert_eq!(live[12], OK);
+        let mut live_reader = Reader::new(&live[13..]);
+        let live_tag = live_reader.string().unwrap();
+        assert!(!live_tag.is_empty());
+        let _decimal = live_reader.string().unwrap();
+        let _grouping_sep = live_reader.string().unwrap();
+        let _grouping = live_reader.string().unwrap();
+        let _currency = live_reader.string().unwrap();
+        let _decimals = live_reader.u8().unwrap();
+        let _pos_fmt = live_reader.u8().unwrap();
+        let _neg_fmt = live_reader.u8().unwrap();
+        let _neg_sign = live_reader.string().unwrap();
+        let _list_sep = live_reader.string().unwrap();
+        let _short_date = live_reader.string().unwrap();
+        let _short_time = live_reader.string().unwrap();
+        assert!(live_reader.done());
     }
 }

@@ -45,6 +45,28 @@ System := [].{
 	FormattedTime : { date : Str, time : Str }
 	TimestampProps := { zone : [Local, Utc] ?? Local, date : [ShortDate, LongDate] ?? ShortDate }
 
+	## Windows user locale formatting conventions returned by `GetLocaleInfoEx`.
+	## Query once and keep in state so numbers, currencies, CSV delimiters, and
+	## short date/time patterns can be formatted synchronously in pure Roc.
+	LocaleInfo := {
+		locale_tag : Str,
+		decimal_separator : Str,
+		grouping_separator : Str,
+		grouping : Str,
+		currency_symbol : Str,
+		currency_decimals : U8,
+		currency_positive_format : U8,
+		currency_negative_format : U8,
+		negative_sign : Str,
+		list_separator : Str,
+		short_date_pattern : Str,
+		short_time_pattern : Str,
+	}.{
+
+		## Compare all locale formatting conventions for equality.
+		is_eq : _
+	}
+
 	## Sample Windows' monotonic millisecond clock.
 	monotonic : {} -> Engine.Ask(Mark, Failure)
 	monotonic = |_| EngineHost.service_ask(
@@ -69,6 +91,21 @@ System := [].{
 			local_refusal: None,
 		},
 		read_regional,
+	)
+
+	## Read Windows' current user locale formatting conventions (`GetLocaleInfoEx`),
+	## including numeric separators, digit grouping, currency formatting, negative
+	## sign, list/CSV separator, and short date/time patterns.
+	locale_info : {} -> Engine.Ask(LocaleInfo, RegionalFailure)
+	locale_info = |_| EngineHost.service_ask(
+		{
+			kind: locale_info_kind,
+			payload: [],
+			handles: [],
+			policy: one_shot_policy,
+			local_refusal: None,
+		},
+		read_locale_info,
 	)
 
 	## Format up to 64 signed Unix millisecond values in Windows regional settings.
@@ -172,6 +209,9 @@ format_time_kind = 44
 
 machine_id_kind : U16
 machine_id_kind = 61
+
+locale_info_kind : U16
+locale_info_kind = 62
 
 one_shot_policy : EngineHost.ServicePolicy
 one_shot_policy = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
@@ -309,6 +349,49 @@ decode_machine_id = |bytes| {
 	Ok(fingerprint)
 }
 
+read_locale_info : EngineHost.ServiceOutcome -> Try(System.LocaleInfo, System.RegionalFailure)
+read_locale_info = |outcome| match outcome {
+	Answered({ tag: 87, payload: [0, .. as rest], handles: [] }) =>
+		Ok(decode_locale_info(rest) ?? crash "contract: malformed locale info result")
+	Answered({ tag: 87, payload: [1], handles: [] }) => Err(Unavailable)
+	Answered({ tag: 87, payload: [2], handles: [] }) | Refused => Err(Refused)
+	Answered({ tag: 87, payload: [5], handles: [] }) => Err(TimedOut)
+	_ => crash "contract: locale info received an unrelated result"
+}
+
+decode_locale_info : List(U8) -> Try(System.LocaleInfo, WireDecodeError)
+decode_locale_info = |bytes| {
+	(locale_tag, at1) = ServiceWire.get_str(bytes, 0) ? |err| Wire(err)
+	(decimal_separator, at2) = ServiceWire.get_str(bytes, at1) ? |err| Wire(err)
+	(grouping_separator, at3) = ServiceWire.get_str(bytes, at2) ? |err| Wire(err)
+	(grouping, at4) = ServiceWire.get_str(bytes, at3) ? |err| Wire(err)
+	(currency_symbol, at5) = ServiceWire.get_str(bytes, at4) ? |err| Wire(err)
+	currency_decimals = bytes.get(at5) ? |_| Wire(ShortOperand)
+	currency_positive_format = bytes.get(at5 + 1) ? |_| Wire(ShortOperand)
+	currency_negative_format = bytes.get(at5 + 2) ? |_| Wire(ShortOperand)
+	(negative_sign, at6) = ServiceWire.get_str(bytes, at5 + 3) ? |err| Wire(err)
+	(list_separator, at7) = ServiceWire.get_str(bytes, at6) ? |err| Wire(err)
+	(short_date_pattern, at8) = ServiceWire.get_str(bytes, at7) ? |err| Wire(err)
+	(short_time_pattern, end) = ServiceWire.get_str(bytes, at8) ? |err| Wire(err)
+	if end != bytes.len() {
+		return Err(TrailingBytes)
+	}
+	Ok({
+		locale_tag,
+		decimal_separator,
+		grouping_separator,
+		grouping,
+		currency_symbol,
+		currency_decimals,
+		currency_positive_format,
+		currency_negative_format,
+		negative_sign,
+		list_separator,
+		short_date_pattern,
+		short_time_pattern,
+	})
+}
+
 expect System.Mark.elapsed_ms_since(System.Mark.(12), System.Mark.(3)) == Ok(9)
 
 ## A job's clock and random answers decode to their value or the failure
@@ -337,11 +420,79 @@ expect {
 expect {
 	answer = |tag, code| Answered({ tag, payload: [code], handles: [] })
 	regional = [1, 2, 5].map(|code| read_regional(answer(45, code)))
+	locale = [read_locale_info(answer(87, 1)), read_locale_info(answer(87, 2)), read_locale_info(Refused), read_locale_info(answer(87, 5))]
 	formatted = [1, 2, 3, 4, 5].map(|code| read_formatted_times(answer(46, code)))
 	machine = [read_machine_id(answer(86, 1)), read_machine_id(answer(86, 2)), read_machine_id(Refused)]
 	regional == [Err(Unavailable), Err(Refused), Err(TimedOut)]
+		and locale == [Err(Unavailable), Err(Refused), Err(Refused), Err(TimedOut)]
 		and formatted == [Err(Unavailable), Err(Refused), Err(TooLarge), Err(OutsideRange), Err(TimedOut)]
 		and read_monotonic(answer(44, 1)) == Err(Unavailable)
 		and machine == [Err(Unavailable), Err(Refused), Err(Refused)]
 		and [1, 2, 5, 6].map(|code| read_random(answer(30, code))) == [Err(Unavailable), Err(TooLarge), Err(Refused), Err(Unavailable)]
+}
+
+## A locale info answer decodes all twelve Windows formatting fields including UTF-8 currency symbols.
+expect {
+	body =
+		[]
+			|> ServiceWire.put_str("de-DE")
+			|> ServiceWire.put_str(",")
+			|> ServiceWire.put_str(".")
+			|> ServiceWire.put_str("3;0")
+			|> ServiceWire.put_str("€")
+			|> List.append(2)
+			|> List.append(3)
+			|> List.append(8)
+			|> ServiceWire.put_str("-")
+			|> ServiceWire.put_str(";")
+			|> ServiceWire.put_str("dd.MM.yyyy")
+			|> ServiceWire.put_str("HH:mm")
+	expected : System.LocaleInfo
+	expected = {
+		locale_tag: "de-DE",
+		decimal_separator: ",",
+		grouping_separator: ".",
+		grouping: "3;0",
+		currency_symbol: "€",
+		currency_decimals: 2,
+		currency_positive_format: 3,
+		currency_negative_format: 8,
+		negative_sign: "-",
+		list_separator: ";",
+		short_date_pattern: "dd.MM.yyyy",
+		short_time_pattern: "HH:mm",
+	}
+	read_locale_info(Answered({ tag: 87, payload: [0].concat(body), handles: [] })) == Ok(expected)
+}
+
+## Malformed locale info wire payloads return structured decode errors rather than silently truncating.
+expect {
+	valid =
+		[]
+			|> ServiceWire.put_str("en-AU")
+			|> ServiceWire.put_str(".")
+			|> ServiceWire.put_str(",")
+			|> ServiceWire.put_str("3;0")
+			|> ServiceWire.put_str("$")
+			|> List.append(2)
+			|> List.append(0)
+			|> List.append(1)
+			|> ServiceWire.put_str("-")
+			|> ServiceWire.put_str(",")
+			|> ServiceWire.put_str("d/MM/yyyy")
+			|> ServiceWire.put_str("h:mm tt")
+	short_numeric =
+		[]
+			|> ServiceWire.put_str("en-AU")
+			|> ServiceWire.put_str(".")
+			|> ServiceWire.put_str(",")
+			|> ServiceWire.put_str("3;0")
+			|> ServiceWire.put_str("$")
+			|> List.append(2)
+	invalid_utf8 = ServiceWire.put_u32([], 2).concat([0xff, 0xfe])
+	decode_locale_info([]) == Err(Wire(ShortOperand))
+		and decode_locale_info(short_numeric) == Err(Wire(ShortOperand))
+		and decode_locale_info(invalid_utf8) == Err(Wire(InvalidUtf8))
+		and decode_locale_info(valid.drop_last(1)) == Err(Wire(ShortText))
+		and decode_locale_info(valid.append(0)) == Err(TrailingBytes)
 }

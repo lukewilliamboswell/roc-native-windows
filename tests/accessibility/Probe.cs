@@ -193,8 +193,9 @@ public static class RocWindowsAccessibility
         Find(pages, "Components", ControlType.TabItem);
     }
 
-    // A toggle switch is a native check box: UIA reads its name and state
-    // through the Toggle pattern, and Space toggles it.
+    // A toggle switch exposes its name and state through the Toggle pattern,
+    // and Space toggles it. Windowless AccessKit controls report
+    // NativeWindowHandle == 0, so Space is posted to the hosting HWND.
     private static void ToggleSwitch(AutomationElement root, string name)
     {
         var control = Find(root, name, ControlType.CheckBox);
@@ -205,8 +206,9 @@ public static class RocWindowsAccessibility
         WaitFor(name + " toggles through UI Automation", () =>
             toggle.Current.ToggleState != initial ? control : null);
         FocusControl(control);
-        var hwnd = new IntPtr(control.Current.NativeWindowHandle);
-        Require(PostMessage(hwnd, 0x100, new UIntPtr(0x20), new IntPtr(1))
+        var hwnd = ResolveWindowHandle(control, root);
+        Require(hwnd != IntPtr.Zero
+                && PostMessage(hwnd, 0x100, new UIntPtr(0x20), new IntPtr(1))
                 && PostMessage(hwnd, 0x101, new UIntPtr(0x20), new IntPtr(unchecked((int)0xC0000001))),
                 "Could not post Space to " + name + ".");
         WaitFor(name + " toggles back with Space", () =>
@@ -278,24 +280,24 @@ public static class RocWindowsAccessibility
         }
         var dateHint = date.Current.HelpText;
         var timeHint = time.Current.HelpText;
-        CheckCivilValidation(date, "1900-02-29", "Enter a valid date.", dateHint);
+        CheckCivilValidation(root, date, "1900-02-29", "Enter a valid date.", dateHint);
         SetValue(date, "2000-02-29");
-        PostKey(date, 0x0d);
+        PostKey(date, 0x0d, root);
         WaitFor("valid date enables the time field", () => time.Current.IsEnabled ? time : null);
-        CheckCivilValidation(time, "24:01", "Enter a valid time.", timeHint);
+        CheckCivilValidation(root, time, "24:01", "Enter a valid time.", timeHint);
         SetValue(time, "23:15");
-        PostKey(time, 0x0d);
+        PostKey(time, 0x0d, root);
         WaitFor("valid time is committed", () => time.Current.HelpText == timeHint && Value(time) != ""
             ? time : null);
         FocusControl(date);
         SetValue(date, "");
-        PostKey(date, 0x0d);
+        PostKey(date, 0x0d, root);
         WaitFor("clearing the date clears the time and restores both hints", () =>
             date.Current.HelpText == dateHint && time.Current.HelpText == timeHint &&
             Value(date) == "" && Value(time) == "" && !time.Current.IsEnabled ? date : null);
         var chooser = Find(root, "Choose date", ControlType.Button);
         FocusControl(chooser);
-        PostKey(chooser, 0x0d);
+        PostKey(chooser, 0x0d, root);
         var calendar = WaitFor("owned date chooser", () => ActivePopup(root, "Choose date for New due date"));
         Find(calendar, "Cancel", ControlType.Button);
         PostKey(calendar, 0x1b);
@@ -330,14 +332,14 @@ public static class RocWindowsAccessibility
             ? opener : null);
     }
 
-    private static void CheckCivilValidation(AutomationElement field, string invalid, string error, string hint)
+    private static void CheckCivilValidation(AutomationElement root, AutomationElement field, string invalid, string error, string hint)
     {
         FocusControl(field);
         SetValue(field, invalid);
-        PostKey(field, 0x0d);
+        PostKey(field, 0x0d, root);
         WaitFor(error + " is exposed on the edit", () =>
             field.Current.HelpText == error + " " + hint ? field : null);
-        PostKey(field, 0x1b);
+        PostKey(field, 0x1b, root);
         WaitFor("Escape restores the hint on " + field.Current.Name, () =>
             field.Current.HelpText == hint && Value(field) == "" ? field : null);
     }
@@ -556,7 +558,7 @@ public static class RocWindowsAccessibility
                 "Rejected edit changed the committed value or live cell identity.");
         sameCell.SetFocus();
         WaitFor("Counted cell takes focus", () => CurrentFocus(sameCell), ForegroundWindowDetails);
-        PostKey(grid, 0x71); // F2 enters a native EDIT.
+        PostKey(grid, 0x71, root); // F2 enters a native EDIT.
         var editor = WaitFor("native Counted editor takes focus", () =>
         {
             var focused = AutomationElement.FocusedElement;
@@ -584,7 +586,7 @@ public static class RocWindowsAccessibility
         SetValue(editor, "9");
         Require(Value(editor) == "9" && Value(sameCell) == "7",
                 "The EDIT and the committed cell must expose their own values.");
-        PostKey(editor, 0x1b); // Escape cancels the draft and refocuses the cell.
+        PostKey(editor, 0x1b, root); // Escape cancels the draft and refocuses the cell.
         WaitFor("Counted cell regains focus", () => CurrentFocus(sameCell));
         Require(Value(sameCell) == "7", "Escape committed the editor draft.");
         labelsSelection.AddToSelection();
@@ -649,9 +651,28 @@ public static class RocWindowsAccessibility
             control.Current.HasKeyboardFocus ? control : null, ForegroundWindowDetails);
     }
 
-    private static void PostKey(AutomationElement target, int key)
+    private static IntPtr ResolveWindowHandle(AutomationElement target, AutomationElement fallbackRoot = null)
     {
-        var hwnd = new IntPtr(target.Current.NativeWindowHandle);
+        var current = target;
+        while (current != null && !Automation.Compare(current, AutomationElement.RootElement))
+        {
+            var hwnd = new IntPtr(current.Current.NativeWindowHandle);
+            if (hwnd != IntPtr.Zero) return hwnd;
+            try
+            {
+                current = TreeWalker.RawViewWalker.GetParent(current);
+            }
+            catch (ElementNotAvailableException)
+            {
+                break;
+            }
+        }
+        return fallbackRoot == null ? IntPtr.Zero : new IntPtr(fallbackRoot.Current.NativeWindowHandle);
+    }
+
+    private static void PostKey(AutomationElement target, int key, AutomationElement fallbackRoot = null)
+    {
+        var hwnd = ResolveWindowHandle(target, fallbackRoot);
         var name = target.Current.Name;
         Require(hwnd != IntPtr.Zero && PostMessage(hwnd, 0x100, new UIntPtr((uint)key), new IntPtr(1)),
                 "Could not post a native key to " + name + ".");

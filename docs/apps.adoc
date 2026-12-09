@@ -565,7 +565,14 @@ the order returns `OutOfOrder`.
 
 `boot.languages` contains the user's ordered Windows display languages.
 Use `System.regional_settings({})` for the separate formatting locale
-and optional Windows time-zone key. For local offsets, use
+and optional Windows time-zone key. Use `System.locale_info({})` to query
+Windows user locale formatting conventions once (`GetLocaleInfoEx`)—including
+`locale_tag`, `decimal_separator`, `grouping_separator`, `grouping`,
+`currency_symbol`, `currency_decimals`, `currency_positive_format`,
+`currency_negative_format`, `negative_sign`, `list_separator` (for
+Excel-compatible CSV), `short_date_pattern`, and `short_time_pattern`—so
+numbers, currencies, and CSV output can be formatted synchronously in pure Roc.
+For local offsets, use
 `boot.zone.offset_at(unix_ms)` and handle `OutsideZone` by requesting a
 fresh `Engine.environment({})` snapshot. The zone table uses minutes
 east of UTC and has inclusive bounds. Windows zone keys are provided in

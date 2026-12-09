@@ -12,6 +12,43 @@ pub(crate) struct Zone {
     pub(crate) offsets: Vec<(i64, i32)>,
 }
 
+/// Windows user locale formatting conventions returned by `GetLocaleInfoEx`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocaleInfo {
+    pub(crate) locale_tag: String,
+    pub(crate) decimal_separator: String,
+    pub(crate) grouping_separator: String,
+    pub(crate) grouping: String,
+    pub(crate) currency_symbol: String,
+    pub(crate) currency_decimals: u8,
+    pub(crate) currency_positive_format: u8,
+    pub(crate) currency_negative_format: u8,
+    pub(crate) negative_sign: String,
+    pub(crate) list_separator: String,
+    pub(crate) short_date_pattern: String,
+    pub(crate) short_time_pattern: String,
+}
+
+impl LocaleInfo {
+    /// Deterministic US-English locale conventions for behaviour specs.
+    pub(crate) fn simulated(locale_tag: &str) -> Self {
+        Self {
+            locale_tag: locale_tag.to_owned(),
+            decimal_separator: ".".into(),
+            grouping_separator: ",".into(),
+            grouping: "3;0".into(),
+            currency_symbol: "$".into(),
+            currency_decimals: 2,
+            currency_positive_format: 0,
+            currency_negative_format: 0,
+            negative_sign: "-".into(),
+            list_separator: ",".into(),
+            short_date_pattern: "M/d/yyyy".into(),
+            short_time_pattern: "h:mm tt".into(),
+        }
+    }
+}
+
 impl Zone {
     pub(crate) fn constant(now: i64, days: u16, minutes: i32) -> Self {
         let (from, until) = reach(now, days);
@@ -155,6 +192,8 @@ mod native {
     use windows_sys::core::{s, w};
 
     const FILETIME_UNIX_EPOCH: i128 = 116_444_736_000_000_000;
+    // WinNls.h defines `LOCALE_NAME_USER_DEFAULT` as `NULL`, which `windows-sys` omits.
+    const LOCALE_NAME_USER_DEFAULT: *const u16 = null();
     pub(crate) const MAX_RANDOM: u64 = 65_536;
 
     #[derive(Clone, Copy)]
@@ -236,6 +275,63 @@ mod native {
             return Err("Windows regional locale unavailable".into());
         }
         String::from_utf16(&name[..len as usize - 1]).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn locale_info() -> Result<LocaleInfo> {
+        Ok(LocaleInfo {
+            locale_tag: locale_string(LOCALE_SNAME)?,
+            decimal_separator: locale_string(LOCALE_SDECIMAL)?,
+            grouping_separator: locale_string(LOCALE_STHOUSAND)?,
+            grouping: locale_string(LOCALE_SGROUPING)?,
+            currency_symbol: locale_string(LOCALE_SCURRENCY)?,
+            currency_decimals: locale_u8(LOCALE_ICURRDIGITS)?,
+            currency_positive_format: locale_u8(LOCALE_ICURRENCY)?,
+            currency_negative_format: locale_u8(LOCALE_INEGCURR)?,
+            negative_sign: locale_string(LOCALE_SNEGATIVESIGN)?,
+            list_separator: locale_string(LOCALE_SLIST)?,
+            short_date_pattern: locale_string(LOCALE_SSHORTDATE)?,
+            short_time_pattern: locale_string(LOCALE_SSHORTTIME)?,
+        })
+    }
+
+    fn locale_string(kind: u32) -> Result<String> {
+        // SAFETY: `LOCALE_NAME_USER_DEFAULT` selects user locale preferences including overrides.
+        let len =
+            unsafe { GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, kind, std::ptr::null_mut(), 0) };
+        if len <= 0 {
+            return Err("Windows locale setting unavailable".into());
+        }
+        let mut buffer = vec![0u16; len as usize];
+        // SAFETY: `buffer` has the exact UTF-16 length reported by the size query.
+        let written =
+            unsafe { GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, kind, buffer.as_mut_ptr(), len) };
+        if written <= 0 {
+            return Err("Windows locale setting unavailable".into());
+        }
+        let end = buffer[..written as usize]
+            .iter()
+            .position(|&word| word == 0)
+            .unwrap_or(written as usize);
+        String::from_utf16(&buffer[..end])
+            .map_err(|_| "Windows locale setting unavailable".to_string())
+    }
+
+    fn locale_u8(kind: u32) -> Result<u8> {
+        let mut value: u32 = 0;
+        let units = (size_of::<u32>() / size_of::<u16>()) as i32;
+        // SAFETY: `LOCALE_RETURN_NUMBER` writes a 32-bit unsigned integer into `value`.
+        let written = unsafe {
+            GetLocaleInfoEx(
+                LOCALE_NAME_USER_DEFAULT,
+                kind | LOCALE_RETURN_NUMBER,
+                (&raw mut value).cast::<u16>(),
+                units,
+            )
+        };
+        if written <= 0 {
+            return Err("Windows locale numeric setting unavailable".into());
+        }
+        u8::try_from(value).map_err(|_| "Windows locale numeric setting out of range".into())
     }
 
     pub(crate) fn format_timestamps(
@@ -516,6 +612,55 @@ mod native {
                 disabled.0.DynamicDaylightTimeDisabled = true;
                 assert_eq!(disabled.table(now, 366).unwrap().offsets.len(), 1, "{name}");
             }
+        }
+
+        #[test]
+        fn windows_locale_info_returns_sensible_user_defaults() {
+            let info = locale_info().expect("Windows user locale info must be readable");
+            assert!(
+                !info.locale_tag.is_empty(),
+                "locale_tag should not be empty"
+            );
+            assert!(
+                !info.decimal_separator.is_empty(),
+                "decimal_separator should not be empty"
+            );
+            assert!(!info.grouping.is_empty(), "grouping should not be empty");
+            assert!(
+                !info.currency_symbol.is_empty(),
+                "currency_symbol should not be empty"
+            );
+            assert!(
+                info.currency_decimals <= 9,
+                "unexpected currency_decimals: {}",
+                info.currency_decimals
+            );
+            assert!(
+                info.currency_positive_format <= 3,
+                "unexpected currency_positive_format: {}",
+                info.currency_positive_format
+            );
+            assert!(
+                info.currency_negative_format <= 15,
+                "unexpected currency_negative_format: {}",
+                info.currency_negative_format
+            );
+            assert!(
+                !info.negative_sign.is_empty(),
+                "negative_sign should not be empty"
+            );
+            assert!(
+                !info.list_separator.is_empty(),
+                "list_separator should not be empty"
+            );
+            assert!(
+                !info.short_date_pattern.is_empty(),
+                "short_date_pattern should not be empty"
+            );
+            assert!(
+                !info.short_time_pattern.is_empty(),
+                "short_time_pattern should not be empty"
+            );
         }
     }
 }

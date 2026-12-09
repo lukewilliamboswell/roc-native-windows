@@ -1973,6 +1973,18 @@ impl Effects {
                 };
                 self.answer(id, answer);
             }
+            system::LOCALE_INFO_KIND => {
+                if !handles.is_empty() {
+                    return Err("locale info request takes no handles".into());
+                }
+                if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.options.live_time) {
+                    let info =
+                        crate::regional::LocaleInfo::simulated(&spec.options.regional.locale);
+                    self.answer(id, system::locale_info_answer(0, Some(&info)));
+                } else {
+                    self.system_request(id, system::locale_info_failure, system::locale_info);
+                }
+            }
             48 => {
                 if handles.len() != 1 {
                     return Err("file path request requires one file handle".into());
@@ -3878,6 +3890,55 @@ offset 100 60",
         assert_eq!(
             spec_override.get(&4),
             Some(&system::machine_id_answer(0, "other-machine-fingerprint"))
+        );
+    }
+
+    #[test]
+    fn locale_info_serves_live_and_spec_values() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        // Reject handles.
+        assert!(
+            effects
+                .start(1, system::LOCALE_INFO_KIND, 0, &[42], &mut Reader::new(&[]))
+                .is_err()
+        );
+
+        // Live mode returns tag 87 with all 12 locale fields.
+        effects
+            .start(2, system::LOCALE_INFO_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let live = answers(&mut effects, &receive, 1);
+        let live_payload = live.get(&2).unwrap();
+        assert!(live_payload.starts_with(&[32, 1, 87, 0]));
+        assert_eq!(live_payload[12], 0);
+        let mut reader = Reader::new(&live_payload[13..]);
+        assert!(!reader.string().unwrap().is_empty()); // locale_tag
+        assert!(!reader.string().unwrap().is_empty()); // decimal_separator
+        let _ = reader.string().unwrap(); // grouping_separator
+        assert!(!reader.string().unwrap().is_empty()); // grouping
+        assert!(!reader.string().unwrap().is_empty()); // currency_symbol
+        let _ = reader.u8().unwrap(); // currency_decimals
+        let _ = reader.u8().unwrap(); // currency_positive_format
+        let _ = reader.u8().unwrap(); // currency_negative_format
+        assert!(!reader.string().unwrap().is_empty()); // negative_sign
+        assert!(!reader.string().unwrap().is_empty()); // list_separator
+        assert!(!reader.string().unwrap().is_empty()); // short_date_pattern
+        assert!(!reader.string().unwrap().is_empty()); // short_time_pattern
+        assert!(reader.done());
+
+        // Spec mode returns deterministic US-English conventions with the spec locale tag.
+        let spec = spec_options(1);
+        let expected = crate::regional::LocaleInfo::simulated(&spec.regional.locale);
+        effects.spec = Some(SpecState::new(spec));
+        effects
+            .start(3, system::LOCALE_INFO_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let simulated = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            simulated.get(&3),
+            Some(&system::locale_info_answer(0, Some(&expected)))
         );
     }
 
