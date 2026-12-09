@@ -697,10 +697,14 @@ FluentDataGrid := [].{
 	## Light/Dark/Custom-Accent/High-Contrast palette directly from the window's
 	## `SceneTokens` table (zero `roc-system-facts` / zero Roc turns).
 	hosted_data_grid : DataGridProps(ctx), Elem(ctx) -> Elem(ctx)
-	hosted_data_grid = |props, rows|
+	hosted_data_grid = |props, rows| {
+		layout = match props.height {
+			Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) }
+			AutoRows | Fixed(_) => Primitive.Layout.{ dir: Column, w: Pct(100.0), min_w: Px(0.0) }
+		}
 		Primitive.static_box(
 			{
-				layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				layout,
 				a11y: Primitive.A11y.{ role: Role(Table) },
 				extra_attrs: [
 					Engine.attr_presence("a11y-name", props.label.map(|name| if (name.is_empty()) Absent else Present(name))),
@@ -711,6 +715,7 @@ FluentDataGrid := [].{
 			},
 			[hosted_header_bar(props.columns), rows],
 		)
+	}
 }
 
 # --- Private helpers ---

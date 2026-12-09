@@ -19,6 +19,9 @@ Primitive := [].{
 	## Cross-axis alignment (`layout-align`).
 	Align : [Start, Center, End, Stretch]
 
+	## Per-child cross-axis alignment override (`layout-align-self`).
+	AlignSelf : [Auto, Start, Center, End, Stretch]
+
 	## Main-axis distribution (`layout-justify`).
 	Justify : [Start, Center, End, Between]
 
@@ -48,6 +51,8 @@ Primitive := [].{
 		pad : Edges ?? Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
 		layout_margin : Edges ?? Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 },
 		align : Align ?? Stretch,
+		align_self : AlignSelf ?? Auto,
+		fill_w : Bool ?? Bool.False,
 		justify : Justify ?? Start,
 		grow : F32 ?? 0.0,
 		shrink : F32 ?? 1.0,
@@ -1589,6 +1594,15 @@ Primitive := [].{
 		Stretch => "stretch"
 	}
 
+	encode_align_self : AlignSelf -> Str
+	encode_align_self = |align| match align {
+		Auto => "auto"
+		Start => "start"
+		Center => "center"
+		End => "end"
+		Stretch => "stretch"
+	}
+
 	encode_justify : Justify -> Str
 	encode_justify = |justify| match justify {
 		Start => "start"
@@ -2353,6 +2367,12 @@ append_static_layout_attrs = |attrs, l| {
 	if l.align != Stretch {
 		$out = $out.append(Engine.attr("layout-align", Primitive.encode_align(l.align)))
 	}
+	if l.align_self != Auto {
+		$out = $out.append(Engine.attr("layout-align-self", Primitive.encode_align_self(l.align_self)))
+	}
+	if l.fill_w {
+		$out = $out.append(Engine.attr("layout-fill-w", "true"))
+	}
 	if l.justify != Start {
 		$out = $out.append(Engine.attr("layout-justify", Primitive.encode_justify(l.justify)))
 	}
@@ -2892,6 +2912,8 @@ append_layout_attrs = |attrs, sig| {
 	$out = $out.append(Engine.attr_presence("layout-pad", sig.map(|l| if (has_non_zero_edges(l.pad)) Present(Primitive.encode_edges(l.pad)) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-margin", sig.map(|l| if (has_non_zero_edges(l.layout_margin)) Present(Primitive.encode_edges(l.layout_margin)) else Absent)))
 	$out = $out.append(Engine.attr_s("layout-align", sig.map(|l| Primitive.encode_align(l.align))))
+	$out = $out.append(Engine.attr_presence("layout-align-self", sig.map(|l| if (l.align_self != Auto) Present(Primitive.encode_align_self(l.align_self)) else Absent)))
+	$out = $out.append(Engine.attr_presence("layout-fill-w", sig.map(|l| if (l.fill_w) Present("true") else Absent)))
 	$out = $out.append(Engine.attr_s("layout-justify", sig.map(|l| Primitive.encode_justify(l.justify))))
 	$out = $out.append(Engine.attr_presence("layout-grow", sig.map(|l| if (l.grow != 0.0) Present(l.grow.to_str()) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-shrink", sig.map(|l| if (l.shrink != 1.0) Present(l.shrink.to_str()) else Absent)))

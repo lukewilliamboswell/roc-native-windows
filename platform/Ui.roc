@@ -1267,7 +1267,7 @@ Ui := [].{
 		)
 		Primitive.static_box(
 			{
-				layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0) },
+				layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), min_w: Px(0.0), min_h: Px(0.0) },
 				extra_attrs: [
 					Engine.attr("spec-kind", "tabs"),
 					Engine.attr_s("spec-label", props.label),

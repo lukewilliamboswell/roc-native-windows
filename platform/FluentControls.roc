@@ -562,6 +562,7 @@ FluentControls := [].{
 				pad: Primitive.Edges.{ top: 6.0, right: 12.0, bottom: 7.0, left: 12.0 },
 				align: Center,
 				justify: Center,
+				shrink: 0.0,
 				min_h: Px(32.0),
 			},
 			paint: {
@@ -595,6 +596,7 @@ FluentControls := [].{
 			Primitive.static_text(
 				label,
 				{
+					layout: { shrink: 0.0 },
 					style: {
 						text_style: "body",
 						color_token: "@text.accent",
@@ -658,6 +660,7 @@ FluentControls := [].{
 				pad: Primitive.Edges.{ top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 },
 				align: Center,
 				justify: Center,
+				shrink: 0.0,
 				min_w: Px(18.0),
 				min_h: Px(20.0),
 			},
@@ -2873,6 +2876,7 @@ FluentControls := [].{
 					dir: Row,
 					gap: 12.0,
 					align: Center,
+					shrink: 0.0,
 					min_h: Px(32.0),
 				},
 				paint: {
@@ -3013,7 +3017,7 @@ FluentControls := [].{
 		)
 		Primitive.static_box(
 			{
-				layout: { dir: Column, gap: 8.0 },
+				layout: { dir: Column, gap: 8.0, fill_w: Bool.True },
 				a11y: { role: Role(Group) },
 				extra_attrs: [
 					Engine.attr("spec-kind", "radio-group"),
@@ -4153,6 +4157,7 @@ FluentControls := [].{
 					gap: 4.0,
 					pad: Primitive.edges_all(4.0),
 					align: Center,
+					fill_w: Bool.True,
 					min_h: Px(40.0),
 				},
 				a11y: { role: Role(Toolbar) },
@@ -6902,6 +6907,7 @@ hosted_button_view = |title, action, enabled, enter_action, icon, emphasis, tool
 		|| Primitive.static_text(
 			title,
 			{
+				layout: { shrink: 0.0 },
 				style: {
 					text_style: "body",
 					color_token: fg_rest,
@@ -6922,6 +6928,7 @@ hosted_button_view = |title, action, enabled, enter_action, icon, emphasis, tool
 				dir: Row,
 				align: Center,
 				justify: Center,
+				shrink: 0.0,
 				min_h: Px(32.0),
 			},
 			paint: box_paint,
@@ -7653,6 +7660,7 @@ hosted_checkbox_view = |title, state, on_change, enabled| {
 				dir: Row,
 				gap: 8.0,
 				align: Center,
+				shrink: 0.0,
 				min_h: Px(32.0),
 			},
 			paint: {
@@ -8441,6 +8449,7 @@ hosted_toolbar_button_view = |btn| {
 		|| Primitive.static_text(
 			btn.title,
 			{
+				layout: { shrink: 0.0 },
 				style: {
 					text_style: "body",
 					color_token: "@text.primary",
@@ -8460,6 +8469,7 @@ hosted_toolbar_button_view = |btn| {
 				dir: Row,
 				align: Center,
 				justify: Center,
+				shrink: 0.0,
 				min_h: Px(32.0),
 			},
 			paint: {

@@ -3,8 +3,8 @@
 use kurbo::{Point, Rect};
 use peniko::Color;
 use taffy::style::{
-    AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
-    LengthPercentageAuto, Position, RepetitionCount, Style,
+    AlignItems, AlignSelf, Dimension, Display, FlexDirection, FlexWrap, JustifyContent,
+    LengthPercentage, LengthPercentageAuto, Position, RepetitionCount, Style,
 };
 use taffy::style_helpers::{auto, fr, length, minmax, percent, repeat};
 
@@ -27,6 +27,10 @@ pub struct LayoutProps {
     pub pad: EdgeWidths,
     pub margin: EdgeWidths,
     pub align: AlignItems,
+    pub align_self: Option<AlignSelf>,
+    /// Stretch horizontally to 100% when placed inside a `Column` container
+    /// (without forcing 100% width inside a `Row` container).
+    pub fill_width: bool,
     pub justify: JustifyContent,
     pub grow: f32,
     pub shrink: f32,
@@ -60,6 +64,8 @@ impl Default for LayoutProps {
             pad: EdgeWidths::default(),
             margin: EdgeWidths::default(),
             align: AlignItems::default(),
+            align_self: None,
+            fill_width: false,
             justify: JustifyContent::default(),
             grow: 0.0,
             shrink: 1.0,
@@ -127,6 +133,7 @@ impl LayoutProps {
                 left: LengthPercentage::length(border.left),
             },
             align_items: self.align,
+            align_self: self.align_self,
             justify_content: self.justify,
             flex_grow: self.grow,
             flex_shrink: self.shrink,
@@ -707,19 +714,28 @@ pub fn parse_signed_edges(value: &str) -> Option<EdgeWidths> {
     }
 }
 
-/// Parse `layout-inset` (`t,r,b,l`, empty = auto).
+/// Parse `layout-inset` (`all`, `v,h`, or `t,r,b,l`; empty = auto).
 #[must_use]
 pub fn parse_inset(value: &str) -> Option<[LengthPercentageAuto; 4]> {
     let parts: Vec<&str> = value.split(',').collect();
-    if parts.len() != 4 {
-        return None;
+    match parts.as_slice() {
+        [all] => {
+            let v = parse_length_pct_auto(all)?;
+            Some([v, v, v, v])
+        }
+        [vert, horiz] => {
+            let v = parse_length_pct_auto(vert)?;
+            let h = parse_length_pct_auto(horiz)?;
+            Some([v, h, v, h])
+        }
+        [t, r, b, l] => Some([
+            parse_length_pct_auto(t)?,
+            parse_length_pct_auto(r)?,
+            parse_length_pct_auto(b)?,
+            parse_length_pct_auto(l)?,
+        ]),
+        _ => None,
     }
-    Some([
-        parse_length_pct_auto(parts[0])?,
-        parse_length_pct_auto(parts[1])?,
-        parse_length_pct_auto(parts[2])?,
-        parse_length_pct_auto(parts[3])?,
-    ])
 }
 
 /// Parse `layout-grid-columns` (`fixed:<N>` with `N >= 1` or `auto-fill:<min_w>` with `min_w > 0`).
@@ -754,6 +770,18 @@ pub fn parse_align(value: &str) -> AlignItems {
         "end" => AlignItems::END,
         "stretch" => AlignItems::STRETCH,
         _ => AlignItems::default(),
+    }
+}
+
+/// Parse `layout-align-self` (`auto` | `start` | `center` | `end` | `stretch`).
+#[must_use]
+pub fn parse_align_self(value: &str) -> Option<AlignSelf> {
+    match value.trim() {
+        "start" => Some(AlignSelf::START),
+        "center" => Some(AlignSelf::CENTER),
+        "end" => Some(AlignSelf::END),
+        "stretch" => Some(AlignSelf::STRETCH),
+        _ => None,
     }
 }
 

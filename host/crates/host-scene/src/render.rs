@@ -766,6 +766,36 @@ fn paint_box_background(ctx: &mut RenderContext, node: &SceneNode, transform: Af
             ctx.fill_path(&path);
         }
     }
+
+    // `prim-box` shader/backdrop image fills the full border-box (never shifted
+    // by padding) and clips cleanly to the box's corner radius before border and
+    // child content paint.
+    if node.kind == NodeKind::Box
+        && let Some(img) = node.bg_image.as_ref()
+        && rect.width() > 0.0
+        && rect.height() > 0.0
+    {
+        let img_w = f64::from(img.width);
+        let img_h = f64::from(img.height);
+        let sx = rect.width() / img_w;
+        let sy = rect.height() / img_h;
+        if radius > 0.0 {
+            ctx.set_transform(transform);
+            let clip_path = rounded_rect_path(rect, radius);
+            ctx.push_clip_layer(&clip_path);
+        }
+        let img_transform =
+            transform * Affine::translate((rect.x0, rect.y0)) * Affine::scale_non_uniform(sx, sy);
+        ctx.set_transform(img_transform);
+        ctx.set_paint(PaintType::Image(Image {
+            image: ImageSource::Pixmap(Arc::clone(&img.pixmap)),
+            sampler: ImageSampler::default(),
+        }));
+        ctx.fill_rect(&Rect::new(0.0, 0.0, img_w, img_h));
+        if radius > 0.0 {
+            ctx.pop_layer();
+        }
+    }
 }
 
 fn paint_box_border(ctx: &mut RenderContext, node: &SceneNode, transform: Affine) {

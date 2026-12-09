@@ -2341,6 +2341,7 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 					pad: Primitive.Edges.{ top: 5.0, right: 11.0, bottom: 6.0, left: 11.0 },
 					align: Center,
 					justify: Center,
+					shrink: 0.0,
 					min_h: Px(32.0),
 				},
 				paint: chrome.box_paint,
@@ -2363,7 +2364,7 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 				],
 			},
 			[
-				Primitive.static_text(title_l, { style: chrome.text_paint }),
+				Primitive.static_text(title_l, { layout: Primitive.Layout.{ shrink: 0.0 }, style: chrome.text_paint }),
 				# AnimatedChevronDownSmall fallback: U+E96E at 8 in a 12 x 12 box (`menu.md` §1).
 				Primitive.static_text_literal(
 					"\u(E96E)",

@@ -1456,16 +1456,22 @@ impl ListViewWidget {
         let scroll_id = self.scroll_node_id();
 
         let root_h = match self.height_mode {
-            CollectionHeightMode::Fill => "100%".to_owned(),
+            CollectionHeightMode::Fill => "auto".to_owned(),
             CollectionHeightMode::Fixed(dip) => format!("{dip}"),
             CollectionHeightMode::AutoRows => "auto".to_owned(),
         };
+        let is_fill_h = self.height_mode == CollectionHeightMode::Fill;
 
         let mut next_synth = Vec::with_capacity(20 + window.materialized_count() * 10);
         let container_id = if has_label {
             scene.set_attr(owner, "layout-dir", "column");
             scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-min-w", "0");
             scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-grow", if is_fill_h { "1" } else { "0" });
+            if is_fill_h {
+                scene.set_attr(owner, "layout-min-h", "0");
+            }
             scene.set_attr(owner, "layout-gap", "4");
             scene.set_attr(owner, "fill", "");
             scene.set_attr(owner, "border-width", "0");
@@ -1477,10 +1483,12 @@ impl ListViewWidget {
             ensure_node(scene, frame_id, NodeKind::Box);
             scene.set_attr(frame_id, "layout-dir", "column");
             scene.set_attr(frame_id, "layout-w", "100%");
+            scene.set_attr(frame_id, "layout-min-w", "0");
             match self.height_mode {
                 CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
                     scene.set_attr(frame_id, "layout-grow", "1");
                     scene.set_attr(frame_id, "layout-h", "auto");
+                    scene.set_attr(frame_id, "layout-min-h", "0");
                 }
                 CollectionHeightMode::AutoRows => {
                     scene.set_attr(frame_id, "layout-grow", "0");
@@ -1492,7 +1500,12 @@ impl ListViewWidget {
         } else {
             scene.set_attr(owner, "layout-dir", "column");
             scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-min-w", "0");
             scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-grow", if is_fill_h { "1" } else { "0" });
+            if is_fill_h {
+                scene.set_attr(owner, "layout-min-h", "0");
+            }
             scene.set_attr(owner, "layout-gap", "0");
             owner
         };
@@ -1705,10 +1718,12 @@ impl ListViewWidget {
         );
         scene.set_attr(scroll_id, "layout-dir", "column");
         scene.set_attr(scroll_id, "layout-w", "100%");
+        scene.set_attr(scroll_id, "layout-min-w", "0");
         match self.height_mode {
             CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
                 scene.set_attr(scroll_id, "layout-grow", "1");
                 scene.set_attr(scroll_id, "layout-h", "auto");
+                scene.set_attr(scroll_id, "layout-min-h", "0");
             }
             CollectionHeightMode::AutoRows => {
                 scene.set_attr(scroll_id, "layout-grow", "0");
@@ -3051,16 +3066,22 @@ impl TreeViewWidget {
 
         let has_label = !self.visible_label.is_empty();
         let root_h = match self.height_mode {
-            CollectionHeightMode::Fill => "100%".to_owned(),
+            CollectionHeightMode::Fill => "auto".to_owned(),
             CollectionHeightMode::Fixed(dip) => format!("{dip}"),
             CollectionHeightMode::AutoRows => "auto".to_owned(),
         };
+        let is_fill_h = self.height_mode == CollectionHeightMode::Fill;
 
         let mut next_synth = Vec::with_capacity(6 + window.materialized_count() * 6);
         let container_id = if has_label {
             scene.set_attr(owner, "layout-dir", "column");
             scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-min-w", "0");
             scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-grow", if is_fill_h { "1" } else { "0" });
+            if is_fill_h {
+                scene.set_attr(owner, "layout-min-h", "0");
+            }
             scene.set_attr(owner, "layout-gap", "4");
             scene.set_attr(owner, "fill", "");
             scene.set_attr(owner, "border-width", "0");
@@ -3072,10 +3093,12 @@ impl TreeViewWidget {
             ensure_node(scene, frame_id, NodeKind::Box);
             scene.set_attr(frame_id, "layout-dir", "column");
             scene.set_attr(frame_id, "layout-w", "100%");
+            scene.set_attr(frame_id, "layout-min-w", "0");
             match self.height_mode {
                 CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
                     scene.set_attr(frame_id, "layout-grow", "1");
                     scene.set_attr(frame_id, "layout-h", "auto");
+                    scene.set_attr(frame_id, "layout-min-h", "0");
                 }
                 CollectionHeightMode::AutoRows => {
                     scene.set_attr(frame_id, "layout-grow", "0");
@@ -3087,7 +3110,12 @@ impl TreeViewWidget {
         } else {
             scene.set_attr(owner, "layout-dir", "column");
             scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-min-w", "0");
             scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-grow", if is_fill_h { "1" } else { "0" });
+            if is_fill_h {
+                scene.set_attr(owner, "layout-min-h", "0");
+            }
             scene.set_attr(owner, "layout-gap", "0");
             owner
         };
@@ -3114,10 +3142,12 @@ impl TreeViewWidget {
         scene.set_attr(scroll_id, "scroll-axis", "y");
         scene.set_attr(scroll_id, "layout-dir", "column");
         scene.set_attr(scroll_id, "layout-w", "100%");
+        scene.set_attr(scroll_id, "layout-min-w", "0");
         match self.height_mode {
             CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
                 scene.set_attr(scroll_id, "layout-grow", "1");
                 scene.set_attr(scroll_id, "layout-h", "auto");
+                scene.set_attr(scroll_id, "layout-min-h", "0");
             }
             CollectionHeightMode::AutoRows => {
                 scene.set_attr(scroll_id, "layout-grow", "0");
@@ -5013,17 +5043,23 @@ impl DataGridWidget {
         let hc = self.palette.high_contrast;
         let scroll_id = self.scroll_node_id();
         let root_h = match self.height_mode {
-            CollectionHeightMode::Fill => "100%".to_owned(),
+            CollectionHeightMode::Fill => "auto".to_owned(),
             CollectionHeightMode::Fixed(dip) => format!("{dip}"),
             CollectionHeightMode::AutoRows => "auto".to_owned(),
         };
+        let is_fill_h = self.height_mode == CollectionHeightMode::Fill;
 
         let mut next_synth =
             Vec::with_capacity(20 + window.materialized_count() * (2 + self.columns.len() * 3));
         let container_id = if has_label {
             scene.set_attr(owner, "layout-dir", "column");
             scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-min-w", "0");
             scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-grow", if is_fill_h { "1" } else { "0" });
+            if is_fill_h {
+                scene.set_attr(owner, "layout-min-h", "0");
+            }
             scene.set_attr(owner, "layout-gap", "4");
             scene.set_attr(owner, "fill", "");
             scene.set_attr(owner, "border-width", "0");
@@ -5035,10 +5071,12 @@ impl DataGridWidget {
             ensure_node(scene, frame_id, NodeKind::Box);
             scene.set_attr(frame_id, "layout-dir", "column");
             scene.set_attr(frame_id, "layout-w", "100%");
+            scene.set_attr(frame_id, "layout-min-w", "0");
             match self.height_mode {
                 CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
                     scene.set_attr(frame_id, "layout-grow", "1");
                     scene.set_attr(frame_id, "layout-h", "auto");
+                    scene.set_attr(frame_id, "layout-min-h", "0");
                 }
                 CollectionHeightMode::AutoRows => {
                     scene.set_attr(frame_id, "layout-grow", "0");
@@ -5050,7 +5088,12 @@ impl DataGridWidget {
         } else {
             scene.set_attr(owner, "layout-dir", "column");
             scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-min-w", "0");
             scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-grow", if is_fill_h { "1" } else { "0" });
+            if is_fill_h {
+                scene.set_attr(owner, "layout-min-h", "0");
+            }
             scene.set_attr(owner, "layout-gap", "0");
             owner
         };
@@ -5267,10 +5310,12 @@ impl DataGridWidget {
         );
         scene.set_attr(scroll_id, "layout-dir", "column");
         scene.set_attr(scroll_id, "layout-w", "100%");
+        scene.set_attr(scroll_id, "layout-min-w", "0");
         match self.height_mode {
             CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
                 scene.set_attr(scroll_id, "layout-grow", "1");
                 scene.set_attr(scroll_id, "layout-h", "auto");
+                scene.set_attr(scroll_id, "layout-min-h", "0");
             }
             CollectionHeightMode::AutoRows => {
                 scene.set_attr(scroll_id, "layout-grow", "0");
@@ -5689,27 +5734,30 @@ fn wire_node_text(tree: &WireTree, node_key: WireKey) -> String {
 fn apply_column_width_attrs(scene: &mut Scene, id: NodeId, width: ColumnWidth, min_width: u32) {
     let min_dip = min_width.max(MIN_COLUMN_WIDTH_DIP);
     scene.set_attr(id, "clip", "true");
-    scene.set_attr(id, "layout-min-w", "0");
     match width {
         ColumnWidth::Auto => {
             let w = DEFAULT_COLUMN_WIDTH_DIP.max(min_dip);
             scene.set_attr(id, "layout-w", &format!("{w}"));
+            scene.set_attr(id, "layout-min-w", &format!("{w}"));
             scene.set_attr(id, "layout-grow", "0");
             scene.set_attr(id, "layout-shrink", "0");
         }
         ColumnWidth::Fixed(dip) => {
             let w = dip.max(min_dip);
             scene.set_attr(id, "layout-w", &format!("{w}"));
+            scene.set_attr(id, "layout-min-w", &format!("{w}"));
             scene.set_attr(id, "layout-grow", "0");
             scene.set_attr(id, "layout-shrink", "0");
         }
         ColumnWidth::Fill => {
             scene.set_attr(id, "layout-w", &format!("{min_dip}"));
+            scene.set_attr(id, "layout-min-w", &format!("{min_dip}"));
             scene.set_attr(id, "layout-grow", "1");
             scene.set_attr(id, "layout-shrink", "1");
         }
         ColumnWidth::Weighted(weight) => {
             scene.set_attr(id, "layout-w", &format!("{min_dip}"));
+            scene.set_attr(id, "layout-min-w", &format!("{min_dip}"));
             scene.set_attr(id, "layout-grow", &format!("{}", weight.max(1)));
             scene.set_attr(id, "layout-shrink", "1");
         }
