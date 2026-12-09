@@ -51,6 +51,24 @@ Stock := [].{
 	count : Item -> Count
 	count = |item| { expected: item.expected, counted: item.counted }
 
+	variance_tone : Item -> Win.Ui.SemanticTone
+	variance_tone = |item|
+		if item.counted == item.expected {
+			Positive
+		} else if item.counted < item.expected {
+			Warning
+		} else {
+			Critical
+		}
+
+	variance_presentation : Item -> Win.Ui.CellPresentation
+	variance_presentation = |item|
+		if item.counted == item.expected {
+			Plain
+		} else {
+			Pill
+		}
+
 	reconcile : List(Count) -> Summary
 	reconcile = |snapshot|
 		snapshot.fold(
@@ -73,3 +91,8 @@ expect match Stock.recount(Stock.new("Paper", 4), { draft: "1000001" }).feedback
 	_ => Bool.False
 }
 expect Stock.reconcile([{ expected: 4, counted: 7 }, { expected: 8, counted: 2 }, { expected: 3, counted: 3 }]) == { matched: 1, short: 6, surplus: 3 }
+expect Stock.variance_tone(Stock.new("Paper", 4)) == Positive
+expect Stock.variance_tone({ ..Stock.new("Paper", 4), counted: 2 }) == Warning
+expect Stock.variance_tone({ ..Stock.new("Paper", 4), counted: 7 }) == Critical
+expect Stock.variance_presentation(Stock.new("Paper", 4)) == Plain
+expect Stock.variance_presentation({ ..Stock.new("Paper", 4), counted: 7 }) == Pill

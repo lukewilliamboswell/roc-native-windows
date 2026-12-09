@@ -123,6 +123,9 @@ view = || {
 	page = cells.second_page.signal()
 	window = page.map(|second| { start: if (second) 3 else 0, count: 3 })
 	job = cells.job.signal()
+	export_job = cells.export.signal()
+	variance = cells.variance.signal()
+	busy = { job, export_job }.Signal.map(|state| if (state.job.running or state.export_job.running) Indeterminate else Idle)
 	paste_context = { table: cells.counts.signal(), query, page }.Signal.map(|value| value)
 	content = Win.Ui.vstack(
 		design.page,
@@ -138,19 +141,29 @@ view = || {
 			Win.Ui.panel(
 				design.grid_panel,
 				Win.Ui.vstack(
-					design.commands,
+					design.results,
 					[
 						Win.Ui.hstack(
 							design.commands,
 							[
-								Win.Ui.button("Reverse order", { on_press: Engine.handle(|_| [cells.reverse.update(|reverse| !reverse)]) }),
+								Win.Ui.button(
+									"Reverse order",
+									{
+										tooltip: "Reverse the order of rows in the grid",
+										on_press: Engine.handle(|_| [cells.reverse.update(|reverse| !reverse)]),
+									},
+								),
 								Win.Ui.button(
 									cells.mismatches.signal().map(|only| if (only) "All items" else "Mismatches only"),
-									{ on_press: Engine.handle(|_| [cells.mismatches.update(|only| !only), cells.second_page.set(Bool.False)]) },
+									{
+										tooltip: cells.mismatches.signal().map(|only| if (only) "Show every inventory item" else "Filter to items where counted differs from expected"),
+										on_press: Engine.handle(|_| [cells.mismatches.update(|only| !only), cells.second_page.set(Bool.False)]),
+									},
 								),
 								Win.Ui.button(
 									page.map(|second| if (second) "First page" else "Next page"),
 									{
+										tooltip: page.map(|second| if (second) "Return to the first page of items" else "View the remaining page of items"),
 										enabled: cells.mismatches.signal().map(|only| !only),
 										on_press: Engine.handle(|_| [cells.second_page.update(|second| !second)]),
 									},
@@ -161,9 +174,9 @@ view = || {
 							{
 								label: "Stock counts",
 								columns: [
-									{ key: "item", heading: "Product", width: Fixed(160) },
-									{ key: "expected", heading: "Expected", width: Fixed(106) },
-									{ key: "counted", heading: "Counted", width: Fixed(106) },
+									{ key: "item", heading: "Product", width: Fill },
+									{ key: "expected", heading: "Expected", width: Fixed(106), align: End, numerals: Tabular },
+									{ key: "counted", heading: "Counted", width: Fixed(106), align: End, numerals: Tabular },
 								],
 								visible_rows: 3,
 								on_paste: Handle(
@@ -195,6 +208,8 @@ view = || {
 												column: "counted",
 												editor: TextEditor(row.set_value(Stock.recount)),
 												feedback: value.map(|item| item.feedback),
+												tone: value.map(Stock.variance_tone),
+												presentation: value.map(Stock.variance_presentation),
 											},
 										),
 									])
@@ -215,6 +230,9 @@ view = || {
 								Win.Ui.button(
 									"Reconcile",
 									{
+										emphasis: Accent,
+										icon: Engine.const(IconGlyph(Refresh)),
+										tooltip: "Reconcile the current counts on a background worker",
 										on_press: Engine.handle_by(
 											cells.counts.signal(),
 											|table, _| {
@@ -230,6 +248,8 @@ view = || {
 								Win.Ui.button(
 									"Cancel",
 									{
+										emphasis: Subtle,
+										tooltip: "Cancel the active reconciliation job",
 										enabled: job.map(|run| run.running),
 										on_press: Engine.handle(|_| [cells.job.update(|run| { ..run, running: Bool.False }), cells.status.set("Reconciliation cancelled.")]),
 									},
@@ -237,6 +257,8 @@ view = || {
 								Win.Ui.button(
 									"Export CSV",
 									{
+										icon: Engine.const(IconGlyph(Download)),
+										tooltip: "Export the current counts to stock-counts.csv",
 										on_press: Engine.handle_by(
 											cells.counts.signal(),
 											|table, _| {
@@ -249,10 +271,11 @@ view = || {
 										),
 									},
 								),
+								Win.Ui.progress_ring(busy, { label: "Background worker progress", size: 20 }),
 							],
 						),
 						Win.Ui.status_text(cells.status.signal(), { text: design.summary }),
-						variance_meter(design, cells.variance.signal()),
+						variance_meter(design, variance),
 					],
 				),
 			),
@@ -274,7 +297,7 @@ view = || {
 				),
 			),
 			Engine.watch_latest(
-				cells.export.signal(),
+				export_job,
 				|run| if (run.running) [export_counts.ask(run.counts)] else [],
 				Engine.react(
 					|_, result| {
@@ -288,7 +311,36 @@ view = || {
 			),
 		],
 	)
-	Win.Ui.window({ appearance: Engine.const(design.appearance) }, content)
+	bar_status = { job, export_job, variance }.Signal.map(
+		|state|
+			if state.job.running {
+				"Reconciling snapshot…"
+			} else if state.export_job.running {
+				"Exporting CSV…"
+			} else {
+				match state.variance {
+					NoSnapshot => "Ready to reconcile"
+					Measured({ total, different }) => "Snapshot: ${different.to_str()} of ${total.to_str()} differ"
+				}
+			},
+	)
+	bar_view = { query, page }.Signal.map(
+		|state|
+			if state.query.mismatches {
+				"Mismatches only"
+			} else if state.page {
+				"Page 2 of 2"
+			} else {
+				"Page 1 of 2"
+			},
+	)
+	Win.Ui.window(
+		{
+			appearance: Engine.const(design.appearance),
+			status_bar: StatusBar({ text: bar_status, trailing: [{ text: bar_view, width: 128 }] }),
+		},
+		content,
+	)
 }
 
 variance_meter : StockStyle, Signal(ctx, Variance) -> Elem(ctx)
