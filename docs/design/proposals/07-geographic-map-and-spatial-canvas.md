@@ -1,12 +1,13 @@
-# Proposal 07: Geographic Map & Spatial Canvas Primitives (`Ui.canvas` Spatial Upgrades + Pure-Roc `GeoMap`)
+# Proposal 07: Geographic Map & Spatial Canvas Primitives (`Canvas.view` Spatial Upgrades + Pure-Roc `GeoMap`)
 
 - **Proposal ID:** `07-geographic-map-and-spatial-canvas`
-- **Target Release:** `roc-native-windows` `0.4.0` (aligned with Waves 1–3 of the `0.4.0` Proposal Library)
+- **Target Release:** `roc-native-windows` `0.4.0` (aligned with Waves 1–3 of the `0.4.0` Proposal Library, after Wave 0 Proposal 00)
 - **Status:** Proposed (Implementation-Ready)
+- **Policies:** Follows the [Pre-1.0 Clean-Design Policy](README.md#pre-10-clean-design-policy-no-backwards-compatibility-baggage) (refine existing `Canvas`/`GeoMap` APIs in place, zero duplicate aliases or `v2` shims) and the [Examples Suite Stewardship Policy](README.md#examples-suite-stewardship-policy-no-example-bloat) (upgrade `examples/graphics` `regions_page` + `examples/bench` spatial scenarios; zero new throwaway example directories).
 - **Scope:**
-  - **Tier 1 (Core `host-scene`, `Primitive`, `Ui`, & `cli/windows.roc`):** Five general-purpose spatial primitives reusable across maps, charts, CAD drawings, floorplans, and node graphs — modifier-gated world-space rectangle/lasso selection, per-mark `stroke_width` / `stroke_dash` / multi-glyph `Symbols` atlas (`buffer.rs` slots `15..=17`), screen-space anchored HUD slots + zero-turn metric scale bar (`@map.*` tokens), `.rgeo` multi-LOD build validation + world-anchored raster underlay (`LayerKind::Images`), and upgraded 2-way `Ui.canvas_data_table` (`F6` focus cycling, `Enter`-to-zoom, multi-select, row hover).
-  - **Tier 2 (Zero-Cost Pure-Roc `platform/GeoMap.roc` / `Ui.map`):** Data-agnostic thematic map composition widget layered purely on `Ui.canvas`, `pf.Geometry`, `Ui.canvas_data_table`, and `FluentOverlays` — declarative `MapLayer`s, built-in WCAG 2.2 + CVD-verified palettes (`Viridis`, `PuOr`, `Okabe–Ito`), High-Contrast outline-width fallback, built-in Legend/Scale Bar/Jump Chips, and synchronized Companion Table Twin.
-- **Cross-References:** Builds directly on [Proposal 01](01-virtual-grid-and-layout-primitives.md) (virtualized `Ui.list_view` / `Ui.data_grid`), [Proposal 02](02-canvas-analytics-and-charts-suite.md) (anisotropic `Viewport`, `BrushState`, `@viz.*` tokens, `overlay-anchor-rect`, WIC PNG/`CF_DIBV5`/`VectorScene` SVG export), [Proposal 03](03-adaptive-shell-density-and-dashboard-chrome.md) (breakpoints, `Density`, `Drawer`), and [Proposal 06](06-windows-uia-and-accesskit-parity.md) (`A11ySidecar`, `UiaRaiseNotificationEvent`, `IGridProvider`/`ITableProvider`, virtualized 100k-row UIA).
+  - **Tier 1 (Core `host-scene`, `Advanced.Primitives`, `Advanced.Tokens`, `Canvas`, & `cli/windows.roc`):** Five general-purpose spatial primitives reusable across maps, charts, CAD drawings, floorplans, and node graphs — modifier-gated world-space rectangle/lasso selection, per-mark `stroke_width` / `stroke_dash` / multi-glyph `Symbols` atlas (`buffer.rs` slots `15..=17`), screen-space anchored `Canvas.hud` slots + zero-turn metric scale bar (`@map.*` tokens in `Advanced.Tokens`), `.rgeo` multi-LOD build validation + world-anchored raster underlay (`LayerKind::Images`), and upgraded 2-way `Canvas.data_table` (`F6` focus cycling via `Canvas.with_table`, `Enter`-to-zoom, multi-select, row hover).
+  - **Tier 2 (Zero-Cost Pure-Roc `platform/GeoMap.roc` / `import pf.GeoMap`):** Data-agnostic thematic map composition widget layered purely on `Canvas.view`, `Canvas.Geometry`, `Canvas.data_table`, and `Advanced.Overlay` / `Ui.anchored_tooltip` — declarative `MapLayer`s, built-in WCAG 2.2 + CVD-verified palettes (`Viridis`, `PuOr`, `Okabe–Ito`), High-Contrast outline-width fallback, built-in Legend/Scale Bar/Jump Chips, and synchronized Companion Table Twin (`GeoMap.map`).
+- **Cross-References:** Builds directly on [Proposal 00](00-api-organization-and-docs-ux.md) (`Canvas.view`, `Canvas.Geometry`, `Canvas.data_table`, `Advanced.{Primitives, Tokens, Overlay}`, `Grants`, direct `pf.*` imports), [Proposal 01](01-virtual-grid-and-layout-primitives.md) (virtualized `Ui.list_view` / `Ui.data_grid`), [Proposal 02](02-canvas-analytics-and-charts-suite.md) (anisotropic `Viewport`, `BrushState`, `@viz.*` tokens, `overlay-anchor-rect`, WIC PNG/`CF_DIBV5`/`VectorScene` SVG export), [Proposal 03](03-adaptive-shell-density-and-dashboard-chrome.md) (breakpoints, `Density`, `Drawer`), and [Proposal 06](06-windows-uia-and-accesskit-parity.md) (`A11ySidecar`, `UiaRaiseNotificationEvent`, `IGridProvider`/`ITableProvider`, virtualized 100k-row UIA).
 - **Explicit Non-Goals:** Bundled country/postcode/census shapefiles, built-in online tile-server clients or ambient network access, ellipsoidal/geodesic projection math (belongs in pure-Roc ecosystem packages such as `roc-geo-proj` or app `Core`), geocoding/turn-by-turn routing engines, or WebGL/3D globe rendering.
 
 ---
@@ -17,7 +18,7 @@
 2. [Enterprise LOB Demand, Competitive Benchmark & Production Evidence](#2-enterprise-lob-demand-competitive-benchmark--production-evidence)
 3. [The Architectural Boundary: Platform vs. Ecosystem vs. App](#3-the-architectural-boundary-platform-vs-ecosystem-vs-app)
 4. [Tier 1: Core Spatial Canvas, Geometry, Table & Tooling Primitives](#4-tier-1-core-spatial-canvas-geometry-table--tooling-primitives)
-5. [Tier 2: Pure-Roc `GeoMap` (`Ui.map`) Composition Module](#5-tier-2-pure-roc-geomap-uimap-composition-module)
+5. [Tier 2: Pure-Roc `GeoMap` Composition Module](#5-tier-2-pure-roc-geomap-composition-module)
 6. [Host, Scene, Wire & Spec-Runner Changes](#6-host-scene-wire--spec-runner-changes)
 7. [Accessibility, UIA Parity & WCAG 2.2 Compliance](#7-accessibility-uia-parity--wcag-22-compliance)
 8. [Performance & Observatory Budgets](#8-performance--observatory-budgets)
@@ -38,8 +39,8 @@ Why this answer is decisive rather than speculative:
 
 1. **Spatial analysis is a core enterprise LOB workload, not a niche vertical.** Across nine major Windows desktop industries — 4PL/freight logistics, fleet dispatch, field service, utilities/telecom, retail territory planning, insurance catastrophe exposure, commercial real estate, public health/government, and mining/agriculture — desktop analysts routinely pair tabular/financial models with interactive choropleths, proportional symbols, origin-destination flows, and geographic selection filters.
 2. **A naïve "Map widget" (shipping shapefiles, WebView2, or hardcoded OSM tile URLs) would violate `roc-native-windows`'s core invariants** (small self-contained binaries, zero ambient network capabilities, deterministic offline rendering, single DirectComposition surface, and full Win32 UIA accessibility).
-3. **Production usage already proves exactly where `Ui.canvas` succeeds and where it forces painful workarounds.** Building a multi-layer national logistics/coverage map (~1,700 LOC of view wiring plus ~3,800 LOC of geometry, layer, palette, selection, and table helpers) on `0.3.0`'s `Ui.canvas` + `RGEO v1` validated that `vello_cpu` + `LayerCaches` + `RGEO` handles national-scale vector cartography effortlessly — while exposing **six concrete, reusable platform gaps** that every spatial app (and many CAD, floorplan, diagram, and chart apps) hits immediately.
-4. **Roc's whole-program dead-code elimination (DCE) makes Tier 2 zero-cost.** Just as Proposal 02 bundles `Format`, `ChartCore`, and `Charts` in `platform/` at **0 bytes** for apps that do not import them, bundling a pure-Roc, data-agnostic `platform/GeoMap.roc` (re-exported as `Win.GeoMap` / `Ui.map`) costs non-map apps **0 bytes** and **0 DLL imports** while shrinking a 1,685-line production map view down to ~250 lines of pure domain bindings.
+3. **Production usage already proves exactly where `Canvas.view` (formerly `0.3.0`'s `Ui.canvas`) succeeds and where it forces painful workarounds.** Building a multi-layer national logistics/coverage map (~1,700 LOC of view wiring plus ~3,800 LOC of geometry, layer, palette, selection, and table helpers) on `0.3.0`'s canvas + `RGEO v1` validated that `vello_cpu` + `LayerCaches` + `RGEO` handles national-scale vector cartography effortlessly — while exposing **six concrete, reusable platform gaps** that every spatial app (and many CAD, floorplan, diagram, and chart apps) hits immediately.
+4. **Roc's whole-program dead-code elimination (DCE) makes Tier 2 zero-cost.** Just as Proposal 02 bundles `Format` and `Charts` (with `Charts.Core`) in `platform/` at **0 bytes** for apps that do not import them, bundling a pure-Roc, data-agnostic `platform/GeoMap.roc` (exposed directly as `import pf.GeoMap`, canonical entry point `GeoMap.map` per Proposal 00) costs non-map apps **0 bytes** and **0 DLL imports** while shrinking a 1,685-line production map view down to ~250 lines of pure domain bindings.
 
 ### End-to-End Two-Tier Architecture
 
@@ -48,18 +49,18 @@ flowchart TB
     subgraph App["Roc LOB Application (Domain & Data Ownership)"]
         Domain["Domain Model / Worker Tasks\n(Freight, Fleet, Claims, Sites, Utilities)"]
         GeoPkg["App Data or External Pure-Roc Packages\n(.rgeo assets, Projections, Offline MBTiles)"]
-        OptHttp["Optional: Win.Features.http\n(Explicit Allowlisted Tile Origin)"]
+        OptHttp["Optional: Grants.http\n(Explicit Allowlisted Tile Origin)"]
     end
 
     subgraph Tier2["Tier 2: Pure-Roc GeoMap Module (Zero-Cost via DCE)"]
-        GM["platform/GeoMap.roc (Ui.map / Win.GeoMap)\nDeclarative MapLayer, JumpPresets, Legend,\nWCAG/CVD Palettes, High-Contrast Fallback,\nCompanion Table Twin Sync"]
+        GM["platform/GeoMap.roc (import pf.GeoMap / GeoMap.map)\nDeclarative MapLayer, JumpPresets, Legend,\nWCAG/CVD Palettes, High-Contrast Fallback,\nCompanion Table Twin Sync"]
     end
 
     subgraph Tier1["Tier 1: Core Spatial Primitives (Shared by Maps, Charts, CAD, Diagrams)"]
-        Canvas["Ui.canvas / Primitive.canvas\nShift+Drag Rect & Alt+Drag Lasso,\nPer-Mark StrokeWidth / Dash / SymbolIndex,\nHUD Corner Slots + 0-Turn Scale Bar,\nLayerKind::Images Underlay, @map.* Tokens"]
-        Geom["pf.Geometry + cli/windows.roc\nviewport_for_bounds, .rgeo Asset Validation,\nMulti-LOD RGEO Packaging"]
-        Table["Ui.canvas_data_table (on Proposal 01 Grid)\n2-Way Multi-Select, Search/Sort, Row Hover,\nF6 Focus Switch, Enter-to-Zoom"]
-        Overlay["FluentOverlays (Proposal 02)\noverlay-anchor-rect Feature Tooltips & Callouts"]
+        Canvas["Canvas.view / Advanced.Primitives.canvas\nShift+Drag Rect & Alt+Drag Lasso,\nPer-Mark StrokeWidth / Dash / SymbolIndex,\nCanvas.hud Corner Slots + 0-Turn Scale Bar,\nLayerKind::Images Underlay, @map.* in Advanced.Tokens"]
+        Geom["Canvas.Geometry + cli/windows.roc\nviewport_for_bounds, .rgeo Asset Validation,\nMulti-LOD RGEO Packaging"]
+        Table["Canvas.data_table (on Proposal 01 Grid)\n2-Way Multi-Select, Search/Sort, Row Hover,\nCanvas.with_table F6 Switch, Enter-to-Zoom"]
+        Overlay["Advanced.Overlay & Ui.anchored_tooltip (Proposal 02)\noverlay-anchor-rect Feature Tooltips & Callouts"]
     end
 
     subgraph Host["Rust Host (Zero New Crates / Zero New DLLs)"]
@@ -129,9 +130,9 @@ Inspecting both **`examples/graphics/src/main.roc` (`regions_page`)** and produc
 4. **No canvas HUD corner slots, no 0-turn metric scale bar, and hand-rolled viewport-bounds math:**
    - Without floating canvas HUD slots, jump chips (e.g., metro presets + `Reset`) and legend strips have to sit *outside* the canvas panel, stealing ~100 DIP of vertical map area on 13-inch laptops.
    - Showing a live zoom/scale readout forces Roc to subscribe to `viewport-change`, and computing a jump target requires hand-writing ~35 lines of `viewport_for_bounds` replicating `CanvasTransform::rest_to_dip` (`canvas.rs:230-258`) for `Contain` + `YUp`.
-5. **`Ui.canvas_data_table` was too limited for a real companion table twin:**
-   - Inspecting `platform/Ui.roc:2171-2239` shows why production analytical maps bypass `Ui.canvas_data_table` and hand-build a companion pane on `Ui.list_view` with a manual row cap (e.g., 250 rows):
-     - `Ui.canvas_data_table` lacks multi-selection (`Ctrl+Click`/`Shift+Arrow`), search filtering, column sorting (`sort`/`on_column_press`), per-cell `SemanticTone` & `CellPresentation` (`Pill`, `Heat1..Heat6`), row-hover cross-highlighting (`on_row_hover`), pinned footer groups (e.g., `"Outside map frame"` / `"Not on map"`), `F6` canvas↔table focus switching, and built-in `Enter`-to-zoom-to-feature wiring.
+5. **`Canvas.data_table` (formerly `0.3.0`'s `Ui.canvas_data_table`) was too limited for a real companion table twin:**
+   - Inspecting `0.3.0`'s `platform/Ui.roc:2171-2239` (extracted to `platform/Canvas.roc` in Wave 0) shows why production analytical maps bypass `Canvas.data_table` and hand-build a companion pane on `Ui.list_view` with a manual row cap (e.g., 250 rows):
+     - `Canvas.data_table` lacks multi-selection (`Ctrl+Click`/`Shift+Arrow`), search filtering, column sorting (`sort`/`on_column_press`), per-cell `SemanticTone` & `CellPresentation` (`Pill`, `Heat1..Heat6`), row-hover cross-highlighting (`on_row_hover`), pinned footer groups (e.g., `"Outside map frame"` / `"Not on map"`), `F6` canvas↔table focus switching, and built-in `Enter`-to-zoom-to-feature wiring.
 6. **`.rgeo` packaging validation & canvas spec-runner gaps:**
    - `cli/windows.roc:2152-2180` (`validate_asset_file!`) validates `.cso`, `.ico`, `.ttf`, and raster image headers at build time, but silently skips `.rgeo` files (`_ => return Ok({})`), leaving malformed/oversized `.rgeo` assets undetected until runtime `buffer-error`.
    - Meanwhile, while `(wheel ...)`, `(ctrl-wheel ...)`, `(pinch ...)`, `(drag ...)`, `(key-press ...)`, and `(expect-canvas-pixel ...)` exist (`cli/windows.roc:1233-1265`), the spec runner lacks modifier-drag (`shift-drag`, `alt-lasso`), semantic mark locators (`click-mark`, `expect-mark-count`, `expect-a11y-label`), and viewport assertions.
@@ -145,17 +146,17 @@ Maintaining `roc-native-windows`'s discipline — **small binaries, zero ambient
 | Concern | Owner | Rationale |
 |---|---|---|
 | **Country, postcode, census, road, or terrain shapefiles/GeoJSON** | **App assets / external data packages** | Boundaries are jurisdiction-specific, multi-megabyte, versioned on census cycles (e.g., ABS ASGS, US Census TIGER, NUTS), and carry third-party attributions (CC BY 4.0, Natural Earth). Bundling them in the platform would bloat every checkout and bake in stale borders. |
-| **Online map tile servers (OSM, Mapbox, Azure Maps, Bing)** | **Out of platform scope** (app opts into `Win.Features.http` or offline `Engine.File`) | Zero ambient network is a foundational security invariant. Apps that want street/satellite tiles explicitly declare allowed origins via `Win.Features.http([...])` (or read local MBTiles via user-selected `Engine.File`) and hand decoded `Ui.Raster` images to `LayerKind::Images`. |
-| **Geodesic / ellipsoidal projection math** (WGS84 ↔ Albers, UTM, NZTM2000, Web Mercator, Haversine) | **Pure-Roc ecosystem package** (e.g., `roc-geo-proj`) or app `Core` | Projections are 100% pure floating-point math with zero OS/UI dependency. Keeping `Ui.canvas` and `GeoMap` **projection-agnostic planar world space** lets equal-area choropleths, local engineering grids, warehouse floorplans, and Mercator overlays all work identically. |
+| **Online map tile servers (OSM, Mapbox, Azure Maps, Bing)** | **Out of platform scope** (app opts into `Grants.http` or offline `Engine.File`) | Zero ambient network is a foundational security invariant. Apps that want street/satellite tiles explicitly declare allowed origins via `Grants.http({ origins: [...] })` (or read local MBTiles via user-selected `Engine.File`) and hand decoded `Ui.Raster` images to `LayerKind::Images`. |
+| **Geodesic / ellipsoidal projection math** (WGS84 ↔ Albers, UTM, NZTM2000, Web Mercator, Haversine) | **Pure-Roc ecosystem package** (e.g., `roc-geo-proj`) or app `Core` | Projections are 100% pure floating-point math with zero OS/UI dependency. Keeping `Canvas.view` and `GeoMap` **projection-agnostic planar world space** lets equal-area choropleths, local engineering grids, warehouse floorplans, and Mercator overlays all work identically. |
 | **Domain analytics** (freight tariffs, carrier coverage rules, claims aggregation, routing) | **Application `Core`/`Workbench`** | Platform layers accept generic numeric/categorical columns and feature IDs; they never know about postcodes, consignments, or rate cards. |
-| **Tier 1 Spatial Canvas Primitives** (rect/lasso gestures, per-mark stroke width/dash/symbol-index, HUD slots + 0-turn scale bar, `LayerKind::Images`, `.rgeo` build validation, upgraded `Ui.canvas_data_table`, spec verbs) | **Platform Core (`host-scene`, `Primitive`, `Ui`, `cli/windows.roc`)** | Cannot be solved cleanly in pure Roc without host gesture ownership, `vello_cpu` rasterization, binary buffer slots, and build-time asset validation; directly benefits **charts, CAD, floorplans, node graphs, and maps alike**. |
-| **Tier 2 Thematic Map Composition (`GeoMap` / `Ui.map`)** (declarative `MapLayer`s, Legend, Scale Bar, Jump Chips, WCAG/CVD Palettes, High-Contrast fallback, Table Twin sync) | **Bundled Pure-Roc Platform Module (`platform/GeoMap.roc`)** | Zero-cost via Roc DCE (0 bytes when unused), zero Rust/DLL growth, eliminates ~1,000+ LOC of recurring cartographic boilerplate per LOB app, and guarantees consistent Fluent 2 + WCAG 2.2 AA behavior out of the box. |
+| **Tier 1 Spatial Canvas Primitives** (rect/lasso gestures, per-mark stroke width/dash/symbol-index, `Canvas.hud` slots + 0-turn scale bar, `@map.*` in `Advanced.Tokens`, `LayerKind::Images`, `.rgeo` build validation, upgraded `Canvas.data_table`, spec verbs) | **Platform Core (`host-scene`, `Advanced`, `Canvas`, `cli/windows.roc`)** | Cannot be solved cleanly in pure Roc without host gesture ownership, `vello_cpu` rasterization, binary buffer slots, and build-time asset validation; directly benefits **charts, CAD, floorplans, node graphs, and maps alike**. |
+| **Tier 2 Thematic Map Composition (`GeoMap` / `GeoMap.map`)** (declarative `MapLayer`s, Legend, Scale Bar, Jump Chips, WCAG/CVD Palettes, High-Contrast fallback, Table Twin sync) | **Bundled Pure-Roc Platform Module (`platform/GeoMap.roc`)** | Zero-cost via Roc DCE (0 bytes when unused), zero Rust/DLL growth, eliminates ~1,000+ LOC of recurring cartographic boilerplate per LOB app, and guarantees consistent Fluent 2 + WCAG 2.2 AA behavior out of the box. |
 
 ---
 
 ## 4. Tier 1: Core Spatial Canvas, Geometry, Table & Tooling Primitives
 
-Per the pre-1.0 Clean-Design Policy, every Tier 1 upgrade refines existing `prim-canvas`, `prim-layer`, `Ui.canvas_data_table`, `Geometry`, and `cli/windows.roc` APIs directly in place — zero `v2` shadow APIs or duplicated state machines.
+Per the pre-1.0 Clean-Design Policy, every Tier 1 upgrade refines existing `prim-canvas`, `prim-layer`, `Canvas.view`, `Canvas.data_table`, `Canvas.Geometry`, `Advanced.{Primitives, Tokens}`, and `cli/windows.roc` APIs directly in place — zero `v2` shadow APIs or duplicated state machines.
 
 ### 4.1 Upgrade 1: Modifier-Gated World-Space Selection Gestures (`Shift+drag` Rect & `Alt+drag` Lasso)
 
@@ -199,10 +200,10 @@ stateDiagram-v2
 #### Exact Rust & Roc Changes
 - **`host/crates/host-scene/src/viewport.rs`:** Extend `DragMode` with `Lasso` and `Interaction` with `pub alt_lasso: bool` and `pub lasso_step_dip: f64` (`4.0`). Add `LassoState { points_dip: Vec<Point>, points_world: Vec<Point> }` alongside `BrushState` inside `SelectionGesture`.
 - **`host/crates/host-scene/src/render.rs`:** Paint active `LassoState` as a closed `Fill::EvenOdd` `BezPath` using `brush_style` right before the focus ring — zero `LayerCaches` invalidation!
-- **`platform/Primitive.roc` & `platform/Ui.roc`:**
+- **`platform/Primitive.roc`, `platform/AdvancedPrimitives.roc`, & `platform/Canvas.roc`:**
   - `LassoEvent := { phase : ViewportPhase, world_points : List({ x : F64, y : F64 }), mods : KeyMods }.{ is_eq : _ }`
   - `LassoDecodeError : [WrongFieldCount(U64), InvalidPhase(Str), InvalidPoint(Str), InvalidMods(KeyDecodeError)]`
-  - Add `alt_lasso : [NoAltLasso, AltLassoPoly] ?? NoAltLasso` and `on_lasso : [NoHandler, Handle(HandlerOf(ctx, Try(LassoEvent, LassoDecodeError)))] ?? NoHandler` to `Primitive.Interaction` / `Ui.CanvasInteractionProps`.
+  - Add `alt_lasso : [NoAltLasso, AltLassoPoly] ?? NoAltLasso` and `on_lasso : [NoHandler, Handle(HandlerOf(ctx, Try(LassoEvent, LassoDecodeError)))] ?? NoHandler` to `Advanced.Primitives.Interaction` / `Canvas.InteractionProps`.
 
 ---
 
@@ -229,19 +230,19 @@ Today `host/crates/host-scene/src/buffer.rs:14` defines slots `0..=14`. Extendin
    - In `paint_shapes`, `paint_lines`, `paint_rects`, `paint_symbols`: resolve `stroke_w = resolved.stroke_width.get(i)` and `dash = resolved.dash_for(i)` per mark (fast-pathing unchanged `Stroke` object when both columns are `Same`/`Unset` so uniform layers pay **zero overhead**).
    - In `paint_symbols` and `pick_symbols`: look up `geom.features().get(sym_idx)` (falling back to feature `0` when `symbol_index` is `Unset`, skipping mark cleanly if out-of-range).
    - In `pick_lines` / `pick_shapes` (`PickStroke`): use `resolved.stroke_width.get(i)` for exact hit radius on variable-width flow lines!
-3. **`platform/Primitive.roc` & `platform/Ui.roc`:**
+3. **`platform/Primitive.roc`, `platform/AdvancedPrimitives.roc`, & `platform/Canvas.roc`:**
    - Upgrade `LayerProps(ctx).stroke_width : Channel(ctx, F32) ?? Same(Engine.const(1.0))`.
    - Add `dash_palette : List(List(F32)) ?? []` and `dash_index : Channel(ctx, U32) ?? Same(Engine.const(0))`.
-   - Upgrade `SymbolMarks(ctx)` with `symbol_index : Channel(ctx, U32) ?? Same(Engine.const(0))`.
+   - Upgrade `Canvas.SymbolMarks(ctx)` with `symbol_index : Channel(ctx, U32) ?? Same(Engine.const(0))`.
 
 ---
 
 ### 4.3 Upgrade 3: Screen-Space Anchored HUD Slots, Zero-Turn Metric Scale Bar & `@map.*` Tokens
 
-#### A. Screen-Space Anchored HUD Overlay Slots (`Ui.canvas_hud`)
+#### A. Screen-Space Anchored HUD Overlay Slots (`Canvas.hud`)
 Maps, CAD viewports, and dashboards routinely float compact Fluent controls over canvas corners (top-left jump chips, top-right zoom `+/-`/`Home` buttons, bottom-left legend card, bottom-right scale bar & attribution) without stealing full-width toolbar rows.
 
-- **Zero new host element kind required:** Implement `Ui.canvas_hud` as a pure-Roc composition over `Primitive.static_box` (`Direction.Stack`) wrapping the `Ui.canvas` plus up to five corner/edge overlay slots (`TopLeft`, `TopRight`, `BottomLeft`, `BottomRight`, `BottomCenter`).
+- **Zero new host element kind required:** Implement `Canvas.hud` as a pure-Roc composition over `Primitive.static_box` (`Direction.Stack`) wrapping the `Canvas.view` plus up to five corner/edge overlay slots (`TopLeft`, `TopRight`, `BottomLeft`, `BottomRight`, `BottomCenter`).
 - **Crucial host guarantee:** The HUD container layer sets `pick: Pick(NotPickable)` so pointer events over empty HUD gutter pass straight through to `prim-canvas` (preserving pan/zoom/mark picking), while individual HUD buttons/chips/cards inside the slots remain interactive, focusable, and UIA-accessible.
 
 #### B. Zero-Turn Metric/Imperial Scale Bar Primitive (`canvas-scale-bar`)
@@ -258,8 +259,8 @@ Unlike static buttons, a cartographic scale bar changes pixel width and label (`
   5. Format label deterministically: `>= 1000.0` → `"<N> km"`, `>= 1.0` → `"<N> m"`, `< 1.0` → `"<N> cm"` / `"<N> mm"` (and matching `mi` / `ft` for `imperial` / `dual`).
   6. Paint a compact Fluent 2 translucent pill (`@map.scalebar.bg`, `@map.scalebar.border`, `@map.scalebar.ink`, tabular `11` DIP numerals, crisp 1.5 DIP alternating bar + end ticks) in `paint_canvas_layers` **after** screen layers and **before** the focus ring — **0 Roc turns** and **0 `LayerCaches` invalidations**!
 
-#### C. `@map.*` Semantic Theme Tokens (`host/src/scene/tokens.rs`)
-Extend `SceneTokens` alongside Proposal 02's `@viz.*` tokens so base map chrome re-themes across Light, Dark, and Windows High Contrast in **0 Roc turns**:
+#### C. `@map.*` Semantic Theme Tokens (`host/src/scene/tokens.rs` & `Advanced.Tokens`)
+Extend `SceneTokens` and `Advanced.Tokens.Token` alongside Proposal 02's `@viz.*` tokens so base map chrome re-themes across Light, Dark, and Windows High Contrast in **0 Roc turns**:
 
 | Token Name | Light (`#RRGGBBAA`) | Dark (`#RRGGBBAA`) | High Contrast | Usage |
 |---|---|---|---|---|
@@ -273,24 +274,24 @@ Extend `SceneTokens` alongside Proposal 02's `@viz.*` tokens so base map chrome 
 | `@map.scalebar.bg` | `#FFFFFFCC` | `#1E2430CC` | `hc.window` | Scale bar pill fill |
 | `@map.scalebar.ink` | `#1E293BFF` | `#E2E8F0FF` | `hc.window_text` | Scale bar ticks & numerals |
 
-#### D. Pure-Roc `Geometry.viewport_for_bounds` Helper (`platform/Geometry.roc`)
+#### D. Pure-Roc `Canvas.Geometry.viewport_for_bounds` Helper (`platform/Geometry.roc`)
 Eliminate every app's manual replication of `CanvasTransform::rest_to_dip`:
 
 ```roc
-## Compute the `Primitive.Viewport` that centers and fits `target` inside a
+## Compute the `Canvas.Viewport` that centers and fits `target` inside a
 ## canvas whose rest world is `home` at logical size `(canvas_w, canvas_h)`.
 ## Clamps uniform zoom to `[min_zoom, max_zoom]` and supports `Contain`/`Cover`/`YUp`/`YDown`.
 viewport_for_bounds : {
-	home : Geometry.WorldRect,
-	target : Geometry.WorldRect,
+	home : Canvas.Geometry.WorldRect,
+	target : Canvas.Geometry.WorldRect,
 	canvas_w : F32,
 	canvas_h : F32,
-	fit : Primitive.CanvasFit ?? Contain,
-	y_axis : Primitive.CanvasYAxis ?? YUp,
+	fit : Canvas.Fit ?? Contain,
+	y_axis : Canvas.YAxis ?? YUp,
 	padding_frac : F32 ?? 0.08,
 	min_zoom : F32 ?? 1.0,
 	max_zoom : F32 ?? 256.0,
-} -> Primitive.Viewport
+} -> Canvas.Viewport
 ```
 
 ---
@@ -313,7 +314,7 @@ viewport_for_bounds : {
    - Prints feature counts, vertex counts, LOD thresholds (`max_world_per_px`), whether a flatbush R-tree index is embedded, and overall bounding box (`WorldRect`) so app authors can verify multi-LOD `.rgeo` budgets in CI.
 
 #### B. World-Anchored Raster Underlay (`LayerKind::Images`)
-To support offline georeferenced orthophotos, warehouse floorplans, offline MBTiles pyramids (via `Engine.File`), **and** optional caller-fetched slippy-map tiles (via explicit `Win.Features.http`) **without adding a single line of network or tile-protocol code to `host-scene`**:
+To support offline georeferenced orthophotos, warehouse floorplans, offline MBTiles pyramids (via `Engine.File`), **and** optional caller-fetched slippy-map tiles (via explicit `Grants.http`) **without adding a single line of network or tile-protocol code to `host-scene`**:
 
 - Add a 6th `LayerKind`: `LayerKind::Images`:
   - **Geometry columns:** `x`, `y`, `w`, `h` (`Channel(ctx, F32)`, slots `3..=6`) defining each raster quad's bounding rectangle in world units (`YUp`-aware: `(x, y)` is bottom-left in `YUp`, top-left in `YDown`).
@@ -323,26 +324,26 @@ To support offline georeferenced orthophotos, warehouse floorplans, offline MBTi
 
 ---
 
-### 4.5 Upgrade 5: First-Class `Ui.canvas_data_table` 2-Way Sync, `F6` Focus Switch & `Enter`-to-Zoom
+### 4.5 Upgrade 5: First-Class `Canvas.data_table` 2-Way Sync, `F6` Focus Switch & `Enter`-to-Zoom
 
-Upgrade `Ui.canvas_data_table` (`platform/Ui.roc:2171-2239`) directly in place on top of Proposal 01's virtualized `Ui.list_view` so apps never need to bypass it or truncate tables at 250 rows:
+Upgrade `Canvas.data_table` (extracted from `Ui.canvas_data_table` in Proposal 00 Wave 0) directly in place on top of Proposal 01's virtualized `Ui.list_view` so apps never need to bypass it or truncate tables at 250 rows:
 
 1. **Multi-selection & 2-way sync:**
-   - Support both single and multi-selection (`SelectionMode : [SingleSelect, MultiSelect]`) with `selected_ids : Signal(ctx, List(Str))`, `on_select_ids : HandlerOf(ctx, List(Str))`, `Ctrl+Click` toggle, `Shift+Arrow` range extend, and `Space` toggle — sharing the exact same canonical feature IDs as `MarkEvent.id`.
+   - Support both single and multi-selection (`SelectionMode : [SingleSelect, MultiSelect]`) with `selected_ids : Signal(ctx, List(Str))`, `on_select_ids : HandlerOf(ctx, List(Str))`, `Ctrl+Click` toggle, `Shift+Arrow` range extend, and `Space` toggle — sharing the exact same canonical feature IDs as `Canvas.MarkEvent.id`.
 2. **Rich analytical cells, search, sort & pinned groups:**
-   - Extend `CanvasTableColumn(ctx)` with optional `tones : [DefaultTone, PerRowTone(Signal(ctx, List(SemanticTone)))] ?? DefaultTone` and `presentations : [DefaultPresentation, PerRowPresentation(Signal(ctx, List(CellPresentation)))] ?? DefaultPresentation` (so `Pill` status tags and `Heat1..Heat6` numeric ramps work natively).
-   - Add optional `sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted)`, `on_column_press`, `search : [NoSearch, Searchable({ query : Signal(ctx, Str), on_input : HandlerOf(ctx, Str), placeholder : Str ?? "Filter..." })]`, and `pinned_footer_ids : Signal(ctx, List(Str)) ?? Engine.const([])` (keeping `"Not on map (N)"` pinned at the bottom across sorts!).
+   - Extend `Canvas.TableColumn(ctx)` with optional `tones : [DefaultTone, PerRowTone(Signal(ctx, List(Ui.SemanticTone)))] ?? DefaultTone` and `presentations : [DefaultPresentation, PerRowPresentation(Signal(ctx, List(Ui.CellPresentation)))] ?? DefaultPresentation` (so `Pill` status tags and `Heat1..Heat6` numeric ramps work natively).
+   - Add optional `sort : Signal(ctx, Ui.ColumnSort) ?? Engine.const(Unsorted)`, `on_column_press`, `search : [NoSearch, Searchable({ query : Signal(ctx, Str), on_input : HandlerOf(ctx, Str), placeholder : Str ?? "Filter..." })]`, and `pinned_footer_ids : Signal(ctx, List(Str)) ?? Engine.const([])` (keeping `"Not on map (N)"` pinned at the bottom across sorts!).
 3. **Cross-highlight hover (`on_row_hover`) & `Enter`-to-zoom (`on_activate`):**
    - `on_row_hover : [Ignore, Handle(HandlerOf(ctx, [NoRow, Row(Str)]))] ?? Ignore` lets hovering a table row drive a canvas hover outline.
-   - `on_activate` (`Enter` on a focused table row) pairs directly with `Geometry.viewport_for_bounds` to smoothly animate the map viewport to that feature's bounding box.
-4. **Built-in `F6` Focus-Switch Shortcut (`Ui.canvas_with_table`):**
-   - Provide a paired layout helper `Ui.canvas_with_table` using `Engine.ref` + `Engine.on_document_key` so pressing `F6` toggles focus deterministically between the `prim-canvas` (`GraphicsDocument`) and its companion `Ui.canvas_data_table` (`Table`/`DataGrid`), fulfilling Windows desktop navigation standards and WCAG 2.2 keyboard-twin parity.
+   - `on_activate` (`Enter` on a focused table row) pairs directly with `Canvas.Geometry.viewport_for_bounds` to smoothly animate the map viewport to that feature's bounding box.
+4. **Built-in `F6` Focus-Switch Shortcut (`Canvas.with_table`):**
+   - Provide a paired layout helper `Canvas.with_table` using `Engine.ref` + `Engine.on_document_key` so pressing `F6` toggles focus deterministically between the `prim-canvas` (`GraphicsDocument`) and its companion `Canvas.data_table` (`Table`/`DataGrid`), fulfilling Windows desktop navigation standards and WCAG 2.2 keyboard-twin parity.
 
 ---
 
-## 5. Tier 2: Pure-Roc `GeoMap` (`Ui.map`) Composition Module
+## 5. Tier 2: Pure-Roc `GeoMap` Composition Module
 
-`platform/GeoMap.roc` (exposed in `platform/main.roc` as `GeoMap`, aliased on `Win.GeoMap`, with convenience entry point `Ui.map`) is **100% pure Roc**. It owns **zero** geographic data files, **zero** projection formulas, and **zero** network logic; callers supply projected `GeometrySource`s and typed domain columns.
+`platform/GeoMap.roc` (exposed directly in `platform/main.roc` as `GeoMap` — `import pf.GeoMap`, canonical entry point `GeoMap.map`, with zero `Win.*` facade or duplicate `Ui.map` alias per Proposal 00) is **100% pure Roc**. It owns **zero** geographic data files, **zero** projection formulas, and **zero** network logic; callers supply projected `Canvas.GeometrySource`s and typed domain columns.
 
 ### 5.1 Accessible Cartographic Palettes & Built-In WCAG/CVD Verifier
 
@@ -357,7 +358,7 @@ PaletteSpec : [
 	PuOr7,                   # 7-step diverging (ColorBrewer PuOr)
 	OkabeIto,                # 8-hue categorical (Color Universal Design)
 	CategoricalTokens,       # "@viz.1".."@viz.8" (0-turn Light/Dark/HC re-theming)
-	Custom(List(Ui.Rgba)),   # caller-supplied palette
+	Custom(List(Canvas.Rgba)),   # caller-supplied palette
 ]
 
 CvdKind : [Protan, Deutan, Tritan]
@@ -372,7 +373,7 @@ PaletteAudit := {
 }.{ is_eq : _ }
 
 ## Verify any custom palette against canvas background and minimum pairwise CIEDE2000 ΔE₀₀.
-audit_palette : List(Ui.Rgba), Ui.Rgba, F64 -> PaletteAudit
+audit_palette : List(Canvas.Rgba), Canvas.Rgba, F64 -> PaletteAudit
 
 ## Windows High-Contrast outline-width fallback terciles in DIP (`[1.0, 2.0, 3.0]`).
 high_contrast_stroke_widths : List(F32)
@@ -388,7 +389,7 @@ All types follow the [Roc Style Guide](https://gist.github.com/lukewilliamboswel
 JumpPreset := {
 	id : Str,
 	label : Str,
-	bounds : Geometry.WorldRect,
+	bounds : Canvas.Geometry.WorldRect,
 	tooltip : Str ?? "",
 }.{ is_eq : _ }
 
@@ -422,7 +423,7 @@ MapLayer(ctx) : [
 	## Static or theme-reactive vector basemap (coastline, states, parcels, floorplan walls).
 	BaseOutline({
 		key : Str,
-		geometry : Signal(ctx, Ui.GeometrySource),
+		geometry : Signal(ctx, Canvas.GeometrySource),
 		fill_token : Str ?? "@map.land",
 		stroke_token : Str ?? "@map.land.stroke",
 		stroke_width : F32 ?? 1.0,
@@ -431,7 +432,7 @@ MapLayer(ctx) : [
 	## Area-shaded choropleth with optional value-by-alpha, separator stroke & HC outline-width terciles.
 	Choropleth({
 		key : Str,
-		geometry : Signal(ctx, Ui.GeometrySource),
+		geometry : Signal(ctx, Canvas.GeometrySource),
 		values : Signal(ctx, List(Try(F64, [Missing, Insufficient]))),
 		alpha_weights : [Opaque, AlphaBy(Signal(ctx, List(F64)))] ?? Opaque,
 		classify : ClassifyMode ?? Quantile(6),
@@ -439,24 +440,24 @@ MapLayer(ctx) : [
 		separator_stroke_token : Str ?? "@map.separator",
 		high_contrast_outline_terciles : Bool ?? Bool.True,
 		pickable : Bool ?? Bool.True,
-		a11y : Ui.LayerA11y(ctx) ?? Unlabelled,
+		a11y : Canvas.LayerA11y(ctx) ?? Unlabelled,
 	}),
 
 	## Area-proportional symbols (`r = r_max * sqrt(v / v_max)`, NO Flannery distortion,
 	## automatically sorted descending so small symbols sit atop large ones).
 	ProportionalSymbols({
 		key : Str,
-		symbol_atlas : Signal(ctx, Ui.GeometrySource) ?? Engine.const(InlineGeometry(Geometry.unit_circle)),
-		symbol_index : Ui.Channel(ctx, U32) ?? Same(Engine.const(0)),
+		symbol_atlas : Signal(ctx, Canvas.GeometrySource) ?? Engine.const(InlineGeometry(Canvas.Geometry.unit_circle)),
+		symbol_index : Canvas.Channel(ctx, U32) ?? Same(Engine.const(0)),
 		x : Signal(ctx, List(F32)),
 		y : Signal(ctx, List(F32)),
-		ids : Ui.MarkIds(ctx) ?? DefaultIds,
+		ids : Canvas.MarkIds(ctx) ?? DefaultIds,
 		values : Signal(ctx, List(F64)),
 		max_radius_dip : F32 ?? 24.0,
-		fill : Ui.Channel(ctx, Ui.MarkColor) ?? Same(Engine.const(Token("@viz.5"))),
-		opacity : Ui.Channel(ctx, F32) ?? Same(Engine.const(0.88)),
+		fill : Canvas.Channel(ctx, Canvas.MarkColor) ?? Same(Engine.const(Token("@viz.5"))),
+		opacity : Canvas.Channel(ctx, F32) ?? Same(Engine.const(0.88)),
 		pickable : Bool ?? Bool.True,
-		a11y : Ui.LayerA11y(ctx) ?? Unlabelled,
+		a11y : Canvas.LayerA11y(ctx) ?? Unlabelled,
 	}),
 
 	## Curved origin-destination flow lines using native per-mark `stroke_width` (slot 15).
@@ -466,28 +467,28 @@ MapLayer(ctx) : [
 		flows : Signal(ctx, List({ id : U32, x0 : F32, y0 : F32, x1 : F32, y1 : F32, value : F64 })),
 		curve_offset_ratio : F32 ?? 0.2,
 		width_range_dip : (F32, F32) ?? (1.2, 12.0),
-		stroke : Ui.Channel(ctx, Ui.MarkColor) ?? Same(Engine.const(Token("@viz.5"))),
+		stroke : Canvas.Channel(ctx, Canvas.MarkColor) ?? Same(Engine.const(Token("@viz.5"))),
 		opacity : Signal(ctx, F32) ?? Engine.const(0.78),
 		pickable : Bool ?? Bool.True,
-		a11y : Ui.LayerA11y(ctx) ?? Unlabelled,
+		a11y : Canvas.LayerA11y(ctx) ?? Unlabelled,
 	}),
 
 	## Categorical coverage / risk layer with WCAG 1.4.1 redundant cues:
 	## fill color + per-mark dash style (slot 16) + optional centroid glyph atlas (slot 17).
 	Coverage({
 		key : Str,
-		geometry : Signal(ctx, Ui.GeometrySource),
+		geometry : Signal(ctx, Canvas.GeometrySource),
 		classes : Signal(ctx, List(U32)),
-		swatches : List({ label : Str, fill : Ui.MarkColor, dash : DashStyle, glyph_index : [NoGlyph, Glyph(U32)] }),
-		glyph_atlas : [NoAtlas, Atlas({ geometry : Signal(ctx, Ui.GeometrySource), centroids_x : Signal(ctx, List(F32)), centroids_y : Signal(ctx, List(F32)), min_zoom_for_glyphs : F32 ?? 2.0 })] ?? NoAtlas,
+		swatches : List({ label : Str, fill : Canvas.MarkColor, dash : DashStyle, glyph_index : [NoGlyph, Glyph(U32)] }),
+		glyph_atlas : [NoAtlas, Atlas({ geometry : Signal(ctx, Canvas.GeometrySource), centroids_x : Signal(ctx, List(F32)), centroids_y : Signal(ctx, List(F32)), min_zoom_for_glyphs : F32 ?? 2.0 })] ?? NoAtlas,
 		pickable : Bool ?? Bool.True,
-		a11y : Ui.LayerA11y(ctx) ?? Unlabelled,
+		a11y : Canvas.LayerA11y(ctx) ?? Unlabelled,
 	}),
 
 	## Highlight outline + optional dimming of unselected marks.
 	SelectionHighlight({
 		key : Str,
-		geometry : Signal(ctx, Ui.GeometrySource),
+		geometry : Signal(ctx, Canvas.GeometrySource),
 		selected_ids : Signal(ctx, List(U32)),
 		stroke_token : Str ?? "@map.selection",
 		stroke_width : F32 ?? 2.5,
@@ -499,20 +500,20 @@ MapLayer(ctx) : [
 		x : Signal(ctx, List(F32)),
 		y : Signal(ctx, List(F32)),
 		text : Signal(ctx, List(Str)),
-		priority : Ui.LabelPriority(ctx) ?? NaturalPriority,
+		priority : Canvas.LabelPriority(ctx) ?? NaturalPriority,
 		font_size : F32 ?? 11.0,
 		fill_token : Str ?? "@map.label",
 	}),
 
-	## Escape hatch for arbitrary custom `Ui.CanvasLayer(ctx)`.
-	CustomLayer(Ui.CanvasLayer(ctx)),
+	## Escape hatch for arbitrary custom `Canvas.Layer(ctx)`.
+	CustomLayer(Canvas.Layer(ctx)),
 ]
 
 ## Built-in HUD legend specification (rendered in BottomLeft HUD slot).
 LegendSpec := {
 	title : Str,
 	subtitle : Str ?? "",
-	swatches : List({ label : Str, color : Ui.MarkColor, dash : DashStyle ?? Solid }) ?? [],
+	swatches : List({ label : Str, color : Canvas.MarkColor, dash : DashStyle ?? Solid }) ?? [],
 	size_refs : List({ label : Str, diameter_dip : F32 }) ?? [],
 	footnote : Str ?? "",
 }.{ is_eq : _ }
@@ -523,45 +524,45 @@ TableTwin(ctx) : [
 	SplitTableTwin({
 		orientation : [BelowCanvas, BesideCanvas] ?? BelowCanvas,
 		initial_map_dip : U32 ?? 360,
-		table : Ui.CanvasDataTableProps(ctx),
-		feature_bounds : Signal(ctx, Dict(Str, Geometry.WorldRect)) ?? Engine.const(Dict.empty()),
+		table : Canvas.DataTableProps(ctx),
+		feature_bounds : Signal(ctx, Dict(Str, Canvas.Geometry.WorldRect)) ?? Engine.const(Dict.empty()),
 	}),
 ]
 
-## Top-level `GeoMap.map` / `Ui.map` props record.
+## Top-level `GeoMap.map` props record.
 MapProps(ctx) := {
 	description : Ui.GraphicDescription(ctx),
-	world : Signal(ctx, Geometry.WorldRect),
-	y_axis : Ui.CanvasYAxis ?? YUp,
-	viewport : Signal(ctx, Ui.Viewport),
-	on_viewport : HandlerOf(ctx, Try(Ui.ViewportChange, Ui.ViewportDecodeError)),
-	on_canvas_size : [NoHandler, Handle(HandlerOf(ctx, Ui.CanvasSize))] ?? NoHandler,
+	world : Signal(ctx, Canvas.Geometry.WorldRect),
+	y_axis : Canvas.YAxis ?? YUp,
+	viewport : Signal(ctx, Canvas.Viewport),
+	on_viewport : HandlerOf(ctx, Try(Canvas.ViewportChange, Canvas.ViewportDecodeError)),
+	on_canvas_size : [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))] ?? NoHandler,
 	zoom_range : { min : F32, max : F32 } ?? { min: 1.0, max: 256.0 },
-	wheel : Ui.WheelMode ?? CtrlWheelZooms,
-	motion : Ui.ViewportMotion ?? Animate({ duration_ms: 200, ease: EaseOut }),
+	wheel : Canvas.WheelMode ?? CtrlWheelZooms,
+	motion : Canvas.ViewportMotion ?? Animate({ duration_ms: 200, ease: EaseOut }),
 	layers : List(MapLayer(ctx)),
 
 	## Modifier-gated spatial selection (Shift+drag rect, Alt+drag lasso).
 	selection_gestures : [
 		ClickOnly,
 		RectAndLasso({
-			on_rect : HandlerOf(ctx, Geometry.WorldRect),
+			on_rect : HandlerOf(ctx, Canvas.Geometry.WorldRect),
 			on_lasso : HandlerOf(ctx, List({ x : F64, y : F64 })),
 		}),
 	] ?? ClickOnly,
-	on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(Ui.MarkEvent, Ui.MarkDecodeError)))] ?? NoHandler,
+	on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(Canvas.MarkEvent, Canvas.MarkDecodeError)))] ?? NoHandler,
 
 	## Screen-space HUD chrome (floats cleanly over canvas corners with click-through gutter).
 	jumps : List(JumpPreset) ?? [],
-	on_jump : [NoHandler, Handle(HandlerOf(ctx, Geometry.WorldRect))] ?? NoHandler,
+	on_jump : [NoHandler, Handle(HandlerOf(ctx, Canvas.Geometry.WorldRect))] ?? NoHandler,
 	show_zoom_controls : Bool ?? Bool.True,
 	scale_bar : ScaleBarConfig ?? NoScaleBar,
 	legend : Signal(ctx, [NoLegend, Legend(LegendSpec)]) ?? Engine.const(NoLegend),
 	attribution : Str ?? "",
 	on_attribution_press : [NoHandler, Handle(HandlerOf(ctx, {}))] ?? NoHandler,
 
-	## Optional floating Acrylic hover tooltip (`FluentOverlays.hosted_anchored_tooltip`).
-	hover_tooltip : [NoTooltip, Tooltip({ anchor : Signal(ctx, [NoAnchor, Anchor(Ui.AnchorRect)]), content : Elem(ctx) })] ?? NoTooltip,
+	## Optional floating Acrylic hover tooltip (`Ui.anchored_tooltip` / `Advanced.Overlay.AnchorRect`).
+	hover_tooltip : [NoTooltip, Tooltip({ anchor : Signal(ctx, [NoAnchor, Anchor(Advanced.Overlay.AnchorRect)]), content : Elem(ctx) })] ?? NoTooltip,
 
 	## Synchronized 1:1 companion table twin with F6 focus switch & Enter-to-zoom.
 	table_twin : TableTwin(ctx) ?? NoTableTwin,
@@ -581,7 +582,7 @@ With Tier 1 + Tier 2 in place for a representative national logistics/territory 
 - WCAG/CVD palette verification, High-Contrast `1/2/3` DIP outline terciles, and redundant dash/glyph cues become declarative props on `Choropleth` and `Coverage` (slots `16` & `17`).
 - `Shift+drag` rectangle and `Alt+drag` lasso selections work directly in world metres at 60+ FPS with 0 Roc turns during drag, emitting final world geometry cleanly on `End`.
 - Jump chips, zoom controls, legend, attribution, and a 0-turn metric scale bar float over canvas corners, reclaiming ~100 DIP of vertical map area.
-- The 1:1 Companion Table Twin uses `Ui.canvas_data_table` (virtualized via Proposal 01 — **all 2,600+ regions navigable without an arbitrary 250-row cap**, `F6` canvas↔table cycling, and `Enter`-to-zoom).
+- The 1:1 Companion Table Twin uses `Canvas.data_table` (virtualized via Proposal 01 — **all 2,600+ regions navigable without an arbitrary 250-row cap**, `F6` canvas↔table cycling via `Canvas.with_table`, and `Enter`-to-zoom).
 
 ---
 
@@ -593,10 +594,10 @@ With Tier 1 + Tier 2 in place for a representative national logistics/territory 
 |---|---|---|---|
 | **Unified Rect + Lasso Gesture** | `canvas-interaction` adds `drag:lasso`, `alt-lasso:none\|poly`, `lasso-step:<dip>`; emits `lasso-change` event | None (wire attr + event) | `host/crates/host-scene/src/{viewport,canvas,scene,render}.rs`, `host/src/scene/mod.rs` |
 | **Per-Mark Stroke Width, Dash & Symbol Index** | `layer-stroke-width` (columnar), `layer-stroke-dash-palette`, `layer-stroke-dash-index`, `layer-symbol-index` | Existing service kind `121`, new slots `15`, `16`, `17` (`MAX_LAYER_SLOT = 17`) | `host/crates/host-scene/src/{buffer,canvas,render}.rs` |
-| **Zero-Turn Scale Bar & `@map.*` Tokens** | `canvas-scale-bar` attr + `@map.*` tokens in `SceneTokens` | None (0-turn host resolution & paint) | `host/crates/host-scene/src/{canvas,render}.rs`, `host/src/scene/{tokens,mod}.rs` |
+| **Zero-Turn Scale Bar & `@map.*` Tokens** | `canvas-scale-bar` attr + `@map.*` tokens in `SceneTokens` & `Advanced.Tokens` | None (0-turn host resolution & paint) | `host/crates/host-scene/src/{canvas,render}.rs`, `host/src/scene/{tokens,mod}.rs` |
 | **World-Anchored Raster Underlay** | `layer-kind="images"`, `layer-image-sampling`, quad `x/y/w/h` + raster bindings | Existing service kind `120` (`bind_raster`) | `host/crates/host-scene/src/{canvas,render}.rs`, `host/src/scene/mod.rs` |
 | **`.rgeo` Build Validation & Inspector** | Validate `RGEO` v1 header + 32 MiB cap in `validate_asset_file!`; optional `rgeo-info` subcommand | None (CLI build time) | `cli/windows.roc` |
-| **Export & Anchored Tooltips** | Reuses Proposal 02 directly (`Canvas.export_png`, `CF_DIBV5`, `overlay-anchor-rect`, `VectorScene` SVG/`roc-pdf`) | Proposal 02 (`122`/`123` reconciled in `docs/allocations.adoc`) | Zero additional host code |
+| **Export & Anchored Tooltips** | Reuses Proposal 02 directly (`Canvas.export_png`, `CF_DIBV5`, `overlay-anchor-rect`, `VectorScene` SVG/`roc-pdf`) | Proposal 02 (`123`/`124` reconciled in `docs/allocations.adoc`) | Zero additional host code |
 
 **Zero new Rust crates, zero new Windows DLLs, and zero new `allocations.adoc` service kinds** are required beyond Proposal 02's existing allocations!
 
@@ -657,7 +658,7 @@ Geographic maps are notorious accessibility failures on desktop and web. `GeoMap
      - Layer/filter change: `"Showing Coverage layer, 84% rated"` (`activity_id: "roc.map.layer"`)
 3. **1:1 Companion Table Twin Parity (Proposal 01 + Proposal 06):**
    - `GeoMap`'s `SplitTableTwin` shares one single row formatter with canvas `a11y.labels`, guaranteeing the invariant `a11y_label(feature) == join_cells(row)` by construction.
-   - Because `Ui.canvas_data_table` builds on Proposal 01's virtualized `Ui.list_view` and Proposal 06's `IGridProvider` / `ITableProvider` / `ISelectionProvider` / `IItemContainerProvider`, screen readers can search, sort, and multi-select across **100,000+ geographic features** with stable `RuntimeId`s and zero UIA tree freezes.
+   - Because `Canvas.data_table` builds on Proposal 01's virtualized `Ui.list_view` and Proposal 06's `IGridProvider` / `ITableProvider` / `ISelectionProvider` / `IItemContainerProvider`, screen readers can search, sort, and multi-select across **100,000+ geographic features** with stable `RuntimeId`s and zero UIA tree freezes.
 4. **Complete Keyboard Model (WCAG 2.1.1):**
    - `Tab` enters `prim-canvas` (rendering the Fluent 2 dual focus ring); `Ctrl+Arrows` pan, `+`/`-` zoom, `0` resets home extent.
    - `ArrowLeft` / `ArrowRight` / `ArrowUp` / `ArrowDown` traverse marks in the Companion Table's active sort order, updating the anchored Fluent Acrylic tooltip (`overlay-anchor-rect`) so keyboard users get the exact same readout as mouse hover.
@@ -682,7 +683,7 @@ All spatial workloads are gated in `examples/bench` against deterministic Observ
 | `map-200-flow-lines` | 200 curved Bézier `FlowLines` using per-mark `stroke_width` (slot `15`) vs. legacy tapered polygons | First frame `< 8 ms`; **> 8× fewer vertices** than tapered polygons; **0** `RGEO` re-encodes on zoom | Vertex count & memory accounting |
 | `map-shift-rect-and-alt-lasso` | 60-frame `Shift+drag` rect and 150-vertex `Alt+drag` lasso over 3,300 polygons | Preview `P95 < 4 ms`; **0** `LayerCacheMiss` on world layers; **0 Roc turns** during drag; PIP selection on `End` `< 2 ms` | `Op::LayerCacheMiss == 0`, Roc turn count `== 0` during drag |
 | `map-theme-and-hc-flip` | Light → Dark → High Contrast Aquatic on full `GeoMap` using `@map.*` + `@viz.*` tokens | **0 Roc turns** for chrome/base/scale-bar layers; total restyle + repaint `< 15 ms` | Turn counter & frame wall time |
-| `map-100k-table-twin-sync` | `GeoMap` + virtualized `Ui.canvas_data_table` (100,000 regions via Proposal 01), scroll + click sync | Table scroll `>= 60 FPS` (**0 Roc turns** on sub-row scroll); click-to-highlight round trip `< 10 ms` | Proposal 01 virtual scroll metrics + Observatory |
+| `map-100k-table-twin-sync` | `GeoMap` + virtualized `Canvas.data_table` (100,000 regions via Proposal 01), scroll + click sync | Table scroll `>= 60 FPS` (**0 Roc turns** on sub-row scroll); click-to-highlight round trip `< 10 ms` | Proposal 01 virtual scroll metrics + Observatory |
 
 ---
 
@@ -691,9 +692,9 @@ All spatial workloads are gated in `examples/bench` against deterministic Observ
 | Option | Description | Pros | Cons / Risks | Verdict |
 |---|---|---|---|---|
 | **A. Embed WebView2 + MapLibre GL / Leaflet** | Host an Edge WebView2 surface inside a window and bridge Roc data over JSON IPC. | Instant access to WebGL vector tiles, 3D tilt, and public street tile ecosystems. | Violates core platform tenets: +150 MB RAM per view, external Edge runtime dependency, Web Mercator lock-in (area distortion), JSON serialization overhead on time scrubbing, broken native Fluent/High-Contrast/UIA parity, and flaky Chromium GPU test infrastructure. | **Rejected** for core platform (apps wanting 3D street-tile globes can use an explicit out-of-tree WebView integration if ever needed). |
-| **B. Status Quo: Pure `Ui.canvas` DIY** | Keep `0.3.0` `Ui.canvas` as-is and let every app build maps ad hoc. | Zero platform code added. | Proven too costly in production (~1,700-line hand-rolled map views + tapered-polygon hacks + bypassed `Ui.canvas_data_table` + no `Shift+drag`/`Alt+lasso` + no 0-turn scale bar + unvalidated `.rgeo` assets). Every LOB app re-invents broken cartography and skips WCAG/CVD accessibility. | **Rejected** |
-| **C. External Pure-Roc Map Package Only (No Tier 1 Primitives)** | Ship `roc-geo-map` externally without modifying `host-scene`, `Ui.canvas_data_table`, or `cli/windows.roc`. | Zero Rust changes. | Cannot solve host-level bottlenecks: plain-drag pan still conflicts with `Shift+drag`/`Alt+lasso`; `stroke_width`/`dash` remain scalar per layer; `Symbols` remains single-glyph; scale bar requires per-frame Roc turns; no world-anchored `Images` underlay; no `.rgeo` build validation; no spec-runner mark/lasso verbs. | **Rejected** as sole path (external packages *should* still own projections & datasets!). |
-| **D. Two-Tier: General Spatial Canvas Primitives (Tier 1) + Zero-Cost Pure-Roc `GeoMap` (Tier 2)** | Land 5 compact, general-purpose primitives in `host-scene`/`Ui`/`windows.roc`, and bundle pure-Roc data-agnostic `platform/GeoMap.roc`. | Small Rust delta (~900 LOC across existing crates, 0 new crates/DLLs); Tier 1 benefits charts, CAD, floorplans, and diagrams too; Tier 2 costs **0 bytes** when unused (Roc DCE); 100% offline deterministic; full Fluent 2 + WCAG 2.2 + UIA parity; clean seam for external projection/data packages. | Requires disciplined coordination with Proposals 01, 02, and 06 on shared `BrushState`, `SceneTokens`, and virtualized `Ui.canvas_data_table`. | **RECOMMENDED** |
+| **B. Status Quo: Pure `Canvas.view` DIY** | Keep `0.3.0` canvas primitives as-is and let every app build maps ad hoc. | Zero platform code added. | Proven too costly in production (~1,700-line hand-rolled map views + tapered-polygon hacks + bypassed `Canvas.data_table` + no `Shift+drag`/`Alt+lasso` + no 0-turn scale bar + unvalidated `.rgeo` assets). Every LOB app re-invents broken cartography and skips WCAG/CVD accessibility. | **Rejected** |
+| **C. External Pure-Roc Map Package Only (No Tier 1 Primitives)** | Ship `roc-geo-map` externally without modifying `host-scene`, `Canvas.data_table`, or `cli/windows.roc`. | Zero Rust changes. | Cannot solve host-level bottlenecks: plain-drag pan still conflicts with `Shift+drag`/`Alt+lasso`; `stroke_width`/`dash` remain scalar per layer; `Symbols` remains single-glyph; scale bar requires per-frame Roc turns; no world-anchored `Images` underlay; no `.rgeo` build validation; no spec-runner mark/lasso verbs. | **Rejected** as sole path (external packages *should* still own projections & datasets!). |
+| **D. Two-Tier: General Spatial Canvas Primitives (Tier 1) + Zero-Cost Pure-Roc `GeoMap` (Tier 2)** | Land 5 compact, general-purpose primitives in `host-scene`/`Canvas`/`Advanced`/`windows.roc`, and bundle pure-Roc data-agnostic `platform/GeoMap.roc`. | Small Rust delta (~900 LOC across existing crates, 0 new crates/DLLs); Tier 1 benefits charts, CAD, floorplans, and diagrams too; Tier 2 costs **0 bytes** when unused (Roc DCE); 100% offline deterministic; full Fluent 2 + WCAG 2.2 + UIA parity; clean seam for external projection/data packages. | Requires disciplined coordination with Proposals 00, 01, 02, and 06 on module taxonomy, shared `BrushState`, `SceneTokens` / `Advanced.Tokens`, and virtualized `Canvas.data_table`. | **RECOMMENDED** |
 
 ---
 
@@ -708,7 +709,7 @@ flowchart LR
     W1A["Phase 1 (Wave 1): host-scene Slots 15-17\n(stroke_width, dash palette, symbol_index)"]
     W1B["Phase 2 (Wave 1): Unified Lasso + Scale Bar\n+ @map.* Tokens + LayerKind::Images"]
     W1C["Phase 3 (Wave 1): cli/windows.roc .rgeo\nValidation & Spatial Spec Verbs"]
-    W2A["Phase 4 (Wave 2): Upgraded Ui.canvas_data_table\n(on Proposal 01 Grid + F6 / Enter-to-Zoom)"]
+    W2A["Phase 4 (Wave 2): Upgraded Canvas.data_table\n(on Proposal 01 Grid + Canvas.with_table F6 / Enter-to-Zoom)"]
     W2B["Phase 5 (Wave 2): platform/GeoMap.roc\n(Palettes, Layers, HUD, Table Twin)"]
     W3["Phase 6 (Wave 3): examples/graphics Upgrade\n+ examples/bench + UIA & Golden Suite"]
 
@@ -723,16 +724,17 @@ flowchart LR
 
 | Phase | Wave | Target Files | Deliverables & Verification Gate |
 |---|---|---|---|
-| **Phase 1: Columnar Stroke & Symbol Atlas (Slots `15..=17`)** | Wave 1 | `host/crates/host-scene/src/{buffer,canvas,render}.rs`, `platform/Primitive.roc`, `platform/Ui.roc` | Upgrade `stroke_width` to `Column<f32>` (slot `15`), add `stroke_dash_palette` + `stroke_dash_index` (slot `16`), add `symbol_index` (slot `17`). Gate: `buffer.rs` proptests + `canvas.rs` unit tests + `Primitive.roc` `expect`s green; 0 regression on uniform-stroke benchmarks. |
-| **Phase 2: Lasso Gesture, Scale Bar, `@map.*` Tokens & `LayerKind::Images`** | Wave 1 | `host/crates/host-scene/src/{viewport,canvas,scene,render}.rs`, `host/src/scene/{tokens,mod}.rs`, `platform/{Primitive,Geometry,Ui}.roc` | Unify `LassoState` with Proposal 02's `BrushState` (`alt-lasso:poly`, `lasso-change`); implement 0-turn `canvas-scale-bar`; add `@map.*` to `SceneTokens`; add `LayerKind::Images` (reusing `bind_raster` kind `120`); add `Geometry.viewport_for_bounds` & `Ui.canvas_hud`. Gate: `viewport.rs` state-machine tests, scale-bar nice-length unit tests, `@map.*` Light/Dark/HC token parity tests, `Geometry.roc` `expect`s green. |
+| **Phase 1: Columnar Stroke & Symbol Atlas (Slots `15..=17`)** | Wave 1 | `host/crates/host-scene/src/{buffer,canvas,render}.rs`, `platform/{Primitive,AdvancedPrimitives,Canvas}.roc` | Upgrade `stroke_width` to `Column<f32>` (slot `15`), add `stroke_dash_palette` + `stroke_dash_index` (slot `16`), add `symbol_index` (slot `17`). Gate: `buffer.rs` proptests + `canvas.rs` unit tests + `Primitive.roc`/`Canvas.roc` `expect`s green; 0 regression on uniform-stroke benchmarks. |
+| **Phase 2: Lasso Gesture, Scale Bar, `@map.*` Tokens & `LayerKind::Images`** | Wave 1 | `host/crates/host-scene/src/{viewport,canvas,scene,render}.rs`, `host/src/scene/{tokens,mod}.rs`, `platform/{Primitive,AdvancedPrimitives,AdvancedTokens,Geometry,Canvas}.roc` | Unify `LassoState` with Proposal 02's `BrushState` (`alt-lasso:poly`, `lasso-change`); implement 0-turn `canvas-scale-bar`; add `@map.*` to `SceneTokens` and `Advanced.Tokens`; add `LayerKind::Images` (reusing `bind_raster` kind `120`); add `Canvas.Geometry.viewport_for_bounds` & `Canvas.hud`. Gate: `viewport.rs` state-machine tests, scale-bar nice-length unit tests, `@map.*` Light/Dark/HC token parity tests, `Geometry.roc` `expect`s green. |
 | **Phase 3: `.rgeo` Build Validation & Spatial Spec-Runner Verbs** | Wave 1 | `cli/windows.roc`, `host/src/spec.rs` | Validate `.rgeo` v1 headers + 32 MiB cap in `validate_asset_file!`; add `rgeo-info` CLI helper; add `shift-drag`, `alt-lasso`, `click-mark`, `expect-mark-count`, `expect-a11y-label` spec verbs. Gate: invalid `.rgeo` fixtures rejected at build time; spec parser `expect`s green. |
-| **Phase 4: Virtualized 2-Way `Ui.canvas_data_table`** | Wave 2 (after Proposal 01) | `platform/Ui.roc`, `platform/FluentCollections.roc` | Refine `Ui.canvas_data_table` in place on Proposal 01's virtualized `Ui.list_view`: multi-select, search, sort, cell tones/heat presentations, `on_row_hover`, pinned footer IDs, and `Ui.canvas_with_table` (`F6` focus switch + `Enter`-to-zoom). Gate: 100k-row virtualized companion table spec + Proposal 06 UIA `Probe.cs` grid/selection assertions green. |
-| **Phase 5: Pure-Roc `platform/GeoMap.roc` (`Ui.map`)** | Wave 2 | `platform/GeoMap.roc`, `platform/main.roc`, `platform/Win.roc`, `platform/Ui.roc` | Implement `PaletteSpec` + WCAG/CVD CIEDE2000 `audit_palette`, all 8 declarative `MapLayer` variants + `CustomLayer` escape hatch, HUD legend/jumps/zoom/attribution chrome, High-Contrast outline-width fallback, and `SplitTableTwin`. Gate: exhaustive `roc test` `expect` suite (WCAG ≥ 3:1 & CVD `ΔE₀₀ >= 10` on all palettes, area-proportional symbol invariant, Bezier flow separation, empty-data safety, DCE binary-size check confirming 0-byte delta on `starter.exe`). |
-| **Phase 6: Showcase Migration, Benchmarks & Certification** | Wave 3 | `examples/graphics/src/main.roc` (`regions_page`), `examples/bench/`, `tests/accessibility/Probe.cs`, `docs/ui.adoc` | Migrate `examples/graphics` `regions_page` to `GeoMap.map` (exercising choropleth, symbols, flows, lasso/rect selection, scale bar, HUD legend, and F6 table twin); add all 7 `examples/bench` spatial scenarios; verify Light/Dark/High-Contrast/150%-DPI goldens and Tier 1/Tier 2 UIA gates. |
+| **Phase 4: Virtualized 2-Way `Canvas.data_table`** | Wave 2 (after Proposal 01) | `platform/Canvas.roc`, `platform/FluentCollections.roc` | Refine `Canvas.data_table` in place on Proposal 01's virtualized `Ui.list_view`: multi-select, search, sort, cell tones/heat presentations, `on_row_hover`, pinned footer IDs, and `Canvas.with_table` (`F6` focus switch + `Enter`-to-zoom). Gate: 100k-row virtualized companion table spec + Proposal 06 UIA `Probe.cs` grid/selection assertions green. |
+| **Phase 5: Pure-Roc `platform/GeoMap.roc`** | Wave 2 | `platform/GeoMap.roc`, `platform/main.roc` | Expose `GeoMap` directly in `platform/main.roc` (`GeoMap.map`, zero `Win.*` or `Ui.map` duplicates per Proposal 00). Implement `PaletteSpec` + WCAG/CVD CIEDE2000 `audit_palette`, all 8 declarative `MapLayer` variants + `CustomLayer` escape hatch, HUD legend/jumps/zoom/attribution chrome, High-Contrast outline-width fallback, and `SplitTableTwin`. Gate: exhaustive `roc test` `expect` suite (WCAG ≥ 3:1 & CVD `ΔE₀₀ >= 10` on all palettes, area-proportional symbol invariant, Bezier flow separation, empty-data safety, DCE binary-size check confirming 0-byte delta on `starter.exe`, plus `roc docs` hygiene gate). |
+| **Phase 6: Showcase Migration, Benchmarks & Certification** | Wave 3 | `examples/graphics/src/main.roc` (`regions_page`), `examples/bench/`, `tests/accessibility/Probe.cs`, `docs/ui.adoc` | Following the Examples Suite Stewardship Policy (zero new throwaway example directories), migrate `examples/graphics` `regions_page` to `GeoMap.map` (exercising choropleth, symbols, flows, lasso/rect selection, scale bar, HUD legend, and F6 table twin); add all 7 `examples/bench` spatial scenarios; verify Light/Dark/High-Contrast/150%-DPI goldens and Tier 1/Tier 2 UIA gates. |
 
 ### 10.3 Cross-Proposal Coordination Checklist
 
-1. **With Proposal 02 (`BrushState` & `SceneTokens`):** Land `SelectionGesture` (`BrushState` + `LassoState`) as **one** state machine in `host-scene/src/viewport.rs`, and land `@map.*` in the same Wave 1 `host/src/scene/tokens.rs` expansion as `@viz.*`, `@grid.*`, and `@size.*`/`@space.*`.
-2. **With Proposal 01 (`Ui.list_view` / `DataGrid`):** Upgrade `Ui.canvas_data_table` directly onto the new virtualized `Ui.list_view` in Wave 2 so `collections.rs` retirement removes the 250/1,024-row cap for map tables automatically.
-3. **With Proposal 06 (UIA Parity):** Route `GeoMap` viewport/selection/filter announcements through Proposal 06's `a11y-announce` (`UiaRaiseNotificationEvent`) attribute and verify `examples/graphics` `regions_page` under `Probe.cs` for `GraphicsDocument`/`GraphicsSymbol` + `ITableProvider`/`ISelectionProvider` parity.
-4. **`docs/allocations.adoc`:** Proposal 07 requires **zero** new feature IDs, **zero** new handle kinds, and **zero** new service kinds (`bind_raster = 120`, `bind_buffer = 121` slots `15..=17`, and Proposal 02's export services cover every host interaction cleanly).
+1. **With Proposal 00 (Module Taxonomy & `roc docs`):** Target direct `import pf.Canvas`, `import pf.GeoMap`, `import pf.Advanced`, and `import pf.Grants` (zero `Win.*` facade, zero duplicate `Ui.map`), refine `Canvas.view`, `Canvas.data_table`, and `Canvas.Geometry` in place, and satisfy the mandatory `When to use` / `Where to start` module header and `roc docs` hygiene gate on `platform/GeoMap.roc`.
+2. **With Proposal 02 (`BrushState` & `SceneTokens`):** Land `SelectionGesture` (`BrushState` + `LassoState`) as **one** state machine in `host-scene/src/viewport.rs`, and land `@map.*` in the same Wave 1 `host/src/scene/tokens.rs` + `Advanced.Tokens` expansion as `@viz.*`, `@grid.*`, and `@size.*`/`@space.*`.
+3. **With Proposal 01 (`Ui.list_view` / `DataGrid`):** Upgrade `Canvas.data_table` directly onto the new virtualized `Ui.list_view` in Wave 2 so `collections.rs` retirement removes the 250/1,024-row cap for map tables automatically.
+4. **With Proposal 06 (UIA Parity):** Route `GeoMap` viewport/selection/filter announcements through Proposal 06's `a11y-announce` (`UiaRaiseNotificationEvent`) attribute and verify `examples/graphics` `regions_page` under `Probe.cs` for `GraphicsDocument`/`GraphicsSymbol` + `ITableProvider`/`ISelectionProvider` parity.
+5. **`docs/allocations.adoc`:** Proposal 07 requires **zero** new feature/grant IDs, **zero** new handle kinds, and **zero** new service kinds (`bind_raster = 120`, `bind_buffer = 121` slots `15..=17`, and Proposal 02's export services cover every host interaction cleanly).
