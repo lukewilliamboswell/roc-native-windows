@@ -2406,6 +2406,39 @@ impl Scene {
         }
     }
 
+    /// Whether `node_id`'s subtree contains a non-fixed-height inner scrollable
+    /// viewport (`NodeKind::Scroll`) or canvas (`NodeKind::Canvas`), including
+    /// inside horizontal `SplitPane` rows. Only subtrees with such an inner
+    /// viewport should pin the root child strictly to `height: 100%`; plain
+    /// form/card pages with `Ui.flex`/`Ui.spacer` instead use `min-height: 100%`
+    /// so they fill tall windows yet grow and scroll via the root `prim-scroll`
+    /// on compact viewports without overflowing behind footers or status bars.
+    fn subtree_has_filling_scroll_or_canvas(&self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        if node.layout_props.pos == taffy::style::Position::Absolute {
+            return false;
+        }
+        let has_fixed_height =
+            node.layout_props.height.into_raw().tag() == taffy::CompactLength::LENGTH_TAG;
+        if has_fixed_height {
+            return false;
+        }
+        if matches!(node.kind, NodeKind::Scroll | NodeKind::Canvas) {
+            return true;
+        }
+        if node.kind != NodeKind::Box {
+            return false;
+        }
+        if node.layout_props.grid_columns != GridColumns::None {
+            return false;
+        }
+        node.children
+            .iter()
+            .any(|&cid| self.subtree_has_filling_scroll_or_canvas(cid))
+    }
+
     /// Whether `node_id`'s vertical layout tree contains a filling child along a
     /// `Column` axis (e.g. `Ui.flex`, `SplitPane(height: Fill)`, `ScrollView(height: Fill)`,
     /// `ListView/TreeView/DataGrid(height: Fill)`), stopping at fixed-height boxes
@@ -2521,23 +2554,39 @@ impl Scene {
 
         // Defect 4: Direct children of a scroll container keep their natural
         // size along the scroll axis so tall non-Fill pages overflow and scroll.
-        // For the window's top-level root scroll, when the child tree uses
-        // Fill-height layout (`Ui.flex`, `SplitPane(height: Fill)`,
-        // `ScrollView(height: Fill)`, etc.), constrain the root child strictly
-        // to the viewport height so footers and status bars stay pinned on-screen.
+        // For the window's top-level root scroll:
+        // - When the subtree contains a filling inner `Scroll` or `Canvas`
+        //   (`ScrollView`, `ListView`/`TreeView`/`DataGrid(height: Fill)`,
+        //   or a `SplitPane` hosting them), constrain the root child strictly
+        //   to `height: 100%` so inner viewports scroll while footers and
+        //   status bars stay pinned on-screen.
+        // - When the subtree only uses `Ui.flex` / `Ui.spacer` for vertical
+        //   distribution without an inner scroll (e.g. Setup form/cards pages),
+        //   use `min-height: 100%` with natural `height: auto` so tall windows
+        //   still pin footers at the bottom while compact windows expand and
+        //   scroll via the root `prim-scroll` instead of overflowing behind
+        //   sibling footers or status strips.
         let mut node_constrains_height = has_fixed_height;
         if parent.is_root_scroll && matches!(node.kind, NodeKind::Box | NodeKind::Scroll) {
-            let has_fill = is_scroll
+            let has_inner_scroll = is_scroll || self.subtree_has_filling_scroll_or_canvas(node_id);
+            let has_fill = has_inner_scroll
                 || node.layout_props.grow > 0.0
                 || height_is_pct_100
                 || self.subtree_has_vertical_fill(node_id);
-            if has_fill {
+            if has_inner_scroll {
                 style.size.height = percent(1.0);
                 style.flex_grow = style.flex_grow.max(1.0);
                 style.flex_shrink = 1.0;
                 if style.min_size.height == auto() {
                     style.min_size.height = length(0.0);
                 }
+                node_constrains_height = true;
+            } else if has_fill {
+                if style.min_size.height == auto() {
+                    style.min_size.height = percent(1.0);
+                }
+                style.flex_grow = style.flex_grow.max(1.0);
+                style.flex_shrink = 0.0;
                 node_constrains_height = true;
             } else {
                 style.flex_grow = style.flex_grow.max(1.0);
@@ -6338,5 +6387,140 @@ mod state_paint_tests {
         assert_eq!(scene.node(left_scroll).unwrap().content_h, 1800.0);
         assert!(scene.node(right_scroll).unwrap().abs_rect.height() > 200.0);
         assert_eq!(scene.node(right_scroll).unwrap().content_h, 2200.0);
+    }
+
+    #[test]
+    fn root_scroll_setup_form_scrolls_above_status_bar_on_compact_and_pins_on_tall() {
+        // Reproduce Step 1 (Setup) layout: root prim-scroll -> page vstack ->
+        // [outer_flex(grow:1) -> workspace(header + tabs(tab_strip + setup_vstack([cards (580px), spacer, next_btn (36px)]))),
+        //  status_strip (28px)] with NO inner Scroll/Canvas.
+        let mut scene = Scene::new();
+        let root = NodeId(500);
+        let page = NodeId(501);
+        let outer_flex = NodeId(502);
+        let workspace = NodeId(503);
+        let header = NodeId(504);
+        let tabs_flex = NodeId(505);
+        let tabs = NodeId(506);
+        let tab_strip = NodeId(507);
+        let setup_vstack = NodeId(508);
+        let cards = NodeId(509);
+        let spacer = NodeId(510);
+        let next_btn = NodeId(511);
+        let status_strip = NodeId(512);
+
+        scene.create_node(root, NodeKind::Scroll);
+        scene.set_attr(root, "layout-w", "100%");
+        scene.set_attr(root, "layout-h", "100%");
+
+        scene.create_node(page, NodeKind::Box);
+        scene.set_attr(page, "layout-dir", "column");
+        scene.set_attr(page, "layout-align", "start");
+        scene.set_attr(page, "layout-gap", "10");
+        scene.set_attr(page, "layout-pad", "12,16,12,16");
+        scene.set_attr(page, "layout-fill-w", "true");
+
+        scene.create_node(outer_flex, NodeKind::Box);
+        scene.set_attr(outer_flex, "layout-dir", "column");
+        scene.set_attr(outer_flex, "layout-align", "stretch");
+        scene.set_attr(outer_flex, "layout-fill-w", "true");
+        scene.set_attr(outer_flex, "layout-grow", "1");
+        scene.set_attr(outer_flex, "layout-min-w", "0");
+        scene.set_attr(outer_flex, "layout-min-h", "0");
+
+        scene.create_node(workspace, NodeKind::Box);
+        scene.set_attr(workspace, "layout-dir", "column");
+        scene.set_attr(workspace, "layout-align", "start");
+        scene.set_attr(workspace, "layout-gap", "6");
+        scene.set_attr(workspace, "layout-fill-w", "true");
+
+        scene.create_node(header, NodeKind::Box);
+        scene.set_attr(header, "layout-fill-w", "true");
+        scene.set_attr(header, "layout-h", "40");
+        scene.set_attr(header, "layout-shrink", "0");
+
+        scene.create_node(tabs_flex, NodeKind::Box);
+        scene.set_attr(tabs_flex, "layout-dir", "column");
+        scene.set_attr(tabs_flex, "layout-align", "stretch");
+        scene.set_attr(tabs_flex, "layout-fill-w", "true");
+        scene.set_attr(tabs_flex, "layout-grow", "1");
+        scene.set_attr(tabs_flex, "layout-min-w", "0");
+        scene.set_attr(tabs_flex, "layout-min-h", "0");
+
+        scene.create_node(tabs, NodeKind::Box);
+        scene.set_attr(tabs, "layout-dir", "column");
+        scene.set_attr(tabs, "layout-align", "stretch");
+        scene.set_attr(tabs, "layout-w", "100%");
+        scene.set_attr(tabs, "layout-min-w", "0");
+        scene.set_attr(tabs, "layout-min-h", "0");
+
+        scene.create_node(tab_strip, NodeKind::Box);
+        scene.set_attr(tab_strip, "layout-h", "40");
+        scene.set_attr(tab_strip, "layout-shrink", "0");
+
+        scene.create_node(setup_vstack, NodeKind::Box);
+        scene.set_attr(setup_vstack, "layout-dir", "column");
+        scene.set_attr(setup_vstack, "layout-align", "start");
+        scene.set_attr(setup_vstack, "layout-gap", "8");
+        scene.set_attr(setup_vstack, "layout-fill-w", "true");
+
+        scene.create_node(cards, NodeKind::Box);
+        scene.set_attr(cards, "layout-fill-w", "true");
+        scene.set_attr(cards, "layout-h", "580");
+        scene.set_attr(cards, "layout-shrink", "0");
+
+        scene.create_node(spacer, NodeKind::Box);
+        scene.set_attr(spacer, "layout-grow", "1");
+
+        scene.create_node(next_btn, NodeKind::Box);
+        scene.set_attr(next_btn, "layout-fill-w", "true");
+        scene.set_attr(next_btn, "layout-h", "36");
+        scene.set_attr(next_btn, "layout-shrink", "0");
+
+        scene.set_children(setup_vstack, &[cards, spacer, next_btn]);
+        scene.set_children(tabs, &[tab_strip, setup_vstack]);
+        scene.set_children(tabs_flex, &[tabs]);
+        scene.set_children(workspace, &[header, tabs_flex]);
+        scene.set_children(outer_flex, &[workspace]);
+
+        scene.create_node(status_strip, NodeKind::Box);
+        scene.set_attr(status_strip, "layout-fill-w", "true");
+        scene.set_attr(status_strip, "layout-h", "28");
+        scene.set_attr(status_strip, "layout-shrink", "0");
+
+        scene.set_children(page, &[outer_flex, status_strip]);
+        scene.set_children(root, &[page]);
+        scene.set_root(Some(root));
+
+        // Compact 1120x676 viewport (700 minus 24px native status bar):
+        // Cards must NEVER paint behind the status strip; root prim-scroll enables vertical scroll!
+        scene.layout(1120.0, 676.0, 1.0);
+        let cards_rect = scene.node(cards).unwrap().abs_rect;
+        let next_rect = scene.node(next_btn).unwrap().abs_rect;
+        let status_rect = scene.node(status_strip).unwrap().abs_rect;
+        assert_eq!(scene.node(root).unwrap().abs_rect.height(), 676.0);
+        assert!(
+            scene.node(root).unwrap().content_h > 676.0,
+            "compact Setup page must scroll via root prim-scroll: content_h={}",
+            scene.node(root).unwrap().content_h
+        );
+        assert!(
+            cards_rect.y1 <= next_rect.y0,
+            "Setup cards overlapped footer: cards={cards_rect:?} next={next_rect:?}"
+        );
+        assert!(
+            next_rect.y1 <= status_rect.y0,
+            "Setup footer overlapped status strip: next={next_rect:?} status={status_rect:?}"
+        );
+
+        // Tall 1120x900 viewport: page expands to exact viewport height, status strip pinned to bottom.
+        scene.layout(1120.0, 900.0, 1.0);
+        let tall_page = scene.node(page).unwrap().abs_rect;
+        let tall_next = scene.node(next_btn).unwrap().abs_rect;
+        let tall_status = scene.node(status_strip).unwrap().abs_rect;
+        assert_eq!(scene.node(root).unwrap().content_h, 900.0);
+        assert_eq!(tall_page.height(), 900.0);
+        assert!((tall_status.y1 - (900.0 - 12.0)).abs() <= 1.0);
+        assert!(tall_next.y1 <= tall_status.y0);
     }
 }

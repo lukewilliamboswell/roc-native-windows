@@ -189,13 +189,7 @@ impl Surface {
                 Some(changes) if !fresh_host && !root_changed => {
                     host.sync_wire_changes(tree, scene_root, changes)?
                 }
-                _ => {
-                    let ev = host.sync_wire_tree(tree, scene_root)?;
-                    if bar_height > 0 {
-                        host.layout_to_client_with_inset();
-                    }
-                    ev
-                }
+                _ => host.sync_wire_tree(tree, scene_root)?,
             };
             if let Some(events) = a11y_events {
                 self.pending_a11y.push(events);

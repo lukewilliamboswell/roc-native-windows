@@ -4158,7 +4158,9 @@ FluentControls := [].{
 					pad: Primitive.edges_all(4.0),
 					align: Center,
 					fill_w: Bool.True,
+					min_w: Px(0.0),
 					min_h: Px(40.0),
+					wrap: Bool.True,
 				},
 				a11y: { role: Role(Toolbar) },
 				extra_attrs: [
