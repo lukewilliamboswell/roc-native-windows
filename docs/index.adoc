@@ -8,7 +8,9 @@ connects application state to a tree of `Ui` controls. The Rust host
 creates the corresponding Win32 controls and routes events back to Roc.
 
 App authors can start at xref:apps.adoc#get-started[Create a Windows app]
-and refer to xref:ui.adoc#controls[the control reference]. Contributors can
+and refer to xref:ui.adoc#controls[the control reference], or use
+xref:advanced.adoc#advanced-seam[the `Advanced` authoring seam] when building
+custom controls, viewers, or pure-Roc UI packages. Contributors can
 start at xref:contributing.adoc#verify-native-windows[Run the examples on Windows].
 To find out why an app is slow, see xref:observatory.adoc#observatory[Record and read performance].
 
@@ -18,6 +20,8 @@ and the https://github.com/lukewilliamboswell/roc-native-windows/releases[platfo
 include::apps.adoc[leveloffset=+1]
 
 include::ui.adoc[leveloffset=+1]
+
+include::advanced.adoc[leveloffset=+1]
 
 include::accessibility.adoc[leveloffset=+1]
 
