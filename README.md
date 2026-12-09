@@ -78,57 +78,12 @@ More examples in [`examples/`](examples/): [**Graphics**](examples/graphics/) (r
 `roc-native-windows` splits UI into three testable layers: pure Roc Fluent 2 controls built from eight primitives, a Win32-free Rust scene and accessibility core, and a thin single-surface Windows host shell with zero per-control child HWNDs. See the [architecture guide](docs/architecture.adoc) for the full design.
 
 ```mermaid
-flowchart TB
-    app["Roc App"]
-
-    subgraph platform_roc["Platform Layer (Pure Roc)"]
-        ui["Ui Public API"]
-        fluent["`FluentTokens + 6 Fluent* control modules
-Controls, Layout, Overlays, Pickers, Collections, DataGrid`"]
-        prim["`Primitive layer
-prim-box, prim-text, prim-shape, prim-scroll,
-prim-text-edit, prim-image, prim-canvas, prim-layer`"]
-        ui --> fluent --> prim
-    end
-
-    signals["`roc-signals
-Fine-grained reactive graph & incremental binary command stream`"]
-
-    subgraph rust_core["Pure Rust Scene & Accessibility Core (Zero Win32 Dependencies)"]
-        scene["`host-scene
-Retained scene tree, input, IME, transitions & vector canvases`"]
-        taffy["`taffy
-Flexbox & CSS Grid layout`"]
-        text["`parley + fontique + harfrust / skrifa
-Text layout, font fallback & OpenType shaping`"]
-        render["`vello_cpu + kurbo + peniko
-2D vector & retained canvas rasterization`"]
-        a11y["`host-a11y + accesskit
-Accessible tree & text/canvas bridges`"]
-        scene --> taffy
-        scene --> text
-        taffy --> render
-        text --> render
-        text --> a11y
-        scene --> a11y
-    end
-
-    subgraph win_shell["Thin Windows Host Shell (host — Single-Surface DirectComposition, Zero Child HWNDs)"]
-        winrs["`windows-rs / windows-sys
-DirectComposition, D3D11/DXGI premultiplied swapchains,
-DWM Mica/Acrylic/frame, WIC, OLE drag-and-drop, dynamic icu.dll`"]
-        uia["`accesskit_windows
-Native Windows UI Automation provider`"]
-    end
-
-    app --> ui
-    app --> signals
-    prim --> signals
-    signals -->|"Incremental binary command stream"| scene
-    render --> winrs
-    a11y --> uia
-    winrs -.->|"Input, IME & system facts"| signals
-    uia -.->|"UI Automation actions"| scene
+flowchart LR
+    app["Roc App"] --> roc["Fluent 2 UI in Roc\n(roc-signals)"]
+    roc -->|"Incremental wire stream"| scene["Pure Rust Scene Core\ntaffy · parley · vello_cpu"]
+    scene --> win["Windows Host\nDirectComposition · windows-rs"]
+    scene --> a11y["Accessibility\nAccessKit · UI Automation"]
+    win -.->|"Events & input"| roc
 ```
 
 ### Built on the Rust GUI & Open-Source Ecosystem
