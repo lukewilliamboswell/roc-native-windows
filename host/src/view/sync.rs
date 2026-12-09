@@ -55,6 +55,7 @@ impl Surface {
         })?;
         self.framed = Some(dark);
         self.brushes.sweep();
+        self.propagate_scene_tokens();
         if let Some(host) = &self.scene_host
             && let Ok(mut host) = host.inner().try_borrow_mut()
         {
@@ -368,11 +369,18 @@ impl Surface {
         }
 
         let full_walk = fresh_host || root_changed || changes.is_none();
+        let mut top_font_loaded = false;
         if let Some(host) = &self.scene_host {
             let mut host = host.borrow_mut();
             host.set_dpi(self.dpi);
             host.set_backdrop_colorref(background);
             host.set_bottom_inset_px(bar_height);
+            top_font_loaded = self
+                .appearance
+                .font
+                .as_ref()
+                .is_some_and(|f| host.ensure_font_asset(&f.asset));
+            host.set_tokens(self.scene_tokens(top_font_loaded));
             if restyle || backdrop_changed {
                 host.invalidate_backdrop_no_present();
             }
@@ -465,6 +473,8 @@ impl Surface {
             }
         }
 
+        let tokens = self.scene_tokens(top_font_loaded);
+        self.overlays.set_tokens(tokens);
         self.sync_overlays(tree)?;
         self.mounted = true;
         Ok(fresh_host || root_changed || drop_targets_changed)
@@ -1537,6 +1547,23 @@ impl Surface {
                         let mut host = scene.borrow_mut();
                         host.set_dpi(self.dpi);
                         host.set_backdrop_colorref(self.palette.background());
+                        host.set_assets_dir(self.assets.clone());
+                        let font_loaded = self
+                            .appearance
+                            .font
+                            .as_ref()
+                            .is_some_and(|f| host.ensure_font_asset(&f.asset));
+                        let mut facts = crate::scene::system_facts::SystemFacts::from_surface(
+                            &self.palette,
+                            self.preferences,
+                            self.dpi,
+                        );
+                        if font_loaded && let Some(font) = &self.appearance.font {
+                            facts.ui_font.clone_from(&font.family);
+                        }
+                        host.set_tokens(crate::scene::tokens::SceneTokens::from_system_facts(
+                            &facts,
+                        ));
                         if let Some(events) = host.sync_wire_tree(tree, key)? {
                             self.pending_a11y.push(events);
                         }

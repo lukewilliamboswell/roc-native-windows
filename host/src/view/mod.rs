@@ -1372,6 +1372,7 @@ impl Surface {
     ) -> Result<()> {
         let old = self.preferences;
         self.preferences = preferences;
+        self.propagate_scene_tokens();
         if old.text_scale != preferences.text_scale {
             self.dpi_changed(tree)
         } else {
@@ -1400,6 +1401,49 @@ impl Surface {
             self.preferences,
             self.dpi,
         )
+    }
+
+    /// Derive the surface's single host-owned `SceneTokens` table (including
+    /// any valid packaged app font) and propagate it to `scene_host`,
+    /// `overlays`, and all embedded `Control::Scene`s with zero Roc turns.
+    pub(crate) fn scene_tokens(&self, font_loaded: bool) -> crate::scene::tokens::SceneTokens {
+        let mut facts = self.system_facts();
+        if font_loaded && let Some(font) = &self.appearance.font {
+            facts.ui_font.clone_from(&font.family);
+        }
+        crate::scene::tokens::SceneTokens::from_system_facts(&facts)
+    }
+
+    pub(crate) fn propagate_scene_tokens(&mut self) {
+        let mut any_font_loaded = false;
+        if let Some(scene) = &self.scene_host
+            && let Ok(mut host) = scene.inner().try_borrow_mut()
+        {
+            let font_loaded = self
+                .appearance
+                .font
+                .as_ref()
+                .is_some_and(|f| host.ensure_font_asset(&f.asset));
+            any_font_loaded |= font_loaded;
+            host.set_tokens(self.scene_tokens(font_loaded));
+            let _ = host.present_with_inset_if_dirty();
+        }
+        for view in self.views.values() {
+            if let Some(scene) = &view.scene
+                && let Ok(mut host) = scene.inner().try_borrow_mut()
+            {
+                let font_loaded = self
+                    .appearance
+                    .font
+                    .as_ref()
+                    .is_some_and(|f| host.ensure_font_asset(&f.asset));
+                any_font_loaded |= font_loaded;
+                host.set_tokens(self.scene_tokens(font_loaded));
+                let _ = host.present_if_dirty();
+            }
+        }
+        let tokens = self.scene_tokens(any_font_loaded);
+        self.overlays.set_tokens(tokens);
     }
 
     #[cfg(test)]

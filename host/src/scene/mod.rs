@@ -708,19 +708,22 @@ impl SceneHost {
     /// Load and register a packaged `.ttf`/`.otf` font file from `<exe_dir>/assets/`
     /// (resolved through `asset_catalog` and opened strictly under `assets_dir`
     /// without path traversal) at most once per `SceneHost`.
-    fn ensure_font_asset(&mut self, asset: &str) {
+    pub(crate) fn ensure_font_asset(&mut self, asset: &str) -> bool {
         let trimmed = asset.trim();
-        if trimmed.is_empty() || self.loaded_font_assets.contains(trimmed) {
-            return;
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.loaded_font_assets.contains(trimmed) {
+            return true;
         }
         let Some(assets_dir) = self.assets_dir.as_deref() else {
-            return;
+            return false;
         };
         let Ok(resolved) = crate::asset_catalog::resolve(trimmed) else {
-            return;
+            return false;
         };
         let Ok(file) = crate::rooted::read_asset(assets_dir, resolved) else {
-            return;
+            return false;
         };
         let mut bytes = Vec::new();
         if file
@@ -728,13 +731,14 @@ impl SceneHost {
             .read_to_end(&mut bytes)
             .is_err()
         {
-            return;
+            return false;
         }
         if bytes.is_empty() || bytes.len() as u64 > MAX_FONT_ASSET_BYTES {
-            return;
+            return false;
         }
         self.scene.register_font_data(bytes);
         self.loaded_font_assets.insert(trimmed.to_owned());
+        true
     }
 
     /// Attach a premultiplied RGBA8 bitmap to a `prim-image` node and present if dirty.
