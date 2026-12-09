@@ -1,0 +1,4586 @@
+//! Self-contained, virtualized scene projection engine for Fluent 2 collections:
+//! `ListViewWidget` (`spec-kind="list-view"`), `TreeViewWidget`
+//! (`spec-kind="tree-view"`), and `DataGridWidget` (`spec-kind="data-grid"`).
+//!
+//! Matches the exact wire contracts emitted by `platform/FluentCollections.roc`,
+//! `platform/FluentDataGrid.roc`, and `platform/Ui.roc`, and enforces every
+//! formal state-machine invariant from `models/scene_collections.qnt` and
+//! `models/data_grid.qnt`.
+//!
+//! Zero new Win32 imports: operates purely over `host_scene::Scene`,
+//! `crate::wire::Tree`, and `SceneWireEvent`.
+
+// `SceneHost` wires these widgets in the Wave 3 integration step; unit and live
+// COM UIA tests in `collections_tests.rs` exercise every item under `cfg(test)`.
+#![cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "Collection widgets are wired into SceneHost in the Wave 3 integration step"
+    )
+)]
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+use host_scene::{Key as SceneKey, Modifiers, NodeId, NodeKind, Scene};
+
+use crate::Result;
+use crate::wire::{Key as WireKey, Kind as WireKind, Node as WireNode, Tree as WireTree};
+
+use super::SceneWireEvent;
+
+/// High-bit tag (bit 61, distinct from `host-a11y`'s bit 63 `TEXT_RUN_TAG` and
+/// `choice.rs`'s bit 62 `SYNTH_CHOICE_TAG`) reserving deterministic `NodeId`s
+/// for projected collection subnodes.
+const SYNTH_COLLECTION_TAG: u64 = 1 << 61;
+
+/// Fluent 2 standard row height for ListView, TreeView, and DataGrid in DIPs.
+pub(crate) const COLLECTION_ROW_HEIGHT_DIP: f32 = 32.0;
+/// Fluent 2 ListView column header height in DIPs (`FluentCollections.roc`).
+pub(crate) const LIST_HEADER_HEIGHT_DIP: f32 = 32.0;
+/// Fluent 2 DataGrid column header height in DIPs (`FluentDataGrid.roc`).
+pub(crate) const GRID_HEADER_HEIGHT_DIP: f32 = 36.0;
+/// Default virtualization overscan rows above and below the visible viewport.
+pub(crate) const DEFAULT_OVERSCAN_ROWS: usize = 2;
+/// Fluent 2 TreeView per-level indent in DIPs (`tree-view.md` §1).
+pub(crate) const TREE_INDENT_DIP: f32 = 16.0;
+/// Fluent 2 TreeView chevron box size in DIPs (`tree-view.md` §1).
+pub(crate) const TREE_CHEVRON_SIZE_DIP: f32 = 12.0;
+/// Default column width in DIPs when a column specifies `Auto`.
+const DEFAULT_COLUMN_WIDTH_DIP: u32 = 120;
+/// Minimum column width in DIPs (`data-grid.md` §5).
+const MIN_COLUMN_WIDTH_DIP: u32 = 20;
+
+/// Synthetic slot constants under an owning collection `WireKey`.
+const SLOT_HEADER: u64 = 1;
+const SLOT_SCROLL: u64 = 2;
+const SLOT_TOP_SPACER: u64 = 3;
+const SLOT_BOTTOM_SPACER: u64 = 4;
+const SLOT_INLINE_EDITOR: u64 = 5;
+const SLOT_HEADER_CELL_BASE: u64 = 64;
+const SLOT_HEADER_CELL_STRIDE: u64 = 4;
+const SLOT_ROW_BASE: u64 = 4096;
+/// Nodes reserved per materialized row: row box + pill/chevron/icon/label or up
+/// to 60 columns * 2 nodes (`cell box` + `cell text`).
+const SLOT_ROW_STRIDE: u64 = 128;
+
+/// Construct a deterministic synthetic `NodeId` for a projected collection subnode.
+#[must_use]
+pub(crate) const fn collection_synth_id(owner_wire_key: WireKey, slot: u64) -> NodeId {
+    NodeId(
+        SYNTH_COLLECTION_TAG
+            | (((owner_wire_key as u64) & 0x01FF_FFFF) << 36)
+            | (slot & 0x000F_FFFF_FFFF),
+    )
+}
+
+/// Returns `true` if `id` is a synthetic projected collection node.
+#[must_use]
+pub(crate) const fn is_synth_collection_node(id: NodeId) -> bool {
+    (id.0 & SYNTH_COLLECTION_TAG) != 0
+}
+
+/// Collection control variant projected inside `SceneHost`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CollectionKind {
+    ListView,
+    TreeView,
+    DataGrid,
+}
+
+impl CollectionKind {
+    #[must_use]
+    pub(crate) fn from_spec_kind(spec_kind: Option<&str>) -> Option<Self> {
+        match spec_kind {
+            Some("list-view") => Some(Self::ListView),
+            Some("tree-view") => Some(Self::TreeView),
+            Some("data-grid") => Some(Self::DataGrid),
+            _ => None,
+        }
+    }
+}
+
+/// Reverse lookup target for interactive synthetic collection nodes in `SceneHost`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CollectionTarget {
+    ListHeader {
+        owner: NodeId,
+        col_index: usize,
+    },
+    ListScroll {
+        owner: NodeId,
+    },
+    ListRow {
+        owner: NodeId,
+        item_index: usize,
+    },
+    TreeScroll {
+        owner: NodeId,
+    },
+    TreeRow {
+        owner: NodeId,
+        visible_index: usize,
+    },
+    TreeChevron {
+        owner: NodeId,
+        visible_index: usize,
+    },
+    GridHeader {
+        owner: NodeId,
+        col_index: usize,
+    },
+    GridScroll {
+        owner: NodeId,
+    },
+    GridCell {
+        owner: NodeId,
+        row_index: usize,
+        col_index: usize,
+    },
+    GridEditor {
+        owner: NodeId,
+    },
+}
+
+/// Height sizing mode shared by `ListView`, `TreeView`, and `DataGrid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CollectionHeightMode {
+    AutoRows,
+    Fill,
+    Fixed(u32),
+}
+
+impl CollectionHeightMode {
+    #[must_use]
+    pub(crate) fn parse(attr: Option<&str>) -> Self {
+        match attr {
+            Some("fill") => Self::Fill,
+            Some(raw) if raw.starts_with("fixed:") => raw
+                .strip_prefix("fixed:")
+                .and_then(|n| n.trim().parse::<u32>().ok())
+                .map_or(Self::AutoRows, Self::Fixed),
+            _ => Self::AutoRows,
+        }
+    }
+}
+
+/// Row density controlling row height in DIPs (`list-view.md` / `data-grid.md`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RowDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl RowDensity {
+    #[must_use]
+    pub(crate) fn parse(attr: Option<&str>) -> Self {
+        match attr {
+            Some("compact") => Self::Compact,
+            Some("comfortable") => Self::Comfortable,
+            _ => Self::Standard,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn row_height_dip(self) -> f32 {
+        match self {
+            Self::Compact => 24.0,
+            Self::Standard => COLLECTION_ROW_HEIGHT_DIP,
+            Self::Comfortable => 40.0,
+        }
+    }
+}
+
+/// Column width declaration matching `FluentCollections.ColumnWidth` and
+/// `FluentDataGrid.ColumnWidth`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnWidth {
+    Auto,
+    Fixed(u32),
+    Fill,
+    Weighted(u32),
+}
+
+impl ColumnWidth {
+    #[must_use]
+    pub(crate) fn parse(raw: &str) -> Self {
+        let s = raw.trim();
+        if s == "auto" {
+            Self::Auto
+        } else if s == "fill" {
+            Self::Fill
+        } else if let Some(rest) = s.strip_prefix("fill:") {
+            let weight = rest.trim().parse::<u32>().unwrap_or(1).max(1);
+            Self::Weighted(weight)
+        } else if let Ok(dip) = s.parse::<u32>()
+            && dip > 0
+        {
+            Self::Fixed(dip)
+        } else {
+            Self::Auto
+        }
+    }
+}
+
+/// Horizontal text alignment for a column (`start` | `center` | `end`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ColumnAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+}
+
+impl ColumnAlign {
+    #[must_use]
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "center" => Self::Center,
+            "end" => Self::End,
+            _ => Self::Start,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn as_text_align(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+        }
+    }
+}
+
+/// Column sort indicator (`lv-sort` / `dg-sort` wire attribute).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ColumnSort {
+    #[default]
+    Unsorted,
+    Ascending(String),
+    Descending(String),
+}
+
+impl ColumnSort {
+    #[must_use]
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        let Some(s) = raw else {
+            return Self::Unsorted;
+        };
+        if let Some(key) = s.strip_prefix('+')
+            && !key.is_empty()
+        {
+            Self::Ascending(key.to_owned())
+        } else if let Some(key) = s.strip_prefix('-')
+            && !key.is_empty()
+        {
+            Self::Descending(key.to_owned())
+        } else {
+            Self::Unsorted
+        }
+    }
+
+    /// Segoe Fluent Icons sort chevron (`U+E70E` up, `U+E70D` down).
+    #[must_use]
+    pub(crate) fn chevron_glyph_for(&self, col_key: &str) -> &'static str {
+        match self {
+            Self::Ascending(k) if k == col_key => "\u{E70E}",
+            Self::Descending(k) if k == col_key => "\u{E70D}",
+            _ => "",
+        }
+    }
+
+    /// `a11y-sort` attribute value (`"ascending"` | `"descending"` | `""`).
+    #[must_use]
+    pub(crate) fn a11y_sort_for(&self, col_key: &str) -> &'static str {
+        match self {
+            Self::Ascending(k) if k == col_key => "ascending",
+            Self::Descending(k) if k == col_key => "descending",
+            _ => "",
+        }
+    }
+
+    /// Spoken sort description for UIA HelpText (`data-grid.md` §4).
+    #[must_use]
+    pub(crate) fn description_for(&self, col_key: &str) -> &'static str {
+        match self {
+            Self::Ascending(k) if k == col_key => "Sorted ascending",
+            Self::Descending(k) if k == col_key => "Sorted descending",
+            _ => "",
+        }
+    }
+}
+
+// =============================================================================
+// 1. Shared Virtualized Viewport Math (`ViewportWindow`)
+// =============================================================================
+
+/// Exact virtualized viewport slice for fixed-height row collections.
+///
+/// Guarantees:
+/// - `first_visible <= last_visible <= total_rows`
+/// - `top_spacer_dip + (last_visible - first_visible) * row_height_dip + bottom_spacer_dip == total_height_dip`
+/// - `clamped_scroll_y` never exceeds `max_scroll_y` (`invViewportBounds`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ViewportWindow {
+    pub(crate) total_rows: usize,
+    pub(crate) row_height_dip: f32,
+    pub(crate) first_visible: usize,
+    pub(crate) last_visible: usize,
+    pub(crate) top_spacer_dip: f32,
+    pub(crate) bottom_spacer_dip: f32,
+    pub(crate) total_height_dip: f32,
+    pub(crate) clamped_scroll_y: f32,
+}
+
+impl ViewportWindow {
+    /// Compute the materialized `[first_visible..last_visible)` row range and
+    /// exact top/bottom virtual spacer heights for a scrollable viewport.
+    #[must_use]
+    pub(crate) fn compute(
+        total_rows: usize,
+        row_height_dip: f32,
+        scroll_y: f32,
+        viewport_height: f32,
+        overscan: usize,
+    ) -> Self {
+        let row_h = if row_height_dip.is_finite() && row_height_dip >= 1.0 {
+            row_height_dip
+        } else {
+            COLLECTION_ROW_HEIGHT_DIP
+        };
+        let view_h = if viewport_height.is_finite() && viewport_height > 0.0 {
+            viewport_height
+        } else {
+            0.0
+        };
+        let total_height_dip = (total_rows as f32) * row_h;
+        let max_scroll_y = (total_height_dip - view_h).max(0.0);
+        let clamped_scroll_y = if scroll_y.is_finite() {
+            scroll_y.clamp(0.0, max_scroll_y)
+        } else {
+            0.0
+        };
+
+        if total_rows == 0 {
+            return Self {
+                total_rows: 0,
+                row_height_dip: row_h,
+                first_visible: 0,
+                last_visible: 0,
+                top_spacer_dip: 0.0,
+                bottom_spacer_dip: 0.0,
+                total_height_dip: 0.0,
+                clamped_scroll_y: 0.0,
+            };
+        }
+
+        let first_in_view = ((clamped_scroll_y / row_h).floor() as usize).min(total_rows - 1);
+        let end_in_view = if view_h > 0.0 {
+            (((clamped_scroll_y + view_h) / row_h).ceil() as usize).min(total_rows)
+        } else {
+            (first_in_view + 1).min(total_rows)
+        };
+        let first_visible = first_in_view.saturating_sub(overscan);
+        let last_visible = end_in_view
+            .saturating_add(overscan)
+            .min(total_rows)
+            .max(first_visible);
+        let top_spacer_dip = (first_visible as f32) * row_h;
+        let bottom_spacer_dip = ((total_rows - last_visible) as f32) * row_h;
+
+        Self {
+            total_rows,
+            row_height_dip: row_h,
+            first_visible,
+            last_visible,
+            top_spacer_dip,
+            bottom_spacer_dip,
+            total_height_dip,
+            clamped_scroll_y,
+        }
+    }
+
+    /// Range of row indices to materialize as scene nodes.
+    #[must_use]
+    pub(crate) const fn visible_range(&self) -> Range<usize> {
+        self.first_visible..self.last_visible
+    }
+
+    /// Number of materialized rows in this window.
+    #[must_use]
+    pub(crate) const fn materialized_count(&self) -> usize {
+        self.last_visible - self.first_visible
+    }
+
+    /// Smallest scroll offset in DIPs that brings `row_index` completely inside
+    /// the viewport (`scrollIntoView` in `models/scene_collections.qnt`).
+    #[must_use]
+    pub(crate) fn scroll_offset_to_reveal(
+        row_index: usize,
+        total_rows: usize,
+        row_height_dip: f32,
+        current_scroll_y: f32,
+        viewport_height: f32,
+    ) -> f32 {
+        if total_rows == 0 || !viewport_height.is_finite() || viewport_height <= 0.0 {
+            return 0.0;
+        }
+        let row_h = if row_height_dip.is_finite() && row_height_dip >= 1.0 {
+            row_height_dip
+        } else {
+            COLLECTION_ROW_HEIGHT_DIP
+        };
+        let idx = row_index.min(total_rows - 1);
+        let total_h = (total_rows as f32) * row_h;
+        let max_scroll = (total_h - viewport_height).max(0.0);
+        let cur = if current_scroll_y.is_finite() {
+            current_scroll_y.clamp(0.0, max_scroll)
+        } else {
+            0.0
+        };
+        let row_top = (idx as f32) * row_h;
+        let row_bottom = row_top + row_h;
+        if row_top < cur {
+            row_top.clamp(0.0, max_scroll)
+        } else if row_bottom > cur + viewport_height {
+            (row_bottom - viewport_height).clamp(0.0, max_scroll)
+        } else {
+            cur
+        }
+    }
+}
+
+// =============================================================================
+// 2. ListViewWidget (`spec-kind="list-view"`)
+// =============================================================================
+
+/// Resolved Fluent 2 `lv-*` tokens for `ListViewWidget`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListViewPalette {
+    pub(crate) bg: String,
+    pub(crate) border: String,
+    pub(crate) header_bg: String,
+    pub(crate) header_text: String,
+    pub(crate) header_sortable_bg: String,
+    pub(crate) header_sortable_text: String,
+    pub(crate) header_hover: String,
+    pub(crate) header_pressed: String,
+    pub(crate) header_hover_text: String,
+    pub(crate) header_border: String,
+    pub(crate) row_bg: String,
+    pub(crate) row_hover: String,
+    pub(crate) row_pressed: String,
+    pub(crate) row_selected: String,
+    pub(crate) row_selected_hover: String,
+    pub(crate) row_selected_pressed: String,
+    pub(crate) pill: String,
+    pub(crate) pill_disabled: String,
+    pub(crate) text: String,
+    pub(crate) hover_text: String,
+    pub(crate) selected_text: String,
+    pub(crate) secondary_text: String,
+    pub(crate) disabled_text: String,
+    pub(crate) group_header_bg: String,
+    pub(crate) group_header_text: String,
+    pub(crate) divider: String,
+    pub(crate) sort_glyph: String,
+    pub(crate) focus_outer: String,
+    pub(crate) focus_inner: String,
+    pub(crate) high_contrast: bool,
+    pub(crate) font_family: String,
+}
+
+impl ListViewPalette {
+    /// Resolve `lv-*` tokens from the `spec-kind="collection-theme"` carrier if
+    /// present, falling back to `owner_node` and Fluent 2 light defaults.
+    #[must_use]
+    pub(crate) fn from_wire(owner_node: &WireNode, theme_node: Option<&WireNode>) -> Self {
+        let pick =
+            |name: &str, default: &str| pick_theme_attr(owner_node, theme_node, name, default);
+        Self {
+            bg: pick("lv-bg", "#FFFFFFB3"),
+            border: pick("lv-border", "#0000000F"),
+            header_bg: pick("lv-header-bg", "#FFFFFF00"),
+            header_text: pick("lv-header-text", "#0000009E"),
+            header_sortable_bg: pick("lv-header-sortable-bg", "#FFFFFF00"),
+            header_sortable_text: pick("lv-header-sortable-text", "#0000009E"),
+            header_hover: pick("lv-header-hover", "#00000009"),
+            header_pressed: pick("lv-header-pressed", "#00000006"),
+            header_hover_text: pick("lv-header-hover-text", "#0000009E"),
+            header_border: pick("lv-header-border", "#0000000F"),
+            row_bg: pick("lv-row-bg", "#FFFFFF00"),
+            row_hover: pick("lv-row-hover", "#00000009"),
+            row_pressed: pick("lv-row-pressed", "#00000006"),
+            row_selected: pick("lv-row-selected", "#00000009"),
+            row_selected_hover: pick("lv-row-selected-hover", "#00000006"),
+            row_selected_pressed: pick("lv-row-selected-pressed", "#00000009"),
+            pill: pick("lv-pill-color", "#005FB8FF"),
+            pill_disabled: pick("lv-pill-disabled", "#00000037"),
+            text: pick("lv-text", "#000000E4"),
+            hover_text: pick("lv-hover-text", "#000000E4"),
+            selected_text: pick("lv-selected-text", "#000000E4"),
+            secondary_text: pick("lv-secondary-text", "#0000009E"),
+            disabled_text: pick("lv-disabled-text", "#0000005C"),
+            group_header_bg: pick("lv-group-header-bg", "#FFFFFF00"),
+            group_header_text: pick("lv-group-header-text", "#000000E4"),
+            divider: pick("lv-divider", "#0000000F"),
+            sort_glyph: pick("lv-sort-glyph", "#000000E4"),
+            focus_outer: pick("lv-focus-outer", "#000000E4"),
+            focus_inner: pick("lv-focus-inner", "#FFFFFFB3"),
+            high_contrast: pick("lv-hc", "false") == "true",
+            font_family: pick("lv-font-family", "Segoe UI Variable Text"),
+        }
+    }
+}
+
+/// Parsed column declaration for `ListViewWidget`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListColumn {
+    pub(crate) key: String,
+    pub(crate) heading: String,
+    pub(crate) width: ColumnWidth,
+    pub(crate) min_width: u32,
+    pub(crate) align: ColumnAlign,
+    pub(crate) tabular: bool,
+}
+
+/// One cell of a `ListView` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListCell {
+    pub(crate) text: String,
+    pub(crate) tone: String,
+}
+
+/// One validated data row in a `ListView`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListRow {
+    pub(crate) key: String,
+    pub(crate) cells: Vec<ListCell>,
+    pub(crate) enabled: bool,
+}
+
+/// One item in the flattened `ListView` item stream (data row or group header).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ListItem {
+    Row(ListRow),
+    Group { key: String, label: String },
+}
+
+/// Parse `lv-columns` (`key,width,min,align,numerals,heading;...`) with `%25`/`%2C`/`%3B` unescaping.
+pub(crate) fn parse_lv_columns(raw: &str) -> Result<Vec<ListColumn>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut columns = Vec::new();
+    let mut seen = HashSet::new();
+    for record in raw.split(';') {
+        if record.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = record.split(',').collect();
+        if parts.len() < 6 {
+            return Err(format!("malformed lv-columns record {record:?}"));
+        }
+        let key = unescape_lv_field(parts[0]);
+        if key.is_empty() {
+            return Err("list column key must not be empty".into());
+        }
+        if !seen.insert(key.clone()) {
+            return Err(format!("duplicate list column key {key:?}"));
+        }
+        let width = ColumnWidth::parse(parts[1]);
+        let min_width = parts[2]
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(MIN_COLUMN_WIDTH_DIP)
+            .max(MIN_COLUMN_WIDTH_DIP);
+        let align = ColumnAlign::parse(parts[3]);
+        let tabular = parts[4].trim() == "tabular";
+        let heading = unescape_lv_field(parts[5]);
+        columns.push(ListColumn {
+            key,
+            heading,
+            width,
+            min_width,
+            align,
+            tabular,
+        });
+    }
+    Ok(columns)
+}
+
+fn unescape_lv_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match &bytes[i + 1..i + 3] {
+                b"25" => {
+                    out.push('%');
+                    i += 3;
+                    continue;
+                }
+                b"2C" | b"2c" => {
+                    out.push(',');
+                    i += 3;
+                    continue;
+                }
+                b"3B" | b"3b" => {
+                    out.push(';');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = raw[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extract theme carrier, optional `ui-list-column` fallback columns, and
+/// validated `ui-list-row` / `ui-list-group` items under `owner`.
+fn collect_wire_list_items(
+    tree: &WireTree,
+    owner: WireKey,
+    declared_columns: &[ListColumn],
+) -> Result<(Option<WireKey>, Vec<ListColumn>, Vec<ListItem>)> {
+    let mut theme_key = None;
+    let mut fallback_columns = Vec::new();
+    let mut col_seen = HashSet::new();
+    let mut raw_entries: Vec<(WireKey, bool)> = Vec::new(); // (key, is_group)
+
+    let mut stack: Vec<WireKey> = tree.node(owner).children.iter().rev().copied().collect();
+    while let Some(child_key) = stack.pop() {
+        if !tree.contains(child_key) {
+            continue;
+        }
+        let child = tree.node(child_key);
+        match &child.kind {
+            WireKind::Element(_) if child.attr("spec-kind") == Some("collection-theme") => {
+                theme_key = Some(child_key);
+            }
+            WireKind::Element(_) if child.attr("spec-kind") == Some("list-view-header") => {
+                // Header bar is projected by `ListViewWidget` directly so
+                // column geometry and virtualized rows stay aligned.
+            }
+            WireKind::Element(tag) if tag == "ui-list-column" => {
+                let key = child
+                    .attr("list-key")
+                    .or_else(|| child.attr("key"))
+                    .filter(|k| !k.is_empty())
+                    .ok_or("list column key must not be empty")?;
+                if !col_seen.insert(key.to_owned()) {
+                    return Err(format!("duplicate list column key {key:?}"));
+                }
+                let heading = wire_node_text(tree, child_key);
+                fallback_columns.push(ListColumn {
+                    key: key.to_owned(),
+                    heading,
+                    width: ColumnWidth::parse(child.attr("list-width").unwrap_or("auto")),
+                    min_width: MIN_COLUMN_WIDTH_DIP,
+                    align: ColumnAlign::parse(child.attr("list-align").unwrap_or("start")),
+                    tabular: child.attr("list-numerals") == Some("tabular"),
+                });
+            }
+            WireKind::Element(tag) if tag == "ui-list-row" => {
+                raw_entries.push((child_key, false));
+            }
+            WireKind::Element(tag) if tag == "ui-list-group" => {
+                raw_entries.push((child_key, true));
+            }
+            WireKind::Element(tag) if tag.is_empty() => {
+                stack.extend(child.children.iter().rev().copied());
+            }
+            WireKind::Element(tag) => {
+                return Err(format!("unexpected {tag:?} under list-view"));
+            }
+            _ => {
+                stack.extend(child.children.iter().rev().copied());
+            }
+        }
+    }
+
+    let columns: &[ListColumn] = if declared_columns.is_empty() {
+        &fallback_columns
+    } else {
+        declared_columns
+    };
+    let col_index_by_key: HashMap<&str, usize> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.key.as_str(), i))
+        .collect();
+
+    let mut seen_row_keys: HashSet<String> = HashSet::new();
+    let mut items = Vec::with_capacity(raw_entries.len());
+
+    for (entry_key, is_group) in raw_entries {
+        let node = tree.node(entry_key);
+        if is_group {
+            let group_key = node
+                .attr("list-key")
+                .or_else(|| node.attr("key"))
+                .unwrap_or("")
+                .to_owned();
+            let label = node
+                .attr("label")
+                .map(str::to_owned)
+                .unwrap_or_else(|| wire_node_text(tree, entry_key));
+            items.push(ListItem::Group {
+                key: group_key,
+                label,
+            });
+            continue;
+        }
+
+        let row_key = node
+            .attr("list-key")
+            .or_else(|| node.attr("key"))
+            .filter(|k| !k.is_empty())
+            .ok_or("list row key must not be empty")?;
+        if !seen_row_keys.insert(row_key.to_owned()) {
+            return Err(format!("duplicate list row key {row_key:?}"));
+        }
+        let row_enabled =
+            node.attr("enabled") != Some("false") && node.attr("a11y-disabled") != Some("true");
+
+        let mut cell_nodes = Vec::new();
+        for &cid in &node.children {
+            if tree.contains(cid)
+                && matches!(&tree.node(cid).kind, WireKind::Element(t) if t == "ui-list-cell")
+            {
+                cell_nodes.push(cid);
+            }
+        }
+
+        let cells = if columns.is_empty() {
+            if cell_nodes.is_empty() {
+                let text = node
+                    .attr("label")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| wire_node_text(tree, entry_key));
+                vec![ListCell {
+                    text,
+                    tone: "primary".to_owned(),
+                }]
+            } else {
+                cell_nodes
+                    .into_iter()
+                    .map(|cid| {
+                        let cn = tree.node(cid);
+                        let text = cn
+                            .attr("value")
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| wire_node_text(tree, cid));
+                        ListCell {
+                            text,
+                            tone: cn.attr("cell-tone").unwrap_or("primary").to_owned(),
+                        }
+                    })
+                    .collect()
+            }
+        } else {
+            let mut ordered: Vec<Option<ListCell>> = vec![None; columns.len()];
+            if cell_nodes.is_empty() {
+                let text = node
+                    .attr("label")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| wire_node_text(tree, entry_key));
+                ordered[0] = Some(ListCell {
+                    text,
+                    tone: "primary".to_owned(),
+                });
+            } else {
+                for (pos, cid) in cell_nodes.into_iter().enumerate() {
+                    let cn = tree.node(cid);
+                    let col_idx = cn
+                        .attr("list-key")
+                        .or_else(|| cn.attr("column"))
+                        .or_else(|| cn.attr("key"))
+                        .and_then(|k| col_index_by_key.get(k).copied())
+                        .unwrap_or(pos);
+                    if col_idx < ordered.len() {
+                        let text = cn
+                            .attr("value")
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| wire_node_text(tree, cid));
+                        ordered[col_idx] = Some(ListCell {
+                            text,
+                            tone: cn.attr("cell-tone").unwrap_or("primary").to_owned(),
+                        });
+                    }
+                }
+            }
+            ordered
+                .into_iter()
+                .map(|c| {
+                    c.unwrap_or_else(|| ListCell {
+                        text: String::new(),
+                        tone: "primary".to_owned(),
+                    })
+                })
+                .collect()
+        };
+
+        items.push(ListItem::Row(ListRow {
+            key: row_key.to_owned(),
+            cells,
+            enabled: row_enabled,
+        }));
+    }
+
+    Ok((theme_key, fallback_columns, items))
+}
+
+/// Retained virtualized `ListView` widget projected inside `host_scene::Scene`.
+pub(crate) struct ListViewWidget {
+    pub(crate) owner: NodeId,
+    pub(crate) owner_wire_key: WireKey,
+    pub(crate) a11y_name: String,
+    pub(crate) disabled: bool,
+    pub(crate) selected_key: String,
+    pub(crate) focused_key: Option<String>,
+    pub(crate) sort: ColumnSort,
+    pub(crate) visible_rows: u32,
+    pub(crate) height_mode: CollectionHeightMode,
+    pub(crate) density: RowDensity,
+    pub(crate) columns: Vec<ListColumn>,
+    pub(crate) items: Vec<ListItem>,
+    pub(crate) palette: ListViewPalette,
+    pub(crate) scroll_y: f32,
+    pub(crate) viewport_height: f32,
+    pub(crate) overscan: usize,
+    pub(crate) hovered_row: Option<usize>,
+    pub(crate) hovered_header: Option<usize>,
+    synth_nodes: Vec<NodeId>,
+    last_window: ViewportWindow,
+}
+
+impl ListViewWidget {
+    #[must_use]
+    pub(crate) fn new(owner_wire_key: WireKey, palette: ListViewPalette) -> Self {
+        Self {
+            owner: NodeId(owner_wire_key as u64),
+            owner_wire_key,
+            a11y_name: String::new(),
+            disabled: false,
+            selected_key: String::new(),
+            focused_key: None,
+            sort: ColumnSort::Unsorted,
+            visible_rows: 8,
+            height_mode: CollectionHeightMode::AutoRows,
+            density: RowDensity::Standard,
+            columns: Vec::new(),
+            items: Vec::new(),
+            palette,
+            scroll_y: 0.0,
+            viewport_height: 8.0 * COLLECTION_ROW_HEIGHT_DIP,
+            overscan: DEFAULT_OVERSCAN_ROWS,
+            hovered_row: None,
+            hovered_header: None,
+            synth_nodes: Vec::new(),
+            last_window: ViewportWindow::compute(0, COLLECTION_ROW_HEIGHT_DIP, 0.0, 0.0, 0),
+        }
+    }
+
+    /// Return the scroll viewport `NodeId` for focus/scroll routing.
+    #[must_use]
+    pub(crate) const fn scroll_node_id(&self) -> NodeId {
+        collection_synth_id(self.owner_wire_key, SLOT_SCROLL)
+    }
+
+    /// Return the currently computed viewport window.
+    #[must_use]
+    pub(crate) const fn viewport_window(&self) -> ViewportWindow {
+        self.last_window
+    }
+
+    /// Number of data rows (excluding group headers).
+    #[must_use]
+    pub(crate) fn data_row_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| matches!(i, ListItem::Row(_)))
+            .count()
+    }
+
+    /// Return the item index of the row matching `key`, if any.
+    #[must_use]
+    pub(crate) fn item_index_of_key(&self, key: &str) -> Option<usize> {
+        if key.is_empty() {
+            return None;
+        }
+        self.items.iter().position(|item| match item {
+            ListItem::Row(r) => r.key == key,
+            ListItem::Group { .. } => false,
+        })
+    }
+
+    /// Sync wire attributes, theme carrier, columns, and rows into this widget
+    /// and materialize ONLY the visible viewport slice in `scene`.
+    pub(crate) fn sync_from_wire(
+        &mut self,
+        tree: &WireTree,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Result<()> {
+        let node = tree.node(self.owner_wire_key);
+        let declared_columns = parse_lv_columns(node.attr("lv-columns").unwrap_or(""))?;
+        let (theme_key, fallback_columns, items) =
+            collect_wire_list_items(tree, self.owner_wire_key, &declared_columns)?;
+        let theme_node = theme_key.map(|k| tree.node(k));
+        let palette = ListViewPalette::from_wire(node, theme_node);
+        let columns = if declared_columns.is_empty() {
+            fallback_columns
+        } else {
+            declared_columns
+        };
+
+        self.a11y_name = node
+            .attr("a11y-name")
+            .or_else(|| node.attr("label"))
+            .unwrap_or("")
+            .to_owned();
+        self.disabled =
+            node.attr("a11y-disabled") == Some("true") || node.attr("enabled") == Some("false");
+        self.selected_key = node
+            .attr("spec-selected")
+            .or_else(|| node.attr("selected"))
+            .unwrap_or("")
+            .to_owned();
+        self.sort = ColumnSort::parse(node.attr("lv-sort").or_else(|| node.attr("sort")));
+        self.visible_rows = node
+            .attr("visible-rows")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(8)
+            .clamp(1, 100);
+        self.height_mode = CollectionHeightMode::parse(node.attr("height"));
+        self.density = RowDensity::parse(node.attr("row-density"));
+        self.columns = columns;
+        self.items = items;
+        self.palette = palette;
+
+        if self.height_mode == CollectionHeightMode::AutoRows {
+            self.viewport_height = (self.visible_rows as f32) * self.density.row_height_dip();
+        } else if let CollectionHeightMode::Fixed(dip) = self.height_mode {
+            let header_h = if self.columns.is_empty() {
+                0.0
+            } else {
+                LIST_HEADER_HEIGHT_DIP
+            };
+            self.viewport_height = ((dip as f32) - header_h).max(self.density.row_height_dip());
+        }
+
+        // Reconcile selection & focus: never leave dangling keys (`invNoDanglingSelection`).
+        if !self.selected_key.is_empty()
+            && self
+                .item_index_of_key(&self.selected_key)
+                .is_none_or(|i| !self.is_focusable_item(i))
+        {
+            self.selected_key.clear();
+        }
+        if let Some(ref fkey) = self.focused_key {
+            if self
+                .item_index_of_key(fkey)
+                .is_none_or(|i| !self.is_focusable_item(i))
+            {
+                self.focused_key =
+                    (!self.selected_key.is_empty()).then(|| self.selected_key.clone());
+            }
+        } else if !self.selected_key.is_empty() {
+            self.focused_key = Some(self.selected_key.clone());
+        }
+        if self.hovered_row.is_some_and(|i| i >= self.items.len()) {
+            self.hovered_row = None;
+        }
+        if self.hovered_header.is_some_and(|i| i >= self.columns.len()) {
+            self.hovered_header = None;
+        }
+
+        self.rebuild_scene(scene, targets);
+        Ok(())
+    }
+
+    /// Update scroll offset / viewport height and re-materialize only the new visible slice.
+    pub(crate) fn set_viewport(
+        &mut self,
+        scroll_y: f32,
+        viewport_height: f32,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        self.scroll_y = scroll_y;
+        if viewport_height.is_finite() && viewport_height > 0.0 {
+            self.viewport_height = viewport_height;
+        }
+        self.rebuild_scene(scene, targets);
+    }
+
+    /// Remove all synthetic nodes owned by this widget from `scene` and `targets`.
+    pub(crate) fn remove_from_scene(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        for id in self.synth_nodes.drain(..) {
+            targets.remove(&id);
+            scene.remove_node(id);
+        }
+    }
+
+    /// Handle clicking column header `col_index`: emits `"sort"` with column key.
+    #[must_use]
+    pub(crate) fn handle_header_click(&self, col_index: usize) -> Option<SceneWireEvent> {
+        if self.disabled {
+            return None;
+        }
+        let col = self.columns.get(col_index)?;
+        Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "sort",
+            payload: col.key.clone(),
+        })
+    }
+
+    /// Handle clicking a row item: updates focus/selection and emits `"select"`.
+    pub(crate) fn handle_row_click(
+        &mut self,
+        item_index: usize,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Option<SceneWireEvent> {
+        if self.disabled || !self.is_focusable_item(item_index) {
+            return None;
+        }
+        let key = match self.items.get(item_index)? {
+            ListItem::Row(r) => r.key.clone(),
+            ListItem::Group { .. } => return None,
+        };
+        self.selected_key = key.clone();
+        self.focused_key = Some(key.clone());
+        self.rebuild_scene(scene, targets);
+        Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "select",
+            payload: key,
+        })
+    }
+
+    /// Handle double-clicking a row item: emits `"activate"`.
+    #[must_use]
+    pub(crate) fn handle_row_double_click(&self, item_index: usize) -> Option<SceneWireEvent> {
+        if self.disabled || !self.is_focusable_item(item_index) {
+            return None;
+        }
+        let key = match self.items.get(item_index)? {
+            ListItem::Row(r) => r.key.clone(),
+            ListItem::Group { .. } => return None,
+        };
+        Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "activate",
+            payload: key,
+        })
+    }
+
+    /// Handle keyboard navigation (`Up`/`Down`/`Home`/`End`/`PageUp`/`PageDown`/`Enter`/`Space`).
+    pub(crate) fn handle_key_down(
+        &mut self,
+        key: &SceneKey,
+        mods: Modifiers,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Vec<SceneWireEvent> {
+        if self.disabled || self.items.is_empty() || mods.alt || mods.meta {
+            return Vec::new();
+        }
+        let cur_idx = self
+            .focused_key
+            .as_deref()
+            .and_then(|k| self.item_index_of_key(k))
+            .or_else(|| self.item_index_of_key(&self.selected_key));
+
+        match key {
+            SceneKey::Enter if !mods.ctrl => {
+                if let Some(idx) = cur_idx
+                    && self.is_focusable_item(idx)
+                    && let Some(ListItem::Row(r)) = self.items.get(idx)
+                {
+                    return vec![SceneWireEvent {
+                        node: self.owner_wire_key,
+                        event: "activate",
+                        payload: r.key.clone(),
+                    }];
+                }
+                return Vec::new();
+            }
+            SceneKey::Space if !mods.ctrl => {
+                if let Some(idx) = cur_idx
+                    && self.is_focusable_item(idx)
+                    && let Some(ListItem::Row(r)) = self.items.get(idx)
+                {
+                    let row_key = r.key.clone();
+                    self.selected_key = row_key.clone();
+                    self.focused_key = Some(row_key.clone());
+                    self.rebuild_scene(scene, targets);
+                    return vec![SceneWireEvent {
+                        node: self.owner_wire_key,
+                        event: "select",
+                        payload: row_key,
+                    }];
+                }
+                return Vec::new();
+            }
+            _ => {}
+        }
+
+        let page = (self.visible_rows as usize).max(1);
+        let next_idx = match key {
+            SceneKey::ArrowDown => self.next_focusable_after(cur_idx),
+            SceneKey::ArrowUp => self.prev_focusable_before(cur_idx),
+            SceneKey::Home => self.first_focusable(),
+            SceneKey::End => self.last_focusable(),
+            SceneKey::PageDown => {
+                let start = cur_idx
+                    .unwrap_or(0)
+                    .saturating_add(page)
+                    .min(self.items.len() - 1);
+                self.nearest_focusable_at_or_before(start)
+                    .or_else(|| self.nearest_focusable_at_or_after(start))
+            }
+            SceneKey::PageUp => {
+                let start = cur_idx.unwrap_or(self.items.len() - 1).saturating_sub(page);
+                self.nearest_focusable_at_or_after(start)
+                    .or_else(|| self.nearest_focusable_at_or_before(start))
+            }
+            _ => return Vec::new(),
+        };
+
+        let Some(target_idx) = next_idx else {
+            return Vec::new();
+        };
+        let row_key = match &self.items[target_idx] {
+            ListItem::Row(r) => r.key.clone(),
+            ListItem::Group { .. } => return Vec::new(),
+        };
+
+        let row_h = self.density.row_height_dip();
+        self.scroll_y = ViewportWindow::scroll_offset_to_reveal(
+            target_idx,
+            self.items.len(),
+            row_h,
+            self.scroll_y,
+            self.viewport_height,
+        );
+        self.focused_key = Some(row_key.clone());
+        let mut events = Vec::new();
+        if !mods.ctrl {
+            self.selected_key = row_key.clone();
+            events.push(SceneWireEvent {
+                node: self.owner_wire_key,
+                event: "select",
+                payload: row_key,
+            });
+        }
+        self.rebuild_scene(scene, targets);
+        scene.set_scroll_offset(
+            self.scroll_node_id(),
+            0.0,
+            self.last_window.clamped_scroll_y,
+        );
+        events
+    }
+
+    fn is_focusable_item(&self, idx: usize) -> bool {
+        matches!(self.items.get(idx), Some(ListItem::Row(r)) if r.enabled)
+    }
+
+    fn first_focusable(&self) -> Option<usize> {
+        (0..self.items.len()).find(|&i| self.is_focusable_item(i))
+    }
+
+    fn last_focusable(&self) -> Option<usize> {
+        (0..self.items.len())
+            .rev()
+            .find(|&i| self.is_focusable_item(i))
+    }
+
+    fn next_focusable_after(&self, cur: Option<usize>) -> Option<usize> {
+        let start = cur.map_or(0, |i| i + 1);
+        (start..self.items.len()).find(|&i| self.is_focusable_item(i))
+    }
+
+    fn prev_focusable_before(&self, cur: Option<usize>) -> Option<usize> {
+        let end = cur.unwrap_or(self.items.len());
+        (0..end).rev().find(|&i| self.is_focusable_item(i))
+    }
+
+    fn nearest_focusable_at_or_after(&self, idx: usize) -> Option<usize> {
+        (idx..self.items.len()).find(|&i| self.is_focusable_item(i))
+    }
+
+    fn nearest_focusable_at_or_before(&self, idx: usize) -> Option<usize> {
+        (0..=idx.min(self.items.len().saturating_sub(1)))
+            .rev()
+            .find(|&i| self.is_focusable_item(i))
+    }
+
+    fn rebuild_scene(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        let owner = self.owner;
+        let row_h = self.density.row_height_dip();
+        let window = ViewportWindow::compute(
+            self.items.len(),
+            row_h,
+            self.scroll_y,
+            self.viewport_height,
+            self.overscan,
+        );
+        self.scroll_y = window.clamped_scroll_y;
+        self.last_window = window;
+
+        let multi_col = self.columns.len() > 1;
+        let total_data_rows = self.data_row_count();
+
+        scene.set_attr(owner, "layout-dir", "column");
+        scene.set_attr(owner, "layout-w", "100%");
+        let root_h = match self.height_mode {
+            CollectionHeightMode::Fill => "100%".to_owned(),
+            CollectionHeightMode::Fixed(dip) => format!("{dip}"),
+            CollectionHeightMode::AutoRows => "auto".to_owned(),
+        };
+        scene.set_attr(owner, "layout-h", &root_h);
+        scene.set_attr(owner, "fill", &self.palette.bg);
+        scene.set_attr(owner, "border-color", &self.palette.border);
+        scene.set_attr(owner, "border-width", "1");
+        scene.set_attr(owner, "radius", "4");
+        scene.set_attr(owner, "clip", "true");
+        scene.set_attr(
+            owner,
+            "a11y-role",
+            if multi_col { "table" } else { "list-box" },
+        );
+        scene.set_attr(owner, "a11y-name", &self.a11y_name);
+        scene.set_attr(
+            owner,
+            "a11y-disabled",
+            if self.disabled { "true" } else { "false" },
+        );
+        scene.set_attr(owner, "a11y-row-count", &total_data_rows.to_string());
+        scene.set_attr(
+            owner,
+            "a11y-col-count",
+            &self.columns.len().max(1).to_string(),
+        );
+
+        let mut root_children = Vec::with_capacity(2);
+        let mut next_synth = Vec::with_capacity(16 + window.materialized_count() * 8);
+
+        // 1. Column header bar (when columns are declared).
+        if !self.columns.is_empty() {
+            let header_id = collection_synth_id(self.owner_wire_key, SLOT_HEADER);
+            ensure_node(scene, header_id, NodeKind::Box);
+            scene.set_attr(header_id, "layout-dir", "row");
+            scene.set_attr(header_id, "layout-align", "stretch");
+            scene.set_attr(header_id, "layout-w", "100%");
+            scene.set_attr(header_id, "layout-h", &format!("{LIST_HEADER_HEIGHT_DIP}"));
+            scene.set_attr(header_id, "layout-shrink", "0");
+            scene.set_attr(header_id, "fill", &self.palette.header_bg);
+            scene.set_attr(header_id, "border-color", &self.palette.header_border);
+            scene.set_attr(header_id, "border-width", "0,0,1,0");
+            scene.set_attr(header_id, "a11y-role", "generic");
+
+            let col_count = self.columns.len();
+            let mut header_cells = Vec::with_capacity(col_count);
+            for (col_idx, col) in self.columns.iter().enumerate() {
+                let base = SLOT_HEADER_CELL_BASE + (col_idx as u64) * SLOT_HEADER_CELL_STRIDE;
+                let cell_id = collection_synth_id(self.owner_wire_key, base);
+                let text_id = collection_synth_id(self.owner_wire_key, base + 1);
+                let glyph_id = collection_synth_id(self.owner_wire_key, base + 2);
+
+                let hovered = self.hovered_header == Some(col_idx) && !self.disabled;
+                let is_last = col_idx + 1 == col_count;
+
+                ensure_node(scene, cell_id, NodeKind::Box);
+                apply_column_width_attrs(scene, cell_id, col.width, col.min_width);
+                scene.set_attr(cell_id, "layout-dir", "row");
+                scene.set_attr(cell_id, "layout-align", "center");
+                scene.set_attr(
+                    cell_id,
+                    "layout-pad",
+                    if col_idx == 0 {
+                        "0,12,0,16"
+                    } else {
+                        "0,12,0,12"
+                    },
+                );
+                scene.set_attr(
+                    cell_id,
+                    "fill",
+                    if hovered {
+                        &self.palette.header_hover
+                    } else {
+                        &self.palette.header_sortable_bg
+                    },
+                );
+                if !is_last {
+                    scene.set_attr(cell_id, "border-color", &self.palette.divider);
+                    scene.set_attr(cell_id, "border-width", "0,1,0,0");
+                } else {
+                    scene.set_attr(cell_id, "border-width", "0");
+                }
+                scene.set_attr(
+                    cell_id,
+                    "cursor",
+                    if self.disabled { "default" } else { "pointer" },
+                );
+                scene.set_attr(cell_id, "a11y-role", "column-header");
+                scene.set_attr(cell_id, "a11y-name", &col.heading);
+                scene.set_attr(cell_id, "a11y-col-index", &col_idx.to_string());
+                scene.set_attr(cell_id, "a11y-sort", self.sort.a11y_sort_for(&col.key));
+                scene.set_attr(
+                    cell_id,
+                    "a11y-description",
+                    self.sort.description_for(&col.key),
+                );
+                scene.set_attr(
+                    cell_id,
+                    "a11y-disabled",
+                    if self.disabled { "true" } else { "false" },
+                );
+                scene.set_attr(
+                    cell_id,
+                    "a11y-actions",
+                    if self.disabled { "" } else { "click" },
+                );
+
+                ensure_node(scene, text_id, NodeKind::Text);
+                scene.set_attr(text_id, "layout-grow", "1");
+                scene.set_attr(text_id, "layout-shrink", "1");
+                scene.set_attr(text_id, "font-family", &self.palette.font_family);
+                scene.set_attr(text_id, "font-size", "14");
+                scene.set_attr(
+                    text_id,
+                    "color",
+                    if self.disabled {
+                        &self.palette.disabled_text
+                    } else if hovered {
+                        &self.palette.header_hover_text
+                    } else {
+                        &self.palette.header_text
+                    },
+                );
+                scene.set_attr(text_id, "text-align", col.align.as_text_align());
+                scene.set_attr(text_id, "text-wrap", "ellipsis");
+                scene.set_text(text_id, &col.heading);
+
+                let glyph = self.sort.chevron_glyph_for(&col.key);
+                ensure_node(scene, glyph_id, NodeKind::Text);
+                scene.set_attr(
+                    glyph_id,
+                    "layout-w",
+                    if glyph.is_empty() { "0" } else { "16" },
+                );
+                scene.set_attr(glyph_id, "layout-h", "16");
+                scene.set_attr(glyph_id, "layout-shrink", "0");
+                scene.set_attr(glyph_id, "font-family", "Segoe Fluent Icons");
+                scene.set_attr(glyph_id, "font-size", "12");
+                scene.set_attr(
+                    glyph_id,
+                    "color",
+                    if self.disabled {
+                        &self.palette.disabled_text
+                    } else {
+                        &self.palette.sort_glyph
+                    },
+                );
+                scene.set_attr(glyph_id, "text-align", "center");
+                scene.set_attr(glyph_id, "text-wrap", "nowrap");
+                scene.set_text(glyph_id, glyph);
+
+                scene.set_children(cell_id, &[text_id, glyph_id]);
+                header_cells.push(cell_id);
+                next_synth.extend([cell_id, text_id, glyph_id]);
+                targets.insert(
+                    cell_id,
+                    CollectionTarget::ListHeader {
+                        owner,
+                        col_index: col_idx,
+                    },
+                );
+            }
+            scene.set_children(header_id, &header_cells);
+            root_children.push(header_id);
+            next_synth.push(header_id);
+        }
+
+        // 2. Virtualized scroll viewport.
+        let scroll_id = self.scroll_node_id();
+        ensure_node(scene, scroll_id, NodeKind::Scroll);
+        scene.set_attr(scroll_id, "scroll-axis", "y");
+        scene.set_attr(scroll_id, "layout-dir", "column");
+        scene.set_attr(scroll_id, "layout-w", "100%");
+        match self.height_mode {
+            CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
+                scene.set_attr(scroll_id, "layout-grow", "1");
+                scene.set_attr(scroll_id, "layout-h", "auto");
+            }
+            CollectionHeightMode::AutoRows => {
+                scene.set_attr(scroll_id, "layout-grow", "0");
+                scene.set_attr(scroll_id, "layout-h", &format!("{}", self.viewport_height));
+            }
+        }
+        scene.set_attr(scroll_id, "clip", "true");
+        scene.set_attr(
+            scroll_id,
+            "focusable",
+            if self.disabled { "false" } else { "true" },
+        );
+        scene.set_attr(scroll_id, "a11y-role", "generic");
+        scene.set_attr(scroll_id, "a11y-actions", "focus");
+        next_synth.push(scroll_id);
+        targets.insert(scroll_id, CollectionTarget::ListScroll { owner });
+
+        let mut scroll_children = Vec::with_capacity(window.materialized_count() + 2);
+
+        if window.top_spacer_dip > 0.0 {
+            let top_id = collection_synth_id(self.owner_wire_key, SLOT_TOP_SPACER);
+            ensure_node(scene, top_id, NodeKind::Box);
+            scene.set_attr(top_id, "layout-w", "100%");
+            scene.set_attr(top_id, "layout-h", &format!("{}", window.top_spacer_dip));
+            scene.set_attr(top_id, "layout-shrink", "0");
+            scene.set_attr(top_id, "a11y-role", "generic");
+            scroll_children.push(top_id);
+            next_synth.push(top_id);
+        }
+
+        // Precompute data-row ordinal up to `window.first_visible` so `a11y-row-index`
+        // is exact even when group headers precede the viewport.
+        let mut data_row_ordinal = self.items[..window.first_visible]
+            .iter()
+            .filter(|i| matches!(i, ListItem::Row(_)))
+            .count();
+
+        for item_idx in window.visible_range() {
+            let base = SLOT_ROW_BASE + (item_idx as u64) * SLOT_ROW_STRIDE;
+            let row_id = collection_synth_id(self.owner_wire_key, base);
+            match &self.items[item_idx] {
+                ListItem::Group { label, .. } => {
+                    let text_id = collection_synth_id(self.owner_wire_key, base + 1);
+                    ensure_node(scene, row_id, NodeKind::Box);
+                    scene.set_attr(row_id, "layout-dir", "row");
+                    scene.set_attr(row_id, "layout-align", "center");
+                    scene.set_attr(row_id, "layout-w", "100%");
+                    scene.set_attr(row_id, "layout-h", &format!("{row_h}"));
+                    scene.set_attr(row_id, "layout-shrink", "0");
+                    scene.set_attr(row_id, "layout-pad", "0,12,0,16");
+                    scene.set_attr(row_id, "fill", &self.palette.group_header_bg);
+                    scene.set_attr(row_id, "border-color", &self.palette.divider);
+                    scene.set_attr(row_id, "border-width", "0,0,1,0");
+                    scene.set_attr(row_id, "a11y-role", "heading");
+                    scene.set_attr(row_id, "a11y-name", label);
+
+                    ensure_node(scene, text_id, NodeKind::Text);
+                    scene.set_attr(text_id, "font-family", &self.palette.font_family);
+                    scene.set_attr(text_id, "font-size", "14");
+                    scene.set_attr(text_id, "font-weight", "600");
+                    scene.set_attr(text_id, "color", &self.palette.group_header_text);
+                    scene.set_attr(text_id, "text-wrap", "ellipsis");
+                    scene.set_text(text_id, label);
+
+                    scene.set_children(row_id, &[text_id]);
+                    scroll_children.push(row_id);
+                    next_synth.extend([row_id, text_id]);
+                }
+                ListItem::Row(row) => {
+                    let row_ordinal = data_row_ordinal;
+                    data_row_ordinal += 1;
+
+                    let row_disabled = self.disabled || !row.enabled;
+                    let selected = !self.selected_key.is_empty() && row.key == self.selected_key;
+                    let hovered = self.hovered_row == Some(item_idx) && !row_disabled;
+
+                    ensure_node(scene, row_id, NodeKind::Box);
+                    scene.set_attr(row_id, "layout-dir", "row");
+                    scene.set_attr(row_id, "layout-align", "center");
+                    scene.set_attr(row_id, "layout-w", "100%");
+                    scene.set_attr(row_id, "layout-h", &format!("{row_h}"));
+                    scene.set_attr(row_id, "layout-shrink", "0");
+                    scene.set_attr(row_id, "layout-pad", "0,8,0,4");
+                    scene.set_attr(row_id, "radius", "4");
+                    scene.set_attr(
+                        row_id,
+                        "cursor",
+                        if row_disabled { "default" } else { "pointer" },
+                    );
+                    let row_fill = if selected && hovered {
+                        &self.palette.row_selected_hover
+                    } else if selected {
+                        &self.palette.row_selected
+                    } else if hovered {
+                        &self.palette.row_hover
+                    } else {
+                        &self.palette.row_bg
+                    };
+                    scene.set_attr(row_id, "fill", row_fill);
+                    scene.set_attr(
+                        row_id,
+                        "a11y-role",
+                        if multi_col { "row" } else { "list-box-option" },
+                    );
+                    let row_name = row
+                        .cells
+                        .first()
+                        .map(|c| c.text.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&row.key);
+                    scene.set_attr(row_id, "a11y-name", row_name);
+                    scene.set_attr(
+                        row_id,
+                        "a11y-selected",
+                        if selected { "true" } else { "false" },
+                    );
+                    scene.set_attr(row_id, "a11y-row-index", &row_ordinal.to_string());
+                    scene.set_attr(row_id, "a11y-row-count", &total_data_rows.to_string());
+                    scene.set_attr(
+                        row_id,
+                        "a11y-disabled",
+                        if row_disabled { "true" } else { "false" },
+                    );
+                    scene.set_attr(
+                        row_id,
+                        "a11y-actions",
+                        if row_disabled { "" } else { "click" },
+                    );
+
+                    // 3px left accent pill on selected row.
+                    let pill_id = collection_synth_id(self.owner_wire_key, base + 1);
+                    ensure_node(scene, pill_id, NodeKind::Box);
+                    scene.set_attr(pill_id, "layout-w", "3");
+                    scene.set_attr(pill_id, "layout-h", "16");
+                    scene.set_attr(pill_id, "layout-shrink", "0");
+                    scene.set_attr(pill_id, "radius", "1.5");
+                    scene.set_attr(
+                        pill_id,
+                        "fill",
+                        if selected && row_disabled {
+                            self.palette.pill_disabled.as_str()
+                        } else if selected {
+                            self.palette.pill.as_str()
+                        } else {
+                            ""
+                        },
+                    );
+                    scene.set_attr(pill_id, "a11y-role", "generic");
+
+                    let mut row_children = Vec::with_capacity(1 + row.cells.len());
+                    row_children.push(pill_id);
+                    next_synth.extend([row_id, pill_id]);
+
+                    let text_color = if row_disabled {
+                        &self.palette.disabled_text
+                    } else if selected {
+                        &self.palette.selected_text
+                    } else if hovered {
+                        &self.palette.hover_text
+                    } else {
+                        &self.palette.text
+                    };
+
+                    for (col_idx, cell) in row.cells.iter().enumerate() {
+                        let cell_box_id = collection_synth_id(
+                            self.owner_wire_key,
+                            base + 2 + (col_idx as u64) * 2,
+                        );
+                        let cell_text_id = collection_synth_id(
+                            self.owner_wire_key,
+                            base + 3 + (col_idx as u64) * 2,
+                        );
+
+                        ensure_node(scene, cell_box_id, NodeKind::Box);
+                        if let Some(col) = self.columns.get(col_idx) {
+                            apply_column_width_attrs(scene, cell_box_id, col.width, col.min_width);
+                        } else {
+                            scene.set_attr(cell_box_id, "layout-grow", "1");
+                            scene.set_attr(cell_box_id, "layout-w", "auto");
+                        }
+                        scene.set_attr(cell_box_id, "layout-dir", "row");
+                        scene.set_attr(cell_box_id, "layout-align", "center");
+                        scene.set_attr(cell_box_id, "layout-pad", "0,12,0,9");
+                        if multi_col {
+                            scene.set_attr(cell_box_id, "a11y-role", "cell");
+                            scene.set_attr(cell_box_id, "a11y-name", &cell.text);
+                            scene.set_attr(cell_box_id, "a11y-row-index", &row_ordinal.to_string());
+                            scene.set_attr(cell_box_id, "a11y-col-index", &col_idx.to_string());
+                        } else {
+                            scene.set_attr(cell_box_id, "a11y-role", "generic");
+                        }
+
+                        ensure_node(scene, cell_text_id, NodeKind::Text);
+                        scene.set_attr(cell_text_id, "layout-grow", "1");
+                        scene.set_attr(cell_text_id, "font-family", &self.palette.font_family);
+                        scene.set_attr(cell_text_id, "font-size", "14");
+                        let ink = if !row_disabled && cell.tone == "secondary" {
+                            &self.palette.secondary_text
+                        } else {
+                            text_color
+                        };
+                        scene.set_attr(cell_text_id, "color", ink);
+                        let align = self
+                            .columns
+                            .get(col_idx)
+                            .map_or("start", |c| c.align.as_text_align());
+                        scene.set_attr(cell_text_id, "text-align", align);
+                        scene.set_attr(cell_text_id, "text-wrap", "ellipsis");
+                        scene.set_text(cell_text_id, &cell.text);
+
+                        scene.set_children(cell_box_id, &[cell_text_id]);
+                        row_children.push(cell_box_id);
+                        next_synth.extend([cell_box_id, cell_text_id]);
+                    }
+
+                    scene.set_children(row_id, &row_children);
+                    scroll_children.push(row_id);
+                    targets.insert(
+                        row_id,
+                        CollectionTarget::ListRow {
+                            owner,
+                            item_index: item_idx,
+                        },
+                    );
+                }
+            }
+        }
+
+        if window.bottom_spacer_dip > 0.0 {
+            let bot_id = collection_synth_id(self.owner_wire_key, SLOT_BOTTOM_SPACER);
+            ensure_node(scene, bot_id, NodeKind::Box);
+            scene.set_attr(bot_id, "layout-w", "100%");
+            scene.set_attr(bot_id, "layout-h", &format!("{}", window.bottom_spacer_dip));
+            scene.set_attr(bot_id, "layout-shrink", "0");
+            scene.set_attr(bot_id, "a11y-role", "generic");
+            scroll_children.push(bot_id);
+            next_synth.push(bot_id);
+        }
+
+        scene.set_children(scroll_id, &scroll_children);
+        root_children.push(scroll_id);
+        scene.set_children(owner, &root_children);
+
+        reconcile_synth_nodes(scene, targets, &mut self.synth_nodes, next_synth);
+    }
+}
+
+// =============================================================================
+// 3. TreeViewWidget (`spec-kind="tree-view"`)
+// =============================================================================
+
+/// Resolved Fluent 2 `tv-*` tokens for `TreeViewWidget`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TreeViewPalette {
+    pub(crate) bg: String,
+    pub(crate) border: String,
+    pub(crate) hover_border: String,
+    pub(crate) pressed_border: String,
+    pub(crate) selected_border: String,
+    pub(crate) selected_hover_border: String,
+    pub(crate) selected_pressed_border: String,
+    pub(crate) disabled_border: String,
+    pub(crate) selected_disabled_border: String,
+    pub(crate) item_hover: String,
+    pub(crate) item_pressed: String,
+    pub(crate) item_selected: String,
+    pub(crate) item_selected_hover: String,
+    pub(crate) item_selected_pressed: String,
+    pub(crate) item_disabled: String,
+    pub(crate) pill: String,
+    pub(crate) pill_disabled: String,
+    pub(crate) text: String,
+    pub(crate) hover_text: String,
+    pub(crate) pressed_text: String,
+    pub(crate) selected_text: String,
+    pub(crate) selected_hover_text: String,
+    pub(crate) selected_pressed_text: String,
+    pub(crate) chevron: String,
+    pub(crate) disabled_text: String,
+    pub(crate) focus_outer: String,
+    pub(crate) focus_inner: String,
+    pub(crate) high_contrast: bool,
+    pub(crate) font_family: String,
+}
+
+impl TreeViewPalette {
+    /// Resolve `tv-*` tokens from `spec-kind="collection-theme"` child if present,
+    /// falling back to `owner_node` and Fluent 2 light defaults.
+    #[must_use]
+    pub(crate) fn from_wire(owner_node: &WireNode, theme_node: Option<&WireNode>) -> Self {
+        let pick =
+            |name: &str, default: &str| pick_theme_attr(owner_node, theme_node, name, default);
+        Self {
+            bg: pick("tv-bg", "#FFFFFF00"),
+            border: pick("tv-border", "#FFFFFF00"),
+            hover_border: pick("tv-hover-border", "#FFFFFF00"),
+            pressed_border: pick("tv-pressed-border", "#FFFFFF00"),
+            selected_border: pick("tv-selected-border", "#FFFFFF00"),
+            selected_hover_border: pick("tv-selected-hover-border", "#FFFFFF00"),
+            selected_pressed_border: pick("tv-selected-pressed-border", "#FFFFFF00"),
+            disabled_border: pick("tv-disabled-border", "#FFFFFF00"),
+            selected_disabled_border: pick("tv-selected-disabled-border", "#FFFFFF00"),
+            item_hover: pick("tv-item-hover", "#00000009"),
+            item_pressed: pick("tv-item-pressed", "#00000006"),
+            item_selected: pick("tv-item-selected", "#00000009"),
+            item_selected_hover: pick("tv-item-selected-hover", "#00000006"),
+            item_selected_pressed: pick("tv-item-selected-pressed", "#00000009"),
+            item_disabled: pick("tv-item-disabled", "#FFFFFF00"),
+            pill: pick("tv-pill-color", "#005FB8FF"),
+            pill_disabled: pick("tv-pill-disabled", "#0000005C"),
+            text: pick("tv-text", "#000000E4"),
+            hover_text: pick("tv-hover-text", "#000000E4"),
+            pressed_text: pick("tv-pressed-text", "#0000009E"),
+            selected_text: pick("tv-selected-text", "#000000E4"),
+            selected_hover_text: pick("tv-selected-hover-text", "#000000E4"),
+            selected_pressed_text: pick("tv-selected-pressed-text", "#0000009E"),
+            chevron: pick("tv-chevron-color", "#000000E4"),
+            disabled_text: pick("tv-disabled-text", "#0000005C"),
+            focus_outer: pick("tv-focus-outer", "#000000E4"),
+            focus_inner: pick("tv-focus-inner", "#FFFFFFB3"),
+            high_contrast: pick("tv-hc", "false") == "true",
+            font_family: pick("tv-font-family", "Segoe UI Variable Text"),
+        }
+    }
+}
+
+/// One raw flat `ui-tree-node` entry read from the wire tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TreeNodeEntry {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) parent: Option<String>,
+    pub(crate) expanded: bool,
+    pub(crate) icon: String,
+    pub(crate) enabled: bool,
+}
+
+/// One visible (expanded-path) pre-order tree row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VisibleTreeRow {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) parent: Option<String>,
+    pub(crate) depth: u32,
+    pub(crate) has_children: bool,
+    pub(crate) is_expanded: bool,
+    pub(crate) enabled: bool,
+    pub(crate) icon: String,
+    pub(crate) position: u32,
+    pub(crate) set_size: u32,
+}
+
+impl VisibleTreeRow {
+    /// Segoe Fluent Icons chevron (`U+E70D` expanded, `U+E76C` collapsed, `""` leaf).
+    #[must_use]
+    pub(crate) const fn chevron_glyph(&self) -> &'static str {
+        if !self.has_children {
+            ""
+        } else if self.is_expanded {
+            "\u{E70D}"
+        } else {
+            "\u{E76C}"
+        }
+    }
+}
+
+/// Validate a flat tree description (no empty keys, no duplicate keys, no
+/// missing parents, no cycles) and flatten its visible rows in pre-order.
+pub(crate) fn flatten_visible_tree(entries: &[TreeNodeEntry]) -> Result<Vec<VisibleTreeRow>> {
+    let mut by_key: HashMap<&str, &TreeNodeEntry> = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        if entry.key.is_empty() {
+            return Err("tree node key must not be empty".into());
+        }
+        if by_key.insert(entry.key.as_str(), entry).is_some() {
+            return Err(format!("duplicate tree node key {:?}", entry.key));
+        }
+    }
+
+    let mut roots: Vec<&TreeNodeEntry> = Vec::new();
+    let mut children_map: HashMap<&str, Vec<&TreeNodeEntry>> = HashMap::new();
+    for entry in entries {
+        match entry.parent.as_deref() {
+            None => roots.push(entry),
+            Some(owner) => {
+                if !by_key.contains_key(owner) {
+                    return Err(format!(
+                        "tree node {:?} references missing parent {owner:?}",
+                        entry.key
+                    ));
+                }
+                children_map.entry(owner).or_default().push(entry);
+            }
+        }
+    }
+
+    // Cycle check: every parent exists, so any node unreachable from roots lies on a cycle.
+    let mut reached: HashSet<&str> = HashSet::with_capacity(entries.len());
+    let mut pending: Vec<&str> = roots.iter().map(|r| r.key.as_str()).collect();
+    while let Some(k) = pending.pop() {
+        if reached.insert(k)
+            && let Some(kids) = children_map.get(k)
+        {
+            for kid in kids {
+                pending.push(kid.key.as_str());
+            }
+        }
+    }
+    for entry in entries {
+        if !reached.contains(entry.key.as_str()) {
+            return Err(format!("tree cycle detected involving {:?}", entry.key));
+        }
+    }
+
+    // Pre-order DFS over expanded branches, preserving sibling declaration order.
+    struct Frame<'a> {
+        entry: &'a TreeNodeEntry,
+        depth: u32,
+        position: u32,
+        set_size: u32,
+    }
+
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut stack: Vec<Frame<'_>> = Vec::with_capacity(entries.len());
+    let root_set_size = roots.len() as u32;
+    for (idx, entry) in roots.iter().enumerate().rev() {
+        stack.push(Frame {
+            entry,
+            depth: 0,
+            position: (idx as u32) + 1,
+            set_size: root_set_size,
+        });
+    }
+
+    while let Some(frame) = stack.pop() {
+        let kids = children_map
+            .get(frame.entry.key.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let has_children = !kids.is_empty();
+        let is_expanded = has_children && frame.entry.expanded;
+        rows.push(VisibleTreeRow {
+            key: frame.entry.key.clone(),
+            label: frame.entry.label.clone(),
+            parent: frame.entry.parent.clone(),
+            depth: frame.depth,
+            has_children,
+            is_expanded,
+            enabled: frame.entry.enabled,
+            icon: frame.entry.icon.clone(),
+            position: frame.position,
+            set_size: frame.set_size,
+        });
+        if is_expanded {
+            let kid_set_size = kids.len() as u32;
+            for (idx, kid) in kids.iter().enumerate().rev() {
+                stack.push(Frame {
+                    entry: kid,
+                    depth: frame.depth + 1,
+                    position: (idx as u32) + 1,
+                    set_size: kid_set_size,
+                });
+            }
+        }
+    }
+
+    Ok(rows)
+}
+
+/// Collect `spec-kind="collection-theme"` carrier and all `ui-tree-node` children.
+fn collect_wire_tree_nodes(
+    tree: &WireTree,
+    owner: WireKey,
+) -> Result<(Option<WireKey>, Vec<TreeNodeEntry>)> {
+    let mut theme_key = None;
+    let mut entries = Vec::new();
+    let mut stack: Vec<WireKey> = tree.node(owner).children.iter().rev().copied().collect();
+
+    while let Some(child_key) = stack.pop() {
+        if !tree.contains(child_key) {
+            continue;
+        }
+        let child = tree.node(child_key);
+        match &child.kind {
+            WireKind::Element(_) if child.attr("spec-kind") == Some("collection-theme") => {
+                theme_key = Some(child_key);
+            }
+            WireKind::Element(tag) if tag == "ui-tree-node" => {
+                let key = child.attr("key").unwrap_or("").to_owned();
+                let label = child.attr("label").unwrap_or("").to_owned();
+                let parent = match child.attr("parent") {
+                    None | Some("") => None,
+                    Some(raw) => {
+                        let stripped = raw.strip_prefix('1').unwrap_or(raw);
+                        if stripped.is_empty() {
+                            return Err("invalid tree parent encoding".into());
+                        }
+                        Some(stripped.to_owned())
+                    }
+                };
+                let expanded = child.attr("expanded") == Some("true");
+                let icon = child
+                    .attr("icon")
+                    .or_else(|| child.attr("command-icon"))
+                    .unwrap_or("")
+                    .to_owned();
+                let enabled = child.attr("enabled") != Some("false")
+                    && child.attr("a11y-disabled") != Some("true");
+                entries.push(TreeNodeEntry {
+                    key,
+                    label,
+                    parent,
+                    expanded,
+                    icon,
+                    enabled,
+                });
+            }
+            WireKind::Element(tag) if tag.is_empty() => {
+                stack.extend(child.children.iter().rev().copied());
+            }
+            WireKind::Element(tag) => {
+                return Err(format!("unexpected {tag:?} under tree-view"));
+            }
+            _ => {
+                stack.extend(child.children.iter().rev().copied());
+            }
+        }
+    }
+
+    Ok((theme_key, entries))
+}
+
+/// Retained virtualized `TreeView` widget projected inside `host_scene::Scene`,
+/// enforcing all invariants from `models/scene_collections.qnt`.
+pub(crate) struct TreeViewWidget {
+    pub(crate) owner: NodeId,
+    pub(crate) owner_wire_key: WireKey,
+    pub(crate) a11y_name: String,
+    pub(crate) disabled: bool,
+    pub(crate) selected_key: String,
+    pub(crate) focused_key: Option<String>,
+    pub(crate) visible_rows_pref: u32,
+    pub(crate) height_mode: CollectionHeightMode,
+    pub(crate) palette: TreeViewPalette,
+    pub(crate) entries: Vec<TreeNodeEntry>,
+    pub(crate) visible_rows: Vec<VisibleTreeRow>,
+    parent_map: HashMap<String, Option<String>>,
+    pub(crate) scroll_y: f32,
+    pub(crate) viewport_height: f32,
+    pub(crate) overscan: usize,
+    pub(crate) hovered_row: Option<usize>,
+    synth_nodes: Vec<NodeId>,
+    last_window: ViewportWindow,
+}
+
+impl TreeViewWidget {
+    #[must_use]
+    pub(crate) fn new(owner_wire_key: WireKey, palette: TreeViewPalette) -> Self {
+        Self {
+            owner: NodeId(owner_wire_key as u64),
+            owner_wire_key,
+            a11y_name: String::new(),
+            disabled: false,
+            selected_key: String::new(),
+            focused_key: None,
+            visible_rows_pref: 8,
+            height_mode: CollectionHeightMode::AutoRows,
+            palette,
+            entries: Vec::new(),
+            visible_rows: Vec::new(),
+            parent_map: HashMap::new(),
+            scroll_y: 0.0,
+            viewport_height: 8.0 * COLLECTION_ROW_HEIGHT_DIP,
+            overscan: DEFAULT_OVERSCAN_ROWS,
+            hovered_row: None,
+            synth_nodes: Vec::new(),
+            last_window: ViewportWindow::compute(0, COLLECTION_ROW_HEIGHT_DIP, 0.0, 0.0, 0),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn scroll_node_id(&self) -> NodeId {
+        collection_synth_id(self.owner_wire_key, SLOT_SCROLL)
+    }
+
+    #[must_use]
+    pub(crate) const fn viewport_window(&self) -> ViewportWindow {
+        self.last_window
+    }
+
+    /// Return the visible row index for `key`, if visible.
+    #[must_use]
+    pub(crate) fn visible_index_of(&self, key: &str) -> Option<usize> {
+        if key.is_empty() {
+            return None;
+        }
+        self.visible_rows.iter().position(|r| r.key == key)
+    }
+
+    /// True if `ancestor` is a proper ancestor of `key` in the current forest.
+    #[must_use]
+    pub(crate) fn is_ancestor(&self, ancestor: &str, key: &str) -> bool {
+        let mut cursor = self.parent_map.get(key).and_then(|p| p.as_deref());
+        while let Some(p) = cursor {
+            if p == ancestor {
+                return true;
+            }
+            cursor = self.parent_map.get(p).and_then(|next| next.as_deref());
+        }
+        false
+    }
+
+    /// Find the nearest visible enabled ancestor of `key` (used by `collapseRefocus`).
+    fn nearest_visible_enabled_ancestor(
+        parent_map: &HashMap<String, Option<String>>,
+        visible_rows: &[VisibleTreeRow],
+        key: &str,
+    ) -> Option<String> {
+        let mut cursor = parent_map.get(key).and_then(|p| p.as_deref());
+        while let Some(p) = cursor {
+            if visible_rows.iter().any(|r| r.key == p && r.enabled) {
+                return Some(p.to_owned());
+            }
+            cursor = parent_map.get(p).and_then(|next| next.as_deref());
+        }
+        None
+    }
+
+    /// Sync wire attributes, theme carrier, and `ui-tree-node` children into
+    /// this widget, enforcing `invForestWellFormed`, `invNoDanglingSelection`,
+    /// `invCollapseHidesFocusSafely`, and `invViewportBounds`.
+    pub(crate) fn sync_from_wire(
+        &mut self,
+        tree: &WireTree,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Result<()> {
+        let node = tree.node(self.owner_wire_key);
+        let (theme_key, entries) = collect_wire_tree_nodes(tree, self.owner_wire_key)?;
+        let next_visible = flatten_visible_tree(&entries)?;
+        let theme_node = theme_key.map(|k| tree.node(k));
+        let palette = TreeViewPalette::from_wire(node, theme_node);
+
+        let next_parent_map: HashMap<String, Option<String>> = entries
+            .iter()
+            .map(|e| (e.key.clone(), e.parent.clone()))
+            .collect();
+
+        // Capture old focus rank before replacing visible rows (for `removeItem` fallback).
+        let old_focus_rank = self
+            .focused_key
+            .as_deref()
+            .and_then(|k| self.visible_index_of(k));
+
+        self.a11y_name = node
+            .attr("a11y-name")
+            .or_else(|| node.attr("label"))
+            .unwrap_or("")
+            .to_owned();
+        self.disabled =
+            node.attr("a11y-disabled") == Some("true") || node.attr("enabled") == Some("false");
+        let wire_selected = node
+            .attr("spec-selected")
+            .or_else(|| node.attr("selected"))
+            .unwrap_or("")
+            .to_owned();
+        self.visible_rows_pref = node
+            .attr("visible-rows")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(8)
+            .clamp(1, 100);
+        self.height_mode = CollectionHeightMode::parse(node.attr("height"));
+        self.palette = palette;
+
+        if self.height_mode == CollectionHeightMode::AutoRows {
+            self.viewport_height = (self.visible_rows_pref as f32) * COLLECTION_ROW_HEIGHT_DIP;
+        } else if let CollectionHeightMode::Fixed(dip) = self.height_mode {
+            self.viewport_height = (dip as f32).max(COLLECTION_ROW_HEIGHT_DIP);
+        }
+
+        // Reconcile selection: if hidden by a collapsed ancestor -> move to
+        // collapsed ancestor (`collapseRefocus`); if removed or disabled -> clear (`invNoDanglingSelection`).
+        let mut next_selected = if !wire_selected.is_empty() {
+            wire_selected
+        } else {
+            self.selected_key.clone()
+        };
+        if !next_selected.is_empty() {
+            let is_vis_enabled = next_visible
+                .iter()
+                .any(|r| r.key == next_selected && r.enabled);
+            if !is_vis_enabled {
+                if next_parent_map.contains_key(&next_selected) {
+                    // Still live in forest, hidden under a collapsed ancestor -> collapseRefocus.
+                    next_selected = Self::nearest_visible_enabled_ancestor(
+                        &next_parent_map,
+                        &next_visible,
+                        &next_selected,
+                    )
+                    .unwrap_or_default();
+                } else {
+                    // Removed from forest -> clear selection (`scene_collections.qnt` removeItem).
+                    next_selected.clear();
+                }
+            }
+        }
+
+        // Reconcile focus:
+        // 1. If still visible & enabled, keep it.
+        // 2. If still live in forest but hidden under a collapsed ancestor, move to collapsed ancestor.
+        // 3. If removed, fallback to enabled item at `old_focus_rank` (after, else before, else None).
+        let next_focus = match self.focused_key.as_deref() {
+            Some(fkey) => {
+                if next_visible.iter().any(|r| r.key == fkey && r.enabled) {
+                    Some(fkey.to_owned())
+                } else if next_parent_map.contains_key(fkey) {
+                    Self::nearest_visible_enabled_ancestor(&next_parent_map, &next_visible, fkey)
+                } else {
+                    let rank = old_focus_rank.unwrap_or(0);
+                    next_visible
+                        .iter()
+                        .skip(rank)
+                        .find(|r| r.enabled)
+                        .or_else(|| next_visible.iter().take(rank).rev().find(|r| r.enabled))
+                        .map(|r| r.key.clone())
+                }
+            }
+            None => (!next_selected.is_empty()).then(|| next_selected.clone()),
+        };
+
+        self.entries = entries;
+        self.visible_rows = next_visible;
+        self.parent_map = next_parent_map;
+        self.selected_key = next_selected;
+        self.focused_key = next_focus;
+        if self
+            .hovered_row
+            .is_some_and(|i| i >= self.visible_rows.len())
+        {
+            self.hovered_row = None;
+        }
+
+        self.rebuild_scene(scene, targets);
+        Ok(())
+    }
+
+    /// Update scroll offset / viewport height and re-materialize visible rows.
+    pub(crate) fn set_viewport(
+        &mut self,
+        scroll_y: f32,
+        viewport_height: f32,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        self.scroll_y = scroll_y;
+        if viewport_height.is_finite() && viewport_height > 0.0 {
+            self.viewport_height = viewport_height;
+        }
+        self.rebuild_scene(scene, targets);
+    }
+
+    /// Remove all synthetic nodes owned by this widget from `scene` and `targets`.
+    pub(crate) fn remove_from_scene(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        for id in self.synth_nodes.drain(..) {
+            targets.remove(&id);
+            scene.remove_node(id);
+        }
+    }
+
+    /// Handle clicking a tree row: selects & focuses it and emits `"select"`.
+    pub(crate) fn handle_row_click(
+        &mut self,
+        visible_index: usize,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Option<SceneWireEvent> {
+        if self.disabled {
+            return None;
+        }
+        let row = self.visible_rows.get(visible_index)?;
+        if !row.enabled {
+            return None;
+        }
+        let key = row.key.clone();
+        self.selected_key = key.clone();
+        self.focused_key = Some(key.clone());
+        self.rebuild_scene(scene, targets);
+        Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "select",
+            payload: key,
+        })
+    }
+
+    /// Handle clicking the expand/collapse chevron on a visible branch row.
+    /// Emits `"toggle"` (`"1<key>"` or `"0<key>"`), and if collapsing would hide
+    /// the focused/selected descendant, moves focus/selection cleanly to the
+    /// collapsed branch (`invCollapseHidesFocusSafely`).
+    pub(crate) fn handle_chevron_click(
+        &mut self,
+        visible_index: usize,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Vec<SceneWireEvent> {
+        if self.disabled {
+            return Vec::new();
+        }
+        let Some(row) = self.visible_rows.get(visible_index) else {
+            return Vec::new();
+        };
+        if !row.has_children {
+            return Vec::new();
+        }
+        let key = row.key.clone();
+        let next_expanded = !row.is_expanded;
+        self.apply_toggle_intent(&key, next_expanded, scene, targets)
+    }
+
+    /// Handle UIA `Expand` or `Collapse` action on a visible tree row.
+    pub(crate) fn handle_a11y_expand_collapse(
+        &mut self,
+        visible_index: usize,
+        expand: bool,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Vec<SceneWireEvent> {
+        if self.disabled {
+            return Vec::new();
+        }
+        let Some(row) = self.visible_rows.get(visible_index) else {
+            return Vec::new();
+        };
+        if !row.has_children || row.is_expanded == expand {
+            return Vec::new();
+        }
+        let key = row.key.clone();
+        self.apply_toggle_intent(&key, expand, scene, targets)
+    }
+
+    /// Handle keyboard navigation enforcing `models/scene_collections.qnt` and
+    /// `platform/FluentCollections.roc::step_tree_key`.
+    pub(crate) fn handle_key_down(
+        &mut self,
+        key: &SceneKey,
+        mods: Modifiers,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Vec<SceneWireEvent> {
+        if self.disabled || self.visible_rows.is_empty() || mods.alt || mods.meta || mods.shift {
+            return Vec::new();
+        }
+        let cur_idx = self
+            .focused_key
+            .as_deref()
+            .and_then(|k| self.visible_index_of(k))
+            .or_else(|| self.visible_index_of(&self.selected_key));
+
+        match key {
+            SceneKey::ArrowDown => {
+                let start = cur_idx.map_or(0, |i| i + 1);
+                let target =
+                    (start..self.visible_rows.len()).find(|&i| self.visible_rows[i].enabled);
+                self.focus_and_select_index(target, mods.ctrl, scene, targets)
+            }
+            SceneKey::ArrowUp => {
+                let end = cur_idx.unwrap_or(self.visible_rows.len());
+                let target = (0..end).rev().find(|&i| self.visible_rows[i].enabled);
+                self.focus_and_select_index(target, mods.ctrl, scene, targets)
+            }
+            SceneKey::Home => {
+                let target = (0..self.visible_rows.len()).find(|&i| self.visible_rows[i].enabled);
+                self.focus_and_select_index(target, mods.ctrl, scene, targets)
+            }
+            SceneKey::End => {
+                let target = (0..self.visible_rows.len())
+                    .rev()
+                    .find(|&i| self.visible_rows[i].enabled);
+                self.focus_and_select_index(target, mods.ctrl, scene, targets)
+            }
+            SceneKey::PageDown => {
+                let page = (self.visible_rows_pref as usize).max(1);
+                let hint = cur_idx
+                    .unwrap_or(0)
+                    .saturating_add(page)
+                    .min(self.visible_rows.len() - 1);
+                let target = (0..=hint)
+                    .rev()
+                    .find(|&i| self.visible_rows[i].enabled)
+                    .or_else(|| {
+                        (hint..self.visible_rows.len()).find(|&i| self.visible_rows[i].enabled)
+                    });
+                self.focus_and_select_index(target, mods.ctrl, scene, targets)
+            }
+            SceneKey::PageUp => {
+                let page = (self.visible_rows_pref as usize).max(1);
+                let hint = cur_idx
+                    .unwrap_or(self.visible_rows.len() - 1)
+                    .saturating_sub(page);
+                let target = (hint..self.visible_rows.len())
+                    .find(|&i| self.visible_rows[i].enabled)
+                    .or_else(|| (0..=hint).rev().find(|&i| self.visible_rows[i].enabled));
+                self.focus_and_select_index(target, mods.ctrl, scene, targets)
+            }
+            _ if mods.ctrl => Vec::new(),
+            SceneKey::ArrowRight => {
+                let Some(idx) = cur_idx else {
+                    return Vec::new();
+                };
+                let row = &self.visible_rows[idx];
+                if !row.has_children {
+                    return Vec::new();
+                }
+                if !row.is_expanded {
+                    // Collapsed branch -> expand, focus stays.
+                    let key = row.key.clone();
+                    return self.apply_toggle_intent(&key, true, scene, targets);
+                }
+                // Expanded branch -> descend to first enabled direct child.
+                let parent_key = row.key.clone();
+                let child_idx = (idx + 1..self.visible_rows.len()).find(|&i| {
+                    let candidate = &self.visible_rows[i];
+                    candidate.enabled && candidate.parent.as_deref() == Some(parent_key.as_str())
+                });
+                self.focus_and_select_index(child_idx, false, scene, targets)
+            }
+            SceneKey::ArrowLeft => {
+                let Some(idx) = cur_idx else {
+                    return Vec::new();
+                };
+                let row = &self.visible_rows[idx];
+                if row.has_children && row.is_expanded {
+                    // Expanded branch -> collapse, focus stays.
+                    let key = row.key.clone();
+                    return self.apply_toggle_intent(&key, false, scene, targets);
+                }
+                // Collapsed branch or leaf -> ascend to enabled parent.
+                let Some(parent_key) = row.parent.clone() else {
+                    return Vec::new();
+                };
+                let parent_idx = self
+                    .visible_index_of(&parent_key)
+                    .filter(|&i| self.visible_rows[i].enabled);
+                self.focus_and_select_index(parent_idx, false, scene, targets)
+            }
+            SceneKey::Enter | SceneKey::Space => {
+                let Some(idx) = cur_idx else {
+                    return Vec::new();
+                };
+                if self.visible_rows[idx].enabled {
+                    let key = self.visible_rows[idx].key.clone();
+                    self.selected_key = key.clone();
+                    self.focused_key = Some(key.clone());
+                    self.rebuild_scene(scene, targets);
+                    return vec![SceneWireEvent {
+                        node: self.owner_wire_key,
+                        event: "select",
+                        payload: key,
+                    }];
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn apply_toggle_intent(
+        &mut self,
+        key: &str,
+        expand: bool,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Vec<SceneWireEvent> {
+        let mut events = Vec::new();
+        let mut refocused_selection = false;
+        if !expand {
+            // `collapseRefocus`: if focus or selection sits on a descendant of
+            // `key`, move it cleanly onto `key` so focus is never left hidden.
+            if self
+                .focused_key
+                .as_deref()
+                .is_some_and(|f| self.is_ancestor(key, f))
+            {
+                self.focused_key = Some(key.to_owned());
+            }
+            if !self.selected_key.is_empty() && self.is_ancestor(key, &self.selected_key) {
+                self.selected_key = key.to_owned();
+                refocused_selection = true;
+            }
+        }
+
+        // Optimistically update local expansion state and re-flatten so local
+        // invariants hold even before the next wire sync arrives.
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
+            entry.expanded = expand;
+            if let Ok(next_visible) = flatten_visible_tree(&self.entries) {
+                self.visible_rows = next_visible;
+                self.rebuild_scene(scene, targets);
+                scene.set_scroll_offset(
+                    self.scroll_node_id(),
+                    0.0,
+                    self.last_window.clamped_scroll_y,
+                );
+            }
+        }
+
+        events.push(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "toggle",
+            payload: format!("{}{key}", u8::from(expand)),
+        });
+        if refocused_selection {
+            events.push(SceneWireEvent {
+                node: self.owner_wire_key,
+                event: "select",
+                payload: key.to_owned(),
+            });
+        }
+        events
+    }
+
+    fn focus_and_select_index(
+        &mut self,
+        target: Option<usize>,
+        ctrl_focus_only: bool,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Vec<SceneWireEvent> {
+        let Some(idx) = target else {
+            return Vec::new();
+        };
+        let key = self.visible_rows[idx].key.clone();
+        self.scroll_y = ViewportWindow::scroll_offset_to_reveal(
+            idx,
+            self.visible_rows.len(),
+            COLLECTION_ROW_HEIGHT_DIP,
+            self.scroll_y,
+            self.viewport_height,
+        );
+        self.focused_key = Some(key.clone());
+        let mut events = Vec::new();
+        if !ctrl_focus_only {
+            self.selected_key = key.clone();
+            events.push(SceneWireEvent {
+                node: self.owner_wire_key,
+                event: "select",
+                payload: key,
+            });
+        }
+        self.rebuild_scene(scene, targets);
+        scene.set_scroll_offset(
+            self.scroll_node_id(),
+            0.0,
+            self.last_window.clamped_scroll_y,
+        );
+        events
+    }
+
+    fn rebuild_scene(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        let owner = self.owner;
+        let window = ViewportWindow::compute(
+            self.visible_rows.len(),
+            COLLECTION_ROW_HEIGHT_DIP,
+            self.scroll_y,
+            self.viewport_height,
+            self.overscan,
+        );
+        self.scroll_y = window.clamped_scroll_y;
+        self.last_window = window;
+
+        scene.set_attr(owner, "layout-dir", "column");
+        scene.set_attr(owner, "layout-w", "100%");
+        let root_h = match self.height_mode {
+            CollectionHeightMode::Fill => "100%".to_owned(),
+            CollectionHeightMode::Fixed(dip) => format!("{dip}"),
+            CollectionHeightMode::AutoRows => "auto".to_owned(),
+        };
+        scene.set_attr(owner, "layout-h", &root_h);
+        scene.set_attr(owner, "fill", &self.palette.bg);
+        scene.set_attr(owner, "border-color", &self.palette.border);
+        scene.set_attr(owner, "border-width", "1");
+        scene.set_attr(owner, "radius", "4");
+        scene.set_attr(owner, "clip", "true");
+        scene.set_attr(owner, "a11y-role", "tree");
+        scene.set_attr(owner, "a11y-name", &self.a11y_name);
+        scene.set_attr(
+            owner,
+            "a11y-disabled",
+            if self.disabled { "true" } else { "false" },
+        );
+
+        let scroll_id = self.scroll_node_id();
+        ensure_node(scene, scroll_id, NodeKind::Scroll);
+        scene.set_attr(scroll_id, "scroll-axis", "y");
+        scene.set_attr(scroll_id, "layout-dir", "column");
+        scene.set_attr(scroll_id, "layout-w", "100%");
+        match self.height_mode {
+            CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
+                scene.set_attr(scroll_id, "layout-grow", "1");
+                scene.set_attr(scroll_id, "layout-h", "auto");
+            }
+            CollectionHeightMode::AutoRows => {
+                scene.set_attr(scroll_id, "layout-grow", "0");
+                scene.set_attr(scroll_id, "layout-h", &format!("{}", self.viewport_height));
+            }
+        }
+        scene.set_attr(scroll_id, "clip", "true");
+        scene.set_attr(
+            scroll_id,
+            "focusable",
+            if self.disabled { "false" } else { "true" },
+        );
+        scene.set_attr(scroll_id, "a11y-role", "generic");
+        scene.set_attr(scroll_id, "a11y-actions", "focus");
+
+        let mut next_synth = Vec::with_capacity(4 + window.materialized_count() * 6);
+        next_synth.push(scroll_id);
+        targets.insert(scroll_id, CollectionTarget::TreeScroll { owner });
+
+        let mut scroll_children = Vec::with_capacity(window.materialized_count() + 2);
+
+        if window.top_spacer_dip > 0.0 {
+            let top_id = collection_synth_id(self.owner_wire_key, SLOT_TOP_SPACER);
+            ensure_node(scene, top_id, NodeKind::Box);
+            scene.set_attr(top_id, "layout-w", "100%");
+            scene.set_attr(top_id, "layout-h", &format!("{}", window.top_spacer_dip));
+            scene.set_attr(top_id, "layout-shrink", "0");
+            scene.set_attr(top_id, "a11y-role", "generic");
+            scroll_children.push(top_id);
+            next_synth.push(top_id);
+        }
+
+        for vis_idx in window.visible_range() {
+            let row = &self.visible_rows[vis_idx];
+            let base = SLOT_ROW_BASE + (vis_idx as u64) * SLOT_ROW_STRIDE;
+            let row_id = collection_synth_id(self.owner_wire_key, base);
+            let pill_id = collection_synth_id(self.owner_wire_key, base + 1);
+            let chev_box_id = collection_synth_id(self.owner_wire_key, base + 2);
+            let chev_text_id = collection_synth_id(self.owner_wire_key, base + 3);
+            let label_id = collection_synth_id(self.owner_wire_key, base + 4);
+
+            let row_disabled = self.disabled || !row.enabled;
+            let selected = !self.selected_key.is_empty() && row.key == self.selected_key;
+            let hovered = self.hovered_row == Some(vis_idx) && !row_disabled;
+            let left_pad = 4.0 + (row.depth as f32) * TREE_INDENT_DIP;
+
+            ensure_node(scene, row_id, NodeKind::Box);
+            scene.set_attr(row_id, "layout-dir", "row");
+            scene.set_attr(row_id, "layout-align", "center");
+            scene.set_attr(row_id, "layout-w", "100%");
+            scene.set_attr(row_id, "layout-h", &format!("{COLLECTION_ROW_HEIGHT_DIP}"));
+            scene.set_attr(row_id, "layout-shrink", "0");
+            scene.set_attr(row_id, "layout-pad", &format!("0,8,0,{left_pad}"));
+            scene.set_attr(row_id, "layout-gap", "8");
+            scene.set_attr(row_id, "radius", "4");
+            scene.set_attr(
+                row_id,
+                "cursor",
+                if row_disabled { "default" } else { "pointer" },
+            );
+
+            let fill = if row_disabled {
+                &self.palette.item_disabled
+            } else if selected && hovered {
+                &self.palette.item_selected_hover
+            } else if selected {
+                &self.palette.item_selected
+            } else if hovered {
+                &self.palette.item_hover
+            } else {
+                ""
+            };
+            scene.set_attr(row_id, "fill", fill);
+            if self.palette.high_contrast {
+                let border = if row_disabled && selected {
+                    &self.palette.selected_disabled_border
+                } else if row_disabled {
+                    &self.palette.disabled_border
+                } else if selected && hovered {
+                    &self.palette.selected_hover_border
+                } else if selected {
+                    &self.palette.selected_border
+                } else if hovered {
+                    &self.palette.hover_border
+                } else {
+                    &self.palette.border
+                };
+                scene.set_attr(row_id, "border-color", border);
+                scene.set_attr(row_id, "border-width", "1");
+            } else {
+                scene.set_attr(row_id, "border-width", "0");
+            }
+
+            scene.set_attr(row_id, "a11y-role", "tree-item");
+            scene.set_attr(
+                row_id,
+                "a11y-name",
+                if row.label.is_empty() {
+                    &row.key
+                } else {
+                    &row.label
+                },
+            );
+            scene.set_attr(row_id, "a11y-level", &(row.depth + 1).to_string());
+            scene.set_attr(
+                row_id,
+                "a11y-selected",
+                if selected { "true" } else { "false" },
+            );
+            scene.set_attr(
+                row_id,
+                "a11y-disabled",
+                if row_disabled { "true" } else { "false" },
+            );
+            // Only branches expose `a11y-expanded` (`ExpandCollapsePattern`); leaves
+            // clear it so AccessKit/UIA reports leaf state.
+            if row.has_children {
+                scene.set_attr(
+                    row_id,
+                    "a11y-expanded",
+                    if row.is_expanded { "true" } else { "false" },
+                );
+            } else {
+                scene.set_attr(row_id, "a11y-expanded", "");
+            }
+            scene.set_attr(
+                row_id,
+                "a11y-actions",
+                if row_disabled { "" } else { "click" },
+            );
+
+            // 3px accent pill.
+            ensure_node(scene, pill_id, NodeKind::Box);
+            scene.set_attr(pill_id, "layout-w", "3");
+            scene.set_attr(pill_id, "layout-h", "16");
+            scene.set_attr(pill_id, "layout-shrink", "0");
+            scene.set_attr(pill_id, "radius", "1.5");
+            scene.set_attr(
+                pill_id,
+                "fill",
+                if selected && row_disabled {
+                    self.palette.pill_disabled.as_str()
+                } else if selected {
+                    self.palette.pill.as_str()
+                } else {
+                    ""
+                },
+            );
+            scene.set_attr(pill_id, "a11y-role", "generic");
+
+            // 12 DIP chevron box (`U+E76C` collapsed / `U+E70D` expanded).
+            ensure_node(scene, chev_box_id, NodeKind::Box);
+            scene.set_attr(chev_box_id, "layout-w", &format!("{TREE_CHEVRON_SIZE_DIP}"));
+            scene.set_attr(chev_box_id, "layout-h", &format!("{TREE_CHEVRON_SIZE_DIP}"));
+            scene.set_attr(chev_box_id, "layout-align", "center");
+            scene.set_attr(chev_box_id, "layout-justify", "center");
+            scene.set_attr(chev_box_id, "layout-shrink", "0");
+            scene.set_attr(
+                chev_box_id,
+                "cursor",
+                if !self.disabled && row.has_children {
+                    "pointer"
+                } else {
+                    "default"
+                },
+            );
+            scene.set_attr(chev_box_id, "a11y-role", "generic");
+
+            ensure_node(scene, chev_text_id, NodeKind::Text);
+            scene.set_attr(chev_text_id, "font-family", "Segoe Fluent Icons");
+            scene.set_attr(chev_text_id, "font-size", "12");
+            scene.set_attr(
+                chev_text_id,
+                "color",
+                if row_disabled {
+                    &self.palette.disabled_text
+                } else {
+                    &self.palette.chevron
+                },
+            );
+            scene.set_attr(chev_text_id, "text-align", "center");
+            scene.set_attr(chev_text_id, "text-wrap", "nowrap");
+            scene.set_text(chev_text_id, row.chevron_glyph());
+            scene.set_children(chev_box_id, &[chev_text_id]);
+
+            // Item label text.
+            ensure_node(scene, label_id, NodeKind::Text);
+            scene.set_attr(label_id, "layout-grow", "1");
+            scene.set_attr(label_id, "font-family", &self.palette.font_family);
+            scene.set_attr(label_id, "font-size", "14");
+            let text_color = if row_disabled {
+                &self.palette.disabled_text
+            } else if selected && hovered {
+                &self.palette.selected_hover_text
+            } else if selected {
+                &self.palette.selected_text
+            } else if hovered {
+                &self.palette.hover_text
+            } else {
+                &self.palette.text
+            };
+            scene.set_attr(label_id, "color", text_color);
+            scene.set_attr(label_id, "text-wrap", "ellipsis");
+            scene.set_text(label_id, &row.label);
+
+            scene.set_children(row_id, &[pill_id, chev_box_id, label_id]);
+            scroll_children.push(row_id);
+            next_synth.extend([row_id, pill_id, chev_box_id, chev_text_id, label_id]);
+            targets.insert(
+                row_id,
+                CollectionTarget::TreeRow {
+                    owner,
+                    visible_index: vis_idx,
+                },
+            );
+            if row.has_children {
+                targets.insert(
+                    chev_box_id,
+                    CollectionTarget::TreeChevron {
+                        owner,
+                        visible_index: vis_idx,
+                    },
+                );
+            }
+        }
+
+        if window.bottom_spacer_dip > 0.0 {
+            let bot_id = collection_synth_id(self.owner_wire_key, SLOT_BOTTOM_SPACER);
+            ensure_node(scene, bot_id, NodeKind::Box);
+            scene.set_attr(bot_id, "layout-w", "100%");
+            scene.set_attr(bot_id, "layout-h", &format!("{}", window.bottom_spacer_dip));
+            scene.set_attr(bot_id, "layout-shrink", "0");
+            scene.set_attr(bot_id, "a11y-role", "generic");
+            scroll_children.push(bot_id);
+            next_synth.push(bot_id);
+        }
+
+        scene.set_children(scroll_id, &scroll_children);
+        scene.set_children(owner, &[scroll_id]);
+        reconcile_synth_nodes(scene, targets, &mut self.synth_nodes, next_synth);
+    }
+}
+
+// =============================================================================
+// 4. DataGridWidget (`spec-kind="data-grid"`)
+// =============================================================================
+
+/// Resolved Fluent 2 `dg-*` tokens for `DataGridWidget`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DataGridPalette {
+    pub(crate) bg: String,
+    pub(crate) border: String,
+    pub(crate) header_bg: String,
+    pub(crate) header_text: String,
+    pub(crate) header_hover: String,
+    pub(crate) header_hover_text: String,
+    pub(crate) header_pressed: String,
+    pub(crate) gridline: String,
+    pub(crate) row_bg: String,
+    pub(crate) row_alt_bg: String,
+    pub(crate) row_hover: String,
+    pub(crate) cell_selected_bg: String,
+    pub(crate) cell_selected_text: String,
+    pub(crate) cell_focus_border: String,
+    pub(crate) editor_bg: String,
+    pub(crate) editor_border: String,
+    pub(crate) editor_accent: String,
+    pub(crate) invalid_border: String,
+    pub(crate) invalid_bg: String,
+    pub(crate) invalid_text: String,
+    pub(crate) text: String,
+    pub(crate) disabled_text: String,
+    pub(crate) high_contrast: bool,
+    pub(crate) font_family: String,
+}
+
+impl DataGridPalette {
+    /// Resolve `dg-*` tokens from `spec-kind="grid-theme"` child if present,
+    /// falling back to `owner_node` and Fluent 2 light defaults (`FluentDataGrid.roc`).
+    #[must_use]
+    pub(crate) fn from_wire(owner_node: &WireNode, theme_node: Option<&WireNode>) -> Self {
+        let pick =
+            |name: &str, default: &str| pick_theme_attr(owner_node, theme_node, name, default);
+        Self {
+            bg: pick("dg-bg", "#FFFFFF00"),
+            border: pick("dg-border", "#0000000F"),
+            header_bg: pick("dg-header-bg", "#FFFFFF00"),
+            header_text: pick("dg-header-text", "#0000009E"),
+            header_hover: pick("dg-header-hover", "#00000009"),
+            header_hover_text: pick("dg-header-hover-text", "#0000009E"),
+            header_pressed: pick("dg-header-pressed", "#00000006"),
+            gridline: pick("dg-gridline", "#0000000F"),
+            row_bg: pick("dg-row-bg", "#FFFFFF00"),
+            row_alt_bg: pick("dg-row-alt-bg", "#00000006"),
+            row_hover: pick("dg-row-hover", "#00000009"),
+            cell_selected_bg: pick("dg-cell-selected-bg", "#00000009"),
+            cell_selected_text: pick("dg-cell-selected-text", "#000000E4"),
+            cell_focus_border: pick("dg-cell-focus-border", "#005FB8FF"),
+            editor_bg: pick("dg-editor-bg", "#FFFFFFFF"),
+            editor_border: pick("dg-editor-border", "#0000000F"),
+            editor_accent: pick("dg-editor-accent", "#005FB8FF"),
+            invalid_border: pick("dg-invalid-border", "#C42B1CFF"),
+            invalid_bg: pick("dg-invalid-bg", "#FDE7E9FF"),
+            invalid_text: pick("dg-invalid-text", "#C42B1CFF"),
+            text: pick("dg-text", "#000000E4"),
+            disabled_text: pick("dg-disabled-text", "#0000005C"),
+            high_contrast: pick("dg-hc", "false") == "true",
+            font_family: pick("dg-font-family", "Segoe UI Variable Text"),
+        }
+    }
+}
+
+/// Declared `DataGrid` column (`dg-columns` wire attribute).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GridColumn {
+    pub(crate) key: String,
+    pub(crate) heading: String,
+    pub(crate) width: ColumnWidth,
+    pub(crate) align: ColumnAlign,
+    pub(crate) sortable: bool,
+}
+
+/// One mounted cell's committed value, editability, and validation feedback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GridCell {
+    pub(crate) value: String,
+    pub(crate) editable: bool,
+    pub(crate) feedback: String,
+}
+
+/// One mounted row in visual order with a stable row key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GridRow {
+    pub(crate) key: String,
+    pub(crate) cells: Vec<GridCell>,
+}
+
+/// Stable cell identity (`(row_key, col)` from `models/data_grid.qnt`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct GridCoord {
+    pub(crate) row_key: String,
+    pub(crate) col: usize,
+}
+
+impl GridCoord {
+    #[must_use]
+    pub(crate) fn new(row_key: impl Into<String>, col: usize) -> Self {
+        Self {
+            row_key: row_key.into(),
+            col,
+        }
+    }
+}
+
+/// Active cell and rectangular Shift+Arrow selection anchor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GridSelection {
+    #[default]
+    NoCell,
+    Range {
+        anchor: GridCoord,
+        active: GridCoord,
+    },
+}
+
+impl GridSelection {
+    /// Encode as `FluentDataGrid.encode_selection` wire payload
+    /// (`""` or `anchor_row\0anchor_col\0active_row\0active_col`).
+    #[must_use]
+    pub(crate) fn encode(&self) -> String {
+        match self {
+            Self::NoCell => String::new(),
+            Self::Range { anchor, active } => {
+                format!(
+                    "{}\0{}\0{}\0{}",
+                    anchor.row_key, anchor.col, active.row_key, active.col
+                )
+            }
+        }
+    }
+}
+
+/// Normalized visual rectangle `(top, left, bottom, right)` (`rectOf` in `models/data_grid.qnt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GridRect {
+    pub(crate) top: usize,
+    pub(crate) left: usize,
+    pub(crate) bottom: usize,
+    pub(crate) right: usize,
+}
+
+impl GridRect {
+    #[must_use]
+    pub(crate) const fn contains(self, row: usize, col: usize) -> bool {
+        row >= self.top && row <= self.bottom && col >= self.left && col <= self.right
+    }
+
+    #[must_use]
+    pub(crate) const fn height(self) -> usize {
+        self.bottom - self.top + 1
+    }
+
+    #[must_use]
+    pub(crate) const fn width(self) -> usize {
+        self.right - self.left + 1
+    }
+}
+
+/// In-place `prim-text-edit` cell editor lifecycle (`EditorState` in `models/data_grid.qnt`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GridEditorState {
+    #[default]
+    Closed,
+    Open {
+        coord: GridCoord,
+        editor_row: usize,
+        draft: String,
+        original: String,
+    },
+}
+
+/// One cell write planned by a validated rectangular paste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CellWrite {
+    pub(crate) coord: GridCoord,
+    pub(crate) value: String,
+}
+
+/// Validated atomic rectangular paste plan (`PastePlan` in `FluentDataGrid.roc`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PastePlan {
+    pub(crate) top: usize,
+    pub(crate) left: usize,
+    pub(crate) height: usize,
+    pub(crate) width: usize,
+    pub(crate) writes: Vec<CellWrite>,
+}
+
+/// Atomic rectangular paste rejection reason (`PasteError` in `FluentDataGrid.roc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GridPasteError {
+    EmptyClipboard,
+    NotRectangular,
+    GridDisabled,
+    EditorOpen,
+    NoActiveCell,
+    SelectionMismatch,
+    OutOfBounds,
+    ReadOnlyTarget,
+}
+
+/// Reason an in-place edit could not begin (`EditError` in `FluentDataGrid.roc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GridEditError {
+    GridDisabled,
+    EditorOpen,
+    NoActiveCell,
+    OutOfBounds,
+    ReadOnlyTarget,
+}
+
+/// Reason an open editor could not commit (`CommitError` in `FluentDataGrid.roc`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GridCommitError {
+    NoEditor,
+    GridDisabled,
+    OutOfBounds,
+    ReadOnlyTarget,
+    StaleOriginal,
+}
+
+/// Parse `dg-columns` (`\u{001E}` records of `\u{001F}`-separated `key,width,align,sortable`).
+pub(crate) fn parse_dg_columns(raw: &str) -> Result<Vec<GridColumn>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut columns = Vec::new();
+    let mut seen = HashSet::new();
+    for record in raw.split('\u{001E}') {
+        if record.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = record.split('\u{001F}').collect();
+        if parts.len() < 4 {
+            return Err(format!("malformed dg-columns record {record:?}"));
+        }
+        let key = parts[0].to_owned();
+        if key.is_empty() {
+            return Err("grid column key must not be empty".into());
+        }
+        if !seen.insert(key.clone()) {
+            return Err(format!("duplicate grid column key {key:?}"));
+        }
+        let width = ColumnWidth::parse(parts[1]);
+        let align = ColumnAlign::parse(parts[2]);
+        let sortable = parts[3].trim() == "sortable";
+        let heading = parts
+            .get(4)
+            .filter(|h| !h.is_empty())
+            .map_or_else(|| key.clone(), |h| (*h).to_owned());
+        columns.push(GridColumn {
+            key,
+            heading,
+            width,
+            align,
+            sortable,
+        });
+    }
+    Ok(columns)
+}
+
+/// Parse clipboard TSV text into a rectangular matrix (`FluentDataGrid.parse_tsv_matrix`).
+pub(crate) fn parse_tsv_matrix(
+    text: &str,
+) -> std::result::Result<Vec<Vec<String>>, GridPasteError> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    if body.is_empty() {
+        return Err(GridPasteError::EmptyClipboard);
+    }
+    let rows: Vec<Vec<String>> = body
+        .split('\n')
+        .map(|line| line.split('\t').map(str::to_owned).collect())
+        .collect();
+    let width = rows.first().map_or(0, Vec::len);
+    if width == 0 || rows.iter().any(|r| r.len() != width) {
+        return Err(GridPasteError::NotRectangular);
+    }
+    Ok(rows)
+}
+
+/// Collect `spec-kind="grid-theme"` carrier, optional header headings / `ui-list-column`
+/// definitions, and validated `ui-grid-row` / `ui-grid-cell` children.
+fn collect_wire_grid_data(
+    tree: &WireTree,
+    owner: WireKey,
+    declared_columns: &[GridColumn],
+) -> Result<(Option<WireKey>, Vec<GridColumn>, Vec<GridRow>)> {
+    let mut theme_key = None;
+    let mut header_headings: HashMap<String, String> = HashMap::new();
+    let mut fallback_columns = Vec::new();
+    let mut col_seen = HashSet::new();
+    let mut raw_rows: Vec<WireKey> = Vec::new();
+
+    let mut stack: Vec<WireKey> = tree.node(owner).children.iter().rev().copied().collect();
+    while let Some(child_key) = stack.pop() {
+        if !tree.contains(child_key) {
+            continue;
+        }
+        let child = tree.node(child_key);
+        match &child.kind {
+            WireKind::Element(_) if child.attr("spec-kind") == Some("grid-theme") => {
+                theme_key = Some(child_key);
+            }
+            WireKind::Element(_) if child.attr("spec-kind") == Some("grid-header") => {
+                // Read display headings from `grid-column-header` children if present.
+                for &hdr_cell in &child.children {
+                    if tree.contains(hdr_cell) {
+                        let hn = tree.node(hdr_cell);
+                        if hn.attr("spec-kind") == Some("grid-column-header")
+                            && let Some(col_key) = hn.attr("list-key")
+                        {
+                            let label = hn
+                                .attr("a11y-name")
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| wire_node_text(tree, hdr_cell));
+                            if !label.is_empty() {
+                                header_headings.insert(col_key.to_owned(), label);
+                            }
+                        }
+                    }
+                }
+            }
+            WireKind::Element(tag) if tag == "ui-list-column" => {
+                let key = child
+                    .attr("list-key")
+                    .or_else(|| child.attr("key"))
+                    .filter(|k| !k.is_empty())
+                    .ok_or("grid column key must not be empty")?;
+                if !col_seen.insert(key.to_owned()) {
+                    return Err(format!("duplicate grid column key {key:?}"));
+                }
+                let heading = wire_node_text(tree, child_key);
+                fallback_columns.push(GridColumn {
+                    key: key.to_owned(),
+                    heading,
+                    width: ColumnWidth::parse(child.attr("list-width").unwrap_or("auto")),
+                    align: ColumnAlign::parse(child.attr("list-align").unwrap_or("start")),
+                    sortable: child.attr("sortable") == Some("true"),
+                });
+            }
+            WireKind::Element(tag) if tag == "ui-grid-row" => {
+                raw_rows.push(child_key);
+            }
+            WireKind::Element(tag) if tag.is_empty() => {
+                stack.extend(child.children.iter().rev().copied());
+            }
+            WireKind::Element(tag) => {
+                return Err(format!("unexpected {tag:?} under data-grid"));
+            }
+            _ => {
+                stack.extend(child.children.iter().rev().copied());
+            }
+        }
+    }
+
+    let mut columns: Vec<GridColumn> = if declared_columns.is_empty() {
+        fallback_columns
+    } else {
+        declared_columns.to_vec()
+    };
+    for col in &mut columns {
+        if let Some(heading) = header_headings.get(&col.key) {
+            col.heading = heading.clone();
+        }
+    }
+
+    let col_index_by_key: HashMap<&str, usize> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.key.as_str(), i))
+        .collect();
+
+    let mut seen_rows: HashSet<String> = HashSet::new();
+    let mut rows = Vec::with_capacity(raw_rows.len());
+
+    for row_wire_key in raw_rows {
+        let rnode = tree.node(row_wire_key);
+        let row_key = match rnode.attr("list-key").or_else(|| rnode.attr("key")) {
+            Some("") => return Err("grid row key must not be empty".into()),
+            Some(explicit) => explicit.to_owned(),
+            None => format!("row-{row_wire_key}"),
+        };
+        if !seen_rows.insert(row_key.clone()) {
+            return Err(format!("duplicate grid row key {row_key:?}"));
+        }
+
+        let mut cell_nodes = Vec::new();
+        for &cid in &rnode.children {
+            if tree.contains(cid)
+                && matches!(&tree.node(cid).kind, WireKind::Element(t) if t == "ui-grid-cell")
+            {
+                cell_nodes.push(cid);
+            }
+        }
+
+        let num_cols = if columns.is_empty() {
+            cell_nodes.len()
+        } else {
+            columns.len()
+        };
+        let mut ordered: Vec<Option<GridCell>> = vec![None; num_cols];
+        for (pos, cid) in cell_nodes.into_iter().enumerate() {
+            let cnode = tree.node(cid);
+            let col_idx = cnode
+                .attr("list-key")
+                .or_else(|| cnode.attr("column"))
+                .or_else(|| cnode.attr("key"))
+                .and_then(|k| col_index_by_key.get(k).copied())
+                .unwrap_or(pos);
+            if col_idx < ordered.len() {
+                let value = cnode
+                    .attr("value")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| wire_node_text(tree, cid));
+                let editable = match cnode.attr("editable") {
+                    Some("true") => true,
+                    Some("false") => false,
+                    _ => {
+                        cnode.listens("grid-commit") && cnode.attr("a11y-read-only") != Some("true")
+                    }
+                };
+                let feedback = cnode.attr("feedback").unwrap_or("").to_owned();
+                ordered[col_idx] = Some(GridCell {
+                    value,
+                    editable,
+                    feedback,
+                });
+            }
+        }
+
+        let cells = ordered
+            .into_iter()
+            .map(|c| {
+                c.unwrap_or_else(|| GridCell {
+                    value: String::new(),
+                    editable: false,
+                    feedback: String::new(),
+                })
+            })
+            .collect();
+        rows.push(GridRow {
+            key: row_key,
+            cells,
+        });
+    }
+
+    Ok((theme_key, columns, rows))
+}
+
+/// Retained virtualized `DataGrid` widget projected inside `host_scene::Scene`,
+/// enforcing EVERY formal invariant from `models/data_grid.qnt`.
+pub(crate) struct DataGridWidget {
+    pub(crate) owner: NodeId,
+    pub(crate) owner_wire_key: WireKey,
+    pub(crate) a11y_name: String,
+    pub(crate) disabled: bool,
+    pub(crate) sort: ColumnSort,
+    pub(crate) visible_rows: u32,
+    pub(crate) height_mode: CollectionHeightMode,
+    pub(crate) density: RowDensity,
+    pub(crate) columns: Vec<GridColumn>,
+    pub(crate) rows: Vec<GridRow>,
+    pub(crate) selection: GridSelection,
+    pub(crate) editor: GridEditorState,
+    pub(crate) palette: DataGridPalette,
+    pub(crate) revision: u64,
+    pub(crate) scroll_y: f32,
+    pub(crate) viewport_height: f32,
+    pub(crate) overscan: usize,
+    pub(crate) hovered_header: Option<usize>,
+    pub(crate) hovered_row: Option<usize>,
+    synth_nodes: Vec<NodeId>,
+    last_window: ViewportWindow,
+}
+
+impl DataGridWidget {
+    #[must_use]
+    pub(crate) fn new(owner_wire_key: WireKey, palette: DataGridPalette) -> Self {
+        Self {
+            owner: NodeId(owner_wire_key as u64),
+            owner_wire_key,
+            a11y_name: String::new(),
+            disabled: false,
+            sort: ColumnSort::Unsorted,
+            visible_rows: 8,
+            height_mode: CollectionHeightMode::AutoRows,
+            density: RowDensity::Standard,
+            columns: Vec::new(),
+            rows: Vec::new(),
+            selection: GridSelection::NoCell,
+            editor: GridEditorState::Closed,
+            palette,
+            revision: 0,
+            scroll_y: 0.0,
+            viewport_height: 8.0 * COLLECTION_ROW_HEIGHT_DIP,
+            overscan: DEFAULT_OVERSCAN_ROWS,
+            hovered_header: None,
+            hovered_row: None,
+            synth_nodes: Vec::new(),
+            last_window: ViewportWindow::compute(0, COLLECTION_ROW_HEIGHT_DIP, 0.0, 0.0, 0),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn scroll_node_id(&self) -> NodeId {
+        collection_synth_id(self.owner_wire_key, SLOT_SCROLL)
+    }
+
+    #[must_use]
+    pub(crate) const fn inline_editor_node_id(&self) -> NodeId {
+        collection_synth_id(self.owner_wire_key, SLOT_INLINE_EDITOR)
+    }
+
+    #[must_use]
+    pub(crate) const fn viewport_window(&self) -> ViewportWindow {
+        self.last_window
+    }
+
+    #[must_use]
+    pub(crate) fn row_index(&self, row_key: &str) -> Option<usize> {
+        self.rows.iter().position(|r| r.key == row_key)
+    }
+
+    #[must_use]
+    pub(crate) fn cell_at(&self, coord: &GridCoord) -> Option<&GridCell> {
+        if coord.col >= self.columns.len() {
+            return None;
+        }
+        let row = self.rows.iter().find(|r| r.key == coord.row_key)?;
+        row.cells.get(coord.col)
+    }
+
+    #[must_use]
+    pub(crate) fn first_coord(&self) -> Option<GridCoord> {
+        if self.columns.is_empty() {
+            return None;
+        }
+        let first = self.rows.first()?;
+        Some(GridCoord::new(first.key.clone(), 0))
+    }
+
+    /// Normalized visual rectangle of the current selection (`rectOf`).
+    #[must_use]
+    pub(crate) fn selection_rect(&self) -> Option<GridRect> {
+        let GridSelection::Range { anchor, active } = &self.selection else {
+            return None;
+        };
+        if anchor.col >= self.columns.len() || active.col >= self.columns.len() {
+            return None;
+        }
+        let ar = self.row_index(&anchor.row_key)?;
+        let er = self.row_index(&active.row_key)?;
+        Some(GridRect {
+            top: ar.min(er),
+            left: anchor.col.min(active.col),
+            bottom: ar.max(er),
+            right: anchor.col.max(active.col),
+        })
+    }
+
+    /// Sync wire attributes, theme carrier, columns, and rows into this grid,
+    /// reconciling selection and editor per `models/data_grid.qnt` (`reconcileSelection`
+    /// and `reconcileEditor`) and materializing only the visible rows in `scene`.
+    pub(crate) fn sync_from_wire(
+        &mut self,
+        tree: &WireTree,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Result<()> {
+        let node = tree.node(self.owner_wire_key);
+        let declared_columns = parse_dg_columns(node.attr("dg-columns").unwrap_or(""))?;
+        let (theme_key, columns, rows) =
+            collect_wire_grid_data(tree, self.owner_wire_key, &declared_columns)?;
+        let theme_node = theme_key.map(|k| tree.node(k));
+        let palette = DataGridPalette::from_wire(node, theme_node);
+
+        self.a11y_name = node
+            .attr("a11y-name")
+            .or_else(|| node.attr("label"))
+            .unwrap_or("")
+            .to_owned();
+        self.disabled =
+            node.attr("a11y-disabled") == Some("true") || node.attr("enabled") == Some("false");
+        self.sort = ColumnSort::parse(node.attr("dg-sort").or_else(|| node.attr("sort")));
+        self.visible_rows = node
+            .attr("visible-rows")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(8)
+            .clamp(1, 100);
+        self.height_mode = CollectionHeightMode::parse(node.attr("height"));
+        self.density = RowDensity::parse(node.attr("row-density"));
+        self.columns = columns;
+        self.rows = rows;
+        self.palette = palette;
+        self.revision = self.revision.wrapping_add(1);
+
+        if self.height_mode == CollectionHeightMode::AutoRows {
+            self.viewport_height = (self.visible_rows as f32) * self.density.row_height_dip();
+        } else if let CollectionHeightMode::Fixed(dip) = self.height_mode {
+            let header_h = if self.columns.is_empty() {
+                0.0
+            } else {
+                GRID_HEADER_HEIGHT_DIP
+            };
+            self.viewport_height = ((dip as f32) - header_h).max(self.density.row_height_dip());
+        }
+
+        self.reconcile_state();
+        if self.hovered_row.is_some_and(|i| i >= self.rows.len()) {
+            self.hovered_row = None;
+        }
+        if self.hovered_header.is_some_and(|i| i >= self.columns.len()) {
+            self.hovered_header = None;
+        }
+
+        self.rebuild_scene(scene, targets);
+        Ok(())
+    }
+
+    /// Reconcile `selection` and `editor` against the current `rows`, `columns`,
+    /// and `disabled` flag (`models/data_grid.qnt::reconcileSelection` & `reconcileEditor`).
+    fn reconcile_state(&mut self) {
+        // 1. Reconcile selection (`invSelectionInBounds`).
+        self.selection = match self.first_coord() {
+            None => GridSelection::NoCell,
+            Some(first) => match &self.selection {
+                GridSelection::NoCell => GridSelection::Range {
+                    anchor: first.clone(),
+                    active: first,
+                },
+                GridSelection::Range { anchor, active } => {
+                    let anchor_live = self.cell_at(anchor).is_some();
+                    let active_live = self.cell_at(active).is_some();
+                    if anchor_live && active_live {
+                        GridSelection::Range {
+                            anchor: anchor.clone(),
+                            active: active.clone(),
+                        }
+                    } else if active_live {
+                        GridSelection::Range {
+                            anchor: active.clone(),
+                            active: active.clone(),
+                        }
+                    } else {
+                        GridSelection::Range {
+                            anchor: first.clone(),
+                            active: first,
+                        }
+                    }
+                }
+            },
+        };
+
+        // 2. Reconcile open editor (`invEditorOnLiveEditableCell` & `invEditorFollowsRowIdentity`).
+        let next_editor = match &self.editor {
+            GridEditorState::Closed => GridEditorState::Closed,
+            GridEditorState::Open {
+                coord,
+                draft,
+                original,
+                ..
+            } => {
+                if !self.disabled
+                    && let Some(new_row) = self.row_index(&coord.row_key)
+                    && let Some(cell) = self.cell_at(coord)
+                    && cell.editable
+                    && cell.value == *original
+                {
+                    GridEditorState::Open {
+                        coord: coord.clone(),
+                        editor_row: new_row,
+                        draft: draft.clone(),
+                        original: original.clone(),
+                    }
+                } else {
+                    GridEditorState::Closed
+                }
+            }
+        };
+        self.editor = next_editor;
+    }
+
+    /// Update scroll offset / viewport height and re-materialize visible rows.
+    pub(crate) fn set_viewport(
+        &mut self,
+        scroll_y: f32,
+        viewport_height: f32,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        self.scroll_y = scroll_y;
+        if viewport_height.is_finite() && viewport_height > 0.0 {
+            self.viewport_height = viewport_height;
+        }
+        self.rebuild_scene(scene, targets);
+    }
+
+    /// Remove all synthetic nodes owned by this widget from `scene` and `targets`.
+    pub(crate) fn remove_from_scene(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        for id in self.synth_nodes.drain(..) {
+            targets.remove(&id);
+            scene.remove_node(id);
+        }
+    }
+
+    /// Handle clicking a sortable column header: emits `"sort"` with column key.
+    #[must_use]
+    pub(crate) fn handle_header_click(&self, col_index: usize) -> Option<SceneWireEvent> {
+        if self.disabled {
+            return None;
+        }
+        let col = self.columns.get(col_index)?;
+        if !col.sortable {
+            return None;
+        }
+        Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "sort",
+            payload: col.key.clone(),
+        })
+    }
+
+    /// Click cell `(row_index, col_index)`: selects it (cancelling any open
+    /// editor, per `clickCell` in `models/data_grid.qnt`) and emits `"select"`.
+    pub(crate) fn handle_cell_click(
+        &mut self,
+        row_index: usize,
+        col_index: usize,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Option<SceneWireEvent> {
+        if self.disabled {
+            return None;
+        }
+        let row = self.rows.get(row_index)?;
+        if col_index >= self.columns.len() {
+            return None;
+        }
+        let target = GridCoord::new(row.key.clone(), col_index);
+        self.selection = GridSelection::Range {
+            anchor: target.clone(),
+            active: target,
+        };
+        self.editor = GridEditorState::Closed;
+        self.revision = self.revision.wrapping_add(1);
+        self.rebuild_scene(scene, targets);
+        Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "select",
+            payload: self.selection.encode(),
+        })
+    }
+
+    /// Double-click cell `(row_index, col_index)`: selects it and opens the
+    /// inline `prim-text-edit` editor if editable (`begin_edit(DoubleClick)`).
+    pub(crate) fn handle_cell_double_click(
+        &mut self,
+        row_index: usize,
+        col_index: usize,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> std::result::Result<SceneWireEvent, GridEditError> {
+        if self.disabled {
+            return Err(GridEditError::GridDisabled);
+        }
+        if matches!(self.editor, GridEditorState::Open { .. }) {
+            return Err(GridEditError::EditorOpen);
+        }
+        let row = self.rows.get(row_index).ok_or(GridEditError::OutOfBounds)?;
+        let cell = row.cells.get(col_index).ok_or(GridEditError::OutOfBounds)?;
+        if !cell.editable {
+            return Err(GridEditError::ReadOnlyTarget);
+        }
+        let coord = GridCoord::new(row.key.clone(), col_index);
+        self.selection = GridSelection::Range {
+            anchor: coord.clone(),
+            active: coord.clone(),
+        };
+        self.editor = GridEditorState::Open {
+            coord,
+            editor_row: row_index,
+            draft: cell.value.clone(),
+            original: cell.value.clone(),
+        };
+        self.revision = self.revision.wrapping_add(1);
+        self.rebuild_scene(scene, targets);
+        let _ = scene.set_focus(Some(self.inline_editor_node_id()));
+        Ok(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "select",
+            payload: self.selection.encode(),
+        })
+    }
+
+    /// Open the in-place `prim-text-edit` editor on the active cell (F2 / Enter / typed char).
+    pub(crate) fn begin_edit(
+        &mut self,
+        initial_draft: Option<&str>,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> std::result::Result<(), GridEditError> {
+        if self.disabled {
+            return Err(GridEditError::GridDisabled);
+        }
+        if matches!(self.editor, GridEditorState::Open { .. }) {
+            return Err(GridEditError::EditorOpen);
+        }
+        let GridSelection::Range { active, .. } = &self.selection else {
+            return Err(GridEditError::NoActiveCell);
+        };
+        let row_idx = self
+            .row_index(&active.row_key)
+            .ok_or(GridEditError::OutOfBounds)?;
+        let cell = self.cell_at(active).ok_or(GridEditError::OutOfBounds)?;
+        if !cell.editable {
+            return Err(GridEditError::ReadOnlyTarget);
+        }
+        let draft = initial_draft.map_or_else(|| cell.value.clone(), str::to_owned);
+        self.editor = GridEditorState::Open {
+            coord: active.clone(),
+            editor_row: row_idx,
+            draft,
+            original: cell.value.clone(),
+        };
+        self.scroll_y = ViewportWindow::scroll_offset_to_reveal(
+            row_idx,
+            self.rows.len(),
+            self.density.row_height_dip(),
+            self.scroll_y,
+            self.viewport_height,
+        );
+        self.rebuild_scene(scene, targets);
+        scene.set_scroll_offset(
+            self.scroll_node_id(),
+            0.0,
+            self.last_window.clamped_scroll_y,
+        );
+        let _ = scene.set_focus(Some(self.inline_editor_node_id()));
+        Ok(())
+    }
+
+    /// Update the live draft text inside the open inline editor (`typeDraft`).
+    /// Committed cell values remain untouched until commit.
+    pub(crate) fn update_editor_draft(
+        &mut self,
+        draft: impl Into<String>,
+        scene: &mut Scene,
+    ) -> bool {
+        let GridEditorState::Open {
+            draft: ref mut current,
+            ..
+        } = self.editor
+        else {
+            return false;
+        };
+        let next = draft.into();
+        *current = next.clone();
+        let editor_id = self.inline_editor_node_id();
+        if scene.node(editor_id).is_some() {
+            scene.set_attr(editor_id, "value", &next);
+        }
+        true
+    }
+
+    /// Commit the open inline editor: closes editor and returns `"edit"` wire
+    /// event (`row_key\0col\0draft`) for Roc validation.
+    pub(crate) fn commit_edit(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> std::result::Result<SceneWireEvent, GridCommitError> {
+        let GridEditorState::Open {
+            coord,
+            draft,
+            original,
+            ..
+        } = &self.editor
+        else {
+            return Err(GridCommitError::NoEditor);
+        };
+        if self.disabled {
+            return Err(GridCommitError::GridDisabled);
+        }
+        let cell = self.cell_at(coord).ok_or(GridCommitError::OutOfBounds)?;
+        if !cell.editable {
+            return Err(GridCommitError::ReadOnlyTarget);
+        }
+        if cell.value != *original {
+            return Err(GridCommitError::StaleOriginal);
+        }
+        let payload = format!("{}\0{}\0{}", coord.row_key, coord.col, draft);
+        self.editor = GridEditorState::Closed;
+        self.revision = self.revision.wrapping_add(1);
+        self.rebuild_scene(scene, targets);
+        let _ = scene.set_focus(Some(self.scroll_node_id()));
+        Ok(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "edit",
+            payload,
+        })
+    }
+
+    /// Cancel the open inline editor (Escape / focus departure): discards draft
+    /// and restores committed cell display.
+    pub(crate) fn cancel_edit(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        if matches!(self.editor, GridEditorState::Closed) {
+            return false;
+        }
+        self.editor = GridEditorState::Closed;
+        self.rebuild_scene(scene, targets);
+        let _ = scene.set_focus(Some(self.scroll_node_id()));
+        true
+    }
+
+    /// Format the currently selected cell rectangle as TSV (`Ctrl+C`),
+    /// sanitizing embedded tabs and line breaks (`FluentDataGrid.format_tsv_selection`).
+    #[must_use]
+    pub(crate) fn copy_selection_tsv(&self) -> Option<String> {
+        let rect = self.selection_rect()?;
+        let mut lines = Vec::with_capacity(rect.height());
+        for row in &self.rows[rect.top..=rect.bottom] {
+            let mut cols = Vec::with_capacity(rect.width());
+            for cell in &row.cells[rect.left..=rect.right] {
+                cols.push(tsv_safe(&cell.value));
+            }
+            lines.push(cols.join("\t"));
+        }
+        Some(lines.join("\r\n"))
+    }
+
+    /// Atomically validate clipboard TSV text against the current grid state and
+    /// selection (`FluentDataGrid.plan_rectangular_paste` / `models/data_grid.qnt`).
+    ///
+    /// Guarantees zero mutation on rejection.
+    pub(crate) fn plan_rectangular_paste(
+        &self,
+        text: &str,
+    ) -> std::result::Result<PastePlan, GridPasteError> {
+        if self.disabled {
+            return Err(GridPasteError::GridDisabled);
+        }
+        if matches!(self.editor, GridEditorState::Open { .. }) {
+            return Err(GridPasteError::EditorOpen);
+        }
+        let rect = self.selection_rect().ok_or(GridPasteError::NoActiveCell)?;
+        let matrix = parse_tsv_matrix(text)?;
+        let height = matrix.len();
+        let width = matrix.first().map_or(0, Vec::len);
+
+        if (rect.height() > 1 || rect.width() > 1)
+            && (height != rect.height() || width != rect.width())
+        {
+            return Err(GridPasteError::SelectionMismatch);
+        }
+        if rect.top + height > self.rows.len() || rect.left + width > self.columns.len() {
+            return Err(GridPasteError::OutOfBounds);
+        }
+
+        let mut writes = Vec::with_capacity(height * width);
+        for (r, values) in matrix.into_iter().enumerate() {
+            let row = self
+                .rows
+                .get(rect.top + r)
+                .ok_or(GridPasteError::OutOfBounds)?;
+            for (c, value) in values.into_iter().enumerate() {
+                let col_idx = rect.left + c;
+                let cell = row.cells.get(col_idx).ok_or(GridPasteError::OutOfBounds)?;
+                if !cell.editable {
+                    return Err(GridPasteError::ReadOnlyTarget);
+                }
+                writes.push(CellWrite {
+                    coord: GridCoord::new(row.key.clone(), col_idx),
+                    value,
+                });
+            }
+        }
+
+        Ok(PastePlan {
+            top: rect.top,
+            left: rect.left,
+            height,
+            width,
+            writes,
+        })
+    }
+
+    /// Validate a rectangular TSV paste (`Ctrl+V`) atomically and, if accepted,
+    /// emit the `"paste"` wire event (`FluentDataGrid.encode_paste_request`).
+    /// On error, emits nothing and mutates zero cells.
+    pub(crate) fn handle_paste(
+        &self,
+        clipboard_text: &str,
+    ) -> std::result::Result<(PastePlan, SceneWireEvent), GridPasteError> {
+        let plan = self.plan_rectangular_paste(clipboard_text)?;
+        let payload = match &self.selection {
+            GridSelection::NoCell => format!("\0\0\0\0{clipboard_text}"),
+            GridSelection::Range { anchor, active } => format!(
+                "{}\0{}\0{}\0{}\0{clipboard_text}",
+                anchor.row_key, anchor.col, active.row_key, active.col
+            ),
+        };
+        Ok((
+            plan,
+            SceneWireEvent {
+                node: self.owner_wire_key,
+                event: "paste",
+                payload,
+            },
+        ))
+    }
+
+    /// Handle keyboard input for both closed-editor navigation/edit triggers
+    /// and open-editor Enter/Escape/Tab commits (`FluentDataGrid.handle_key`).
+    pub(crate) fn handle_key_down(
+        &mut self,
+        key: &SceneKey,
+        mods: Modifiers,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Vec<SceneWireEvent> {
+        if self.disabled || mods.alt || mods.meta {
+            return Vec::new();
+        }
+
+        // Open-editor keys: Enter commits, Escape cancels, Tab/Shift+Tab commits
+        // and advances to next/previous editable cell.
+        if matches!(self.editor, GridEditorState::Open { .. }) {
+            match key {
+                SceneKey::Enter if !mods.ctrl => {
+                    return self.commit_edit(scene, targets).into_iter().collect();
+                }
+                SceneKey::Escape => {
+                    let _ = self.cancel_edit(scene, targets);
+                    return Vec::new();
+                }
+                SceneKey::Tab if !mods.ctrl => {
+                    let Ok(edit_ev) = self.commit_edit(scene, targets) else {
+                        return Vec::new();
+                    };
+                    let mut events = vec![edit_ev];
+                    if let Some(sel_ev) = self.move_to_next_editable(mods.shift, scene, targets) {
+                        events.push(sel_ev);
+                    }
+                    return events;
+                }
+                _ => return Vec::new(),
+            }
+        }
+
+        // Closed-editor keys: F2 / Enter / printable character open the inline editor.
+        match key {
+            SceneKey::Named(name) if name == "F2" && !mods.ctrl => {
+                let _ = self.begin_edit(None, scene, targets);
+                return Vec::new();
+            }
+            SceneKey::Enter if !mods.ctrl => {
+                let _ = self.begin_edit(None, scene, targets);
+                return Vec::new();
+            }
+            SceneKey::Character(ch)
+                if !mods.ctrl && ch.chars().count() == 1 && !ch.chars().any(char::is_control) =>
+            {
+                let _ = self.begin_edit(Some(ch), scene, targets);
+                return Vec::new();
+            }
+            _ => {}
+        }
+
+        // Navigation keys.
+        if self.rows.is_empty() || self.columns.is_empty() {
+            return Vec::new();
+        }
+        let extend = mods.shift;
+        let last_row = self.rows.len() - 1;
+        let last_col = self.columns.len() - 1;
+        let page = (self.visible_rows as usize).max(1);
+
+        let (cur_row, cur_col, cur_anchor) = match &self.selection {
+            GridSelection::Range { anchor, active } => {
+                if let Some(r) = self.row_index(&active.row_key)
+                    && active.col < self.columns.len()
+                {
+                    let live_anchor = if self.cell_at(anchor).is_some() {
+                        anchor.clone()
+                    } else {
+                        active.clone()
+                    };
+                    (r, active.col, Some(live_anchor))
+                } else {
+                    (0, 0, None)
+                }
+            }
+            GridSelection::NoCell => (0, 0, None),
+        };
+
+        let (next_row, next_col, wraps) = match key {
+            SceneKey::ArrowUp if !mods.ctrl => (cur_row.saturating_sub(1), cur_col, false),
+            SceneKey::ArrowDown if !mods.ctrl => ((cur_row + 1).min(last_row), cur_col, false),
+            SceneKey::ArrowLeft if !mods.ctrl => (cur_row, cur_col.saturating_sub(1), false),
+            SceneKey::ArrowRight if !mods.ctrl => (cur_row, (cur_col + 1).min(last_col), false),
+            SceneKey::Tab if !mods.ctrl => {
+                if mods.shift {
+                    if cur_col > 0 {
+                        (cur_row, cur_col - 1, true)
+                    } else if cur_row > 0 {
+                        (cur_row - 1, last_col, true)
+                    } else {
+                        (cur_row, cur_col, true)
+                    }
+                } else if cur_col < last_col {
+                    (cur_row, cur_col + 1, true)
+                } else if cur_row < last_row {
+                    (cur_row + 1, 0, true)
+                } else {
+                    (cur_row, cur_col, true)
+                }
+            }
+            SceneKey::Home => {
+                if mods.ctrl {
+                    (0, 0, false)
+                } else {
+                    (cur_row, 0, false)
+                }
+            }
+            SceneKey::End => {
+                if mods.ctrl {
+                    (last_row, last_col, false)
+                } else {
+                    (cur_row, last_col, false)
+                }
+            }
+            SceneKey::PageUp if !mods.ctrl => (cur_row.saturating_sub(page), cur_col, false),
+            SceneKey::PageDown if !mods.ctrl => ((cur_row + page).min(last_row), cur_col, false),
+            _ => return Vec::new(),
+        };
+
+        let next_active = GridCoord::new(self.rows[next_row].key.clone(), next_col);
+        let next_anchor = if extend && !wraps {
+            cur_anchor.unwrap_or_else(|| next_active.clone())
+        } else {
+            next_active.clone()
+        };
+        self.selection = GridSelection::Range {
+            anchor: next_anchor,
+            active: next_active,
+        };
+        self.revision = self.revision.wrapping_add(1);
+        self.scroll_y = ViewportWindow::scroll_offset_to_reveal(
+            next_row,
+            self.rows.len(),
+            self.density.row_height_dip(),
+            self.scroll_y,
+            self.viewport_height,
+        );
+        self.rebuild_scene(scene, targets);
+        scene.set_scroll_offset(
+            self.scroll_node_id(),
+            0.0,
+            self.last_window.clamped_scroll_y,
+        );
+
+        vec![SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "select",
+            payload: self.selection.encode(),
+        }]
+    }
+
+    fn move_to_next_editable(
+        &mut self,
+        backwards: bool,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Option<SceneWireEvent> {
+        if self.rows.is_empty() || self.columns.is_empty() {
+            return None;
+        }
+        let GridSelection::Range { active, .. } = &self.selection else {
+            return None;
+        };
+        let mut r = self.row_index(&active.row_key)?;
+        let mut c = active.col;
+        let last_row = self.rows.len() - 1;
+        let last_col = self.columns.len() - 1;
+
+        let total = self.rows.len() * self.columns.len();
+        for _ in 0..total {
+            let (nr, nc) = if backwards {
+                if c > 0 {
+                    (r, c - 1)
+                } else if r > 0 {
+                    (r - 1, last_col)
+                } else {
+                    return None;
+                }
+            } else if c < last_col {
+                (r, c + 1)
+            } else if r < last_row {
+                (r + 1, 0)
+            } else {
+                return None;
+            };
+            r = nr;
+            c = nc;
+            if self.rows[r].cells.get(c).is_some_and(|cell| cell.editable) {
+                let target = GridCoord::new(self.rows[r].key.clone(), c);
+                self.selection = GridSelection::Range {
+                    anchor: target.clone(),
+                    active: target,
+                };
+                self.scroll_y = ViewportWindow::scroll_offset_to_reveal(
+                    r,
+                    self.rows.len(),
+                    self.density.row_height_dip(),
+                    self.scroll_y,
+                    self.viewport_height,
+                );
+                self.rebuild_scene(scene, targets);
+                scene.set_scroll_offset(
+                    self.scroll_node_id(),
+                    0.0,
+                    self.last_window.clamped_scroll_y,
+                );
+                return Some(SceneWireEvent {
+                    node: self.owner_wire_key,
+                    event: "select",
+                    payload: self.selection.encode(),
+                });
+            }
+        }
+        None
+    }
+
+    fn rebuild_scene(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        let owner = self.owner;
+        let row_h = self.density.row_height_dip();
+        let window = ViewportWindow::compute(
+            self.rows.len(),
+            row_h,
+            self.scroll_y,
+            self.viewport_height,
+            self.overscan,
+        );
+        self.scroll_y = window.clamped_scroll_y;
+        self.last_window = window;
+
+        let sel_rect = self.selection_rect();
+        let active_coord = match &self.selection {
+            GridSelection::Range { active, .. } => Some(active.clone()),
+            GridSelection::NoCell => None,
+        };
+
+        scene.set_attr(owner, "layout-dir", "column");
+        scene.set_attr(owner, "layout-w", "100%");
+        let root_h = match self.height_mode {
+            CollectionHeightMode::Fill => "100%".to_owned(),
+            CollectionHeightMode::Fixed(dip) => format!("{dip}"),
+            CollectionHeightMode::AutoRows => "auto".to_owned(),
+        };
+        scene.set_attr(owner, "layout-h", &root_h);
+        scene.set_attr(owner, "fill", &self.palette.bg);
+        scene.set_attr(owner, "border-color", &self.palette.border);
+        scene.set_attr(owner, "border-width", "1");
+        scene.set_attr(owner, "radius", "4");
+        scene.set_attr(owner, "clip", "true");
+        scene.set_attr(owner, "a11y-role", "grid");
+        scene.set_attr(owner, "a11y-name", &self.a11y_name);
+        scene.set_attr(
+            owner,
+            "a11y-disabled",
+            if self.disabled { "true" } else { "false" },
+        );
+        scene.set_attr(owner, "a11y-row-count", &self.rows.len().to_string());
+        scene.set_attr(owner, "a11y-col-count", &self.columns.len().to_string());
+
+        let mut root_children = Vec::with_capacity(2);
+        let mut next_synth =
+            Vec::with_capacity(16 + window.materialized_count() * (2 + self.columns.len() * 2));
+
+        // 1. Column header bar.
+        if !self.columns.is_empty() {
+            let header_id = collection_synth_id(self.owner_wire_key, SLOT_HEADER);
+            ensure_node(scene, header_id, NodeKind::Box);
+            scene.set_attr(header_id, "layout-dir", "row");
+            scene.set_attr(header_id, "layout-align", "stretch");
+            scene.set_attr(header_id, "layout-w", "100%");
+            scene.set_attr(header_id, "layout-h", &format!("{GRID_HEADER_HEIGHT_DIP}"));
+            scene.set_attr(header_id, "layout-shrink", "0");
+            scene.set_attr(header_id, "fill", &self.palette.header_bg);
+            scene.set_attr(header_id, "border-color", &self.palette.gridline);
+            scene.set_attr(header_id, "border-width", "0,0,1,0");
+            scene.set_attr(header_id, "a11y-role", "generic");
+
+            let col_count = self.columns.len();
+            let mut header_cells = Vec::with_capacity(col_count);
+            for (col_idx, col) in self.columns.iter().enumerate() {
+                let base = SLOT_HEADER_CELL_BASE + (col_idx as u64) * SLOT_HEADER_CELL_STRIDE;
+                let cell_id = collection_synth_id(self.owner_wire_key, base);
+                let text_id = collection_synth_id(self.owner_wire_key, base + 1);
+                let glyph_id = collection_synth_id(self.owner_wire_key, base + 2);
+                let hovered =
+                    col.sortable && self.hovered_header == Some(col_idx) && !self.disabled;
+                let is_last = col_idx + 1 == col_count;
+
+                ensure_node(scene, cell_id, NodeKind::Box);
+                apply_column_width_attrs(scene, cell_id, col.width, MIN_COLUMN_WIDTH_DIP);
+                scene.set_attr(cell_id, "layout-dir", "row");
+                scene.set_attr(cell_id, "layout-align", "center");
+                scene.set_attr(cell_id, "layout-pad", "5,12,7,12");
+                scene.set_attr(cell_id, "layout-gap", "4");
+                scene.set_attr(
+                    cell_id,
+                    "fill",
+                    if hovered {
+                        &self.palette.header_hover
+                    } else {
+                        &self.palette.header_bg
+                    },
+                );
+                if !is_last {
+                    scene.set_attr(cell_id, "border-color", &self.palette.gridline);
+                    scene.set_attr(cell_id, "border-width", "0,1,0,0");
+                } else {
+                    scene.set_attr(cell_id, "border-width", "0");
+                }
+                scene.set_attr(
+                    cell_id,
+                    "cursor",
+                    if col.sortable && !self.disabled {
+                        "pointer"
+                    } else {
+                        "default"
+                    },
+                );
+                scene.set_attr(cell_id, "a11y-role", "column-header");
+                scene.set_attr(cell_id, "a11y-name", &col.heading);
+                scene.set_attr(cell_id, "a11y-col-index", &col_idx.to_string());
+                scene.set_attr(cell_id, "a11y-sort", self.sort.a11y_sort_for(&col.key));
+                scene.set_attr(
+                    cell_id,
+                    "a11y-description",
+                    self.sort.description_for(&col.key),
+                );
+                scene.set_attr(
+                    cell_id,
+                    "a11y-disabled",
+                    if self.disabled { "true" } else { "false" },
+                );
+                scene.set_attr(
+                    cell_id,
+                    "a11y-actions",
+                    if col.sortable && !self.disabled {
+                        "click"
+                    } else {
+                        ""
+                    },
+                );
+
+                ensure_node(scene, text_id, NodeKind::Text);
+                scene.set_attr(text_id, "layout-grow", "1");
+                scene.set_attr(text_id, "layout-shrink", "1");
+                scene.set_attr(text_id, "font-family", &self.palette.font_family);
+                scene.set_attr(text_id, "font-size", "14");
+                scene.set_attr(
+                    text_id,
+                    "color",
+                    if self.disabled {
+                        &self.palette.disabled_text
+                    } else if hovered {
+                        &self.palette.header_hover_text
+                    } else {
+                        &self.palette.header_text
+                    },
+                );
+                scene.set_attr(text_id, "text-align", col.align.as_text_align());
+                scene.set_attr(text_id, "text-wrap", "ellipsis");
+                scene.set_text(text_id, &col.heading);
+
+                let glyph = self.sort.chevron_glyph_for(&col.key);
+                ensure_node(scene, glyph_id, NodeKind::Text);
+                scene.set_attr(
+                    glyph_id,
+                    "layout-w",
+                    if glyph.is_empty() { "0" } else { "16" },
+                );
+                scene.set_attr(glyph_id, "layout-h", "16");
+                scene.set_attr(glyph_id, "layout-shrink", "0");
+                scene.set_attr(glyph_id, "font-family", "Segoe Fluent Icons");
+                scene.set_attr(glyph_id, "font-size", "12");
+                scene.set_attr(
+                    glyph_id,
+                    "color",
+                    if self.disabled {
+                        &self.palette.disabled_text
+                    } else {
+                        &self.palette.text
+                    },
+                );
+                scene.set_attr(glyph_id, "text-align", "center");
+                scene.set_attr(glyph_id, "text-wrap", "nowrap");
+                scene.set_text(glyph_id, glyph);
+
+                scene.set_children(cell_id, &[text_id, glyph_id]);
+                header_cells.push(cell_id);
+                next_synth.extend([cell_id, text_id, glyph_id]);
+                targets.insert(
+                    cell_id,
+                    CollectionTarget::GridHeader {
+                        owner,
+                        col_index: col_idx,
+                    },
+                );
+            }
+            scene.set_children(header_id, &header_cells);
+            root_children.push(header_id);
+            next_synth.push(header_id);
+        }
+
+        // 2. Virtualized scroll viewport.
+        let scroll_id = self.scroll_node_id();
+        ensure_node(scene, scroll_id, NodeKind::Scroll);
+        scene.set_attr(scroll_id, "scroll-axis", "y");
+        scene.set_attr(scroll_id, "layout-dir", "column");
+        scene.set_attr(scroll_id, "layout-w", "100%");
+        match self.height_mode {
+            CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
+                scene.set_attr(scroll_id, "layout-grow", "1");
+                scene.set_attr(scroll_id, "layout-h", "auto");
+            }
+            CollectionHeightMode::AutoRows => {
+                scene.set_attr(scroll_id, "layout-grow", "0");
+                scene.set_attr(scroll_id, "layout-h", &format!("{}", self.viewport_height));
+            }
+        }
+        scene.set_attr(scroll_id, "clip", "true");
+        scene.set_attr(
+            scroll_id,
+            "focusable",
+            if self.disabled { "false" } else { "true" },
+        );
+        scene.set_attr(scroll_id, "a11y-role", "generic");
+        scene.set_attr(scroll_id, "a11y-actions", "focus");
+        next_synth.push(scroll_id);
+        targets.insert(scroll_id, CollectionTarget::GridScroll { owner });
+
+        let mut scroll_children = Vec::with_capacity(window.materialized_count() + 2);
+
+        if window.top_spacer_dip > 0.0 {
+            let top_id = collection_synth_id(self.owner_wire_key, SLOT_TOP_SPACER);
+            ensure_node(scene, top_id, NodeKind::Box);
+            scene.set_attr(top_id, "layout-w", "100%");
+            scene.set_attr(top_id, "layout-h", &format!("{}", window.top_spacer_dip));
+            scene.set_attr(top_id, "layout-shrink", "0");
+            scene.set_attr(top_id, "a11y-role", "generic");
+            scroll_children.push(top_id);
+            next_synth.push(top_id);
+        }
+
+        let total_rows = self.rows.len();
+        let total_cols = self.columns.len();
+
+        for row_idx in window.visible_range() {
+            let row = &self.rows[row_idx];
+            let base = SLOT_ROW_BASE + (row_idx as u64) * SLOT_ROW_STRIDE;
+            let row_id = collection_synth_id(self.owner_wire_key, base);
+            let row_hovered = self.hovered_row == Some(row_idx) && !self.disabled;
+
+            ensure_node(scene, row_id, NodeKind::Box);
+            scene.set_attr(row_id, "layout-dir", "row");
+            scene.set_attr(row_id, "layout-align", "stretch");
+            scene.set_attr(row_id, "layout-w", "100%");
+            scene.set_attr(row_id, "layout-h", &format!("{row_h}"));
+            scene.set_attr(row_id, "layout-shrink", "0");
+            let base_row_fill = if row_hovered {
+                &self.palette.row_hover
+            } else if row_idx % 2 == 1 {
+                &self.palette.row_alt_bg
+            } else {
+                &self.palette.row_bg
+            };
+            scene.set_attr(row_id, "fill", base_row_fill);
+            scene.set_attr(row_id, "border-color", &self.palette.gridline);
+            scene.set_attr(row_id, "border-width", "0,0,1,0");
+            scene.set_attr(row_id, "a11y-role", "row");
+            scene.set_attr(row_id, "a11y-row-index", &row_idx.to_string());
+            scene.set_attr(row_id, "a11y-row-count", &total_rows.to_string());
+            scene.set_attr(
+                row_id,
+                "a11y-disabled",
+                if self.disabled { "true" } else { "false" },
+            );
+
+            let mut row_children = Vec::with_capacity(row.cells.len());
+            next_synth.push(row_id);
+
+            for (col_idx, cell) in row.cells.iter().enumerate() {
+                let cell_id =
+                    collection_synth_id(self.owner_wire_key, base + 1 + (col_idx as u64) * 2);
+                let text_id =
+                    collection_synth_id(self.owner_wire_key, base + 2 + (col_idx as u64) * 2);
+
+                let in_selection = sel_rect.is_some_and(|r| r.contains(row_idx, col_idx));
+                let is_active = active_coord
+                    .as_ref()
+                    .is_some_and(|a| a.row_key == row.key && a.col == col_idx);
+                let is_invalid = !cell.feedback.is_empty();
+                let is_editing_here = match &self.editor {
+                    GridEditorState::Open { coord, .. } => {
+                        coord.row_key == row.key && coord.col == col_idx
+                    }
+                    GridEditorState::Closed => false,
+                };
+                let is_last = col_idx + 1 == total_cols;
+
+                ensure_node(scene, cell_id, NodeKind::Box);
+                if let Some(col) = self.columns.get(col_idx) {
+                    apply_column_width_attrs(scene, cell_id, col.width, MIN_COLUMN_WIDTH_DIP);
+                } else {
+                    scene.set_attr(cell_id, "layout-grow", "1");
+                    scene.set_attr(cell_id, "layout-w", "auto");
+                }
+                scene.set_attr(cell_id, "layout-dir", "row");
+                scene.set_attr(cell_id, "layout-align", "center");
+                scene.set_attr(
+                    cell_id,
+                    "layout-pad",
+                    if is_editing_here {
+                        "2,4,2,4"
+                    } else {
+                        "0,12,0,12"
+                    },
+                );
+                scene.set_attr(
+                    cell_id,
+                    "cursor",
+                    if self.disabled { "default" } else { "pointer" },
+                );
+
+                let cell_fill = if is_invalid {
+                    &self.palette.invalid_bg
+                } else if in_selection {
+                    &self.palette.cell_selected_bg
+                } else {
+                    ""
+                };
+                scene.set_attr(cell_id, "fill", cell_fill);
+
+                if is_invalid {
+                    scene.set_attr(cell_id, "border-color", &self.palette.invalid_border);
+                    scene.set_attr(cell_id, "border-width", "1");
+                } else if is_active {
+                    scene.set_attr(cell_id, "border-color", &self.palette.cell_focus_border);
+                    scene.set_attr(cell_id, "border-width", "2");
+                } else if !is_last {
+                    scene.set_attr(cell_id, "border-color", &self.palette.gridline);
+                    scene.set_attr(cell_id, "border-width", "0,1,0,0");
+                } else {
+                    scene.set_attr(cell_id, "border-width", "0");
+                }
+
+                let col_heading = self.columns.get(col_idx).map_or("", |c| c.heading.as_str());
+                let cell_a11y_name = if col_heading.is_empty() {
+                    format!("Row {}, Column {}", row_idx + 1, col_idx + 1)
+                } else {
+                    format!("{col_heading}, Row {}", row_idx + 1)
+                };
+                scene.set_attr(cell_id, "a11y-role", "cell");
+                scene.set_attr(cell_id, "a11y-name", &cell_a11y_name);
+                scene.set_attr(cell_id, "a11y-row-index", &row_idx.to_string());
+                scene.set_attr(cell_id, "a11y-col-index", &col_idx.to_string());
+                scene.set_attr(cell_id, "a11y-row-count", &total_rows.to_string());
+                scene.set_attr(cell_id, "a11y-col-count", &total_cols.to_string());
+                scene.set_attr(
+                    cell_id,
+                    "a11y-selected",
+                    if in_selection { "true" } else { "false" },
+                );
+                scene.set_attr(
+                    cell_id,
+                    "a11y-read-only",
+                    if cell.editable { "false" } else { "true" },
+                );
+                scene.set_attr(
+                    cell_id,
+                    "a11y-invalid",
+                    if is_invalid { "true" } else { "false" },
+                );
+                scene.set_attr(cell_id, "a11y-description", &cell.feedback);
+                scene.set_attr(cell_id, "a11y-value-text", &cell.value);
+                scene.set_attr(
+                    cell_id,
+                    "a11y-disabled",
+                    if self.disabled { "true" } else { "false" },
+                );
+                scene.set_attr(
+                    cell_id,
+                    "a11y-actions",
+                    if self.disabled {
+                        ""
+                    } else if cell.editable {
+                        "click,set-value"
+                    } else {
+                        "click"
+                    },
+                );
+
+                if is_editing_here && let GridEditorState::Open { draft, .. } = &self.editor {
+                    let editor_id = self.inline_editor_node_id();
+                    ensure_node(scene, editor_id, NodeKind::TextEdit);
+                    scene.set_attr(editor_id, "layout-grow", "1");
+                    scene.set_attr(
+                        editor_id,
+                        "layout-h",
+                        &format!("{}", (row_h - 4.0).max(20.0)),
+                    );
+                    scene.set_attr(editor_id, "layout-pad", "2,6,2,6");
+                    scene.set_attr(editor_id, "fill", &self.palette.editor_bg);
+                    scene.set_attr(editor_id, "border-color", &self.palette.editor_accent);
+                    scene.set_attr(editor_id, "border-width", "1,1,2,1");
+                    scene.set_attr(editor_id, "radius", "2");
+                    scene.set_attr(editor_id, "font-family", &self.palette.font_family);
+                    scene.set_attr(editor_id, "font-size", "14");
+                    scene.set_attr(editor_id, "color", &self.palette.text);
+                    scene.set_attr(editor_id, "value", draft);
+                    scene.set_attr(editor_id, "focusable", "true");
+                    scene.set_attr(editor_id, "a11y-name", &format!("Edit {cell_a11y_name}"));
+                    scene.set_children(cell_id, &[editor_id]);
+                    next_synth.extend([cell_id, editor_id]);
+                    targets.insert(editor_id, CollectionTarget::GridEditor { owner });
+                } else {
+                    ensure_node(scene, text_id, NodeKind::Text);
+                    scene.set_attr(text_id, "layout-grow", "1");
+                    scene.set_attr(text_id, "font-family", &self.palette.font_family);
+                    scene.set_attr(text_id, "font-size", "14");
+                    let ink = if self.disabled {
+                        &self.palette.disabled_text
+                    } else if is_invalid {
+                        &self.palette.invalid_text
+                    } else if in_selection {
+                        &self.palette.cell_selected_text
+                    } else {
+                        &self.palette.text
+                    };
+                    scene.set_attr(text_id, "color", ink);
+                    let align = self
+                        .columns
+                        .get(col_idx)
+                        .map_or("start", |c| c.align.as_text_align());
+                    scene.set_attr(text_id, "text-align", align);
+                    scene.set_attr(text_id, "text-wrap", "ellipsis");
+                    scene.set_text(text_id, &cell.value);
+                    scene.set_children(cell_id, &[text_id]);
+                    next_synth.extend([cell_id, text_id]);
+                }
+
+                row_children.push(cell_id);
+                targets.insert(
+                    cell_id,
+                    CollectionTarget::GridCell {
+                        owner,
+                        row_index: row_idx,
+                        col_index: col_idx,
+                    },
+                );
+            }
+
+            scene.set_children(row_id, &row_children);
+            scroll_children.push(row_id);
+        }
+
+        if window.bottom_spacer_dip > 0.0 {
+            let bot_id = collection_synth_id(self.owner_wire_key, SLOT_BOTTOM_SPACER);
+            ensure_node(scene, bot_id, NodeKind::Box);
+            scene.set_attr(bot_id, "layout-w", "100%");
+            scene.set_attr(bot_id, "layout-h", &format!("{}", window.bottom_spacer_dip));
+            scene.set_attr(bot_id, "layout-shrink", "0");
+            scene.set_attr(bot_id, "a11y-role", "generic");
+            scroll_children.push(bot_id);
+            next_synth.push(bot_id);
+        }
+
+        scene.set_children(scroll_id, &scroll_children);
+        root_children.push(scroll_id);
+        scene.set_children(owner, &root_children);
+        reconcile_synth_nodes(scene, targets, &mut self.synth_nodes, next_synth);
+    }
+}
+
+// =============================================================================
+// Shared Internal Helpers
+// =============================================================================
+
+fn ensure_node(scene: &mut Scene, id: NodeId, kind: NodeKind) {
+    if scene.node(id).is_none_or(|n| n.kind != kind) {
+        scene.create_node(id, kind);
+    }
+}
+
+fn pick_theme_attr(
+    owner_node: &WireNode,
+    theme_node: Option<&WireNode>,
+    name: &str,
+    default: &str,
+) -> String {
+    if let Some(v) = theme_node
+        .and_then(|t| t.attr(name))
+        .filter(|s| !s.is_empty())
+    {
+        return v.to_owned();
+    }
+    if let Some(v) = owner_node.attr(name).filter(|s| !s.is_empty()) {
+        return v.to_owned();
+    }
+    default.to_owned()
+}
+
+fn wire_node_text(tree: &WireTree, node_key: WireKey) -> String {
+    let mut out = String::new();
+    for &cid in &tree.node(node_key).children {
+        if tree.contains(cid) {
+            let child = tree.node(cid);
+            if matches!(child.kind, WireKind::Text) {
+                out.push_str(&child.text);
+            }
+        }
+    }
+    out
+}
+
+fn apply_column_width_attrs(scene: &mut Scene, id: NodeId, width: ColumnWidth, min_width: u32) {
+    let min_dip = min_width.max(MIN_COLUMN_WIDTH_DIP);
+    match width {
+        ColumnWidth::Auto => {
+            let w = DEFAULT_COLUMN_WIDTH_DIP.max(min_dip);
+            scene.set_attr(id, "layout-w", &format!("{w}"));
+            scene.set_attr(id, "layout-min-w", &format!("{w}"));
+            scene.set_attr(id, "layout-grow", "0");
+            scene.set_attr(id, "layout-shrink", "0");
+        }
+        ColumnWidth::Fixed(dip) => {
+            let w = dip.max(min_dip);
+            scene.set_attr(id, "layout-w", &format!("{w}"));
+            scene.set_attr(id, "layout-min-w", &format!("{w}"));
+            scene.set_attr(id, "layout-grow", "0");
+            scene.set_attr(id, "layout-shrink", "0");
+        }
+        ColumnWidth::Fill => {
+            scene.set_attr(id, "layout-w", &format!("{min_dip}"));
+            scene.set_attr(id, "layout-min-w", &format!("{min_dip}"));
+            scene.set_attr(id, "layout-grow", "1");
+            scene.set_attr(id, "layout-shrink", "0");
+        }
+        ColumnWidth::Weighted(weight) => {
+            scene.set_attr(id, "layout-w", &format!("{min_dip}"));
+            scene.set_attr(id, "layout-min-w", &format!("{min_dip}"));
+            scene.set_attr(id, "layout-grow", &format!("{}", weight.max(1)));
+            scene.set_attr(id, "layout-shrink", "0");
+        }
+    }
+}
+
+fn reconcile_synth_nodes(
+    scene: &mut Scene,
+    targets: &mut HashMap<NodeId, CollectionTarget>,
+    prev_synth: &mut Vec<NodeId>,
+    next_synth: Vec<NodeId>,
+) {
+    let keep: HashSet<NodeId> = next_synth.iter().copied().collect();
+    for old_id in prev_synth.iter() {
+        if !keep.contains(old_id) {
+            targets.remove(old_id);
+            scene.remove_node(*old_id);
+        }
+    }
+    *prev_synth = next_synth;
+}
+
+fn tsv_safe(value: &str) -> String {
+    value.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ")
+}
