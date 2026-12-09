@@ -145,6 +145,9 @@ Primitive := [].{
 		color : Rgba ?? SystemFacts.rgb(0x1A, 0x1A, 0x1A),
 		align : TextAlign ?? Start,
 		wrap : TextWrap ?? Wrap,
+		line_height : F32 ?? 0.0,
+		italic : Bool ?? Bool.False,
+		tabular : Bool ?? Bool.False,
 	}.{
 		is_eq : _
 	}
@@ -462,6 +465,7 @@ Primitive := [].{
 		paint : Signal(ctx, Paint) ?? Engine.const({}),
 		a11y : Signal(ctx, A11y) ?? Engine.const({}),
 		on_scroll : [NoHandler, Handle(HandlerOf(ctx, Try(ScrollEvent, ScrollDecodeError)))] ?? NoHandler,
+		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
 	## Emit a `prim-scroll` scrollable viewport element.
@@ -477,6 +481,7 @@ Primitive := [].{
 				.concat(paint_attrs(props.paint))
 				.concat(a11y_attrs(props.a11y))
 				.concat(scroll_listener)
+				.concat(props.extra_attrs)
 		Engine.element("prim-scroll", attrs, children)
 	}
 
@@ -1854,6 +1859,9 @@ text_paint_attrs = |sig| [
 	Engine.attr_s("color", sig.map(|s| SystemFacts.format_rgba(s.color))),
 	Engine.attr_s("text-align", sig.map(|s| Primitive.encode_text_align(s.align))),
 	Engine.attr_s("text-wrap", sig.map(|s| Primitive.encode_text_wrap(s.wrap))),
+	Engine.attr_presence("text-line-height", sig.map(|s| if (s.line_height > 0.0) Present(s.line_height.to_str()) else Absent)),
+	Engine.attr_presence("text-italic", sig.map(|s| if (s.italic) Present("true") else Absent)),
+	Engine.attr_presence("text-tabular", sig.map(|s| if (s.tabular) Present("true") else Absent)),
 ]
 
 shape_paint_attrs : Signal(ctx, Primitive.ShapePaint) -> List(Attr(ctx))
@@ -2870,4 +2878,30 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+## `TextPaint` typography fields (`line_height`, `italic`, `tabular`) and `ScrollProps.extra_attrs` preserve defaults and mount cleanly.
+expect {
+	defaults = Primitive.TextPaint.{}
+	styled = Primitive.TextPaint.{ line_height: 24.0, italic: Bool.True, tabular: Bool.True }
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Primitive.scroll(
+				{
+					axis: Y,
+					extra_attrs: [Engine.attr("spec-kind", "scroll-view"), Engine.attr("sv-bar", "12")],
+				},
+				[
+					Primitive.text(Engine.const("12345"), { style: Engine.const(styled) }),
+				],
+			),
+		),
+	)
+	defaults.line_height == 0.0
+		and defaults.italic == Bool.False
+		and defaults.tabular == Bool.False
+		and styled.line_height == 24.0
+		and styled.italic == Bool.True
+		and styled.tabular == Bool.True
+		and bytes > 0
 }

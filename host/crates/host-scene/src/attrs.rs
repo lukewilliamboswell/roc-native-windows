@@ -217,6 +217,13 @@ pub struct TextProps {
     pub color: Color,
     pub align: TextAlign,
     pub wrap: TextWrap,
+    /// Explicit absolute line height in DIPs (`text-line-height`), or `None`
+    /// to use the font's natural line metrics.
+    pub line_height: Option<f32>,
+    /// Italic font style (`text-italic`).
+    pub italic: bool,
+    /// OpenType tabular numerals (`tnum`, `text-tabular`).
+    pub tabular: bool,
 }
 
 impl Default for TextProps {
@@ -228,6 +235,9 @@ impl Default for TextProps {
             color: Color::from_rgba8(255, 255, 255, 255),
             align: TextAlign::Start,
             wrap: TextWrap::Wrap,
+            line_height: None,
+            italic: false,
+            tabular: false,
         }
     }
 }

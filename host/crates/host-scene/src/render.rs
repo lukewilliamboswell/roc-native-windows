@@ -955,6 +955,7 @@ fn paint_text_edit(
             color: props.placeholder_color,
             align: TextAlign::Start,
             wrap: TextWrap::Nowrap,
+            ..TextProps::default()
         };
         let layout = build_parley_text_layout(
             &mut scene.font_cx,

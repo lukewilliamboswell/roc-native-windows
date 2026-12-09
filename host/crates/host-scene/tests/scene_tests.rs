@@ -1118,3 +1118,153 @@ fn key_up_reaches_only_the_focused_node() {
     );
     assert_eq!(scene.focused(), Some(field), "releasing Tab moves nothing");
 }
+
+#[test]
+fn text_typography_attrs_parse_layout_and_invalidate_cache() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "300", "200");
+    let text = NodeId(2);
+    scene.create_node(text, NodeKind::Text);
+    scene.set_attr(text, "font-size", "14");
+    scene.set_attr(text, "text-wrap", "nowrap");
+    scene.set_text(text, "12345");
+    scene.set_children(root, &[text]);
+    scene.set_root(Some(root));
+    scene.layout(300.0, 200.0, 1.0);
+
+    let default_props = &scene.node(text).unwrap().text_props;
+    assert_eq!(default_props.line_height, None);
+    assert!(!default_props.italic);
+    assert!(!default_props.tabular);
+    let default_h = scene.node(text).unwrap().abs_rect.height();
+    assert!(default_h < 30.0, "default 14dp height: {default_h}");
+
+    // Setting explicit line-height dirties layout, bumps content_rev, and updates height.
+    scene.clear_damage();
+    let rev0 = scene.node(text).unwrap().content_rev;
+    scene.set_attr(text, "text-line-height", "36");
+    assert_eq!(scene.node(text).unwrap().text_props.line_height, Some(36.0));
+    assert_eq!(scene.node(text).unwrap().content_rev, rev0 + 1);
+    assert!(scene.damage().is_dirty());
+    scene.layout(300.0, 200.0, 1.0);
+    assert!((scene.node(text).unwrap().abs_rect.height() - 36.0).abs() < 0.5);
+
+    // Repeating the same value is a no-op (no damage or rev bump).
+    scene.clear_damage();
+    let rev1 = scene.node(text).unwrap().content_rev;
+    scene.set_attr(text, "text-line-height", "36");
+    assert_eq!(scene.node(text).unwrap().content_rev, rev1);
+    assert!(!scene.damage().is_dirty());
+
+    // Zero, negative, empty, and non-finite line-height clear back to None.
+    for invalid in ["0", "-10", "", "NaN", "inf", "auto"] {
+        scene.set_attr(text, "text-line-height", "28");
+        scene.set_attr(text, "text-line-height", invalid);
+        assert_eq!(
+            scene.node(text).unwrap().text_props.line_height,
+            None,
+            "value {invalid:?} should clear line_height"
+        );
+    }
+    scene.layout(300.0, 200.0, 1.0);
+    assert!((scene.node(text).unwrap().abs_rect.height() - default_h).abs() < 0.5);
+
+    // `text-italic` parsing and invalidation.
+    scene.clear_damage();
+    let rev_before_italic = scene.node(text).unwrap().content_rev;
+    scene.set_attr(text, "text-italic", "true");
+    assert!(scene.node(text).unwrap().text_props.italic);
+    assert_eq!(scene.node(text).unwrap().content_rev, rev_before_italic + 1);
+    assert!(scene.damage().is_dirty());
+    scene.clear_damage();
+    scene.set_attr(text, "text-italic", "true");
+    assert!(!scene.damage().is_dirty());
+    scene.set_attr(text, "text-italic", "false");
+    assert!(!scene.node(text).unwrap().text_props.italic);
+    scene.set_attr(text, "text-italic", "true");
+    scene.set_attr(text, "text-italic", "");
+    assert!(!scene.node(text).unwrap().text_props.italic);
+
+    // `text-tabular` parsing and invalidation.
+    scene.clear_damage();
+    let rev_before_tabular = scene.node(text).unwrap().content_rev;
+    scene.set_attr(text, "text-tabular", "true");
+    assert!(scene.node(text).unwrap().text_props.tabular);
+    assert_eq!(
+        scene.node(text).unwrap().content_rev,
+        rev_before_tabular + 1
+    );
+    assert!(scene.damage().is_dirty());
+    scene.clear_damage();
+    scene.set_attr(text, "text-tabular", "true");
+    assert!(!scene.damage().is_dirty());
+    scene.set_attr(text, "text-tabular", "false");
+    assert!(!scene.node(text).unwrap().text_props.tabular);
+    scene.set_attr(text, "text-tabular", "true");
+    scene.set_attr(text, "text-tabular", "");
+    assert!(!scene.node(text).unwrap().text_props.tabular);
+}
+
+#[test]
+fn observes_size_emits_on_initial_layout_dedups_and_reemits_on_resize() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "100%", "100%");
+    let observed = make_box(&mut scene, 2, "100%", "auto");
+    scene.set_attr(observed, "layout-grow", "1");
+    let unobserved = make_box(&mut scene, 3, "50", "50");
+    scene.set_children(root, &[observed, unobserved]);
+    scene.set_root(Some(root));
+
+    scene.set_observes_size(observed, true);
+    assert!(scene.node(observed).unwrap().observes_size);
+    assert!(!scene.node(unobserved).unwrap().observes_size);
+
+    // Initial layout emits Size for observed node only (`240 - 50 = 190`).
+    scene.layout(400.0, 240.0, 1.0);
+    assert_eq!(
+        scene.drain_events(),
+        vec![SceneEvent::Size {
+            node: observed,
+            width: 400,
+            height: 190,
+        }]
+    );
+
+    // Re-running layout with the same size does not re-emit, even when layout is dirtied.
+    scene.set_attr(unobserved, "layout-w", "60");
+    scene.layout(400.0, 240.0, 1.0);
+    assert!(
+        scene.drain_events().is_empty(),
+        "unchanged observed node must not re-emit Size"
+    );
+
+    // Resizing the viewport re-emits with the updated rounded DIP size (`300.6 - 50 = 250.6 -> 251`).
+    scene.layout(512.4, 300.6, 1.0);
+    assert_eq!(
+        scene.drain_events(),
+        vec![SceneEvent::Size {
+            node: observed,
+            width: 512,
+            height: 251,
+        }]
+    );
+
+    // Toggling false -> true resets last_reported_size and emits on next layout even at the same size.
+    scene.set_observes_size(observed, false);
+    scene.layout(640.0, 360.0, 1.0);
+    assert!(
+        scene.drain_events().is_empty(),
+        "disabled observer must not emit Size"
+    );
+
+    scene.set_observes_size(observed, true);
+    scene.layout(640.0, 360.0, 1.0);
+    assert_eq!(
+        scene.drain_events(),
+        vec![SceneEvent::Size {
+            node: observed,
+            width: 640,
+            height: 310,
+        }]
+    );
+}

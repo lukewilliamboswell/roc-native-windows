@@ -6,9 +6,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, RoundedRect, Shape, Vec2};
+use parley::setting::Tag;
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight, Layout, LayoutContext,
-    StyleProperty,
+    Alignment, AlignmentOptions, FontContext, FontFamily, FontFeature, FontFeatures, FontStyle,
+    FontWeight, Layout, LayoutContext, LineHeight, StyleProperty,
 };
 use peniko::Color;
 use taffy::prelude::{AvailableSpace, Size, TaffyTree};
@@ -90,6 +91,10 @@ pub struct SceneNode {
     reported_mismatch: Vec<u16>,
     /// Committed and live viewport of a `prim-canvas`.
     pub(crate) viewport: Option<Box<ViewportState>>,
+    /// Whether this node emits `SceneEvent::Size` when its laid-out DIP size changes.
+    pub observes_size: bool,
+    /// Last `(width, height)` in rounded DIPs emitted via `SceneEvent::Size`.
+    last_reported_size: Option<(u32, u32)>,
 }
 
 impl SceneNode {
@@ -128,6 +133,8 @@ impl SceneNode {
             layer_resolved: None,
             reported_mismatch: Vec::new(),
             viewport: (kind == NodeKind::Canvas).then(Box::default),
+            observes_size: false,
+            last_reported_size: None,
         }
     }
 
@@ -697,6 +704,24 @@ impl Scene {
         self.reconcile_input_state();
         self.layout_dirty = true;
         self.damage.mark_full();
+    }
+
+    /// Enable or disable `SceneEvent::Size` reporting for `id`.
+    ///
+    /// Transitioning from `false` to `true` clears the cached size and marks
+    /// layout dirty so the next `layout` pass reports the node's initial size.
+    pub fn set_observes_size(&mut self, id: NodeId, observes: bool) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if node.observes_size == observes {
+            return;
+        }
+        node.observes_size = observes;
+        if observes {
+            node.last_reported_size = None;
+            self.layout_dirty = true;
+        }
     }
 
     /// Remove a node (and detach it from its parent/children).
@@ -1367,6 +1392,38 @@ impl Scene {
                     layout_changed = true;
                 }
             }
+            "text-line-height" => {
+                let line_height = parse_f32(value).filter(|&v| v > 0.0);
+                let changed = match (node.text_props.line_height, line_height) {
+                    (Some(a), Some(b)) => (a - b).abs() > f32::EPSILON,
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
+                    node.text_props.line_height = line_height;
+                    node.cached_text_layout = None;
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "text-italic" => {
+                let italic = value.trim() == "true";
+                if node.text_props.italic != italic {
+                    node.text_props.italic = italic;
+                    node.cached_text_layout = None;
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
+            "text-tabular" => {
+                let tabular = value.trim() == "true";
+                if node.text_props.tabular != tabular {
+                    node.text_props.tabular = tabular;
+                    node.cached_text_layout = None;
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
 
             // --- Shape attrs ---
             "shape-kind" => {
@@ -1752,6 +1809,42 @@ impl Scene {
         self.apply_taffy_layout(&taffy, &id_map, root_id, 0.0, 0.0, Affine::IDENTITY);
         self.refresh_text_caches(root_id);
         self.flush_pending_scroll_events();
+        self.emit_size_events(&taffy, &id_map);
+    }
+
+    fn emit_size_events(
+        &mut self,
+        taffy: &TaffyTree<Option<NodeId>>,
+        id_map: &HashMap<NodeId, taffy::NodeId>,
+    ) {
+        let mut observed: Vec<(NodeId, u32, u32)> = Vec::new();
+        for (&id, &tid) in id_map {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if !node.observes_size {
+                continue;
+            }
+            let Ok(l) = taffy.layout(tid) else {
+                continue;
+            };
+            let w = l.size.width.round().max(0.0) as u32;
+            let h = l.size.height.round().max(0.0) as u32;
+            if node.last_reported_size != Some((w, h)) {
+                observed.push((id, w, h));
+            }
+        }
+        observed.sort_by_key(|(id, _, _)| *id);
+        for (id, width, height) in observed {
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.last_reported_size = Some((width, height));
+            }
+            self.events.push(SceneEvent::Size {
+                node: id,
+                width,
+                height,
+            });
+        }
     }
 
     fn build_taffy_subtree(
@@ -4284,7 +4377,11 @@ fn measure_text_node(
     if !has_fonts && !node.text_content.is_empty() && (w <= 0.0 || h <= 0.0) {
         let chars = node.text_content.chars().count() as f32;
         let est_w = (chars * node.text_props.font_size * 0.55).ceil();
-        let line_h = (node.text_props.font_size * 1.3).ceil();
+        let line_h = node
+            .text_props
+            .line_height
+            .unwrap_or(node.text_props.font_size * 1.3)
+            .ceil();
         match max_advance {
             Some(max_w) if max_w > 0.0 && est_w > max_w => {
                 let lines = (est_w / max_w).ceil().max(1.0);
@@ -4298,11 +4395,14 @@ fn measure_text_node(
         }
     }
 
+    let min_h = node
+        .text_props
+        .line_height
+        .unwrap_or(node.text_props.font_size);
+
     Size {
         width: known_dims.width.unwrap_or(w),
-        height: known_dims
-            .height
-            .unwrap_or(h.max(node.text_props.font_size)),
+        height: known_dims.height.unwrap_or(h.max(min_h)),
     }
 }
 
@@ -4328,6 +4428,8 @@ fn measure_text_edit_node(
     }
 }
 
+const TABULAR_NUMS_FEATURES: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnum"), 1)];
+
 pub(crate) fn build_parley_text_layout(
     font_cx: &mut FontContext,
     layout_cx: &mut LayoutContext<ColorBrush>,
@@ -4344,6 +4446,17 @@ pub(crate) fn build_parley_text_layout(
     builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
         props.font_weight,
     ))));
+    if let Some(lh) = props.line_height {
+        builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(lh)));
+    }
+    if props.italic {
+        builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
+    }
+    if props.tabular {
+        builder.push_default(StyleProperty::FontFeatures(FontFeatures::from(
+            &TABULAR_NUMS_FEATURES,
+        )));
+    }
     builder.push_default(StyleProperty::Brush(ColorBrush(color)));
     let mut layout = builder.build(text);
     let alignment = match props.align {

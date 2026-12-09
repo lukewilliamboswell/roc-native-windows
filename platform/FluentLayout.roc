@@ -311,16 +311,17 @@ FluentLayout := [].{
 		)
 	}
 
-	## A Fluent 2 scroll view (`scroll-view.md`): a `prim-scroll` viewport inside
-	## a sizing `prim-box` that carries the overlay scroll bar colors, geometry
-	## and timings as `sv-*` attributes with `spec-kind="scroll-view"`.
+	## A Fluent 2 scroll view (`scroll-view.md`): a `prim-scroll` viewport
+	## carrying the overlay scroll bar colors, geometry and timings as `sv-*`
+	## attributes with `spec-kind="scroll-view"`.
 	scroll_view : ScrollViewProps, Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
-	scroll_view = |props, content, tokens| Primitive.box(
+	scroll_view = |props, content, tokens| Primitive.scroll(
 		{
+			axis: FluentLayout.scroll_axis(props.axis),
 			layout: Engine.const(FluentLayout.scroll_view_layout(props)),
 			extra_attrs: scroll_view_static_attrs({}).concat(scroll_bar_attrs(tokens.map(FluentLayout.scroll_bar_tokens))),
 		},
-		[scroll_viewport(props, content)],
+		[content],
 	)
 
 	## Self-hosted scroll view for legacy layouts. Keeps `content : Elem(ctx)`
@@ -338,12 +339,13 @@ FluentLayout := [].{
 				[],
 			),
 		)
-		Primitive.box(
+		Primitive.scroll(
 			{
+				axis: FluentLayout.scroll_axis(props.axis),
 				layout: Engine.const(FluentLayout.scroll_view_layout(props)),
 				extra_attrs: scroll_view_static_attrs({}).concat(scroll_bar_attrs(Engine.const(FluentLayout.scroll_bar_tokens(FluentTokens.default_light)))),
 			},
-			[theme_carrier, scroll_viewport(props, content)],
+			[theme_carrier, content],
 		)
 	}
 
@@ -527,13 +529,15 @@ FluentLayout := [].{
 		}
 	}
 
-	## Map scroll view sizing onto its outer `prim-box`. The minimum size defaults
-	## to zero so a filling viewport can shrink below its content and scroll.
+	## Map scroll view sizing and padding onto its `prim-scroll` viewport. The
+	## minimum size defaults to zero so a filling viewport can shrink below its
+	## content and scroll.
 	scroll_view_layout : ScrollViewProps -> Primitive.Layout
 	scroll_view_layout = |props| {
 		base = Primitive.Layout.{
 			dir: Column,
 			align: Stretch,
+			pad: FluentLayout.padding_dips(props.padding),
 			min_w: Px(0.0),
 			min_h: Px(props.min_height.to_f32()),
 			max_h: optional_px(props.max_height),
@@ -816,16 +820,18 @@ FluentLayout := [].{
 		}
 
 	## Resolve the `prim-text` paint of a label. A packaged face supplies the family;
-	## Bold faces render at weight 700.
+	## Bold faces render at weight 700, and Italic / BoldItalic faces render italic.
 	text_paint : TextProps, FluentTokens.Tokens -> Primitive.TextPaint
 	text_paint = |props, tokens| {
 		ramp = FluentLayout.text_style_ramp(props.style, tokens.typography)
-		(family, weight) = match props.font {
-			SystemFont => (ramp.font_family, ramp.font_weight)
+		(family, weight, italic) = match props.font {
+			SystemFont => (ramp.font_family, ramp.font_weight, Bool.False)
 			PackagedFont(font) =>
 				match font.face {
-					Bold | BoldItalic => (font.family, 700)
-					Regular | Italic => (font.family, ramp.font_weight)
+					Regular => (font.family, ramp.font_weight, Bool.False)
+					Bold => (font.family, 700, Bool.False)
+					Italic => (font.family, ramp.font_weight, Bool.True)
+					BoldItalic => (font.family, 700, Bool.True)
 				}
 		}
 		Primitive.TextPaint.{
@@ -838,6 +844,8 @@ FluentLayout := [].{
 				Wrap => Wrap
 				EllipsizeEnd => Ellipsis
 			},
+			line_height: ramp.line_height,
+			italic,
 		}
 	}
 
@@ -912,24 +920,6 @@ scroll_bar_attrs = |bar| [
 	Engine.attr_s("sv-hc", bar.map(|b| bool_word(b.high_contrast))),
 	Engine.attr_s("sv-reduced-motion", bar.map(|b| bool_word(b.reduced_motion))),
 ]
-
-scroll_viewport : FluentLayout.ScrollViewProps, Elem(ctx) -> Elem(ctx)
-scroll_viewport = |props, content| Primitive.scroll(
-	{
-		axis: FluentLayout.scroll_axis(props.axis),
-		layout: Engine.const(
-			Primitive.Layout.{
-				dir: Column,
-				align: Stretch,
-				grow: 1.0,
-				min_w: Px(0.0),
-				min_h: Px(0.0),
-				pad: FluentLayout.padding_dips(props.padding),
-			},
-		),
-	},
-	[content],
-)
 
 split_container_layout : FluentLayout.SplitOrientation, FluentLayout.SizeSpec -> Primitive.Layout
 split_container_layout = |orientation, height| {
@@ -1280,19 +1270,23 @@ expect {
 		and hc == ["#FFFFFFFF", "#FFFFFFFF", "#FFFFFFFF", "#FFFFFFFF", "#FFFFFFFF", "#FFFFFFFF"]
 }
 
-## Label paint maps overflow, alignment, tone and packaged faces; status labels are polite or quiet live regions.
+## Label paint maps overflow, alignment, tone, line height and packaged faces; status labels are polite or quiet live regions.
 expect {
 	light = FluentTokens.default_light
 	plain = FluentLayout.text_paint({}, light)
 	caption = FluentLayout.text_paint({ style: Caption, tone: SecondaryText, overflow: EllipsizeEnd, align: End }, light)
 	packaged = FluentLayout.text_paint({ style: Title, font: PackagedFont({ asset: "fonts/Inter-Bold.ttf", family: "Inter", face: Bold }) }, light)
 	regular = FluentLayout.text_paint({ style: Subtitle, font: PackagedFont({ asset: "fonts/Inter.ttf", family: "Inter" }) }, light)
+	italic = FluentLayout.text_paint({ style: Body, font: PackagedFont({ asset: "fonts/Inter-Italic.ttf", family: "Inter", face: Italic }) }, light)
+	bold_italic = FluentLayout.text_paint({ style: Title, font: PackagedFont({ asset: "fonts/Inter-BoldItalic.ttf", family: "Inter", face: BoldItalic }) }, light)
 	polite = FluentLayout.status_a11y(Polite)
 	quiet = FluentLayout.status_a11y(Quiet)
-	plain == Primitive.TextPaint.{ font_family: "Segoe UI Variable Text", font_size: 14.0, font_weight: 400, color: light.text_primary, align: Start, wrap: Wrap }
-		and caption == Primitive.TextPaint.{ font_family: "Segoe UI Variable Small", font_size: 12.0, font_weight: 400, color: light.text_secondary, align: End, wrap: Ellipsis }
-		and (packaged.font_family, packaged.font_size, packaged.font_weight) == ("Inter", 28.0, 700)
-		and (regular.font_family, regular.font_weight) == ("Inter", 600)
+	plain == Primitive.TextPaint.{ font_family: "Segoe UI Variable Text", font_size: 14.0, font_weight: 400, color: light.text_primary, align: Start, wrap: Wrap, line_height: 20.0 }
+		and caption == Primitive.TextPaint.{ font_family: "Segoe UI Variable Small", font_size: 12.0, font_weight: 400, color: light.text_secondary, align: End, wrap: Ellipsis, line_height: 16.0 }
+		and (packaged.font_family, packaged.font_size, packaged.font_weight, packaged.line_height, packaged.italic) == ("Inter", 28.0, 700, 36.0, Bool.False)
+		and (regular.font_family, regular.font_weight, regular.line_height, regular.italic) == ("Inter", 600, 28.0, Bool.False)
+		and (italic.font_family, italic.font_weight, italic.line_height, italic.italic) == ("Inter", 400, 20.0, Bool.True)
+		and (bold_italic.font_family, bold_italic.font_weight, bold_italic.line_height, bold_italic.italic) == ("Inter", 700, 36.0, Bool.True)
 		and polite.role == Role(Status)
 		and polite.live == Polite
 		and quiet.role == Role(Status)
