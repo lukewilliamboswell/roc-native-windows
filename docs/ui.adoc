@@ -151,10 +151,11 @@ re-layout on every state transition.
 | `Ui.spacer` | Flexible space | Expands to absorb leftover main-axis space inside a stack without painting a visual element
 | `Ui.flex` | Weighted flex wrapper | Positive integer weight and child element for proportional space distribution inside a stack
 | `Ui.divider` | Hairline separator | `orientation` (`Horizontal`, `Vertical`)
-| `Ui.scroll_view` | Independent scroll container | Child content and optional `axis` (`Vertical`, `Horizontal`, `Both`), `width`, `height`, and `padding`
+| `Ui.scroll_view` | Independent scroll container | Child content and optional `axis` (`Vertical`, `Horizontal`, `Both`), `width`, `height`, `min_height`, `max_height`, and `padding`
 | `Ui.wrap` | Flow-wrapping layout | Children and optional `spacing_x`, `spacing_y`, and `padding`
 | `Ui.grid` | Responsive column grid | Children and optional `columns` (`FixedColumns`, `AutoFill`), `column_gap`, `row_gap`, and `padding`
 | `Ui.split_pane` | Resizable split container | Primary and secondary panes with `orientation`, `initial_primary`, `min_primary`, `min_secondary`, and `height`
+| `Ui.controlled_split_pane` | Controlled, collapsible split container | Primary and secondary panes with `value` (`Ui.SplitValue`), `on_change`, optional `collapsed` (`Expanded`, `FirstCollapsed`, `SecondCollapsed`), `orientation`, `min_primary`, `min_secondary`, `enabled`, `label`, and `height`
 | `Ui.panel` | Padded grouping surface | Content and optional `surface` (`Inset`, `Elevated`, `AccentTint`, `Transparent`), `border` (`NoBorder`, `Subtle`, `Outline`), `radius`, `padding`, `width`, `min_width`, `max_width`, `height`, and `min_height`
 | `Ui.text`, `Ui.text_with` | Label | Text signal and optional `style` (`Body`, `BodyStrong`, `Caption`, `Heading`, `Subtitle`, `Title`, `Display`, `Monospace`), `tone`, `align`, `overflow`, `width`, `numerals` (`Proportional`, `Tabular`), and `font`
 | `Ui.icon` | Vector icon glyph | `glyph` (Segoe Fluent Icons / MDL2), optional `size`, `tone`, and `description`
@@ -163,18 +164,20 @@ re-layout on every state transition.
 | `Ui.link` | Accessible hyperlink | Label signal, `on_press`, optional `enabled` and `tooltip`
 | `Ui.expander` | Collapsible settings card | `title`, optional `subtitle`, `expanded`, `on_toggle`, `enabled`, and collapsible body element
 | `Ui.button` | Push button | Title, `on_press`, optional `enabled`, `enter_action`, `icon` (`IconAsset` or `IconGlyph`), `emphasis` (`Standard`, `Accent`, `Subtle`, `Critical`), and `tooltip`
-| `Ui.menu_button` | Dropdown action button | Title, optional `enabled`, `emphasis`, `tooltip`, and a list of `MenuItem` actions/separators
-| `Ui.context_menu` | Context popup menu wrapper | List of `MenuItem` actions/separators and target child content
+| `Ui.menu_button` | Dropdown action button | Title, optional `enabled`, `emphasis`, `tooltip`, and a list of `MenuItem` (`MenuAction`, `MenuToggle`, `MenuSubmenu`, `MenuSeparator`, with optional item `icon`)
+| `Ui.context_menu` | Context popup menu wrapper | List of `MenuItem` (`MenuAction`, `MenuToggle`, `MenuSubmenu`, `MenuSeparator`) and target child content
+| `Ui.flyout` | Anchored popup flyout | `trigger`, `content`, `open`, `on_open_change`, optional `label` and `placement` (`OverlayPlacement`)
+| `Ui.tooltip` | Standalone Fluent tooltip | `text`, optional `visibility` (`Automatic` or `Controlled`), `placement`, `show_delay_ms`, `reshow_delay_ms`, and any child element
 | `Ui.toolbar` | Command toolbar | Group label, ordered commands (with optional `icon` and `tooltip`) and separators
-| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder`, `enabled`, `input_mode` (`PlainText`, `Password`), `feedback`, `tooltip`, and `width` (`SizeSpec`: `Natural`, `Fixed(U32)`, `Fill`)
+| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder`, `enabled`, `read_only`, `input_mode` (`PlainText`, `Password`), `feedback`, `tooltip`, `width` (`SizeSpec`), `reference`, `on_blur`, `on_focus`, `on_focus_change`, and `on_submit`
 | `Ui.search_box` | Search input with clear action | Query signal, `label`, `on_input`, optional `placeholder`, `on_submit`, and `enabled`
 | `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `height`, `enabled`, `mode`, `feedback`, and `reference`
 | `Ui.checkbox` | Check box | Title, `checked`, `on_change`, optional `enabled`
 | `Ui.toggle_switch` | On/off switch (a check box to assistive technology) | Title, `checked`, `on_change`, optional `enabled`
-| `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, `width` (`SizeSpec`: `Natural`, `Fixed(U32)`, `Fill`), and its options as children
+| `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, `width` (`SizeSpec`), `placeholder`, `feedback`, `tooltip`, `label_visibility`, and its options as children
 | `Ui.list_box` | Single-selection list | `label`, `selected`, `on_select`, optional `enabled`, `visible_rows` (default 6), `height`, and its options as children
-| `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`
-| `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`
+| `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`, `min`, `max`, `today`, `placeholder`, and `reference`
+| `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`, `minute_increment`, `use_24_hour`, `placeholder`, and `reference`
 | `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP) and `tone` (`SemanticTone`)
 | `Ui.radio_group` | Labeled radio buttons | `label`, `selected` key, `on_select`, optional `enabled`, and a fixed list of `Ui.radio` items
 | `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled`, `visible_rows` (default 8), `height`, and its nodes (`Ui.tree_node`, with an optional `icon`) as children
@@ -182,11 +185,11 @@ re-layout on every state transition.
 | `Ui.file_drop_target` | Explorer drop area | `label`, `on_files`, optional `style` (`DropZone`, `Borderless`), `label_visibility`, `radius`, and content
 | `Ui.file_button` | System file picker | Title, `on_files`, and optional `selection`, `filters`, `enabled`, `icon`, `emphasis`, and `tooltip`
 | `Ui.folder_button` | System folder picker | Title, `on_folder`, and optional `enabled`, `icon`, `emphasis`, and `tooltip`
-| `Ui.list_view` | Single-selection report | `label`, `columns` (`Auto`, `Fixed`, `Fill`, `Weighted`, `align`, `numerals`), rows, `selected`, handlers, optional `sort`, `density`, `height`, and `label_visibility`
-| `Ui.data_grid` | Editable report grid | `label`, `columns`, table rows, optional `sort`, `density`, `height`, `on_paste`, and `label_visibility`
+| `Ui.list_view` | Single-selection report | `label`, `columns` (`Auto`, `Fixed`, `Fill`, `Weighted`, `align`, `numerals`), rows and optional `Ui.list_group` section headers, `selected`, handlers, optional `sort`, `density`, `height`, and `label_visibility`
+| `Ui.data_grid` | Editable report grid | `label`, `columns` (`align`, `numerals`), table rows, optional `sort`, `on_column_press`, `density`, `height`, `on_paste`, and `label_visibility`
 | `Ui.asset_image` | Packaged image | Asset path, `description`, `width`, `height` and optional `fit`
 | `Ui.image` | Raster image | Raster source signal, `description`, `width`, `height` and optional `fit`
-| `Ui.canvas` | Retained vector canvas | World rectangle, `fit`, `y_axis`, optional `interaction` / `cache`, and `Ui.CanvasLayer` mark layers (`Rects`, `Lines`, `Shapes`, `Symbols`, `Labels`)
+| `Ui.canvas` | Retained vector canvas | World rectangle, `fit`, `y_axis`, optional `on_size`, `interaction` (pan/zoom, `on_mark`, pointer/hover events) / `cache`, and `Ui.CanvasLayer` mark layers (`Rects`, `Lines`, `Shapes`, `Symbols`, `Labels`)
 | `Ui.shader_view` | Shader-drawn surface | Packaged pixel shader, `description`, size, optional textures and parameter signals
 | `Ui.slider` | Horizontal trackbar | Integer value signal, accessible `label`, `on_change`, optional range, step and focus reference
 | `Ui.range_slider` | Dual-handle range trackbar | `Ui.RangeValue` (`{ low, high }`) signal, `on_change`, optional `label`, `range`, `step`, histogram `bins` preview signal, `enabled`, and `reference`
@@ -284,6 +287,42 @@ and restores focus to *Choose date*.
 Both civil types expose `parts()` and `to_iso()`. A date and clock
 reading describe calendar fields. To resolve them to an instant,
 supply an application policy for timezones, offsets and ambiguous times.
+On `Ui.date_field`, pass optional `min` and `max` (`Signal(ctx, Ui.DateLimit)`:
+`NoLimit` or `Limit(date)`) to bound selectable dates, `today`
+(`Signal(ctx, Ui.DateSelection)`) to highlight the current day in the calendar,
+`placeholder` (default `"YYYY-MM-DD"`), and `reference` for focus commands.
+On `Ui.time_field`, pass optional `minute_increment` (default `1`; `0` steps by
+60 minutes), `use_24_hour` (default `Bool.True`; `Bool.False` formats and picks
+on the 12-hour AM/PM dial), `placeholder` (default `"HH:MM"`), and `reference`.
+
+[#overlays-and-split]
+=== Flyouts, tooltips, menus, and controlled split panes
+
+`Ui.flyout({ trigger, content, open, on_open_change, label, placement })`
+anchors a light-dismissing Fluent 2 popup surface to `trigger`. Clicking outside
+or pressing Escape calls `on_open_change` with `Bool.False`. `placement`
+(`Ui.OverlayPlacement`) accepts `Top` (default), `BottomStart`, `Bottom`,
+`RightStart`, `Auto`, `Cursor`, or `Center`.
+
+`Ui.tooltip({ text, visibility, placement, show_delay_ms, reshow_delay_ms }, owner)`
+attaches a standalone Fluent 2 tooltip to any `Elem(ctx)`—such as a KPI badge,
+icon, truncated cell, or chart legend. `visibility` defaults to `Automatic`
+(hover/focus with configurable delays) or can be `Controlled(Signal(ctx, Bool))`.
+
+`Ui.menu_button` and `Ui.context_menu` accept `Ui.MenuItem(ctx)` values:
+`MenuAction` (a command with optional `shortcut` and `icon : Ui.CommandIcon`),
+`MenuToggle` (a checkable item with `checked` and `on_toggle`), `MenuSubmenu`
+(a cascading submenu with nested `items` and optional `icon`), and
+`MenuSeparator`.
+
+`Ui.controlled_split_pane(props, primary, secondary)` exposes controlled split
+state (`value : Signal(ctx, Ui.SplitValue)`, initialized via
+`Ui.split_value(Ratio(0.3))` or `Ui.split_value(Primary(260))`, and
+`on_change : HandlerOf(ctx, Ui.SplitValue)`) and collapsible panes via
+`collapsed : Signal(ctx, Ui.SplitCollapse)` (`Expanded`, `FirstCollapsed`, or
+`SecondCollapsed`), alongside `enabled`, `label`, `orientation`, `min_primary`,
+`min_secondary`, and `height`. Keep using `Ui.split_pane` when uncontrolled
+host-managed splitting is all you need.
 
 [#tree-view]
 === Tree views
@@ -475,7 +514,9 @@ vertical space in a stack or split pane. `Ui.tree_view`, `Ui.list_box`, and
 `Ui.data_grid` accept the same `ControlHeight` prop.
 
 Build rows with `Ui.list_row({ key }, cells)` and
-`Ui.list_cell(value, { column, tone, presentation })`. Give each row a
+`Ui.list_cell(value, { column, tone, presentation })`, and insert non-selectable
+section headers anywhere in the row stream with
+`Ui.list_group(label, { key })`. Give each row a
 stable, unique, nonempty key and one cell per column. The column key
 determines where the cell appears. Optional `tone` (`Primary`, `Secondary`,
 `Accent`, `Positive`, `Warning`, `Critical`) and `presentation` (`Plain`,
@@ -562,8 +603,9 @@ before the reset is applied.
 == Editable data grids
 
 Use `Ui.data_grid({ label, columns }, rows)` with `Engine.table_view` or
-`Ui.rows_by` over a typed table. Column widths, the visible-row budget and
-the `sort` arrow follow report lists.
+`Ui.rows_by` over a typed table. Column widths, alignment, `Tabular` numerals,
+the visible-row budget, `sort` arrows, and `on_column_press: Handle(handler)`
+header sorting follow report lists.
 A grid can mount up to 1024 rows and 64 columns. Use the table view's window
 to page larger datasets.
 
@@ -877,9 +919,13 @@ takes a `Linear` or `Radial` gradient instead of a fill colour.
 colours and sequential and diverging ramps, each at least 3:1 against the
 window and card surfaces.
 
-A canvas is `ReadOnly` by default. Use
-`interaction: Interactive({ pan, zoom, wheel, on_viewport, on_mark, ... })`
-to let the user explore it. The host moves a live preview of the viewport
+A canvas is `ReadOnly` by default. Supply `on_size: Handle(handler)` on
+`Ui.CanvasProps` to observe the canvas's content box size (`Ui.CanvasSize`:
+`{ width : U32, height : U32 }` in DIPs) on both read-only and interactive
+canvases. Use
+`interaction: Interactive({ pan, zoom, wheel, on_viewport, on_mark, on_pointer_move, on_pointer_down, on_pointer_up, on_hover_change, ... })`
+to let the user explore it or track canvas-level pointer coordinates
+(`Ui.PointerEvent`) and hover state. The host moves a live preview of the viewport
 on every frame of a drag, wheel, `Ctrl`+wheel, touch pinch or
 precision-touchpad gesture, and then reports it to `on_viewport` as
 `Begin`, `Update`, `End` or `Cancel`. Commit the reported viewport to the

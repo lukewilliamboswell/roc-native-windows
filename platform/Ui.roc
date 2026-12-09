@@ -11,6 +11,7 @@ import FluentPickers
 import FluentTokens
 import Geometry
 import IconInternal
+import Layout
 import Primitive
 import ServiceWire
 import SystemFacts
@@ -308,11 +309,14 @@ Ui := [].{
 	ScrollAxis : [Vertical, Horizontal, Both]
 
 	## Independent scroll container properties in device-independent pixels.
+	## A zero `max_height` means unbounded.
 	ScrollViewProps := {
 		axis : ScrollAxis ?? Vertical,
 		height : SizeSpec ?? Fill,
 		width : SizeSpec ?? Fill,
 		padding : Padding ?? 0,
+		min_height : U32 ?? 0,
+		max_height : U32 ?? 0,
 	}
 
 	## Mount content inside an independently scrollable viewport container.
@@ -323,6 +327,8 @@ Ui := [].{
 			height: props.height,
 			width: props.width,
 			padding: fluent_padding(props.padding),
+			min_height: props.min_height,
+			max_height: props.max_height,
 		},
 		content,
 	)
@@ -388,6 +394,55 @@ Ui := [].{
 			initial_primary: props.initial_primary,
 			min_primary: props.min_primary,
 			min_secondary: props.min_secondary,
+			height: props.height,
+		},
+		primary,
+		secondary,
+	)
+
+	## The split container's main-axis length in DIPs, once the host reports it.
+	SplitExtent : FluentLayout.SplitExtent
+
+	## Controlled split position for `Ui.controlled_split_pane`. Build an initial
+	## value with `Ui.split_value(Ratio(0.3))` or `Ui.split_value(Primary(260))`.
+	SplitValue : FluentLayout.SplitValue
+
+	## Initial split position: a proportion (`0..=1`) or a fixed primary pane size in DIPs.
+	SplitInitial : FluentLayout.SplitInitial
+
+	## Which pane, if any, is collapsed in a `Ui.controlled_split_pane`.
+	SplitCollapse : FluentLayout.SplitCollapse
+
+	## Build an initial controlled split position. Ratios are clamped to `0..=1`.
+	split_value : SplitInitial -> SplitValue
+	split_value = FluentLayout.split_value
+
+	## Controlled, collapsible two-pane split container properties.
+	ControlledSplitPaneProps(ctx) := {
+		value : Signal(ctx, SplitValue),
+		on_change : HandlerOf(ctx, SplitValue),
+		orientation : SplitOrientation ?? Horizontal,
+		min_primary : U32 ?? 140,
+		min_secondary : U32 ?? 180,
+		collapsed : Signal(ctx, SplitCollapse) ?? Engine.const(Expanded),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		label : Signal(ctx, Str) ?? Engine.const("Splitter"),
+		height : SizeSpec ?? Fill,
+	}
+
+	## Mount two resizable panes whose position (`SplitValue`) and collapse state
+	## (`Expanded`, `FirstCollapsed`, `SecondCollapsed`) are controlled by app signals.
+	controlled_split_pane : ControlledSplitPaneProps(ctx), Elem(ctx), Elem(ctx) -> Elem(ctx)
+	controlled_split_pane = |props, primary, secondary| FluentLayout.hosted_split_pane(
+		{
+			value: props.value,
+			on_change: props.on_change,
+			orientation: props.orientation,
+			min_first: props.min_primary,
+			min_second: props.min_secondary,
+			collapsed: props.collapsed,
+			enabled: props.enabled,
+			label: props.label,
 			height: props.height,
 		},
 		primary,
@@ -618,10 +673,16 @@ Ui := [].{
 		placeholder : Str ?? "",
 		label : Signal(ctx, Str),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		read_only : Bool ?? Bool.False,
 		input_mode : [PlainText, Password] ?? PlainText,
 		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 		width : SizeSpec ?? Fill,
+		reference : Str ?? "",
+		on_blur : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
+		on_focus : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
+		on_focus_change : [Ignore, Handle(HandlerOf(ctx, Bool))] ?? Ignore,
+		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 	}
 
 	## A single-line editable text field.
@@ -633,10 +694,16 @@ Ui := [].{
 			placeholder: props.placeholder,
 			label: props.label,
 			enabled: props.enabled,
+			read_only: props.read_only,
 			input_mode: props.input_mode,
 			feedback: props.feedback.map(fluent_feedback),
 			tooltip: props.tooltip,
 			width: props.width,
+			reference: props.reference,
+			on_blur: props.on_blur,
+			on_focus: props.on_focus,
+			on_focus_change: props.on_focus_change,
+			on_submit: props.on_submit,
 		},
 	)
 
@@ -758,10 +825,18 @@ Ui := [].{
 	## An optional Gregorian civil date.
 	DateSelection : [NoDate, Date(CivilDate)]
 
+	## An optional inclusive bound on selectable dates (`NoLimit` keeps the supported range end).
+	DateLimit : [NoLimit, Limit(CivilDate)]
+
 	DatePickerProps(ctx) := {
 		label : Signal(ctx, Str),
 		on_change : HandlerOf(ctx, DateSelection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		min : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
+		max : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
+		today : Signal(ctx, DateSelection) ?? Engine.const(NoDate),
+		placeholder : Str ?? "YYYY-MM-DD",
+		reference : Str ?? "",
 	}
 
 	## Enter an optional Gregorian date from 1753 through 9999 in ISO
@@ -775,6 +850,11 @@ Ui := [].{
 			label: props.label,
 			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_date_selection(next)),
 			enabled: props.enabled,
+			min: props.min.map(fluent_date_limit),
+			max: props.max.map(fluent_date_limit),
+			today: props.today.map(fluent_date_selection),
+			placeholder: props.placeholder,
+			reference: props.reference,
 		},
 	)
 
@@ -810,6 +890,10 @@ Ui := [].{
 		label : Signal(ctx, Str),
 		on_change : HandlerOf(ctx, TimeSelection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		minute_increment : U8 ?? 1,
+		use_24_hour : Bool ?? Bool.True,
+		placeholder : Str ?? "HH:MM",
+		reference : Str ?? "",
 	}
 
 	## Enter an optional local clock time in 24-hour HH:MM or 12-hour h:MM AM/PM
@@ -823,6 +907,10 @@ Ui := [].{
 			label: props.label,
 			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_time_selection(next)),
 			enabled: props.enabled,
+			minute_increment: props.minute_increment,
+			use_24_hour: props.use_24_hour,
+			placeholder: props.placeholder,
+			reference: props.reference,
 		},
 	)
 
@@ -1033,6 +1121,10 @@ Ui := [].{
 		on_select : HandlerOf(ctx, Selection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		width : SizeSpec ?? Fill,
+		placeholder : Str ?? "",
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		label_visibility : LabelVisibility ?? Visible,
 	}
 
 	## Select one of a short list of options with a Fluent 2 dropdown. The
@@ -1045,6 +1137,10 @@ Ui := [].{
 			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
 			enabled: props.enabled,
 			width: props.width,
+			placeholder: props.placeholder,
+			feedback: props.feedback.map(fluent_feedback),
+			tooltip: props.tooltip,
+			label_visibility: props.label_visibility,
 		},
 		choices,
 	)
@@ -1419,6 +1515,16 @@ Ui := [].{
 		rows,
 	)
 
+	ListGroupProps(ctx) := { key : Signal(ctx, Str) }
+
+	## A non-selectable section header row inside a `Ui.list_view`.
+	list_group : Signal(ctx, Str), ListGroupProps(ctx) -> Elem(ctx)
+	list_group = |label, props| Engine.element(
+		"ui-list-group",
+		[Engine.attr_s("list-key", props.key), Engine.attr_s("label", label)],
+		[],
+	)
+
 	ListRowProps(ctx) := { key : Signal(ctx, Str) }
 
 	## A report row whose key remains stable when its cells change.
@@ -1459,6 +1565,7 @@ Ui := [].{
 		height : ControlHeight ?? AutoRows,
 		density : RowDensity ?? Standard,
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
+		on_column_press : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPaste, GridPasteError)))] ?? Ignore,
 		label_visibility : LabelVisibility ?? Visible,
 	}
@@ -1474,14 +1581,19 @@ Ui := [].{
 			Ignore => base_attrs
 			Handle(handler) => base_attrs.append(Engine.on("grid-paste", handler.from_payload_by(Engine.const({}), |_, payload| grid_paste_from_payload(payload))))
 		}
+		sortable = match props.on_column_press {
+			Ignore => Bool.False
+			Handle(_) => Bool.True
+		}
 		FluentDataGrid.hosted_data_grid(
 			{
 				label: props.label,
-				columns: fresh_map(props.columns, fluent_grid_column),
+				columns: fresh_map(props.columns, |column| fluent_grid_column(column, sortable)),
 				enabled: props.enabled,
 				height: props.height,
 				visible_rows: props.visible_rows,
 				sort: props.sort,
+				on_sort: props.on_column_press,
 				extra_attrs,
 			},
 			rows,
@@ -1904,6 +2016,15 @@ Ui := [].{
 	data_viz_hue : DataVizTokens, U64 -> Rgba
 	data_viz_hue = FluentTokens.categorical
 
+	## Observed content box size of a canvas (`{ width : U32, height : U32 }` in DIPs).
+	CanvasSize : Layout.Size
+
+	## Decoded pointer event on a canvas (`x_frac`, `y_frac`, `x_dip`, `y_dip`, `button`).
+	PointerEvent : Primitive.PointerEvent
+
+	## Why a canvas pointer event payload could not be read.
+	PointerDecodeError : Primitive.PointerDecodeError
+
 	## Whether a canvas takes gestures and keyboard focus.
 	CanvasInteraction(ctx) : [ReadOnly, Interactive(CanvasInteractionProps(ctx))]
 
@@ -1921,6 +2042,18 @@ Ui := [].{
 
 		## Receives enter, leave, press, click, context and focus events on marks.
 		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
+
+		## Receives canvas-level pointer move events in normalized (`0..1`) and DIP coordinates.
+		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
+
+		## Receives canvas-level pointer press events.
+		on_pointer_down : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
+
+		## Receives canvas-level pointer release events.
+		on_pointer_up : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
+
+		## Receives `True` when the pointer enters the canvas and `False` when it leaves.
+		on_hover_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 	}
 
 	## A world-space drawing surface. `world` is the rectangle visible at
@@ -1939,6 +2072,7 @@ Ui := [].{
 		cache : CanvasCache ?? AutoCache,
 		a11y_threshold : U32 ?? 500,
 		test_id : Str ?? "",
+		on_size : [NoHandler, Handle(HandlerOf(ctx, CanvasSize))] ?? NoHandler,
 	}
 
 	## Draw layers of marks in world space. All world-space layers paint
@@ -1954,7 +2088,12 @@ Ui := [].{
 			Interactive(_) => GraphicsDocument
 		}
 		a11y = canvas_a11y(props.description, role)
-		extra_attrs = if (props.test_id == "") [] else [Engine.test_id(props.test_id)]
+		test_id_attrs = if (props.test_id == "") [] else [Engine.test_id(props.test_id)]
+		size_attrs = match props.on_size {
+			NoHandler => []
+			Handle(handler) => [Engine.on_size(handler)]
+		}
+		extra_attrs = test_id_attrs.concat(size_attrs)
 		mounted = specs.map(Primitive.mount_layer)
 		match props.interaction {
 			ReadOnly =>
@@ -1984,7 +2123,13 @@ Ui := [].{
 						a11y_threshold: props.a11y_threshold,
 						layout,
 						a11y,
-						input: { focusable: Engine.const(Bool.True) },
+						input: {
+							focusable: Engine.const(Bool.True),
+							on_pointer_move: policy.on_pointer_move,
+							on_pointer_down: policy.on_pointer_down,
+							on_pointer_up: policy.on_pointer_up,
+							on_hover_change: policy.on_hover_change,
+						},
 						on_mark: policy.on_mark,
 						on_viewport: policy.on_viewport,
 						extra_attrs,
@@ -2070,13 +2215,98 @@ Ui := [].{
 		key : Str,
 		label : Signal(ctx, Str),
 		shortcut : Str ?? "",
+		icon : CommandIcon ?? NoIcon,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		checked : Signal(ctx, Bool) ?? Engine.const(Bool.False),
 		on_select : HandlerOf(ctx, {}),
 	}
 
-	## An action or horizontal separator inside a popup menu.
-	MenuItem(ctx) := [MenuAction(MenuActionProps(ctx)), MenuSeparator]
+	## One checkable toggle item inside a dropdown or context menu.
+	MenuToggleProps(ctx) := {
+		key : Str,
+		label : Signal(ctx, Str),
+		checked : Signal(ctx, Bool),
+		on_toggle : HandlerOf(ctx, Bool),
+		shortcut : Str ?? "",
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## One item that opens a cascading submenu inside a dropdown or context menu.
+	MenuSubmenuProps(ctx) := {
+		key : Str,
+		label : Signal(ctx, Str),
+		items : List(MenuItem(ctx)),
+		icon : CommandIcon ?? NoIcon,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## An action, checkable toggle, cascading submenu, or horizontal separator inside a popup menu.
+	MenuItem(ctx) := [
+		MenuAction(MenuActionProps(ctx)),
+		MenuToggle(MenuToggleProps(ctx)),
+		MenuSubmenu(MenuSubmenuProps(ctx)),
+		MenuSeparator,
+	]
+
+	## Where a `Ui.flyout` or `Ui.tooltip` is placed relative to its anchor.
+	OverlayPlacement : FluentOverlays.Placement
+
+	## Configuration for a light-dismissing Fluent 2 flyout anchored to a trigger element.
+	FlyoutProps(ctx) := {
+		trigger : Elem(ctx),
+		content : Elem(ctx),
+		open : Signal(ctx, Bool),
+		on_open_change : HandlerOf(ctx, Bool),
+		label : Signal(ctx, Str) ?? Engine.const(""),
+		placement : OverlayPlacement ?? Top,
+	}
+
+	## Mount a trigger element with a Fluent 2 flyout popup anchored to it.
+	## Outside clicks and Escape notify `on_open_change` with `Bool.False`.
+	flyout : FlyoutProps(ctx) -> Elem(ctx)
+	flyout = |props| {
+		on_dismiss = props.on_open_change.from_payload_by(Engine.const({}), |_, _| Bool.False)
+		surface = FluentOverlays.hosted_flyout(
+			{
+				open: props.open,
+				on_dismiss,
+				label: props.label,
+				placement: props.placement,
+			},
+			props.content,
+		)
+		Primitive.static_box(
+			{
+				extra_attrs: [Engine.attr("spec-kind", "flyout-anchor")],
+			},
+			[props.trigger, surface],
+		)
+	}
+
+	## Whether a standalone tooltip appears automatically on hover/focus or is controlled by a signal.
+	TooltipVisibility(ctx) : FluentOverlays.TooltipVisibility(ctx)
+
+	## Configuration for a standalone Fluent 2 tooltip attached to any element.
+	TooltipProps(ctx) := {
+		text : Signal(ctx, Str),
+		visibility : TooltipVisibility(ctx) ?? Automatic,
+		placement : OverlayPlacement ?? Top,
+		show_delay_ms : U32 ?? 800,
+		reshow_delay_ms : U32 ?? 600,
+	}
+
+	## Attach a Fluent 2 tooltip to any element (such as a KPI value, badge, icon, or legend).
+	tooltip : TooltipProps(ctx), Elem(ctx) -> Elem(ctx)
+	tooltip = |props, owner| FluentOverlays.hosted_tooltip(
+		{
+			text: props.text,
+			visibility: props.visibility,
+			placement: props.placement,
+			show_delay_ms: props.show_delay_ms,
+			reshow_delay_ms: props.reshow_delay_ms,
+		},
+		owner,
+	)
 
 	## Availability, emphasis and tooltip of a dropdown menu button.
 	MenuButtonProps(ctx) := {
@@ -2190,7 +2420,7 @@ Ui := [].{
 		body_section = Engine.when(
 			props.expanded,
 			|| Ui.panel({ surface: Inset, border: Subtle, padding: 16, width: Fill, radius: 4 }, body),
-			|| Engine.text_s(Engine.const("")),
+			|| Ui.empty(),
 		)
 		FluentLayout.hosted_vstack({ spacing: 0, padding: 0, align: Stretch }, [header, body_section])
 	}
@@ -2574,12 +2804,14 @@ fluent_list_column = |column| FluentCollections.Column.{
 	numerals: column.numerals,
 }
 
-fluent_grid_column : Ui.Column -> FluentDataGrid.GridColumn
-fluent_grid_column = |column| FluentDataGrid.GridColumn.{
+fluent_grid_column : Ui.Column, Bool -> FluentDataGrid.GridColumn
+fluent_grid_column = |column, sortable| FluentDataGrid.GridColumn.{
 	key: column.key,
 	heading: column.heading,
 	width: column.width,
 	align: column.align,
+	numerals: column.numerals,
+	sortable,
 }
 
 fluent_selection : Ui.Selection -> FluentControls.Selection
@@ -2768,6 +3000,16 @@ numerals_word = |numerals| match numerals {
 
 two_digits : U8 -> Str
 two_digits = |n| if (n < 10) "0${n.to_str()}" else n.to_str()
+
+fluent_date_limit : Ui.DateLimit -> FluentPickers.DateLimit
+fluent_date_limit = |limit| match limit {
+	NoLimit => NoLimit
+	Limit(date) =>
+		match FluentPickers.CivilDate.from_parts(date.parts()) {
+			Ok(converted) => Limit(converted)
+			Err(_) => NoLimit
+		}
+}
 
 fluent_date_selection : Ui.DateSelection -> FluentPickers.DateSelection
 fluent_date_selection = |selection| match selection {
@@ -3427,12 +3669,27 @@ expect {
 fluent_menu_item : Ui.MenuItem(ctx) -> FluentOverlays.MenuItem(ctx)
 fluent_menu_item = |item| match item {
 	MenuSeparator => MenuSeparator
-	MenuAction(props) => MenuToggle({
+	MenuAction(props) => MenuAction({
+		key: props.key,
+		label: props.label,
+		on_select: props.on_select,
+		shortcut: props.shortcut,
+		icon: props.icon,
+		enabled: props.enabled,
+	})
+	MenuToggle(props) => MenuToggle({
 		key: props.key,
 		label: props.label,
 		checked: props.checked,
-		on_toggle: props.on_select.from_payload_by(Engine.const({}), |_, _| {}),
+		on_toggle: props.on_toggle,
 		shortcut: props.shortcut,
+		enabled: props.enabled,
+	})
+	MenuSubmenu(props) => MenuSubmenu({
+		key: props.key,
+		label: props.label,
+		items: fresh_map(props.items, fluent_menu_item),
+		icon: props.icon,
 		enabled: props.enabled,
 	})
 }
@@ -3843,4 +4100,376 @@ expect {
 		and ui_wire_contains(tf_fixed, "240")
 		and ui_wire_contains(tf_fixed, "layout-shrink")
 		and !ui_wire_contains(tf_natural, "240")
+}
+
+## `Ui.data_grid` preserves column `numerals: Tabular` and wires `on_column_press` as sortable headers + `"sort"` listener.
+expect {
+	col : Ui.Column
+	col = { key: "total", heading: "Total", width: Fixed(100), align: End, numerals: Tabular }
+	mapped_fixed = fluent_grid_column(col, Bool.False)
+	mapped_sortable = fluent_grid_column(col, Bool.True)
+	sortable_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			Unsorted,
+			|local| Ui.data_grid(
+				{
+					label: Engine.const("Orders"),
+					columns: [
+						{ key: "sku", heading: "SKU", width: Fill },
+						col,
+					],
+					sort: local.signal(),
+					on_column_press: Handle(local.set_value(|_, key| Ascending(key))),
+				},
+				Ui.empty(),
+			),
+		),
+	)
+	fixed_bytes = ui_mount_wire_bytes(
+		|| Ui.data_grid(
+			{
+				label: Engine.const("Orders"),
+				columns: [col],
+			},
+			Ui.empty(),
+		),
+	)
+	mapped_fixed.numerals == Tabular
+		and !mapped_fixed.sortable
+		and mapped_sortable.numerals == Tabular
+		and mapped_sortable.sortable
+		and ui_wire_contains(sortable_bytes, "list-numerals")
+		and ui_wire_contains(sortable_bytes, "tabular")
+		and ui_wire_contains(sortable_bytes, "sortable")
+		and ui_wire_contains(sortable_bytes, "sort")
+		and ui_wire_contains(fixed_bytes, "fixed")
+		and ui_wire_contains(fixed_bytes, "tabular")
+}
+
+## `Ui.flyout` and `Ui.tooltip` wrap hosted Fluent 2 overlays cleanly with placement and visibility controls.
+expect {
+	flyout_open = ui_mount_wire_bytes(
+		|| Engine.state(
+			Bool.True,
+			|local| Ui.flyout({
+				trigger: Ui.button(Engine.const("Filter"), { on_press: local.set_value(|open, _| !open) }),
+				content: Ui.text(Engine.const("Flyout body")),
+				open: local.signal(),
+				on_open_change: local.set_value(|_, next| next),
+				label: Engine.const("Filter options"),
+				placement: BottomStart,
+			}),
+		),
+	)
+	flyout_closed = ui_mount_wire_bytes(
+		|| Engine.state(
+			Bool.False,
+			|local| Ui.flyout({
+				trigger: Ui.button(Engine.const("Filter"), { on_press: local.set_value(|open, _| !open) }),
+				content: Ui.text(Engine.const("Hidden flyout")),
+				open: local.signal(),
+				on_open_change: local.set_value(|_, next| next),
+			}),
+		),
+	)
+	tip_auto = ui_mount_wire_bytes(
+		|| Ui.tooltip(
+			{
+				text: Engine.const("Total revenue YTD"),
+				placement: Bottom,
+				show_delay_ms: 400,
+				reshow_delay_ms: 200,
+			},
+			Ui.badge(Engine.const("$1.2M"), { tone: Engine.const(Positive) }),
+		),
+	)
+	tip_controlled = ui_mount_wire_bytes(
+		|| Ui.tooltip(
+			{
+				text: Engine.const("Pinned hint"),
+				visibility: Controlled(Engine.const(Bool.True)),
+			},
+			Ui.icon({ glyph: Engine.const(Info) }),
+		),
+	)
+	ui_wire_contains(flyout_open, "flyout-anchor")
+		and ui_wire_contains(flyout_open, "overlay-kind")
+		and ui_wire_contains(flyout_open, "flyout")
+		and ui_wire_contains(flyout_open, "bottom-start")
+		and ui_wire_contains(flyout_open, "overlay-dismiss")
+		and ui_wire_contains(flyout_open, "Flyout body")
+		and !ui_wire_contains(flyout_closed, "Hidden flyout")
+		and ui_wire_contains(tip_auto, "tooltip-owner")
+		and ui_wire_contains(tip_auto, "Total revenue YTD")
+		and ui_wire_contains(tip_auto, "automatic")
+		and ui_wire_contains(tip_auto, "400")
+		and ui_wire_contains(tip_controlled, "controlled")
+		and ui_wire_contains(tip_controlled, "Pinned hint")
+}
+
+## `Ui.MenuItem` maps `MenuAction` to action (not toggle), supports item icons, and exposes `MenuToggle` and `MenuSubmenu`.
+expect {
+	action_only_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			{},
+			|local| {
+				on_unit = local.set_value(|_, _| {})
+				items : List(Ui.MenuItem(_))
+				items = [
+					MenuAction({
+						key: "save",
+						label: Engine.const("Save"),
+						shortcut: "Ctrl+S",
+						icon: IconGlyph(Save),
+						on_select: on_unit,
+					}),
+				]
+				FluentOverlays.hosted_menu_surface(
+					{ reference: "", open: Engine.const(Bool.True), on_dismiss: on_unit },
+					fresh_map(items, fluent_menu_item),
+				)
+			},
+		),
+	)
+	rich_menu_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			Bool.True,
+			|local| {
+				on_unit = local.set_value(|s, _| s)
+				on_toggle = local.set_value(|_, next| next)
+				items : List(Ui.MenuItem(_))
+				items = [
+					MenuToggle({
+						key: "grid",
+						label: Engine.const("Show grid"),
+						checked: local.signal(),
+						on_toggle,
+					}),
+					MenuSeparator,
+					MenuSubmenu({
+						key: "export",
+						label: Engine.const("Export"),
+						icon: IconGlyph(Download),
+						items: [
+							MenuAction({ key: "csv", label: Engine.const("CSV"), on_select: on_unit }),
+						],
+					}),
+				]
+				FluentOverlays.hosted_menu_surface(
+					{ reference: "", open: Engine.const(Bool.True), on_dismiss: on_unit },
+					fresh_map(items, fluent_menu_item),
+				)
+			},
+		),
+	)
+	ui_wire_contains(action_only_bytes, "Save")
+		and ui_wire_contains(action_only_bytes, "\u(E74E)")
+		and !ui_wire_contains(action_only_bytes, "a11y-checked")
+		and ui_wire_contains(rich_menu_bytes, "a11y-checked")
+		and ui_wire_contains(rich_menu_bytes, "a11y-expanded")
+		and ui_wire_contains(rich_menu_bytes, "Export")
+		and ui_wire_contains(rich_menu_bytes, "\u(E896)")
+}
+
+## `Ui.controlled_split_pane` exposes `SplitValue`, `on_change`, and `SplitCollapse`, and `Ui.list_group` emits `ui-list-group`.
+expect {
+	split_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			Ui.split_value(Ratio(0.3)),
+			|local| Ui.controlled_split_pane(
+				{
+					value: local.signal(),
+					on_change: local.set_value(|_, next| next),
+					orientation: Horizontal,
+					min_primary: 160,
+					min_secondary: 220,
+					collapsed: Engine.const(Expanded),
+					label: Engine.const("Workspace split"),
+				},
+				Ui.text(Engine.const("Left pane")),
+				Ui.text(Engine.const("Right pane")),
+			),
+		),
+	)
+	collapsed_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			Ui.split_value(Primary(240)),
+			|local| Ui.controlled_split_pane(
+				{
+					value: local.signal(),
+					on_change: local.set_value(|_, next| next),
+					collapsed: Engine.const(FirstCollapsed),
+				},
+				Ui.text(Engine.const("Hidden left")),
+				Ui.text(Engine.const("Visible right")),
+			),
+		),
+	)
+	list_group_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|local| Ui.list_view(
+				{
+					label: Engine.const("Quarters"),
+					columns: [{ key: "name", heading: "Name", width: Fill }],
+					selected: local.signal(),
+					on_select: local.set_value(|_, next| next),
+				},
+				[
+					Ui.list_group(Engine.const("Q1 2026"), { key: Engine.const("q1") }),
+					Ui.list_row({ key: Engine.const("r1") }, [Ui.list_cell(Engine.const("Jan"), { column: "name" })]),
+				],
+			),
+		),
+	)
+	ui_wire_contains(split_bytes, "split-pane")
+		and ui_wire_contains(split_bytes, "splitter")
+		and ui_wire_contains(split_bytes, "Workspace split")
+		and ui_wire_contains(split_bytes, "Left pane")
+		and ui_wire_contains(split_bytes, "Right pane")
+		and !ui_wire_contains(collapsed_bytes, "Hidden left")
+		and ui_wire_contains(collapsed_bytes, "Visible right")
+		and ui_wire_contains(list_group_bytes, "ui-list-group")
+		and ui_wire_contains(list_group_bytes, "q1")
+		and ui_wire_contains(list_group_bytes, "Q1 2026")
+}
+
+## Picker constraints, scroll view bounds, canvas size/pointer events, text_field/combo_box LOB props, and collapsed expander compose cleanly.
+expect {
+	min_date = match Ui.CivilDate.from_parts({ year: 2026, month: 1, day: 1 }) {
+		Ok(d) => Limit(d)
+		Err(_) => NoLimit
+	}
+	max_date = match Ui.CivilDate.from_parts({ year: 2026, month: 12, day: 31 }) {
+		Ok(d) => Limit(d)
+		Err(_) => NoLimit
+	}
+	today_date = match Ui.CivilDate.from_parts({ year: 2026, month: 6, day: 15 }) {
+		Ok(d) => Date(d)
+		Err(_) => NoDate
+	}
+	picker_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			{ date: NoDate, time: NoTime },
+			|local| Ui.vstack(
+				{},
+				[
+					Ui.date_field(
+						local.signal().map(|s| s.date),
+						{
+							label: Engine.const("Start date"),
+							on_change: local.set_value(|s, date| { ..s, date }),
+							min: Engine.const(min_date),
+							max: Engine.const(max_date),
+							today: Engine.const(today_date),
+							placeholder: "Select start",
+							reference: "start-date",
+						},
+					),
+					Ui.time_field(
+						local.signal().map(|s| s.time),
+						{
+							label: Engine.const("Start time"),
+							on_change: local.set_value(|s, time| { ..s, time }),
+							minute_increment: 15,
+							use_24_hour: Bool.False,
+							placeholder: "9:00 AM",
+							reference: "start-time",
+						},
+					),
+				],
+			),
+		),
+	)
+	scroll_bytes = ui_mount_wire_bytes(
+		|| Ui.scroll_view(
+			{ axis: Vertical, height: Natural, min_height: 120, max_height: 480 },
+			Ui.text(Engine.const("Scrollable")),
+		),
+	)
+	canvas_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			{ w: 0.U32, hovered: Bool.False },
+			|local| Ui.canvas(
+				{
+					description: Described({ label: Engine.const("Plot") }),
+					world: Engine.const(Ui.world_rect(0.0, 0.0, 10.0, 10.0)),
+					on_size: Handle(local.set_value(|s, sz| { ..s, w: sz.width })),
+					interaction: Interactive({
+						on_pointer_move: Handle(local.set_value(|s, _| s)),
+						on_pointer_down: Handle(local.set_value(|s, _| s)),
+						on_pointer_up: Handle(local.set_value(|s, _| s)),
+						on_hover_change: Handle(local.set_value(|s, hovered| { ..s, hovered })),
+					}),
+				},
+				[],
+			),
+		),
+	)
+	lob_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			{ text: "INV-100", selected: NoSelection },
+			|local| Ui.vstack(
+				{},
+				[
+					Ui.text_field(
+						local.signal().map(|s| s.text),
+						{
+							label: Engine.const("Invoice"),
+							on_input: local.set_value(|s, text| { ..s, text }),
+							read_only: Bool.True,
+							reference: "invoice-code",
+							on_blur: Handle(local.set_value(|s, _| s)),
+							on_focus: Handle(local.set_value(|s, _| s)),
+							on_focus_change: Handle(local.set_value(|s, _| s)),
+							on_submit: Handle(local.set_value(|s, _| s)),
+						},
+					),
+					Ui.combo_box(
+						{
+							label: Engine.const("Region"),
+							selected: local.signal().map(|s| s.selected),
+							on_select: local.set_value(|s, selected| { ..s, selected }),
+							placeholder: "Choose region",
+							feedback: Engine.const(Invalid("Region required")),
+							tooltip: Engine.const("Reporting region"),
+							label_visibility: AccessibleOnly,
+						},
+						Ui.options([{ key: "na", label: "North America" }]),
+					),
+					Ui.expander(
+						{
+							title: Engine.const("More"),
+							expanded: Engine.const(Bool.False),
+							on_toggle: local.set_value(|s, _| s),
+						},
+						Ui.text(Engine.const("Collapsed body")),
+					),
+				],
+			),
+		),
+	)
+	fluent_date_limit(NoLimit) == NoLimit
+		and fluent_date_limit(min_date) != NoLimit
+		and ui_wire_contains(picker_bytes, "Select start")
+		and ui_wire_contains(picker_bytes, "9:00 AM")
+		and ui_wire_contains(scroll_bytes, "layout-min-h")
+		and ui_wire_contains(scroll_bytes, "120")
+		and ui_wire_contains(scroll_bytes, "layout-max-h")
+		and ui_wire_contains(scroll_bytes, "480")
+		and ui_wire_contains(canvas_bytes, "size")
+		and ui_wire_contains(canvas_bytes, "pointer-move")
+		and ui_wire_contains(canvas_bytes, "pointer-down")
+		and ui_wire_contains(canvas_bytes, "pointer-up")
+		and ui_wire_contains(canvas_bytes, "hover-change")
+		and ui_wire_contains(lob_bytes, "edit-read-only")
+		and ui_wire_contains(lob_bytes, "a11y-read-only")
+		and ui_wire_contains(lob_bytes, "focus")
+		and ui_wire_contains(lob_bytes, "blur")
+		and ui_wire_contains(lob_bytes, "key-down")
+		and ui_wire_contains(lob_bytes, "Choose region")
+		and ui_wire_contains(lob_bytes, "Region required")
+		and ui_wire_contains(lob_bytes, "Reporting region")
+		and ui_wire_contains(lob_bytes, "accessible-only")
+		and !ui_wire_contains(lob_bytes, "Collapsed body")
 }

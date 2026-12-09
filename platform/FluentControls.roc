@@ -200,10 +200,16 @@ FluentControls := [].{
 		placeholder : Str ?? "",
 		label : Signal(ctx, Str),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		read_only : Bool ?? Bool.False,
 		input_mode : [PlainText, Password] ?? PlainText,
 		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 		width : SizeSpec ?? Fill,
+		reference : Str ?? "",
+		on_blur : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
+		on_focus : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
+		on_focus_change : [Ignore, Handle(HandlerOf(ctx, Bool))] ?? Ignore,
+		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
 	}
 
@@ -322,6 +328,10 @@ FluentControls := [].{
 		on_select : HandlerOf(ctx, Selection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		width : SizeSpec ?? Fill,
+		placeholder : Str ?? "",
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		label_visibility : LabelVisibility ?? Visible,
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
@@ -2455,7 +2465,9 @@ FluentControls := [].{
 		is_invalid = props.feedback.map(is_feedback_invalid)
 		Primitive.static_box(
 			{
+				reference: props.reference,
 				layout: FluentControls.control_width_layout(props.width),
+				a11y: { read_only: props.read_only },
 				extra_attrs: [
 					Engine.attr("spec-kind", "text-field"),
 					Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
@@ -4229,11 +4241,20 @@ FluentControls := [].{
 	## `"ui-choice"` child nodes and passing resolved [FluentTokens] wire colors.
 	combo_box : ComboBoxProps(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	combo_box = |props, choices, tokens| {
-		a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
-			|{ label: name, enabled }| Primitive.A11y.{
+		is_invalid = props.feedback.map(is_feedback_invalid)
+		feedback_msg = props.feedback.map(feedback_message)
+		placeholder_attrs = if (props.placeholder.is_empty()) [] else [Engine.attr("placeholder", props.placeholder)]
+		label_vis_attrs = match props.label_visibility {
+			Visible => []
+			AccessibleOnly => [Engine.attr("label-visibility", "accessible-only")]
+		}
+		a11y = { label: props.label, enabled: props.enabled, invalid: is_invalid, tooltip: props.tooltip }.Engine.Signal.map(
+			|{ label: name, enabled, invalid, tooltip }| Primitive.A11y.{
 				role: Role(ComboBox),
 				name,
+				description: tooltip,
 				disabled: !enabled,
+				invalid,
 			},
 		)
 		Primitive.box(
@@ -4243,8 +4264,12 @@ FluentControls := [].{
 				extra_attrs: [
 					Engine.attr("spec-kind", "combo-box"),
 					Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+					Engine.attr_presence("tooltip", optional_str_sig(props.tooltip)),
+					Engine.attr_presence("feedback", optional_str_sig(feedback_msg)),
 					Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
 				]
+					.concat(placeholder_attrs)
+					.concat(label_vis_attrs)
 					.concat(combo_box_theme_attrs(tokens))
 					.concat(props.extra_attrs),
 			},
@@ -4256,20 +4281,65 @@ FluentControls := [].{
 	## full Light / Dark / custom-accent / High Contrast palette directly from host
 	## `SceneTokens` (0 `with_system_facts`, 0 `Engine.state`, no `choice-theme` carrier).
 	hosted_combo_box : ComboBoxProps(ctx), Elem(ctx) -> Elem(ctx)
-	hosted_combo_box = |props, choices| Primitive.static_box(
-		{
-			layout: FluentControls.control_width_layout(props.width),
-			a11y: { role: Role(ComboBox) },
-			extra_attrs: [
-				Engine.attr("spec-kind", "combo-box"),
-				Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
-				Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
-				Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
-				Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
-			].concat(props.extra_attrs),
-		},
-		[choices],
-	)
+	hosted_combo_box = |props, choices| {
+		is_invalid = props.feedback.map(is_feedback_invalid)
+		feedback_msg = props.feedback.map(feedback_message)
+		feedback_id = props.label.map(|l| FluentControls.text_field_a11y_id(l, "combo-feedback"))
+		described_by = { invalid: is_invalid, feedback_id }.Engine.Signal.map(
+			|{ invalid, feedback_id: fid }| if (invalid) Present(fid) else Absent,
+		)
+		placeholder_attrs = if (props.placeholder.is_empty()) [] else [Engine.attr("placeholder", props.placeholder)]
+		label_vis_attrs = match props.label_visibility {
+			Visible => []
+			AccessibleOnly => [Engine.attr("label-visibility", "accessible-only")]
+		}
+		combo_node = Primitive.static_box(
+			{
+				a11y: { role: Role(ComboBox) },
+				extra_attrs: [
+					Engine.attr("spec-kind", "combo-box"),
+					Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+					Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
+					Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+					Engine.attr_presence("a11y-invalid", true_presence(is_invalid)),
+					Engine.attr_presence("a11y-description", optional_str_sig(props.tooltip)),
+					Engine.attr_presence("a11y-described-by", described_by),
+					Engine.attr_presence("tooltip", optional_str_sig(props.tooltip)),
+					Engine.attr_presence("feedback", optional_str_sig(feedback_msg)),
+					Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
+				]
+					.concat(placeholder_attrs)
+					.concat(label_vis_attrs)
+					.concat(props.extra_attrs),
+			},
+			[choices],
+		)
+		feedback_elem = Engine.when(
+			is_invalid,
+			|| Primitive.static_text(
+				feedback_msg,
+				{
+					layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
+					style: {
+						text_style: "caption",
+						color_token: "@text.critical",
+						align: Start,
+						wrap: Wrap,
+					},
+					a11y: {
+						role: Role(Status),
+						live: Polite,
+					},
+					extra_attrs: [Engine.attr_s("a11y-id", feedback_id)],
+				},
+			),
+			|| Engine.text(""),
+		)
+		Primitive.static_box(
+			{ layout: FluentControls.control_width_layout(props.width) },
+			[combo_node, feedback_elem],
+		)
+	}
 
 	# --- Pure helpers (exported for unit testing) ---
 
@@ -4969,7 +5039,34 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 		on_input_l = props.on_input.lift()
 
 		on_hover = local.set_value(|s, hovered| { ..s, hovered })
-		on_focus = local.set_value(|s, focused| { ..s, focused })
+		on_focus_local = local.set_value(|s, focused| { ..s, focused })
+		on_focus = match props.on_focus_change {
+			Ignore => on_focus_local
+			Handle(handler) => on_focus_local.also(handler.lift())
+		}
+		on_key_down = match props.on_submit {
+			Ignore => NoHandler
+			Handle(submit_h) => Handle(
+				submit_h.lift().from_payload_by(
+					{ value: value_l, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev| match ev {
+						Ok(key_ev) if enabled and !props.read_only and key_ev.key == "Enter" and !key_ev.mods.ctrl and !key_ev.mods.alt and !key_ev.mods.meta => current
+						_ => current
+					},
+				),
+			)
+		}
+		focus_event_attrs = (
+			match props.on_focus {
+				Ignore => []
+				Handle(handler) => [Engine.on("focus", handler.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+			}
+		).concat(
+			match props.on_blur {
+				Ignore => []
+				Handle(handler) => [Engine.on("blur", handler.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+			},
+		)
 		on_clear_hover = local.set_value(|s, clear_hovered| { ..s, clear_hovered, clear_pressed: if (clear_hovered) s.clear_pressed else Bool.False })
 		on_clear_down = local.set_value(
 			|s, ev| match ev {
@@ -5056,7 +5153,7 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 		}
 
 		show_clear = { value: value_l, local: local.signal(), enabled: enabled_l }.Engine.Signal.map(
-			|{ value: v, local: s, enabled }| props.input_mode == PlainText and enabled and s.focused and !v.is_empty(),
+			|{ value: v, local: s, enabled }| props.input_mode == PlainText and !props.read_only and enabled and s.focused and !v.is_empty(),
 		)
 		clear_visual_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
 			|{ local: s, enabled, tokens: t }| {
@@ -5186,6 +5283,7 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 							placeholder: props.placeholder,
 							input_mode: edit_mode,
 							multiline: Bool.False,
+							read_only: props.read_only,
 							enabled: enabled_l,
 							layout: Engine.const(
 								Primitive.Layout.{
@@ -5199,6 +5297,8 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 							a11y: edit_a11y,
 							on_input: on_input_l,
 							on_focus_change: Handle(on_focus),
+							on_key_down,
+							extra_attrs: focus_event_attrs,
 						}),
 						clear_btn,
 					],
@@ -5234,6 +5334,7 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 		spec_attrs = if (emit_spec_root) [Engine.attr("spec-kind", "text-field")] else []
 		Primitive.box(
 			{
+				reference: if (emit_spec_root) props.reference else "",
 				layout: Engine.const(FluentControls.control_width_layout(props.width)),
 				a11y: root_a11y,
 				extra_attrs: spec_attrs.concat(system_facts_attrs(props.on_system_facts)),
@@ -7104,7 +7205,34 @@ hosted_text_field_body = |value, props| Engine.state(
 		tooltip_l = props.tooltip.lift()
 		on_input_l = props.on_input.lift()
 
-		on_focus = focused.set_value(|_, f| f)
+		on_focus_local = focused.set_value(|_, f| f)
+		on_focus = match props.on_focus_change {
+			Ignore => on_focus_local
+			Handle(handler) => on_focus_local.also(handler.lift())
+		}
+		on_key_down = match props.on_submit {
+			Ignore => NoHandler
+			Handle(submit_h) => Handle(
+				submit_h.lift().from_payload_by(
+					{ value: value_l, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev| match ev {
+						Ok(key_ev) if enabled and !props.read_only and key_ev.key == "Enter" and !key_ev.mods.ctrl and !key_ev.mods.alt and !key_ev.mods.meta => current
+						_ => current
+					},
+				),
+			)
+		}
+		focus_event_attrs = (
+			match props.on_focus {
+				Ignore => []
+				Handle(handler) => [Engine.on("focus", handler.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+			}
+		).concat(
+			match props.on_blur {
+				Ignore => []
+				Handle(handler) => [Engine.on("blur", handler.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+			},
+		)
 		on_clear_raw = on_input_l.from_payload_by(
 			{ value: value_l, enabled: enabled_l }.Engine.Signal,
 			|{ value: current, enabled }, _| if (enabled) "" else current,
@@ -7180,7 +7308,7 @@ hosted_text_field_body = |value, props| Engine.state(
 		)
 
 		show_clear = { value: value_l, focused: focused.signal(), enabled: enabled_l }.Engine.Signal.map(
-			|{ value: v, focused: f, enabled }| props.input_mode == PlainText and enabled and f and !v.is_empty(),
+			|{ value: v, focused: f, enabled }| props.input_mode == PlainText and !props.read_only and enabled and f and !v.is_empty(),
 		)
 		clear_btn = Engine.when(
 			show_clear,
@@ -7305,6 +7433,7 @@ hosted_text_field_body = |value, props| Engine.state(
 							placeholder: props.placeholder,
 							input_mode: edit_mode,
 							multiline: Bool.False,
+							read_only: props.read_only,
 							enabled: EnabledS(enabled_l),
 							layout: {
 								pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 10.0 },
@@ -7321,6 +7450,7 @@ hosted_text_field_body = |value, props| Engine.state(
 							a11y: { role: Role(TextInput) },
 							on_input: on_input_l,
 							on_focus_change: Handle(on_focus),
+							on_key_down,
 							extra_attrs: [
 								Engine.attr_s("color", enabled_l.map(|en| if (en) "@text.primary" else "@text.disabled")),
 								Engine.attr_s("placeholder-color", enabled_l.map(|en| if (en) "@field.placeholder" else "@text.disabled")),
@@ -7331,7 +7461,7 @@ hosted_text_field_body = |value, props| Engine.state(
 								Engine.attr_presence("a11y-invalid", true_presence(is_invalid)),
 								Engine.attr_presence("a11y-labelled-by", labelled_by),
 								Engine.attr_presence("a11y-described-by", described_by),
-							],
+							].concat(focus_event_attrs),
 						}),
 						clear_btn,
 					],

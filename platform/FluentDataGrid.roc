@@ -111,6 +111,7 @@ FluentDataGrid := [].{
 		heading : Str,
 		width : ColumnWidth ?? Auto,
 		align : [Start, Center, End] ?? Start,
+		numerals : [Proportional, Tabular] ?? Proportional,
 		sortable : Bool ?? Bool.False,
 	}
 
@@ -869,6 +870,12 @@ align_word = |align| match align {
 	End => "end"
 }
 
+numerals_word : [Proportional, Tabular] -> Str
+numerals_word = |numerals| match numerals {
+	Proportional => "proportional"
+	Tabular => "tabular"
+}
+
 color_attr : Engine.AttrName, Signal(ctx, DataGridTokens), (DataGridTokens -> FluentTokens.Rgba) -> Attr(ctx)
 color_attr = |name, tokens, pick| Engine.attr_s(name, tokens.map(|t| FluentTokens.format_rgba(pick(t))))
 
@@ -962,6 +969,7 @@ hosted_header_bar = |columns| {
 					extra_attrs: [
 						Engine.attr("spec-kind", "grid-column-header"),
 						Engine.attr("list-key", column.key),
+						Engine.attr("list-numerals", numerals_word(column.numerals)),
 					],
 				},
 				[
@@ -973,6 +981,7 @@ hosted_header_bar = |columns| {
 								text_tone: "primary",
 								align: column.align,
 								wrap: Ellipsis,
+								tabular: column.numerals == Tabular,
 							},
 						},
 					),
@@ -1082,6 +1091,7 @@ header_cell_view = |column, is_last, sort, enabled, on_sort, tokens| Engine.stat
 					End => End
 				},
 				wrap: Ellipsis,
+				tabular: column.numerals == Tabular,
 			},
 		)
 		glyph_style = visual.map(
@@ -1120,6 +1130,7 @@ header_cell_view = |column, is_last, sort, enabled, on_sort, tokens| Engine.stat
 				extra_attrs: [
 					Engine.attr("spec-kind", "grid-column-header"),
 					Engine.attr("list-key", column.key),
+					Engine.attr("list-numerals", numerals_word(column.numerals)),
 				],
 			},
 			[
@@ -1586,6 +1597,21 @@ expect {
 					)
 				},
 			),
+		),
+	)
+	bytes > 0
+}
+
+## `FluentDataGrid.hosted_data_grid` preserves column `numerals` (`Tabular` vs `Proportional`) on column headers.
+expect {
+	columns : List(FluentDataGrid.GridColumn)
+	columns = [
+		{ key: "item", heading: "Item", width: Fill },
+		{ key: "amount", heading: "Amount", width: Fixed(96), align: End, numerals: Tabular, sortable: Bool.True },
+	]
+	bytes = Engine.mounts(
+		Engine.program(
+			|| FluentDataGrid.hosted_data_grid({ label: Engine.const("Ledger"), columns }, Primitive.static_box({}, [])),
 		),
 	)
 	bytes > 0
