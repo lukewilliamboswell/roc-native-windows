@@ -2841,3 +2841,511 @@ fn bridge_live_uia_focus_bookmark_controller_for_and_lifecycle_events() {
         std::panic::resume_unwind(payload);
     }
 }
+
+#[test]
+fn bridge_hosted_menu_with_in_scene_fallback_insets_renders_visible_items_and_text() {
+    use super::overlay::bridge::OverlayBridge;
+    use super::tokens::SceneTokens;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP};
+
+    let owner = create_owner(w!("OverlayBridge Hosted Menu Regression"));
+    let owner_rect = window_rect(owner);
+    let mut bridge = OverlayBridge::new(owner);
+
+    // Exact wire shape emitted by `FluentOverlays.hosted_menu_surface` (`BottomStart`)
+    // for `examples/fluent` -> "Theme actions", including in-scene fallback
+    // `layout-pos="absolute"` + `layout-inset="100%,,,0"`, `@menu.*` tokens,
+    // `hosted_menu_tree` -> `hosted_menu_panel` -> `MenuAction` + `MenuSeparator`.
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-pos", Some("absolute"))
+        .attr(1, "layout-inset", Some("100%,,,0"))
+        .attr(1, "layout-pad", Some("2,0,2,0"))
+        .attr(1, "layout-min-w", Some("96"))
+        .attr(1, "layout-min-h", Some("32"))
+        .attr(1, "fill", Some("@menu.fill"))
+        .attr(1, "border-color", Some("@menu.border"))
+        .attr(1, "border-width", Some("1"))
+        .attr(1, "radius", Some("8"))
+        .attr(1, "a11y-role", Some("menu"))
+        .attr(1, "overlay-kind", Some("menu"))
+        .attr(1, "overlay-open", Some("true"))
+        .attr(1, "overlay-placement", Some("bottom-start"))
+        .attr(1, "overlay-backdrop", Some("acrylic"))
+        .attr(1, "overlay-dismiss-on-outside", Some("true"))
+        .attr(1, "overlay-modal", Some("false"))
+        .attr(1, "spec-kind", Some("menu"))
+        .attr(1, "a11y-name", Some("Theme actions"))
+        // `hosted_menu_tree` outer box -> `hosted_menu_panel` box
+        .element(2, 1, 0, "prim-box")
+        .element(3, 2, 0, "prim-box")
+        .attr(3, "focusable", Some("true"))
+        // Item 1: "Switch to Iris" + "Ctrl+1"
+        .element(10, 3, 0, "prim-box")
+        .attr(10, "layout-dir", Some("row"))
+        .attr(10, "layout-align", Some("center"))
+        .attr(10, "layout-margin", Some("2,4,2,4"))
+        .attr(10, "layout-pad", Some("2,9,3,9"))
+        .attr(10, "layout-min-h", Some("29"))
+        .attr(10, "border-width", Some("2"))
+        .attr(10, "radius", Some("4"))
+        .attr(10, "hover-fill", Some("@menu.item.hover"))
+        .attr(10, "pressed-fill", Some("@menu.item.pressed"))
+        .attr(10, "focus-fill", Some("@menu.item.hover"))
+        .attr(10, "focus-border", Some("@stroke.focus.outer"))
+        .attr(10, "a11y-role", Some("menu-item"))
+        .attr(10, "a11y-name", Some("Switch to Iris"))
+        .attr(10, "focusable", Some("true"))
+        .attr(10, "capture-pointer", Some("on-press"))
+        .element(11, 10, 0, "prim-text")
+        .attr(11, "layout-grow", Some("1"))
+        .attr(11, "text-style", Some("body"))
+        .attr(11, "text-tone", Some("primary"))
+        .attr(11, "text-wrap", Some("nowrap"))
+        .text(12, 11, 0, "Switch to Iris")
+        .element(13, 10, 0, "prim-text")
+        .attr(13, "layout-shrink", Some("0"))
+        .attr(13, "layout-margin", Some("4,0,0,24"))
+        .attr(13, "text-style", Some("caption"))
+        .attr(13, "text-tone", Some("secondary"))
+        .attr(13, "text-align", Some("end"))
+        .attr(13, "text-wrap", Some("nowrap"))
+        .text(14, 13, 0, "Ctrl+1")
+        // Separator
+        .element(20, 3, 0, "prim-box")
+        .attr(20, "layout-h", Some("1"))
+        .attr(20, "layout-min-h", Some("1"))
+        .attr(20, "layout-shrink", Some("0"))
+        .attr(20, "layout-margin", Some("1,0,1,0"))
+        .attr(20, "fill", Some("@menu.separator"))
+        .attr(20, "a11y-role", Some("separator"))
+        // Item 2: "Reset to Windows 11 Default"
+        .element(30, 3, 0, "prim-box")
+        .attr(30, "layout-dir", Some("row"))
+        .attr(30, "layout-align", Some("center"))
+        .attr(30, "layout-margin", Some("2,4,2,4"))
+        .attr(30, "layout-pad", Some("2,9,3,9"))
+        .attr(30, "layout-min-h", Some("29"))
+        .attr(30, "border-width", Some("2"))
+        .attr(30, "radius", Some("4"))
+        .attr(30, "hover-fill", Some("@menu.item.hover"))
+        .attr(30, "a11y-role", Some("menu-item"))
+        .attr(30, "a11y-name", Some("Reset to Windows 11 Default"))
+        .attr(30, "focusable", Some("true"))
+        .attr(30, "capture-pointer", Some("on-press"))
+        .element(31, 30, 0, "prim-text")
+        .attr(31, "layout-grow", Some("1"))
+        .attr(31, "text-style", Some("body"))
+        .attr(31, "text-tone", Some("primary"))
+        .attr(31, "text-wrap", Some("nowrap"))
+        .text(32, 31, 0, "Reset to Windows 11 Default");
+    c.apply(&mut tree).expect("apply hosted menu wire tree");
+
+    let menu_key = tree.key(1).unwrap();
+    let item1_key = tree.key(10).unwrap();
+    let anchor = RECT {
+        left: owner_rect.left + 40,
+        top: owner_rect.top + 80,
+        right: owner_rect.left + 180,
+        bottom: owner_rect.top + 112,
+    };
+
+    // Light mode
+    bridge.set_tokens(SceneTokens::default_light());
+    bridge
+        .sync_from_wire(&tree, &[menu_key], |_| Some(anchor), 1.0)
+        .expect("open hosted menu in light mode");
+    let menu_hwnd = bridge.active_overlay_hwnd(menu_key).expect("menu hwnd");
+
+    // Verify root is laid out at origin (0, 0), NOT pushed off-screen by `layout-inset="100%,,,0"`.
+    {
+        let host = bridge.active_overlay_host(menu_key).expect("overlay host");
+        let root_rect = host
+            .scene()
+            .node(NodeId(menu_key as u64))
+            .expect("menu root node")
+            .abs_rect;
+        assert!(
+            root_rect.x0.abs() < 1.0 && root_rect.y0.abs() < 1.0,
+            "overlay root must sit at (0, 0) inside its popup viewport, got {root_rect:?}"
+        );
+    }
+
+    let (w, h, bgra) = try_capture_hwnd(menu_hwnd)
+        .expect("overlay registered as SceneHost")
+        .expect("vello_cpu capture");
+    assert!(w >= 160 && h >= 64, "measured menu size {w}x{h}");
+
+    // Surface background must be opaque `#F9F9F9FF` (not blank transparent `0x00`),
+    // and menu item text must produce dark-ink pixels (`R,G,B < 140`, `A == 255`).
+    let mut light_surface_px = 0usize;
+    let mut dark_ink_px = 0usize;
+    for px in bgra.as_chunks::<4>().0 {
+        if px[3] >= 240 && px[0] >= 235 && px[1] >= 235 && px[2] >= 235 {
+            light_surface_px += 1;
+        }
+        if px[3] >= 240 && px[0] < 140 && px[1] < 140 && px[2] < 140 {
+            dark_ink_px += 1;
+        }
+    }
+    assert!(
+        light_surface_px > (w as usize * h as usize) / 2,
+        "expected opaque light menu surface, got {light_surface_px} light pixels out of {} ({w}x{h})",
+        w as usize * h as usize
+    );
+    assert!(
+        dark_ink_px >= 60,
+        "expected visible dark text ink pixels inside Light menu popup, got {dark_ink_px}"
+    );
+
+    // Re-syncing the already-open menu must reuse the HWND and keep the same snug size.
+    bridge
+        .sync_from_wire(&tree, &[menu_key], |_| Some(anchor), 1.0)
+        .expect("resync hosted menu");
+    let (w2, h2, _) = try_capture_hwnd(menu_hwnd)
+        .expect("overlay registered as SceneHost")
+        .expect("resync capture");
+    assert_eq!(
+        (w2, h2),
+        (w, h),
+        "re-syncing an already-open overlay must keep snug measured dimensions"
+    );
+
+    // Click item 1 at its rendered coordinates inside the popup.
+    let item1_center = {
+        let host = bridge.active_overlay_host(menu_key).expect("overlay host");
+        let rect = host
+            .scene()
+            .node(NodeId(item1_key as u64))
+            .expect("item1 node")
+            .abs_rect;
+        assert!(
+            rect.y0 >= 0.0 && rect.y1 <= f64::from(h),
+            "item1 must lie inside visible popup height {h}, got {rect:?}"
+        );
+        (
+            ((rect.x0 + rect.x1) * 0.5).round() as u32,
+            ((rect.y0 + rect.y1) * 0.5).round() as u32,
+        )
+    };
+    let lparam = ((item1_center.1 << 16) | (item1_center.0 & 0xFFFF)) as LPARAM;
+    // SAFETY: Synchronous pointer messages to our own overlay window on this UI thread.
+    unsafe {
+        SendMessageW(menu_hwnd, WM_LBUTTONDOWN, 1, lparam);
+        SendMessageW(menu_hwnd, WM_LBUTTONUP, 0, lparam);
+    }
+    let events = bridge.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|ev| ev.node == item1_key && ev.event == "click"),
+        "expected click on hosted menu item1 ({item1_key}), got {events:?}"
+    );
+
+    // Switch live to Dark mode -> dark surface (`#2C2C2CFF`) with bright white text pixels!
+    bridge.set_tokens(SceneTokens::default_dark());
+    let (dw, dh, dark_bgra) = try_capture_hwnd(menu_hwnd)
+        .expect("overlay registered as SceneHost")
+        .expect("dark vello_cpu capture");
+    let mut dark_surface_px = 0usize;
+    let mut bright_ink_px = 0usize;
+    for px in dark_bgra.as_chunks::<4>().0 {
+        if px[3] >= 240 && px[0] <= 64 && px[1] <= 64 && px[2] <= 64 {
+            dark_surface_px += 1;
+        }
+        if px[3] >= 240 && px[0] >= 180 && px[1] >= 180 && px[2] >= 180 {
+            bright_ink_px += 1;
+        }
+    }
+    assert!(
+        dark_surface_px > (dw as usize * dh as usize) / 2,
+        "expected opaque dark menu surface, got {dark_surface_px} dark pixels"
+    );
+    assert!(
+        bright_ink_px >= 60,
+        "expected visible bright text ink pixels inside Dark menu popup, got {bright_ink_px}"
+    );
+
+    drop(bridge);
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn bridge_hosted_flyout_tooltip_submenu_and_context_menu_with_fallback_insets_render_visible_text()
+{
+    use super::overlay::bridge::OverlayBridge;
+    use super::tokens::SceneTokens;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+
+    fn count_light_surface_and_dark_ink(bgra: &[u8]) -> (usize, usize) {
+        let mut surface = 0usize;
+        let mut ink = 0usize;
+        for px in bgra.as_chunks::<4>().0 {
+            if px[3] >= 240 && px[0] >= 235 && px[1] >= 235 && px[2] >= 235 {
+                surface += 1;
+            }
+            if px[3] >= 240 && px[0] < 140 && px[1] < 140 && px[2] < 140 {
+                ink += 1;
+            }
+        }
+        (surface, ink)
+    }
+
+    let owner = create_owner(w!("OverlayBridge All Placements Regression"));
+    let owner_rect = window_rect(owner);
+    let mut bridge = OverlayBridge::new(owner);
+    bridge.set_tokens(SceneTokens::default_light());
+
+    let anchor = RECT {
+        left: owner_rect.left + 80,
+        top: owner_rect.top + 160,
+        right: owner_rect.left + 220,
+        bottom: owner_rect.top + 192,
+    };
+
+    // 1. `Top`-placed Flyout (`layout-inset=",,100%,0"` -> bottom: 100%)
+    {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-pos", Some("absolute"))
+            .attr(1, "layout-inset", Some(",,100%,0"))
+            .attr(1, "layout-pad", Some("15,16,17,16"))
+            .attr(1, "layout-min-w", Some("96"))
+            .attr(1, "layout-min-h", Some("40"))
+            .attr(1, "layout-max-w", Some("456"))
+            .attr(1, "layout-max-h", Some("758"))
+            .attr(1, "fill", Some("@menu.fill"))
+            .attr(1, "border-color", Some("@menu.border"))
+            .attr(1, "border-width", Some("1"))
+            .attr(1, "radius", Some("8"))
+            .attr(1, "clip", Some("true"))
+            .attr(1, "overlay-kind", Some("flyout"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("top"))
+            .attr(1, "overlay-backdrop", Some("acrylic"))
+            .attr(1, "a11y-name", Some("Details Flyout"))
+            .element(2, 1, 0, "prim-text")
+            .attr(2, "text-style", Some("body"))
+            .attr(2, "text-tone", Some("primary"))
+            .text(3, 2, 0, "Flyout details content");
+        c.apply(&mut tree).expect("apply flyout tree");
+
+        let key = tree.key(1).unwrap();
+        bridge
+            .sync_from_wire(&tree, &[key], |_| Some(anchor), 1.0)
+            .expect("open top flyout");
+        let hwnd = bridge.active_overlay_hwnd(key).expect("flyout hwnd");
+        let root_rect = bridge
+            .active_overlay_host(key)
+            .expect("flyout host")
+            .scene()
+            .node(NodeId(key as u64))
+            .expect("flyout root")
+            .abs_rect;
+        assert!(
+            root_rect.x0.abs() < 1.0 && root_rect.y0.abs() < 1.0,
+            "top flyout root must sit at (0, 0), got {root_rect:?}"
+        );
+        let (w, h, bgra) = try_capture_hwnd(hwnd)
+            .expect("flyout host")
+            .expect("flyout capture");
+        let (surface, ink) = count_light_surface_and_dark_ink(&bgra);
+        assert!(
+            surface > (w as usize * h as usize) / 2 && ink >= 40,
+            "top flyout must render visible surface ({surface}) and dark ink ({ink}) in {w}x{h}"
+        );
+        bridge.dismiss_all();
+    }
+
+    // 2. `Top`-placed Tooltip (`layout-inset=",,100%,0"`, `layout-max-w="320"`)
+    {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-pos", Some("absolute"))
+            .attr(1, "layout-inset", Some(",,100%,0"))
+            .attr(1, "layout-pad", Some("6,9,8,9"))
+            .attr(1, "layout-max-w", Some("320"))
+            .attr(1, "fill", Some("@tooltip.fill"))
+            .attr(1, "border-color", Some("@tooltip.border"))
+            .attr(1, "border-width", Some("1"))
+            .attr(1, "radius", Some("4"))
+            .attr(1, "overlay-kind", Some("tooltip"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("top"))
+            .attr(1, "overlay-backdrop", Some("acrylic"))
+            .attr(1, "tooltip-trigger", Some("controlled"))
+            .attr(1, "a11y-name", Some("Save"))
+            .element(2, 1, 0, "prim-text")
+            .attr(2, "text-style", Some("caption"))
+            .attr(2, "color", Some("@tooltip.text"))
+            .text(3, 2, 0, "Save");
+        c.apply(&mut tree).expect("apply tooltip tree");
+
+        let key = tree.key(1).unwrap();
+        bridge
+            .sync_from_wire(&tree, &[key], |_| Some(anchor), 1.0)
+            .expect("open top tooltip");
+        let hwnd = bridge.active_overlay_hwnd(key).expect("tooltip hwnd");
+        let (w, h, bgra) = try_capture_hwnd(hwnd)
+            .expect("tooltip host")
+            .expect("tooltip capture");
+        assert!(
+            w < 160,
+            "short tooltip 'Save' must shrink-wrap snugly instead of stretching to 320px, got {w}x{h}"
+        );
+        let (surface, ink) = count_light_surface_and_dark_ink(&bgra);
+        assert!(
+            surface > (w as usize * h as usize) / 2 && ink >= 15,
+            "top tooltip must render visible surface ({surface}) and dark ink ({ink}) in {w}x{h}"
+        );
+        bridge.dismiss_all();
+    }
+
+    // 3. `RightStart` nested submenu (`layout-inset="0,,,100%"` -> left: 100%)
+    {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-pos", Some("absolute"))
+            .attr(1, "layout-inset", Some("100%,,,0"))
+            .attr(1, "layout-pad", Some("2,0,2,0"))
+            .attr(1, "layout-min-w", Some("96"))
+            .attr(1, "layout-min-h", Some("32"))
+            .attr(1, "fill", Some("@menu.fill"))
+            .attr(1, "border-color", Some("@menu.border"))
+            .attr(1, "border-width", Some("1"))
+            .attr(1, "radius", Some("8"))
+            .attr(1, "overlay-kind", Some("menu"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("bottom-start"))
+            .attr(1, "a11y-name", Some("Root Menu"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "layout-dir", Some("row"))
+            .attr(2, "layout-pad", Some("4,12,4,12"))
+            .attr(2, "layout-min-h", Some("29"))
+            .element(3, 2, 0, "prim-text")
+            .attr(3, "text-style", Some("body"))
+            .attr(3, "text-tone", Some("primary"))
+            .text(4, 3, 0, "Export")
+            .element(5, 2, 0, "prim-box")
+            .attr(5, "layout-dir", Some("column"))
+            .attr(5, "layout-pos", Some("absolute"))
+            .attr(5, "layout-inset", Some("0,,,100%"))
+            .attr(5, "layout-pad", Some("2,0,2,0"))
+            .attr(5, "layout-min-w", Some("96"))
+            .attr(5, "layout-min-h", Some("32"))
+            .attr(5, "fill", Some("@menu.fill"))
+            .attr(5, "border-color", Some("@menu.border"))
+            .attr(5, "border-width", Some("1"))
+            .attr(5, "radius", Some("8"))
+            .attr(5, "overlay-kind", Some("menu"))
+            .attr(5, "overlay-open", Some("true"))
+            .attr(5, "overlay-placement", Some("right-start"))
+            .attr(5, "a11y-name", Some("Export Submenu"))
+            .element(6, 5, 0, "prim-box")
+            .attr(6, "layout-dir", Some("row"))
+            .attr(6, "layout-pad", Some("4,12,4,12"))
+            .attr(6, "layout-min-h", Some("29"))
+            .element(7, 6, 0, "prim-text")
+            .attr(7, "text-style", Some("body"))
+            .attr(7, "text-tone", Some("primary"))
+            .text(8, 7, 0, "Export as PNG");
+        c.apply(&mut tree).expect("apply submenu tree");
+
+        let root_key = tree.key(1).unwrap();
+        let sub_key = tree.key(5).unwrap();
+        bridge
+            .sync_from_wire(
+                &tree,
+                &[root_key, sub_key],
+                |k| (k == root_key).then_some(anchor),
+                1.0,
+            )
+            .expect("open root + right-start submenu");
+        let sub_hwnd = bridge.active_overlay_hwnd(sub_key).expect("submenu hwnd");
+        let sub_root_rect = bridge
+            .active_overlay_host(sub_key)
+            .expect("submenu host")
+            .scene()
+            .node(NodeId(sub_key as u64))
+            .expect("submenu root")
+            .abs_rect;
+        assert!(
+            sub_root_rect.x0.abs() < 1.0 && sub_root_rect.y0.abs() < 1.0,
+            "right-start submenu root must sit at (0, 0), got {sub_root_rect:?}"
+        );
+        let (w, h, bgra) = try_capture_hwnd(sub_hwnd)
+            .expect("submenu host")
+            .expect("submenu capture");
+        let (surface, ink) = count_light_surface_and_dark_ink(&bgra);
+        assert!(
+            surface > (w as usize * h as usize) / 2 && ink >= 30,
+            "right-start submenu must render visible surface ({surface}) and dark ink ({ink}) in {w}x{h}"
+        );
+        bridge.dismiss_all();
+    }
+
+    // 4. `Cursor`-placed Context Menu (`layout-inset="0,,,0"`)
+    {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-pos", Some("absolute"))
+            .attr(1, "layout-inset", Some("0,,,0"))
+            .attr(1, "layout-pad", Some("2,0,2,0"))
+            .attr(1, "layout-min-w", Some("96"))
+            .attr(1, "layout-min-h", Some("32"))
+            .attr(1, "fill", Some("@menu.fill"))
+            .attr(1, "border-color", Some("@menu.border"))
+            .attr(1, "border-width", Some("1"))
+            .attr(1, "radius", Some("8"))
+            .attr(1, "overlay-kind", Some("menu"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("cursor"))
+            .attr(1, "a11y-name", Some("Context Menu"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "layout-dir", Some("row"))
+            .attr(2, "layout-pad", Some("4,12,4,12"))
+            .attr(2, "layout-min-h", Some("29"))
+            .element(3, 2, 0, "prim-text")
+            .attr(3, "text-style", Some("body"))
+            .attr(3, "text-tone", Some("primary"))
+            .text(4, 3, 0, "Light mode");
+        c.apply(&mut tree).expect("apply context menu tree");
+
+        let key = tree.key(1).unwrap();
+        bridge
+            .sync_from_wire(&tree, &[key], |_| None, 1.0)
+            .expect("open cursor context menu");
+        let hwnd = bridge.active_overlay_hwnd(key).expect("ctx hwnd");
+        let (w, h, bgra) = try_capture_hwnd(hwnd)
+            .expect("ctx host")
+            .expect("ctx capture");
+        let (surface, ink) = count_light_surface_and_dark_ink(&bgra);
+        assert!(
+            surface > (w as usize * h as usize) / 2 && ink >= 25,
+            "cursor context menu must render visible surface ({surface}) and dark ink ({ink}) in {w}x{h}"
+        );
+        bridge.dismiss_all();
+    }
+
+    drop(bridge);
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
+    }
+}

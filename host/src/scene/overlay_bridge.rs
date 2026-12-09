@@ -397,11 +397,54 @@ fn parse_px_attr(raw: Option<&str>) -> Option<f32> {
 
 fn default_measure_bounds(kind: OverlayKind) -> (f32, f32) {
     match kind {
-        OverlayKind::Menu => (240.0, 720.0),
-        OverlayKind::Flyout => (320.0, 758.0),
+        OverlayKind::Menu => (480.0, 720.0),
+        OverlayKind::Flyout => (456.0, 758.0),
         OverlayKind::Tooltip => (320.0, 200.0),
         OverlayKind::Dialog => (448.0, 756.0),
     }
+}
+
+/// Normalize an overlay root node inside its dedicated `RocSceneOverlay`
+/// `SceneHost` before intrinsic measurement.
+///
+/// `FluentOverlays.roc` attaches in-scene fallback `layout-pos="absolute"` and
+/// `layout-inset` offsets (`top: 100%` for `BottomStart`/`Bottom`,
+/// `bottom: 100%` for `Top`, `left: 100%` for `RightStart`) relative to an
+/// anchor parent. Once lifted into its own popup HWND positioned by
+/// `OverlayStack`, those fallback insets would push the entire overlay subtree
+/// completely outside the popup's `(0, 0)..(W, H)` client viewport.
+///
+/// Keeping `layout-pos="absolute"` anchored at `(0, 0)` with the wire node's
+/// original `layout-w`/`layout-h` (default `"auto"`) preserves shrink-to-fit
+/// intrinsic width/height measurement across menus, flyouts, tooltips, and
+/// dialogs, including on repeated reuse syncs.
+fn prepare_overlay_root_for_measure(host: &mut SceneHost, wire_node: &WireNode, key: WireKey) {
+    let root_id = NodeId(key as u64);
+    let scene = host.scene_mut();
+    scene.set_attr(root_id, "layout-pos", "absolute");
+    scene.set_attr(root_id, "layout-inset", "0,,,0");
+    scene.set_attr(
+        root_id,
+        "layout-w",
+        wire_node.attr("layout-w").unwrap_or("auto"),
+    );
+    scene.set_attr(
+        root_id,
+        "layout-h",
+        wire_node.attr("layout-h").unwrap_or("auto"),
+    );
+}
+
+/// Pin an overlay root node to `(0, 0)` filling 100% of its placed
+/// `RocSceneOverlay` client viewport so backgrounds and borders align
+/// edge-to-edge even when clamped to `min_size` or monitor work-area bounds.
+fn pin_overlay_root_to_viewport(host: &mut SceneHost, key: WireKey) {
+    let root_id = NodeId(key as u64);
+    let scene = host.scene_mut();
+    scene.set_attr(root_id, "layout-pos", "relative");
+    scene.set_attr(root_id, "layout-inset", "");
+    scene.set_attr(root_id, "layout-w", "100%");
+    scene.set_attr(root_id, "layout-h", "100%");
 }
 
 fn measure_overlay_dip(
@@ -925,7 +968,9 @@ impl OverlayBridge {
                     host.set_tokens(self.tokens.clone());
                     let a11y = host.sync_wire_tree(tree, key)?;
                     let anns = host.take_pending_announcements();
+                    prepare_overlay_root_for_measure(&mut host, wire_node, key);
                     let size = measure_overlay_dip(&mut host, wire_node, &spec, metrics);
+                    pin_overlay_root_to_viewport(&mut host, key);
                     (size, a11y, anns)
                 };
                 if let Some(events) = a11y_events {
@@ -987,7 +1032,9 @@ impl OverlayBridge {
                     if request.focusable {
                         focus_initial_overlay_node(host, tree, key);
                     }
+                    prepare_overlay_root_for_measure(host, wire_node, key);
                     let size = measure_overlay_dip(host, wire_node, &spec, metrics);
+                    pin_overlay_root_to_viewport(host, key);
                     Ok((size, a11y))
                 })
                 .map_err(|err| err.to_string())?;
