@@ -220,8 +220,48 @@ FluentLayout := [].{
 		width : [Natural, Fill] ?? Natural,
 	}
 
-	## Persistent feedback that announces a changed message politely, or stays quiet.
-	StatusTextProps := { announcement : [Polite, Quiet] ?? Polite, text : TextProps ?? {} }
+	## Live-region announcement politeness for persistent status text.
+	Announcement : [Quiet, Polite, Assertive]
+
+	## Persistent feedback that announces a changed message politely, assertively, or stays quiet.
+	StatusTextProps := { announcement : Announcement ?? Polite, text : TextProps ?? {} }
+
+	## Interruption priority of an imperative accessibility announcement (`NotificationProcessing`).
+	AnnouncementPoliteness : [Polite, Assertive]
+
+	## Semantic category of an imperative accessibility announcement (`NotificationKind`).
+	AnnouncementKind : [ActionCompleted, ActionAborted, ItemAdded, ItemRemoved, Other]
+
+	## One imperative screen-reader announcement (`UiaRaiseNotificationEvent`).
+	## Increment `seq` to trigger a new announcement even when `text` repeats;
+	## an empty `text` suppresses emission.
+	AnnouncementEvent := {
+		seq : U64,
+		text : Str,
+		politeness : AnnouncementPoliteness ?? Polite,
+		kind : AnnouncementKind ?? Other,
+		activity : Str ?? "app",
+	}.{
+		is_eq : _
+	}
+
+	## Desired imperative announcement payload before monotonic sequence assignment.
+	AnnouncementInput := {
+		text : Str,
+		politeness : AnnouncementPoliteness ?? Polite,
+		kind : AnnouncementKind ?? Other,
+		activity : Str ?? "app",
+	}.{
+		is_eq : _
+	}
+
+	## Monotonic sequence state for deriving [AnnouncementEvent]s from reactive inputs.
+	AnnouncementTracker := {
+		seq : U64,
+		current : AnnouncementEvent,
+	}.{
+		is_eq : _
+	}
 
 	## Accessible label and optional details for an informative graphic.
 	GraphicDescriptionProps(ctx) := {
@@ -666,7 +706,8 @@ FluentLayout := [].{
 	)
 
 	## A `Role::Status` label that announces a changed message without moving
-	## focus: `a11y-live="polite"` for `Polite`, no live region for `Quiet`.
+	## focus: `a11y-live="polite"` for `Polite`, `a11y-live="assertive"` for
+	## `Assertive`, and no live region for `Quiet`.
 	status_text : Signal(ctx, Str), StatusTextProps, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	status_text = |message, props, tokens| Primitive.text(
 		message,
@@ -707,11 +748,61 @@ FluentLayout := [].{
 			a11y: FluentLayout.status_a11y(props.announcement),
 			extra_attrs: [
 				Engine.attr("spec-kind", "status-text"),
-				Engine.attr("announcement", if (props.announcement == Polite) "polite" else "quiet"),
+				Engine.attr("announcement", FluentLayout.announcement_word(props.announcement)),
 			]
 				.concat(text_width_attrs(props.text))
 				.concat(text_font_attrs(props.text.font)),
 		},
+	)
+
+	## Reactive `a11y-announce` attribute that stays absent when `event.text` is empty
+	## and encodes `<seq>|<politeness>|<kind>|<activity_id>|<display_text>` otherwise.
+	announce_attr : Signal(ctx, AnnouncementEvent) -> Attr(ctx)
+	announce_attr = |event| Engine.attr_presence(
+		"a11y-announce",
+		event.map(
+			|ev| {
+				encoded = FluentLayout.encode_a11y_announce(ev)
+				if (encoded.is_empty()) Absent else Present(encoded)
+			},
+		),
+	)
+
+	## Invisible zero-footprint announcement anchor for imperative notifications
+	## (async worker completions, transient toasts, and background confirmations).
+	hosted_announce : Signal(ctx, AnnouncementEvent) -> Elem(ctx)
+	hosted_announce = |event| Primitive.static_box(
+		{
+			layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0), shrink: 0.0 },
+			extra_attrs: [
+				Engine.attr("spec-kind", "announce"),
+				FluentLayout.announce_attr(event),
+			],
+		},
+		[],
+	)
+
+	## Track a reactive [AnnouncementInput] with a strictly monotonic `seq` (`>= 1`)
+	## synchronously in the same turn and pass the resulting [AnnouncementEvent]
+	## signal to `body`.
+	with_tracked_announcement : Signal(ctx, AnnouncementInput), (Signal(Engine.In(ctx, AnnouncementTracker), AnnouncementEvent) -> Elem(Engine.In(ctx, AnnouncementTracker))) -> Elem(ctx)
+	with_tracked_announcement = |input, body| Engine.resource(
+		input,
+		{
+			init: FluentLayout.initial_announcement_tracker,
+			pending: FluentLayout.step_announcement_tracker,
+			plan: no_announcement_asks,
+			resolve: |tracker, _, _| tracker,
+		},
+		|tracker_sig| body(tracker_sig.map(|t| t.current)),
+	)
+
+	## Invisible zero-footprint announcement anchor that automatically increments `seq`
+	## whenever `input` becomes non-empty or changes.
+	hosted_announce_tracked : Signal(ctx, AnnouncementInput) -> Elem(ctx)
+	hosted_announce_tracked = |input| FluentLayout.with_tracked_announcement(
+		input,
+		|event| FluentLayout.hosted_announce(event),
 	)
 
 	# --- Pure helpers (exported for unit testing) ---
@@ -1241,14 +1332,96 @@ FluentLayout := [].{
 		}
 	}
 
-	## Accessibility of a status label: `Role::Status`, polite or no live region.
-	status_a11y : [Polite, Quiet] -> Primitive.A11y
+	## Map a status-text [Announcement] politeness to its spec attribute word.
+	announcement_word : Announcement -> Str
+	announcement_word = |announcement| match announcement {
+		Quiet => "quiet"
+		Polite => "polite"
+		Assertive => "assertive"
+	}
+
+	## Accessibility of a status label: `Role::Status` with quiet, polite, or assertive live-region politeness.
+	status_a11y : Announcement -> Primitive.A11y
 	status_a11y = |announcement| Primitive.A11y.{
 		role: Role(Status),
 		live: match announcement {
-			Polite => Polite
 			Quiet => Off
+			Polite => Polite
+			Assertive => Assertive
 		},
+	}
+
+	## Encode an [AnnouncementEvent] into the `a11y-announce` wire format:
+	## `"<seq>|<politeness>|<kind>|<activity_id>|<display_text>"`, or `""` when
+	## `text` is empty/whitespace. Any `|` or line breaks in `activity` are sanitized.
+	encode_a11y_announce : AnnouncementEvent -> Str
+	encode_a11y_announce = |event| {
+		display_text = sanitize_announce_text(event.text)
+		if display_text.is_empty() {
+			return ""
+		}
+		politeness = match event.politeness {
+			Polite => "polite"
+			Assertive => "assertive"
+		}
+		kind = match event.kind {
+			ActionCompleted => "action-completed"
+			ActionAborted => "action-aborted"
+			ItemAdded => "item-added"
+			ItemRemoved => "item-removed"
+			Other => "other"
+		}
+		activity_id = sanitize_activity_id(event.activity)
+		"${event.seq.to_str()}|${politeness}|${kind}|${activity_id}|${display_text}"
+	}
+
+	## Initial silent [AnnouncementTracker] (`seq: 0`, empty text).
+	initial_announcement_tracker : AnnouncementTracker
+	initial_announcement_tracker = AnnouncementTracker.{
+		seq: 0,
+		current: AnnouncementEvent.{ seq: 0, text: "" },
+	}
+
+	## Advance an [AnnouncementTracker] when the desired [AnnouncementInput] changes.
+	## Preserves `seq` monotonically across clears and increments `seq` whenever
+	## a non-empty announcement enters or changes.
+	step_announcement_tracker : AnnouncementTracker, AnnouncementInput -> AnnouncementTracker
+	step_announcement_tracker = |prev, next| {
+		cleaned = sanitize_announce_text(next.text)
+		if cleaned.is_empty() {
+			AnnouncementTracker.{
+				seq: prev.seq,
+				current: AnnouncementEvent.{
+					seq: prev.seq,
+					text: "",
+					politeness: next.politeness,
+					kind: next.kind,
+					activity: next.activity,
+				},
+			}
+		} else {
+			activity = sanitize_activity_id(next.activity)
+			same_active = !prev.current.text.is_empty()
+				and prev.current.text == cleaned
+				and prev.current.politeness == next.politeness
+				and prev.current.kind == next.kind
+				and prev.current.activity == activity
+			if same_active {
+				prev
+			} else {
+				seq = prev.seq + 1
+				AnnouncementTracker.{
+					seq,
+					current: AnnouncementEvent.{
+						seq,
+						text: cleaned,
+						politeness: next.politeness,
+						kind: next.kind,
+						activity,
+					},
+				}
+			}
+		}
 	}
 
 	## A zero-inset, absolutely positioned layer that fills its parent's padding box.
@@ -1258,6 +1431,27 @@ FluentLayout := [].{
 		inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
 	}
 }
+
+sanitize_activity_id : Str -> Str
+sanitize_activity_id = |raw| {
+	cleaned = raw
+		.replace_each("|", "-")
+		.replace_each("\r", " ")
+		.replace_each("\n", " ")
+		.trim()
+	if (cleaned.is_empty()) "app" else cleaned
+}
+
+sanitize_announce_text : Str -> Str
+sanitize_announce_text = |raw|
+	raw
+		.replace_each("\r\n", " ")
+		.replace_each("\r", " ")
+		.replace_each("\n", " ")
+		.trim()
+
+no_announcement_asks : FluentLayout.AnnouncementInput -> List(Engine.Ask({}, []))
+no_announcement_asks = |_| []
 
 unit_clamp : F64 -> F64
 unit_clamp = |value| if (value >= 0.0) value.min(1.0) else 0.0
@@ -2437,4 +2631,94 @@ expect {
 		and actual_spacer == expected_spacer
 		and actual_flex == expected_flex
 		and single_surface_bytes > 0
+}
+
+## Status labels support `Assertive` live-region politeness (`a11y-live="assertive"` and
+## `announcement="assertive"`) alongside `Polite` and `Quiet`.
+expect {
+	mount_bytes = |build| Engine.mounts(Engine.program(build))
+	assertive = FluentLayout.status_a11y(Assertive)
+	actual_assertive = mount_bytes(
+		|| FluentLayout.hosted_status_text(Engine.const("Connection lost"), { announcement: Assertive, text: { tone: CriticalText } }),
+	)
+	expected_assertive = mount_bytes(
+		|| Engine.element(
+			"prim-text",
+			[
+				Engine.attr("text-style", "body"),
+				Engine.attr("text-tone", "critical"),
+				Engine.attr("a11y-role", "status"),
+				Engine.attr("a11y-live", "assertive"),
+				Engine.attr("spec-kind", "status-text"),
+				Engine.attr("announcement", "assertive"),
+			],
+			[Engine.text_s(Engine.const("Connection lost"))],
+		),
+	)
+	assertive.role == Role(Status)
+		and assertive.live == Assertive
+		and [Quiet, Polite, Assertive].map(FluentLayout.announcement_word) == ["quiet", "polite", "assertive"]
+		and actual_assertive == expected_assertive
+}
+
+## `encode_a11y_announce` formats the exact Proposal 06 wire payload, sanitizes `|` and
+## newlines in `activity`, returns empty string for blank text, and `step_announcement_tracker`
+## advances `seq` monotonically across changes and clears.
+expect {
+	default_ev = FluentLayout.AnnouncementEvent.{ seq: 1, text: "Saved changes" }
+	assertive_ev = FluentLayout.AnnouncementEvent.{
+		seq: 7,
+		text: "Invalid date\nTry again",
+		politeness: Assertive,
+		kind: ActionAborted,
+		activity: "roc|validation|due-date",
+	}
+	completed_ev = FluentLayout.AnnouncementEvent.{
+		seq: 2,
+		text: "Reconciled 12 rows",
+		politeness: Polite,
+		kind: ActionCompleted,
+		activity: "  ",
+	}
+	added_ev = FluentLayout.AnnouncementEvent.{ seq: 3, text: "Added", kind: ItemAdded, activity: "roc.list" }
+	removed_ev = FluentLayout.AnnouncementEvent.{ seq: 4, text: "Removed", kind: ItemRemoved, activity: "roc.list" }
+	blank_ev = FluentLayout.AnnouncementEvent.{ seq: 5, text: "   \n  " }
+
+	t0 = FluentLayout.initial_announcement_tracker
+	t1 = FluentLayout.step_announcement_tracker(t0, FluentLayout.AnnouncementInput.{ text: "First error", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+	t1_same = FluentLayout.step_announcement_tracker(t1, FluentLayout.AnnouncementInput.{ text: "First error", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+	t2 = FluentLayout.step_announcement_tracker(t1_same, FluentLayout.AnnouncementInput.{ text: "Second error", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+	t_clear = FluentLayout.step_announcement_tracker(t2, FluentLayout.AnnouncementInput.{ text: "", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+	t3 = FluentLayout.step_announcement_tracker(t_clear, FluentLayout.AnnouncementInput.{ text: "Second error", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.name" })
+
+	announce_bytes = Engine.mounts(
+		Engine.program(
+			|| FluentLayout.hosted_vstack(
+				{},
+				[
+					FluentLayout.hosted_announce(Engine.const(default_ev)),
+					FluentLayout.hosted_announce(Engine.const(blank_ev)),
+					FluentLayout.hosted_announce_tracked(Engine.const(FluentLayout.AnnouncementInput.{ text: "Loaded", kind: ActionCompleted, activity: "roc.worker" })),
+				],
+			),
+		),
+	)
+
+	FluentLayout.encode_a11y_announce(default_ev) == "1|polite|other|app|Saved changes"
+		and FluentLayout.encode_a11y_announce(assertive_ev) == "7|assertive|action-aborted|roc-validation-due-date|Invalid date Try again"
+		and FluentLayout.encode_a11y_announce(completed_ev) == "2|polite|action-completed|app|Reconciled 12 rows"
+		and FluentLayout.encode_a11y_announce(added_ev) == "3|polite|item-added|roc.list|Added"
+		and FluentLayout.encode_a11y_announce(removed_ev) == "4|polite|item-removed|roc.list|Removed"
+		and FluentLayout.encode_a11y_announce(blank_ev) == ""
+		and t0.seq == 0
+		and t1.seq == 1
+		and FluentLayout.encode_a11y_announce(t1.current) == "1|assertive|action-aborted|roc.validation.name|First error"
+		and t1_same == t1
+		and t2.seq == 2
+		and FluentLayout.encode_a11y_announce(t2.current) == "2|assertive|action-aborted|roc.validation.name|Second error"
+		and t_clear.seq == 2
+		and FluentLayout.encode_a11y_announce(t_clear.current) == ""
+		and t3.seq == 3
+		and FluentLayout.encode_a11y_announce(t3.current) == "3|assertive|action-aborted|roc.validation.name|Second error"
+		and announce_bytes > 0
 }

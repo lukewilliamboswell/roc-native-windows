@@ -515,7 +515,10 @@ Ui := [].{
 	text_with : Signal(ctx, Str), TextProps -> Elem(ctx)
 	text_with = |value, props| FluentLayout.hosted_text_with(value, fluent_text_props(props))
 
-	StatusTextProps := { announcement : [Polite, Quiet] ?? Polite, text : TextProps ?? {} }
+	## Live-region politeness for persistent status text: `Quiet`, `Polite`, or `Assertive`.
+	Announcement : FluentLayout.Announcement
+
+	StatusTextProps := { announcement : Announcement ?? Polite, text : TextProps ?? {} }
 
 	## Persistent feedback that can announce a changed message without moving focus.
 	status_text : Signal(ctx, Str), StatusTextProps -> Elem(ctx)
@@ -523,6 +526,31 @@ Ui := [].{
 		message,
 		{ announcement: props.announcement, text: fluent_text_props(props.text) },
 	)
+
+	## Interruption priority of an imperative accessibility announcement (`Polite` or `Assertive`).
+	AnnouncementPoliteness : FluentLayout.AnnouncementPoliteness
+
+	## Semantic category of an imperative accessibility announcement (`ActionCompleted`,
+	## `ActionAborted`, `ItemAdded`, `ItemRemoved`, or `Other`).
+	AnnouncementKind : FluentLayout.AnnouncementKind
+
+	## One imperative screen-reader announcement (`UiaRaiseNotificationEvent`).
+	## Increment `seq` whenever a new announcement should fire, even if `text`
+	## repeats an earlier message; empty `text` suppresses emission.
+	AnnouncementEvent : FluentLayout.AnnouncementEvent
+
+	## Format an [AnnouncementEvent] into the `a11y-announce` wire payload, or `""` when empty.
+	encode_a11y_announce : AnnouncementEvent -> Str
+	encode_a11y_announce = FluentLayout.encode_a11y_announce
+
+	## Attach an imperative `a11y-announce` attribute to a primitive element.
+	announce_attr : Signal(ctx, AnnouncementEvent) -> Engine.Attr(ctx)
+	announce_attr = FluentLayout.announce_attr
+
+	## Invisible zero-footprint announcement anchor for imperative notifications
+	## such as async worker completions and transient toasts.
+	announce : Signal(ctx, AnnouncementEvent) -> Elem(ctx)
+	announce = FluentLayout.hosted_announce
 
 	## A Windows 11 Segoe Fluent Icons glyph (with automatic Segoe MDL2 Assets
 	## fallback on Windows 10), or an explicit Unicode codepoint.
@@ -4472,4 +4500,74 @@ expect {
 		and ui_wire_contains(lob_bytes, "Reporting region")
 		and ui_wire_contains(lob_bytes, "accessible-only")
 		and !ui_wire_contains(lob_bytes, "Collapsed body")
+}
+
+## `Ui.status_text` supports `Assertive` live-region politeness and `Ui.announce` emits
+## `a11y-announce` wire payloads cleanly.
+expect {
+	assertive_status = ui_mount_wire_bytes(
+		|| Ui.status_text(Engine.const("Worker failed"), { announcement: Assertive, text: { tone: CriticalText } }),
+	)
+	quiet_status = ui_mount_wire_bytes(
+		|| Ui.status_text(Engine.const("Idle"), { announcement: Quiet }),
+	)
+	worker_ev = Ui.AnnouncementEvent.{
+		seq: 3,
+		text: "Reconciliation complete",
+		politeness: Polite,
+		kind: ActionCompleted,
+		activity: "roc.worker.reconcile",
+	}
+	announce_bytes = ui_mount_wire_bytes(|| Ui.announce(Engine.const(worker_ev)))
+	silent_bytes = ui_mount_wire_bytes(|| Ui.announce(Engine.const(Ui.AnnouncementEvent.{ seq: 0, text: "" })))
+	expected_silent = ui_mount_wire_bytes(
+		|| Primitive.static_box(
+			{
+				layout: Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0), shrink: 0.0 },
+				extra_attrs: [
+					Engine.attr("spec-kind", "announce"),
+					Engine.attr_presence("a11y-announce", Engine.const(Absent)),
+				],
+			},
+			[],
+		),
+	)
+
+	Ui.encode_a11y_announce(worker_ev) == "3|polite|action-completed|roc.worker.reconcile|Reconciliation complete"
+		and ui_wire_contains(assertive_status, "a11y-live")
+		and ui_wire_contains(assertive_status, "assertive")
+		and !ui_wire_contains(quiet_status, "a11y-live")
+		and ui_wire_contains(announce_bytes, "a11y-announce")
+		and ui_wire_contains(announce_bytes, "3|polite|action-completed|roc.worker.reconcile|Reconciliation complete")
+		and silent_bytes == expected_silent
+		and !ui_wire_contains(silent_bytes, "polite")
+		and !ui_wire_contains(silent_bytes, "assertive")
+}
+
+## `Ui.info_bar`, `Ui.menu_button`, `Ui.date_field`, and `Ui.time_field` wire imperative
+## announcements and `a11y-action` handlers cleanly.
+expect {
+	bar_bytes = ui_mount_wire_bytes(
+		|| Ui.info_bar({ severity: Engine.const(Critical), title: Engine.const("Error"), message: Engine.const("Disk full") }),
+	)
+	triggers_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			{ date: NoDate, time: NoTime },
+			|local| Ui.vstack(
+				{},
+				[
+					Ui.menu_button(
+						Engine.const("Actions"),
+						{},
+						[MenuAction({ key: "run", label: Engine.const("Run"), on_select: local.set_value(|s, _| s) })],
+					),
+					Ui.date_field(local.signal().map(|s| s.date), { label: Engine.const("Due"), on_change: local.set_value(|s, date| { ..s, date }) }),
+					Ui.time_field(local.signal().map(|s| s.time), { label: Engine.const("At"), on_change: local.set_value(|s, time| { ..s, time }) }),
+				],
+			),
+		),
+	)
+
+	ui_wire_contains(bar_bytes, "1|assertive|action-aborted|roc.infobar.error|Error: Disk full")
+		and ui_wire_contains(triggers_bytes, "a11y-action")
 }

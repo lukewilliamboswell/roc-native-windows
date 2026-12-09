@@ -1,5 +1,6 @@
 import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
 import FluentControls
+import FluentLayout
 import FluentTokens
 import Primitive
 import SystemFacts
@@ -1128,6 +1129,7 @@ glyph_button_view : {
 	focusable : Bool,
 	expanded : Signal(ctx, [Unset, Expanded(Bool)]),
 	on_press : HandlerOf(ctx, Engine.Click),
+	on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)))],
 	variant : Signal(ctx, FluentTokens.ButtonVariantTokens),
 	reduced_motion : Signal(ctx, Bool),
 	layout : Primitive.Layout,
@@ -1137,6 +1139,10 @@ glyph_button_view = |cfg| Engine.state(
 	{ hovered: Bool.False, pressed: Bool.False },
 	|local| {
 		enabled = cfg.enabled.lift()
+		on_a11y_l = match cfg.on_a11y_action {
+			NoHandler => NoHandler
+			Handle(handler) => Handle(handler.lift())
+		}
 		on_hover = local.set_value(|s, hovered| { ..s, hovered, pressed: if (hovered) s.pressed else Bool.False })
 		on_down = local.set_value(
 			|s, ev| match ev {
@@ -1182,6 +1188,7 @@ glyph_button_view = |cfg| Engine.state(
 					on_hover_change: Handle(on_hover),
 					on_pointer_down: Handle(on_down),
 					on_pointer_up: Handle(on_up),
+					on_a11y_action: on_a11y_l,
 				},
 			},
 			[Primitive.text(Engine.const(cfg.glyph), { style: look.map(|st| glyph_paint(cfg.glyph_size, st.text)) })],
@@ -1207,8 +1214,8 @@ label_view = |label, enabled, picker| Engine.when(
 )
 
 ## Inline validation feedback below a picker field.
-error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
-error_view = |invalid, message, label, picker| Engine.when(
+error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, FluentLayout.AnnouncementEvent), Signal(ctx, FluentPickers.PickerTokens) -> Elem(ctx)
+error_view = |invalid, message, label, announce, picker| Engine.when(
 	invalid,
 	|| Primitive.text(
 		message,
@@ -1219,9 +1226,10 @@ error_view = |invalid, message, label, picker| Engine.when(
 				|text| Primitive.A11y.{
 					id: FluentControls.text_field_a11y_id(text, "feedback"),
 					role: Role(Status),
-					live: Polite,
+					live: Assertive,
 				},
 			),
+			extra_attrs: [FluentLayout.announce_attr(announce)],
 		},
 	),
 	|| empty_box({}),
@@ -1243,6 +1251,7 @@ picker_field_view : {
 	on_focus : HandlerOf(ctx, Bool),
 	on_hover : HandlerOf(ctx, Bool),
 	on_toggle : HandlerOf(ctx, Engine.Click),
+	on_toggle_a11y : HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)),
 	glyph : Str,
 	toggle_name : Str,
 	reference : Str,
@@ -1296,6 +1305,7 @@ picker_field_view = |cfg| {
 		focusable: Bool.True,
 		expanded: cfg.open.map(|open| Expanded(open)),
 		on_press: cfg.on_toggle,
+		on_a11y_action: Handle(cfg.on_toggle_a11y),
 		variant: cfg.picker.map(|p| p.toggle),
 		reduced_motion: cfg.picker.map(|p| p.reduced_motion),
 		layout: Primitive.Layout.{ dir: Stack, align: Center, justify: Center, w: Px(32.0), h: Pct(100.0), shrink: 0.0 },
@@ -1344,6 +1354,7 @@ DateLocal : {
 	draft : [Clean, Dirty(Str)],
 	draft_base : FluentPickers.DateSelection,
 	error : [Valid, Invalid(FluentPickers.DateError)],
+	error_seq : U64,
 	hovered : Bool,
 	focused : Bool,
 	open : Bool,
@@ -1365,6 +1376,7 @@ initial_date_local = {
 	draft: Clean,
 	draft_base: NoDate,
 	error: Valid,
+	error_seq: 0,
 	hovered: Bool.False,
 	focused: Bool.False,
 	open: Bool.False,
@@ -1398,7 +1410,7 @@ date_key_state = |s, reading, event| match event {
 	Err(_) => s
 	Ok(key) =>
 		match FluentPickers.field_key_action(key) {
-			Commit => commit_date_state(s, reading)
+			Commit => commit_date_state(s, reading, Bool.True)
 			Revert => { ..s, draft: Clean, error: Valid, open: Bool.False }
 			OpenPicker => if (reading.enabled) open_calendar(s, reading) else s
 			Ignored => s
@@ -1414,7 +1426,7 @@ date_focus_state = |s, reading, focused|
 	if focused {
 		{ ..s, focused }
 	} else {
-		committed = commit_date_state(s, reading)
+		committed = commit_date_state(s, reading, Bool.False)
 		{ ..committed, focused }
 	}
 
@@ -1424,12 +1436,29 @@ committed_date = |reading| match FluentPickers.resolve_date_draft(active_date_dr
 	Unchanged | Reject(_) => reading.value
 }
 
-commit_date_state : DateLocal, DateReading -> DateLocal
-commit_date_state = |s, reading| match FluentPickers.resolve_date_draft(active_date_draft(s, reading.value), reading.bounds) {
+commit_date_state : DateLocal, DateReading, Bool -> DateLocal
+commit_date_state = |s, reading, force_reannounce| match FluentPickers.resolve_date_draft(active_date_draft(s, reading.value), reading.bounds) {
 	Unchanged => { ..s, draft: Clean, error: Valid }
 	Commit(_) => { ..s, draft: Clean, error: Valid }
-	Reject(err) => { ..s, error: Invalid(err) }
+	Reject(err) => {
+		next_seq = if (force_reannounce or active_date_error(s, reading.value) != Invalid(err)) s.error_seq + 1 else s.error_seq
+		{ ..s, error: Invalid(err), error_seq: next_seq }
+	}
 }
+
+date_error_announce : DateLocal, FluentPickers.DateSelection, Str, Str -> FluentLayout.AnnouncementEvent
+date_error_announce = |s, current, label, msg|
+	if active_date_error(s, current) == Valid or s.error_seq == 0 {
+		FluentLayout.AnnouncementEvent.{ seq: s.error_seq, text: "" }
+	} else {
+		FluentLayout.AnnouncementEvent.{
+			seq: s.error_seq,
+			text: msg,
+			politeness: Assertive,
+			kind: ActionAborted,
+			activity: FluentControls.validation_activity_id(label),
+		}
+	}
 
 open_calendar : DateLocal, DateReading -> DateLocal
 open_calendar = |s, reading| {
@@ -1445,6 +1474,20 @@ toggle_calendar_state = |s, reading|
 		open_calendar(s, reading)
 	} else {
 		s
+	}
+
+## Apply a UIA `a11y-action` (`Expand`, `Collapse`, `Click`) to the date picker popup trigger.
+date_toggle_a11y_state : DateLocal, DateReading, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError) -> DateLocal
+date_toggle_a11y_state = |s, reading, ev|
+	if !reading.enabled {
+		s
+	} else {
+		match ev {
+			Ok(Expand) => if (s.open) s else open_calendar(s, reading)
+			Ok(Collapse) => if (s.open) { ..s, open: Bool.False } else s
+			Ok(Click) => toggle_calendar_state(s, reading)
+			_ => s
+		}
 	}
 
 grid_key_selection : DateReading, Try(Primitive.KeyEvent, Primitive.KeyDecodeError) -> FluentPickers.DateSelection
@@ -1522,12 +1565,16 @@ date_picker_view = |value, props, tokens| Engine.state(
 				Invalid(err) => FluentPickers.date_error_message(err, b)
 			},
 		)
+		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+			|{ state: s, value: current, label, message: msg }| date_error_announce(s, current, label, msg),
+		)
 
 		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
 		on_hover = local.set_value(|s, hovered| { ..s, hovered })
 		on_key = on_change_l.from_payload_by(reading, date_key_selection).also(local.set_value_by(reading, date_key_state))
 		on_focus = on_change_l.from_payload_by(reading, date_focus_selection).also(local.set_value_by(reading, date_focus_state))
 		on_toggle = local.set_value_by(reading, |s, r, _| toggle_calendar_state(s, r))
+		on_toggle_a11y = local.set_value_by(reading, date_toggle_a11y_state)
 		on_grid_key = on_change_l.from_payload_by(reading, grid_key_selection).also(local.set_value_by(bounds, grid_key_state))
 		on_grid_focus = local.set_value(|s, grid_focused| { ..s, grid_focused })
 		on_prev = local.set_value_by(bounds, |s, b, _| nav_state(s, b, -1))
@@ -1573,11 +1620,12 @@ date_picker_view = |value, props, tokens| Engine.state(
 					on_focus,
 					on_hover,
 					on_toggle,
+					on_toggle_a11y,
 					glyph: "\u(E787)",
 					toggle_name: "Choose date",
 					reference: props.reference,
 				}),
-				error_view(invalid, message, label_l, picker),
+				error_view(invalid, message, label_l, error_announce, picker),
 				Engine.when(
 					open,
 					|| calendar_view({
@@ -1660,6 +1708,7 @@ calendar_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_prev,
+				on_a11y_action: NoHandler,
 				variant: nav_variant,
 				reduced_motion: reduced,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 3.0, bottom: 7.0, left: 3.0 }),
@@ -1673,6 +1722,7 @@ calendar_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_next,
+				on_a11y_action: NoHandler,
 				variant: nav_variant,
 				reduced_motion: reduced,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 7.0, bottom: 7.0, left: 3.0 }),
@@ -1949,6 +1999,7 @@ TimeLocal : {
 	draft : [Clean, Dirty(Str)],
 	draft_base : FluentPickers.TimeSelection,
 	error : [Valid, Invalid(FluentPickers.TimeError)],
+	error_seq : U64,
 	hovered : Bool,
 	focused : Bool,
 	open : Bool,
@@ -1969,6 +2020,7 @@ initial_time_local = {
 	draft: Clean,
 	draft_base: NoTime,
 	error: Valid,
+	error_seq: 0,
 	hovered: Bool.False,
 	focused: Bool.False,
 	open: Bool.False,
@@ -2011,12 +2063,29 @@ committed_time = |reading, increment| match FluentPickers.resolve_time_draft(act
 	Unchanged | Reject(_) => reading.value
 }
 
-commit_time_state : TimeLocal, TimeReading, U8 -> TimeLocal
-commit_time_state = |s, reading, increment| match FluentPickers.resolve_time_draft(active_time_draft(s, reading.value), increment) {
+commit_time_state : TimeLocal, TimeReading, U8, Bool -> TimeLocal
+commit_time_state = |s, reading, increment, force_reannounce| match FluentPickers.resolve_time_draft(active_time_draft(s, reading.value), increment) {
 	Unchanged => { ..s, draft: Clean, error: Valid }
 	Commit(_) => { ..s, draft: Clean, error: Valid }
-	Reject(err) => { ..s, error: Invalid(err) }
+	Reject(err) => {
+		next_seq = if (force_reannounce or active_time_error(s, reading.value) != Invalid(err)) s.error_seq + 1 else s.error_seq
+		{ ..s, error: Invalid(err), error_seq: next_seq }
+	}
 }
+
+time_error_announce : TimeLocal, FluentPickers.TimeSelection, Str, Str -> FluentLayout.AnnouncementEvent
+time_error_announce = |s, current, label, msg|
+	if active_time_error(s, current) == Valid or s.error_seq == 0 {
+		FluentLayout.AnnouncementEvent.{ seq: s.error_seq, text: "" }
+	} else {
+		FluentLayout.AnnouncementEvent.{
+			seq: s.error_seq,
+			text: msg,
+			politeness: Assertive,
+			kind: ActionAborted,
+			activity: FluentControls.validation_activity_id(label),
+		}
+	}
 
 open_time_panel : TimeLocal, TimeReading, U8 -> TimeLocal
 open_time_panel = |s, reading, increment| { ..s, open: Bool.True, pending: time_anchor(active_time_draft(s, reading.value), reading.value, increment) }
@@ -2032,7 +2101,7 @@ time_key_state = |s, reading, event, increment| match event {
 	Err(_) => s
 	Ok(key) =>
 		match FluentPickers.field_key_action(key) {
-			Commit => commit_time_state(s, reading, increment)
+			Commit => commit_time_state(s, reading, increment, Bool.True)
 			Revert => { ..s, draft: Clean, error: Valid, open: Bool.False }
 			OpenPicker => if (reading.enabled) open_time_panel(s, reading, increment) else s
 			Ignored => s
@@ -2047,7 +2116,7 @@ time_focus_state = |s, reading, focused, increment|
 	if focused {
 		{ ..s, focused }
 	} else {
-		committed = commit_time_state(s, reading, increment)
+		committed = commit_time_state(s, reading, increment, Bool.False)
 		{ ..committed, focused }
 	}
 
@@ -2059,6 +2128,20 @@ toggle_time_state = |s, reading, increment|
 		open_time_panel(s, reading, increment)
 	} else {
 		s
+	}
+
+## Apply a UIA `a11y-action` (`Expand`, `Collapse`, `Click`) to the time picker popup trigger.
+time_toggle_a11y_state : TimeLocal, TimeReading, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError), U8 -> TimeLocal
+time_toggle_a11y_state = |s, reading, ev, increment|
+	if !reading.enabled {
+		s
+	} else {
+		match ev {
+			Ok(Expand) => if (s.open) s else open_time_panel(s, reading, increment)
+			Ok(Collapse) => if (s.open) { ..s, open: Bool.False } else s
+			Ok(Click) => toggle_time_state(s, reading, increment)
+			_ => s
+		}
 	}
 
 column_key_selection : TimeReading, Try(Primitive.KeyEvent, Primitive.KeyDecodeError) -> FluentPickers.TimeSelection
@@ -2111,6 +2194,9 @@ time_picker_view = |value, props, tokens| Engine.state(
 				Invalid(err) => FluentPickers.time_error_message(err)
 			},
 		)
+		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+			|{ state: s, value: current, label, message: msg }| time_error_announce(s, current, label, msg),
+		)
 
 		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
 		on_hover = local.set_value(|s, hovered| { ..s, hovered })
@@ -2123,6 +2209,7 @@ time_picker_view = |value, props, tokens| Engine.state(
 				.from_payload_by(reading, |r, focused| time_focus_selection(r, focused, increment))
 				.also(local.set_value_by(reading, |s, r, focused| time_focus_state(s, r, focused, increment)))
 		on_toggle = local.set_value_by(reading, |s, r, _| toggle_time_state(s, r, increment))
+		on_toggle_a11y = local.set_value_by(reading, |s, r, ev| time_toggle_a11y_state(s, r, ev, increment))
 		on_step = |column, steps| local.set_value(|s, _| when_action(s, column, Step(steps), clock))
 		on_column_key = |column|
 			on_change_l
@@ -2170,11 +2257,12 @@ time_picker_view = |value, props, tokens| Engine.state(
 					on_focus,
 					on_hover,
 					on_toggle,
+					on_toggle_a11y,
 					glyph: "\u(E823)",
 					toggle_name: "Choose time",
 					reference: props.reference,
 				}),
-				error_view(invalid, message, label_l, picker),
+				error_view(invalid, message, label_l, error_announce, picker),
 				Engine.when(
 					open,
 					|| time_panel_view({
@@ -2264,6 +2352,7 @@ time_panel_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_accept,
+				on_a11y_action: NoHandler,
 				variant: command_variant,
 				reduced_motion: reduced,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 2.0, bottom: 4.0, left: 4.0 }),
@@ -2277,6 +2366,7 @@ time_panel_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_dismiss,
+				on_a11y_action: NoHandler,
 				variant: command_variant,
 				reduced_motion: reduced,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 4.0, bottom: 4.0, left: 2.0 }),
@@ -2346,6 +2436,7 @@ time_column_view = |cfg| Engine.state(
 					focusable: Bool.False,
 					expanded: Engine.const(Unset),
 					on_press: handler,
+					on_a11y_action: NoHandler,
 					variant: picker.map(|p| p.spinner_arrow),
 					reduced_motion: picker.map(|p| p.reduced_motion),
 					layout: Primitive.Layout.{ dir: Stack, align: Center, justify: Center, h: Px(34.0) },
@@ -2491,6 +2582,7 @@ hosted_glyph_button_view : {
 	focusable : Bool,
 	expanded : Signal(ctx, [Unset, Expanded(Bool)]),
 	on_press : HandlerOf(ctx, Engine.Click),
+	on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)))],
 	layout : Primitive.Layout,
 	radius : F32,
 } -> Elem(ctx)
@@ -2513,6 +2605,7 @@ hosted_glyph_button_view = |cfg| Primitive.static_box(
 			focusable: if (cfg.focusable) FocusableS(cfg.enabled) else NotFocusable,
 			capture_pointer: CaptureOnPress,
 			on_click: OnClick(cfg.on_press),
+			on_a11y_action: cfg.on_a11y_action,
 		},
 		extra_attrs: [
 			Engine.attr_presence("cursor", cfg.enabled.map(|en| if (en) Present("pointer") else Absent)),
@@ -2572,8 +2665,8 @@ hosted_label_view = |label, enabled| Engine.when(
 	|| empty_box({}),
 )
 
-hosted_error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str) -> Elem(ctx)
-hosted_error_view = |invalid, message, label| Engine.when(
+hosted_error_view : Signal(ctx, Bool), Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, FluentLayout.AnnouncementEvent) -> Elem(ctx)
+hosted_error_view = |invalid, message, label, announce| Engine.when(
 	invalid,
 	|| Primitive.static_text(
 		message,
@@ -2585,10 +2678,11 @@ hosted_error_view = |invalid, message, label| Engine.when(
 			},
 			a11y: Primitive.A11y.{
 				role: Role(Status),
-				live: Polite,
+				live: Assertive,
 			},
 			extra_attrs: [
 				Engine.attr_presence("a11y-id", label.map(|text| if (text.is_empty()) Absent else Present(FluentControls.text_field_a11y_id(text, "feedback")))),
+				FluentLayout.announce_attr(announce),
 			],
 		},
 	),
@@ -2607,6 +2701,7 @@ hosted_picker_field_view : {
 	on_key : HandlerOf(ctx, Try(Primitive.KeyEvent, Primitive.KeyDecodeError)),
 	on_focus : HandlerOf(ctx, Bool),
 	on_toggle : HandlerOf(ctx, Engine.Click),
+	on_toggle_a11y : HandlerOf(ctx, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)),
 	glyph : Str,
 	toggle_name : Str,
 	reference : Str,
@@ -2624,6 +2719,7 @@ hosted_picker_field_view = |cfg| {
 		focusable: Bool.True,
 		expanded: cfg.open.map(|open| Expanded(open)),
 		on_press: cfg.on_toggle,
+		on_a11y_action: Handle(cfg.on_toggle_a11y),
 		layout: Primitive.Layout.{ dir: Stack, align: Center, justify: Center, w: Px(32.0), h: Pct(100.0), shrink: 0.0 },
 		radius: 4.0,
 	})
@@ -2765,11 +2861,15 @@ hosted_date_picker_view = |value, props| Engine.state(
 				Invalid(err) => FluentPickers.date_error_message(err, b)
 			},
 		)
+		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+			|{ state: s, value: current, label, message: msg }| date_error_announce(s, current, label, msg),
+		)
 
 		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
 		on_key = on_change_l.from_payload_by(reading, date_key_selection).also(local.set_value_by(reading, date_key_state))
 		on_focus = on_change_l.from_payload_by(reading, date_focus_selection).also(local.set_value_by(reading, date_focus_state))
 		on_toggle = local.set_value_by(reading, |s, r, _| toggle_calendar_state(s, r))
+		on_toggle_a11y = local.set_value_by(reading, date_toggle_a11y_state)
 		on_grid_key = on_change_l.from_payload_by(reading, grid_key_selection).also(local.set_value_by(bounds, grid_key_state))
 		on_grid_focus = local.set_value(|s, grid_focused| { ..s, grid_focused })
 		on_prev = local.set_value_by(bounds, |s, b, _| nav_state(s, b, -1))
@@ -2806,11 +2906,12 @@ hosted_date_picker_view = |value, props| Engine.state(
 					on_key,
 					on_focus,
 					on_toggle,
+					on_toggle_a11y,
 					glyph: "\u(E787)",
 					toggle_name: "Choose date",
 					reference: props.reference,
 				}),
-				hosted_error_view(invalid, message, label_l),
+				hosted_error_view(invalid, message, label_l, error_announce),
 				Engine.when(
 					open,
 					|| hosted_calendar_view({
@@ -2889,6 +2990,7 @@ hosted_calendar_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_prev,
+				on_a11y_action: NoHandler,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 3.0, bottom: 7.0, left: 3.0 }),
 				radius: 4.0,
 			}),
@@ -2903,6 +3005,7 @@ hosted_calendar_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_next,
+				on_a11y_action: NoHandler,
 				layout: nav_layout(Primitive.Edges.{ top: 6.0, right: 7.0, bottom: 7.0, left: 3.0 }),
 				radius: 4.0,
 			}),
@@ -3160,6 +3263,9 @@ hosted_time_picker_view = |value, props| Engine.state(
 				Invalid(err) => FluentPickers.time_error_message(err)
 			},
 		)
+		error_announce = { state, value: value_l, label: label_l, message }.Engine.Signal.map(
+			|{ state: s, value: current, label, message: msg }| time_error_announce(s, current, label, msg),
+		)
 
 		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
 		on_key =
@@ -3171,6 +3277,7 @@ hosted_time_picker_view = |value, props| Engine.state(
 				.from_payload_by(reading, |r, focused| time_focus_selection(r, focused, increment))
 				.also(local.set_value_by(reading, |s, r, focused| time_focus_state(s, r, focused, increment)))
 		on_toggle = local.set_value_by(reading, |s, r, _| toggle_time_state(s, r, increment))
+		on_toggle_a11y = local.set_value_by(reading, |s, r, ev| time_toggle_a11y_state(s, r, ev, increment))
 		on_step = |column, steps| local.set_value(|s, _| when_action(s, column, Step(steps), clock))
 		on_column_key = |column|
 			on_change_l
@@ -3209,11 +3316,12 @@ hosted_time_picker_view = |value, props| Engine.state(
 					on_key,
 					on_focus,
 					on_toggle,
+					on_toggle_a11y,
 					glyph: "\u(E823)",
 					toggle_name: "Choose time",
 					reference: props.reference,
 				}),
-				hosted_error_view(invalid, message, label_l),
+				hosted_error_view(invalid, message, label_l, error_announce),
 				Engine.when(
 					open,
 					|| hosted_time_panel_view({
@@ -3291,6 +3399,7 @@ hosted_time_panel_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_accept,
+				on_a11y_action: NoHandler,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 2.0, bottom: 4.0, left: 4.0 }),
 				radius: 4.0,
 			}),
@@ -3305,6 +3414,7 @@ hosted_time_panel_view = |cfg| {
 				focusable: Bool.True,
 				expanded: Engine.const(Unset),
 				on_press: cfg.on_dismiss,
+				on_a11y_action: NoHandler,
 				layout: command_layout(Primitive.Edges.{ top: 4.0, right: 4.0, bottom: 4.0, left: 2.0 }),
 				radius: 4.0,
 			}),
@@ -3370,6 +3480,7 @@ hosted_time_column_view = |cfg| Engine.state(
 					focusable: Bool.False,
 					expanded: Engine.const(Unset),
 					on_press: handler,
+					on_a11y_action: NoHandler,
 					layout: Primitive.Layout.{ dir: Stack, align: Center, justify: Center, h: Px(34.0) },
 					radius: 0.0,
 				}),
@@ -4091,6 +4202,81 @@ expect {
 	bytes > 0
 }
 
+## UIA `Expand`, `Collapse`, and `Click` actions control date and time picker popups while
+## respecting `enabled`, and validation rejections emit monotonic assertive `a11y-announce`
+## payloads on entry and repeated invalid submits.
+expect {
+	date = |y, m, d| FluentPickers.CivilDate.{ year: y, month: m, day: d }
+	time = |h, m| FluentPickers.CivilTime.{ hour: h, minute: m }
+	key = |k| Ok(Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} })
+	bounds = FluentPickers.date_bounds(NoLimit, NoLimit)
+	date_reading = |state, enabled| { state, value: Date(date(2026, 12, 9)), today: NoDate, bounds, enabled }
+	time_reading = |state, enabled| { state, value: Time(time(9, 20)), enabled }
+
+	d_expanded = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.True), Ok(Expand))
+	d_reexpanded = date_toggle_a11y_state(d_expanded, date_reading(d_expanded, Bool.True), Ok(Expand))
+	d_collapsed = date_toggle_a11y_state(d_expanded, date_reading(d_expanded, Bool.True), Ok(Collapse))
+	d_toggled_on = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.True), Ok(Click))
+	d_toggled_off = date_toggle_a11y_state(d_toggled_on, date_reading(d_toggled_on, Bool.True), Ok(Click))
+	d_disabled = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.False), Ok(Expand))
+
+	t_expanded = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.True), Ok(Expand), 15)
+	t_collapsed = time_toggle_a11y_state(t_expanded, time_reading(t_expanded, Bool.True), Ok(Collapse), 15)
+	t_toggled_on = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.True), Ok(Click), 15)
+	t_toggled_off = time_toggle_a11y_state(t_toggled_on, time_reading(t_toggled_on, Bool.True), Ok(Click), 15)
+	t_disabled = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.False), Ok(Expand), 15)
+
+	d_bad_draft = { ..initial_date_local, draft: Dirty("1900-02-29"), draft_base: NoDate }
+	d_err1 = date_key_state(d_bad_draft, { state: d_bad_draft, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Enter"))
+	d_err2 = date_key_state(d_err1, { state: d_err1, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Enter"))
+	d_blur_same = date_focus_state(d_err2, { state: d_err2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, Bool.False)
+	d_reverted = date_key_state(d_err2, { state: d_err2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Escape"))
+	d_bad_draft2 = { ..d_reverted, draft: Dirty("nope"), draft_base: NoDate }
+	d_err3 = date_focus_state(d_bad_draft2, { state: d_bad_draft2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, Bool.False)
+
+	t_bad_draft = { ..initial_time_local, draft: Dirty("24:01"), draft_base: NoTime }
+	t_err1 = time_key_state(t_bad_draft, { state: t_bad_draft, value: NoTime, enabled: Bool.True }, key("Enter"), 1)
+	t_err2 = time_key_state(t_err1, { state: t_err1, value: NoTime, enabled: Bool.True }, key("Enter"), 1)
+	t_reverted = time_key_state(t_err2, { state: t_err2, value: NoTime, enabled: Bool.True }, key("Escape"), 1)
+
+	d_msg1 = FluentPickers.date_error_message(InvalidCalendarDate, bounds)
+	d_msg3 = FluentPickers.date_error_message(BadFormat, bounds)
+	t_msg1 = FluentPickers.time_error_message(HourOutOfRange)
+
+	d_expanded.open
+		and d_reexpanded == d_expanded
+		and !d_collapsed.open
+		and d_toggled_on.open
+		and !d_toggled_off.open
+		and !d_disabled.open
+		and t_expanded.open
+		and t_expanded.pending == time(9, 15)
+		and !t_collapsed.open
+		and t_toggled_on.open
+		and !t_toggled_off.open
+		and !t_disabled.open
+		and d_err1.error_seq == 1
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err1, NoDate, "New due date", d_msg1))
+			== "1|assertive|action-aborted|roc.validation.new-due-date|That date is not on the calendar."
+		and d_err2.error_seq == 2
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err2, NoDate, "New due date", d_msg1))
+			== "2|assertive|action-aborted|roc.validation.new-due-date|That date is not on the calendar."
+		and d_blur_same.error_seq == 2
+		and d_reverted.error_seq == 2
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_reverted, NoDate, "New due date", "")) == ""
+		and d_err3.error_seq == 3
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err3, NoDate, "New due date", d_msg3))
+			== "3|assertive|action-aborted|roc.validation.new-due-date|Enter a date as YYYY-MM-DD."
+		and t_err1.error_seq == 1
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_err1, NoTime, "New due time", t_msg1))
+			== "1|assertive|action-aborted|roc.validation.new-due-time|Enter an hour from 0 through 23, or 1 through 12 with AM or PM."
+		and t_err2.error_seq == 2
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_err2, NoTime, "New due time", t_msg1))
+			== "2|assertive|action-aborted|roc.validation.new-due-time|Enter an hour from 0 through 23, or 1 through 12 with AM or PM."
+		and t_reverted.error_seq == 2
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_reverted, NoTime, "New due time", "")) == ""
+}
+
 ## The calendar and the 12-hour time flyout mount with every cell and column.
 expect {
 	date = |y, m, d| FluentPickers.CivilDate.{ year: y, month: m, day: d }
@@ -4155,4 +4341,79 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+## UIA `Expand`, `Collapse`, and `Click` actions control date and time picker popups while
+## respecting `enabled`, and validation rejections emit monotonic assertive `a11y-announce`
+## payloads on entry and repeated invalid submits.
+expect {
+	date = |y, m, d| FluentPickers.CivilDate.{ year: y, month: m, day: d }
+	time = |h, m| FluentPickers.CivilTime.{ hour: h, minute: m }
+	key = |k| Ok(Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} })
+	bounds = FluentPickers.date_bounds(NoLimit, NoLimit)
+	date_reading = |state, enabled| { state, value: Date(date(2026, 12, 9)), today: NoDate, bounds, enabled }
+	time_reading = |state, enabled| { state, value: Time(time(9, 20)), enabled }
+
+	d_expanded = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.True), Ok(Expand))
+	d_reexpanded = date_toggle_a11y_state(d_expanded, date_reading(d_expanded, Bool.True), Ok(Expand))
+	d_collapsed = date_toggle_a11y_state(d_expanded, date_reading(d_expanded, Bool.True), Ok(Collapse))
+	d_toggled_on = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.True), Ok(Click))
+	d_toggled_off = date_toggle_a11y_state(d_toggled_on, date_reading(d_toggled_on, Bool.True), Ok(Click))
+	d_disabled = date_toggle_a11y_state(initial_date_local, date_reading(initial_date_local, Bool.False), Ok(Expand))
+
+	t_expanded = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.True), Ok(Expand), 15)
+	t_collapsed = time_toggle_a11y_state(t_expanded, time_reading(t_expanded, Bool.True), Ok(Collapse), 15)
+	t_toggled_on = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.True), Ok(Click), 15)
+	t_toggled_off = time_toggle_a11y_state(t_toggled_on, time_reading(t_toggled_on, Bool.True), Ok(Click), 15)
+	t_disabled = time_toggle_a11y_state(initial_time_local, time_reading(initial_time_local, Bool.False), Ok(Expand), 15)
+
+	d_bad_draft = { ..initial_date_local, draft: Dirty("1900-02-29"), draft_base: NoDate }
+	d_err1 = date_key_state(d_bad_draft, { state: d_bad_draft, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Enter"))
+	d_err2 = date_key_state(d_err1, { state: d_err1, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Enter"))
+	d_blur_same = date_focus_state(d_err2, { state: d_err2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, Bool.False)
+	d_reverted = date_key_state(d_err2, { state: d_err2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, key("Escape"))
+	d_bad_draft2 = { ..d_reverted, draft: Dirty("nope"), draft_base: NoDate }
+	d_err3 = date_focus_state(d_bad_draft2, { state: d_bad_draft2, value: NoDate, today: NoDate, bounds, enabled: Bool.True }, Bool.False)
+
+	t_bad_draft = { ..initial_time_local, draft: Dirty("24:01"), draft_base: NoTime }
+	t_err1 = time_key_state(t_bad_draft, { state: t_bad_draft, value: NoTime, enabled: Bool.True }, key("Enter"), 1)
+	t_err2 = time_key_state(t_err1, { state: t_err1, value: NoTime, enabled: Bool.True }, key("Enter"), 1)
+	t_reverted = time_key_state(t_err2, { state: t_err2, value: NoTime, enabled: Bool.True }, key("Escape"), 1)
+
+	d_msg1 = FluentPickers.date_error_message(InvalidCalendarDate, bounds)
+	d_msg3 = FluentPickers.date_error_message(BadFormat, bounds)
+	t_msg1 = FluentPickers.time_error_message(HourOutOfRange)
+
+	d_expanded.open
+		and d_reexpanded == d_expanded
+		and !d_collapsed.open
+		and d_toggled_on.open
+		and !d_toggled_off.open
+		and !d_disabled.open
+		and t_expanded.open
+		and t_expanded.pending == time(9, 15)
+		and !t_collapsed.open
+		and t_toggled_on.open
+		and !t_toggled_off.open
+		and !t_disabled.open
+		and d_err1.error_seq == 1
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err1, NoDate, "New due date", d_msg1))
+			== "1|assertive|action-aborted|roc.validation.new-due-date|That date is not on the calendar."
+		and d_err2.error_seq == 2
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err2, NoDate, "New due date", d_msg1))
+			== "2|assertive|action-aborted|roc.validation.new-due-date|That date is not on the calendar."
+		and d_blur_same.error_seq == 2
+		and d_reverted.error_seq == 2
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_reverted, NoDate, "New due date", "")) == ""
+		and d_err3.error_seq == 3
+		and FluentLayout.encode_a11y_announce(date_error_announce(d_err3, NoDate, "New due date", d_msg3))
+			== "3|assertive|action-aborted|roc.validation.new-due-date|Enter a date as YYYY-MM-DD."
+		and t_err1.error_seq == 1
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_err1, NoTime, "New due time", t_msg1))
+			== "1|assertive|action-aborted|roc.validation.new-due-time|Enter an hour from 0 through 23, or 1 through 12 with AM or PM."
+		and t_err2.error_seq == 2
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_err2, NoTime, "New due time", t_msg1))
+			== "2|assertive|action-aborted|roc.validation.new-due-time|Enter an hour from 0 through 23, or 1 through 12 with AM or PM."
+		and t_reverted.error_seq == 2
+		and FluentLayout.encode_a11y_announce(time_error_announce(t_reverted, NoTime, "New due time", "")) == ""
 }

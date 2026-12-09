@@ -1,5 +1,6 @@
 import engine.EngineHost
 import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
+import FluentLayout
 import FluentTokens
 import Geometry
 import IconInternal
@@ -721,13 +722,17 @@ FluentControls := [].{
 				radius: 4.0,
 			},
 		)
-		outer_a11y = { title: props.title, message: props.message }.Engine.Signal.map(
-			|{ title, message }| Primitive.A11y.{
+		outer_a11y = { severity: props.severity, title: props.title, message: props.message }.Engine.Signal.map(
+			|{ severity, title, message }| Primitive.A11y.{
 				role: Role(Status),
 				name: info_bar_a11y_name(title, message),
-				live: Polite,
+				live: if (severity == Critical) Assertive else Polite,
 			},
 		)
+		announce_input = { severity: props.severity, title: props.title, message: props.message }.Engine.Signal.map(
+			|{ severity, title, message }| FluentControls.info_bar_announcement_input(severity, title, message),
+		)
+		announce_node = FluentLayout.hosted_announce_tracked(announce_input)
 
 		icon_badge = Primitive.box(
 			{
@@ -819,7 +824,7 @@ FluentControls := [].{
 				a11y: outer_a11y,
 				extra_attrs: [Engine.attr("spec-kind", "info-bar")].concat(props.extra_attrs),
 			},
-			[icon_badge, copy_block].concat(action_nodes).concat(dismiss_nodes),
+			[icon_badge, copy_block].concat(action_nodes).concat(dismiss_nodes).append(announce_node),
 		)
 	}
 
@@ -917,6 +922,10 @@ FluentControls := [].{
 		a11y_name = { title: props.title, message: props.message }.Engine.Signal.map(
 			|{ title, message }| optional_str(FluentControls.info_bar_a11y_name(title, message)),
 		)
+		announce_input = { severity: props.severity, title: props.title, message: props.message }.Engine.Signal.map(
+			|{ severity, title, message }| FluentControls.info_bar_announcement_input(severity, title, message),
+		)
+		announce_node = FluentLayout.hosted_announce_tracked(announce_input)
 
 		Primitive.static_box(
 			{
@@ -934,16 +943,16 @@ FluentControls := [].{
 				},
 				a11y: {
 					role: Role(Status),
-					live: Polite,
 				},
 				extra_attrs: [
 					Engine.attr("spec-kind", "info-bar"),
+					Engine.attr_s("a11y-live", props.severity.map(infobar_live_word)),
 					Engine.attr_s("fill", props.severity.map(infobar_fill_token)),
 					Engine.attr_s("border-color", props.severity.map(infobar_border_token)),
 					Engine.attr_presence("a11y-name", a11y_name),
 				].concat(props.extra_attrs),
 			},
-			[icon_badge, copy_block].concat(action_nodes).concat(dismiss_nodes),
+			[icon_badge, copy_block].concat(action_nodes).concat(dismiss_nodes).append(announce_node),
 		)
 	}
 
@@ -4314,26 +4323,40 @@ FluentControls := [].{
 			},
 			[choices],
 		)
-		feedback_elem = Engine.when(
-			is_invalid,
-			|| Primitive.static_text(
-				feedback_msg,
-				{
-					layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
-					style: {
-						text_style: "caption",
-						color_token: "@text.critical",
-						align: Start,
-						wrap: Wrap,
-					},
-					a11y: {
-						role: Role(Status),
-						live: Polite,
-					},
-					extra_attrs: [Engine.attr_s("a11y-id", feedback_id)],
-				},
-			),
-			|| Engine.text(""),
+		announce_input = { label: props.label, feedback: props.feedback }.Engine.Signal.map(
+			|{ label, feedback }| FluentControls.validation_announcement_input(label, feedback),
+		)
+		feedback_elem = FluentLayout.with_tracked_announcement(
+			announce_input,
+			|announce_sig| {
+				is_invalid_l = is_invalid.lift()
+				feedback_msg_l = feedback_msg.lift()
+				feedback_id_l = feedback_id.lift()
+				Engine.when(
+					is_invalid_l,
+					|| Primitive.static_text(
+						feedback_msg_l,
+						{
+							layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
+							style: {
+								text_style: "caption",
+								color_token: "@text.critical",
+								align: Start,
+								wrap: Wrap,
+							},
+							a11y: {
+								role: Role(Status),
+								live: Assertive,
+							},
+							extra_attrs: [
+								Engine.attr_s("a11y-id", feedback_id_l),
+								FluentLayout.announce_attr(announce_sig),
+							],
+						},
+					),
+					|| Engine.text(""),
+				)
+			},
 		)
 		Primitive.static_box(
 			{ layout: FluentControls.control_width_layout(props.width) },
@@ -4586,6 +4609,35 @@ FluentControls := [].{
 		} else {
 			message
 		}
+
+	## Build the imperative announcement input for an InfoBar from its severity, title, and message.
+	info_bar_announcement_input : InfoBarSeverity, Str, Str -> FluentLayout.AnnouncementInput
+	info_bar_announcement_input = |severity, title, message| {
+		text = FluentControls.info_bar_a11y_name(title, message)
+		match severity {
+			Critical => FluentLayout.AnnouncementInput.{ text, politeness: Assertive, kind: ActionAborted, activity: "roc.infobar.error" }
+			Positive => FluentLayout.AnnouncementInput.{ text, politeness: Polite, kind: ActionCompleted, activity: "roc.infobar.success" }
+			Warning => FluentLayout.AnnouncementInput.{ text, politeness: Polite, kind: Other, activity: "roc.infobar.warning" }
+			Informational => FluentLayout.AnnouncementInput.{ text, politeness: Polite, kind: Other, activity: "roc.infobar.info" }
+		}
+	}
+
+	## Derive a stable reverse-DNS validation activity identifier (`roc.validation.<slug>`).
+	validation_activity_id : Str -> Str
+	validation_activity_id = |label| {
+		slug = slugify_id(label)
+		if (slug.is_empty()) "roc.validation.field" else "roc.validation.${slug}"
+	}
+
+	## Build the imperative announcement input for a control's validation [Feedback].
+	validation_announcement_input : Str, Feedback -> FluentLayout.AnnouncementInput
+	validation_announcement_input = |label, feedback| {
+		activity = FluentControls.validation_activity_id(label)
+		match feedback {
+			Clear => FluentLayout.AnnouncementInput.{ text: "", politeness: Assertive, kind: ActionAborted, activity }
+			Invalid(msg) => FluentLayout.AnnouncementInput.{ text: msg, politeness: Assertive, kind: ActionAborted, activity }
+		}
+	}
 
 	## SVG glyph path for each `InfoBarSeverity` badge (12x12 viewBox coordinates).
 	info_bar_glyph_path : InfoBarSeverity -> Str
@@ -5312,23 +5364,36 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 				),
 			],
 		)
-		feedback_elem = Engine.when(
-			is_invalid,
-			|| Primitive.text(
-				feedback_msg,
-				{
-					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }),
-					style: tokens_l.map(|t| text_paint_from_preset(t.typography.caption, t.field.error_text, Start, Wrap)),
-					a11y: feedback_id.map(
-						|id| Primitive.A11y.{
-							id,
-							role: Role(Status),
-							live: Polite,
+		announce_input = { label: label_l, feedback: feedback_l }.Engine.Signal.map(
+			|{ label, feedback }| FluentControls.validation_announcement_input(label, feedback),
+		)
+		feedback_elem = FluentLayout.with_tracked_announcement(
+			announce_input,
+			|announce_sig| {
+				is_invalid_l = is_invalid.lift()
+				feedback_msg_l = feedback_msg.lift()
+				feedback_id_l = feedback_id.lift()
+				tokens_ll = tokens_l.lift()
+				Engine.when(
+					is_invalid_l,
+					|| Primitive.text(
+						feedback_msg_l,
+						{
+							layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }),
+							style: tokens_ll.map(|t| text_paint_from_preset(t.typography.caption, t.field.error_text, Start, Wrap)),
+							a11y: feedback_id_l.map(
+								|id| Primitive.A11y.{
+									id,
+									role: Role(Status),
+									live: Assertive,
+								},
+							),
+							extra_attrs: [FluentLayout.announce_attr(announce_sig)],
 						},
 					),
-				},
-			),
-			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+					|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+				)
+			},
 		)
 
 		spec_attrs = if (emit_spec_root) [Engine.attr("spec-kind", "text-field")] else []
@@ -5511,23 +5576,36 @@ text_area_view = |value, props, emit_spec_root, tokens| Engine.state(
 				),
 			],
 		)
-		feedback_elem = Engine.when(
-			is_invalid,
-			|| Primitive.text(
-				feedback_msg,
-				{
-					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }),
-					style: tokens_l.map(|t| text_paint_from_preset(t.typography.caption, t.field.error_text, Start, Wrap)),
-					a11y: feedback_id.map(
-						|id| Primitive.A11y.{
-							id,
-							role: Role(Status),
-							live: Polite,
+		announce_input = { label: label_l, feedback: feedback_l }.Engine.Signal.map(
+			|{ label, feedback }| FluentControls.validation_announcement_input(label, feedback),
+		)
+		feedback_elem = FluentLayout.with_tracked_announcement(
+			announce_input,
+			|announce_sig| {
+				is_invalid_l = is_invalid.lift()
+				feedback_msg_l = feedback_msg.lift()
+				feedback_id_l = feedback_id.lift()
+				tokens_ll = tokens_l.lift()
+				Engine.when(
+					is_invalid_l,
+					|| Primitive.text(
+						feedback_msg_l,
+						{
+							layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }),
+							style: tokens_ll.map(|t| text_paint_from_preset(t.typography.caption, t.field.error_text, Start, Wrap)),
+							a11y: feedback_id_l.map(
+								|id| Primitive.A11y.{
+									id,
+									role: Role(Status),
+									live: Assertive,
+								},
+							),
+							extra_attrs: [FluentLayout.announce_attr(announce_sig)],
 						},
 					),
-				},
-			),
-			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+					|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+				)
+			},
 		)
 
 		spec_attrs = if emit_spec_root {
@@ -7079,6 +7157,12 @@ hosted_button_view = |title, action, enabled, enter_action, icon, emphasis, tool
 	)
 }
 
+infobar_live_word : FluentControls.InfoBarSeverity -> Str
+infobar_live_word = |severity| match severity {
+	Critical => "assertive"
+	Informational | Positive | Warning => "polite"
+}
+
 hosted_info_bar_dismiss_button : HandlerOf(ctx, {}) -> Elem(ctx)
 hosted_info_bar_dismiss_button = |on_dismiss| Primitive.static_box(
 	{
@@ -7482,26 +7566,40 @@ hosted_text_field_body = |value, props| Engine.state(
 			],
 		)
 
-		feedback_elem = Engine.when(
-			is_invalid,
-			|| Primitive.static_text(
-				feedback_msg,
-				{
-					layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
-					style: {
-						text_style: "caption",
-						color_token: "@text.critical",
-						align: Start,
-						wrap: Wrap,
-					},
-					a11y: {
-						role: Role(Status),
-						live: Polite,
-					},
-					extra_attrs: [Engine.attr_s("a11y-id", feedback_id)],
-				},
-			),
-			|| empty_static_box(),
+		announce_input = { label: label_l, feedback: feedback_l }.Engine.Signal.map(
+			|{ label, feedback }| FluentControls.validation_announcement_input(label, feedback),
+		)
+		feedback_elem = FluentLayout.with_tracked_announcement(
+			announce_input,
+			|announce_sig| {
+				is_invalid_l = is_invalid.lift()
+				feedback_msg_l = feedback_msg.lift()
+				feedback_id_l = feedback_id.lift()
+				Engine.when(
+					is_invalid_l,
+					|| Primitive.static_text(
+						feedback_msg_l,
+						{
+							layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
+							style: {
+								text_style: "caption",
+								color_token: "@text.critical",
+								align: Start,
+								wrap: Wrap,
+							},
+							a11y: {
+								role: Role(Status),
+								live: Assertive,
+							},
+							extra_attrs: [
+								Engine.attr_s("a11y-id", feedback_id_l),
+								FluentLayout.announce_attr(announce_sig),
+							],
+						},
+					),
+					|| empty_static_box(),
+				)
+			},
 		)
 
 		body_width : Primitive.Dim
@@ -7701,26 +7799,40 @@ hosted_text_area_body = |value, props| Engine.state(
 			],
 		)
 
-		feedback_elem = Engine.when(
-			is_invalid,
-			|| Primitive.static_text(
-				feedback_msg,
-				{
-					layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
-					style: {
-						text_style: "caption",
-						color_token: "@text.critical",
-						align: Start,
-						wrap: Wrap,
-					},
-					a11y: {
-						role: Role(Status),
-						live: Polite,
-					},
-					extra_attrs: [Engine.attr_s("a11y-id", feedback_id)],
-				},
-			),
-			|| empty_static_box(),
+		announce_input = { label: label_l, feedback: feedback_l }.Engine.Signal.map(
+			|{ label, feedback }| FluentControls.validation_announcement_input(label, feedback),
+		)
+		feedback_elem = FluentLayout.with_tracked_announcement(
+			announce_input,
+			|announce_sig| {
+				is_invalid_l = is_invalid.lift()
+				feedback_msg_l = feedback_msg.lift()
+				feedback_id_l = feedback_id.lift()
+				Engine.when(
+					is_invalid_l,
+					|| Primitive.static_text(
+						feedback_msg_l,
+						{
+							layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
+							style: {
+								text_style: "caption",
+								color_token: "@text.critical",
+								align: Start,
+								wrap: Wrap,
+							},
+							a11y: {
+								role: Role(Status),
+								live: Assertive,
+							},
+							extra_attrs: [
+								Engine.attr_s("a11y-id", feedback_id_l),
+								FluentLayout.announce_attr(announce_sig),
+							],
+						},
+					),
+					|| empty_static_box(),
+				)
+			},
 		)
 
 		Primitive.static_box(
@@ -9594,4 +9706,68 @@ expect {
 		and natural.shrink == 1.0
 		and fill.w == Pct(100.0)
 		and fill.shrink == 1.0
+}
+
+## `hosted_info_bar`, `hosted_text_field`, `hosted_text_area`, and `hosted_combo_box` emit
+## imperative `a11y-announce` payloads with severity-appropriate politeness and kinds.
+expect {
+	crit_in = FluentControls.info_bar_announcement_input(Critical, "Sync failed", "Network unreachable")
+	pos_in = FluentControls.info_bar_announcement_input(Positive, "Saved", "All rows synced")
+	warn_in = FluentControls.info_bar_announcement_input(Warning, "Quota", "90% used")
+	info_in = FluentControls.info_bar_announcement_input(Informational, "Tip", "")
+	val_clear = FluentControls.validation_announcement_input("Email Address", Clear)
+	val_err = FluentControls.validation_announcement_input("Email Address", Invalid("Enter a valid email."))
+
+	crit_bar_bytes = mount_wire_bytes(
+		|| FluentControls.hosted_info_bar({
+			severity: Engine.const(Critical),
+			title: Engine.const("Save failed"),
+			message: Engine.const("Disk full"),
+		}),
+	)
+	pos_bar_bytes = mount_wire_bytes(
+		|| FluentControls.hosted_info_bar({
+			severity: Engine.const(Positive),
+			title: Engine.const("Export complete"),
+			message: Engine.const("3 files written"),
+		}),
+	)
+	field_err_bytes = mount_wire_bytes(
+		|| Engine.state(
+			"",
+			|local| {
+				on_input = local.set_value(|_, v| v)
+				Primitive.static_box(
+					{},
+					[
+						FluentControls.hosted_text_field(
+							local.signal(),
+							{ label: Engine.const("Due Date"), on_input, feedback: Engine.const(Invalid("Required")) },
+						),
+						FluentControls.hosted_text_area(
+							local.signal(),
+							{ label: Engine.const("Notes"), mode: Editable(on_input), feedback: Engine.const(Invalid("Too long")) },
+						),
+					],
+				)
+			},
+		),
+	)
+
+	crit_in == FluentLayout.AnnouncementInput.{ text: "Sync failed: Network unreachable", politeness: Assertive, kind: ActionAborted, activity: "roc.infobar.error" }
+		and pos_in == FluentLayout.AnnouncementInput.{ text: "Saved: All rows synced", politeness: Polite, kind: ActionCompleted, activity: "roc.infobar.success" }
+		and warn_in == FluentLayout.AnnouncementInput.{ text: "Quota: 90% used", politeness: Polite, kind: Other, activity: "roc.infobar.warning" }
+		and info_in == FluentLayout.AnnouncementInput.{ text: "Tip", politeness: Polite, kind: Other, activity: "roc.infobar.info" }
+		and FluentControls.validation_activity_id("Due Date") == "roc.validation.due-date"
+		and FluentControls.validation_activity_id("   ") == "roc.validation.field"
+		and val_clear.text == ""
+		and val_err == FluentLayout.AnnouncementInput.{ text: "Enter a valid email.", politeness: Assertive, kind: ActionAborted, activity: "roc.validation.email-address" }
+		and wire_contains(crit_bar_bytes, "a11y-announce")
+		and wire_contains(crit_bar_bytes, "1|assertive|action-aborted|roc.infobar.error|Save failed: Disk full")
+		and wire_contains(crit_bar_bytes, "assertive")
+		and wire_contains(pos_bar_bytes, "1|polite|action-completed|roc.infobar.success|Export complete: 3 files written")
+		and wire_contains(field_err_bytes, "1|assertive|action-aborted|roc.validation.due-date|Required")
+		and wire_contains(field_err_bytes, "1|assertive|action-aborted|roc.validation.notes|Too long")
+		and !wire_contains(crit_bar_bytes, "roc-system-facts")
+		and !wire_contains(field_err_bytes, "roc-system-facts")
 }

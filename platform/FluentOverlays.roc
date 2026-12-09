@@ -800,6 +800,20 @@ FluentOverlays := [].{
 	is_context_menu_key = |key_ev|
 		(key_ev.key == "F10" and key_ev.mods.shift and !key_ev.mods.ctrl and !key_ev.mods.alt)
 			or key_ev.key == "ContextMenu"
+
+	## Apply a UIA `a11y-action` (`Expand`, `Collapse`, `Click`) to a menu button's `open` flag.
+	apply_menu_button_a11y_action : Bool, Bool, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError) -> Bool
+	apply_menu_button_a11y_action = |open, enabled, ev|
+		if !enabled {
+			open
+		} else {
+			match ev {
+				Ok(Expand) => Bool.True
+				Ok(Collapse) => Bool.False
+				Ok(Click) => !open
+				_ => open
+			}
+		}
 }
 
 MenuNav : {
@@ -1067,6 +1081,20 @@ nav_open_sub = |nav, path|
 		{ ..nav, pending: NoPending }
 	} else {
 		{ ..nav, open: path, pending: NoPending }
+	}
+
+## Apply a UIA `a11y-action` (`Expand`, `Collapse`, `Click`) to a submenu trigger row.
+nav_on_a11y_action : MenuNav, List(U64), Bool, Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError) -> MenuNav
+nav_on_a11y_action = |nav, path, enabled, ev|
+	if !enabled {
+		nav
+	} else {
+		match ev {
+			Ok(Expand) => nav_open_sub(nav, path)
+			Ok(Collapse) => nav_close_sub(nav, path)
+			Ok(Click) => if (has_prefix(nav.open, path)) nav_close_sub(nav, path) else nav_open_sub(nav, path)
+			_ => nav
+		}
 	}
 
 ## Pointer hover enters or leaves the row at `path`.
@@ -1397,6 +1425,10 @@ menu_item_box = |site, row, dismiss| {
 			Err(_) => current
 		},
 	)
+	on_a11y = local.set_value_by(
+		row.enabled,
+		|current, enabled, ev| nav_on_a11y_action(current, path, enabled, ev),
+	)
 
 	visual = { nav, enabled: row.enabled, tokens }.Engine.Signal.map(
 		|{ nav: current, enabled, tokens: t }| {
@@ -1563,6 +1595,7 @@ menu_item_box = |site, row, dismiss| {
 				on_pointer_down: Handle(on_down),
 				on_pointer_up: Handle(on_up),
 				on_key_down: Handle(on_key),
+				on_a11y_action: if (is_submenu) Handle(on_a11y) else NoHandler,
 			},
 			reference: item_ref(reference, path),
 		},
@@ -1631,6 +1664,10 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 				Ok(key_ev) if enabled and FluentOverlays.is_menu_open_key(key_ev) => { ..s, open: Bool.True }
 				_ => s
 			},
+		)
+		on_a11y = local.set_value_by(
+			enabled_l,
+			|s, enabled, ev| { ..s, open: FluentOverlays.apply_menu_button_a11y_action(s.open, enabled, ev), pressed: Bool.False },
 		)
 		on_dismiss = local.set_value(|s, _| { ..s, open: Bool.False })
 
@@ -1744,6 +1781,7 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 					on_pointer_down: Handle(on_down),
 					on_pointer_up: Handle(on_up),
 					on_key_down: Handle(on_key),
+					on_a11y_action: Handle(on_a11y),
 				},
 				reference: props.reference,
 				extra_attrs: [
@@ -1937,6 +1975,10 @@ hosted_menu_item_box = |site, row, dismiss| {
 			Err(_) => current
 		},
 	)
+	on_a11y = local.set_value_by(
+		row.enabled,
+		|current, enabled, ev| nav_on_a11y_action(current, path, enabled, ev),
+	)
 
 	check_slot =
 		if columns.has_check {
@@ -2106,6 +2148,7 @@ hosted_menu_item_box = |site, row, dismiss| {
 				on_click: OnClick(row.on_click),
 				on_hover_change: Handle(on_hover),
 				on_key_down: Handle(on_key),
+				on_a11y_action: if (is_submenu) Handle(on_a11y) else NoHandler,
 			},
 			reference: item_ref(reference, path),
 			extra_attrs: [
@@ -2315,6 +2358,10 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 				_ => open
 			},
 		)
+		on_a11y = local.set_value_by(
+			enabled_l,
+			|open, enabled, ev| FluentOverlays.apply_menu_button_a11y_action(open, enabled, ev),
+		)
 		on_dismiss = local.set_value(|_, _| Bool.False)
 		a11y_name = { title: title_l, tooltip: tooltip_l }.Engine.Signal.map(|{ title: name, tooltip: desc }| if (name.is_empty()) desc else name)
 		focus_return = Engine.watch_changes(
@@ -2351,6 +2398,7 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 					capture_pointer: CaptureOnPress,
 					on_click: OnClick(on_click),
 					on_key_down: Handle(on_key),
+					on_a11y_action: Handle(on_a11y),
 				},
 				reference: props.reference,
 				extra_attrs: [
@@ -3063,6 +3111,34 @@ expect {
 		and (crit.box_paint.fill_token, crit.box_paint.hover_fill, crit.text_paint.color_token)
 			== ("@critical.default", "@critical.secondary", "@critical.text")
 		and hosted_bytes > 0
+}
+
+## UIA `Expand`, `Collapse`, and `Click` actions open, close, and toggle `menu_button` and
+## `submenu` triggers while respecting `enabled` and ignoring unrelated actions.
+expect {
+	sub_opened = nav_on_a11y_action(initial_nav, [4], Bool.True, Ok(Expand))
+	sub_closed = nav_on_a11y_action(sub_opened, [4], Bool.True, Ok(Collapse))
+	sub_toggled_on = nav_on_a11y_action(initial_nav, [4], Bool.True, Ok(Click))
+	sub_toggled_off = nav_on_a11y_action(sub_toggled_on, [4], Bool.True, Ok(Click))
+	sub_disabled = nav_on_a11y_action(initial_nav, [4], Bool.False, Ok(Expand))
+	sub_ignored = nav_on_a11y_action(initial_nav, [4], Bool.True, Err(UnknownAction("noop")))
+
+	FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.True, Ok(Expand)) == Bool.True
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.True, Ok(Expand)) == Bool.True
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.True, Ok(Collapse)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.True, Ok(Collapse)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.True, Ok(Click)) == Bool.True
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.True, Ok(Click)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.False, Ok(Expand)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.False, Ok(Collapse)) == Bool.True
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.False, Bool.True, Ok(Increment)) == Bool.False
+		and FluentOverlays.apply_menu_button_a11y_action(Bool.True, Bool.True, Err(UnknownAction("bad"))) == Bool.True
+		and sub_opened.open == [4]
+		and sub_closed.open == []
+		and sub_toggled_on.open == [4]
+		and sub_toggled_off.open == []
+		and sub_disabled.open == []
+		and sub_ignored.open == []
 }
 
 aquatic_palette : SystemFacts.ContrastPalette
