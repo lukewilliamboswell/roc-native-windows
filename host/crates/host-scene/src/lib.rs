@@ -25,8 +25,9 @@ pub use attrs::{
 };
 pub use buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, prepare_layer_buffer};
 pub use canvas::{
-    CanvasFit, CanvasProps, CanvasTransform, Column, LabelAnchor, LayerKind, LayerPick, LayerProps,
-    LayerSpace, MarkSpace, ResolvedLayer, SizeSpace, Viewport, Visibility, YAxis, place_labels,
+    CanvasFit, CanvasProps, CanvasTransform, Column, ForcedColors, LabelAnchor, LayerKind,
+    LayerPick, LayerProps, LayerSpace, MarkSpace, ResolvedLayer, SizeSpace, Viewport, Visibility,
+    YAxis, place_labels,
 };
 pub use geometry::{GeometryError, PreparedFeature, PreparedGeometry, PreparedLod};
 pub use layer_cache::{

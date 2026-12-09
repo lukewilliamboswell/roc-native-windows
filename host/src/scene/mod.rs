@@ -377,6 +377,10 @@ impl SceneHost {
         self.scene.set_now_ms(now_ms);
         // Canvas inertia and animated viewport jumps follow the OS setting.
         self.scene.set_reduced_motion(!client_area_animation());
+        // Canvas layers take the system colours under High Contrast.
+        self.scene.set_forced_colors(
+            system_facts::ContrastPalette::read_live().map(|p| p.forced_colors()),
+        );
 
         let mut live_ids = HashSet::new();
         self.sync_wire_node(tree, root_key, &mut live_ids)?;

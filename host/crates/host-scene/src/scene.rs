@@ -23,8 +23,8 @@ use crate::attrs::{
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
-    CanvasProps, CanvasTransform, LayerKind, LayerProps, MOUSE_PICK_RADIUS_DIP, MarkHit, MarkSpace,
-    ResolvedLayer, build_label_layouts, pick_layer,
+    CanvasProps, CanvasTransform, ForcedColors, LayerKind, LayerProps, MOUSE_PICK_RADIUS_DIP,
+    MarkHit, MarkSpace, ResolvedLayer, build_label_layouts, pick_layer,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
@@ -409,6 +409,8 @@ pub struct Scene {
     pointer_kind: PointerKind,
     /// OS reduced motion: no inertia, no animated viewport jumps.
     reduced_motion: bool,
+    /// High Contrast system colours forced on canvas layers.
+    forced_colors: Option<ForcedColors>,
     /// A pointer drag panning a canvas, with the last pointer point.
     pan_drag: Option<(NodeId, Point)>,
     /// Canvases whose `canvas-viewport` changed in the current wire sync.
@@ -502,6 +504,7 @@ impl Scene {
             input_mods: Modifiers::default(),
             pointer_kind: PointerKind::Mouse,
             reduced_motion: false,
+            forced_colors: None,
             pan_drag: None,
             viewport_commits: Vec::new(),
             mark_focus: None,
@@ -2585,6 +2588,24 @@ impl Scene {
                 false
             });
         }
+    }
+
+    /// Set the High Contrast system colours canvas layers paint with
+    /// (`None` outside High Contrast). Layers with
+    /// `layer-hc-preserve-color` keep their own colours.
+    pub fn set_forced_colors(&mut self, forced: Option<ForcedColors>) {
+        if self.forced_colors != forced {
+            self.forced_colors = forced;
+            if self.nodes.values().any(|n| n.kind == NodeKind::Canvas) {
+                self.damage.mark_full();
+            }
+        }
+    }
+
+    /// High Contrast system colours forced on canvas layers.
+    #[must_use]
+    pub const fn forced_colors(&self) -> Option<ForcedColors> {
+        self.forced_colors
     }
 
     /// The `prim-canvas` under `(x_dip, y_dip)`, if any.

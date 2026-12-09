@@ -530,6 +530,7 @@ fn paint_layer_list(
             resolved: &resolved,
             hovered,
             only,
+            forced: scene.forced_colors().filter(|_| !props.hc_preserve_color),
         };
         paint_layer(ctx, resources, &paint, target);
         if opacity < 1.0 {
@@ -539,10 +540,16 @@ fn paint_layer_list(
 }
 
 /// Combined content revision of a canvas's world layers: which layers, in
-/// which order, at which content revision and opacity.
+/// which order, at which content revision and opacity, under which forced
+/// colours.
 fn world_content_rev(scene: &Scene, layers: &[NodeId]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
+    if let Some(f) = scene.forced_colors() {
+        for c in [f.window, f.text, f.highlight] {
+            c.to_rgba8().to_u32().hash(&mut h);
+        }
+    }
     for id in layers {
         id.hash(&mut h);
         if let Some(n) = scene.nodes.get(id) {

@@ -478,6 +478,9 @@ pub struct LayerProps {
     pub pick: LayerPick,
     pub hover_fill: Option<u32>,
     pub hover_stroke: Option<u32>,
+    /// Keep the layer's own colours under High Contrast
+    /// (`layer-hc-preserve-color`), for colour that encodes data.
+    pub hc_preserve_color: bool,
     /// Buffer slots (service kind `121`); a slot overrides its attribute.
     pub slots: [Option<Arc<PreparedBuffer>>; MAX_LAYER_SLOT as usize + 1],
 }
@@ -654,6 +657,7 @@ impl LayerProps {
             ),
             "layer-hover-fill" => set!(hover_fill, parse_color(v).map(pack_color)),
             "layer-hover-stroke" => set!(hover_stroke, parse_color(v).map(pack_color)),
+            "layer-hc-preserve-color" => set!(hc_preserve_color, v == "true"),
             _ => return None,
         };
         Some(changed)
@@ -1442,6 +1446,51 @@ fn parse_u32_list(value: &str) -> Option<Arc<[u32]>> {
         .map(Into::into)
 }
 
+/// System colours a High Contrast theme forces on canvas layers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ForcedColors {
+    /// `COLOR_WINDOW`: the surface, and the outline between filled marks.
+    pub window: Color,
+    /// `COLOR_WINDOWTEXT`: mark fills, lines and label text.
+    pub text: Color,
+    /// `COLOR_HIGHLIGHT`: the hovered mark.
+    pub highlight: Color,
+}
+
+impl ForcedColors {
+    /// Opaque system colours from `[r, g, b]` triples.
+    #[must_use]
+    pub fn from_rgb(window: [u8; 3], text: [u8; 3], highlight: [u8; 3]) -> Self {
+        let c = |[r, g, b]: [u8; 3]| Color::from_rgba8(r, g, b, 255);
+        Self {
+            window: c(window),
+            text: c(text),
+            highlight: c(highlight),
+        }
+    }
+
+    /// A mark's fill: a hover-styled mark under the pointer takes the
+    /// highlight, every other
+    /// painted fill the text colour, and gradients are dropped.
+    fn fill(self, hovered: bool) -> Color {
+        if hovered { self.highlight } else { self.text }
+    }
+
+    /// A mark's stroke: the highlight when hover-styled and hovered, the
+    /// window colour
+    /// around a filled mark (so neighbouring fills stay apart), else the
+    /// text colour (lines and outlines).
+    fn stroke(self, hovered: bool, filled: bool) -> Color {
+        if hovered {
+            self.highlight
+        } else if filled {
+            self.window
+        } else {
+            self.text
+        }
+    }
+}
+
 /// A layer as painted: its props, resolved columns and hovered mark.
 pub struct LayerPaint<'a> {
     pub props: &'a LayerProps,
@@ -1449,6 +1498,8 @@ pub struct LayerPaint<'a> {
     pub hovered: Option<usize>,
     /// Paint only this mark (the hover overlay over a cached raster).
     pub only: Option<usize>,
+    /// High Contrast system colours, unless the layer preserves its own.
+    pub forced: Option<ForcedColors>,
 }
 
 /// Where a layer paints.
@@ -1525,6 +1576,12 @@ fn mark_fill(
     opacity: f32,
     bounds: impl FnOnce() -> Rect,
 ) -> Option<PaintType> {
+    if let Some(forced) = layer.forced {
+        let hovered = layer.hovered == Some(i) && layer.props.hover_fill.is_some();
+        ResolvedLayer::color(&layer.resolved.fill, i)
+            .or_else(|| hovered.then_some(forced.highlight))?;
+        return Some(forced.fill(hovered).multiply_alpha(opacity).into());
+    }
     if layer.hovered == Some(i)
         && let Some(h) = layer.props.hover_fill
     {
@@ -1596,15 +1653,24 @@ pub fn paint_layer(
             continue;
         }
         let hovered = layer.hovered == Some(i);
+        let fill = if resolved.kind == Some(LayerKind::Lines) {
+            None
+        } else {
+            mark_fill(layer, i, opacity, || geom.path.bounding_box())
+        };
         let stroke = hovered
             .then_some(props.hover_stroke)
             .flatten()
             .map(unpack_color)
             .or_else(|| ResolvedLayer::color(&resolved.stroke, i))
+            .map(|c| match layer.forced {
+                Some(forced) => {
+                    forced.stroke(hovered && props.hover_stroke.is_some(), fill.is_some())
+                }
+                None => c,
+            })
             .map(|c| c.multiply_alpha(opacity));
-        if resolved.kind != Some(LayerKind::Lines)
-            && let Some(fill) = mark_fill(layer, i, opacity, || geom.path.bounding_box())
-        {
+        if let Some(fill) = fill {
             ctx.set_transform(xf);
             ctx.set_paint(fill);
             if props.fill_rule == FillRule::EvenOdd {
@@ -1676,7 +1742,15 @@ fn paint_labels(
         if opacity <= 0.0 {
             continue;
         }
-        let paint: PaintType = if layer.hovered == Some(i)
+        let paint: PaintType = if let Some(forced) = layer.forced {
+            if resolved.fill.get(i) == Some(0) {
+                continue;
+            }
+            forced
+                .fill(layer.hovered == Some(i) && layer.props.hover_fill.is_some())
+                .multiply_alpha(opacity)
+                .into()
+        } else if layer.hovered == Some(i)
             && let Some(h) = layer.props.hover_fill
         {
             unpack_color(h).multiply_alpha(opacity).into()
