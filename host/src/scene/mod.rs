@@ -9,6 +9,7 @@ pub(crate) mod fonts;
 pub(crate) mod icu;
 pub(crate) mod ime;
 pub(crate) mod input;
+pub(crate) mod manipulation;
 pub(crate) mod popup;
 pub(crate) mod system_facts;
 
@@ -27,8 +28,8 @@ use std::time::Instant;
 
 use accesskit_windows::QueuedEvents;
 use host_scene::{
-    A11yRole, CursorKind, Key as SceneKey, Modifiers, NodeId, NodeKind, PointerButton, Scene,
-    SceneEvent,
+    A11yRole, CursorKind, GestureSource, Key as SceneKey, Modifiers, NodeId, NodeKind,
+    PointerButton, PointerKind, Scene, SceneEvent, ViewportGesture, ViewportPhase,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT, ScreenToClient};
@@ -36,23 +37,28 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_ADD, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F12,
-    VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_F1, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+};
+use windows_sys::Win32::UI::Input::Pointer::{
+    GetPointerInfo, GetPointerType, POINTER_FLAG_CANCELED, POINTER_FLAG_PRIMARY, POINTER_INFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassExW,
+    CS_DBLCLKS, CreateWindowExW, DM_POINTERHITTEST, DefWindowProcW, GetClientRect,
+    GetMessageExtraInfo, GetParent, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE,
+    KillTimer, LoadCursorW, PT_TOUCH, PT_TOUCHPAD, PostMessageW, RegisterClassExW,
     SPI_GETCLIENTAREAANIMATION, SetCursor, SetTimer, SystemParametersInfoW, WA_INACTIVE,
     WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_DPICHANGED,
     WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
     WM_GETDLGCODE, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_TABSTOP,
+    WM_MOUSEWHEEL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP,
+    WM_POINTERUPDATE, WM_PRINTCLIENT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_TABSTOP,
 };
 use windows_sys::core::{PCWSTR, w};
 
@@ -246,6 +252,12 @@ pub(crate) struct SceneHost {
     tracking_mouse: bool,
     /// Fractional wheel / touchpad scroll carried between messages.
     wheel: input::WheelAccumulator,
+    /// Two-finger touch pinch, and the canvas it drives.
+    touch: input::TouchTracker,
+    touch_canvas: Option<NodeId>,
+    /// Precision touchpad gestures, created once the scene has a canvas.
+    manipulation: Option<manipulation::Manipulation>,
+    manipulation_tried: bool,
     anim_timer_active: bool,
     start_instant: Instant,
     extended_fonts_loaded: bool,
@@ -284,6 +296,10 @@ impl SceneHost {
             opaque_backdrop: None,
             tracking_mouse: false,
             wheel: input::WheelAccumulator::default(),
+            touch: input::TouchTracker::default(),
+            touch_canvas: None,
+            manipulation: None,
+            manipulation_tried: false,
             anim_timer_active: false,
             start_instant: Instant::now(),
             extended_fonts_loaded: false,
@@ -396,6 +412,17 @@ impl SceneHost {
         }
         // Canvases waiting for Roc to commit a gesture count this sync.
         self.scene.sync_completed();
+        // Precision touchpad gestures need DirectManipulation once there
+        // is a canvas to drive.
+        if !self.manipulation_tried
+            && self
+                .synced_nodes
+                .values()
+                .any(|kind| *kind == NodeKind::Canvas)
+        {
+            self.manipulation_tried = true;
+            self.manipulation = manipulation::Manipulation::new(self.hwnd);
+        }
 
         self.collect_scene_events();
         self.sync_animation_timer();
@@ -825,12 +852,20 @@ impl SceneHost {
     /// Kills the timer immediately when all transitions settle (0% idle CPU).
     pub(crate) fn on_animation_tick(&mut self) -> Result<()> {
         let now_ms = self.now_ms();
+        self.scene.set_now_ms(now_ms);
+        self.pump_touchpad();
         let still_active = self.scene.step_transitions(now_ms);
         if self.scene.damage().is_dirty() {
             self.present()?;
         }
-        if !still_active {
+        if !still_active && !self.touchpad_active() {
             self.stop_animation_timer();
+        }
+        // Touchpad gestures and coasting report `viewport-change` from the
+        // timer, with no input message to carry them to Roc.
+        self.collect_scene_events();
+        if !self.pending_wire_events.is_empty() {
+            notify_root(self.hwnd);
         }
         Ok(())
     }
@@ -848,6 +883,28 @@ impl SceneHost {
         self.scene.set_now_ms(self.now_ms());
         // Mark events report the modifiers held during the pointer input.
         self.scene.set_input_modifiers(current_modifiers());
+        if matches!(
+            message,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_LBUTTONDBLCLK
+                | WM_RBUTTONDBLCLK
+                | WM_MBUTTONDBLCLK
+                | WM_LBUTTONUP
+                | WM_RBUTTONUP
+                | WM_MBUTTONUP
+                | WM_MOUSEMOVE
+        ) {
+            // SAFETY: Reads the extra info of the message being dispatched
+            // on this thread; no pointers are involved.
+            let kind = input::promoted_pointer_kind(unsafe { GetMessageExtraInfo() });
+            self.scene.set_pointer_kind(kind);
+            // A finger that took part in a pinch is not also a mouse.
+            if kind == PointerKind::Touch && self.touch.owns_input() {
+                return (true, None);
+            }
+        }
         match message {
             // The scene window class has `CS_DBLCLKS`, so the second click
             // of a pair arrives as `*BUTTONDBLCLK`: treat it as a press.
@@ -917,6 +974,11 @@ impl SceneHost {
             }
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 self.scene.cancel_capture();
+                // Releasing mouse capture as a pinch begins must not end it;
+                // only the system cancelling every mode does.
+                if message == WM_CANCELMODE {
+                    self.touch_cancel();
+                }
                 self.collect_scene_events();
                 let _ = self.present_if_dirty();
                 (false, None)
@@ -951,6 +1013,14 @@ impl SceneHost {
                 let a11y = self.a11y.sync(&mut self.scene, &self.title);
                 (true, a11y)
             }
+            WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => self.touch_pointer(message, wparam),
+            WM_POINTERCAPTURECHANGED => {
+                self.touch_cancel();
+                self.collect_scene_events();
+                let _ = self.present_if_dirty();
+                (false, None)
+            }
+            DM_POINTERHITTEST => (self.touchpad_hit_test(wparam, lparam), None),
             WM_SETCURSOR => {
                 // Only override cursor inside the client area (HTCLIENT == 1).
                 if (lparam & 0xFFFF) == 1 {
@@ -1140,6 +1210,174 @@ impl SceneHost {
         }
     }
 
+    /// An interactive `prim-canvas` under `at` (DIPs), for touch and
+    /// touchpad gestures.
+    fn interactive_canvas_at(&self, at: (f64, f64)) -> Option<NodeId> {
+        let canvas = self.scene.canvas_at(at.0 as f32, at.1 as f32)?;
+        self.scene
+            .node(canvas)
+            .is_some_and(|n| n.canvas_props.interaction.interactive())
+            .then_some(canvas)
+    }
+
+    /// `WM_POINTERDOWN` / `UPDATE` / `UP`. Only touch contacts are tracked:
+    /// mouse and pen return unhandled so `DefWindowProc` promotes them to
+    /// the mouse messages the scene already handles. A single finger is
+    /// promoted the same way (tap, press, drag pan); a second finger
+    /// landing on an interactive canvas starts a pinch, whose messages are
+    /// then consumed so the system neither promotes them nor turns them
+    /// into a legacy zoom gesture.
+    fn touch_pointer(&mut self, message: u32, wparam: WPARAM) -> (bool, Option<QueuedEvents>) {
+        let id = (wparam & 0xFFFF) as u32;
+        let mut info = POINTER_INFO::default();
+        // SAFETY: `info` is a writable `POINTER_INFO` and `id` comes from
+        // the message being dispatched on this thread.
+        if unsafe { GetPointerInfo(id, &mut info) } == 0 || info.pointerType != PT_TOUCH {
+            return (false, None);
+        }
+        let at = self.screen_to_dip(info.ptPixelLocation);
+        let owned = self.touch.owns_input();
+        let consumed = match message {
+            WM_POINTERDOWN => self.touch_down(id, at),
+            WM_POINTERUPDATE => self.touch_moved(&[(id, at)]),
+            _ if info.pointerFlags & POINTER_FLAG_CANCELED != 0 => {
+                self.touch_cancel();
+                owned
+            }
+            _ => {
+                self.touch_up(id);
+                // The primary contact's release still reaches
+                // `DefWindowProc`, so its promoted mouse press is released.
+                owned && info.pointerFlags & POINTER_FLAG_PRIMARY == 0
+            }
+        };
+        self.collect_scene_events();
+        let _ = self.present_if_dirty();
+        (consumed, None)
+    }
+
+    /// A touch contact landed at `at` (DIPs). Returns whether the pinch
+    /// owns touch input now.
+    fn touch_down(&mut self, id: u32, at: (f64, f64)) -> bool {
+        let canvas = self.interactive_canvas_at(at);
+        if let (Some(step), Some(canvas)) = (self.touch.down(id, at, canvas.is_some()), canvas) {
+            // The first finger arrived as a promoted mouse press: drop it,
+            // and the drag pan it may have started, so the pinch owns the
+            // canvas.
+            self.scene.cancel_capture();
+            // SAFETY: Queries and releases this thread's mouse capture.
+            unsafe {
+                if !self.hwnd.is_null() && GetCapture() == self.hwnd {
+                    ReleaseCapture();
+                }
+            }
+            self.touch_canvas = Some(canvas);
+            self.apply_touch_step(step);
+        }
+        self.touch.owns_input()
+    }
+
+    /// Tracked touch contacts moved. Returns whether the pinch owns them.
+    fn touch_moved(&mut self, contacts: &[(u32, (f64, f64))]) -> bool {
+        if let Some(step) = self.touch.update(contacts) {
+            self.apply_touch_step(step);
+        }
+        self.touch.owns_input()
+    }
+
+    fn touch_up(&mut self, id: u32) {
+        if let Some(step) = self.touch.up(id) {
+            self.apply_touch_step(step);
+        }
+    }
+
+    fn touch_cancel(&mut self) {
+        if let Some(step) = self.touch.cancel() {
+            self.apply_touch_step(step);
+        }
+    }
+
+    fn apply_touch_step(&mut self, step: input::PinchStep) {
+        let Some(canvas) = self.touch_canvas else {
+            return;
+        };
+        if matches!(step.phase, ViewportPhase::End | ViewportPhase::Cancel) {
+            self.touch_canvas = None;
+        }
+        self.scene.viewport_gesture(
+            canvas,
+            ViewportGesture::Continuous {
+                phase: step.phase,
+                anchor: step.anchor.into(),
+                delta: step.delta.into(),
+                scale_factor: step.scale_factor,
+                source: GestureSource::Touch,
+                momentum: false,
+            },
+        );
+    }
+
+    /// `DM_POINTERHITTEST`: a touchpad contact over an interactive canvas
+    /// goes to DirectManipulation; anything else keeps arriving as wheel
+    /// messages.
+    fn touchpad_hit_test(&mut self, wparam: WPARAM, lparam: LPARAM) -> bool {
+        if self.manipulation.is_none() {
+            return false;
+        }
+        let id = (wparam & 0xFFFF) as u32;
+        let mut kind = 0;
+        // SAFETY: `kind` is writable and `id` comes from the message being
+        // dispatched on this thread.
+        if unsafe { GetPointerType(id, &mut kind) } == 0 || kind != PT_TOUCHPAD {
+            return false;
+        }
+        let at = self.screen_to_dip(POINT {
+            x: i32::from((lparam & 0xFFFF) as i16),
+            y: i32::from(((lparam >> 16) & 0xFFFF) as i16),
+        });
+        let Some(canvas) = self.interactive_canvas_at(at) else {
+            return false;
+        };
+        let taken = self
+            .manipulation
+            .as_mut()
+            .is_some_and(|m| m.set_contact(id, canvas, at));
+        if taken {
+            self.sync_animation_timer();
+        }
+        taken
+    }
+
+    fn touchpad_active(&self) -> bool {
+        self.manipulation
+            .as_ref()
+            .is_some_and(manipulation::Manipulation::active)
+    }
+
+    /// Pump a DirectManipulation frame on the animation timer and feed its
+    /// steps to their canvas.
+    fn pump_touchpad(&mut self) {
+        let scale = self.scale();
+        let Some(manipulation) = self.manipulation.as_mut().filter(|m| m.active()) else {
+            return;
+        };
+        for (canvas, gesture) in manipulation.pump(scale) {
+            self.scene.viewport_gesture(canvas, gesture);
+        }
+    }
+
+    /// A screen point as client DIPs.
+    fn screen_to_dip(&self, mut pt: POINT) -> (f64, f64) {
+        if !self.hwnd.is_null() {
+            // SAFETY: Converts in place for this thread's live `self.hwnd`.
+            unsafe {
+                ScreenToClient(self.hwnd, &mut pt);
+            }
+        }
+        let scale = f64::from(self.scale());
+        (f64::from(pt.x) / scale, f64::from(pt.y) / scale)
+    }
+
     fn client_size_px(&self) -> (u32, u32) {
         if self.hwnd.is_null() {
             return (0, 0);
@@ -1179,7 +1417,7 @@ impl SceneHost {
         if self.hwnd.is_null() {
             return;
         }
-        let need = self.scene.has_active_transitions();
+        let need = self.scene.has_active_transitions() || self.touchpad_active();
         if need && !self.anim_timer_active {
             // SAFETY: Start periodic tick only while transitions are in flight.
             if unsafe { SetTimer(self.hwnd, SCENE_ANIM_TIMER, SCENE_ANIM_INTERVAL_MS, None) } != 0 {
@@ -1581,6 +1819,27 @@ impl SceneHost {
             _ => {}
         }
         true
+    }
+}
+
+/// Ask `hwnd`'s top-level window to drain its scene's wire events
+/// (`SCENE_CHILD_EVENTS`), from where no input message will.
+fn notify_root(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: Walks the parent chain of this thread's live `hwnd` and posts
+    // to the top-level window.
+    unsafe {
+        let mut root = hwnd;
+        loop {
+            let up = GetParent(root);
+            if up.is_null() {
+                break;
+            }
+            root = up;
+        }
+        PostMessageW(root, SCENE_CHILD_EVENTS, hwnd as usize, 0);
     }
 }
 

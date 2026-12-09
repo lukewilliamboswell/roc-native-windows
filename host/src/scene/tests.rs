@@ -1832,3 +1832,46 @@ fn uia_mark_actions_reach_the_wire() {
         .collect();
     assert_eq!(actions, ["mark:q:4:click"]);
 }
+
+#[test]
+fn touchpad_manipulation_is_never_created_without_a_window_or_in_spec_mode() {
+    assert!(super::manipulation::Manipulation::new(null_mut()).is_none());
+    crate::set_spec_active(true);
+    let created = super::manipulation::Manipulation::new(0x1234 as HWND);
+    crate::set_spec_active(false);
+    assert!(created.is_none());
+}
+
+#[test]
+fn touchpad_manipulation_activates_and_idles_on_a_live_window() {
+    let _apartment = crate::win32::com::Apartment::sta().unwrap();
+    // SAFETY: Creates a hidden child-less test window on this thread and
+    // destroys it before returning.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("Touchpad"),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            200,
+            100,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+    let mut manipulation =
+        super::manipulation::Manipulation::new(hwnd).expect("DirectManipulation is available");
+    assert!(!manipulation.active());
+    // Nothing to pump until a contact arrives.
+    assert!(manipulation.pump(1.0).is_empty());
+    drop(manipulation);
+    // SAFETY: Destroys the window created above on this thread.
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+}

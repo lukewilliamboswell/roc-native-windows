@@ -2952,6 +2952,11 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_ENTERSIZEMOVE
             | WM_EXITSIZEMOVE
             | WM_CANCELMODE
+            | WM_POINTERDOWN
+            | WM_POINTERUPDATE
+            | WM_POINTERUP
+            | WM_POINTERCAPTURECHANGED
+            | DM_POINTERHITTEST
             | SCENE_A11Y_ACTION => {
                 let (handled, a11y_events, wire_events, needs_hwnd_focus) =
                     match scene_host.try_borrow_mut() {
