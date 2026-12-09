@@ -12,7 +12,8 @@ VERSION = re.compile(
 )
 MARKER = re.compile(r"\{[a-z][a-z0-9-]*-(?:url|version)\}")
 REQUIRED = {"{platform-url}", "{cli-url}", "{roc-version}"}
-OPTIONAL = {"{launcher-url}", "{checksums-url}"}
+OPTIONAL = {"{launcher-url}", "{checksums-url}", "{roc-release-url}", "{roc-build-version}"}
+METADATA_MARKERS = {"{roc-version}", "{roc-release-url}", "{roc-build-version}"}
 
 
 def version_key(version):
@@ -81,9 +82,26 @@ def unique_bundle(assets, prefix):
     return matches[0]
 
 
-def resolve(source, version, assets, base_url, compiler):
-    if not re.fullmatch(r"Roc compiler version ([0-9A-Za-z._-]+)", compiler):
+def parse_compiler_version(compiler):
+    value = compiler.strip()
+    if value.startswith("Roc compiler version "):
+        value = value.removeprefix("Roc compiler version ")
+    if not re.fullmatch(r"[0-9A-Za-z._-]+", value):
         raise ValueError(f"Unexpected roc version output: {compiler!r}")
+    return value
+
+
+def roc_release_url(roc_version):
+    if roc_version.startswith("nightly-"):
+        return f"https://github.com/roc-lang/nightlies/releases/tag/{roc_version}"
+    return f"https://github.com/roc-lang/roc/releases/tag/{roc_version}"
+
+
+def resolve(source, version, assets, base_url, compiler, build_compiler=None):
+    roc_version = parse_compiler_version(compiler)
+    build_version = (
+        parse_compiler_version(build_compiler) if build_compiler is not None else roc_version
+    )
     bundle_version = version.replace(".", "_")
     names = {
         "{platform-url}": unique_bundle(assets, f"roc-native-windows-{bundle_version}-"),
@@ -91,12 +109,14 @@ def resolve(source, version, assets, base_url, compiler):
         "{launcher-url}": f"windows-{version}.roc",
         "{checksums-url}": "SHA256SUMS",
     }
-    for marker in set(MARKER.findall(source)) - {"{roc-version}"}:
+    for marker in set(MARKER.findall(source)) - METADATA_MARKERS:
         name = names[marker]
         if not (assets / name).is_file():
             raise ValueError(f"Missing staged release asset: {name}")
         source = source.replace(marker, f"{base_url}/{name}")
-    return source.replace("{roc-version}", compiler.removeprefix("Roc compiler version "))
+    source = source.replace("{roc-version}", roc_version)
+    source = source.replace("{roc-release-url}", roc_release_url(roc_version))
+    return source.replace("{roc-build-version}", build_version)
 
 
 def github_body(markdown, version):
@@ -129,6 +149,14 @@ def main():
     parser.add_argument("--base-url")
     parser.add_argument("--renderer")
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--roc-version",
+        help="Tested user-facing Roc release version (e.g. 0.1.0). Defaults to `roc version`.",
+    )
+    parser.add_argument(
+        "--roc-build-version",
+        help="Internal Roc compiler version used to build/bundle the platform. Defaults to `roc version`.",
+    )
     args = parser.parse_args()
     render_args = (args.assets, args.base_url, args.renderer, args.output)
     if any(render_args) and not all(render_args):
@@ -141,8 +169,12 @@ def main():
             return
         if not args.base_url.startswith("https://") or args.base_url.rsplit("/", 1)[-1] != version:
             raise ValueError("Release base URL must be HTTPS and end with the selected version")
-        compiler = subprocess.check_output(["roc", "version"], text=True).strip()
-        resolved = resolve(source, version, args.assets, args.base_url, compiler)
+        detected = None
+        if not args.roc_version or not args.roc_build_version:
+            detected = subprocess.check_output(["roc", "version"], text=True).strip()
+        compiler = args.roc_version or detected
+        build_compiler = args.roc_build_version or detected
+        resolved = resolve(source, version, args.assets, args.base_url, compiler, build_compiler)
         with TemporaryDirectory(prefix="windows-release-notes-") as temp:
             workspace = Path(temp)
             docs = workspace / "docs"

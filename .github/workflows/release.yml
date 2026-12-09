@@ -26,6 +26,10 @@ on:
 permissions:
   contents: read
 
+env:
+  ROC_RELEASE_VERSION: '0.1.0'
+  ROC_BUILD_NIGHTLY: 'nightly-2026-11-26-890d6c8'
+
 concurrency:
   group: windows-release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -41,10 +45,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
           version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
+          nightly-tag: ${{ env.ROC_BUILD_NIGHTLY }}
           cache: 'false'
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
@@ -97,7 +101,8 @@ jobs:
           ROC_DOCS: ${{ steps.renderer.outputs.binary }}
         run: |
           python3 scripts/release_notes.py --version "$RELEASE_VERSION" --assets dist/release \
-            --base-url "$RELEASE_BASE_URL" --renderer "$ROC_DOCS" --output dist/release-notes.md
+            --base-url "$RELEASE_BASE_URL" --roc-version "$ROC_RELEASE_VERSION" \
+            --renderer "$ROC_DOCS" --output dist/release-notes.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-release-notes
@@ -113,6 +118,73 @@ jobs:
           name: windows-release-preview
           path: dist/release-preview/
           if-no-files-found: error
+
+  verify-examples:
+    name: Verify examples with Roc 0.1.0
+    needs: stage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
+        with:
+          version: ${{ env.ROC_RELEASE_VERSION }}
+          cache: 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: windows-release
+          path: ${{ runner.temp }}/windows-release
+      - name: Verify all examples against the staged bundle with Roc 0.1.0
+        shell: bash
+        env:
+          ROC_WINDOWS_STRICT: '1'
+        run: |
+          set -euo pipefail
+          roc_version=$(roc version)
+          echo "Verifying examples with: $roc_version"
+          test "$roc_version" = "Roc compiler version $ROC_RELEASE_VERSION"
+
+          mkdir -p dist/platform
+          shopt -s nullglob
+          bundles=("$RUNNER_TEMP"/windows-release/roc-native-windows-*.tar.zst)
+          test "${#bundles[@]}" -eq 1
+          cp "${bundles[0]}" dist/platform/
+          eval "$(tests/serve-bundle.sh dist/platform)"
+
+          roc check platform/main.roc
+          roc test platform/main.roc
+          roc check cli/windows.roc
+          roc test cli/windows.roc
+
+          # Build the Programs example's helper binary (never checked in).
+          zig cc -target x86_64-windows-gnu -Os -s examples/programs/tool/progress.c -o examples/programs/assets/progress.exe
+
+          for example in starter counter todos workers files http appearance variants programs tcp graphics fluent bench; do
+            (cd "examples/$example" && roc ../../cli/windows.roc -- test --check)
+            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
+            if [[ "$example" != "bench" ]]; then
+              (cd "examples/$example" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
+            fi
+          done
+
+          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --config dev --specs tests/dev)
+          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --specs tests/live)
+
+          for test_app in tests/native-input tests/cmd-ungranted; do
+            (cd "$test_app" && roc ../../cli/windows.roc -- test --check)
+            (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
+            (cd "$test_app" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
+          done
+
+          for example in starter http files programs tcp; do
+            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
+          done
+          (cd tests/native-input && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
 
   smoke:
     name: Verify the generated app and x64 installer
@@ -143,10 +215,9 @@ jobs:
             chmod +x "$RUNNER_TEMP/bin/unzip"
             cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           fi
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
-          version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
+          version: ${{ env.ROC_RELEASE_VERSION }}
           cache: 'false'
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
@@ -155,9 +226,46 @@ jobs:
       - name: Bootstrap, test, and package Reading List
         shell: pwsh
         run: |
-          tests/accessibility/standalone.ps1 `
-            -ReleaseDirectory "$env:RUNNER_TEMP/windows-release-preview" `
-            -TestInstaller -ArmInstallersDirectory "$env:RUNNER_TEMP/arm-installers"
+          $ErrorActionPreference = 'Stop'
+          $rocVersion = (& roc version).Trim()
+          Write-Host "Verifying Reading List starter with: $rocVersion"
+          if ($rocVersion -ne "Roc compiler version $env:ROC_RELEASE_VERSION") {
+            throw "Expected Roc compiler version $env:ROC_RELEASE_VERSION, got $rocVersion"
+          }
+          $release = Join-Path $env:RUNNER_TEMP 'windows-release-preview'
+          $tools = @(Get-ChildItem -LiteralPath $release -File -Filter 'windows-*.tar.zst')
+          if ($tools.Count -ne 1) { throw "Expected one standalone tool bundle in $release." }
+          $launchers = @(Get-ChildItem -LiteralPath $release -File -Filter 'windows-*.roc')
+          if ($launchers.Count -ne 1) { throw "Expected one standalone launcher in $release." }
+          $stamped = Select-String -LiteralPath $launchers[0].FullName -Pattern 'release_launcher = "http://127\.0\.0\.1:(\d+)/' | Select-Object -First 1
+          if (-not $stamped) { throw "Expected a 127.0.0.1 release_launcher URL in $($launchers[0].FullName)." }
+          $port = $stamped.Matches[0].Groups[1].Value
+          $url = "http://127.0.0.1:$port/$($tools[0].Name)"
+          $log = Join-Path $env:RUNNER_TEMP 'preview-server.log'
+          $server = Start-Process -FilePath python -ArgumentList @('-I', '-m', 'http.server', $port, '--bind', '127.0.0.1', '--directory', $release) `
+            -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+          try {
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 50 -and -not $ready; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $url -Method Head -UseBasicParsing | Out-Null
+                $ready = $true
+              } catch {
+                Start-Sleep -Milliseconds 200
+              }
+            }
+            if (-not $ready) {
+              Get-Content $log, "$log.err" -ErrorAction SilentlyContinue | Write-Error
+              throw 'The release preview server did not start.'
+            }
+            tests/accessibility/standalone.ps1 `
+              -ReleaseUrl $url `
+              -TestInstaller -ArmInstallersDirectory "$env:RUNNER_TEMP/arm-installers"
+          } finally {
+            if ($server -and -not $server.HasExited) {
+              Stop-Process -Id $server.Id -Force
+            }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: arm-installers
@@ -184,7 +292,7 @@ jobs:
   publish:
     name: Publish the GitHub release
     if: inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'lukewilliamboswell/roc-native-windows'
-    needs: [stage, install-arm]
+    needs: [stage, verify-examples, install-arm]
     runs-on: ubuntu-24.04
     env:
       RELEASE_VERSION: ${{ needs.stage.outputs.version }}
@@ -249,16 +357,20 @@ jobs:
             chmod +x "$RUNNER_TEMP/bin/unzip"
             cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           fi
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
-          version: nightly
-          nightly-tag: nightly-2026-11-26-890d6c8
+          version: ${{ env.ROC_RELEASE_VERSION }}
           cache: 'false'
       - name: Bootstrap from the public release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $rocVersion = (& roc version).Trim()
+          Write-Host "Verifying published bootstrap with: $rocVersion"
+          if ($rocVersion -ne "Roc compiler version $env:ROC_RELEASE_VERSION") {
+            throw "Expected Roc compiler version $env:ROC_RELEASE_VERSION, got $rocVersion"
+          }
           $assets = gh release view $env:RELEASE_VERSION --json assets | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Could not look up the published release.' }
           $tools = @($assets.assets | Where-Object name -Like 'windows-*.tar.zst')

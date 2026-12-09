@@ -6,7 +6,7 @@ The platform targets Windows x64 and ARM64. See the [Windows validation checklis
 
 ## Create an app
 
-Install the Roc nightly linked in the [platform release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases) as `roc`. Copy the URL of the release's `windows-VERSION-HASH.tar.zst` CLI bundle and set `$env:WINDOWS_TOOL_URL` to it in PowerShell.
+Install [Roc 0.1.0](https://github.com/roc-lang/roc/releases/tag/0.1.0) as `roc` and pin that versioned release for app development (see the [platform release notes](https://github.com/lukewilliamboswell/roc-native-windows/releases) for the verified compiler version). Copy the URL of the release's `windows-VERSION-HASH.tar.zst` CLI bundle and set `$env:WINDOWS_TOOL_URL` to it in PowerShell.
 
 ```powershell
 roc $env:WINDOWS_TOOL_URL -- init my-app

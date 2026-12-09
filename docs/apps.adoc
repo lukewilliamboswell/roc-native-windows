@@ -3,8 +3,10 @@
 [#get-started]
 == Create and package a starter app
 
-Install the https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8[Roc nightly for 0.1.0] as `roc`.
-Use the `windows-VERSION-HASH.tar.zst` CLI bundle URL from a
+Install https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0] as `roc`
+and pin that versioned release when building apps (check the
+https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release notes]
+for the verified compiler version). Use the `windows-VERSION-HASH.tar.zst` CLI bundle URL from a
 https://github.com/lukewilliamboswell/roc-native-windows/releases[platform release].
 Set `$env:WINDOWS_TOOL_URL` to that URL in PowerShell.
 
@@ -59,7 +61,7 @@ custom platform, use `init --platform <platform/main.roc-or-bundle-URL>`.
 `size` passes `--opt=size`, and `dev` uses the Roc dev backend, which builds
 in about a second but makes a larger, slower executable. `test` builds its
 scenario executable with `dev` unless you pass `--profile`. With the tested
-nightly, `speed` can miscompile `List.map`
+compiler, `speed` can miscompile `List.map`
 over a list of UI elements or signals
 (https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]), and on
 larger applications (roughly 10k LOC and above) `--profile speed` can also
@@ -158,7 +160,7 @@ top-level `expect` runs only in `roc test` and `test --check`, not in
 `build`. Use `expect` for extra checks of the parser itself.
 
 What the EXE keeps: the values the app uses, not the file. With the tested
-nightly, a value the app does not use, the raw text of a parsed file, and
+compiler, a value the app does not use, the raw text of a parsed file, and
 code behind a value that is `false` at compile time were all left out of
 the executable. Rely on that for size, not secrecy: see
 <<build-secrets>>.
@@ -168,7 +170,7 @@ A file the app opens by name at run time is a packaged asset
 with `Win.asset`. A file import is a value inside the program, so nothing
 is installed and nothing can be swapped after the build.
 
-Known issue: with the tested nightly, when a crashing compile-time
+Known issue: with the tested compiler, when a crashing compile-time
 constant is directly in a module the app imports, such as `Build`, a
 second `roc check` or build with a warm cache can stop with
 `Access violation in the Roc compiler` instead of the message that names

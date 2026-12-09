@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts.release_notes import github_body, read_notes, resolve, select_version
+from scripts.release_notes import github_body, read_notes, resolve, roc_release_url, select_version
 
 
 SOURCE = """= roc-native-windows 0.0.1
@@ -85,3 +85,35 @@ roc $tool -- init reading-list
         self.assertTrue(body.startswith("## Getting started\n"))
         self.assertIn("# Keep this {#example}", body)
         self.assertIn("roc $tool -- init reading-list", body)
+
+    def test_resolves_versioned_roc_release_and_build_nightly(self):
+        platform = "roc-native-windows-0_4_0-" + "P" * 43 + ".tar.zst"
+        cli = "windows-0_4_0-" + "C" * 43 + ".tar.zst"
+        (self.directory / platform).touch()
+        (self.directory / cli).touch()
+        base = "https://example.test/releases/download/0.4.0"
+        template_path = Path(__file__).resolve().parents[1] / "docs" / "releases" / "template.adoc"
+        authored = "\n".join(
+            line
+            for line in template_path.read_text(encoding="utf-8").splitlines()
+            if not line.lstrip().startswith("//")
+        ).replace("<version>", "0.4.0") + "\n"
+        (self.directory / "0.4.0.adoc").write_text(authored, encoding="utf-8")
+        source = read_notes(self.directory, "0.4.0")
+        rendered = resolve(
+            source,
+            "0.4.0",
+            self.directory,
+            base,
+            "0.1.0",
+            build_compiler="Roc compiler version nightly-2026-11-26-890d6c8",
+        )
+        self.assertIn("Tested with Roc `0.1.0`", rendered)
+        self.assertIn("https://github.com/roc-lang/roc/releases/tag/0.1.0[Download Roc 0.1.0]", rendered)
+        self.assertIn("built with Roc `nightly-2026-11-26-890d6c8`", rendered)
+        self.assertEqual(
+            roc_release_url("nightly-2026-11-26-890d6c8"),
+            "https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8",
+        )
+        with self.assertRaisesRegex(ValueError, "Unexpected roc version output"):
+            resolve(source, "0.4.0", self.directory, base, "unexpected version output")
