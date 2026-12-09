@@ -657,7 +657,7 @@ mod native {
         // SAFETY: The validated HWND belongs to this thread and has yet to be shown.
         unsafe {
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let scale = |value: u32| crate::layout::scale(dpi, value as i32);
+            let scale = |value: u32| crate::scale(dpi, value as i32);
             let mut rect = RECT {
                 left: 0,
                 top: 0,
@@ -750,7 +750,7 @@ mod native {
             .unwrap();
             let mut client = RECT::default();
             GetClientRect(hwnd, &mut client);
-            let scale = |value| crate::layout::scale(GetDpiForWindow(hwnd).max(96), value);
+            let scale = |value| crate::scale(GetDpiForWindow(hwnd).max(96), value);
             assert_eq!((client.right, client.bottom), (scale(300), scale(200)));
             place_startup(
                 hwnd,

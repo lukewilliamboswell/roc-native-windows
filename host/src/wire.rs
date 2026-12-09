@@ -396,6 +396,7 @@ impl Children {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn first(&self) -> Option<&Key> {
         self.iter().next()
     }
@@ -417,6 +418,7 @@ impl Children {
     }
 
     /// The children as a slice, built once after each change.
+    #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[Key] {
         self.flat.get_or_init(|| self.iter().copied().collect())
     }

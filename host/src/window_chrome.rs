@@ -122,8 +122,7 @@ fn pane_edges(
 pub(crate) mod native {
     use super::{StatusDeclaration, pane_edges};
     use crate::Result;
-    use crate::layout::scale;
-    use crate::view::position;
+    use crate::scale;
     use crate::win32::{child, wide};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Gdi::HFONT;
@@ -131,7 +130,9 @@ pub(crate) mod native {
         CCS_NOPARENTALIGN, CCS_NORESIZE, SB_GETPARTS, SB_GETTEXTLENGTHW, SB_GETTEXTW, SB_SETPARTS,
         SB_SETTEXTW, STATUSCLASSNAMEW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_TOP, SendMessageW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW,
+    };
 
     pub(crate) struct StatusBar {
         pub(crate) handle: HWND,
@@ -139,6 +140,7 @@ pub(crate) mod native {
         trailing: Vec<(String, u32)>,
         edges: Vec<i32>,
         displayed: Vec<String>,
+        rect: Option<(i32, i32, i32, i32)>,
     }
 
     impl StatusBar {
@@ -157,6 +159,7 @@ pub(crate) mod native {
                 trailing: Vec::new(),
                 edges: Vec::new(),
                 displayed: Vec::new(),
+                rect: None,
             })
         }
 
@@ -263,14 +266,19 @@ pub(crate) mod native {
                     Ok(())
                 })?;
             }
-            position(
-                self.handle,
-                HWND_TOP,
-                0,
-                height - bar_height,
-                width,
-                bar_height,
-            );
+            let target = (0, height - bar_height, width, bar_height);
+            if self.rect != Some(target) {
+                self.rect = Some(target);
+                crate::native::set_window_pos(
+                    self.handle,
+                    HWND_TOP,
+                    target.0,
+                    target.1,
+                    target.2,
+                    target.3,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
             Ok(bar_height)
         }
 

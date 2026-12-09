@@ -1,10 +1,4 @@
-//! Native Win32 control projections and their portable models.
+//! Portable window-chrome models (taskbar progress parser).
 
-#[cfg(windows)]
-pub(crate) mod picture;
 #[cfg(any(test, windows))]
 pub(crate) mod progress;
-#[cfg(windows)]
-pub(crate) mod scroll_view;
-#[cfg(windows)]
-pub(crate) mod split_pane;

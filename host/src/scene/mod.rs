@@ -31,7 +31,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
@@ -40,11 +40,10 @@ use host_scene::{
     A11yRole, CursorKind, GestureSource, Key as SceneKey, Modifiers, NodeId, NodeKind,
     PointerButton, PointerKind, Scene, SceneEvent, ViewportGesture, ViewportPhase,
 };
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, HDC, PAINTSTRUCT, ScreenToClient,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -57,21 +56,17 @@ use windows_sys::Win32::UI::Input::Pointer::{
     GetPointerInfo, GetPointerType, POINTER_FLAG_CANCELED, POINTER_FLAG_PRIMARY, POINTER_INFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DM_POINTERHITTEST, DefWindowProcW, GetClientRect,
-    GetMessageExtraInfo, GetParent, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE,
-    KillTimer, LoadCursorW, PT_TOUCH, PT_TOUCHPAD, PostMessageW, RegisterClassExW,
+    DM_POINTERHITTEST, GetClientRect, GetMessageExtraInfo, GetParent, IDC_ARROW, IDC_HAND,
+    IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, KillTimer, LoadCursorW, PT_TOUCH, PT_TOUCHPAD, PostMessageW,
     SPI_GETCLIENTAREAANIMATION, SetCursor, SetTimer, SystemParametersInfoW, WA_INACTIVE,
     WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DPICHANGED,
-    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
-    WM_GETDLGCODE, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_PRINTCLIENT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_TABSTOP,
+    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
 };
-use windows_sys::core::{PCWSTR, w};
 
 use crate::Result;
 use crate::win32::{SCENE_A11Y_ACTION, last_error};
@@ -100,12 +95,9 @@ const MAX_FONT_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const SCENE_ANIM_TIMER: usize = 0x5343_4E45;
 /// Animation tick interval (~60 Hz while transitions are active).
 const SCENE_ANIM_INTERVAL_MS: u32 = 16;
-/// Posted from an embedded `Control::Scene` child HWND to its top-level owner
-/// window when the child scene has wire events ready to dispatch into Roc.
+/// Posted from a `ScenePopup` or `OverlayBridge` surface to its top-level owner
+/// window when it has wire events ready to dispatch into Roc.
 pub(crate) const SCENE_CHILD_EVENTS: u32 = WM_APP + 14;
-
-/// Window class name for embedded `prim-*` child subtrees (`Control::Scene`).
-const CHILD_SCENE_CLASS: PCWSTR = w!("RocSceneHost");
 
 /// Returns `true` if `tag` is one of the composable UI primitive elements
 /// (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`, `prim-text-edit`,
@@ -4809,142 +4801,6 @@ fn default_attr_value(key: &str) -> &'static str {
         "font-weight" => "400",
         _ => "",
     }
-}
-
-/// Register the `RocSceneHost` child window class once per process.
-fn ensure_child_scene_class() -> Result<()> {
-    static REGISTERED: std::sync::OnceLock<std::result::Result<(), String>> =
-        std::sync::OnceLock::new();
-    REGISTERED
-        .get_or_init(|| {
-            // SAFETY: Registers a standard Win32 class with our static WndProc.
-            unsafe {
-                let instance = GetModuleHandleW(null());
-                let wc = WNDCLASSEXW {
-                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    style: CS_DBLCLKS,
-                    lpfnWndProc: Some(child_scene_proc),
-                    hInstance: instance,
-                    hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-                    lpszClassName: CHILD_SCENE_CLASS,
-                    ..WNDCLASSEXW::default()
-                };
-                if RegisterClassExW(&wc) == 0 {
-                    let err = std::io::Error::last_os_error();
-                    // ERROR_CLASS_ALREADY_EXISTS (1410) is benign across tests.
-                    if err.raw_os_error() != Some(1410) {
-                        return Err(format!("register RocSceneHost class: {err}"));
-                    }
-                }
-                Ok(())
-            }
-        })
-        .clone()
-}
-
-/// Create an embedded child HWND hosting a `prim-*` subtree (`Control::Scene`).
-pub(crate) fn create_child_scene_hwnd(parent: HWND) -> Result<HWND> {
-    ensure_child_scene_class()?;
-    // SAFETY: `parent` is live on this UI thread and `CHILD_SCENE_CLASS` is registered.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            CHILD_SCENE_CLASS,
-            w!(""),
-            WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP,
-            0,
-            0,
-            0,
-            0,
-            parent,
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        )
-    };
-    if hwnd.is_null() {
-        Err(last_error("create RocSceneHost child window"))
-    } else {
-        Ok(hwnd)
-    }
-}
-
-unsafe extern "system" fn child_scene_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if message == WM_GETOBJECT {
-        if let Some(deferred) = handle_wm_getobject(hwnd, wparam, lparam) {
-            return deferred.into_lresult();
-        }
-        // SAFETY: Forward unhandled `WM_GETOBJECT` to `DefWindowProcW`.
-        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
-    }
-    if message == WM_ERASEBKGND {
-        return 1;
-    }
-    if message == WM_GETDLGCODE {
-        // Request all keys (arrows, Tab, Enter, characters) when focused.
-        return windows_sys::Win32::UI::WindowsAndMessaging::DLGC_WANTALLKEYS as LRESULT;
-    }
-    if message == WM_PAINT
-        && let Some(host) = lookup_host(hwnd)
-        && let Ok(mut host) = host.try_borrow_mut()
-    {
-        let _ = host.handle_wm_paint();
-        return 0;
-    }
-    if message == WM_PRINTCLIENT
-        && let Some(host) = lookup_host(hwnd)
-        && let Ok(mut host) = host.try_borrow_mut()
-    {
-        host.paint_to_dc(wparam as HDC);
-        return 0;
-    }
-    if let Some(host) = lookup_host(hwnd) {
-        let (handled, a11y_events, has_wire_events, needs_hwnd_focus) = match host.try_borrow_mut()
-        {
-            Ok(mut h) => {
-                let (handled, a11y) = h.handle_message(message, wparam, lparam);
-                let has_events = !h.pending_wire_events.is_empty();
-                let focus_req = h.take_pending_hwnd_focus();
-                (handled, a11y, has_events, focus_req)
-            }
-            Err(_) => (false, None, false, false),
-        };
-        if needs_hwnd_focus {
-            // SAFETY: Claim Win32 keyboard focus for this child scene HWND outside borrows.
-            unsafe {
-                SetFocus(hwnd);
-            }
-        }
-        if let Some(events) = a11y_events {
-            events.raise();
-        }
-        if has_wire_events {
-            // SAFETY: Notify top-level owner asynchronously to drain wire events into Roc.
-            unsafe {
-                let mut root = GetParent(hwnd);
-                while !root.is_null() {
-                    let up = GetParent(root);
-                    if up.is_null() {
-                        break;
-                    }
-                    root = up;
-                }
-                if !root.is_null() {
-                    PostMessageW(root, SCENE_CHILD_EVENTS, hwnd as usize, 0);
-                }
-            }
-        }
-        if handled {
-            return 0;
-        }
-    }
-    // SAFETY: Standard fallback for unhandled Win32 messages.
-    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
 #[cfg(test)]

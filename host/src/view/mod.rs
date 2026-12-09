@@ -1,170 +1,44 @@
-mod backdrops;
 mod focus;
-mod layout_bridge;
 mod spec;
 mod sync;
 
-use focus::sort_by_preorder;
 pub(crate) use focus::{DefaultButtonTarget, canonical_lines};
-pub(crate) use layout_bridge::{far_origin, forget_far, position};
 pub(crate) use spec::{
     spec_radio_choice_target, spec_scene_click_target, spec_scene_key_target, spec_scene_text_edit,
     spec_tabs_choice_target,
 };
 
 use crate::Result;
-use crate::accessibility::{ElementProvider, Role, Semantics};
 use crate::backdrop::{Backdrop, Material};
-use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::Progress;
-use crate::controls::scroll_view::{self, ScrollView};
-use crate::controls::split_pane::SplitPane;
 use crate::display_preferences::DisplayPreferences;
-#[cfg(test)]
-use crate::layout::Placement;
-use crate::layout::{
-    Align, Cached, Change, Detail, Edges, Font, GridColumns, HeightSpec, Item, Justify, Layout,
-    Leaf, Measure, Memo, Natural, ScrollAxis, SizeSpec, Source, TextCache, TextId, scale,
-};
 use crate::native;
 use crate::raster::Pixels;
+use crate::scale;
 use crate::scene::overlay::bridge::OverlayBridge;
-use crate::shader::{self, BackdropBake, Inputs as ShaderInputs, ShaderView};
+use crate::shader::{self, BackdropBake, Inputs as ShaderInputs};
 use crate::style::{
     Appearance, AppearanceFont,
-    native::{FontRole, Fonts, Paint, Palette, PanelBorder, PanelSurface, StyledWindow},
+    native::{FontRole, Fonts, Palette},
 };
-use crate::surface_input::native as surface_input;
-use crate::theme::{self, Brushes, ControlTheme};
+use crate::theme::{self, Brushes};
 use crate::typeface::{FontRegistry, PackagedFont, Typeface};
-use crate::win32::{child, escape_mnemonic, set_text, text_width, wide, window_text};
+use crate::win32::{set_text, window_text};
 use crate::window_chrome::{WindowDeclaration, native::StatusBar};
 use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree, enabled_flag};
-use crate::work::{self, Op};
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::ptr::null_mut;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::{PCWSTR, w};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Control {
-    Panel,
-    ScrollView,
-    SplitPane,
-    FileDropTarget,
-    Image,
-    ShaderView,
-    /// Embedded `prim-*` composable UI scene subtree (`SceneHost` on a child HWND).
-    Scene,
-}
-
-impl Control {
-    fn from_tag(tag: &str) -> Result<Option<Self>> {
-        let control = match tag {
-            "" | "ui-vstack" | "ui-hstack" | "ui-spacer" | "ui-flex" | "ui-wrap" | "ui-grid"
-            | "ui-window-content" | "ui-dialog-content" | "ui-image-raster" => {
-                return Ok(None);
-            }
-            "ui-window" => return Err("Ui.window must be the single outermost element".into()),
-            "ui-panel" => Self::Panel,
-            "ui-scroll-view" => Self::ScrollView,
-            "ui-split-pane" => Self::SplitPane,
-            "ui-file-drop-target" => Self::FileDropTarget,
-            "ui-asset-image" | "ui-image" => Self::Image,
-            "ui-shader-view" => Self::ShaderView,
-            "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit"
-            | "prim-canvas" | "prim-layer" => Self::Scene,
-            _ => return Err(format!("unsupported native control {tag}")),
-        };
-        Ok(Some(control))
-    }
-
-    pub(crate) fn is_button_class(self) -> bool {
-        matches!(self, Self::FileDropTarget)
-    }
-
-    /// Whether changes inside this control's subtree are reconciled by the control itself
-    /// rather than mounted as independent child views.
-    pub(super) fn owns_subtree(self) -> bool {
-        matches!(self, Self::ShaderView | Self::Scene)
-    }
-
-    fn theme(self) -> ControlTheme {
-        match self {
-            // The explorer class also darkens the scroll view's scrollbar.
-            Self::ScrollView => ControlTheme::Explorer,
-            _ => ControlTheme::None,
-        }
-    }
-
-    fn separate_label(self) -> bool {
-        let _ = self;
-        false
-    }
-
-    fn class(self) -> (u32, PCWSTR, u32) {
-        match self {
-            Self::Panel | Self::ScrollView | Self::SplitPane => (0, w!("STATIC"), 0),
-            Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
-            Self::Image | Self::ShaderView => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
-            Self::Scene => (0, w!("STATIC"), WS_TABSTOP),
-        }
-    }
-}
-
-struct View {
-    handle: HWND,
-    parent: HWND,
-    label: HWND,
-    semantics: Option<ElementProvider>,
-    kind: Control,
-    props: Props,
-    styled: Option<StyledWindow>,
-    label_style: Option<StyledWindow>,
-    typeface: Option<Typeface>,
-    packaged_font: Option<PackagedFont>,
-    picture: Option<Picture>,
-    shader: Option<Box<dyn ShaderView>>,
-    scene: Option<crate::scene::SceneHandle>,
-    scroll_view: Option<ScrollView>,
-    split_pane: Option<SplitPane>,
-    input_attached: bool,
-    /// The (fill, text, dark) colors last applied to the native control.
-    colors: Option<(u32, u32, bool)>,
-    /// The brush and color of the container the control sits on.
-    chrome: (HBRUSH, u32),
-    /// The text last written to `label`, so arrange never reads it back.
-    label_text: String,
-    /// An image's size at the last arrange, so a new raster or `fit` can
-    /// be shown without laying the window out again.
-    picture_size: Option<(i32, i32)>,
-    /// The background a panel gives its children, as last styled.
-    surface_color: Option<u32>,
-    /// The last of this view's windows in the sibling order, as its last
-    /// arrange left it, so the next control can be put right after it.
-    tail: HWND,
-}
-
-#[derive(Default)]
-struct Props {
-    caption: String,
-    label: String,
-    hide_label: bool,
-    enabled: bool,
-}
-
-/// App-wide packaged body font handle for the window's default font.
+/// App-wide packaged body font handle for the window's native status bar.
 pub(super) struct AppFonts {
     body: PackagedFont,
 }
@@ -197,193 +71,6 @@ impl AppFonts {
     }
 }
 
-impl View {
-    fn new(window: HWND, font: HFONT, kind: Control) -> Result<Self> {
-        let initial_font = if matches!(
-            kind,
-            Control::Panel | Control::Image | Control::ShaderView | Control::Scene
-        ) {
-            // None of these custom-painted or non-text controls read WM_GETFONT.
-            null_mut()
-        } else {
-            font
-        };
-        let (handle, scroll_view, split_pane, scene) = match kind {
-            Control::ScrollView => {
-                let (hwnd, sv) = ScrollView::create(window)?;
-                (hwnd, Some(sv), None, None)
-            }
-            Control::SplitPane => {
-                let (hwnd, sp) = SplitPane::create(window)?;
-                (hwnd, None, Some(sp), None)
-            }
-            Control::Scene => {
-                let hwnd = crate::scene::create_child_scene_hwnd(window)?;
-                let host = crate::scene::SceneHandle::new(hwnd, false, "");
-                (hwnd, None, None, Some(host))
-            }
-            _ => {
-                let (ex, class, style) = kind.class();
-                (
-                    child(window, initial_font, ex, class, style)?,
-                    None,
-                    None,
-                    None,
-                )
-            }
-        };
-        let mount_parts = || -> Result<_> {
-            let picture = (kind == Control::Image)
-                .then(|| Picture::new(handle))
-                .transpose()?;
-            let shader = (kind == Control::ShaderView)
-                .then(|| shader::attach(handle))
-                .transpose()?;
-            Ok((picture, shader))
-        };
-        let (picture, shader) = mount_parts().inspect_err(|_| {
-            // SAFETY: The failed control mount belongs to this thread.
-            unsafe { DestroyWindow(handle) };
-        })?;
-        let view = Self {
-            handle,
-            parent: window,
-            label: null_mut(),
-            semantics: None,
-            kind,
-            styled: None,
-            label_style: None,
-            typeface: None,
-            packaged_font: None,
-            props: Props {
-                enabled: true,
-                ..Props::default()
-            },
-            picture,
-            shader,
-            scene,
-            scroll_view,
-            split_pane,
-            input_attached: false,
-            colors: None,
-            chrome: (null_mut(), 0),
-            label_text: String::new(),
-            picture_size: None,
-            surface_color: None,
-            tail: null_mut(),
-        };
-        if kind == Control::FileDropTarget {
-            theme::attach_painter(handle);
-        }
-        Ok(view)
-    }
-
-    fn reparent(&mut self, parent: HWND) {
-        if self.parent == parent {
-            return;
-        }
-        // SAFETY: Both `self.handle` and `parent` are live HWNDs on this UI thread.
-        unsafe {
-            SetParent(self.handle, parent);
-            theme::ground::reparented(self.handle, parent);
-            if !self.label.is_null() {
-                SetParent(self.label, parent);
-                theme::ground::reparented(self.label, parent);
-            }
-        }
-        self.parent = parent;
-    }
-
-    /// Hide the control and the windows that go with it: collect the
-    /// control's own windows for one `native::hide`, which erases nothing
-    /// inside the sync.
-    fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
-        hidden.extend(
-            [self.handle, self.label]
-                .into_iter()
-                .filter(|hwnd| !hwnd.is_null()),
-        );
-    }
-
-    fn label_title(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.props.label)
-    }
-
-    fn font(&self, font: HFONT) {
-        native::set_font(self.handle, font, false);
-        if !self.label.is_null() {
-            native::set_font(self.label, font, false);
-        }
-    }
-
-    fn paint(&mut self, paint: Paint) -> Result<()> {
-        if let Some(style) = &mut self.styled {
-            style.update(paint);
-        } else {
-            self.styled = Some(StyledWindow::new(self.handle, paint)?);
-        }
-        Ok(())
-    }
-
-    fn update(&mut self, window: HWND, font: HFONT, desired: Props) -> Result<()> {
-        if self.props.caption != desired.caption {
-            if self.kind.is_button_class() {
-                set_text(self.handle, &escape_mnemonic(&desired.caption));
-            } else {
-                set_text(self.handle, &desired.caption);
-            }
-        }
-        if self.kind.separate_label() {
-            if desired.hide_label && !self.label.is_null() {
-                self.label_style = None;
-                self.label_text.clear();
-                let label = std::mem::replace(&mut self.label, null_mut());
-                // SAFETY: `label` belongs to this view on this UI thread.
-                unsafe {
-                    theme::clear_props(label);
-                    DestroyWindow(label);
-                    native::forget(label);
-                    forget_far(label);
-                }
-            }
-            if !desired.hide_label && self.label.is_null() && !desired.label.is_empty() {
-                self.label = child(window, font, 0, w!("STATIC"), SS_LEFT | SS_NOPREFIX)?;
-            }
-        }
-
-        if self.props.enabled != desired.enabled {
-            native::enable(self.handle, desired.enabled);
-        }
-        self.props = desired;
-        Ok(())
-    }
-}
-
-impl Drop for View {
-    fn drop(&mut self) {
-        drop(self.semantics.take());
-        drop(self.picture.take());
-        drop(self.shader.take());
-        drop(self.scene.take());
-        drop(self.scroll_view.take());
-        drop(self.split_pane.take());
-        // SAFETY: Children are owned by this surface and were created on
-        // this thread. DestroyWindow also tolerates an already closed HWND.
-        unsafe {
-            theme::clear_props(self.handle);
-            DestroyWindow(self.handle);
-            native::forget(self.handle);
-            forget_far(self.handle);
-            if !self.label.is_null() {
-                theme::clear_props(self.label);
-                DestroyWindow(self.label);
-                native::forget(self.label);
-                forget_far(self.label);
-            }
-        }
-    }
-}
-
 /// Active shader bake state for a `prim-box` `ShaderSurface` card or
 /// `prim-image` `spec-kind="shader-view"` node inside a top-level `SceneHost`.
 struct SceneShader {
@@ -409,22 +96,14 @@ pub(crate) struct Surface {
     backdrop: Backdrop,
     /// The shader backdrop's bakes while one shows.
     bake: Option<Box<dyn BackdropBake>>,
-    /// Cards with their own shader backdrop.
-    cards: backdrops::CardBackdrops,
     brushes: Brushes,
     /// The dark state last applied to the window frame.
     framed: Option<bool>,
-    /// Whether the controls are keyed over a backdrop.
-    ground_layered: bool,
     repaint: bool,
     dpi: u32,
     preferences: DisplayPreferences,
     assets: PathBuf,
-    views: BTreeMap<Key, View>,
     raster_inputs: BTreeMap<Key, Arc<Pixels>>,
-    handles: BTreeMap<usize, Key>,
-    /// Views that need periodic polling (semantics, civil editors, or shader views).
-    poll_views: BTreeSet<Key>,
     /// Mounted buttons marked `window-default`, for O(1) lookup and uniqueness checks.
     default_buttons: BTreeSet<Key>,
     /// Per-window Fluent 2 overlay bridge (`RocSceneOverlay` popups & tooltips).
@@ -433,32 +112,10 @@ pub(crate) struct Surface {
     overlay_keys: BTreeSet<Key>,
     /// Active OLE `IDropTarget` registration for live drag-over highlights.
     ole_drop: Option<crate::drop_target::RegisteredDropTarget>,
-    scroll_position: i32,
-    last_focus: HWND,
-    wheel_delta: i32,
-    /// Text measurements kept across arranges.
-    text_cache: TextCache,
-    /// How far the content scrolls: its height less the page, from the
-    /// last arrange.
-    scroll_extent: i32,
-    /// The client height the content scrolls in, above the status bar.
-    page_height: i32,
-    /// Measurements kept across arranges. An incremental sync invalidates
-    /// the nodes whose layout changed and their ancestors; any other
-    /// arrange starts again.
-    layout_memo: Memo,
-    /// A fingerprint of each node's layout description as last synced, so
-    /// an incremental sync can tell whether a change moves anything.
-    prints: HashMap<Key, u64>,
     /// Image and shader rasters set since the last sync.
     raster_changes: BTreeSet<Key>,
-    /// Images shown since the pump last asked for resizes, so it asks only
-    /// them rather than every view.
-    shown_images: BTreeSet<Key>,
     /// Whether this surface has had its first, full sync.
     mounted: bool,
-    /// The font epoch `layout_memo` measured in.
-    memo_epoch: u64,
     /// Full-window composable primitive `SceneHost` when `content` is a `prim-*` root.
     scene_host: Option<crate::scene::SceneHandle>,
     /// Unwrapped `prim-*` root key synced into `scene_host` (may be `self.content`
@@ -483,9 +140,6 @@ pub(crate) struct Surface {
     status_height_px: u32,
     /// Deferred AccessKit UIA events queued during `sync` to be raised outside `APP` borrows.
     pending_a11y: Vec<accesskit_windows::QueuedEvents>,
-    /// The placements of the last arrange, for the differential tests.
-    #[cfg(test)]
-    placements: Vec<Placement>,
 }
 
 impl Surface {
@@ -517,34 +171,19 @@ impl Surface {
             appearance,
             backdrop: Backdrop::default(),
             bake: None,
-            cards: backdrops::CardBackdrops::default(),
             brushes: Brushes::default(),
             framed: None,
-            ground_layered: false,
             repaint: false,
             dpi,
             preferences,
             assets,
-            views: BTreeMap::new(),
             raster_inputs: BTreeMap::new(),
-            handles: BTreeMap::new(),
-            poll_views: BTreeSet::new(),
             default_buttons: BTreeSet::new(),
             overlays,
             overlay_keys: BTreeSet::new(),
             ole_drop: None,
-            scroll_position: 0,
-            last_focus: null_mut(),
-            wheel_delta: 0,
-            text_cache: TextCache::default(),
-            scroll_extent: 0,
-            page_height: 0,
-            layout_memo: Memo::default(),
-            prints: HashMap::new(),
             raster_changes: BTreeSet::new(),
-            shown_images: BTreeSet::new(),
             mounted: false,
-            memo_epoch: 0,
             scene_host: None,
             scene_root: None,
             scene_drop_targets: BTreeSet::new(),
@@ -556,8 +195,6 @@ impl Surface {
             scene_shaders: BTreeMap::new(),
             status_height_px: 0,
             pending_a11y: Vec::new(),
-            #[cfg(test)]
-            placements: Vec::new(),
         })
     }
 
@@ -574,6 +211,51 @@ impl Surface {
         self.scene_host.is_some()
     }
 
+    /// Compare an incrementally synced surface against a fresh mount of the
+    /// same wire tree (used by `ROC_WINDOWS_SPEC_VERIFY=fresh`).
+    pub(crate) fn verify_matches(&self, fresh: &Self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.has_scene_host() != fresh.has_scene_host() {
+            problems.push(format!(
+                "scene_host mounted mismatch: synced={}, fresh={}",
+                self.has_scene_host(),
+                fresh.has_scene_host()
+            ));
+        }
+        if self.status_texts() != fresh.status_texts() {
+            problems.push(format!(
+                "status_texts mismatch: synced={:?}, fresh={:?}",
+                self.status_texts(),
+                fresh.status_texts()
+            ));
+        }
+        if self.taskbar_progress != fresh.taskbar_progress {
+            problems.push(format!(
+                "taskbar_progress mismatch: synced={:?}, fresh={:?}",
+                self.taskbar_progress, fresh.taskbar_progress
+            ));
+        }
+        if self.default_buttons != fresh.default_buttons {
+            problems.push(format!(
+                "default_buttons mismatch: synced={:?}, fresh={:?}",
+                self.default_buttons, fresh.default_buttons
+            ));
+        }
+        if self.overlay_keys != fresh.overlay_keys {
+            problems.push(format!(
+                "overlay_keys mismatch: synced={:?}, fresh={:?}",
+                self.overlay_keys, fresh.overlay_keys
+            ));
+        }
+        if self.scene_drop_targets != fresh.scene_drop_targets {
+            problems.push(format!(
+                "scene_drop_targets mismatch: synced={:?}, fresh={:?}",
+                self.scene_drop_targets, fresh.scene_drop_targets
+            ));
+        }
+        problems
+    }
+
     /// Deterministic offscreen `vello_cpu` BGRA8 capture for a top-level
     /// `SceneHost` window.
     #[cfg(test)]
@@ -587,6 +269,37 @@ impl Surface {
             .as_ref()
             .ok_or("surface is not backed by a top-level SceneHost")?;
         host.borrow_mut().capture_bgra(width_px, height_px)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scene_node_rect(&self, key: Key) -> Option<(f64, f64, f64, f64)> {
+        let host = self.scene_host.as_ref()?;
+        let h = host.inner().try_borrow().ok()?;
+        let r = h.scene().node(host_scene::NodeId(key as u64))?.abs_rect;
+        Some((r.x0, r.y0, r.x1, r.y1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_scene_node(&mut self, key: Key) {
+        if let Some(host) = &self.scene_host {
+            let mut h = host.borrow_mut();
+            let _ = h.focus_node_or_first(host_scene::NodeId(key as u64));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scene_node_screen_center(&self, key: Key) -> Option<POINT> {
+        let host = self.scene_host.as_ref()?;
+        let h = host.inner().try_borrow().ok()?;
+        let rect = h.scene().node(host_scene::NodeId(key as u64))?.abs_rect;
+        let scale = h.scale();
+        let mut pt = POINT {
+            x: (((rect.x0 + rect.x1) * 0.5) as f32 * scale).round() as i32,
+            y: (((rect.y0 + rect.y1) * 0.5) as f32 * scale).round() as i32,
+        };
+        // SAFETY: `self.window` is live on this thread.
+        unsafe { windows_sys::Win32::Graphics::Gdi::ClientToScreen(self.window, &mut pt) };
+        Some(pt)
     }
 
     /// Push any pending `raster_changes` into `self.scene_host` (and re-present
@@ -683,49 +396,8 @@ impl Surface {
         !self.raster_changes.is_empty()
     }
 
-    /// The resizes the images shown since the last call want, visiting
-    /// only those images.
-    pub(crate) fn image_resizes(&mut self) -> impl Iterator<Item = (Key, Resize)> + '_ {
-        let shown = std::mem::take(&mut self.shown_images);
-        let views = &mut self.views;
-        shown.into_iter().filter_map(move |key| {
-            views
-                .get_mut(&key)?
-                .picture
-                .as_mut()?
-                .take_resize()
-                .map(|resize| (key, resize))
-        })
-    }
-
-    pub(crate) fn accept_image_resize(
-        &mut self,
-        key: Key,
-        source: Arc<Pixels>,
-        image: Arc<Pixels>,
-    ) -> Result<()> {
-        if let Some(picture) = self
-            .views
-            .get_mut(&key)
-            .and_then(|view| view.picture.as_mut())
-        {
-            picture.accept_resize(source, image)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn key(&self, handle: HWND) -> Option<Key> {
-        let addr = handle as usize;
-        self.handles.get(&addr).copied()
-    }
-
     pub(crate) fn register_file_drop(&mut self, root_listener: bool) {
-        let accepted = root_listener
-            || !self.scene_drop_targets.is_empty()
-            || self
-                .views
-                .values()
-                .any(|view| view.kind == Control::FileDropTarget);
+        let accepted = root_listener || !self.scene_drop_targets.is_empty();
         if accepted {
             if self.ole_drop.is_none()
                 && let Ok(registered) =
@@ -748,144 +420,32 @@ impl Surface {
         }
     }
 
-    pub(crate) fn is_split_bar(&self, handle: HWND) -> bool {
-        self.key(handle)
-            .and_then(|key| self.views.get(&key))
-            .is_some_and(|view| view.kind == Control::SplitPane)
-    }
-
-    pub(crate) fn split_pane_changed(&mut self, tree: &Tree, bar: HWND) -> Result<()> {
-        let Some(key) = self.key(bar) else {
-            return Ok(());
-        };
-        self.prints.remove(&key);
-        self.relayout_node(tree, key)?;
-        // The relayout's moves leave erasing and painting to WM_PAINT,
-        // which Windows makes only once the queue is empty. A captured drag
-        // keeps mouse input queued, so the old bar and the panes' uncovered
-        // strips stayed on screen until the pointer paused. A split change
-        // is one user step, never part of a sync, so finish its frame now:
-        // erase and paint only what the moves left pending.
-        native::paint_pending(self.window);
-        Ok(())
-    }
-
-    /// Route a mouse wheel event at screen coordinates `point` to the innermost
-    /// scrollable `Ui.scroll_view` under the cursor, if any consumes it.
-    pub(crate) fn wheel_at(&self, point: POINT, vertical: bool, delta: i16) -> bool {
-        // SAFETY: WindowFromPoint and GetParent inspect live HWNDs on this thread.
-        unsafe {
-            let mut hwnd = WindowFromPoint(point);
-            while !hwnd.is_null() && hwnd != self.window {
-                if scroll_view::is_scroll_view(hwnd) && scroll_view::wheel(hwnd, vertical, delta) {
-                    return true;
-                }
-                hwnd = GetParent(hwnd);
-            }
-        }
-        false
-    }
-
-    pub(crate) fn drop_target(&self, tree: &Tree, mut point: POINT) -> Option<Key> {
-        if let Some(host) = &self.scene_host {
-            return host
-                .inner()
-                .try_borrow()
-                .ok()
-                .and_then(|h| h.hit_test_drop_target(point, &self.scene_drop_targets));
-        }
-        // SAFETY: The point is in the root coordinate system. Walk down through
-        // nested scroll view containers until reaching the leaf child HWND.
-        let mut container = self.window;
-        let hwnd = loop {
-            let hit = unsafe { ChildWindowFromPointEx(container, point, CWP_SKIPINVISIBLE) };
-            if hit.is_null() || hit == container {
-                return None;
-            }
-            if scroll_view::is_scroll_view(hit) {
-                unsafe {
-                    MapWindowPoints(container, hit, (&mut point as *mut POINT).cast(), 1);
-                }
-                container = hit;
-                continue;
-            }
-            break hit;
-        };
-        let mut key = self.key(hwnd).or_else(|| {
-            self.views
-                .iter()
-                .find_map(|(&key, view)| (hwnd == view.label).then_some(key))
-        })?;
-        loop {
-            if self
-                .views
-                .get(&key)
-                .is_some_and(|view| view.kind == Control::FileDropTarget)
-            {
-                return Some(key);
-            }
-            key = tree.parent(key)?;
-        }
-    }
-
-    pub(crate) fn kind(&self, key: Key) -> Control {
-        self.views[&key].kind
+    pub(crate) fn drop_target(&self, _tree: &Tree, point: POINT) -> Option<Key> {
+        let host = self.scene_host.as_ref()?;
+        host.inner()
+            .try_borrow()
+            .ok()
+            .and_then(|h| h.hit_test_drop_target(point, &self.scene_drop_targets))
     }
 
     /// Resolve the wire key under `target_hwnd` / `screen_pt` for a
     /// `WM_CONTEXTMENU` notification (mouse right-click or Shift+F10 keyboard).
     pub(crate) fn context_menu_hit_key(
         &self,
-        tree: &Tree,
-        target_hwnd: HWND,
+        _tree: &Tree,
+        _target_hwnd: HWND,
         screen_pt: POINT,
     ) -> Option<Key> {
         let keyboard = screen_pt.x == -1 && screen_pt.y == -1;
         if keyboard {
             // SAFETY: Reading this thread's focused window.
             let focus = unsafe { GetFocus() };
-            self.focus_key(focus).or_else(|| self.key(target_hwnd))
+            self.focus_key(focus)
         } else {
-            if let Some(host) = &self.scene_host
-                && let Ok(h) = host.inner().try_borrow()
-                && let Some(hit) = h.hit_test_screen_wire_key(screen_pt)
-            {
-                return Some(hit);
-            }
-            let from_hwnd = (target_hwnd != self.window)
-                .then(|| self.focus_key(target_hwnd))
-                .flatten();
-            from_hwnd.or_else(|| self.hit_view_at(tree, screen_pt))
+            let host = self.scene_host.as_ref()?;
+            let h = host.inner().try_borrow().ok()?;
+            h.hit_test_screen_wire_key(screen_pt)
         }
-    }
-
-    /// Find the deepest visible view whose screen rectangle contains `screen_pt`,
-    /// including `HTTRANSPARENT` panels and banners.
-    fn hit_view_at(&self, tree: &Tree, screen_pt: POINT) -> Option<Key> {
-        let mut best: Option<(usize, Key)> = None;
-        for (&key, view) in &self.views {
-            // SAFETY: Querying visibility and bounds of a live child HWND.
-            let contains = unsafe {
-                if GetWindowLongPtrW(view.handle, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
-                    false
-                } else {
-                    let mut rect = RECT::default();
-                    GetWindowRect(view.handle, &mut rect) != 0 && PtInRect(&rect, screen_pt) != 0
-                }
-            };
-            if contains {
-                let mut depth = 0usize;
-                let mut at = key;
-                while let Some(parent) = tree.parent(at) {
-                    depth += 1;
-                    at = parent;
-                }
-                if best.is_none_or(|(best_depth, _)| depth >= best_depth) {
-                    best = Some((depth, key));
-                }
-            }
-        }
-        best.map(|(_, key)| key)
     }
 
     pub(crate) fn overlays(&self) -> &OverlayBridge {
@@ -896,27 +456,8 @@ impl Surface {
         &mut self.overlays
     }
 
-    /// Apply the window ground and layer newly created controls while they are
-    /// still hidden (before `place` shows them). Setting `WS_EX_LAYERED` and
-    /// `SetLayeredWindowAttributes` on hidden `(0, 0)` HWNDs avoids synchronous
-    /// DWM conversion stalls (~1 ms per visible child) and prevents visible
-    /// controls such as `ComboBox` from painting synchronously inside
-    /// `SetLayeredWindowAttributes`.
-    pub(super) fn prepare_ground(&mut self, may_have_new_hwnds: bool) {
-        let ground = self.palette.ground();
-        let ground_changed = theme::ground::apply(self.window, ground);
-        let layered = ground.is_some() || !self.cards.is_empty();
-        if (layered || self.ground_layered)
-            && (may_have_new_hwnds || ground_changed || layered != self.ground_layered)
-        {
-            theme::ground::layer_children(self.window, ground);
-            self.ground_layered = layered;
-        }
-    }
-
-    /// Finish ground synchronization after `place` has arranged card sizes:
-    /// drive the window shader backdrop bake, sync shader cards, and refresh
-    /// card-keyed layering only when shader cards are present or just cleared.
+    /// Synchronize top-level DWM backdrop (Mica/Acrylic/Shader) and feed any
+    /// active window shader backdrop bake.
     pub(super) fn sync_ground(&mut self) -> Result<()> {
         let ground = self.palette.ground();
         let ground_changed = theme::ground::apply(self.window, ground);
@@ -933,30 +474,11 @@ impl Surface {
                 host.invalidate_backdrop_no_present();
             }
         }
-        if self.scene_host.is_some() {
-            if ground_changed
-                && let Some(host) = &self.scene_host
-                && let Ok(mut host) = host.inner().try_borrow_mut()
-            {
-                host.invalidate_backdrop_no_present();
-            }
-            return Ok(());
-        }
-        let had_cards = !self.cards.is_empty();
-        let views = &self.views;
-        self.cards.sync(
-            |key| views.contains_key(&key),
-            &self.assets,
-            self.palette.dark(),
-            self.dpi,
-        )?;
-        let has_cards = !self.cards.is_empty();
-        let layered = ground.is_some() || has_cards;
-        if (layered || self.ground_layered)
-            && (had_cards || has_cards || ground_changed || layered != self.ground_layered)
+        if ground_changed
+            && let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
         {
-            theme::ground::layer_children(self.window, ground);
-            self.ground_layered = layered;
+            host.invalidate_backdrop_no_present();
         }
         Ok(())
     }
@@ -1024,55 +546,34 @@ impl Surface {
                 let _ = host.present_with_inset_if_dirty();
             }
         }
-        self.cards.poll();
-        if self.poll_views.is_empty() {
-            return;
-        }
-        let window = self.window;
-        for &key in &self.poll_views {
-            if let Some(view) = self.views.get_mut(&key) {
-                if let Some(semantics) = &mut view.semantics {
-                    semantics.announce();
-                }
-                if let Some(shader) = &mut view.shader {
-                    shader.poll(window);
-                }
-            }
-        }
     }
 
     pub(crate) fn shader_status(&self, key: Key) -> Result<&'static str> {
-        if let Some(entry) = self.scene_shaders.get(&key) {
-            return Ok(entry.status);
-        }
-        Ok(self.shader_at(key)?.status())
+        self.scene_shaders
+            .get(&key)
+            .map(|entry| entry.status)
+            .ok_or_else(|| "step requires a shader view".into())
     }
 
     pub(crate) fn shader_pixel(&self, key: Key, x: u32, y: u32) -> Result<[u8; 3]> {
-        if let Some(entry) = self.scene_shaders.get(&key) {
-            let frame = entry
-                .last_frame
-                .as_ref()
-                .filter(|_| entry.status == "rendered")
-                .ok_or("shader frame has not been committed")?;
-            if x >= frame.width || y >= frame.height {
-                return Err("shader pixel is outside the committed frame".into());
-            }
-            let index = (y as usize * frame.width as usize + x as usize) * 4;
-            return Ok([
-                frame.bgra[index + 2],
-                frame.bgra[index + 1],
-                frame.bgra[index],
-            ]);
-        }
-        self.shader_at(key)?.pixel(x, y)
-    }
-
-    fn shader_at(&self, key: Key) -> Result<&dyn ShaderView> {
-        self.views
+        let entry = self
+            .scene_shaders
             .get(&key)
-            .and_then(|view| view.shader.as_deref())
-            .ok_or("step requires a shader view".into())
+            .ok_or("step requires a shader view")?;
+        let frame = entry
+            .last_frame
+            .as_ref()
+            .filter(|_| entry.status == "rendered")
+            .ok_or("shader frame has not been committed")?;
+        if x >= frame.width || y >= frame.height {
+            return Err("shader pixel is outside the committed frame".into());
+        }
+        let index = (y as usize * frame.width as usize + x as usize) * 4;
+        Ok([
+            frame.bgra[index + 2],
+            frame.bgra[index + 1],
+            frame.bgra[index],
+        ])
     }
 
     pub(crate) fn taskbar_progress(&self) -> Progress {
@@ -1097,208 +598,116 @@ impl Surface {
         native_dirty: bool,
     ) -> Result<()> {
         let active = self.active();
-        if !self.views.contains_key(&key) {
-            // `Engine.ref(...)` may target a descendant inside a `Control::Scene`
-            // or a full-window `self.scene_host`.
-            if op == 4 && !native_dirty {
-                if let Some(edit_key) = spec_scene_text_edit(tree, key) {
-                    let desired = tree
-                        .node(edit_key)
-                        .attr("value")
-                        .or_else(|| tree.node(edit_key).attr("edit-value"))
-                        .unwrap_or("");
-                    if let Some(host) = &self.scene_host {
-                        let mut h = host.borrow_mut();
-                        if let Some(events) =
-                            h.set_text_edit_value(host_scene::NodeId(edit_key as u64), desired)
-                        {
-                            self.pending_a11y.push(events);
-                        }
-                        return Ok(());
-                    }
-                    let mut ancestor = tree.parent(key);
-                    while let Some(parent_key) = ancestor {
-                        if let Some(view) = self.views.get(&parent_key)
-                            && view.kind == Control::Scene
-                        {
-                            if let Some(scene) = &view.scene {
-                                let mut h = scene.borrow_mut();
-                                if let Some(events) = h.set_text_edit_value(
-                                    host_scene::NodeId(edit_key as u64),
-                                    desired,
-                                ) {
-                                    self.pending_a11y.push(events);
-                                }
-                            }
-                            return Ok(());
-                        }
-                        ancestor = tree.parent(parent_key);
-                    }
-                }
-                return Ok(());
-            }
-            if op == 2
-                && active
-                && !focus_changed
-                && let Some(host) = &self.scene_host
-            {
-                let mut h = host.borrow_mut();
-                if let Some(events) = h.clear_focus() {
-                    self.pending_a11y.push(events);
-                }
-                return Ok(());
-            }
-            if matches!(op, 1 | 3 | 5) && active && !focus_changed {
-                if tree.contains(key) && self.spec_disabled(tree, key).unwrap_or(false) {
-                    return Ok(());
-                }
-                let edit_key = (op == 3 && !native_dirty)
-                    .then(|| spec_scene_text_edit(tree, key))
-                    .flatten();
+        if op == 4 && !native_dirty {
+            if let Some(edit_key) = spec_scene_text_edit(tree, key) {
+                let desired = tree
+                    .node(edit_key)
+                    .attr("value")
+                    .or_else(|| tree.node(edit_key).attr("edit-value"))
+                    .unwrap_or("");
                 if let Some(host) = &self.scene_host {
                     let mut h = host.borrow_mut();
-                    if let Some(events) = h.focus_node_or_first(host_scene::NodeId(key as u64)) {
-                        self.pending_a11y.push(events);
-                    }
-                    if let Some(ek) = edit_key
-                        && let Some(events) = h.select_all_text(host_scene::NodeId(ek as u64))
+                    if let Some(events) =
+                        h.set_text_edit_value(host_scene::NodeId(edit_key as u64), desired)
                     {
                         self.pending_a11y.push(events);
                     }
-                    drop(h);
-                    // SAFETY: The top-level scene window is live on this UI thread.
-                    unsafe { SetFocus(self.window) };
-                    return Ok(());
-                }
-                let mut ancestor = tree.parent(key);
-                while let Some(parent_key) = ancestor {
-                    if let Some(view) = self.views.get(&parent_key)
-                        && view.kind == Control::Scene
-                    {
-                        let handle = view.handle;
-                        if let Some(scene) = &view.scene {
-                            let mut h = scene.borrow_mut();
-                            if let Some(events) =
-                                h.focus_node_or_first(host_scene::NodeId(key as u64))
-                            {
-                                self.pending_a11y.push(events);
-                            }
-                            if let Some(ek) = edit_key
-                                && let Some(events) =
-                                    h.select_all_text(host_scene::NodeId(ek as u64))
-                            {
-                                self.pending_a11y.push(events);
-                            }
-                        }
-                        if self.focus_eligible(handle) {
-                            // SAFETY: The child scene HWND is live on this UI thread.
-                            unsafe { SetFocus(handle) };
-                            self.reveal_focus(tree, true)?;
-                        }
-                        return Ok(());
-                    }
-                    ancestor = tree.parent(parent_key);
                 }
             }
             return Ok(());
         }
-        let Some(view) = self.views.get_mut(&key) else {
-            return Ok(());
-        };
-        let handle = view.handle;
-        let kind = view.kind;
-        match op {
-            1 | 3 | 5 if active && !focus_changed => {
-                if kind == Control::Scene {
-                    if tree.contains(key) && self.spec_disabled(tree, key).unwrap_or(false) {
-                        return Ok(());
-                    }
-                    let edit_key = (op == 3 && !native_dirty)
-                        .then(|| spec_scene_text_edit(tree, key))
-                        .flatten();
-                    if let Some(scene) = &self.views[&key].scene {
-                        let mut h = scene.borrow_mut();
-                        if let Some(events) = h.focus_node_or_first(host_scene::NodeId(key as u64))
-                        {
-                            self.pending_a11y.push(events);
-                        }
-                        if let Some(ek) = edit_key
-                            && let Some(events) = h.select_all_text(host_scene::NodeId(ek as u64))
-                        {
-                            self.pending_a11y.push(events);
-                        }
-                    }
-                }
-                if let Some(target) = self
-                    .tab_order()
-                    .into_iter()
-                    .find(|&item| item == handle || self.focus_key(item) == Some(key))
-                {
-                    // SAFETY: The target has a live Tab stop on this active surface.
-                    unsafe {
-                        SetFocus(target);
-                    }
-                    self.reveal_focus(tree, true)?;
-                }
+        if op == 2
+            && active
+            && !focus_changed
+            && let Some(host) = &self.scene_host
+        {
+            let mut h = host.borrow_mut();
+            if let Some(events) = h.clear_focus() {
+                self.pending_a11y.push(events);
             }
-            2 if active && !focus_changed => {
-                // SAFETY: The parent is on the current UI thread.
+            return Ok(());
+        }
+        if matches!(op, 1 | 3 | 5) && active && !focus_changed {
+            if tree.contains(key) && self.spec_disabled(tree, key).unwrap_or(false) {
+                return Ok(());
+            }
+            let edit_key = (op == 3 && !native_dirty)
+                .then(|| spec_scene_text_edit(tree, key))
+                .flatten();
+            if let Some(host) = &self.scene_host {
+                let mut h = host.borrow_mut();
+                if let Some(events) = h.focus_node_or_first(host_scene::NodeId(key as u64)) {
+                    self.pending_a11y.push(events);
+                }
+                if let Some(ek) = edit_key
+                    && let Some(events) = h.select_all_text(host_scene::NodeId(ek as u64))
+                {
+                    self.pending_a11y.push(events);
+                }
+                drop(h);
+                // SAFETY: The top-level scene window is live on this UI thread.
                 unsafe { SetFocus(self.window) };
             }
-            4 if !native_dirty => {
-                if kind == Control::Scene
-                    && let Some(edit_key) = spec_scene_text_edit(tree, key)
-                {
-                    let desired = tree
-                        .node(edit_key)
-                        .attr("value")
-                        .or_else(|| tree.node(edit_key).attr("edit-value"))
-                        .unwrap_or("");
-                    if let Some(scene) = &view.scene {
-                        let mut h = scene.borrow_mut();
-                        if let Some(events) =
-                            h.set_text_edit_value(host_scene::NodeId(edit_key as u64), desired)
-                        {
-                            self.pending_a11y.push(events);
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
         Ok(())
     }
 
+    pub(crate) fn dialog_size(&self, _tree: &Tree) -> (i32, i32) {
+        let width = scale(self.dpi, 480);
+        if let Some(host) = &self.scene_host {
+            let height_dip = host.borrow_mut().measure_height_dip(480.0);
+            let height = scale(self.dpi, height_dip.ceil().max(0.0) as i32);
+            return (width, height.max(scale(self.dpi, 96)));
+        }
+        (width, scale(self.dpi, 320))
+    }
+
+    /// Re-lay out and re-present the single-surface scene and status bar.
+    pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
+        let bar_height = self.arrange_status_height()?;
+        self.status_height_px = bar_height;
+        if let Some(host) = &self.scene_host {
+            let mut host = host.borrow_mut();
+            host.set_dpi(self.dpi);
+            host.set_bottom_inset_px(bar_height);
+            let _ = host.present_with_inset();
+            if let Some(events) = host.sync_a11y() {
+                self.pending_a11y.push(events);
+            }
+        }
+        let empty = BTreeSet::new();
+        self.sync_scene_media(tree, &empty, &empty, true)?;
+        self.feed_bake();
+        Ok(())
+    }
+
     /// Resize and re-lay out the surface (called on `WM_SIZE` and display
-    /// preference changes). In single-surface `SceneHost` mode, updates the
-    /// status bar inset, re-layouts the scene, refreshes shader card/view bake
-    /// sizes, re-presents, and updates the window backdrop bake.
-    pub(crate) fn resize(&mut self, tree: &Tree) -> Result<()> {
-        if self.scene_host.is_some() {
-            let bar_height = self.arrange_status_height()?;
-            self.status_height_px = bar_height;
-            if let Some(host) = &self.scene_host {
-                let mut host = host.borrow_mut();
-                host.set_dpi(self.dpi);
-                host.set_bottom_inset_px(bar_height);
-                host.layout_to_client_with_inset();
-                for (&key, entry) in &mut self.scene_shaders {
-                    if let Some((w, h)) = host.node_pixel_size(host_scene::NodeId(key as u64))
-                        && entry.last_size != Some((w, h))
-                    {
-                        entry.bake.set_size(w, h);
-                        entry.last_size = Some((w, h));
-                    }
-                }
-                let _ = host.present_with_inset();
-                if let Some(events) = host.sync_a11y() {
-                    self.pending_a11y.push(events);
+    /// preference changes): updates status bar inset, re-layouts the scene,
+    /// refreshes shader card/view bake sizes, re-presents, and updates the
+    /// window backdrop bake.
+    pub(crate) fn resize(&mut self, _tree: &Tree) -> Result<()> {
+        let bar_height = self.arrange_status_height()?;
+        self.status_height_px = bar_height;
+        if let Some(host) = &self.scene_host {
+            let mut host = host.borrow_mut();
+            host.set_dpi(self.dpi);
+            host.set_bottom_inset_px(bar_height);
+            host.layout_to_client_with_inset();
+            for (&key, entry) in &mut self.scene_shaders {
+                if let Some((w, h)) = host.node_pixel_size(host_scene::NodeId(key as u64))
+                    && entry.last_size != Some((w, h))
+                {
+                    entry.bake.set_size(w, h);
+                    entry.last_size = Some((w, h));
                 }
             }
-            self.feed_bake();
-            return Ok(());
+            let _ = host.present_with_inset();
+            if let Some(events) = host.sync_a11y() {
+                self.pending_a11y.push(events);
+            }
         }
-        self.arrange(tree)
+        self.feed_bake();
+        Ok(())
     }
 
     pub(crate) fn dpi_changed(&mut self, tree: &Tree) -> Result<()> {
@@ -1317,9 +726,6 @@ impl Surface {
         let font = ui_fonts
             .as_ref()
             .map_or_else(|| fonts.get(FontRole::Body), AppFonts::body);
-        for view in self.views.values_mut() {
-            view.font(font);
-        }
         if let Some(status) = &self.status {
             status.font(font);
         }
@@ -1327,42 +733,24 @@ impl Surface {
         self.fonts = fonts;
         self.ui_fonts = ui_fonts;
         self.overlays.set_dark(self.palette.dark());
-        self.scroll_position =
-            ((i64::from(self.scroll_position) * i64::from(dpi)) / i64::from(self.dpi)) as i32;
         self.dpi = dpi;
-        // Icon widths and fonts are part of every layout fingerprint.
-        self.prints.clear();
-        if self.scene_host.is_some() {
-            let bar_height = self.arrange_status_height()?;
-            self.status_height_px = bar_height;
-            if let Some(host) = &self.scene_host
-                && let Ok(mut host) = host.inner().try_borrow_mut()
-            {
-                host.set_dpi(self.dpi);
-                host.set_backdrop_colorref(self.palette.background());
-                host.set_bottom_inset_px(bar_height);
-                host.layout_to_client_with_inset();
-                let _ = host.present_with_inset();
-                if let Some(events) = host.sync_a11y() {
-                    self.pending_a11y.push(events);
-                }
-            }
-            self.refresh_scene_shaders(tree, true)?;
-            self.feed_bake();
-            self.sync_overlays(tree)?;
-            return Ok(());
-        }
-        for view in self.views.values() {
-            if let Some(scene) = &view.scene
-                && let Ok(mut host) = scene.inner().try_borrow_mut()
-            {
-                host.set_dpi(self.dpi);
-                let _ = host.present();
+        let bar_height = self.arrange_status_height()?;
+        self.status_height_px = bar_height;
+        if let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            host.set_dpi(self.dpi);
+            host.set_backdrop_colorref(self.palette.background());
+            host.set_bottom_inset_px(bar_height);
+            host.layout_to_client_with_inset();
+            let _ = host.present_with_inset();
+            if let Some(events) = host.sync_a11y() {
+                self.pending_a11y.push(events);
             }
         }
-        self.arrange(tree)?;
-        self.sync_overlays(tree)?;
-        self.reveal_focus(tree, true)
+        self.refresh_scene_shaders(tree, true)?;
+        self.feed_bake();
+        self.sync_overlays(tree)
     }
 
     pub(crate) fn display_preferences(
@@ -1384,7 +772,7 @@ impl Surface {
         theme::refresh_policy();
         self.palette = Palette::new(&self.appearance, self.window);
         self.repaint = true;
-        self.restyle(tree)?;
+        self.restyle();
         self.sync_ground()?;
         self.dpi_changed(tree)
     }
@@ -1404,8 +792,8 @@ impl Surface {
     }
 
     /// Derive the surface's single host-owned `SceneTokens` table (including
-    /// any valid packaged app font) and propagate it to `scene_host`,
-    /// `overlays`, and all embedded `Control::Scene`s with zero Roc turns.
+    /// any valid packaged app font) and propagate it to `scene_host` and
+    /// `overlays` with zero Roc turns.
     pub(crate) fn scene_tokens(&self, font_loaded: bool) -> crate::scene::tokens::SceneTokens {
         let mut facts = self.system_facts();
         if font_loaded && let Some(font) = &self.appearance.font {
@@ -1415,34 +803,19 @@ impl Surface {
     }
 
     pub(crate) fn propagate_scene_tokens(&mut self) {
-        let mut any_font_loaded = false;
+        let mut font_loaded = false;
         if let Some(scene) = &self.scene_host
             && let Ok(mut host) = scene.inner().try_borrow_mut()
         {
-            let font_loaded = self
+            font_loaded = self
                 .appearance
                 .font
                 .as_ref()
                 .is_some_and(|f| host.ensure_font_asset(&f.asset));
-            any_font_loaded |= font_loaded;
             host.set_tokens(self.scene_tokens(font_loaded));
             let _ = host.present_with_inset_if_dirty();
         }
-        for view in self.views.values() {
-            if let Some(scene) = &view.scene
-                && let Ok(mut host) = scene.inner().try_borrow_mut()
-            {
-                let font_loaded = self
-                    .appearance
-                    .font
-                    .as_ref()
-                    .is_some_and(|f| host.ensure_font_asset(&f.asset));
-                any_font_loaded |= font_loaded;
-                host.set_tokens(self.scene_tokens(font_loaded));
-                let _ = host.present_if_dirty();
-            }
-        }
-        let tokens = self.scene_tokens(any_font_loaded);
+        let tokens = self.scene_tokens(font_loaded);
         self.overlays.set_tokens(tokens);
     }
 
@@ -1457,15 +830,11 @@ impl Surface {
     }
 
     pub(crate) fn clear_children(&mut self) {
-        self.cards = backdrops::CardBackdrops::default();
         self.ole_drop = None;
         self.overlays.dismiss_all();
         self.overlays.clear_attr_tooltips();
         self.overlay_keys.clear();
         self.clear_scene_state();
-        self.views.clear();
-        self.handles.clear();
-        self.poll_views.clear();
         self.default_buttons.clear();
         self.status = None;
         self.status_height_px = 0;
@@ -1564,10 +933,6 @@ mod tests {
         sync_surface(&mut surface, &tree, root_key, None);
 
         assert!(surface.has_scene_host());
-        assert!(
-            surface.views.is_empty(),
-            "single-surface window must have 0 child control views"
-        );
 
         // Deterministic, non-blank capture containing the root fill color (#204080 -> BGRA [0x80, 0x40, 0x20, 0xFF]).
         let (w1, h1, frame1) = surface.capture_bgra(160, 120).unwrap();
@@ -1601,7 +966,6 @@ mod tests {
             )
             .unwrap();
         assert!(surface.has_scene_host());
-        assert!(surface.views.is_empty());
 
         // Resize & DPI change succeed cleanly.
         // SAFETY: Resize test HWND on this UI thread.
@@ -1648,7 +1012,6 @@ mod tests {
     #[test]
     fn prim_image_raster_asset_and_scene_shaders_render_in_top_level_scene_host() {
         crate::shader::register_for_tests();
-        crate::shader::configure(true);
         crate::window::register_test_class();
         let window = crate::window::create_window("scene-media").unwrap();
         // SAFETY: Give the test HWND a concrete client area for shader layout sizing.
@@ -1802,7 +1165,6 @@ mod tests {
         )
         .unwrap();
         sync_surface(&mut surface, &tree, root_key, None);
-        assert!(surface.views.is_empty());
 
         // OLE IDropTarget registers even with 0 child HWNDs because `scene_drop_targets` is non-empty.
         surface.register_file_drop(false);
@@ -1898,10 +1260,6 @@ mod tests {
             surface.has_scene_host(),
             "Ui.window must mount on top-level SceneHost"
         );
-        assert!(
-            surface.views.is_empty(),
-            "Ui.window single-surface mode must create 0 child HWNDs"
-        );
 
         // Canvas without explicit `canvas-focus-ring` gets live SceneTokens focus ring colors.
         let canvas_id = host_scene::NodeId(canvas_key as u64);
@@ -1936,7 +1294,7 @@ mod tests {
             "canvas focus ring must update automatically from SceneTokens on light/dark switch"
         );
 
-        // 2. Ui.dialog shape (`ui-dialog-content` -> `prim-box`) mounts single-surface with 0 views
+        // 2. Ui.dialog shape (`ui-dialog-content` -> `prim-box`) mounts single-surface
         //    and measures its natural height in `dialog_size`.
         let dlg_win = crate::window::create_window("ui-dialog-single-surface").unwrap();
         let mut dlg_tree = Tree::new();
@@ -1961,7 +1319,6 @@ mod tests {
         .unwrap();
         sync_surface(&mut dlg_surface, &dlg_tree, dlg_content, None);
         assert!(dlg_surface.has_scene_host());
-        assert!(dlg_surface.views.is_empty());
         let (dlg_w, dlg_h) = dlg_surface.dialog_size(&dlg_tree);
         assert!(dlg_w > 0);
         assert!(

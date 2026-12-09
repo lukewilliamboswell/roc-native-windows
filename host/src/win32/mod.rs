@@ -13,14 +13,13 @@ pub(crate) mod resources;
 
 use crate::Result;
 use crate::native;
-use std::borrow::Cow;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, POINT};
-use windows_sys::Win32::Graphics::Gdi::{HDC, HFONT};
+use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -31,8 +30,6 @@ use windows_sys::core::{PCWSTR, w};
 
 /// Posted to the pump window by background threads after queueing UI work.
 pub(crate) const WAKE_PUMP: u32 = WM_APP + 7;
-/// Posted by a `Ui.split_pane` splitter bar when the user drags or nudges it.
-pub(crate) const SPLIT_PANE_CHANGED: u32 = WM_APP + 9;
 /// Posted to the pump window by the UI engine thread when a turn completes.
 pub(crate) const TURN_COMPLETE: u32 = WM_APP + 11;
 /// Posted by `accesskit_windows` `ActionHandler` when a UIA client invokes an action
@@ -67,16 +64,6 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Escape `&` as `&&` so Win32 `BUTTON`-class controls display literal `&`
-/// characters instead of consuming them as mnemonic prefixes.
-pub(crate) fn escape_mnemonic(text: &str) -> Cow<'_, str> {
-    if text.contains('&') {
-        Cow::Owned(text.replace('&', "&&"))
-    } else {
-        Cow::Borrowed(text)
-    }
-}
-
 pub(crate) fn set_text(hwnd: HWND, text: &str) {
     native::set_text(hwnd, &wide(text));
 }
@@ -90,11 +77,6 @@ pub(crate) fn window_text(hwnd: HWND) -> String {
         let len = GetWindowTextW(hwnd, buffer.as_mut_ptr(), cap);
         String::from_utf16_lossy(&buffer[..len as usize])
     }
-}
-
-pub(crate) fn text_width(dc: HDC, text: &str) -> i32 {
-    let text = wide(text);
-    native::text_extent(dc, &text[..text.len() - 1]).cx
 }
 
 /// Create a child HWND under `parent`.
@@ -174,23 +156,4 @@ pub(crate) fn paths_from_drop(drop: HDROP) -> (Option<POINT>, Vec<PathBuf>) {
         DragFinish(drop);
     }
     (client.then_some(point), paths)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn escape_mnemonic_borrows_plain_text_and_doubles_ampersands() {
-        assert!(matches!(escape_mnemonic("Save"), Cow::Borrowed("Save")));
-        assert!(matches!(escape_mnemonic(""), Cow::Borrowed("")));
-        assert_eq!(
-            escape_mnemonic("Formats & Leading Zeroes"),
-            Cow::<str>::Owned("Formats && Leading Zeroes".into())
-        );
-        assert_eq!(
-            escape_mnemonic("A & B && C"),
-            Cow::<str>::Owned("A && B &&&& C".into())
-        );
-    }
 }

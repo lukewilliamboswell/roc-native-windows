@@ -7,7 +7,6 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, POINTL, S_OK};
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::Ole::{
@@ -139,25 +138,10 @@ fn set_effect(pdweffect: *mut DROPEFFECT, effect: DROPEFFECT) {
 struct OleDropTarget {
     window: RawHwnd,
     has_files: Cell<bool>,
-    highlighted: Rc<Cell<RawHwnd>>,
 }
 
 impl OleDropTarget {
-    fn set_highlight(&self, next: RawHwnd) {
-        let prev = self.highlighted.get();
-        if prev != next {
-            if !prev.is_null() {
-                crate::theme::set_drop_target_active(prev, false);
-            }
-            if !next.is_null() {
-                crate::theme::set_drop_target_active(next, true);
-            }
-            self.highlighted.set(next);
-        }
-    }
-
     fn clear_highlight(&self) {
-        self.set_highlight(null_mut());
         crate::window::ole_drag_leave(self.window);
     }
 
@@ -170,8 +154,7 @@ impl OleDropTarget {
         let mut client = POINT { x: pt.x, y: pt.y };
         // SAFETY: `self.window` is a live HWND on this UI thread.
         unsafe { ScreenToClient(self.window, &mut client) };
-        let (target_hwnd, accepts) = crate::window::ole_drag_over(self.window, client);
-        self.set_highlight(target_hwnd.unwrap_or(null_mut()));
+        let accepts = crate::window::ole_drag_over(self.window, client);
         let allowed = read_effect(pdweffect);
         let effect = if accepts && (allowed.0 & DROPEFFECT_COPY.0) != 0 {
             DROPEFFECT_COPY
@@ -245,36 +228,26 @@ impl DropTargetAbi_Impl for OleDropTarget_Impl {
 /// Active OLE `IDropTarget` registration for a top-level app window.
 pub(crate) struct RegisteredDropTarget {
     window: RawHwnd,
-    highlighted: Rc<Cell<RawHwnd>>,
 }
 
 impl RegisteredDropTarget {
     /// Register an OLE `IDropTarget` on `window`. Requires `OleInitialize` on
     /// the calling UI thread.
     pub(crate) fn register(window: RawHwnd) -> windows::core::Result<Self> {
-        let highlighted = Rc::new(Cell::new(null_mut()));
         let abi: DropTargetAbi = OleDropTarget {
             window,
             has_files: Cell::new(false),
-            highlighted: Rc::clone(&highlighted),
         }
         .into();
         let target = abi.into_drop_target();
         // SAFETY: `window` is a live HWND on this STA/OLE UI thread.
         unsafe { RegisterDragDrop(HWND(window), &target)? };
-        Ok(Self {
-            window,
-            highlighted,
-        })
+        Ok(Self { window })
     }
 }
 
 impl Drop for RegisteredDropTarget {
     fn drop(&mut self) {
-        let prev = self.highlighted.replace(null_mut());
-        if !prev.is_null() {
-            crate::theme::set_drop_target_active(prev, false);
-        }
         if !self.window.is_null() {
             crate::window::ole_drag_leave(self.window);
             // SAFETY: Matches the successful `RegisterDragDrop`; tolerates a closing HWND.
