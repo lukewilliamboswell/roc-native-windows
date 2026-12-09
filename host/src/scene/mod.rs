@@ -5376,7 +5376,7 @@ mod token_engine_tests {
 
     #[test]
     fn fluent_icon_pua_glyphs_do_not_trigger_extended_cjk_emoji_fonts() {
-        assert!(!super::fonts::needs_extended_fonts("Activate Cubit"));
+        assert!(!super::fonts::needs_extended_fonts("Activate License"));
         assert!(!super::fonts::needs_extended_fonts(
             "Search \u{E721} Sort \u{E70D} \u{E70E} \u{E73E}"
         ));
