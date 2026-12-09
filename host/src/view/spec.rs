@@ -350,7 +350,7 @@ impl Surface {
             }
             if matches!(
                 node.attr("spec-kind"),
-                Some("text-field" | "text-area" | "search-box")
+                Some("text-field" | "text-area" | "search-box" | "date-picker" | "time-picker")
             ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
                 && let Some(edit_name) = tree
                     .node(edit_key)
@@ -391,15 +391,7 @@ impl Surface {
             return (!texts.is_empty()).then(|| texts.join(" "));
         }
         let view = self.views.get(&key)?;
-        if matches!(
-            kind,
-            "text-field"
-                | "text-area"
-                | "date-picker"
-                | "time-picker"
-                | "date-field"
-                | "time-field"
-        ) {
+        if matches!(kind, "text-field" | "text-area") {
             return Some(view.props.label.clone());
         }
         if view.kind.separate_label() {
@@ -539,7 +531,7 @@ impl Surface {
             let node = tree.node(key);
             if matches!(
                 node.attr("spec-kind"),
-                Some("search-box" | "text-field" | "text-area")
+                Some("search-box" | "text-field" | "text-area" | "date-picker" | "time-picker")
             ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
             {
                 return Ok(self.read_scene_text_edit(tree, key, edit_key));
@@ -561,7 +553,7 @@ impl Surface {
         if view.kind.is_button_class() {
             return Ok(view.props.caption.clone());
         }
-        Ok(view.read_edit())
+        Ok(window_text(view.handle))
     }
 
     pub(crate) fn spec_disabled(&self, tree: &Tree, key: Key) -> Result<bool> {
@@ -581,7 +573,7 @@ impl Surface {
             }
             if matches!(
                 node.attr("spec-kind"),
-                Some("text-field" | "text-area" | "search-box")
+                Some("text-field" | "text-area" | "search-box" | "date-picker" | "time-picker")
             ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
             {
                 let edit = tree.node(edit_key);
@@ -605,43 +597,15 @@ impl Surface {
         Ok(unsafe { IsWindowEnabled(handle) } == 0)
     }
 
-    pub(crate) fn spec_input(&self, key: Key, text: &str) -> Result<HWND> {
-        let view = self
-            .views
-            .get(&key)
-            .filter(|view| view.kind.is_edit())
-            .ok_or("fill requires a text, date, or time field")?;
-        view.write_edit(text);
-        Ok(view.handle)
-    }
-
-    pub(crate) fn spec_civil(
-        &self,
-        key: Key,
-        mode: CivilKind,
-        replacement: Option<&str>,
-    ) -> Result<(HWND, CivilValue)> {
-        let view = self
-            .views
-            .get(&key)
-            .filter(|view| view.kind.civil() == Some(mode))
-            .ok_or("locator needs a civil field of the requested type")?;
-        if let Some(text) = replacement {
-            if self.spec_disabled_view(key)? {
-                return Err("control is disabled".into());
-            }
-            CivilValue::parse(mode, text)?;
-            view.write_edit(text);
+    pub(crate) fn spec_civil_invalid(&self, tree: &Tree, key: Key) -> Result<bool> {
+        if !is_scene_node(tree, key)
+            || !matches!(
+                tree.node(key).attr("spec-kind"),
+                Some("date-picker" | "time-picker")
+            )
+        {
+            return Err("expect-invalid requires a date or time field".into());
         }
-        Ok((view.handle, view.civil_edit.as_ref().unwrap().value()))
-    }
-
-    pub(crate) fn spec_civil_invalid(&self, key: Key) -> Result<bool> {
-        let editor = self
-            .views
-            .get(&key)
-            .and_then(|view| view.civil_edit.as_ref())
-            .ok_or("expect-invalid requires a date or time field")?;
-        Ok(editor.invalid())
+        Ok(tree.node(key).attr("spec-invalid") == Some("true"))
     }
 }

@@ -429,20 +429,14 @@ impl Surface {
                 hidden.push(view.label);
             }
             let control_y = y + label_height;
-            let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
             let control_height = item.height
                 - label_height
-                - item.chooser_height
-                - if view.grid.is_some() || view.civil_edit.is_some() {
+                - if view.grid.is_some() {
                     item.detail_height
                 } else {
                     0
                 };
-            let edit_width = if chooser.is_some() && item.chooser_height == 0 {
-                item.width - item.chooser_width - scale(self.dpi, 6)
-            } else {
-                item.width
-            };
+            let edit_width = item.width;
             if let Some(picture) = &mut view.picture {
                 let contain = node.attr("fit") == Some("contain");
                 picture.update(pixels, contain, (item.width, control_height))?;
@@ -497,30 +491,6 @@ impl Surface {
                 };
                 sp.set_extent(extent, self.dpi);
             }
-            if let Some(editor) = &view.civil_edit {
-                if let Some(annotation) = &mut view.native_name {
-                    annotation.help(editor.help());
-                }
-                let mut after = view.handle;
-                if let Some(button) = chooser {
-                    let gap = scale(self.dpi, 6);
-                    let (bx, by, width) = if item.chooser_height == 0 {
-                        (x + edit_width + gap, control_y, item.chooser_width)
-                    } else {
-                        (x, control_y + control_height + gap, item.chooser_width)
-                    };
-                    batch.position(button, after, bx, by, width, control_height);
-                    after = button;
-                }
-                batch.position(
-                    editor.note,
-                    after,
-                    x,
-                    control_y + control_height + item.chooser_height,
-                    item.width,
-                    item.detail_height,
-                );
-            }
             if view.list_view.is_some() {
                 arranged_lists.push(item.key);
             }
@@ -547,8 +517,6 @@ impl Surface {
                     );
                 }
                 status
-            } else if let Some(editor) = &view.civil_edit {
-                editor.note
             } else {
                 view.handle
             };
@@ -732,7 +700,6 @@ impl Source for Nodes<'_> {
                 icon: view.button_icon.width(self.dpi),
             },
             Control::MenuButton => Natural::MenuButton,
-            Control::DatePicker | Control::TimePicker => Natural::Field,
             Control::ListView | Control::DataGrid => Natural::Report {
                 rows: number(node, "visible-rows", 8),
                 height: HeightSpec::parse(node.attr("height")),
@@ -818,10 +785,7 @@ impl Source for Nodes<'_> {
             caption: &view.props.caption,
             label: label(),
             detail,
-            civil: view.civil_edit.as_ref().map(|editor| Civil {
-                help: editor.help(),
-                chooser: editor.chooser.is_some(),
-            }),
+            civil: None,
         })
     }
 
@@ -843,13 +807,23 @@ impl Source for Nodes<'_> {
         matches!(&node.kind, Kind::Element(tag) if tag == "ui-spacer")
             || node.attr("fill").is_some_and(enabled_flag)
             || self.views.get(&key).is_some_and(|view| {
-                view.kind.is_edit()
-                    || view.kind.civil().is_some()
-                    || (view.kind == Control::Scene
-                        && matches!(
-                            node.attr("spec-kind"),
-                            Some("text-field" | "text-area" | "search-box")
-                        ))
+                view.kind == Control::Scene
+                    && (matches!(
+                        node.attr("spec-kind"),
+                        Some(
+                            "text-field"
+                                | "text-area"
+                                | "search-box"
+                                | "date-picker"
+                                | "time-picker"
+                        )
+                    ) || node.children.iter().any(|&c| {
+                        self.tree.contains(c)
+                            && matches!(
+                                self.tree.node(c).attr("spec-kind"),
+                                Some("date-picker" | "time-picker")
+                            )
+                    }))
             })
     }
 }
@@ -963,10 +937,6 @@ impl WindowPosBatch {
             self.flush();
             self.parent = parent;
         }
-    }
-
-    fn position(&mut self, hwnd: HWND, after: HWND, x: i32, y: i32, width: i32, height: i32) {
-        self.position_visible(hwnd, after, [x, y, width, height], true);
     }
 
     fn position_visible(&mut self, hwnd: HWND, after: HWND, rect: [i32; 4], visible: bool) {

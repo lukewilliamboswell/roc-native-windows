@@ -1370,7 +1370,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 (m.text_width(caption, font, leaf.caption) + dip(46)).max(dip(96)),
                 single_line,
             ),
-            Natural::Field => (max_width, single_line),
             Natural::Scene {
                 width,
                 height,

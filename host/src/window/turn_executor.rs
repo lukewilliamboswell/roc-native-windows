@@ -108,10 +108,6 @@ pub(super) enum PostTurn {
         branch: Option<String>,
     },
     RestoreReport(Key),
-    RestoreCivil {
-        key: Key,
-        handle: usize,
-    },
 }
 
 /// An event queued on the host pump waiting for its turn.

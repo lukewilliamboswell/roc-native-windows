@@ -3,6 +3,7 @@ import Engine exposing [Elem, Handler, HandlerOf, Signal]
 import FileInternal
 import Files
 import FluentControls
+import FluentPickers
 import FluentTokens
 import Geometry
 import IconInternal
@@ -785,21 +786,19 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 	}
 
-	## Enter an optional Gregorian date from 1753 through 9999. Use the Windows
-	## short-date format shown in the field, or ISO YYYY-MM-DD. Enter or Tab
-	## commits a valid date. An empty field clears it. Escape discards the draft.
-	## Choose date opens a keyboard-navigable calendar for the same value.
+	## Enter an optional Gregorian date from 1753 through 9999 in ISO
+	## YYYY-MM-DD format. Enter or leaving the field commits a valid date.
+	## An empty field clears it. Escape discards the draft. Choose date
+	## opens a keyboard-navigable calendar for the same value.
 	date_field : Signal(ctx, DateSelection), DatePickerProps(ctx) -> Elem(ctx)
-	date_field = |value, props| {
-		encoded = value.map(
-			|selection| match selection {
-				NoDate => ""
-				Date(date) => date.to_iso()
-			},
-		)
-		handler = props.on_change.from_payload_by(value, |current, payload| decode_date(payload) ?? current)
-		civil_picker("ui-date-picker", encoded, props.label, props.enabled, handler)
-	}
+	date_field = |value, props| FluentPickers.hosted_date_picker(
+		value.map(fluent_date_selection),
+		{
+			label: props.label,
+			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_date_selection(next)),
+			enabled: props.enabled,
+		},
+	)
 
 	## Enter an optional Gregorian civil date. See `date_field`.
 	date_picker : Signal(ctx, DateSelection), DatePickerProps(ctx) -> Elem(ctx)
@@ -835,20 +834,19 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 	}
 
-	## Enter an optional local clock time in the Windows short-time format
-	## shown in the field, or 24-hour HH:MM. Enter or Tab commits a valid time.
-	## An empty field clears it. Escape discards the draft.
+	## Enter an optional local clock time in 24-hour HH:MM or 12-hour h:MM AM/PM
+	## format. Enter or leaving the field commits a valid time. An empty field
+	## clears it. Escape discards the draft. Choose time opens a keyboard-navigable
+	## time picker for the same value.
 	time_field : Signal(ctx, TimeSelection), TimePickerProps(ctx) -> Elem(ctx)
-	time_field = |value, props| {
-		encoded = value.map(
-			|selection| match selection {
-				NoTime => ""
-				Time(time) => time.to_iso()
-			},
-		)
-		handler = props.on_change.from_payload_by(value, |current, payload| decode_time(payload) ?? current)
-		civil_picker("ui-time-picker", encoded, props.label, props.enabled, handler)
-	}
+	time_field = |value, props| FluentPickers.hosted_time_picker(
+		value.map(fluent_time_selection),
+		{
+			label: props.label,
+			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_time_selection(next)),
+			enabled: props.enabled,
+		},
+	)
 
 	## Enter an optional local clock time. See `time_field`.
 	time_picker : Signal(ctx, TimeSelection), TimePickerProps(ctx) -> Elem(ctx)
@@ -2902,64 +2900,65 @@ numerals_word = |numerals| match numerals {
 two_digits : U8 -> Str
 two_digits = |n| if (n < 10) "0${n.to_str()}" else n.to_str()
 
-civil_picker : Engine.Tag, Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, Bool), Handler(ctx) -> Elem(ctx)
-civil_picker = |tag, value, label, enabled, handler|
-	Engine.element(
-		tag,
-		[
-			Engine.attr_s("value", value),
-			Engine.attr_s("label", label),
-			Engine.attr_s("enabled", enabled.map(bool_word)),
-			Engine.on("change", handler),
-		],
-		[],
-	)
-
-decode_date : Str -> Try(Ui.DateSelection, [InvalidDatePayload])
-decode_date = |payload|
-	match payload.split_on("-") {
-		[""] => Ok(NoDate)
-		[y, m, d] => {
-			year = U16.from_str(y) ? |_| InvalidDatePayload
-			month = U8.from_str(m) ? |_| InvalidDatePayload
-			day = U8.from_str(d) ? |_| InvalidDatePayload
-			date = Ui.CivilDate.from_parts({ year, month, day }) ? |_| InvalidDatePayload
-			Ok(Date(date))
+fluent_date_selection : Ui.DateSelection -> FluentPickers.DateSelection
+fluent_date_selection = |selection| match selection {
+	NoDate => NoDate
+	Date(date) =>
+		match FluentPickers.CivilDate.from_parts(date.parts()) {
+			Ok(converted) => Date(converted)
+			Err(_) => NoDate
 		}
-		_ => Err(InvalidDatePayload)
-	}
+}
 
-decode_time : Str -> Try(Ui.TimeSelection, [InvalidTimePayload])
-decode_time = |payload|
-	match payload.split_on(":") {
-		[""] => Ok(NoTime)
-		[h, m] => {
-			hour = U8.from_str(h) ? |_| InvalidTimePayload
-			minute = U8.from_str(m) ? |_| InvalidTimePayload
-			time = Ui.CivilTime.from_parts({ hour, minute }) ? |_| InvalidTimePayload
-			Ok(Time(time))
+ui_date_selection : FluentPickers.DateSelection -> Ui.DateSelection
+ui_date_selection = |selection| match selection {
+	NoDate => NoDate
+	Date(date) =>
+		match Ui.CivilDate.from_parts(date.parts()) {
+			Ok(converted) => Date(converted)
+			Err(_) => NoDate
 		}
-		_ => Err(InvalidTimePayload)
-	}
+}
 
-expect decode_date("2000-02-29").map_ok(
-	|selection| match selection {
-		Date(date) => date.to_iso()
-		NoDate => ""
-	},
-) == Ok("2000-02-29")
-expect decode_date("1900-02-29") == Err(InvalidDatePayload)
-expect decode_date("1753-01-01").is_ok()
-expect decode_date("9999-12-31").is_ok()
+fluent_time_selection : Ui.TimeSelection -> FluentPickers.TimeSelection
+fluent_time_selection = |selection| match selection {
+	NoTime => NoTime
+	Time(time) =>
+		match FluentPickers.CivilTime.from_parts(time.parts()) {
+			Ok(converted) => Time(converted)
+			Err(_) => NoTime
+		}
+}
+
+ui_time_selection : FluentPickers.TimeSelection -> Ui.TimeSelection
+ui_time_selection = |selection| match selection {
+	NoTime => NoTime
+	Time(time) =>
+		match Ui.CivilTime.from_parts(time.parts()) {
+			Ok(converted) => Time(converted)
+			Err(_) => NoTime
+		}
+}
+
 expect Ui.CivilDate.from_parts({ year: 1752, month: 12, day: 31 }) == Err(YearOutOfRange)
 expect Ui.CivilDate.from_parts({ year: 10000, month: 1, day: 1 }) == Err(YearOutOfRange)
 expect Ui.CivilDate.from_parts({ year: 2026, month: 4, day: 31 }) == Err(InvalidCalendarDate)
-expect decode_date("") == Ok(NoDate)
-expect decode_time("00:00").is_ok()
-expect decode_time("23:59").is_ok()
-expect decode_time("24:00") == Err(InvalidTimePayload)
-expect decode_time("12:60") == Err(InvalidTimePayload)
-expect decode_time("") == Ok(NoTime)
+expect {
+	d = Ui.CivilDate.from_parts({ year: 2000, month: 2, day: 29 })
+	match d {
+		Ok(date) => ui_date_selection(fluent_date_selection(Date(date))) == Date(date) and date.to_iso() == "2000-02-29"
+		Err(_) => Bool.False
+	}
+}
+expect ui_date_selection(fluent_date_selection(NoDate)) == NoDate
+expect {
+	t = Ui.CivilTime.from_parts({ hour: 23, minute: 59 })
+	match t {
+		Ok(time) => ui_time_selection(fluent_time_selection(Time(time))) == Time(time) and time.to_iso() == "23:59"
+		Err(_) => Bool.False
+	}
+}
+expect ui_time_selection(fluent_time_selection(NoTime)) == NoTime
 
 input_mode_word : [PlainText, Password] -> Str
 input_mode_word = |mode| match mode {

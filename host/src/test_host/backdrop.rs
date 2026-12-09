@@ -345,8 +345,8 @@ fn backdrop_repaints_only_what_shows_it() {
             .element(13, 12, 0, "ui-vstack");
         for row in 0..40 {
             let id = 100 + row;
-            c.element(id, 13, 0, "ui-date-picker")
-                .attr(id, "value", Some("2026-01-15"));
+            c.element(id, 13, 0, "ui-menu-button")
+                .attr(id, "title", Some("Item A"));
         }
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
@@ -359,7 +359,7 @@ fn backdrop_repaints_only_what_shows_it() {
 
     let inside = repainted(|| {
         host.apply(|c| {
-            c.attr(100, "value", Some("2026-02-20"));
+            c.attr(100, "title", Some("Item B"));
         });
     });
     assert_eq!(inside, 0, "a change inside a card repaints no backdrop");
@@ -563,8 +563,8 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
             .element(13, 12, 0, "ui-vstack")
             .element(14, 13, 0, "ui-file-button")
             .text(15, 14, 0, "Card Action")
-            .element(16, 13, 0, "ui-date-picker")
-            .attr(16, "value", Some("2026-01-15"));
+            .element(16, 13, 0, "ui-menu-button")
+            .attr(16, "title", Some("Menu"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
     let window = host.window();
@@ -635,8 +635,8 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
             .element(29, 3, 0, "ui-file-drop-target")
             .attr(29, "drop-style", Some("borderless"))
             .attr(29, "label", Some("Drop"))
-            .element(40, 3, 0, "ui-date-picker")
-            .attr(40, "value", Some("2026-01-15"));
+            .element(40, 3, 0, "ui-tree-view")
+            .attr(40, "label", Some("Tree"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
 

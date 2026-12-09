@@ -339,7 +339,7 @@ fn height_spec(rng: &mut Rng) -> HeightSpec {
 }
 
 fn leaf(rng: &mut Rng) -> Shape {
-    let natural = match rng.below(9) {
+    let natural = match rng.below(8) {
         0 | 1 => Natural::Text {
             ellipsize: rng.chance(20),
         },
@@ -347,13 +347,12 @@ fn leaf(rng: &mut Rng) -> Shape {
             icon: if rng.chance(30) { 24 } else { 0 },
         },
         4 => Natural::MenuButton,
-        5 => Natural::Field,
-        6 => Natural::Scene {
+        5 => Natural::Scene {
             width: rng.chance(50).then(|| rng.range(40, 300)),
             height: rng.range(24, 160),
             height_spec: height_spec(rng),
         },
-        7 => {
+        6 => {
             if rng.chance(50) {
                 Natural::Report {
                     rows: rng.range(0, 12),
@@ -375,10 +374,10 @@ fn leaf(rng: &mut Rng) -> Shape {
         Natural::Report { .. } if rng.chance(50) => Detail::Grid(sentence(rng)),
         _ => Detail::None,
     };
-    let civil =
-        (natural == Natural::Field && rng.chance(30)).then(|| (sentence(rng), rng.chance(60)));
+    let civil = (matches!(natural, Natural::Scene { width: None, .. }) && rng.chance(30))
+        .then(|| (sentence(rng), rng.chance(60)));
     let flex = match natural {
-        Natural::Field => rng.chance(80),
+        Natural::Scene { width: None, .. } => rng.chance(80),
         Natural::Fixed { width: None, .. } => true,
         _ => rng.chance(10),
     };
@@ -1491,7 +1490,17 @@ fn a_row_keeps_a_filling_container_beside_its_siblings() {
         stack(0, None, true),
         leaf(1, 0, text, "Name", false),
         stack(2, Some(0), true),
-        leaf(3, 2, Natural::Field, "", true),
+        leaf(
+            3,
+            2,
+            Natural::Scene {
+                width: None,
+                height: 32,
+                height_spec: HeightSpec::Auto,
+            },
+            "",
+            true,
+        ),
         leaf(4, 2, Natural::Button { icon: 0 }, "Browse", false),
     ];
     // "Name" is 24 pixels wide in the fixed-pitch font, then 8 of spacing.

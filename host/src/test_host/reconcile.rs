@@ -17,8 +17,8 @@ fn column(c: &mut Commands, n: u32) {
                 .element(id, 3, 0, "ui-file-button")
                 .text(id + 1, id, 0, "Act"),
             _ => c
-                .element(id, 3, 0, "ui-date-picker")
-                .attr(id, "value", Some("2026-01-10")),
+                .element(id, 3, 0, "ui-menu-button")
+                .attr(id, "title", Some("Menu A")),
         };
     }
 }
@@ -97,9 +97,9 @@ fn unchanged_resync_measures_nothing() {
 fn one_field_change_touches_one_control() {
     let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
     host.resync();
-    // Row 2 is the first date field, at wire id 14.
+    // Row 2 is the first menu button, at wire id 14.
     let work = host.apply(|c| {
-        c.attr(14, "value", Some("2026-01-11"));
+        c.attr(14, "title", Some("Menu B"));
     });
     work.at_most(&[
         (Op::SetText, 1),
@@ -446,8 +446,8 @@ fn remounted_panels_style_each_node_once() {
                 .element(panel + 1, panel, 0, "ui-hstack")
                 .element(panel + 2, panel + 1, 0, "ui-text")
                 .text(panel + 3, panel + 2, 0, "Item")
-                .element(panel + 4, panel + 1, 0, "ui-date-picker")
-                .attr(panel + 4, "value", Some("2026-01-10"));
+                .element(panel + 4, panel + 1, 0, "ui-menu-button")
+                .attr(panel + 4, "title", Some("More"));
         }
     };
     for n in [32, 64] {
@@ -525,8 +525,8 @@ fn sections(c: &mut Commands, inserted: bool) {
         .text(33, 32, 0, "One")
         .element(34, 31, 0, "ui-file-button")
         .text(35, 34, 0, "Two")
-        .element(40, 3, 0, "ui-date-picker")
-        .attr(40, "value", Some("2026-01-10"));
+        .element(40, 3, 0, "ui-menu-button")
+        .attr(40, "title", Some("More"));
     if inserted {
         inserted_sections(c);
     }
@@ -820,9 +820,8 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
             .text(13, 12, 0, "Open")
             .element(14, 3, 0, "ui-folder-button")
             .text(15, 14, 0, "Folder")
-            .element(16, 3, 0, "ui-date-picker")
-            .attr(16, "label", Some("Date"))
-            .attr(16, "value", Some("2026-01-15"))
+            .element(16, 3, 0, "ui-tree-view")
+            .attr(16, "label", Some("Files"))
             .element(30, 3, 0, "ui-text")
             .text(31, 30, 0, "Body text")
             .element(32, 3, 0, "ui-text")

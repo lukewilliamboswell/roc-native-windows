@@ -1371,6 +1371,7 @@ picker_field_view = |cfg| {
 
 DateLocal : {
 	draft : [Clean, Dirty(Str)],
+	draft_base : FluentPickers.DateSelection,
 	error : [Valid, Invalid(FluentPickers.DateError)],
 	hovered : Bool,
 	focused : Bool,
@@ -1391,6 +1392,7 @@ DateReading : {
 initial_date_local : DateLocal
 initial_date_local = {
 	draft: Clean,
+	draft_base: NoDate,
 	error: Valid,
 	hovered: Bool.False,
 	focused: Bool.False,
@@ -1398,6 +1400,18 @@ initial_date_local = {
 	view: { year: 2000, month: 1 },
 	cursor: FluentPickers.CivilDate.{ year: 2000, month: 1, day: 1 },
 	grid_focused: Bool.False,
+}
+
+active_date_draft : DateLocal, FluentPickers.DateSelection -> [Clean, Dirty(Str)]
+active_date_draft = |s, current| match s.draft {
+	Clean => Clean
+	Dirty(text) => if (s.draft_base == current) Dirty(text) else Clean
+}
+
+active_date_error : DateLocal, FluentPickers.DateSelection -> [Valid, Invalid(FluentPickers.DateError)]
+active_date_error = |s, current| match active_date_draft(s, current) {
+	Clean => Valid
+	Dirty(_) => s.error
 }
 
 ## The selection `on_change` receives for a field key: the committed draft on a
@@ -1413,7 +1427,7 @@ date_key_state = |s, reading, event| match event {
 	Err(_) => s
 	Ok(key) =>
 		match FluentPickers.field_key_action(key) {
-			Commit => commit_date_state(s, reading.bounds)
+			Commit => commit_date_state(s, reading)
 			Revert => { ..s, draft: Clean, error: Valid, open: Bool.False }
 			OpenPicker => if (reading.enabled) open_calendar(s, reading) else s
 			Ignored => s
@@ -1429,26 +1443,26 @@ date_focus_state = |s, reading, focused|
 	if focused {
 		{ ..s, focused }
 	} else {
-		committed = commit_date_state(s, reading.bounds)
+		committed = commit_date_state(s, reading)
 		{ ..committed, focused }
 	}
 
 committed_date : DateReading -> FluentPickers.DateSelection
-committed_date = |reading| match FluentPickers.resolve_date_draft(reading.state.draft, reading.bounds) {
+committed_date = |reading| match FluentPickers.resolve_date_draft(active_date_draft(reading.state, reading.value), reading.bounds) {
 	Commit(selection) => selection
 	Unchanged | Reject(_) => reading.value
 }
 
-commit_date_state : DateLocal, FluentPickers.DateBounds -> DateLocal
-commit_date_state = |s, bounds| match FluentPickers.resolve_date_draft(s.draft, bounds) {
-	Unchanged => s
+commit_date_state : DateLocal, DateReading -> DateLocal
+commit_date_state = |s, reading| match FluentPickers.resolve_date_draft(active_date_draft(s, reading.value), reading.bounds) {
+	Unchanged => { ..s, draft: Clean, error: Valid }
 	Commit(_) => { ..s, draft: Clean, error: Valid }
 	Reject(err) => { ..s, error: Invalid(err) }
 }
 
 open_calendar : DateLocal, DateReading -> DateLocal
 open_calendar = |s, reading| {
-	cursor = FluentPickers.calendar_anchor(s.draft, reading.value, reading.today, reading.bounds)
+	cursor = FluentPickers.calendar_anchor(active_date_draft(s, reading.value), reading.value, reading.today, reading.bounds)
 	{ ..s, open: Bool.True, cursor, view: FluentPickers.month_of(cursor) }
 }
 
@@ -1523,22 +1537,22 @@ date_picker_view = |value, props, tokens| Engine.state(
 		picker = tokens.lift().map(FluentPickers.picker_tokens)
 		reading = { state, value: value_l, today: today_l, bounds, enabled: enabled_l }.Engine.Signal
 
-		invalid = state.map(|s| s.error != Valid)
+		invalid = { state, value: value_l }.Engine.Signal.map(|{ state: s, value: current }| active_date_error(s, current) != Valid)
 		open = { state, enabled: enabled_l }.Engine.Signal.map(|{ state: s, enabled }| s.open and enabled)
 		display = { state, value: value_l }.Engine.Signal.map(
-			|{ state: s, value: current }| match s.draft {
+			|{ state: s, value: current }| match active_date_draft(s, current) {
 				Dirty(text) => text
 				Clean => FluentPickers.format_date_selection(current)
 			},
 		)
-		message = { state, bounds }.Engine.Signal.map(
-			|{ state: s, bounds: b }| match s.error {
+		message = { state, value: value_l, bounds }.Engine.Signal.map(
+			|{ state: s, value: current, bounds: b }| match active_date_error(s, current) {
 				Valid => ""
 				Invalid(err) => FluentPickers.date_error_message(err, b)
 			},
 		)
 
-		on_input = local.set_value(|s, text| { ..s, draft: Dirty(text), error: Valid })
+		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
 		on_hover = local.set_value(|s, hovered| { ..s, hovered })
 		on_key = on_change_l.from_payload_by(reading, date_key_selection).also(local.set_value_by(reading, date_key_state))
 		on_focus = on_change_l.from_payload_by(reading, date_focus_selection).also(local.set_value_by(reading, date_focus_state))
@@ -1962,6 +1976,7 @@ day_cell_view = |model, on_pick, grid_focused, picker| Engine.state(
 
 TimeLocal : {
 	draft : [Clean, Dirty(Str)],
+	draft_base : FluentPickers.TimeSelection,
 	error : [Valid, Invalid(FluentPickers.TimeError)],
 	hovered : Bool,
 	focused : Bool,
@@ -1981,11 +1996,24 @@ ClockConfig : { increment : U8, use_24_hour : Bool }
 initial_time_local : TimeLocal
 initial_time_local = {
 	draft: Clean,
+	draft_base: NoTime,
 	error: Valid,
 	hovered: Bool.False,
 	focused: Bool.False,
 	open: Bool.False,
 	pending: noon,
+}
+
+active_time_draft : TimeLocal, FluentPickers.TimeSelection -> [Clean, Dirty(Str)]
+active_time_draft = |s, current| match s.draft {
+	Clean => Clean
+	Dirty(text) => if (s.draft_base == current) Dirty(text) else Clean
+}
+
+active_time_error : TimeLocal, FluentPickers.TimeSelection -> [Valid, Invalid(FluentPickers.TimeError)]
+active_time_error = |s, current| match active_time_draft(s, current) {
+	Clean => Valid
+	Dirty(_) => s.error
 }
 
 noon : FluentPickers.CivilTime
@@ -2007,20 +2035,20 @@ time_anchor = |draft, value, increment| {
 }
 
 committed_time : TimeReading, U8 -> FluentPickers.TimeSelection
-committed_time = |reading, increment| match FluentPickers.resolve_time_draft(reading.state.draft, increment) {
+committed_time = |reading, increment| match FluentPickers.resolve_time_draft(active_time_draft(reading.state, reading.value), increment) {
 	Commit(selection) => selection
 	Unchanged | Reject(_) => reading.value
 }
 
-commit_time_state : TimeLocal, U8 -> TimeLocal
-commit_time_state = |s, increment| match FluentPickers.resolve_time_draft(s.draft, increment) {
-	Unchanged => s
+commit_time_state : TimeLocal, TimeReading, U8 -> TimeLocal
+commit_time_state = |s, reading, increment| match FluentPickers.resolve_time_draft(active_time_draft(s, reading.value), increment) {
+	Unchanged => { ..s, draft: Clean, error: Valid }
 	Commit(_) => { ..s, draft: Clean, error: Valid }
 	Reject(err) => { ..s, error: Invalid(err) }
 }
 
 open_time_panel : TimeLocal, TimeReading, U8 -> TimeLocal
-open_time_panel = |s, reading, increment| { ..s, open: Bool.True, pending: time_anchor(s.draft, reading.value, increment) }
+open_time_panel = |s, reading, increment| { ..s, open: Bool.True, pending: time_anchor(active_time_draft(s, reading.value), reading.value, increment) }
 
 time_key_selection : TimeReading, Try(Primitive.KeyEvent, Primitive.KeyDecodeError), U8 -> FluentPickers.TimeSelection
 time_key_selection = |reading, event, increment| match event {
@@ -2033,7 +2061,7 @@ time_key_state = |s, reading, event, increment| match event {
 	Err(_) => s
 	Ok(key) =>
 		match FluentPickers.field_key_action(key) {
-			Commit => commit_time_state(s, increment)
+			Commit => commit_time_state(s, reading, increment)
 			Revert => { ..s, draft: Clean, error: Valid, open: Bool.False }
 			OpenPicker => if (reading.enabled) open_time_panel(s, reading, increment) else s
 			Ignored => s
@@ -2043,12 +2071,12 @@ time_key_state = |s, reading, event, increment| match event {
 time_focus_selection : TimeReading, Bool, U8 -> FluentPickers.TimeSelection
 time_focus_selection = |reading, focused, increment| if (focused) reading.value else committed_time(reading, increment)
 
-time_focus_state : TimeLocal, Bool, U8 -> TimeLocal
-time_focus_state = |s, focused, increment|
+time_focus_state : TimeLocal, TimeReading, Bool, U8 -> TimeLocal
+time_focus_state = |s, reading, focused, increment|
 	if focused {
 		{ ..s, focused }
 	} else {
-		committed = commit_time_state(s, increment)
+		committed = commit_time_state(s, reading, increment)
 		{ ..committed, focused }
 	}
 
@@ -2097,23 +2125,23 @@ time_picker_view = |value, props, tokens| Engine.state(
 		picker = tokens.lift().map(FluentPickers.picker_tokens)
 		reading = { state, value: value_l, enabled: enabled_l }.Engine.Signal
 
-		invalid = state.map(|s| s.error != Valid)
+		invalid = { state, value: value_l }.Engine.Signal.map(|{ state: s, value: current }| active_time_error(s, current) != Valid)
 		open = { state, enabled: enabled_l }.Engine.Signal.map(|{ state: s, enabled }| s.open and enabled)
 		display = { state, value: value_l }.Engine.Signal.map(
-			|{ state: s, value: current }| match (s.draft, current) {
+			|{ state: s, value: current }| match (active_time_draft(s, current), current) {
 				(Dirty(text), _) => text
 				(Clean, NoTime) => ""
 				(Clean, Time(time)) => FluentPickers.format_time_display(time, props.use_24_hour)
 			},
 		)
-		message = state.map(
-			|s| match s.error {
+		message = { state, value: value_l }.Engine.Signal.map(
+			|{ state: s, value: current }| match active_time_error(s, current) {
 				Valid => ""
 				Invalid(err) => FluentPickers.time_error_message(err)
 			},
 		)
 
-		on_input = local.set_value(|s, text| { ..s, draft: Dirty(text), error: Valid })
+		on_input = local.set_value_by(value_l, |s, current, text| { ..s, draft: Dirty(text), draft_base: current, error: Valid })
 		on_hover = local.set_value(|s, hovered| { ..s, hovered })
 		on_key =
 			on_change_l
@@ -2122,7 +2150,7 @@ time_picker_view = |value, props, tokens| Engine.state(
 		on_focus =
 			on_change_l
 				.from_payload_by(reading, |r, focused| time_focus_selection(r, focused, increment))
-				.also(local.set_value(|s, focused| time_focus_state(s, focused, increment)))
+				.also(local.set_value_by(reading, |s, r, focused| time_focus_state(s, r, focused, increment)))
 		on_toggle = local.set_value_by(reading, |s, r, _| toggle_time_state(s, r, increment))
 		on_step = |column, steps| local.set_value(|s, _| when_action(s, column, Step(steps), clock))
 		on_column_key = |column|
@@ -2934,13 +2962,13 @@ expect {
 	date = |y, m, d| FluentPickers.CivilDate.{ year: y, month: m, day: d }
 	key = |k| Ok(Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} })
 	reading = |state, value| { state, value, today: NoDate, bounds: FluentPickers.date_bounds(NoLimit, NoLimit), enabled: Bool.True }
-	typed = { ..initial_date_local, draft: Dirty("2000-02-29") }
+	typed = { ..initial_date_local, draft: Dirty("2000-02-29"), draft_base: NoDate }
 	committed_state = date_key_state(typed, reading(typed, NoDate), key("Enter"))
-	bad = { ..initial_date_local, draft: Dirty("1900-02-29") }
+	bad = { ..initial_date_local, draft: Dirty("1900-02-29"), draft_base: Date(date(2000, 2, 29)) }
 	bad_state = date_key_state(bad, reading(bad, Date(date(2000, 2, 29))), key("Enter"))
 	reverted = date_key_state(bad_state, reading(bad_state, Date(date(2000, 2, 29))), key("Escape"))
-	cleared = { ..initial_date_local, draft: Dirty("") }
-	blurred = { ..initial_date_local, focused: Bool.True, draft: Dirty("2028-02-29") }
+	cleared = { ..initial_date_local, draft: Dirty(""), draft_base: Date(date(2000, 2, 29)) }
+	blurred = { ..initial_date_local, focused: Bool.True, draft: Dirty("2028-02-29"), draft_base: NoDate }
 	date_key_selection(reading(typed, NoDate), key("Enter")) == Date(date(2000, 2, 29))
 		and committed_state.draft == Clean
 		and committed_state.error == Valid
@@ -2948,6 +2976,8 @@ expect {
 		and date_key_selection(reading(bad, Date(date(2000, 2, 29))), key("Enter")) == Date(date(2000, 2, 29))
 		and bad_state.error == Invalid(InvalidCalendarDate)
 		and bad_state.draft == Dirty("1900-02-29")
+		and active_date_draft(bad_state, NoDate) == Clean
+		and active_date_error(bad_state, NoDate) == Valid
 		and reverted.error == Valid
 		and reverted.draft == Clean
 		and date_key_selection(reading(cleared, Date(date(2000, 2, 29))), key("Enter")) == NoDate
@@ -3004,8 +3034,8 @@ expect {
 	key = |k| Ok(Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} })
 	reading = |state, value| { state, value, enabled: Bool.True }
 	clock = { increment: 15, use_24_hour: Bool.False }
-	typed = { ..initial_time_local, draft: Dirty("23:15") }
-	bad = { ..initial_time_local, draft: Dirty("24:01") }
+	typed = { ..initial_time_local, draft: Dirty("23:15"), draft_base: NoTime }
+	bad = { ..initial_time_local, draft: Dirty("24:01"), draft_base: Time(time(23, 15)) }
 	bad_state = time_key_state(bad, reading(bad, Time(time(23, 15))), key("Enter"), 1)
 	opened = toggle_time_state(initial_time_local, reading(initial_time_local, Time(time(9, 20))), 15)
 	stepped = column_key_state(opened, MinuteColumn, key("ArrowDown"), clock)
@@ -3015,6 +3045,8 @@ expect {
 		and (time_key_state(typed, reading(typed, NoTime), key("Enter"), 1)).draft == Clean
 		and time_key_selection(reading(bad, Time(time(23, 15))), key("Enter"), 1) == Time(time(23, 15))
 		and bad_state.error == Invalid(HourOutOfRange)
+		and active_time_draft(bad_state, NoTime) == Clean
+		and active_time_error(bad_state, NoTime) == Valid
 		and (time_key_state(bad_state, reading(bad_state, Time(time(23, 15))), key("Escape"), 1)).error == Valid
 		and time_focus_selection(reading(typed, NoTime), Bool.False, 1) == Time(time(23, 15))
 		and opened.open

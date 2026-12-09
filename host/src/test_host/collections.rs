@@ -117,9 +117,8 @@ fn mount(build: impl FnOnce(&mut Commands, &mut Ids)) -> TestHost {
     let mut ids = Ids(100);
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(STACK, CONTENT, 0, "ui-vstack")
-            .element(SLIDER, STACK, 0, "ui-date-picker")
-            .attr(SLIDER, "label", Some("Hue"))
-            .attr(SLIDER, "value", Some("2026-01-10"));
+            .element(SLIDER, STACK, 0, "ui-menu-button")
+            .attr(SLIDER, "title", Some("Hue A"));
         build(c, &mut ids);
     });
     host.resync();
@@ -171,7 +170,7 @@ fn unrelated_change_does_no_collection_work() {
         tree(c, ids, 200);
     });
     let work = host.apply(|c| {
-        c.attr(SLIDER, "value", Some("2026-01-11"));
+        c.attr(SLIDER, "title", Some("Hue B"));
     });
     work.at_most(&none(&COLLECTION_WORK));
     // Layout still asks the list for its row and header height
@@ -194,7 +193,7 @@ fn unrelated_change_scans_no_collection() {
         report(c, ids, "ui-list-view", 1000, 3);
     });
     host.apply(|c| {
-        c.attr(SLIDER, "value", Some("2026-01-11"));
+        c.attr(SLIDER, "title", Some("Hue B"));
     })
     .at_most(&[(Op::CollectionScan, 0)]);
 }

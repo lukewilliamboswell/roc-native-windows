@@ -23,11 +23,10 @@ impl Surface {
         {
             return true;
         }
-        composing(focus)
-            || self.grid_key(focus).is_some_and(|key| {
-                self.grid(key)
-                    .is_some_and(|(_, grid)| grid.editing(focus) && grid.composition())
-            })
+        self.grid_key(focus).is_some_and(|key| {
+            self.grid(key)
+                .is_some_and(|(_, grid)| grid.editing(focus) && grid.composition())
+        })
     }
 
     pub(crate) fn default_button_target(
@@ -113,18 +112,6 @@ impl Surface {
         // SAFETY: The target is a mounted control owned by this thread.
         (unsafe { IsWindowEnabled(default.handle) } != 0)
             .then_some(DefaultButtonTarget::Native(default.handle))
-    }
-
-    pub(crate) fn settle_edit(&mut self, handle: HWND) {
-        let Some(view) = self.key(handle).and_then(|key| self.views.get_mut(&key)) else {
-            return;
-        };
-        if composing(handle) {
-            return;
-        }
-        if let Some(editor) = &mut view.civil_edit {
-            editor.settle(handle);
-        }
     }
 
     pub(crate) fn input_eligible(&self, handle: HWND) -> bool {
@@ -367,45 +354,6 @@ pub(super) fn sort_by_preorder(tree: &Tree, targets: &mut [Key]) {
     });
 }
 
-thread_local! {
-    static COMPOSING: RefCell<BTreeSet<usize>> = const { RefCell::new(BTreeSet::new()) };
-}
-
-pub(crate) fn composing(hwnd: HWND) -> bool {
-    COMPOSING.with(|active| active.borrow().contains(&(hwnd as usize)))
-}
-
 pub(crate) fn canonical_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-pub(super) unsafe extern "system" fn edit_subclass(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    id: usize,
-    multiline: usize,
-) -> LRESULT {
-    match message {
-        WM_IME_STARTCOMPOSITION => COMPOSING.with(|active| {
-            active.borrow_mut().insert(hwnd as usize);
-        }),
-        WM_IME_ENDCOMPOSITION | WM_NCDESTROY => COMPOSING.with(|active| {
-            active.borrow_mut().remove(&(hwnd as usize));
-        }),
-        _ => {}
-    }
-    // SAFETY: This is the installed same-thread subclass and arguments are unmodified.
-    unsafe {
-        if message == WM_NCDESTROY {
-            RemoveWindowSubclass(hwnd, Some(edit_subclass), id);
-        }
-        let result = DefSubclassProc(hwnd, message, wparam, lparam);
-        let _ = multiline;
-        if matches!(message, WM_KILLFOCUS | WM_IME_ENDCOMPOSITION) {
-            PostMessageW(GetParent(hwnd), APPLY_PENDING_EDIT, 0, hwnd as LPARAM);
-        }
-        result
-    }
 }

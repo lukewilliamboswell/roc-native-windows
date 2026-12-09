@@ -3,8 +3,6 @@ use crate::buffer_bridge::{
     Bridge as BufferBridge, Command as BufferCommand, Outcome as BufferOutcome,
     Update as BufferUpdate,
 };
-use crate::civil::calendar::native::{Action as CalendarAction, Calendar};
-use crate::civil::edit::Commit as CivilCommit;
 use crate::controls::grid::Intent as GridIntent;
 use crate::controls::menu::{self, PendingMenu, PopupMenu};
 use crate::controls::tree_view::TreeIntent;
@@ -14,16 +12,15 @@ use crate::modal;
 use crate::raster_bridge::{Attachment, Bridge as RasterBridge, Update as RasterUpdate};
 use crate::surfaces::{OwnedWindow, SpecSurface, SurfaceRegistry};
 use crate::taskbar::native::Taskbar;
-use crate::view::composing;
 use crate::win32::resources::{APP_NAME, ExecutionMode, embedded_app_data, execution_mode};
 use crate::win32::{
-    APPLY_PENDING_EDIT, SCENE_A11Y_ACTION, SPLIT_PANE_CHANGED, TURN_COMPLETE, WAKE_PUMP,
-    clear_pump_window, last_error, set_pump_window, wide,
+    SCENE_A11Y_ACTION, SPLIT_PANE_CHANGED, TURN_COMPLETE, WAKE_PUMP, clear_pump_window, last_error,
+    set_pump_window, wide,
 };
 use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, SYSTEM_FACTS_EVENT, Tree, enabled_flag};
 use crate::{Event, Result};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -39,9 +36,9 @@ use windows_sys::Win32::UI::Controls::{
     TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW, WM_MOUSEHOVER, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetActiveWindow, GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_F2, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -93,7 +90,6 @@ thread_local! {
 struct App {
     executor: TurnExecutor,
     tree: Tree,
-    calendars: BTreeMap<Key, Calendar>,
     surface: SurfaceRegistry,
     pump: OwnedWindow,
     close_requests: VecDeque<(Key, usize)>,
@@ -119,7 +115,6 @@ struct App {
     batch: BatchState,
     dirty: DirtyGuard,
     pending_post_turns: Vec<PostTurn>,
-    pending_edits: Vec<(Key, usize)>,
     report_selection: BTreeSet<Key>,
     report_actions: VecDeque<(Key, &'static str, String)>,
     grid_intents: VecDeque<GridIntent>,
@@ -158,7 +153,6 @@ impl App {
         let mut app = Self {
             executor: TurnExecutor::default(),
             tree: Tree::new(),
-            calendars: BTreeMap::new(),
             surface: SurfaceRegistry::new(window, title, driven, display_settings.read()),
             pump,
             close_requests: VecDeque::new(),
@@ -183,7 +177,6 @@ impl App {
             batch: BatchState::default(),
             dirty: DirtyGuard::default(),
             pending_post_turns: Vec::new(),
-            pending_edits: Vec::new(),
             report_selection: BTreeSet::new(),
             report_actions: VecDeque::new(),
             grid_intents: VecDeque::new(),
@@ -485,48 +478,12 @@ impl App {
                         report.restore(hwnd)?;
                     }
                 }
-                PostTurn::RestoreCivil { key, handle } => {
-                    let handle = handle as HWND;
-                    if !self.dirty.is_dirty(key)
-                        && self.select_key(key)
-                        && let Some(surface) = self.surface.current_mut()
-                        && surface.spec_handle(key) == Some(handle)
-                    {
-                        // The Roc handler may decline the proposed typed value.
-                        surface.civil_cancel(handle);
-                        surface.relayout_node(&self.tree, key)?;
-                        surface.reveal_focus(&self.tree, true)?;
-                    }
-                }
             }
         }
         Ok(())
     }
 
     fn finish_idle_housekeeping(&mut self) -> Result<()> {
-        if self.pump_state != PumpState::Idle || self.exited() {
-            return Ok(());
-        }
-        let edits = std::mem::take(&mut self.pending_edits);
-        for (surface_id, raw_handle) in edits {
-            if self.pump_state != PumpState::Idle || self.exited() {
-                self.pending_edits.push((surface_id, raw_handle));
-                continue;
-            }
-            let handle = raw_handle as HWND;
-            let blocked = self.window_blocked(surface_id);
-            if let Some(surface) = self.surface.at_mut(surface_id) {
-                surface.settle_edit(handle);
-            }
-            // SAFETY: Querying this UI thread's focus handle.
-            if !blocked
-                && unsafe { GetFocus() } != handle
-                && !composing(handle)
-                && self.select_surface(surface_id).is_ok()
-            {
-                self.commit_civil(handle)?;
-            }
-        }
         if self.pump_state != PumpState::Idle || self.exited() {
             return Ok(());
         }
@@ -569,9 +526,6 @@ impl App {
         if self.display_settings.changed() {
             let settings = self.display_settings.read();
             self.surface.display_preferences(&self.tree, settings)?;
-            for calendar in self.calendars.values_mut() {
-                calendar.settings_changed(settings)?;
-            }
             self.queue_system_facts();
         }
         self.surface.poll();
@@ -648,7 +602,6 @@ impl App {
             || !self.private.is_empty()
             || !self.held_input.is_empty()
             || !self.close_requests.is_empty()
-            || !self.pending_edits.is_empty()
             || !self.effects.idle()
             || !self.rasters.ready()
             || !self.buffers.ready()
@@ -852,7 +805,7 @@ impl App {
         self.flush_with_focus(references, turn_start_focus)
     }
 
-    /// Bring native windows, calendars, input and rasters up to date with
+    /// Bring native windows, input and rasters up to date with
     /// the tree, then run the references the last turn asked for.
     fn flush(&mut self, references: Vec<(u8, u32)>) -> Result<()> {
         let focus = self.dirty.focus_counter();
@@ -872,7 +825,6 @@ impl App {
             .then(|| self.probes.begin(self.surface.all().len()));
         self.unsynced = false;
         crate::work::count(crate::work::Op::SurfaceSync);
-        self.reconcile_calendars()?;
         // Rasters read only the tree, so their inputs, including the
         // attachments of every turn since the last flush, land before the
         // one native sync instead of forcing a second one after it.
@@ -992,7 +944,7 @@ impl App {
     }
 
     fn window_blocked(&self, id: Key) -> bool {
-        self.surface.blocked(id) || self.calendars.contains_key(&id)
+        self.surface.blocked(id)
     }
 
     fn select_key(&mut self, key: Key) -> bool {
@@ -1050,9 +1002,6 @@ impl App {
                     }
                 }
                 Some(None) => {
-                    for (_, calendar) in std::mem::take(&mut self.calendars) {
-                        calendar.close(false);
-                    }
                     self.surface.shutdown();
                     self.finish_exit();
                 }
@@ -1125,7 +1074,6 @@ impl App {
             self.private.clear();
             self.delivered_system_facts.clear();
             self.pending_post_turns.clear();
-            self.pending_edits.clear();
             self.dirty.clear();
             self.batch.close();
             self.unsynced = false;
@@ -1215,9 +1163,6 @@ impl App {
         let Some(surface) = self.surface.at(selected) else {
             return Ok(());
         };
-        if u32::from(notification) == BN_CLICKED && surface.calendar_origin(control).is_some() {
-            return self.open_calendar(control);
-        }
         if u32::from(notification) == EN_KILLFOCUS
             && let Some(key) = surface.grid_key(control)
             && surface
@@ -1234,13 +1179,7 @@ impl App {
         let view_kind = surface.kind(key);
         use crate::view::Control;
         let code = u32::from(notification);
-        let focus_notif = match view_kind {
-            Control::DatePicker | Control::TimePicker => {
-                matches!(code, EN_SETFOCUS | EN_KILLFOCUS)
-            }
-            kind if kind.is_button_class() => matches!(code, BN_SETFOCUS | BN_KILLFOCUS),
-            _ => false,
-        };
+        let focus_notif = view_kind.is_button_class() && matches!(code, BN_SETFOCUS | BN_KILLFOCUS);
         if focus_notif {
             self.dirty.bump_focus();
         }
@@ -1387,181 +1326,6 @@ impl App {
             items,
         });
         true
-    }
-
-    fn reconcile_calendars(&mut self) -> Result<()> {
-        if self.calendars.is_empty() {
-            return Ok(());
-        }
-        let retiring = self.surface.retiring_calendars(
-            &self.tree,
-            self.calendars
-                .iter()
-                .map(|(&owner, calendar)| (owner, calendar.origin.field)),
-        )?;
-        for owner in retiring {
-            self.calendars.remove(&owner).unwrap().close(true);
-        }
-        Ok(())
-    }
-
-    fn open_calendar(&mut self, button: HWND) -> Result<()> {
-        let Some((origin, _, _)) = self
-            .surface
-            .current()
-            .and_then(|s| s.calendar_origin(button))
-        else {
-            return Ok(());
-        };
-        let surface = self.surface.selected();
-        if self.window_blocked(surface) {
-            return Ok(());
-        }
-        if !composing(origin.edit) {
-            self.commit_civil(origin.edit)?;
-        }
-        if !self.select_key(origin.field) || self.surface.selected() != surface {
-            return Ok(());
-        }
-        let Some((current, label, date)) = self
-            .surface
-            .at(surface)
-            .and_then(|s| s.calendar_origin(button))
-        else {
-            return Ok(());
-        };
-        if current.edit != origin.edit || current.field != origin.field {
-            return Ok(());
-        }
-        let title = if label.is_empty() {
-            "Choose date".into()
-        } else {
-            format!("Choose date for {label}")
-        };
-        // SAFETY: Focus the live opener only when its window is active.
-        unsafe {
-            if GetActiveWindow() == origin.owner {
-                SetFocus(button);
-            }
-        }
-        let calendar = Calendar::open(
-            origin,
-            &title,
-            date,
-            self.display_settings.read(),
-            Some(window_proc),
-        )?;
-        self.calendars.insert(surface, calendar);
-        self.reconcile_input();
-        self.surface.refresh_automation_interaction();
-        Ok(())
-    }
-
-    fn calendar_owner(&self, handle: HWND) -> Option<Key> {
-        // SAFETY: A native message's HWND belongs to the current UI thread.
-        let dialog = unsafe { GetAncestor(handle, GA_ROOT) };
-        self.calendars
-            .iter()
-            .find_map(|(&owner, calendar)| (calendar.handle() == dialog).then_some(owner))
-    }
-
-    fn calendar_action(&mut self, owner: Key, action: CalendarAction) -> Result<bool> {
-        let value = match action {
-            CalendarAction::Ignore => return Ok(false),
-            CalendarAction::Handled => return Ok(true),
-            CalendarAction::Close => None,
-            CalendarAction::Choose(value) => Some(value),
-        };
-        let calendar = self.calendars.remove(&owner).unwrap();
-        let origin = calendar.origin;
-        calendar.close(true);
-        self.surface.refresh_automation_interaction();
-        if let Some(value) = value
-            && self.select_key(origin.field)
-            && self.surface.selected() == owner
-            && self
-                .surface
-                .at_mut(owner)
-                .is_some_and(|s| s.propose_calendar_date(origin, value))
-        {
-            self.commit_civil(origin.edit)?;
-        }
-        Ok(true)
-    }
-
-    fn commit_civil(&mut self, handle: HWND) -> Result<bool> {
-        let Some((key, commit)) = self
-            .surface
-            .current_mut()
-            .and_then(|s| s.civil_commit(handle))
-        else {
-            return Ok(false);
-        };
-        match commit {
-            CivilCommit::Clean => return Ok(false),
-            CivilCommit::Edited => {
-                if self.select_key(key)
-                    && let Some(surface) = self.surface.current_mut()
-                    && surface.spec_handle(key) == Some(handle)
-                {
-                    surface.relayout_node(&self.tree, key)?;
-                    surface.reveal_focus(&self.tree, true)?;
-                }
-            }
-            CivilCommit::Changed(value) => {
-                let mut dirty_mark = None;
-                if self.pump_state != PumpState::Idle {
-                    dirty_mark = Some((key, self.dirty.mark_dirty(key)));
-                }
-                if let Some((node, listener)) = self.tree.event(key, "change") {
-                    let payload = match listener.kind {
-                        1 => value.to_string().into_bytes(),
-                        5 => vec![u8::from(value.to_string() == "true")],
-                        10 => vec![modifiers(), 0],
-                        kind => return Err(format!("unsupported change listener kind {kind}")),
-                    };
-                    self.enqueue_and_step(QueuedEvent::with_post(
-                        Event::Turn {
-                            node,
-                            handler: listener.handler,
-                            payload,
-                        },
-                        dirty_mark,
-                        PostTurn::RestoreCivil {
-                            key,
-                            handle: handle as usize,
-                        },
-                    ))?;
-                } else if let Some((key, seq)) = dirty_mark {
-                    self.dirty.defer_clear_after_inflight(key, seq);
-                } else if self.select_key(key)
-                    && let Some(surface) = self.surface.current_mut()
-                    && surface.spec_handle(key) == Some(handle)
-                {
-                    surface.civil_cancel(handle);
-                    surface.relayout_node(&self.tree, key)?;
-                    surface.reveal_focus(&self.tree, true)?;
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    fn cancel_civil(&mut self, handle: HWND) -> Result<bool> {
-        let Some(surface) = self.surface.current_mut() else {
-            return Ok(false);
-        };
-        let key = surface.key(handle);
-        let changed = surface.civil_cancel(handle);
-        if changed {
-            if let Some(key) = key {
-                surface.relayout_node(&self.tree, key)?;
-            } else {
-                surface.arrange(&self.tree)?;
-            }
-            surface.reveal_focus(&self.tree, true)?;
-        }
-        Ok(changed)
     }
 
     fn tree_event(&mut self, key: crate::wire::Key, intent: TreeIntent) -> Result<()> {
@@ -2660,10 +2424,10 @@ fn reload_requested(message: &MSG) -> bool {
         && message.lParam & (1 << 30) == 0
         && modifiers() == 2
         && APP.with(|state| {
-            state.borrow().as_ref().is_some_and(|app| {
-                app.surface.for_handle(message.hwnd).is_some()
-                    || app.calendar_owner(message.hwnd).is_some()
-            })
+            state
+                .borrow()
+                .as_ref()
+                .is_some_and(|app| app.surface.for_handle(message.hwnd).is_some())
         })
 }
 
@@ -2677,18 +2441,6 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
         let Some(app) = state.as_mut() else {
             return Ok(unrelated);
         };
-        if let Some(owner) = app.calendar_owner(message.hwnd) {
-            let calendar = app.calendars.get_mut(&owner).unwrap();
-            let dialog = calendar.handle();
-            let handled = if message.message == WM_KEYDOWN && modifiers() == 0 {
-                let action =
-                    calendar.key(message.wParam as u16, message.lParam & (1 << 30) != 0)?;
-                app.calendar_action(owner, action)?
-            } else {
-                false
-            };
-            return Ok((dialog, false, handled));
-        }
         let Some(id) = app.surface.for_handle(message.hwnd) else {
             return Ok(unrelated);
         };
@@ -2768,44 +2520,8 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 return Ok((owner, false, true));
             }
         }
-        if key == VK_RETURN
-            && plain
-            && app
-                .surface
-                .at(id)
-                .and_then(|s| s.calendar_origin(focus))
-                .is_some()
-        {
-            if message.lParam & (1 << 30) == 0 {
-                app.open_calendar(focus)?;
-            }
-            return Ok((owner, false, true));
-        }
         if app.grid_keyboard(message.hwnd, key)? {
             return Ok((owner, false, true));
-        }
-        // Commit before the dialog manager chooses the next Tab stop. A date
-        // handler can enable a following field or move focus explicitly.
-        if key == VK_TAB
-            && modifiers <= 1
-            && !app
-                .surface
-                .at(id)
-                .is_some_and(|s| s.editor_composing(focus))
-            && app.commit_civil(focus)?
-            && unsafe { GetFocus() } != focus
-        {
-            return Ok((owner, false, true));
-        }
-        if plain && matches!(key, VK_RETURN | VK_ESCAPE) {
-            let handled = if key == VK_RETURN {
-                app.commit_civil(focus)?
-            } else {
-                app.cancel_civil(focus)?
-            };
-            if handled {
-                return Ok((owner, false, true));
-            }
         }
         if key == VK_ESCAPE && app.surface.is_dialog(id) && plain {
             if modal::takes_escape(focus, message) {
@@ -3125,7 +2841,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_SYSCOLORCHANGE
             | WM_SETTINGCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED
-            | APPLY_PENDING_EDIT
             | APPLY_TREE_INTENT
             | SPLIT_PANE_CHANGED
             | WM_ACTIVATE
@@ -3166,22 +2881,6 @@ pub(crate) unsafe extern "system" fn window_proc(
                             _ => return Ok(false),
                         }
                         return Ok(true);
-                    }
-                    if let Some(owner) = app.calendar_owner(hwnd) {
-                        let settings = app.display_settings.read();
-                        let calendar = app.calendars.get_mut(&owner).unwrap();
-                        let action = match message {
-                            WM_CLOSE => CalendarAction::Close,
-                            WM_COMMAND if (wparam >> 16) as u32 == BN_CLICKED => {
-                                calendar.command(lparam as HWND, wparam as u16)?
-                            }
-                            WM_DPICHANGED | WM_SETTINGCHANGE => {
-                                calendar.settings_changed(settings)?;
-                                CalendarAction::Ignore
-                            }
-                            _ => CalendarAction::Ignore,
-                        };
-                        return app.calendar_action(owner, action);
                     }
                     if theme_change {
                         if message == WM_SETTINGCHANGE {
@@ -3243,19 +2942,6 @@ pub(crate) unsafe extern "system" fn window_proc(
                             };
                             if !app.open_context_menu(id, target, screen_pt) {
                                 return Ok(false);
-                            }
-                        }
-                        APPLY_PENDING_EDIT => {
-                            let handle = lparam as HWND;
-                            if app.pump_state != PumpState::Idle {
-                                app.pending_edits.push((id, handle as usize));
-                            } else {
-                                if let Some(surface) = app.surface.at_mut(id) {
-                                    surface.settle_edit(handle);
-                                }
-                                if !blocked && GetFocus() != handle && !composing(handle) {
-                                    app.commit_civil(handle)?;
-                                }
                             }
                         }
                         WM_NOTIFY if lparam != 0 && !app.driven => {
@@ -3687,7 +3373,6 @@ mod turn_tests {
         let ids = [
             ("REPORT_EVENTS", REPORT_EVENTS),
             ("GRID_EVENTS", GRID_EVENTS),
-            ("APPLY_PENDING_EDIT", crate::win32::APPLY_PENDING_EDIT),
             ("APPLY_TREE_INTENT", APPLY_TREE_INTENT),
             ("CLOSE_EVENTS", CLOSE_EVENTS),
             ("WAKE_PUMP", crate::win32::WAKE_PUMP),
@@ -3736,7 +3421,6 @@ mod turn_tests {
         let mut app = App {
             executor: TurnExecutor::default(),
             tree: Tree::new(),
-            calendars: BTreeMap::new(),
             surface: SurfaceRegistry::new(
                 window,
                 "turns".into(),
@@ -3769,7 +3453,6 @@ mod turn_tests {
             batch: BatchState::default(),
             dirty: DirtyGuard::default(),
             pending_post_turns: Vec::new(),
-            pending_edits: Vec::new(),
             report_selection: BTreeSet::new(),
             report_actions: VecDeque::new(),
             grid_intents: VecDeque::new(),
@@ -4968,7 +4651,6 @@ mod turn_tests {
         let mut app = App {
             executor: TurnExecutor::default(),
             tree: Tree::new(),
-            calendars: BTreeMap::new(),
             surface: SurfaceRegistry::new(
                 window,
                 "managed".into(),
@@ -5001,7 +4683,6 @@ mod turn_tests {
             batch: BatchState::default(),
             dirty: DirtyGuard::default(),
             pending_post_turns: Vec::new(),
-            pending_edits: Vec::new(),
             report_selection: BTreeSet::new(),
             report_actions: VecDeque::new(),
             grid_intents: VecDeque::new(),
@@ -5084,61 +4765,6 @@ mod turn_tests {
         assert_eq!(app.surface.selected(), w1);
         assert!(!app.surface.blocked(w1));
         assert_ne!(unsafe { IsWindowEnabled(w1_hwnd) }, 0);
-    }
-
-    #[test]
-    fn queued_close_request_is_skipped_while_calendar_is_open() {
-        use crate::wire_builder::Commands;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-
-        let (mut app, _send) = scripted_app();
-        let mut cmds = Commands::new();
-        cmds.element(500, 3, 0, "ui-date-picker")
-            .attr(500, "value", Some("2026-04-05"))
-            .listen(500, 50, "change");
-        let mut batch = vec![0];
-        batch.extend_from_slice(cmds.bytes());
-        app.apply(&batch).unwrap();
-
-        let root = crate::wire::ROOT;
-        let root_hwnd = app.surface.handle(root).unwrap();
-        let surface = app.surface.at(root).unwrap();
-        let mut button = null_mut();
-        // SAFETY: Enumerates child HWNDs owned by this thread's test window.
-        let mut child = unsafe { GetWindow(root_hwnd, GW_CHILD) };
-        while !child.is_null() {
-            if surface.calendar_origin(child).is_some() {
-                button = child;
-                break;
-            }
-            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
-        }
-        assert!(!button.is_null(), "expected date-picker calendar button");
-
-        // Queue a pending WM_CLOSE before the calendar opens on the same window.
-        app.close_requests.push_back((root, root_hwnd as usize));
-        app.open_calendar(button).unwrap();
-        assert!(app.calendars.contains_key(&root));
-        assert_eq!(unsafe { IsWindowEnabled(root_hwnd) }, 0);
-
-        // Draining close_requests or requesting close while calendar is open must not
-        // shut down the window or orphan the calendar.
-        app.drain_closes().unwrap();
-        app.request_close(root).unwrap();
-        assert!(!app.exited());
-        assert!(app.calendars.contains_key(&root));
-        assert!(app.close_requests.is_empty());
-
-        // Dismissing the calendar re-enables the owner so a subsequent close exits cleanly.
-        assert!(app.calendar_action(root, CalendarAction::Close).unwrap());
-        assert!(app.calendars.is_empty());
-        assert_ne!(unsafe { IsWindowEnabled(root_hwnd) }, 0);
-
-        app.request_close(root).unwrap();
-        assert!(app.exited());
-        assert!(app.quit_posted);
-        assert!(app.calendars.is_empty());
-        assert!(app.close_requests.is_empty());
     }
 
     struct AppGuard(HWND);
@@ -5366,7 +4992,7 @@ mod turn_tests {
     }
 
     #[test]
-    fn capture_cancels_on_disable_calendar_deactivation_and_blocked_capturechanged() {
+    fn capture_cancels_on_disable_deactivation_and_blocked_capturechanged() {
         use crate::surface_input::{CAPTURE, PACED, Phase};
         use crate::wire_builder::Commands;
         use std::rc::Rc;
@@ -5397,10 +5023,7 @@ mod turn_tests {
             .listen_with(400, 10, "pointerdown", 3, CAPTURE)
             .listen_with(400, 11, "pointermove", 3, PACED)
             .listen_with(400, 12, "pointerup", 3, 0)
-            .listen_with(400, 13, "pointercancel", 3, 0)
-            .element(401, 3, 0, "ui-date-picker")
-            .attr(401, "value", Some("2026-04-05"))
-            .listen(401, 20, "change");
+            .listen_with(400, 13, "pointercancel", 3, 0);
         apply_cmds(&mut app, mount);
 
         let root = crate::wire::ROOT;
@@ -5430,46 +5053,12 @@ mod turn_tests {
         assert_eq!(handlers, vec![13]);
         delivered.borrow_mut().clear();
 
-        // Re-enable panel for calendar and deactivation checks.
+        // Re-enable panel for deactivation check.
         let mut enable = Commands::new();
         enable.attr(400, "enabled", Some("true"));
         apply_cmds(&mut app, enable);
 
-        // 2. Opening a Calendar popup mid-drag cancels capture and delivers Cancel.
-        let mut button = null_mut();
-        // SAFETY: Enumerates child HWNDs owned by this thread's test window.
-        let mut child = unsafe { GetWindow(root_hwnd, GW_CHILD) };
-        while !child.is_null() {
-            if app
-                .surface
-                .at(root)
-                .unwrap()
-                .calendar_origin(child)
-                .is_some()
-            {
-                button = child;
-                break;
-            }
-            child = unsafe { GetWindow(child, GW_HWNDNEXT) };
-        }
-        assert!(!button.is_null());
-
-        app.spec_pointer(pad_key, Phase::Down, Some((2000, 3000)))
-            .unwrap();
-        app.drain_input().unwrap();
-        assert!(app.has_captured_drag());
-        delivered.borrow_mut().clear();
-
-        app.open_calendar(button).unwrap();
-        assert!(!app.has_captured_drag());
-        app.drain_input().unwrap();
-        let handlers: Vec<u32> = delivered.borrow().iter().map(|(h, _)| *h).collect();
-        assert_eq!(handlers, vec![13]);
-        delivered.borrow_mut().clear();
-
-        assert!(app.calendar_action(root, CalendarAction::Close).unwrap());
-
-        // 3. WM_ACTIVATE(WA_INACTIVE) cancels active drag on that surface, and
+        // 2. WM_ACTIVATE(WA_INACTIVE) cancels active drag on that surface, and
         //    WM_CAPTURECHANGED arriving while blocked still cancels idempotently.
         app.spec_pointer(pad_key, Phase::Down, Some((3000, 4000)))
             .unwrap();
@@ -5551,103 +5140,6 @@ mod turn_tests {
         assert_eq!(
             events[1].1[10], 0,
             "Up stripped stale zone-b coordinates instead of dropping release"
-        );
-    }
-
-    #[test]
-    fn ime_composition_defers_sync_restore_and_apply_value_across_edit_controls() {
-        use crate::win32::{set_text, window_text};
-        use crate::wire_builder::Commands;
-
-        let (mut app, _send) = scripted_app();
-        let apply_cmds = |app: &mut App, cmds: Commands| {
-            let mut batch = vec![0];
-            batch.extend_from_slice(cmds.bytes());
-            app.apply(&batch).unwrap();
-        };
-
-        let mut mount = Commands::new();
-        mount
-            .element(420, 3, 0, "ui-time-picker")
-            .attr(420, "value", Some("09:30"))
-            .element(422, 3, 0, "ui-date-picker")
-            .attr(422, "value", Some("2026-04-05"));
-        apply_cmds(&mut app, mount);
-
-        let root = crate::wire::ROOT;
-        let root_hwnd = app.surface.handle(root).unwrap();
-        let time_key = app.tree.key(420).unwrap();
-        let date_key = app.tree.key(422).unwrap();
-        let time_hwnd = app.surface.at(root).unwrap().spec_handle(time_key).unwrap();
-        let date_hwnd = app.surface.at(root).unwrap().spec_handle(date_key).unwrap();
-
-        let take_apply_pending = |expected: HWND| -> bool {
-            let mut msg = MSG::default();
-            let mut saw = false;
-            // SAFETY: Reads posted APPLY_PENDING_EDIT messages on this test thread.
-            unsafe {
-                while PeekMessageW(
-                    &mut msg,
-                    root_hwnd,
-                    APPLY_PENDING_EDIT,
-                    APPLY_PENDING_EDIT,
-                    PM_REMOVE,
-                ) != 0
-                {
-                    if msg.lParam as HWND == expected {
-                        saw = true;
-                    }
-                }
-            }
-            saw
-        };
-
-        // 1. CivilEdit (TimePicker): controlled value sync and restore_controlled_value
-        //    must not clobber active IME composition, and must settle on WM_IME_ENDCOMPOSITION.
-        // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
-        unsafe { SendMessageW(time_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
-        assert!(composing(time_hwnd));
-        set_text(time_hwnd, "composing-time");
-
-        let mut update_time = Commands::new();
-        update_time.attr(420, "value", Some("14:45"));
-        apply_cmds(&mut app, update_time);
-        assert_eq!(window_text(time_hwnd), "composing-time");
-
-        // SAFETY: Ending IME composition on this thread's live child HWND.
-        unsafe { SendMessageW(time_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
-        assert!(!composing(time_hwnd));
-        assert!(
-            take_apply_pending(time_hwnd),
-            "CivilEdit (TimePicker) must post APPLY_PENDING_EDIT when IME composition ends"
-        );
-        app.surface.at_mut(root).unwrap().settle_edit(time_hwnd);
-        assert_ne!(window_text(time_hwnd), "composing-time");
-        assert!(
-            window_text(time_hwnd).contains("45"),
-            "CivilEdit (TimePicker) should reconcile to the deferred controlled time after IME ends"
-        );
-
-        // 2. CivilEdit (DatePicker): controlled value sync defers during IME composition.
-        // SAFETY: Sending IME composition lifecycle messages to this thread's live child HWND.
-        unsafe { SendMessageW(date_hwnd, WM_IME_STARTCOMPOSITION, 0, 0) };
-        assert!(composing(date_hwnd));
-        set_text(date_hwnd, "2026-04-xx");
-
-        let mut update_date = Commands::new();
-        update_date.attr(422, "value", Some("2026-05-01"));
-        apply_cmds(&mut app, update_date);
-        assert_eq!(window_text(date_hwnd), "2026-04-xx");
-
-        // SAFETY: Ending IME composition on this thread's live child HWND.
-        unsafe { SendMessageW(date_hwnd, WM_IME_ENDCOMPOSITION, 0, 0) };
-        assert!(!composing(date_hwnd));
-        assert!(take_apply_pending(date_hwnd));
-        app.surface.at_mut(root).unwrap().settle_edit(date_hwnd);
-        assert_ne!(window_text(date_hwnd), "2026-04-xx");
-        assert!(
-            window_text(date_hwnd).contains("2026"),
-            "CivilEdit should reconcile to the deferred controlled date after IME ends"
         );
     }
 
@@ -6215,7 +5707,6 @@ mod turn_tests {
 
     #[test]
     fn native_dirty_guard_skips_stale_writes_and_focus_counter_skips_stale_focus() {
-        use crate::win32::set_text;
         use crate::wire_builder::{Commands, HoleSpec, HoleValue, TemplateNode, TemplateSpec};
 
         let (gate_tx, gate_rx) = channel::<()>();
@@ -6227,11 +5718,11 @@ mod turn_tests {
             } = event
             {
                 match handler {
-                    // Turn 1 (stale relative to user's in-flight edit & focus change):
-                    // tries to write stale date "2026-01-01" to date picker 440 AND move focus to 441.
+                    // Turn 1 (stale relative to user's in-flight selection & focus change):
+                    // tries to write stale selected "a" to tree 440 AND move focus to 441.
                     1 => {
-                        cmds.attr(440, "value", Some("2026-01-01"));
-                        // Opcode 18: focus reference id=99 (bound to date picker 441).
+                        cmds.attr(440, "selected", Some("a"));
+                        // Opcode 18: focus reference id=99 (bound to button 441).
                         let mut out = vec![0];
                         out.extend_from_slice(cmds.bytes());
                         out.push(18);
@@ -6239,10 +5730,10 @@ mod turn_tests {
                         out.extend(99u32.to_le_bytes());
                         return Ok(out);
                     }
-                    // Turn 2 (reporting the user's edit): advances to the confirmed date.
+                    // Turn 2 (reporting the user's tree selection): advances to confirmed "c".
                     20 => {
-                        assert_eq!(std::str::from_utf8(&payload).unwrap(), "2026-05-10");
-                        cmds.attr(440, "value", Some("2026-07-04"));
+                        assert_eq!(std::str::from_utf8(&payload).unwrap(), "b");
+                        cmds.attr(440, "selected", Some("c"));
                     }
                     _ => {}
                 }
@@ -6254,8 +5745,8 @@ mod turn_tests {
 
         let other_template = TemplateSpec {
             root: TemplateNode::Element {
-                tag: "ui-date-picker".into(),
-                attrs: vec![("value".into(), "2026-06-01".into())],
+                tag: "ui-file-button".into(),
+                attrs: Vec::new(),
                 children: Vec::new(),
             },
             holes: vec![(HoleSpec::Ref, Vec::new())],
@@ -6264,9 +5755,25 @@ mod turn_tests {
 
         let mut mount = Commands::new();
         mount
-            .element(440, 3, 0, "ui-date-picker")
-            .attr(440, "value", Some("2026-04-05"))
+            .element(440, 3, 0, "ui-tree-view")
+            .attr(440, "label", Some("Files"))
+            .attr(440, "selected", Some("a"))
             .listen_with(440, 20, "change", 1, 0)
+            .element(442, 440, 0, "ui-tree-node")
+            .attr(442, "key", Some("a"))
+            .attr(442, "label", Some("Alpha"))
+            .attr(442, "parent", Some(""))
+            .attr(442, "expanded", Some("false"))
+            .element(443, 440, 0, "ui-tree-node")
+            .attr(443, "key", Some("b"))
+            .attr(443, "label", Some("Beta"))
+            .attr(443, "parent", Some(""))
+            .attr(443, "expanded", Some("false"))
+            .element(444, 440, 0, "ui-tree-node")
+            .attr(444, "key", Some("c"))
+            .attr(444, "label", Some("Gamma"))
+            .attr(444, "parent", Some(""))
+            .attr(444, "expanded", Some("false"))
             .template(1, &other_template)
             .instantiate(441, 3, 0, 1, &[HoleValue::Ref(99)]);
         let mut batch = vec![0];
@@ -6275,9 +5782,9 @@ mod turn_tests {
 
         let root = crate::wire::ROOT;
         let root_hwnd = app.surface.handle(root).unwrap();
-        let edit_key = app.tree.key(440).unwrap();
+        let tree_key = app.tree.key(440).unwrap();
         let other_key = app.tree.key(441).unwrap();
-        let edit_hwnd = app.surface.at(root).unwrap().spec_handle(edit_key).unwrap();
+        let tree_hwnd = app.surface.at(root).unwrap().spec_handle(tree_key).unwrap();
         let other_hwnd = app
             .surface
             .at(root)
@@ -6286,11 +5793,11 @@ mod turn_tests {
             .unwrap();
         let pump = app.pump.0;
 
-        // Show & focus edit_hwnd so programmatic focus move would be active if unguarded.
+        // Show & focus tree_hwnd so programmatic focus move would be active if unguarded.
         // SAFETY: Test window and child HWNDs live on this thread.
         unsafe {
             ShowWindow(root_hwnd, SW_SHOW);
-            SetFocus(edit_hwnd);
+            SetFocus(tree_hwnd);
         }
 
         let _guard = AppGuard::install(app);
@@ -6306,18 +5813,24 @@ mod turn_tests {
         APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
 
         // While Turn 1 is InFlight:
-        // 1) User commits a typed date on date picker 440, which marks it native-dirty
+        // 1) User selects "b" on tree 440, which marks it native-dirty
         //    and queues its reporting event without starting a second turn.
-        // 2) Sent focus notification bumps focus_counter.
-        set_text(edit_hwnd, "2026-05-10");
+        // 2) Focus notification bumps focus_counter.
         APP.with(|state| {
             let mut state = state.borrow_mut();
             let app = state.as_mut().unwrap();
-            assert!(app.commit_civil(edit_hwnd).unwrap());
-            assert!(app.dirty.is_dirty(edit_key));
+            let intent = app
+                .surface
+                .at(root)
+                .unwrap()
+                .spec_tree_select(tree_key, "b")
+                .unwrap()
+                .unwrap();
+            app.tree_event(tree_key, intent).unwrap();
+            assert!(app.dirty.is_dirty(tree_key));
             assert_eq!(app.pump_state, PumpState::InFlight);
             assert_eq!(app.pending_events.len(), 1);
-            app.command(edit_hwnd, EN_SETFOCUS as u16).unwrap();
+            app.command(other_hwnd, BN_SETFOCUS as u16).unwrap();
         });
 
         // Release Turn 1 and apply it via TURN_COMPLETE.
@@ -6325,7 +5838,7 @@ mod turn_tests {
         wait_turn_complete(pump);
         unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
 
-        // Turn 1's stale write "2026-01-01" MUST be skipped (edit still holds "2026-05-10"),
+        // Turn 1's stale write "a" MUST be skipped (tree still holds "b"),
         // programmatic focus move to other_hwnd MUST be skipped, and Turn 2 is now InFlight!
         assert_ne!(unsafe { GetFocus() }, other_hwnd);
         APP.with(|state| {
@@ -6335,35 +5848,32 @@ mod turn_tests {
                 app.surface
                     .at(root)
                     .unwrap()
-                    .spec_text(&app.tree, edit_key)
+                    .spec_selection(&app.tree, tree_key)
                     .unwrap(),
-                "2026-05-10"
+                "b"
             );
-            assert!(app.dirty.is_dirty(edit_key));
+            assert!(app.dirty.is_dirty(tree_key));
             assert_eq!(app.pump_state, PumpState::InFlight);
         });
 
-        // Release Turn 2 (which saw "2026-05-10" and returns "2026-07-04").
+        // Release Turn 2 (which saw "b" and returns "c").
         gate_tx.send(()).unwrap();
         wait_turn_complete(pump);
         unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
 
-        // Dirty mark is cleared after the reporting turn applies, and "2026-07-04" lands!
+        // Dirty mark is cleared after the reporting turn applies, and "c" lands!
         APP.with(|state| {
             let state = state.borrow();
             let app = state.as_ref().unwrap();
             assert_eq!(app.pump_state, PumpState::Idle);
-            assert!(!app.dirty.is_dirty(edit_key));
-            let actual = app
-                .surface
-                .at(root)
-                .unwrap()
-                .spec_text(&app.tree, edit_key)
-                .unwrap();
-            assert_ne!(actual, "2026-05-10");
-            assert!(
-                actual.contains("2026") && actual.contains('7') && actual.contains('4'),
-                "expected formatted 2026-07-04, got {actual:?}"
+            assert!(!app.dirty.is_dirty(tree_key));
+            assert_eq!(
+                app.surface
+                    .at(root)
+                    .unwrap()
+                    .spec_selection(&app.tree, tree_key)
+                    .unwrap(),
+                "c"
             );
         });
     }
