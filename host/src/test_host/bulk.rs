@@ -298,10 +298,9 @@ fn tab_content(c: &mut Commands, tab: u32) {
         c.element(id, page, 0, "ui-hstack")
             .element(id + 1, id, 0, "ui-text")
             .text(id + 2, id + 1, 0, &format!("Setting {tab}.{row}"))
-            .element(id + 3, id, 0, "ui-menu-button")
-            .attr(id + 3, "title", Some(&format!("Value {row}")))
+            .element(id + 3, id, 0, "ui-folder-button")
+            .text(id + 7, id + 3, 0, &format!("Value {row}"))
             .element(id + 4, id, 0, "ui-folder-button")
-            .text(id + 7, id + 4, 0, "Pick")
             .element(id + 5, id, 0, "ui-file-button")
             .text(id + 6, id + 5, 0, &format!("Apply {row}"));
     }
@@ -439,8 +438,7 @@ fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
                 c.element(id, page, 0, "ui-hstack")
                     .element(id + 1, id, 0, "ui-text")
                     .text(id + 2, id + 1, 0, &format!("Field {row}"))
-                    .element(id + 3, id, 0, "ui-menu-button")
-                    .attr(id + 3, "title", Some(&format!("Input {row}")))
+                    .element(id + 3, id, 0, "ui-folder-button")
                     .element(id + 4, id, 0, "ui-file-button")
                     .text(id + 5, id + 4, 0, &format!("Go {row}"))
                     .element(id + 6, id, 0, "ui-folder-button")

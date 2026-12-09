@@ -1359,10 +1359,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 (m.text_width(caption, font, leaf.caption) + dip(30) + icon).max(dip(80)),
                 single_line,
             ),
-            Natural::MenuButton => (
-                (m.text_width(caption, font, leaf.caption) + dip(46)).max(dip(96)),
-                single_line,
-            ),
             Natural::Scene {
                 width,
                 height,

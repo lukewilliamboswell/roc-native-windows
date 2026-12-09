@@ -484,25 +484,12 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
         } else {
             0
         };
-        let chevron = has_menu_chevron(control);
-        let chevron_w = if chevron { dip(10) } else { 0 };
-        let chevron_gap = if chevron && (icon_width > 0 || text_width > 0) {
-            dip(6)
-        } else {
-            0
-        };
-        let total = icon_width + gap + text_width + chevron_gap + chevron_w;
+        let total = icon_width + gap + text_width;
         let mut left = rect.left + (rect.right - rect.left - total) / 2;
         // A mirrored DC flips the layout; otherwise right to left puts the
-        // icon after the text and the chevron on the leading/left edge.
+        // icon after the text.
         let mirrored = GetLayout(dc) & LAYOUT_RTL != 0;
         let icon_first = !rtl || mirrored;
-        if chevron && !icon_first {
-            let cx = left + chevron_w / 2;
-            let cy = (rect.top + rect.bottom) / 2;
-            draw_chevron(dc, cx, cy, dpi, text, ChevronDirection::Down);
-            left += chevron_w + chevron_gap;
-        }
         if icon_width > 0 {
             let x = if icon_first {
                 left
@@ -537,11 +524,6 @@ unsafe fn paint_button(control: HWND, details: &NMCUSTOMDRAW, colors: Colors, fa
                 ..rect
             };
             crate::native::draw_text(dc, caption.as_ptr(), -1, &mut text_rect, format);
-        }
-        if chevron && icon_first {
-            let cx = left + text_width + chevron_gap + chevron_w / 2;
-            let cy = (rect.top + rect.bottom) / 2;
-            draw_chevron(dc, cx, cy, dpi, text, ChevronDirection::Down);
         }
         RestoreDC(dc, saved);
     }
@@ -971,52 +953,5 @@ unsafe fn paint_drop_target(
                 RestoreDC(dc, saved);
             }
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum ChevronDirection {
-    Down,
-}
-
-/// Draw a crisp vector chevron centered at `(cx, cy)` using stock `DC_PEN` (zero GDI leaks).
-unsafe fn draw_chevron(
-    dc: HDC,
-    cx: i32,
-    cy: i32,
-    dpi: u32,
-    color: COLORREF,
-    direction: ChevronDirection,
-) {
-    let dip = |value| crate::layout::scale(dpi, value).max(1);
-    let half = dip(4);
-    let depth = dip(2).max(2);
-    // SAFETY: `DC_PEN` is a stock object requiring no creation or deletion.
-    unsafe {
-        let prev_pen = SelectObject(dc, GetStockObject(DC_PEN));
-        let prev_color = SetDCPenColor(dc, color);
-        match direction {
-            ChevronDirection::Down => {
-                for dy in 0..=1 {
-                    let pts = [
-                        POINT {
-                            x: cx - half,
-                            y: cy - depth / 2 + dy,
-                        },
-                        POINT {
-                            x: cx,
-                            y: cy + depth / 2 + dy + 1,
-                        },
-                        POINT {
-                            x: cx + half + 1,
-                            y: cy - depth / 2 + dy - 1,
-                        },
-                    ];
-                    Polyline(dc, pts.as_ptr(), pts.len() as i32);
-                }
-            }
-        }
-        SetDCPenColor(dc, prev_color);
-        SelectObject(dc, prev_pen);
     }
 }

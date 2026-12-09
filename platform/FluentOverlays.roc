@@ -1594,7 +1594,10 @@ menu_button_view = |title, props, items, tokens, on_system_facts| Engine.state(
 					on_key_down: Handle(on_key),
 				},
 				reference: props.reference,
-				extra_attrs: [Engine.attr("spec-kind", "menu-button")].concat(
+				extra_attrs: [
+					Engine.attr("spec-kind", "menu-button"),
+					Engine.attr_s("tooltip", tooltip_l),
+				].concat(
 					match on_system_facts {
 						NoHandler => []
 						Handle(handler) => [Engine.on("roc-system-facts", handler.lift())]

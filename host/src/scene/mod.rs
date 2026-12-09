@@ -37,14 +37,16 @@ use host_scene::{
     PointerButton, PointerKind, Scene, SceneEvent, ViewportGesture, ViewportPhase,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT, ScreenToClient};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, EndPaint, HDC, PAINTSTRUCT, ScreenToClient,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_ADD, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_F1, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS,
+    VK_F1, VK_F10, VK_F12, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS,
     VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
@@ -55,7 +57,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageExtraInfo, GetParent, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE,
     KillTimer, LoadCursorW, PT_TOUCH, PT_TOUCHPAD, PostMessageW, RegisterClassExW,
     SPI_GETCLIENTAREAANIMATION, SetCursor, SetTimer, SystemParametersInfoW, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_DPICHANGED,
+    WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DPICHANGED,
     WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
     WM_GETDLGCODE, WM_GETOBJECT, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
@@ -414,6 +416,9 @@ pub(crate) struct SceneHost {
     choice_targets: HashMap<NodeId, ChoiceTarget>,
     collections: HashMap<NodeId, CollectionWidget>,
     collection_targets: HashMap<NodeId, CollectionTarget>,
+    /// Maps synced scene nodes inside a `spec-kind="context-menu"` subtree to
+    /// their enclosing cursor-placed menu overlay `WireKey`.
+    context_menu_targets: HashMap<NodeId, WireKey>,
     /// Tracks a `DataGridWidget` whose inline editor was just opened by a
     /// printable `WM_KEYDOWN` so the paired `WM_CHAR` updates the single-char
     /// draft (capturing Shift/layout casing) instead of duplicating it.
@@ -463,6 +468,7 @@ impl SceneHost {
             choice_targets: HashMap::new(),
             collections: HashMap::new(),
             collection_targets: HashMap::new(),
+            context_menu_targets: HashMap::new(),
             grid_opened_by_keydown_char: None,
             open_combo_popup: None,
             pending_wire_events: Vec::new(),
@@ -554,7 +560,10 @@ impl SceneHost {
         );
 
         let mut live_ids = HashSet::new();
-        self.sync_wire_node(tree, root_key, &mut live_ids)?;
+        self.context_menu_targets.clear();
+        let inherited_ctx_menu =
+            overlay::bridge::context_menu_open_event(tree, root_key).map(|ev| ev.node);
+        self.sync_wire_node(tree, root_key, root_key, inherited_ctx_menu, &mut live_ids)?;
 
         // Remove stale nodes that disappeared from the wire subtree.
         let stale: Vec<NodeId> = self
@@ -616,9 +625,17 @@ impl SceneHost {
         &mut self,
         tree: &WireTree,
         key: WireKey,
+        root_key: WireKey,
+        inherited_ctx_menu: Option<WireKey>,
         live_ids: &mut HashSet<NodeId>,
     ) -> Result<Option<NodeId>> {
         if !tree.contains(key) {
+            return Ok(None);
+        }
+        // Descendant `overlay-kind` subtrees are lifted into their own
+        // `RocSceneOverlay` popup HWNDs by `OverlayBridge`; only sync an
+        // overlay node when it is this `SceneHost`'s own root.
+        if key != root_key && overlay::bridge::is_overlay_node(tree, key) {
             return Ok(None);
         }
         let node = tree.node(key);
@@ -628,8 +645,18 @@ impl SceneHost {
         let Some(kind) = NodeKind::from_tag(tag) else {
             return Ok(None);
         };
+        let active_ctx_menu = if node.attr("spec-kind") == Some("context-menu") {
+            overlay::bridge::context_menu_open_event(tree, key)
+                .map(|ev| ev.node)
+                .or(inherited_ctx_menu)
+        } else {
+            inherited_ctx_menu
+        };
         let id = NodeId(key as u64);
         live_ids.insert(id);
+        if let Some(menu_key) = active_ctx_menu {
+            self.context_menu_targets.insert(id, menu_key);
+        }
 
         let needs_create = self.synced_nodes.get(&id) != Some(&kind);
         if needs_create {
@@ -808,7 +835,9 @@ impl SceneHost {
         } else if kind != NodeKind::TextEdit {
             let mut child_ids = Vec::new();
             for &child_key in &node.children {
-                if let Some(child_id) = self.sync_wire_node(tree, child_key, live_ids)? {
+                if let Some(child_id) =
+                    self.sync_wire_node(tree, child_key, root_key, active_ctx_menu, live_ids)?
+                {
                     child_ids.push(child_id);
                 }
             }
@@ -816,6 +845,117 @@ impl SceneHost {
         }
 
         Ok(Some(id))
+    }
+
+    /// Resolve a scene node's screen-space `RECT` from its current layout bounds.
+    pub(crate) fn node_screen_rect(&self, node: NodeId) -> Option<RECT> {
+        if self.hwnd.is_null() {
+            return None;
+        }
+        let rect = self.scene.node(node)?.abs_rect;
+        if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
+            return None;
+        }
+        let scale = self.scale();
+        let mut tl = POINT {
+            x: (rect.x0 as f32 * scale).round() as i32,
+            y: (rect.y0 as f32 * scale).round() as i32,
+        };
+        let mut br = POINT {
+            x: (rect.x1 as f32 * scale).round() as i32,
+            y: (rect.y1 as f32 * scale).round() as i32,
+        };
+        // SAFETY: `self.hwnd` is live on this UI thread and both `POINT`s are local.
+        unsafe {
+            ClientToScreen(self.hwnd, &mut tl);
+            ClientToScreen(self.hwnd, &mut br);
+        }
+        Some(RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        })
+    }
+
+    /// Populate this `SceneHost` with a Fluent 2 styled tooltip surface
+    /// (`docs/design/fluent/tooltip.md`) for controls carrying a plain `tooltip`
+    /// attribute, returning its preferred `(width, height)` in DIPs.
+    pub(crate) fn sync_plain_tooltip(
+        &mut self,
+        text: &str,
+        dark: bool,
+    ) -> ((f32, f32), Option<QueuedEvents>) {
+        let box_id = NodeId(1);
+        let text_id = NodeId(2);
+        if self.scene.node(box_id).is_none() {
+            self.scene.create_node(box_id, NodeKind::Box);
+        }
+        if self.scene.node(text_id).is_none() {
+            self.scene.create_node(text_id, NodeKind::Text);
+        }
+        let (fill, border, fg) = if dark {
+            ("#2C2C2CFF", "#00000033", "#FFFFFFFF")
+        } else {
+            ("#F9F9F9FF", "#00000014", "#000000E4")
+        };
+        self.scene.set_attr(box_id, "layout-dir", "column");
+        self.scene.set_attr(box_id, "layout-pad", "6 9 8 9");
+        self.scene.set_attr(box_id, "layout-max-w", "320");
+        self.scene.set_attr(box_id, "paint-fill", fill);
+        self.scene.set_attr(box_id, "paint-border", border);
+        self.scene.set_attr(box_id, "paint-border-w", "1");
+        self.scene.set_attr(box_id, "paint-radius", "4");
+        self.scene.set_attr(box_id, "a11y-role", "tooltip");
+        self.scene.set_attr(box_id, "a11y-name", text);
+
+        self.scene
+            .set_attr(text_id, "text-family", "Segoe UI Variable Text");
+        self.scene.set_attr(text_id, "text-size", "12");
+        self.scene.set_attr(text_id, "text-weight", "400");
+        self.scene.set_attr(text_id, "text-color", fg);
+        self.scene.set_attr(text_id, "text-wrap", "wrap");
+        self.ensure_fonts_for_text(text);
+        self.scene.set_text(text_id, text);
+        self.scene.set_children(box_id, &[text_id]);
+        self.scene.set_root(Some(box_id));
+        self.set_title(text);
+        let size = self.measure_preferred_dip(320.0, 200.0);
+        let a11y = self.a11y.sync(&mut self.scene, &self.title);
+        (size, a11y)
+    }
+
+    fn context_menu_target_for_node(&self, node: NodeId) -> Option<WireKey> {
+        let resolved = if let Some(target) = self.resolve_choice_target(node) {
+            match target {
+                ChoiceTarget::ComboHeader { owner }
+                | ChoiceTarget::ListScroll { owner }
+                | ChoiceTarget::ListRow { owner, .. } => owner,
+            }
+        } else if let Some(target) = self.resolve_collection_target(node) {
+            match target {
+                CollectionTarget::ListScroll { owner }
+                | CollectionTarget::ListHeader { owner, .. }
+                | CollectionTarget::ListRow { owner, .. }
+                | CollectionTarget::TreeScroll { owner }
+                | CollectionTarget::TreeRow { owner, .. }
+                | CollectionTarget::TreeChevron { owner, .. }
+                | CollectionTarget::GridScroll { owner }
+                | CollectionTarget::GridHeader { owner, .. }
+                | CollectionTarget::GridCell { owner, .. }
+                | CollectionTarget::GridEditor { owner } => owner,
+            }
+        } else {
+            node
+        };
+        let mut cur = Some(resolved);
+        while let Some(id) = cur {
+            if let Some(&menu_key) = self.context_menu_targets.get(&id) {
+                return Some(menu_key);
+            }
+            cur = self.scene.node(id).and_then(|n| n.parent);
+        }
+        None
     }
 
     /// Close any open `combo-box` dropdown popup owned by this `SceneHost`.
@@ -2140,9 +2280,51 @@ impl SceneHost {
                     }
                 }
                 self.collect_scene_events();
+                if message == WM_RBUTTONUP {
+                    let target = self
+                        .scene
+                        .hit_test(x_dip, y_dip)
+                        .or_else(|| self.scene.root());
+                    if let Some(menu_key) =
+                        target.and_then(|id| self.context_menu_target_for_node(id))
+                    {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: menu_key,
+                            event: "overlay-open-request",
+                            payload: String::new(),
+                        });
+                    }
+                }
                 let _ = self.present_if_dirty();
                 let a11y = self.a11y.sync(&mut self.scene, &self.title);
                 (true, a11y)
+            }
+            WM_CONTEXTMENU => {
+                let x_raw = (lparam as u32 & 0xFFFF) as i16 as i32;
+                let y_raw = ((lparam as u32 >> 16) & 0xFFFF) as i16 as i32;
+                let target = if x_raw == -1 && y_raw == -1 {
+                    self.scene.focused().or_else(|| self.scene.root())
+                } else {
+                    let mut pt = POINT { x: x_raw, y: y_raw };
+                    // SAFETY: Converting screen coordinates to client coordinates of our live HWND.
+                    unsafe {
+                        ScreenToClient(self.hwnd, &mut pt);
+                    }
+                    let scale = self.scale();
+                    self.scene
+                        .hit_test(pt.x as f32 / scale, pt.y as f32 / scale)
+                        .or_else(|| self.scene.root())
+                };
+                if let Some(menu_key) = target.and_then(|id| self.context_menu_target_for_node(id))
+                {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: menu_key,
+                        event: "overlay-open-request",
+                        payload: String::new(),
+                    });
+                    return (true, None);
+                }
+                (false, None)
             }
             WM_MOUSELEAVE => {
                 self.tracking_mouse = false;
@@ -2295,6 +2477,19 @@ impl SceneHost {
                     self.scene.key_down(key, mods);
                     ime::update_ime_window_position(self.hwnd, &mut self.scene);
                     self.collect_scene_events();
+                    let vk = wparam as u16;
+                    if vk == VK_APPS || (vk == VK_F10 && mods.shift && !mods.ctrl && !mods.alt) {
+                        let target = self.scene.focused().or_else(|| self.scene.root());
+                        if let Some(menu_key) =
+                            target.and_then(|id| self.context_menu_target_for_node(id))
+                        {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: menu_key,
+                                event: "overlay-open-request",
+                                payload: String::new(),
+                            });
+                        }
+                    }
                     if let Some(owner) = closed_grid_before
                         && let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner)
                         && dg.is_editing()

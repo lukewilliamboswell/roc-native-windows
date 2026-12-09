@@ -27,9 +27,6 @@ pub(crate) fn clear_props(hwnd: HWND) {
     BUTTON_GLYPHS.with(|map| {
         map.borrow_mut().remove(&key);
     });
-    MENU_CHEVRONS.with(|set| {
-        set.borrow_mut().remove(&key);
-    });
     BUTTONS.with(|map| {
         map.borrow_mut().remove(&key);
     });
@@ -375,31 +372,6 @@ pub(crate) fn set_drop_target_active(hwnd: HWND, active: bool) {
 
 pub(crate) fn drop_target_active(hwnd: HWND) -> bool {
     DROP_ACTIVE.with(|set| set.borrow().contains(&(hwnd as usize)))
-}
-
-thread_local! {
-    static MENU_CHEVRONS: std::cell::RefCell<std::collections::HashSet<usize>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-}
-
-/// Mark a push button as a `Ui.menu_button` so it renders a trailing downward chevron.
-pub(crate) fn set_menu_chevron(hwnd: HWND, enabled: bool) {
-    if hwnd.is_null() {
-        return;
-    }
-    let changed = MENU_CHEVRONS.with(|set| {
-        let mut set = set.borrow_mut();
-        if enabled {
-            set.insert(hwnd as usize)
-        } else {
-            set.remove(&(hwnd as usize))
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn has_menu_chevron(hwnd: HWND) -> bool {
-    MENU_CHEVRONS.with(|set| set.borrow().contains(&(hwnd as usize)))
 }
 
 #[cfg(test)]

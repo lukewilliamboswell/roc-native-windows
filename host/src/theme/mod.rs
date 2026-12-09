@@ -13,7 +13,7 @@ use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
     DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -46,7 +46,7 @@ pub(crate) use paint::{attach_painter, ctl_color, custom_draw, erase};
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
     DropTargetConfig, clear_props, set_button, set_button_glyph, set_colors, set_drop_target,
-    set_drop_target_active, set_menu_chevron,
+    set_drop_target_active,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, refresh_policy, system_dark};
 
@@ -598,27 +598,29 @@ mod tests {
     fn menu_button_and_context_menu_layout_paint_and_sync_differentially() {
         use crate::native_snapshot::NativeSnapshot;
         use crate::test_host::{CONTENT, TestHost};
+        use windows_sys::Win32::Foundation::POINT;
 
         let build = |c: &mut crate::wire_builder::Commands| {
             c.element(3, CONTENT, 0, "ui-vstack")
-                .element(10, 3, 0, "ui-menu-button")
-                .attr(10, "title", Some("Export"))
-                .attr(10, "emphasis", Some("accent"))
+                .element(10, 3, 0, "prim-box")
+                .attr(10, "spec-kind", Some("menu-button"))
+                .attr(10, "a11y-role", Some("button"))
+                .attr(10, "a11y-name", Some("Export"))
                 .attr(10, "tooltip", Some("Export options"))
-                .element(11, 10, 0, "ui-menu-item")
-                .attr(11, "menu-key", Some("csv"))
-                .attr(11, "label", Some("CSV"))
-                .attr(11, "shortcut", Some("Ctrl+E"))
-                .element(12, 10, 0, "ui-menu-separator")
-                .element(13, 10, 0, "ui-menu-item")
-                .attr(13, "menu-key", Some("pdf"))
-                .attr(13, "label", Some("PDF"))
-                .element(20, 3, 0, "ui-context-menu")
+                .element(11, 10, 0, "prim-text")
+                .text(12, 11, 0, "Export")
+                .element(13, 10, 0, "prim-box")
+                .attr(13, "overlay-kind", Some("menu"))
+                .attr(13, "overlay-open", Some("false"))
+                .attr(13, "overlay-placement", Some("bottom-start"))
+                .element(20, 3, 0, "prim-box")
+                .attr(20, "spec-kind", Some("context-menu"))
                 .element(21, 20, 0, "ui-text")
                 .text(22, 21, 0, "Right click me")
-                .element(23, 20, 0, "ui-menu-item")
-                .attr(23, "menu-key", Some("copy"))
-                .attr(23, "label", Some("Copy"))
+                .element(23, 20, 0, "prim-box")
+                .attr(23, "overlay-kind", Some("menu"))
+                .attr(23, "overlay-open", Some("false"))
+                .attr(23, "overlay-placement", Some("cursor"))
                 .element(30, 3, 0, "prim-box")
                 .attr(30, "spec-kind", Some("info-bar"))
                 .attr(30, "a11y-role", Some("status"))
@@ -635,27 +637,29 @@ mod tests {
         let mut inc = TestHost::mount("light;0,120,215;system;system", build);
         let mut full = TestHost::reference("light;0,120,215;system;system", build);
 
-        // Menu button anchor sits below the button and has chevron flag set.
+        // Menu button tooltip is tracked by OverlayBridge (zero TOOLTIPS_CLASS HWNDs).
         let mb_key = inc.tree.key(10).unwrap();
-        let mb_hwnd = inc.handle(10);
-        assert!(props::has_menu_chevron(mb_hwnd));
-        assert!(inc.surface().menu_button_anchor(mb_key).is_some());
         assert_eq!(
-            inc.surface().tooltips().text_for(mb_hwnd),
+            inc.surface().overlays().attr_tooltip_text(mb_key),
             Some("Export options")
         );
 
-        // Context menu resolves from its wrapped child text.
+        // Context menu resolves its cursor-placed overlay child from its wrapped legacy text.
         let child_hwnd = inc.handle(21);
-        let ctx_key = inc.tree.key(20).unwrap();
-        let resolved =
-            inc.surface()
-                .context_menu_target(&inc.tree, child_hwnd, POINT { x: 10, y: 10 });
-        assert_eq!(resolved.map(|(k, _, _)| k), Some(ctx_key));
+        let ctx_menu_key = inc.tree.key(23).unwrap();
+        let hit_key = inc
+            .surface()
+            .context_menu_hit_key(&inc.tree, child_hwnd, POINT { x: 10, y: 10 })
+            .expect("wrapped legacy text should hit");
+        let open_ev = crate::scene::overlay::bridge::context_menu_open_event(&inc.tree, hit_key)
+            .expect("context menu open event should resolve");
+        assert_eq!(open_ev.node, ctx_menu_key);
+        assert_eq!(open_ev.event, "overlay-open-request");
 
         // Apply incremental edits across native and scene controls and compare NativeSnapshots.
         let edit = |c: &mut crate::wire_builder::Commands| {
-            c.attr(10, "title", Some("Share"))
+            c.set_text(12, "Share")
+                .attr(10, "a11y-name", Some("Share"))
                 .attr(10, "tooltip", Some(""))
                 .set_text(22, "Right click updated")
                 .attr(30, "a11y-name", Some("Critical: Retry"))
@@ -665,6 +669,7 @@ mod tests {
         inc.apply(edit);
         full.apply(edit);
 
+        assert_eq!(inc.surface().overlays().attr_tooltip_text(mb_key), None);
         let snap_inc = NativeSnapshot::take(inc.window(), inc.surface(), &inc.tree);
         let snap_full = NativeSnapshot::take(full.window(), full.surface(), &full.tree);
         assert_eq!(snap_inc, snap_full);

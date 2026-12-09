@@ -331,15 +331,14 @@ fn height_spec(rng: &mut Rng) -> HeightSpec {
 }
 
 fn leaf(rng: &mut Rng) -> Shape {
-    let natural = match rng.below(8) {
+    let natural = match rng.below(7) {
         0 | 1 => Natural::Text {
             ellipsize: rng.chance(20),
         },
         2 | 3 => Natural::Button {
             icon: if rng.chance(30) { 24 } else { 0 },
         },
-        4 => Natural::MenuButton,
-        5 | 6 => Natural::Scene {
+        4 | 5 => Natural::Scene {
             width: rng.chance(50).then(|| rng.range(40, 300)),
             height: rng.range(24, 160),
             height_spec: height_spec(rng),
@@ -1002,7 +1001,7 @@ fn planted(specs: &[Spec]) -> bool {
                 matches!(
                     tree.shapes[child],
                     Shape::Leaf {
-                        natural: Natural::MenuButton,
+                        natural: Natural::Button { .. },
                         ..
                     }
                 )
