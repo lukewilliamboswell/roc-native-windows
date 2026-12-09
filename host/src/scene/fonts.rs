@@ -67,6 +67,7 @@ pub(crate) fn extended_fallback_fonts() -> &'static [Arc<Vec<u8>>] {
 
 /// Register the cached core Windows UI fonts into `scene` (zero-copy `Arc` clone).
 pub(crate) fn register_core_ui_fonts(scene: &mut Scene) {
+    let _span = crate::work::span(crate::work::Span::FontLoad);
     for blob in core_ui_fonts() {
         scene.register_font_arc(Arc::clone(blob));
     }
@@ -74,6 +75,7 @@ pub(crate) fn register_core_ui_fonts(scene: &mut Scene) {
 
 /// Register the cached extended CJK/Emoji fallback fonts into `scene`.
 pub(crate) fn register_extended_fallback_fonts(scene: &mut Scene) {
+    let _span = crate::work::span(crate::work::Span::FontLoad);
     for blob in extended_fallback_fonts() {
         scene.register_font_arc(Arc::clone(blob));
     }

@@ -172,7 +172,7 @@ Ui := [].{
 						Ui.text_with(props.subtitle, { tone: SecondaryText }),
 					],
 				),
-				|| Engine.text_s(Engine.const("")),
+				|| Ui.empty(),
 			)
 			dialog_content = match props.footer {
 				NoFooter => Engine.element(
@@ -235,7 +235,7 @@ Ui := [].{
 				[dialog_content],
 			)
 		},
-		|| Engine.text_s(Engine.const("")),
+		|| Ui.empty(),
 	)
 
 	## Uniform, axis-paired or per-edge padding in device-independent pixels.
@@ -282,6 +282,11 @@ Ui := [].{
 	## A transparent flexible spacer that absorbs leftover space along a stack's main axis.
 	spacer : () -> Elem(ctx)
 	spacer = || FluentLayout.hosted_spacer()
+
+	## An empty zero-hole placeholder element with no layout footprint, suited to
+	## the false branch of `Engine.when`.
+	empty : () -> Elem(ctx)
+	empty = || FluentLayout.hosted_empty()
 
 	## Give a child a weighted share of leftover space along its parent stack's main axis.
 	flex : U32, Elem(ctx) -> Elem(ctx)
@@ -616,6 +621,7 @@ Ui := [].{
 		input_mode : [PlainText, Password] ?? PlainText,
 		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		width : SizeSpec ?? Fill,
 	}
 
 	## A single-line editable text field.
@@ -630,6 +636,7 @@ Ui := [].{
 			input_mode: props.input_mode,
 			feedback: props.feedback.map(fluent_feedback),
 			tooltip: props.tooltip,
+			width: props.width,
 		},
 	)
 
@@ -1025,6 +1032,7 @@ Ui := [].{
 		selected : Signal(ctx, Selection),
 		on_select : HandlerOf(ctx, Selection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		width : SizeSpec ?? Fill,
 	}
 
 	## Select one of a short list of options with a Fluent 2 dropdown. The
@@ -1036,6 +1044,7 @@ Ui := [].{
 			selected: props.selected.map(fluent_selection),
 			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
 			enabled: props.enabled,
+			width: props.width,
 		},
 		choices,
 	)
@@ -3682,4 +3691,156 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+ui_mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
+ui_mount_wire_bytes = |view| {
+	(_, commands, _) = (EngineHost.driver(EngineHost.program_raw({ max_inflight: 0 }, |_| view())).init)([])
+	commands
+}
+
+ui_wire_contains : List(U8), Str -> Bool
+ui_wire_contains = |haystack, needle_str| {
+	needle = needle_str.to_utf8()
+	n_len = needle.len()
+	h_len = haystack.len()
+	if n_len == 0 {
+		return Bool.True
+	}
+	if n_len > h_len {
+		return Bool.False
+	}
+	limit = h_len - n_len
+	var $i = 0.U64
+	while $i <= limit {
+		var $j = 0.U64
+		var $matched = Bool.True
+		while $j < n_len {
+			if haystack.get($i + $j) != needle.get($j) {
+				$matched = Bool.False
+				break
+			}
+			$j = $j + 1
+		}
+		if $matched {
+			return Bool.True
+		}
+		$i = $i + 1
+	}
+	Bool.False
+}
+
+## `Ui.empty` mounts identically to a zero-hole empty text placeholder and works in `Engine.when` false branches.
+expect {
+	empty_bytes = ui_mount_wire_bytes(|| Ui.empty())
+	text_bytes = ui_mount_wire_bytes(|| Engine.text(""))
+	when_bytes = ui_mount_wire_bytes(
+		|| Engine.when(
+			Engine.const(Bool.False),
+			|| Ui.text(Engine.const("Hidden")),
+			|| Ui.empty(),
+		),
+	)
+	empty_bytes == text_bytes
+		and !ui_wire_contains(when_bytes, "Hidden")
+}
+
+## `Ui.combo_box` and `Ui.text_field` default to `Fill` (`100%`) and accept `Fixed(240)` (`240` with `shrink = 0`) and `Natural`.
+expect {
+	cb_fill = ui_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|local| Ui.combo_box(
+				{
+					label: Engine.const("Mode"),
+					selected: local.signal(),
+					on_select: local.set_value(|_, next| next),
+				},
+				Ui.options([{ key: "a", label: "Alpha" }]),
+			),
+		),
+	)
+	cb_fixed = ui_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|local| Ui.combo_box(
+				{
+					label: Engine.const("Mode"),
+					selected: local.signal(),
+					on_select: local.set_value(|_, next| next),
+					width: Fixed(240),
+				},
+				Ui.options([{ key: "a", label: "Alpha" }]),
+			),
+		),
+	)
+	cb_natural = ui_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|local| Ui.combo_box(
+				{
+					label: Engine.const("Mode"),
+					selected: local.signal(),
+					on_select: local.set_value(|_, next| next),
+					width: Natural,
+				},
+				Ui.options([{ key: "a", label: "Alpha" }]),
+			),
+		),
+	)
+	tf_fill = ui_mount_wire_bytes(
+		|| Engine.state(
+			"",
+			|local| Ui.text_field(
+				local.signal(),
+				{
+					label: Engine.const("Query"),
+					on_input: local.set_value(|_, next| next),
+				},
+			),
+		),
+	)
+	tf_fixed = ui_mount_wire_bytes(
+		|| Engine.state(
+			"",
+			|local| Ui.text_field(
+				local.signal(),
+				{
+					label: Engine.const("Query"),
+					on_input: local.set_value(|_, next| next),
+					width: Fixed(240),
+				},
+			),
+		),
+	)
+	tf_natural = ui_mount_wire_bytes(
+		|| Engine.state(
+			"",
+			|local| Ui.text_field(
+				local.signal(),
+				{
+					label: Engine.const("Query"),
+					on_input: local.set_value(|_, next| next),
+					width: Natural,
+				},
+			),
+		),
+	)
+	ui_wire_contains(cb_fill, "layout-w")
+		and ui_wire_contains(cb_fill, "100%")
+		and !ui_wire_contains(cb_fill, "layout-shrink")
+		and !ui_wire_contains(cb_fill, "240")
+		and ui_wire_contains(cb_fixed, "layout-w")
+		and ui_wire_contains(cb_fixed, "240")
+		and ui_wire_contains(cb_fixed, "layout-shrink")
+		and !ui_wire_contains(cb_fixed, "100%")
+		and !ui_wire_contains(cb_natural, "layout-w")
+		and !ui_wire_contains(cb_natural, "layout-shrink")
+		and ui_wire_contains(tf_fill, "layout-w")
+		and ui_wire_contains(tf_fill, "100%")
+		and !ui_wire_contains(tf_fill, "240")
+		and ui_wire_contains(tf_fixed, "layout-w")
+		and ui_wire_contains(tf_fixed, "240")
+		and ui_wire_contains(tf_fixed, "layout-shrink")
+		and !ui_wire_contains(tf_natural, "240")
 }

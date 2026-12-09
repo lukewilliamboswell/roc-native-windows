@@ -396,6 +396,9 @@ spans! {
     SceneRaster = "scene-raster",
     SceneUpload = "scene-upload",
     BufferPrepare = "buffer-prepare",
+    D3d11Init = "d3d11-init",
+    FontLoad = "font-load",
+    ShaderBake = "shader-bake",
 }
 
 const S: usize = Span::ALL.len();
@@ -1010,5 +1013,28 @@ mod tests {
         assert!(check(&work, &["set-window-pos", "<", "0"]).is_err());
         assert!(check(&work, &["set-window-pos", "<="]).is_err());
         assert!(check(&work, &[]).is_err());
+    }
+
+    #[test]
+    fn host_init_spans_have_unique_expected_names_and_time() {
+        assert_eq!(Span::D3d11Init.name(), "d3d11-init");
+        assert_eq!(Span::FontLoad.name(), "font-load");
+        assert_eq!(Span::ShaderBake.name(), "shader-bake");
+
+        let mut names: Vec<_> = Span::ALL.iter().map(|s| s.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Span::ALL.len());
+
+        let start = Spans::now();
+        {
+            let _d3d = span(Span::D3d11Init);
+            let _fonts = span(Span::FontLoad);
+            let _shader = span(Span::ShaderBake);
+        }
+        let spans = Spans::since(start);
+        assert_eq!(spans.calls(Span::D3d11Init), 1);
+        assert_eq!(spans.calls(Span::FontLoad), 1);
+        assert_eq!(spans.calls(Span::ShaderBake), 1);
     }
 }

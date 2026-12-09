@@ -503,6 +503,8 @@ pub(crate) enum Record {
     Tick(Tick),
     Turn(Turn),
     Sync(Sync),
+    /// A `Sync` that performed an initial surface mount (`is_mount = 1`, `full_sync = 1`).
+    SyncMount(Sync),
     SyncWork {
         sync: u64,
         op: crate::work::Op,
@@ -572,7 +574,7 @@ impl Record {
             Record::Thread { .. } => Family::Thread,
             Record::Tick(_) => Family::Tick,
             Record::Turn(_) => Family::Turn,
-            Record::Sync(_) => Family::Sync,
+            Record::Sync(_) | Record::SyncMount(_) => Family::Sync,
             Record::SyncWork { .. } => Family::SyncWork,
             Record::Finding { .. } => Family::Finding,
             Record::Log { .. } => Family::Log,
@@ -669,6 +671,24 @@ const HEADER: usize = 3;
 /// keeps the start of it rather than dropping the record.
 pub(crate) const LOG_TEXT_LIMIT: usize = 16 * 1024;
 
+fn encode_sync(w: &mut Encoder<'_>, sync: &Sync, is_mount: bool) {
+    w.u64(sync.id);
+    w.u64(sync.tick);
+    w.u64(sync.start);
+    w.u64(sync.end);
+    w.u32(sync.turns);
+    w.u64(sync.command_bytes);
+    w.u32(sync.changed);
+    w.u32(sync.structure);
+    w.u32(sync.removed);
+    w.bool(sync.full || is_mount);
+    w.u64(sync.layout);
+    w.u64(sync.arrange);
+    w.u64(sync.paint);
+    w.str(&sync.changed_paths);
+    w.bool(is_mount);
+}
+
 /// Encode `record` at the start of `out`, returning its length, or `None`
 /// when it does not fit `out` or the `u16` length prefix.
 pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
@@ -734,22 +754,8 @@ pub(crate) fn encode_into(record: &Record, out: &mut [u8]) -> Option<usize> {
             w.u64(turn.alloc_calls);
             w.bool(turn.coalesced);
         }
-        Record::Sync(sync) => {
-            w.u64(sync.id);
-            w.u64(sync.tick);
-            w.u64(sync.start);
-            w.u64(sync.end);
-            w.u32(sync.turns);
-            w.u64(sync.command_bytes);
-            w.u32(sync.changed);
-            w.u32(sync.structure);
-            w.u32(sync.removed);
-            w.bool(sync.full);
-            w.u64(sync.layout);
-            w.u64(sync.arrange);
-            w.u64(sync.paint);
-            w.str(&sync.changed_paths);
-        }
+        Record::Sync(sync) => encode_sync(&mut w, sync, false),
+        Record::SyncMount(sync) => encode_sync(&mut w, sync, true),
         Record::SyncWork { sync, op, count } => {
             w.u64(*sync);
             w.u8(*op as u8);
@@ -1035,22 +1041,29 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Record, usize)> {
             alloc_calls: r.u64()?,
             coalesced: r.bool()?,
         }),
-        Family::Sync => Record::Sync(Sync {
-            id: r.u64()?,
-            tick: r.u64()?,
-            start: r.u64()?,
-            end: r.u64()?,
-            turns: r.u32()?,
-            command_bytes: r.u64()?,
-            changed: r.u32()?,
-            structure: r.u32()?,
-            removed: r.u32()?,
-            full: r.bool()?,
-            layout: r.u64()?,
-            arrange: r.u64()?,
-            paint: r.u64()?,
-            changed_paths: r.string()?,
-        }),
+        Family::Sync => {
+            let sync = Sync {
+                id: r.u64()?,
+                tick: r.u64()?,
+                start: r.u64()?,
+                end: r.u64()?,
+                turns: r.u32()?,
+                command_bytes: r.u64()?,
+                changed: r.u32()?,
+                structure: r.u32()?,
+                removed: r.u32()?,
+                full: r.bool()?,
+                layout: r.u64()?,
+                arrange: r.u64()?,
+                paint: r.u64()?,
+                changed_paths: r.string()?,
+            };
+            if r.bool()? {
+                Record::SyncMount(sync)
+            } else {
+                Record::Sync(sync)
+            }
+        }
         Family::SyncWork => Record::SyncWork {
             sync: r.u64()?,
             op: r.op()?,
@@ -1727,5 +1740,32 @@ pub(crate) mod tests {
         });
         let mut buffer = vec![0u8; 128 * 1024];
         assert!(encode_into(&record, &mut buffer).is_none());
+    }
+
+    #[test]
+    fn sync_mount_round_trips_distinct_from_steady_sync() {
+        let steady = Record::Sync(Sync {
+            id: 10,
+            tick: 2,
+            full: false,
+            changed_paths: "box [0]".into(),
+            ..Sync::default()
+        });
+        let mount = Record::SyncMount(Sync {
+            id: 11,
+            tick: 2,
+            full: true,
+            changed_paths: "window [0]".into(),
+            ..Sync::default()
+        });
+        let mut buffer = [0u8; 512];
+        let a = encode_into(&steady, &mut buffer).unwrap();
+        let b = encode_into(&mount, &mut buffer[a..]).unwrap();
+        let (decoded_steady, len_a) = decode(&buffer[..a + b]).unwrap();
+        let (decoded_mount, len_b) = decode(&buffer[len_a..a + b]).unwrap();
+        assert_eq!(len_a, a);
+        assert_eq!(len_b, b);
+        assert_eq!(decoded_steady, steady);
+        assert_eq!(decoded_mount, mount);
     }
 }

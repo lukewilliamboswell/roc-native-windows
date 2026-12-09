@@ -115,6 +115,10 @@ impl Surface {
         changes: Option<&Changes>,
     ) -> Result<bool> {
         self.content = wrapper.content;
+        let fresh_host = self.scene_host.is_none();
+        if !self.mounted || fresh_host {
+            crate::observe::mark_current_sync_mount();
+        }
         let root_changed = self.scene_root != Some(scene_root);
         self.scene_root = Some(scene_root);
         let restyle = self.set_appearance(appearance)?;
@@ -145,10 +149,11 @@ impl Surface {
         self.status_height_px = bar_height;
 
         if !self.mounted || restyle || backdrop_changed || status_change == StatusChange::Presence {
+            let _shader_bake = (self.backdrop.material == Material::Shader)
+                .then(|| crate::work::span(crate::work::Span::ShaderBake));
             self.sync_ground()?;
         }
 
-        let fresh_host = self.scene_host.is_none();
         if fresh_host {
             // Single-surface scenes handle scrolling via `prim-scroll`; clear
             // any top-level `WS_VSCROLL` range so no stray Win32 scrollbar
@@ -282,6 +287,9 @@ impl Surface {
         appearance: Appearance,
     ) -> Result<bool> {
         self.content = wrapper.content;
+        if !self.mounted {
+            crate::observe::mark_current_sync_mount();
+        }
         let had_scene = self.scene_host.is_some();
         self.clear_scene_state();
         self.default_buttons.clear();
@@ -310,6 +318,8 @@ impl Surface {
             self.status_height_px = self.arrange_status_height()?;
         }
         if !self.mounted || restyle || backdrop_changed || status_change == StatusChange::Presence {
+            let _shader_bake = (self.backdrop.material == Material::Shader)
+                .then(|| crate::work::span(crate::work::Span::ShaderBake));
             self.sync_ground()?;
         }
         self.raster_changes.clear();
@@ -563,6 +573,10 @@ impl Surface {
         } else {
             dirty_shaders.iter().copied().collect()
         };
+        if keys_to_check.is_empty() {
+            return Ok(());
+        }
+        let _shader_bake = crate::work::span(crate::work::Span::ShaderBake);
         for key in keys_to_check {
             if !tree.contains(key) || !self.scene_shader_keys.contains(&key) {
                 continue;

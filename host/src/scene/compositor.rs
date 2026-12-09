@@ -124,6 +124,7 @@ thread_local! {
 }
 
 fn create_shared_dcomp() -> Option<SharedDCompDevice> {
+    let _span = work::span(Span::D3d11Init);
     let dlls = load_comp_dlls()?;
     let (device, context) = create_d3d11_device(dlls, D3D_DRIVER_TYPE_HARDWARE)
         .or_else(|| create_d3d11_device(dlls, D3D_DRIVER_TYPE_WARP))?;
@@ -194,6 +195,7 @@ struct DirectCompSurface {
 
 impl DirectCompSurface {
     fn create(hwnd: HWND, width: u32, height: u32) -> Option<Self> {
+        let _span = work::span(Span::D3d11Init);
         let shared = acquire_shared_dcomp()?;
         let w = width.max(1);
         let h = height.max(1);
