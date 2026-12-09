@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       accessibility:
-        description: Run the external Windows UI Automation probe
+        description: Run the interactive Tier 2 Windows UI Automation probe
         type: boolean
         default: false
       windows_arm:
@@ -121,7 +121,7 @@ jobs:
     name: Windows x64 behavior
     needs: platform
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -180,12 +180,18 @@ jobs:
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
           blueprint run test-native-verify -- --target x64mingw
-      - name: Probe Windows UI Automation
+      - name: Probe Windows UI Automation (Tier 1 Headless)
+        if: ${{ !cancelled() && !inputs.accessibility }}
+        shell: pwsh
+        run: |
+          tests/serve-bundle.ps1 -Directory dist/platform
+          blueprint run test-accessibility -- -Target x64mingw -Mode Headless -BuildProfile dev
+      - name: Probe Windows UI Automation (Tier 2 Full)
         if: ${{ !cancelled() && inputs.accessibility }}
         shell: pwsh
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
-          blueprint run test-accessibility -- -FreshStarter -BuildProfile dev
+          blueprint run test-accessibility -- -Target x64mingw -Mode Full -FreshStarter -BuildProfile dev
 
   # The host's unit tests on Windows on Arm, with ARM64 clock preemption
   # (Tier 1) opted in, so the preemption tests run on real ARM64. ARM64 apps
@@ -291,7 +297,7 @@ jobs:
           if [[ "$ACCESSIBILITY" == true ]]; then
             compiler=$(command -v roc)
             launcher="$PWD/cli/windows.roc"
-            for app in examples/{starter,counter,todos,workers,files,http,appearance} tests/accessibility/progress; do
+            for app in examples/{starter,counter,todos,workers,files,http,appearance,fluent,graphics} tests/accessibility/progress tests/accessibility/virtual-grid; do
               (cd "$app" && "$compiler" "$launcher" -- build --target arm64mingw --profile dev)
               destination="$staging/accessibility/${app##*/}"
               mkdir -p "$destination"
@@ -340,7 +346,7 @@ jobs:
       - name: Probe Windows UI Automation
         if: matrix.suite == 'accessibility'
         shell: powershell
-        run: tests/accessibility/run.ps1 -Target arm64mingw -FreshStarter -BuiltApps "$env:RUNNER_TEMP/windows-arm64-validation/accessibility"
+        run: tests/accessibility/run.ps1 -Target arm64mingw -Mode Full -FreshStarter -BuiltApps "$env:RUNNER_TEMP/windows-arm64-validation/accessibility"
 
   windows-standalone:
     name: Windows x64 standalone Reading List
