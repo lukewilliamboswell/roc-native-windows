@@ -5,6 +5,7 @@ import Files
 import FluentCollections
 import FluentControls
 import FluentDataGrid
+import FluentOverlays
 import FluentPickers
 import FluentTokens
 import Geometry
@@ -2142,27 +2143,25 @@ Ui := [].{
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
-	## A push button with a trailing chevron that opens a native popup menu.
+	## A push button with a trailing chevron that opens a Fluent 2 popup menu.
 	menu_button : Signal(ctx, Str), MenuButtonProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
 	menu_button = |title, props, items|
-		Engine.element(
-			"ui-menu-button",
-			[
-				Engine.attr_s("title", title),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
-				Engine.attr_s("tooltip", props.tooltip),
-			],
-			fresh_map(items, menu_item_element),
+		FluentOverlays.hosted_uncontrolled_menu_button(
+			title,
+			{
+				enabled: props.enabled,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+			},
+			fresh_map(items, fluent_menu_item),
 		)
 
-	## Attach a right-click and Shift+F10 native context menu to a child subtree.
+	## Attach a right-click and Shift+F10 Fluent 2 context menu to a child subtree.
 	context_menu : List(MenuItem(ctx)), Elem(ctx) -> Elem(ctx)
 	context_menu = |items, content|
-		Engine.element(
-			"ui-context-menu",
-			[],
-			[content].concat(fresh_map(items, menu_item_element)),
+		FluentOverlays.hosted_uncontrolled_context_menu(
+			fresh_map(items, fluent_menu_item),
+			content,
 		)
 
 	## Semantic tone of a standalone pill badge.
@@ -3567,21 +3566,17 @@ expect {
 	actual == expected
 }
 
-menu_item_element : Ui.MenuItem(ctx) -> Elem(ctx)
-menu_item_element = |item| match item {
-	MenuSeparator => Engine.element("ui-menu-separator", [], [])
-	MenuAction(props) => Engine.element(
-		"ui-menu-item",
-		[
-			Engine.attr("menu-key", props.key),
-			Engine.attr_s("label", props.label),
-			Engine.attr("shortcut", props.shortcut),
-			Engine.attr_s("enabled", props.enabled.map(bool_word)),
-			Engine.attr_s("checked", props.checked.map(bool_word)),
-			Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, _| {})),
-		],
-		[],
-	)
+fluent_menu_item : Ui.MenuItem(ctx) -> FluentOverlays.MenuItem(ctx)
+fluent_menu_item = |item| match item {
+	MenuSeparator => MenuSeparator
+	MenuAction(props) => MenuToggle({
+		key: props.key,
+		label: props.label,
+		checked: props.checked,
+		on_toggle: props.on_select.from_payload_by(Engine.const({}), |_, _| {}),
+		shortcut: props.shortcut,
+		enabled: props.enabled,
+	})
 }
 
 info_bar_severity_word : Ui.InfoBarSeverity -> Str

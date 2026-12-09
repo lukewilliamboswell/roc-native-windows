@@ -3,7 +3,6 @@ use crate::buffer_bridge::{
     Bridge as BufferBridge, Command as BufferCommand, Outcome as BufferOutcome,
     Update as BufferUpdate,
 };
-use crate::controls::menu::{self, PendingMenu, PopupMenu};
 use crate::display_preferences::DisplaySettings;
 use crate::effects::{Effects, SpecOptions};
 use crate::modal;
@@ -52,12 +51,10 @@ use turn_executor::{
 const PUMP: usize = 1;
 const CLOSE_EVENTS: u32 = WM_APP + 6;
 /// Posted to the pump to run a modal shell dialog outside `APP.borrow_mut()`.
-const DIALOG_EVENTS: u32 = WM_APP + 8;
-/// Posted to the pump to track a native popup menu outside `APP.borrow_mut()`.
 /// Every `WM_APP` id the host posts must be distinct: `window_proc` serves
 /// the pump and the top-level windows, so a shared id runs the wrong
 /// handler (`host_messages_are_distinct`).
-const MENU_EVENTS: u32 = WM_APP + 10;
+const DIALOG_EVENTS: u32 = WM_APP + 8;
 /// The pump's tick while there is work to poll.
 const PUMP_MS: u32 = 15;
 /// Idle ticks before the pump stops its timer. Any message, turn or
@@ -87,8 +84,6 @@ struct App {
     close_requests: VecDeque<(Key, usize)>,
     dialogs: VecDeque<crate::effects::ModalDialog>,
     dialog_active: bool,
-    pending_menu: Option<PendingMenu>,
-    menu_active: bool,
     modal_depth: u32,
     input: InputState,
     held_input: HeldInputQueue,
@@ -145,8 +140,6 @@ impl App {
             close_requests: VecDeque::new(),
             dialogs: VecDeque::new(),
             dialog_active: false,
-            pending_menu: None,
-            menu_active: false,
             modal_depth: 0,
             input: InputState::default(),
             held_input: HeldInputQueue::default(),
@@ -204,7 +197,7 @@ impl App {
     }
 
     fn in_modal(&self) -> bool {
-        self.modal_depth > 0 || self.dialog_active || self.menu_active
+        self.modal_depth > 0 || self.dialog_active
     }
 
     pub(super) fn open_batch(&mut self) {
@@ -438,10 +431,6 @@ impl App {
         if !self.driven && !self.dialogs.is_empty() && !self.dialog_active {
             // SAFETY: The pump HWND is live for the lifetime of `App`.
             unsafe { PostMessageW(self.pump.0, DIALOG_EVENTS, 0, 0) };
-        }
-        if !self.driven && self.pending_menu.is_some() && !self.menu_active && !self.dialog_active {
-            // SAFETY: The pump HWND is live for the lifetime of `App`.
-            unsafe { PostMessageW(self.pump.0, MENU_EVENTS, 0, 0) };
         }
         Ok(())
     }
@@ -876,20 +865,8 @@ impl App {
         }
     }
 
-    fn surface_for_key(&self, key: Key) -> Option<Key> {
-        self.tree
-            .contains(key)
-            .then(|| self.surface.for_key(&self.tree, key))
-            .flatten()
-    }
-
     fn window_blocked(&self, id: Key) -> bool {
         self.surface.blocked(id)
-    }
-
-    fn select_key(&mut self, key: Key) -> bool {
-        self.surface_for_key(key)
-            .is_some_and(|id| !self.window_blocked(id) && self.surface.select(id))
     }
 
     fn select_message(&mut self, handle: HWND) -> bool {
@@ -1018,7 +995,6 @@ impl App {
             self.unsynced = false;
             self.close_requests.clear();
             self.dialogs.clear();
-            self.pending_menu = None;
             if !self.quit_posted {
                 self.quit_posted = true;
                 // SAFETY: The host owns the UI thread queue, and there are no app surfaces.
@@ -1111,12 +1087,20 @@ impl App {
         let focus_notif = view_kind.is_button_class() && matches!(code, BN_SETFOCUS | BN_KILLFOCUS);
         if focus_notif {
             self.dirty.bump_focus();
+            if let Some(surface) = self.surface.at_mut(selected)
+                && surface.overlays().has_attr_tooltip(key)
+            {
+                let update = if code == BN_SETFOCUS {
+                    surface.overlays_mut().tooltip_focus(key)
+                } else {
+                    surface.overlays_mut().tooltip_blur(key)
+                };
+                if update.show.is_some() || update.hide.is_some() {
+                    surface.sync_overlays(&self.tree)?;
+                }
+            }
         }
         match (view_kind, code) {
-            (Control::MenuButton, BN_CLICKED) => {
-                self.open_menu_button(key);
-                Ok(())
-            }
             (Control::FileButton, BN_CLICKED) => {
                 if let Some((node, listener)) = self.tree.event(key, "change") {
                     crate::effects::require_file_operations()?;
@@ -1183,78 +1167,23 @@ impl App {
         Ok(())
     }
 
-    fn queue_menu(&mut self, menu: PendingMenu) {
-        if self.exited()
-            || self.driven
-            || self.menu_active
-            || self.dialog_active
-            || menu.items.is_empty()
-        {
-            return;
-        }
-        self.pending_menu = Some(menu);
-        if self.pump_state == PumpState::Idle {
-            // SAFETY: The pump HWND is live for the lifetime of `App`.
-            unsafe { PostMessageW(self.pump.0, MENU_EVENTS, 0, 0) };
-        }
-    }
-
-    fn open_menu_button(&mut self, key: Key) {
-        let selected = self.surface.selected();
-        if self.window_blocked(selected) {
-            return;
-        }
-        let Some(owner_hwnd) = self.surface.handle(selected) else {
-            return;
-        };
-        let Some((anchor, align_right)) = self
-            .surface
-            .at(selected)
-            .and_then(|surface| surface.menu_button_anchor(key))
-        else {
-            return;
-        };
-        let items = menu::read_menu_items(&self.tree, key);
-        if items.is_empty() {
-            return;
-        }
-        self.queue_menu(PendingMenu {
-            owner_surface: selected,
-            owner_hwnd,
-            source_key: key,
-            anchor,
-            align_right,
-            items,
-        });
-    }
-
-    fn open_context_menu(&mut self, id: Key, target_hwnd: HWND, screen_pt: POINT) -> bool {
+    fn open_context_menu(&mut self, id: Key, target_hwnd: HWND, screen_pt: POINT) -> Result<bool> {
         if self.window_blocked(id) {
-            return false;
+            return Ok(false);
         }
-        let Some(owner_hwnd) = self.surface.handle(id) else {
-            return false;
-        };
-        let Some((menu_key, anchor, align_right)) = self
+        let Some(hit_key) = self
             .surface
             .at(id)
-            .and_then(|surface| surface.context_menu_target(&self.tree, target_hwnd, screen_pt))
+            .and_then(|surface| surface.context_menu_hit_key(&self.tree, target_hwnd, screen_pt))
         else {
-            return false;
+            return Ok(false);
         };
-        let items = menu::read_menu_items(&self.tree, menu_key);
-        if items.is_empty() {
-            return false;
-        }
-        self.queue_menu(PendingMenu {
-            owner_surface: id,
-            owner_hwnd,
-            source_key: menu_key,
-            anchor,
-            align_right,
-            items,
-        });
-        true
+        let Some(ev) = crate::scene::overlay::bridge::context_menu_open_event(&self.tree, hit_key)
+        else {
+            return Ok(false);
+        };
+        self.deliver_scene_events(vec![ev])?;
+        Ok(true)
     }
 
     fn deliver_control_event(
@@ -1352,9 +1281,40 @@ impl App {
         self.deliver_control_event(key, "click", String::new())
     }
 
+    fn handle_scene_tooltip_event(&mut self, node: Key, event: &str, payload: &str) -> Result<()> {
+        if !matches!(event, "hover-change" | "focus-change" | "pointer-down") {
+            return Ok(());
+        }
+        let Some((tooltip_key, attr_text)) = resolve_tooltip_target(&self.tree, node) else {
+            return Ok(());
+        };
+        let Some(owner_id) = self.surface.for_key(&self.tree, tooltip_key) else {
+            return Ok(());
+        };
+        let Some(surface) = self.surface.at_mut(owner_id) else {
+            return Ok(());
+        };
+        if let Some(text) = attr_text {
+            surface.overlays_mut().set_attr_tooltip(tooltip_key, &text);
+        }
+        let update = match (event, payload) {
+            ("hover-change", "true") => surface.overlays_mut().tooltip_pointer_enter(tooltip_key),
+            ("hover-change", _) => surface.overlays_mut().tooltip_pointer_leave(tooltip_key),
+            ("focus-change", "true") => surface.overlays_mut().tooltip_focus(tooltip_key),
+            ("focus-change", _) => surface.overlays_mut().tooltip_blur(tooltip_key),
+            ("pointer-down", _) => surface.overlays_mut().tooltip_press(tooltip_key),
+            _ => return Ok(()),
+        };
+        if update.show.is_some() || update.hide.is_some() {
+            surface.sync_overlays(&self.tree)?;
+        }
+        Ok(())
+    }
+
     fn deliver_scene_events(&mut self, events: Vec<crate::scene::SceneWireEvent>) -> Result<()> {
         for ev in events {
             if self.tree.contains(ev.node) {
+                self.handle_scene_tooltip_event(ev.node, ev.event, &ev.payload)?;
                 if ev.event == "click" {
                     self.invoke_scene_click(ev.node)?;
                 } else {
@@ -2046,6 +2006,32 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
         if app.select_surface(id).is_err() {
             return Ok(unrelated);
         }
+        if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && message.wParam as u16 == VK_ESCAPE
+            && message.lParam & (1 << 30) == 0
+            && app
+                .surface
+                .at(id)
+                .is_some_and(|s| s.overlays().open_count() > 0)
+        {
+            let (consumed, events) = if let Some(surface) = app.surface.at_mut(id) {
+                let consumed = surface.overlays_mut().handle_owner_message(
+                    message.message,
+                    message.wParam,
+                    message.lParam,
+                );
+                let events = surface.overlays_mut().drain_events();
+                (consumed, events)
+            } else {
+                (false, Vec::new())
+            };
+            if !events.is_empty() && !app.driven {
+                app.deliver_scene_events(events)?;
+            }
+            if consumed {
+                return Ok((owner, false, true));
+            }
+        }
         // Composited `prim-*` scenes handle Tab, Enter, Space, arrows, and IME
         // directly in `SceneHost` rather than through Win32 `IsDialogMessageW`.
         if app
@@ -2065,23 +2051,6 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 app.request_close(id)?;
             }
             return Ok((owner, false, true));
-        }
-        if message.message == WM_SYSKEYDOWN
-            && message.wParam as u16 == VK_DOWN
-            && message.lParam & (1 << 29) != 0
-            && message.lParam & (1 << 30) == 0
-        {
-            // SAFETY: Query the focus on this UI thread.
-            let focus = unsafe { GetFocus() };
-            if let Some(key) = app.surface.at(id).and_then(|s| s.key(focus))
-                && app
-                    .surface
-                    .at(id)
-                    .is_some_and(|s| s.kind(key) == crate::view::Control::MenuButton)
-            {
-                app.open_menu_button(key);
-                return Ok((owner, false, true));
-            }
         }
         if app.surface_key(message)? {
             return Ok((owner, false, true));
@@ -2103,17 +2072,6 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 || modal::has_open_popup(focus))
         {
             return Ok((owner, true, false));
-        }
-        if plain
-            && message.lParam & (1 << 30) == 0
-            && let Some(focused_key) = app.surface.at(id).and_then(|s| s.key(focus))
-        {
-            use crate::view::Control;
-            let focused_kind = app.surface.at(id).map(|s| s.kind(focused_key));
-            if let (Some(Control::MenuButton), VK_RETURN | VK_DOWN) = (focused_kind, key) {
-                app.open_menu_button(focused_key);
-                return Ok((owner, false, true));
-            }
         }
         if key == VK_ESCAPE && app.surface.is_dialog(id) && plain {
             if modal::takes_escape(focus, message) {
@@ -2201,6 +2159,12 @@ pub(crate) unsafe extern "system" fn window_proc(
                 if app.driven {
                     return (Ok(()), Vec::new());
                 }
+                if let Some(id) = app.surface.for_handle(hwnd) {
+                    if app.window_blocked(id) {
+                        return (Ok(()), Vec::new());
+                    }
+                    let _ = app.select_surface(id);
+                }
                 let res = app.deliver_scene_events(wire_events);
                 let a11y = app.take_pending_a11y();
                 (res, a11y)
@@ -2212,6 +2176,38 @@ pub(crate) unsafe extern "system" fn window_proc(
                 fail_thread(error);
             }
         }
+        return 0;
+    }
+    if message == crate::scene::overlay::OVERLAY_EVENTS {
+        let _ = forward_overlay_owner_message(hwnd, message, wparam, lparam, false);
+        return 0;
+    }
+    if message == WM_TIMER && wparam == crate::scene::overlay::bridge::OVERLAY_TOOLTIP_TIMER_ID {
+        let _ = forward_overlay_owner_message(hwnd, message, wparam, lparam, true);
+        return 0;
+    }
+    if matches!(
+        message,
+        WM_MOVE
+            | WM_SIZE
+            | WM_ENTERSIZEMOVE
+            | WM_EXITSIZEMOVE
+            | WM_ACTIVATE
+            | WM_ACTIVATEAPP
+            | WM_CANCELMODE
+            | WM_DPICHANGED
+            | WM_KEYDOWN
+            | WM_SYSKEYDOWN
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_NCLBUTTONDOWN
+            | WM_NCRBUTTONDOWN
+            | WM_NCMBUTTONDOWN
+            | WM_NCXBUTTONDOWN
+    ) && forward_overlay_owner_message(hwnd, message, wparam, lparam, false)
+    {
         return 0;
     }
     if let Some(scene_host) = crate::scene::lookup_host(hwnd) {
@@ -2250,6 +2246,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_MBUTTONDOWN
             | WM_MBUTTONDBLCLK
             | WM_MBUTTONUP
+            | WM_CONTEXTMENU
             | WM_MOUSEMOVE
             | WM_MOUSELEAVE
             | WM_MOUSEWHEEL
@@ -2389,10 +2386,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             run_queued_dialogs(hwnd);
             return 0;
         }
-        if message == MENU_EVENTS {
-            run_pending_menu(hwnd);
-            return 0;
-        }
         match message {
             WM_CLOSE
             | WM_COMMAND
@@ -2478,7 +2471,12 @@ pub(crate) unsafe extern "system" fn window_proc(
                         return Ok(false);
                     }
                     match message {
-                        WM_CLOSE => app.request_close(id)?,
+                        WM_CLOSE => {
+                            if let Some(surface) = app.surface.at_mut(id) {
+                                surface.overlays_mut().dismiss_all();
+                            }
+                            app.request_close(id)?;
+                        }
                         WM_COMMAND
                             if lparam == 0
                                 && (wparam as u16) == IDCANCEL as u16
@@ -2498,7 +2496,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 x: (lparam as i16) as i32,
                                 y: ((lparam >> 16) as i16) as i32,
                             };
-                            if !app.open_context_menu(id, target, screen_pt) {
+                            if !app.open_context_menu(id, target, screen_pt)? {
                                 return Ok(false);
                             }
                         }
@@ -2612,7 +2610,14 @@ pub(crate) unsafe extern "system" fn window_proc(
                         .try_borrow_mut()
                         .ok()
                         .and_then(|mut state| {
-                            state.as_mut().map(|app| app.surface.forget_destroyed(hwnd))
+                            state.as_mut().map(|app| {
+                                if let Some(id) = app.surface.for_handle(hwnd)
+                                    && let Some(surface) = app.surface.at_mut(id)
+                                {
+                                    surface.overlays_mut().dismiss_all();
+                                }
+                                app.surface.forget_destroyed(hwnd)
+                            })
                         })
                         .unwrap_or(false)
                 });
@@ -2756,65 +2761,99 @@ fn run_queued_dialogs(hwnd: HWND) {
     }
 }
 
-fn run_pending_menu(hwnd: HWND) {
-    let pending = APP.with(|state| {
-        let Ok(mut state) = state.try_borrow_mut() else {
-            // Re-post so a re-entrant MENU_EVENTS never gets lost.
-            // SAFETY: `hwnd` is the pump window receiving `MENU_EVENTS`.
-            unsafe { PostMessageW(hwnd, MENU_EVENTS, 0, 0) };
-            return None;
-        };
-        let app = state.as_mut()?;
-        if app.pump.0 != hwnd
-            || app.menu_active
-            || app.pump_state != PumpState::Idle
-            || app.exited()
-        {
+/// Locate the nearest tooltip target for `start` in `tree`: either an explicit
+/// `overlay-kind="tooltip"` child of a `spec-kind="tooltip-owner"` ancestor, or
+/// the nearest ancestor carrying a non-empty plain `tooltip` attribute.
+fn resolve_tooltip_target(tree: &Tree, start: Key) -> Option<(Key, Option<String>)> {
+    let mut cur = Some(start);
+    while let Some(key) = cur {
+        if !tree.contains(key) {
             return None;
         }
-        let pending = app.pending_menu.take()?;
-        app.cancel_drag();
-        app.menu_active = true;
-        Some(pending)
-    });
-    let Some(pending) = pending else {
-        return;
-    };
-    let chosen = match PopupMenu::build(&pending.items) {
-        Ok(popup) => Ok(popup.track(pending.owner_hwnd, pending.anchor, pending.align_right)),
-        Err(error) => Err(error),
-    };
-    let result = APP.with(|state| {
+        let node = tree.node(key);
+        if node.attr("spec-kind") == Some("tooltip-owner") {
+            let mut stack: Vec<Key> = node.children.iter().rev().copied().collect();
+            while let Some(child_key) = stack.pop() {
+                if !tree.contains(child_key) {
+                    continue;
+                }
+                let child = tree.node(child_key);
+                if child.attr("overlay-kind") == Some("tooltip") {
+                    return Some((child_key, None));
+                }
+                if let crate::wire::Kind::Element(tag) = &child.kind
+                    && tag.is_empty()
+                {
+                    stack.extend(child.children.iter().rev().copied());
+                }
+            }
+        }
+        if let Some(text) = node.attr("tooltip").filter(|t| !t.is_empty()) {
+            return Some((key, Some(text.to_owned())));
+        }
+        cur = tree.parent(key);
+    }
+    None
+}
+
+/// Forward an owner window message into the surface's `OverlayBridge`, sync
+/// overlays when `sync_after` is true (tooltip timer tick), and deliver any
+/// resulting wire events (`"overlay-dismiss"` / overlay scene events) to Roc.
+fn forward_overlay_owner_message(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    sync_after: bool,
+) -> bool {
+    let (consumed, result, pending_a11y) = APP.with(|state| {
         let Ok(mut state) = state.try_borrow_mut() else {
-            return Ok(());
+            return (false, Ok(()), Vec::new());
         };
         let Some(app) = state.as_mut() else {
-            return Ok(());
+            return (false, Ok(()), Vec::new());
         };
-        app.menu_active = false;
-        if app.exited() {
-            return Ok(());
+        let Some(id) = app.surface.for_handle(hwnd) else {
+            return (false, Ok(()), Vec::new());
+        };
+        let (consumed, events, sync_res) = if let Some(surface) = app.surface.at_mut(id) {
+            let consumed = surface
+                .overlays_mut()
+                .handle_owner_message(message, wparam, lparam);
+            let sync_res = if sync_after {
+                surface.sync_overlays(&app.tree)
+            } else {
+                Ok(())
+            };
+            let events = surface.overlays_mut().drain_events();
+            (consumed, events, sync_res)
+        } else {
+            (false, Vec::new(), Ok(()))
+        };
+        if let Err(error) = sync_res {
+            let a11y = app.take_pending_a11y();
+            return (consumed, Err(error), a11y);
         }
-        let chosen_id = chosen?;
-        if let Some(item_node) =
-            menu::validate_choice(&app.tree, pending.source_key, &pending.items, chosen_id)
-            && app.select_key(pending.source_key)
-            && app.surface.selected() == pending.owner_surface
-            && let Some((node, listener)) = app.tree.mounted_event(item_node, "select")
-        {
-            app.deliver(Event::Turn {
-                node,
-                handler: listener.handler,
-                payload: Vec::new(),
-            })?;
-            app.drain_private()?;
-            app.wake();
-        }
-        Ok(())
+        let deliver_res = if !events.is_empty() && !app.driven {
+            if !app.window_blocked(id) {
+                let _ = app.select_surface(id);
+                app.deliver_scene_events(events)
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        let a11y = app.take_pending_a11y();
+        (consumed, deliver_res, a11y)
     });
+    for events in pending_a11y {
+        events.raise();
+    }
     if let Err(error) = result {
         fail_thread(error);
     }
+    consumed
 }
 
 /// Resolve the innermost `FileDropTarget` HWND under `client_pt` and whether
@@ -2909,7 +2948,7 @@ mod turn_tests {
             ("WAKE_PUMP", crate::win32::WAKE_PUMP),
             ("DIALOG_EVENTS", DIALOG_EVENTS),
             ("SPLIT_PANE_CHANGED", crate::win32::SPLIT_PANE_CHANGED),
-            ("MENU_EVENTS", MENU_EVENTS),
+            ("OVERLAY_EVENTS", crate::scene::overlay::OVERLAY_EVENTS),
             ("TURN_COMPLETE", TURN_COMPLETE),
             ("SCENE_A11Y_ACTION", SCENE_A11Y_ACTION),
             ("SCENE_CHILD_EVENTS", crate::scene::SCENE_CHILD_EVENTS),
@@ -2965,8 +3004,6 @@ mod turn_tests {
             close_requests: VecDeque::new(),
             dialogs: VecDeque::new(),
             dialog_active: false,
-            pending_menu: None,
-            menu_active: false,
             modal_depth: 0,
             input: InputState::default(),
             held_input: HeldInputQueue::default(),
@@ -4190,8 +4227,6 @@ mod turn_tests {
             close_requests: VecDeque::new(),
             dialogs: VecDeque::new(),
             dialog_active: false,
-            pending_menu: None,
-            menu_active: false,
             modal_depth: 0,
             input: InputState::default(),
             held_input: HeldInputQueue::default(),
@@ -4697,13 +4732,51 @@ mod turn_tests {
             .element(531, 530, 0, "prim-text-edit")
             .attr(531, "value", Some("hello"))
             .listen_with(531, 1005, "input", 1, 0)
-            // MenuButton (540)
-            .element(540, 3, 0, "ui-menu-button")
-            .attr(540, "title", Some("More"))
-            .element(541, 540, 0, "ui-menu-item")
-            .attr(541, "menu-key", Some("rename"))
-            .attr(541, "label", Some("Rename"))
-            .listen_with(541, 1007, "select", 1, 0)
+            // Pure-Roc MenuButton (540) with overlay-kind="menu" surface (541) and item (542)
+            .element(540, 3, 0, "prim-box")
+            .attr(540, "spec-kind", Some("menu-button"))
+            .attr(540, "a11y-role", Some("button"))
+            .attr(540, "a11y-name", Some("More"))
+            .attr(540, "tooltip", Some("More options"))
+            .listen_with(540, 1009, "click", 10, 0)
+            .element(541, 540, 0, "prim-box")
+            .attr(541, "overlay-kind", Some("menu"))
+            .attr(541, "overlay-open", Some("false"))
+            .attr(541, "overlay-placement", Some("bottom-start"))
+            .attr(541, "layout-dir", Some("column"))
+            .attr(541, "layout-min-w", Some("120"))
+            .attr(541, "layout-min-h", Some("36"))
+            .listen_with(541, 1010, "overlay-dismiss", 1, 0)
+            .element(542, 541, 0, "prim-box")
+            .attr(542, "a11y-role", Some("menu-item"))
+            .attr(542, "a11y-name", Some("Rename"))
+            .attr(542, "layout-min-w", Some("100"))
+            .attr(542, "layout-min-h", Some("30"))
+            .attr(542, "input-focusable", Some("true"))
+            .attr(542, "input-capture", Some("press"))
+            .listen_with(542, 1007, "click", 10, 0)
+            .element(543, 542, 0, "prim-text")
+            .text(544, 543, 0, "Rename")
+            // Pure-Roc ContextMenu (560) wrapping legacy ui-text (561) with cursor menu (563)
+            .element(560, 3, 0, "prim-box")
+            .attr(560, "spec-kind", Some("context-menu"))
+            .element(561, 560, 0, "ui-text")
+            .text(562, 561, 0, "Right-click target")
+            .element(563, 560, 0, "prim-box")
+            .attr(563, "overlay-kind", Some("menu"))
+            .attr(563, "overlay-open", Some("false"))
+            .attr(563, "overlay-placement", Some("cursor"))
+            .attr(563, "layout-dir", Some("column"))
+            .attr(563, "layout-min-w", Some("120"))
+            .attr(563, "layout-min-h", Some("36"))
+            .listen_with(563, 1011, "overlay-open-request", 1, 0)
+            .listen_with(563, 1012, "overlay-dismiss", 1, 0)
+            .element(564, 563, 0, "prim-box")
+            .attr(564, "a11y-role", Some("menu-item"))
+            .attr(564, "a11y-name", Some("Inspect"))
+            .attr(564, "layout-min-w", Some("100"))
+            .attr(564, "layout-min-h", Some("30"))
+            .listen_with(564, 1013, "click", 10, 0)
             // Control::Scene Toolbar with toolbar-button (550)
             .element(550, 3, 0, "prim-box")
             .attr(550, "spec-kind", Some("toolbar"))
@@ -4738,12 +4811,17 @@ mod turn_tests {
         let root = crate::wire::ROOT;
         let search_key = app.tree.key(530).unwrap();
         let edit_key = app.tree.key(531).unwrap();
-        let menu_hwnd = app
+        let mb_key = app.tree.key(540).unwrap();
+        let mb_menu_key = app.tree.key(541).unwrap();
+        let mb_item_key = app.tree.key(542).unwrap();
+        let ctx_text_hwnd = app
             .surface
             .at(root)
             .unwrap()
-            .spec_handle(app.tree.key(540).unwrap())
+            .spec_handle(app.tree.key(561).unwrap())
             .unwrap();
+        let ctx_menu_key = app.tree.key(563).unwrap();
+        let ctx_item_key = app.tree.key(564).unwrap();
         let tb_btn_key = app.tree.key(551).unwrap();
 
         // 1. Control::Scene Toolbar button spec introspection & click dispatch.
@@ -4778,17 +4856,188 @@ mod turn_tests {
             .unwrap();
         assert_eq!(received.borrow().last(), Some(&(1006, b"Enter|".to_vec())));
 
-        // 3. MenuButton click queues a PendingMenu (without blocking or borrowing).
-        app.command(menu_hwnd, BN_CLICKED as u16).unwrap();
-        let pending = app
-            .pending_menu
-            .take()
-            .expect("menu button should queue PendingMenu");
-        assert_eq!(pending.items.len(), 1);
-        assert_eq!(pending.items[0].key, "rename");
+        // 3. Pure-Roc MenuButton opens via OverlayBridge on RocSceneOverlay,
+        //    dispatches menu item click back to Roc, and dismisses cleanly on Escape.
+        app.surface
+            .at_mut(root)
+            .unwrap()
+            .overlays_mut()
+            .set_allow_dcomp(false);
         assert_eq!(
-            menu::validate_choice(&app.tree, pending.source_key, &pending.items, 1),
-            Some(app.tree.key(541).unwrap())
+            app.surface
+                .at(root)
+                .unwrap()
+                .overlays()
+                .attr_tooltip_text(mb_key),
+            Some("More options")
+        );
+        assert!(
+            !app.surface
+                .at(root)
+                .unwrap()
+                .overlays()
+                .is_open(mb_menu_key)
+        );
+        app.invoke_scene_click(mb_key).unwrap();
+        assert!(received.borrow().iter().any(|(h, _)| *h == 1009));
+
+        // Roc flips overlay-open="true" -> OverlayBridge mounts live RocSceneOverlay.
+        let mut open_mb = Commands::new();
+        open_mb.attr(541, "overlay-open", Some("true"));
+        let mut open_mb_batch = vec![0];
+        open_mb_batch.extend_from_slice(open_mb.bytes());
+        app.apply(&open_mb_batch).unwrap();
+        assert!(
+            app.surface
+                .at(root)
+                .unwrap()
+                .overlays()
+                .is_open(mb_menu_key)
+        );
+        let overlay_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .overlays()
+            .active_overlay_hwnd(mb_menu_key)
+            .expect("menu button overlay should have a live RocSceneOverlay HWND");
+        assert!(crate::scene::overlay::is_overlay_window(overlay_hwnd));
+
+        // Click the menu item inside the live RocSceneOverlay SceneHost and deliver to Roc.
+        {
+            let mut overlay_host = app
+                .surface
+                .at(root)
+                .unwrap()
+                .overlays()
+                .active_overlay_host_mut(mb_menu_key)
+                .expect("overlay host should be live");
+            let rect = overlay_host
+                .scene()
+                .node(host_scene::NodeId(mb_item_key as u64))
+                .expect("menu item should be laid out inside RocSceneOverlay")
+                .abs_rect;
+            let scale = overlay_host.scale();
+            let cx = (((rect.x0 + rect.x1) * 0.5) as f32 * scale).round() as u32;
+            let cy = (((rect.y0 + rect.y1) * 0.5) as f32 * scale).round() as u32;
+            let lparam = ((cy << 16) | (cx & 0xFFFF)) as LPARAM;
+            let _ = overlay_host.handle_message(WM_LBUTTONDOWN, 1, lparam);
+            let _ = overlay_host.handle_message(WM_LBUTTONUP, 0, lparam);
+        }
+        let item_events = app
+            .surface
+            .at_mut(root)
+            .unwrap()
+            .overlays_mut()
+            .drain_events();
+        assert!(
+            item_events.iter().any(|ev| ev.event == "click"),
+            "clicking menu item inside RocSceneOverlay should emit click: {item_events:?}"
+        );
+        app.deliver_scene_events(item_events).unwrap();
+        assert!(
+            received.borrow().iter().any(|(h, _)| *h == 1007),
+            "menu item click must reach Roc handler 1007"
+        );
+
+        // Escape dismisses the open menu overlay and dispatches "overlay-dismiss" ("escape") to Roc.
+        let consumed = app
+            .surface
+            .at_mut(root)
+            .unwrap()
+            .overlays_mut()
+            .handle_owner_message(WM_KEYDOWN, usize::from(VK_ESCAPE), 1);
+        assert!(consumed, "Escape must dismiss the open menu overlay");
+        assert!(
+            !app.surface
+                .at(root)
+                .unwrap()
+                .overlays()
+                .is_open(mb_menu_key)
+        );
+        let dismiss_events = app
+            .surface
+            .at_mut(root)
+            .unwrap()
+            .overlays_mut()
+            .drain_events();
+        app.deliver_scene_events(dismiss_events).unwrap();
+        assert!(
+            received
+                .borrow()
+                .iter()
+                .any(|(h, payload)| *h == 1010 && payload == b"escape"),
+            "Escape dismiss must deliver overlay-dismiss(\"escape\") to handler 1010"
+        );
+
+        // 4. ContextMenu wrapping legacy ui-text dispatches "overlay-open-request",
+        //    opens via OverlayBridge on RocSceneOverlay, clicks item, and dismisses on Escape.
+        assert!(
+            app.open_context_menu(root, ctx_text_hwnd, POINT { x: 20, y: 20 })
+                .unwrap(),
+            "WM_CONTEXTMENU on wrapped legacy text should dispatch overlay-open-request"
+        );
+        assert!(
+            received.borrow().iter().any(|(h, _)| *h == 1011),
+            "context menu open request must reach Roc handler 1011"
+        );
+
+        let mut open_ctx = Commands::new();
+        open_ctx
+            .attr(541, "overlay-open", Some("false"))
+            .attr(563, "overlay-open", Some("true"));
+        let mut open_ctx_batch = vec![0];
+        open_ctx_batch.extend_from_slice(open_ctx.bytes());
+        app.apply(&open_ctx_batch).unwrap();
+        assert!(
+            app.surface
+                .at(root)
+                .unwrap()
+                .overlays()
+                .is_open(ctx_menu_key)
+        );
+        assert!(
+            app.surface
+                .at(root)
+                .unwrap()
+                .overlays()
+                .active_overlay_hwnd(ctx_menu_key)
+                .is_some_and(crate::scene::overlay::is_overlay_window)
+        );
+
+        app.invoke_scene_click(ctx_item_key).unwrap();
+        assert!(received.borrow().iter().any(|(h, _)| *h == 1013));
+
+        let consumed = app
+            .surface
+            .at_mut(root)
+            .unwrap()
+            .overlays_mut()
+            .handle_owner_message(WM_KEYDOWN, usize::from(VK_ESCAPE), 1);
+        assert!(
+            consumed,
+            "Escape must dismiss the open context menu overlay"
+        );
+        assert!(
+            !app.surface
+                .at(root)
+                .unwrap()
+                .overlays()
+                .is_open(ctx_menu_key)
+        );
+        let ctx_dismiss = app
+            .surface
+            .at_mut(root)
+            .unwrap()
+            .overlays_mut()
+            .drain_events();
+        app.deliver_scene_events(ctx_dismiss).unwrap();
+        assert!(
+            received
+                .borrow()
+                .iter()
+                .any(|(h, payload)| *h == 1012 && payload == b"escape"),
+            "Escape dismiss on context menu must deliver overlay-dismiss(\"escape\") to handler 1012"
         );
     }
 

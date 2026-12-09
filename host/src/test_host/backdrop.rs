@@ -344,9 +344,9 @@ fn backdrop_repaints_only_what_shows_it() {
             .attr(12, "padding", Some("16"))
             .element(13, 12, 0, "ui-vstack");
         for row in 0..40 {
-            let id = 100 + row;
-            c.element(id, 13, 0, "ui-menu-button")
-                .attr(id, "title", Some("Item A"));
+            let id = 100 + row * 2;
+            c.element(id, 13, 0, "ui-folder-button")
+                .text(id + 1, id, 0, "Item A");
         }
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
@@ -359,7 +359,7 @@ fn backdrop_repaints_only_what_shows_it() {
 
     let inside = repainted(|| {
         host.apply(|c| {
-            c.attr(100, "title", Some("Item B"));
+            c.set_text(101, "Item B");
         });
     });
     assert_eq!(inside, 0, "a change inside a card repaints no backdrop");
@@ -563,8 +563,8 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
             .element(13, 12, 0, "ui-vstack")
             .element(14, 13, 0, "ui-file-button")
             .text(15, 14, 0, "Card Action")
-            .element(16, 13, 0, "ui-menu-button")
-            .attr(16, "title", Some("Menu"));
+            .element(16, 13, 0, "ui-folder-button")
+            .text(17, 16, 0, "Folder");
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
     let window = host.window();

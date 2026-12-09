@@ -16,12 +16,10 @@ use crate::Result;
 use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
 use crate::backdrop::{Backdrop, Material};
 use crate::controls::command_icon::ButtonIcon;
-use crate::controls::menu;
 use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::Progress;
 use crate::controls::scroll_view::{self, ScrollView};
 use crate::controls::split_pane::SplitPane;
-use crate::controls::tooltip::TooltipHost;
 use crate::display_preferences::DisplayPreferences;
 #[cfg(test)]
 use crate::layout::Placement;
@@ -31,6 +29,7 @@ use crate::layout::{
 };
 use crate::native;
 use crate::raster::Pixels;
+use crate::scene::overlay::bridge::OverlayBridge;
 use crate::shader::{self, BackdropBake, Inputs as ShaderInputs, ShaderView};
 use crate::style::{
     Appearance, AppearanceFont, ButtonEmphasis,
@@ -65,7 +64,6 @@ pub(crate) enum Control {
     Panel,
     ScrollView,
     SplitPane,
-    MenuButton,
     FileButton,
     FileDropTarget,
     FolderButton,
@@ -79,8 +77,7 @@ impl Control {
     fn from_tag(tag: &str) -> Result<Option<Self>> {
         let control = match tag {
             "" | "ui-vstack" | "ui-hstack" | "ui-spacer" | "ui-flex" | "ui-wrap" | "ui-grid"
-            | "ui-window-content" | "ui-dialog-content" | "ui-image-raster" | "ui-context-menu"
-            | "ui-menu-item" | "ui-menu-separator" => {
+            | "ui-window-content" | "ui-dialog-content" | "ui-image-raster" => {
                 return Ok(None);
             }
             "ui-window" => return Err("Ui.window must be the single outermost element".into()),
@@ -88,7 +85,6 @@ impl Control {
             "ui-panel" => Self::Panel,
             "ui-scroll-view" => Self::ScrollView,
             "ui-split-pane" => Self::SplitPane,
-            "ui-menu-button" => Self::MenuButton,
             "ui-file-button" => Self::FileButton,
             "ui-file-drop-target" => Self::FileDropTarget,
             "ui-folder-button" => Self::FolderButton,
@@ -102,31 +98,26 @@ impl Control {
     }
 
     pub(crate) fn is_push_button(self) -> bool {
-        matches!(
-            self,
-            Self::MenuButton | Self::FileButton | Self::FolderButton
-        )
+        matches!(self, Self::FileButton | Self::FolderButton)
     }
 
     pub(crate) fn is_button_class(self) -> bool {
         matches!(
             self,
-            Self::MenuButton | Self::FileButton | Self::FolderButton | Self::FileDropTarget
+            Self::FileButton | Self::FolderButton | Self::FileDropTarget
         )
     }
 
     /// Whether changes inside this control's subtree are reconciled by the control itself
     /// rather than mounted as independent child views.
     pub(super) fn owns_subtree(self) -> bool {
-        matches!(self, Self::ShaderView | Self::MenuButton | Self::Scene)
+        matches!(self, Self::ShaderView | Self::Scene)
     }
 
     fn theme(self) -> ControlTheme {
         match self {
             // The explorer class also darkens the scroll view's scrollbar.
-            Self::ScrollView | Self::MenuButton | Self::FileButton | Self::FolderButton => {
-                ControlTheme::Explorer
-            }
+            Self::ScrollView | Self::FileButton | Self::FolderButton => ControlTheme::Explorer,
             _ => ControlTheme::None,
         }
     }
@@ -140,7 +131,7 @@ impl Control {
         match self {
             Self::Text => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
             Self::Panel | Self::ScrollView | Self::SplitPane => (0, w!("STATIC"), 0),
-            Self::MenuButton | Self::FileButton | Self::FolderButton => {
+            Self::FileButton | Self::FolderButton => {
                 (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
             }
             Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
@@ -338,9 +329,6 @@ impl View {
                 )
             }
         };
-        if kind == Control::MenuButton {
-            theme::set_menu_chevron(handle, true);
-        }
         let mount_parts = || -> Result<_> {
             let picture = (kind == Control::Image)
                 .then(|| Picture::new(handle))
@@ -597,8 +585,10 @@ pub(crate) struct Surface {
     poll_views: BTreeSet<Key>,
     /// Mounted buttons marked `window-default`, for O(1) lookup and uniqueness checks.
     default_buttons: BTreeSet<Key>,
-    /// Lightweight per-window native tooltip host.
-    tooltips: TooltipHost,
+    /// Per-window Fluent 2 overlay bridge (`RocSceneOverlay` popups & tooltips).
+    overlays: OverlayBridge,
+    /// Wire keys in this window's subtree carrying `overlay-kind`, maintained incrementally.
+    overlay_keys: BTreeSet<Key>,
     /// Active OLE `IDropTarget` registration for live drag-over highlights.
     ole_drop: Option<crate::drop_target::RegisteredDropTarget>,
     scroll_position: i32,
@@ -650,7 +640,8 @@ impl Surface {
         let fonts = Fonts::new(dpi, preferences.text_scale)?;
         let appearance = Appearance::default();
         let palette = Palette::new(&appearance, window);
-        let tooltips = TooltipHost::new(window, palette.dark(), dpi);
+        let mut overlays = OverlayBridge::new(window);
+        overlays.set_dark(palette.dark());
         Ok(Self {
             window,
             content: ROOT,
@@ -677,7 +668,8 @@ impl Surface {
             handles: BTreeMap::new(),
             poll_views: BTreeSet::new(),
             default_buttons: BTreeSet::new(),
-            tooltips,
+            overlays,
+            overlay_keys: BTreeSet::new(),
             ole_drop: None,
             scroll_position: 0,
             last_focus: null_mut(),
@@ -879,69 +871,25 @@ impl Surface {
         self.views[&key].kind
     }
 
-    /// Compute the screen anchor directly beneath a `Ui.menu_button` and whether
-    /// the popup should right-align (RTL).
-    pub(crate) fn menu_button_anchor(&self, key: Key) -> Option<(POINT, bool)> {
-        let view = self.views.get(&key)?;
-        if view.kind != Control::MenuButton || !view.props.enabled {
-            return None;
-        }
-        let mut rect = RECT::default();
-        // SAFETY: `view.handle` is live on this thread.
-        unsafe {
-            if GetWindowRect(view.handle, &mut rect) == 0 {
-                return None;
-            }
-        }
-        let rtl = self.palette.rtl();
-        let x = if rtl { rect.right } else { rect.left };
-        Some((POINT { x, y: rect.bottom }, rtl))
-    }
-
-    /// Resolve a `"ui-context-menu"` ancestor and screen anchor point for a
+    /// Resolve the wire key under `target_hwnd` / `screen_pt` for a
     /// `WM_CONTEXTMENU` notification (mouse right-click or Shift+F10 keyboard).
-    pub(crate) fn context_menu_target(
+    pub(crate) fn context_menu_hit_key(
         &self,
         tree: &Tree,
         target_hwnd: HWND,
         screen_pt: POINT,
-    ) -> Option<(Key, POINT, bool)> {
+    ) -> Option<Key> {
         let keyboard = screen_pt.x == -1 && screen_pt.y == -1;
-        let start_key = if keyboard {
+        if keyboard {
             // SAFETY: Reading this thread's focused window.
             let focus = unsafe { GetFocus() };
             self.focus_key(focus).or_else(|| self.key(target_hwnd))
         } else {
-            let mut client_pt = screen_pt;
-            // SAFETY: Converting screen coordinates to client coordinates of our window.
-            unsafe { ScreenToClient(self.window, &mut client_pt) };
             let from_hwnd = (target_hwnd != self.window)
                 .then(|| self.focus_key(target_hwnd))
                 .flatten();
             from_hwnd.or_else(|| self.hit_view_at(tree, screen_pt))
-        }?;
-        let menu_key = menu::find_context_menu(tree, start_key)?;
-        let anchor = if keyboard {
-            let mut rect = RECT::default();
-            let focus_hwnd = self
-                .views
-                .get(&start_key)
-                .map(|v| v.handle)
-                .unwrap_or(self.window);
-            // SAFETY: `focus_hwnd` is live on this thread.
-            unsafe { GetWindowRect(focus_hwnd, &mut rect) };
-            POINT {
-                x: if self.palette.rtl() {
-                    rect.right
-                } else {
-                    rect.left
-                },
-                y: rect.bottom,
-            }
-        } else {
-            screen_pt
-        };
-        Some((menu_key, anchor, self.palette.rtl()))
+        }
     }
 
     /// Find the deepest visible view whose screen rectangle contains `screen_pt`,
@@ -973,9 +921,12 @@ impl Surface {
         best.map(|(_, key)| key)
     }
 
-    #[cfg(test)]
-    pub(crate) fn tooltips(&self) -> &TooltipHost {
-        &self.tooltips
+    pub(crate) fn overlays(&self) -> &OverlayBridge {
+        &self.overlays
+    }
+
+    pub(crate) fn overlays_mut(&mut self) -> &mut OverlayBridge {
+        &mut self.overlays
     }
 
     /// Apply the window ground and layer newly created controls while they are
@@ -1312,7 +1263,7 @@ impl Surface {
         self.font = font;
         self.fonts = fonts;
         self.ui_fonts = ui_fonts;
-        self.tooltips.set_theme(self.palette.dark(), dpi);
+        self.overlays.set_dark(self.palette.dark());
         self.scroll_position =
             ((i64::from(self.scroll_position) * i64::from(dpi)) / i64::from(self.dpi)) as i32;
         self.dpi = dpi;
@@ -1337,6 +1288,7 @@ impl Surface {
             }
         }
         self.arrange(tree)?;
+        self.sync_overlays(tree)?;
         self.reveal_focus(tree, true)
     }
 
@@ -1385,7 +1337,9 @@ impl Surface {
     pub(crate) fn clear_children(&mut self) {
         self.cards = backdrops::CardBackdrops::default();
         self.ole_drop = None;
-        self.tooltips.clear();
+        self.overlays.dismiss_all();
+        self.overlays.clear_attr_tooltips();
+        self.overlay_keys.clear();
         self.views.clear();
         self.handles.clear();
         self.poll_views.clear();

@@ -48,7 +48,7 @@ impl Surface {
         let repaint = std::mem::take(&mut self.repaint);
         let redrawn = native::covered(switched || repaint, || {
             let redrawn = theme::frame(self.window, &self.palette, brush, self.framed);
-            self.tooltips.set_theme(dark, self.dpi);
+            self.overlays.set_dark(dark);
             self.style_status();
             self.style_node(tree, self.content, background, None)
                 .map(|()| redrawn)
@@ -97,7 +97,7 @@ impl Surface {
         let Kind::Element(tag) = &node.kind else {
             return Ok(());
         };
-        if tag == "ui-dialog" {
+        if tag == "ui-dialog" || crate::scene::overlay::bridge::is_overlay_node(tree, key) {
             return Ok(());
         }
         if self.views.contains_key(&key) {
@@ -172,7 +172,6 @@ impl Surface {
                 Control::Panel
                     | Control::Text
                     | Control::Image
-                    | Control::MenuButton
                     | Control::FileButton
                     | Control::FolderButton
                     | Control::FileDropTarget
@@ -251,7 +250,7 @@ impl Surface {
         let node = tree.node(key);
         let palette = &self.palette;
         match view.kind {
-            Control::MenuButton | Control::FileButton | Control::FolderButton => {
+            Control::FileButton | Control::FolderButton => {
                 let button = palette.button(background, view.props.emphasis, false);
                 let disabled = palette.disabled_button(background);
                 theme::set_button(view.handle, button, disabled, palette.rtl());
@@ -288,6 +287,8 @@ impl Surface {
                 &tree.node(self.content).kind,
                 Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
             )
+            && (tree.node(self.content).attr("spec-kind") != Some("context-menu")
+                || subtree_is_pure_primitive(tree, self.content))
     }
 
     fn sync_top_level_scene(
@@ -331,6 +332,9 @@ impl Surface {
         self.default_buttons.clear();
         collect_window_defaults(tree, self.content, &mut self.default_buttons);
         self.check_default_button()?;
+        self.overlay_keys.clear();
+        collect_overlay_keys(tree, self.content, &mut self.overlay_keys);
+        self.sync_overlays(tree)?;
         self.mounted = true;
         Ok(())
     }
@@ -386,6 +390,9 @@ impl Surface {
             let _span = work::span(work::Span::Ground);
             self.sync_ground()?;
         }
+        self.overlay_keys.clear();
+        collect_overlay_keys(tree, self.content, &mut self.overlay_keys);
+        self.sync_overlays(tree)?;
         if let Some(focus) = focus {
             let reveal = focus.was_in_view;
             self.restore_focus(focus);
@@ -457,6 +464,10 @@ impl Surface {
             .collect();
         self.hide_doomed(&doomed);
         if !changes.removed.is_empty() {
+            for &key in &changes.removed {
+                self.overlay_keys.remove(&key);
+                self.overlays.remove_attr_tooltip(key);
+            }
             if !self.default_buttons.is_empty() {
                 for &key in &changes.removed {
                     self.default_buttons.remove(&key);
@@ -492,6 +503,15 @@ impl Surface {
         for key in changes.changed.iter().chain(changes.structure.iter()) {
             if scopes.get(key).is_some_and(|&id| id != owner) {
                 continue;
+            }
+            if tree.contains(*key) {
+                if crate::scene::overlay::bridge::is_overlay_node(tree, *key)
+                    && belongs_to_content(tree, *key, self.content)
+                {
+                    self.overlay_keys.insert(*key);
+                } else {
+                    self.overlay_keys.remove(key);
+                }
             }
             if let Some(target) = self.sync_target_cached(tree, *key, &mut target_cache)
                 && owns(&target)
@@ -609,6 +629,7 @@ impl Surface {
         for key in pictures {
             self.refresh_picture(tree, key)?;
         }
+        self.sync_overlays(tree)?;
         if let Some(focus) = focus {
             let reveal = focus.was_in_view;
             self.restore_focus(focus);
@@ -748,7 +769,7 @@ impl Surface {
             if owns(key) {
                 true
             } else {
-                self.tooltips.remove(view.handle);
+                self.overlays.remove_attr_tooltip(*key);
                 self.handles.remove(&(view.handle as usize));
                 self.poll_views.remove(key);
                 self.default_buttons.remove(key);
@@ -763,7 +784,7 @@ impl Surface {
         for &key in removed {
             self.raster_inputs.remove(&key);
             if let Some(view) = self.views.remove(&key) {
-                self.tooltips.remove(view.handle);
+                self.overlays.remove_attr_tooltip(key);
                 self.handles.remove(&(view.handle as usize));
                 self.poll_views.remove(&key);
                 self.default_buttons.remove(&key);
@@ -799,17 +820,24 @@ impl Surface {
                 ParentTarget::Open => {
                     let node = tree.node(key);
                     match &node.kind {
-                        Kind::Element(tag) if tag == "ui-dialog" => {
+                        Kind::Element(tag)
+                            if tag == "ui-dialog"
+                                || crate::scene::overlay::bridge::is_overlay_node(tree, key) =>
+                        {
                             cache.parents.insert(key, ParentTarget::Skip);
                             None
                         }
                         Kind::Element(tag) => {
-                            match Control::from_tag(tag).ok().flatten() {
-                                Some(kind) if kind.owns_subtree() => {
-                                    cache.parents.insert(key, ParentTarget::Owned(key));
-                                }
-                                _ => {
-                                    cache.parents.insert(key, ParentTarget::Open);
+                            if is_transparent_context_menu(tree, key) {
+                                cache.parents.insert(key, ParentTarget::Open);
+                            } else {
+                                match Control::from_tag(tag).ok().flatten() {
+                                    Some(kind) if kind.owns_subtree() => {
+                                        cache.parents.insert(key, ParentTarget::Owned(key));
+                                    }
+                                    _ => {
+                                        cache.parents.insert(key, ParentTarget::Open);
+                                    }
                                 }
                             }
                             Some(key)
@@ -834,9 +862,16 @@ impl Surface {
                 // Text and comments sit only below elements.
                 return cache.path.get(index + 1).copied();
             };
-            if tag == "ui-dialog" {
+            if tag == "ui-dialog" || crate::scene::overlay::bridge::is_overlay_node(tree, at) {
                 cache.parents.insert(at, ParentTarget::Skip);
                 return None;
+            }
+            if is_transparent_context_menu(tree, at) {
+                cache.parents.insert(at, ParentTarget::Open);
+                if index == 0 {
+                    return Some(at);
+                }
+                continue;
             }
             if index == 0 {
                 match Control::from_tag(tag).ok().flatten() {
@@ -956,8 +991,11 @@ impl Surface {
         work::count(Op::SyncVisit);
         let node = tree.node(key);
         if let Kind::Element(tag) = &node.kind {
-            if tag == "ui-dialog" {
+            if tag == "ui-dialog" || crate::scene::overlay::bridge::is_overlay_node(tree, key) {
                 return Ok(Below::Nothing);
+            }
+            if is_transparent_context_menu(tree, key) {
+                return Ok(Below::Children);
             }
             if let Some(kind) = Control::from_tag(tag)? {
                 let parent = self.parent_hwnd(tree, key);
@@ -994,10 +1032,6 @@ impl Surface {
                     Control::Panel | Control::ScrollView | Control::SplitPane | Control::Scene => {
                         String::new()
                     }
-                    Control::MenuButton => node
-                        .attr("title")
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| tree.caption(key)),
                     Control::FileDropTarget | Control::Image | Control::ShaderView => {
                         node.attr("label").unwrap_or("").into()
                     }
@@ -1056,8 +1090,8 @@ impl Surface {
                         tabular: node.attr("text-numerals") == Some("tabular"),
                     },
                 )?;
-                self.tooltips
-                    .set(view.handle, node.attr("tooltip").unwrap_or(""));
+                self.overlays
+                    .set_attr_tooltip(key, node.attr("tooltip").unwrap_or(""));
                 if matches!(kind, Control::Image | Control::ShaderView) || tag == "ui-status-text" {
                     let role = if tag == "ui-status-text" {
                         Role::Status {
@@ -1115,15 +1149,38 @@ impl Surface {
                     collect_window_defaults(tree, key, &mut self.default_buttons);
                     return Ok(Below::Nothing);
                 }
-                if kind == Control::MenuButton {
-                    return Ok(Below::Nothing);
-                }
                 return Ok(Below::Children);
             }
             return Ok(Below::Children);
         }
         Ok(Below::Nothing)
     }
+    /// Reconcile every `overlay-kind` wire subtree and active Fluent 2 tooltip
+    /// belonging to this window onto live `RocSceneOverlay` popup surfaces.
+    pub(crate) fn sync_overlays(&mut self, tree: &Tree) -> Result<()> {
+        if self.overlay_keys.is_empty()
+            && self.overlays.open_count() == 0
+            && self.overlays.auto_tooltip_open().is_none()
+        {
+            return Ok(());
+        }
+        let keys: Vec<Key> = self
+            .overlay_keys
+            .iter()
+            .copied()
+            .filter(|&k| tree.contains(k))
+            .collect();
+        let scale = self.dpi as f32 / 96.0;
+        let scene_host = &self.scene_host;
+        let views = &self.views;
+        self.overlays.sync_from_wire(
+            tree,
+            &keys,
+            |key| resolve_overlay_anchor_rect(tree, key, scene_host, views),
+            scale,
+        )
+    }
+
     pub(super) fn picture_pixels(&self, tree: &Tree, key: Key) -> Option<Arc<Pixels>> {
         let node = tree.node(key);
         match &node.kind {
@@ -1134,6 +1191,150 @@ impl Surface {
             _ => None,
         }
     }
+}
+
+/// Collect all `overlay-kind` wire nodes under `key` (excluding `ui-dialog`
+/// subtrees, which own their own top-level `Surface`).
+fn collect_overlay_keys(tree: &Tree, key: Key, out: &mut BTreeSet<Key>) {
+    if !tree.contains(key) {
+        return;
+    }
+    let node = tree.node(key);
+    let Kind::Element(tag) = &node.kind else {
+        return;
+    };
+    if tag == "ui-dialog" {
+        return;
+    }
+    if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
+        out.insert(key);
+    }
+    for &child in &node.children {
+        collect_overlay_keys(tree, child, out);
+    }
+}
+
+/// True when `key` sits inside `content` without crossing a `ui-dialog` boundary.
+fn belongs_to_content(tree: &Tree, mut key: Key, content: Key) -> bool {
+    loop {
+        if key == content {
+            return true;
+        }
+        let Some(parent) = tree.parent(key) else {
+            return false;
+        };
+        if matches!(&tree.node(parent).kind, Kind::Element(tag) if tag == "ui-dialog") {
+            return false;
+        }
+        key = parent;
+    }
+}
+
+/// True when `key` is a `spec-kind="context-menu"` wrapper that should stay
+/// transparent in legacy `Surface` mode so it can wrap either legacy `ui-*` or
+/// `prim-*` children seamlessly while its menu overlay runs in `OverlayBridge`.
+pub(super) fn is_transparent_context_menu(tree: &Tree, key: Key) -> bool {
+    if !tree.contains(key) {
+        return false;
+    }
+    let node = tree.node(key);
+    if node.attr("spec-kind") != Some("context-menu") {
+        return false;
+    }
+    (!node.listens("pointer-down") && !node.listens("key-down"))
+        || !subtree_is_pure_primitive(tree, key)
+}
+
+/// True when every non-overlay element under `key` is a `prim-*` (or empty fragment) node.
+fn subtree_is_pure_primitive(tree: &Tree, key: Key) -> bool {
+    if !tree.contains(key) {
+        return true;
+    }
+    let node = tree.node(key);
+    let Kind::Element(tag) = &node.kind else {
+        return true;
+    };
+    if !tag.is_empty() && !crate::scene::is_primitive_tag(tag) {
+        return false;
+    }
+    for &child in &node.children {
+        if crate::scene::overlay::bridge::is_overlay_node(tree, child) {
+            continue;
+        }
+        if !subtree_is_pure_primitive(tree, child) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolve the anchor screen `RECT` for an overlay or plain tooltip `key`.
+fn resolve_overlay_anchor_rect(
+    tree: &Tree,
+    key: Key,
+    scene_host: &Option<crate::scene::SceneHandle>,
+    views: &BTreeMap<Key, View>,
+) -> Option<RECT> {
+    if !tree.contains(key) {
+        return None;
+    }
+    let node = tree.node(key);
+    if matches!(
+        node.attr("overlay-placement").map(str::trim),
+        Some("cursor" | "center")
+    ) {
+        return None;
+    }
+    let anchor_key = if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
+        let mut cur = tree.parent(key);
+        while let Some(p) = cur {
+            if !tree.contains(p) {
+                return None;
+            }
+            if matches!(&tree.node(p).kind, Kind::Element(tag) if !tag.is_empty()) {
+                break;
+            }
+            cur = tree.parent(p);
+        }
+        cur?
+    } else {
+        key
+    };
+
+    if let Some(host) = scene_host
+        && let Ok(h) = host.inner().try_borrow()
+        && let Some(rect) = h.node_screen_rect(host_scene::NodeId(anchor_key as u64))
+    {
+        return Some(rect);
+    }
+
+    let mut cur = Some(anchor_key);
+    while let Some(k) = cur {
+        if let Some(view) = views.get(&k) {
+            if view.kind == Control::Scene {
+                if let Some(scene) = &view.scene
+                    && let Ok(h) = scene.inner().try_borrow()
+                    && let Some(rect) = h.node_screen_rect(host_scene::NodeId(anchor_key as u64))
+                {
+                    return Some(rect);
+                }
+                let mut rect = RECT::default();
+                // SAFETY: `view.handle` is live on this UI thread.
+                if unsafe { GetWindowRect(view.handle, &mut rect) } != 0 {
+                    return Some(rect);
+                }
+            } else if k == anchor_key {
+                let mut rect = RECT::default();
+                // SAFETY: `view.handle` is live on this UI thread.
+                if unsafe { GetWindowRect(view.handle, &mut rect) } != 0 {
+                    return Some(rect);
+                }
+            }
+            break;
+        }
+        cur = tree.parent(k);
+    }
+    None
 }
 
 /// Collect all primitive nodes under `key` marked `window-default="true"`.

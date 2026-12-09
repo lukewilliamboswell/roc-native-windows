@@ -282,8 +282,6 @@ pub(crate) enum Natural {
     Button {
         icon: i32,
     },
-    /// A dropdown menu button with trailing chevron.
-    MenuButton,
     /// Embedded composable UI scene (`prim-*`), with optional width/height fill or fixed DIP override.
     Scene {
         width: Option<i32>,
@@ -3241,11 +3239,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             ),
             Natural::Button { icon } => (
                 (m.text_width(caption, font, leaf.caption) + dip(30) + icon).max(dip(80)),
-                single_line(m),
-                true,
-            ),
-            Natural::MenuButton => (
-                (m.text_width(caption, font, leaf.caption) + dip(46)).max(dip(96)),
                 single_line(m),
                 true,
             ),

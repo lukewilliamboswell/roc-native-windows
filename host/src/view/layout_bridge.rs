@@ -446,7 +446,7 @@ impl Source for Nodes<'_> {
         let Kind::Element(tag) = &node.kind else {
             return Item::Skip;
         };
-        if tag == "ui-dialog" || tag == "ui-menu-item" || tag == "ui-menu-separator" {
+        if tag == "ui-dialog" || crate::scene::overlay::bridge::is_overlay_node(self.tree, key) {
             return Item::Skip;
         }
         if tag == "ui-spacer" {
@@ -477,7 +477,11 @@ impl Source for Nodes<'_> {
         }
         let surface = Font(self.font as usize);
         let Some(view) = self.views.get(&key) else {
-            let default_spacing = if tag == "ui-context-menu" { 0 } else { 8 };
+            let default_spacing = if node.attr("spec-kind") == Some("context-menu") {
+                0
+            } else {
+                8
+            };
             return Item::Stack {
                 row: tag == "ui-hstack",
                 padding: Edges::parse(node.attr("padding"), 0),
@@ -553,7 +557,6 @@ impl Source for Nodes<'_> {
             Control::FileButton | Control::FolderButton => Natural::Button {
                 icon: view.button_icon.width(self.dpi),
             },
-            Control::MenuButton => Natural::MenuButton,
             Control::Image => Natural::Fixed {
                 width: Some(number(node, "width", 128)),
                 height: number(node, "height", 96),
@@ -665,16 +668,14 @@ impl Source for Nodes<'_> {
 
     fn flex(&self, key: Key) -> bool {
         let node = self.tree.node(key);
-        if matches!(&node.kind, Kind::Element(tag) if tag == "ui-context-menu") {
+        if node.attr("spec-kind") == Some("context-menu") && !self.views.contains_key(&key) {
             return node
                 .children
                 .iter()
                 .copied()
                 .find(|&c| {
-                    matches!(
-                        &self.tree.node(c).kind,
-                        Kind::Element(tag) if tag != "ui-menu-item" && tag != "ui-menu-separator"
-                    )
+                    self.tree.contains(c)
+                        && !crate::scene::overlay::bridge::is_overlay_node(self.tree, c)
                 })
                 .is_some_and(|c| self.flex(c));
         }

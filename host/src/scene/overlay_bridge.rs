@@ -17,19 +17,14 @@
 //!   change, Escape, outside clicks, tooltip timer ticks) into `OverlayStack`
 //!   and `TooltipController`.
 
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "OverlayBridge is wired into the window route by Wave 4A integration"
-    )
-)]
-
-use std::cell::{Ref, RefCell, RefMut};
+use std::cell::RefCell;
+#[cfg(test)]
+use std::cell::{Ref, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
+use host_scene::NodeId;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
@@ -44,11 +39,12 @@ use crate::Result;
 use crate::wire::{Key as WireKey, Kind as WireKind, Node as WireNode, Tree as WireTree};
 
 use super::super::{SceneHost, SceneWireEvent};
+#[cfg(test)]
+use super::{BackdropEnvironment, OverlayBackdrop, PlacedOverlay, choose_backdrop};
 use super::{
-    BackdropEnvironment, DismissReason, OVERLAY_EVENTS, OverlayBackdrop, OverlayEvent, OverlayId,
-    OverlayKind, OverlayPlacement, OverlayRect, OverlayRequest, OverlayStack, PlacedOverlay,
-    PlacementMetrics, TooltipController, TooltipTiming, TooltipTrigger, TooltipUpdate,
-    choose_backdrop, is_overlay_window, tooltip_key_keeps_open,
+    DismissReason, OVERLAY_EVENTS, OverlayEvent, OverlayId, OverlayKind, OverlayPlacement,
+    OverlayRect, OverlayRequest, OverlayStack, PlacementMetrics, TooltipController, TooltipTiming,
+    TooltipTrigger, TooltipUpdate, is_overlay_window, tooltip_key_keeps_open,
 };
 
 /// Owner-window timer ID driving automatic tooltip hover/hide deadlines.
@@ -68,6 +64,7 @@ pub(crate) enum WireOverlayBackdrop {
     Smoke,
 }
 
+#[cfg(test)]
 impl WireOverlayBackdrop {
     /// Resolve this wire backdrop into the host's concrete `OverlayBackdrop`
     /// under `env`.
@@ -99,6 +96,7 @@ pub(crate) struct WireOverlaySpec {
     pub(crate) backdrop: WireOverlayBackdrop,
     pub(crate) dismiss_on_outside: bool,
     pub(crate) modal: bool,
+    #[cfg(test)]
     pub(crate) smoke: Option<[u8; 4]>,
     pub(crate) dark: bool,
     pub(crate) tooltip_trigger: WireTooltipTrigger,
@@ -160,6 +158,7 @@ pub(crate) fn parse_overlay_backdrop(raw: Option<&str>, kind: OverlayKind) -> Wi
 }
 
 /// Parse a `#RRGGBBAA` (or `#RRGGBB`) straight-alpha sRGB hex color.
+#[cfg(test)]
 pub(crate) fn parse_rgba_hex(raw: Option<&str>) -> Option<[u8; 4]> {
     let hex = raw?.trim().strip_prefix('#')?;
     match hex.len() {
@@ -254,10 +253,13 @@ pub(crate) fn parse_overlay_spec(tree: &WireTree, key: WireKey) -> Option<WireOv
         .or_else(|| parse_bool_attr(node.attr("a11y-modal")))
         .unwrap_or(kind == OverlayKind::Dialog);
 
-    let smoke_raw = theme_node
-        .and_then(|t| t.attr("overlay-smoke"))
-        .or_else(|| node.attr("overlay-smoke"));
-    let smoke = parse_rgba_hex(smoke_raw);
+    #[cfg(test)]
+    let smoke = {
+        let smoke_raw = theme_node
+            .and_then(|t| t.attr("overlay-smoke"))
+            .or_else(|| node.attr("overlay-smoke"));
+        parse_rgba_hex(smoke_raw)
+    };
 
     let dark = theme_node
         .and_then(|t| parse_bool_attr(t.attr("overlay-dark")))
@@ -294,6 +296,7 @@ pub(crate) fn parse_overlay_spec(tree: &WireTree, key: WireKey) -> Option<WireOv
         backdrop,
         dismiss_on_outside,
         modal,
+        #[cfg(test)]
         smoke,
         dark,
         tooltip_trigger,
@@ -539,6 +542,10 @@ pub(crate) struct OverlayBridge {
     tooltip_trigger: TooltipTrigger,
     auto_tooltip_open: Option<WireKey>,
     tooltip_timer_armed: bool,
+    /// Registered plain `tooltip` wire attributes keyed by control `WireKey`.
+    attr_tooltips: HashMap<WireKey, String>,
+    /// Current surface dark theme state for plain attribute tooltips.
+    dark: bool,
     start_instant: Instant,
     allow_dcomp: bool,
 }
@@ -556,18 +563,69 @@ impl OverlayBridge {
             tooltip_trigger: TooltipTrigger::Pointer,
             auto_tooltip_open: None,
             tooltip_timer_armed: false,
+            attr_tooltips: HashMap::new(),
+            dark: false,
             start_instant: Instant::now(),
             allow_dcomp: true,
         }
     }
 
+    /// Update the surface's dark-theme flag used by attribute-backed tooltips.
+    pub(crate) fn set_dark(&mut self, dark: bool) {
+        self.dark = dark;
+    }
+
+    /// Register, update, or clear a control's plain `tooltip` attribute text.
+    pub(crate) fn set_attr_tooltip(&mut self, key: WireKey, text: &str) {
+        if text.is_empty() {
+            self.remove_attr_tooltip(key);
+            return;
+        }
+        if self.attr_tooltips.get(&key).map(String::as_str) == Some(text) {
+            return;
+        }
+        self.attr_tooltips.insert(key, text.to_owned());
+    }
+
+    /// Remove a registered plain `tooltip` attribute and dismiss it if active.
+    pub(crate) fn remove_attr_tooltip(&mut self, key: WireKey) {
+        if self.attr_tooltips.remove(&key).is_some() && self.auto_tooltip_open == Some(key) {
+            let update = self.tooltip_controller.target_removed(key, self.now_ms());
+            self.apply_tooltip_update(update);
+        }
+    }
+
+    /// True if `key` currently has a non-empty plain `tooltip` attribute registered.
+    pub(crate) fn has_attr_tooltip(&self, key: WireKey) -> bool {
+        self.attr_tooltips.contains_key(&key)
+    }
+
+    /// Clear all registered plain `tooltip` attributes.
+    pub(crate) fn clear_attr_tooltips(&mut self) {
+        self.attr_tooltips.clear();
+    }
+
+    /// Inspect registered plain tooltip text for `key` in unit tests.
+    #[cfg(test)]
+    pub(crate) fn attr_tooltip_text(&self, key: WireKey) -> Option<&str> {
+        self.attr_tooltips.get(&key).map(String::as_str)
+    }
+
+    /// Number of registered plain attribute tooltips, for unit tests.
+    #[cfg(test)]
+    pub(crate) fn attr_tooltip_count(&self) -> usize {
+        self.attr_tooltips.len()
+    }
+
     /// Enable or disable DirectComposition on newly created overlay surfaces
     /// (falls back to GDI when false).
+    #[cfg(test)]
     pub(crate) fn set_allow_dcomp(&mut self, allow_dcomp: bool) {
         self.allow_dcomp = allow_dcomp;
     }
 
     /// Borrow the underlying `OverlayStack`.
+    #[cfg(test)]
     pub(crate) fn stack(&self) -> &OverlayStack {
         &self.stack
     }
@@ -628,15 +686,23 @@ impl OverlayBridge {
             }
         }
 
-        // If the tracked automatic tooltip disappeared from the tree, cancel it.
+        // If the tracked automatic tooltip disappeared from both the wire
+        // overlay set and registered `tooltip` attributes, cancel it.
         if let Some(auto_key) = self.auto_tooltip_open
             && !parsed.iter().any(|(k, _)| *k == auto_key)
+            && !self.attr_tooltips.contains_key(&auto_key)
         {
             let update = self
                 .tooltip_controller
                 .target_removed(auto_key, self.now_ms());
             self.apply_tooltip_update(update);
         }
+
+        // Check if an attribute-backed plain tooltip should be displayed.
+        let synthetic_tooltip: Option<(WireKey, String)> = self
+            .auto_tooltip_open
+            .filter(|k| !parsed.iter().any(|(pk, _)| pk == k))
+            .and_then(|k| self.attr_tooltips.get(&k).map(|text| (k, text.clone())));
 
         // 2. Determine desired open set.
         let mut desired: Vec<(WireKey, WireOverlaySpec)> = Vec::new();
@@ -652,7 +718,10 @@ impl OverlayBridge {
                 desired.push((key, spec));
             }
         }
-        let desired_set: HashSet<WireKey> = desired.iter().map(|(k, _)| *k).collect();
+        let mut desired_set: HashSet<WireKey> = desired.iter().map(|(k, _)| *k).collect();
+        if let Some((tip_key, _)) = &synthetic_tooltip {
+            desired_set.insert(*tip_key);
+        }
 
         // 3. Close overlays that are no longer desired open, or whose kind /
         //    modality / parent overlay changed.
@@ -660,12 +729,17 @@ impl OverlayBridge {
             desired.iter().map(|(k, s)| (*k, s)).collect();
         let mut to_close: Vec<(usize, WireKey, OverlayId)> = Vec::new();
         for (&key, active) in &self.active {
-            let keep = desired_map.get(&key).is_some_and(|spec| {
-                let next_parent = find_parent_overlay_key(tree, key, &desired_set);
-                spec.kind == active.spec.kind
-                    && spec.modal == active.spec.modal
-                    && next_parent == active.parent_wire_key
-            });
+            let keep_synthetic = synthetic_tooltip
+                .as_ref()
+                .is_some_and(|(tip_key, _)| *tip_key == key)
+                && active.spec.kind == OverlayKind::Tooltip;
+            let keep = keep_synthetic
+                || desired_map.get(&key).is_some_and(|spec| {
+                    let next_parent = find_parent_overlay_key(tree, key, &desired_set);
+                    spec.kind == active.spec.kind
+                        && spec.modal == active.spec.modal
+                        && next_parent == active.parent_wire_key
+                });
             if !keep {
                 let depth = if tree.contains(key) {
                     overlay_ancestor_depth(tree, key, &desired_set)
@@ -703,7 +777,14 @@ impl OverlayBridge {
                     .filter(|a| self.stack.contains(a.id))
                     .map(|a| a.id)
             });
-            let explicit_anchor = anchor_rect_fn(key).map(OverlayRect::from);
+            let explicit_anchor = anchor_rect_fn(key)
+                .or_else(|| {
+                    let pk = parent_wire_key?;
+                    let anchor_wire_key = tree.parent(key)?;
+                    let parent_host = self.active.get(&pk)?.host.try_borrow().ok()?;
+                    parent_host.node_screen_rect(NodeId(anchor_wire_key as u64))
+                })
+                .map(OverlayRect::from);
             let anchor = resolve_anchor_rect(
                 self.owner_hwnd,
                 &self.stack,
@@ -801,6 +882,90 @@ impl OverlayBridge {
                         host,
                     },
                 );
+            }
+        }
+
+        // 5. Open or refresh an active attribute-backed Fluent 2 tooltip.
+        if let Some((tip_key, tip_text)) = synthetic_tooltip {
+            let dark = self.dark;
+            let spec = WireOverlaySpec {
+                kind: OverlayKind::Tooltip,
+                open: true,
+                placement: OverlayPlacement::Top,
+                backdrop: WireOverlayBackdrop::Acrylic,
+                dismiss_on_outside: false,
+                modal: false,
+                #[cfg(test)]
+                smoke: None,
+                dark,
+                tooltip_trigger: WireTooltipTrigger::Automatic,
+                tooltip_delay_ms: DEFAULT_TOOLTIP_DELAY_MS,
+                tooltip_reshow_ms: DEFAULT_TOOLTIP_RESHOW_MS,
+                tooltip_hide_ms: 0,
+                title: tip_text.clone(),
+            };
+            let explicit_anchor = anchor_rect_fn(tip_key).map(OverlayRect::from);
+            let anchor =
+                resolve_anchor_rect(self.owner_hwnd, &self.stack, None, &spec, explicit_anchor);
+            let metrics = PlacementMetrics::tooltip(dpi, self.tooltip_trigger);
+            if let Some(existing_id) = self
+                .active
+                .get(&tip_key)
+                .filter(|a| self.stack.contains(a.id))
+                .map(|a| a.id)
+            {
+                let host_rc = self.active[&tip_key].host.clone();
+                let (size_dip, a11y_events) = {
+                    let mut host = host_rc
+                        .try_borrow_mut()
+                        .map_err(|_| "overlay scene host is busy".to_owned())?;
+                    host.set_dpi(dpi);
+                    host.sync_plain_tooltip(&tip_text, dark)
+                };
+                if let Some(events) = a11y_events {
+                    events.raise();
+                }
+                self.stack
+                    .reposition(existing_id, anchor, size_dip, spec.placement, Some(metrics))
+                    .map_err(|err| err.to_string())?;
+                if let Some(active) = self.active.get_mut(&tip_key) {
+                    active.spec = spec;
+                }
+            } else {
+                let mut request = OverlayRequest::new(
+                    OverlayKind::Tooltip,
+                    tip_text.clone(),
+                    anchor,
+                    OverlayPlacement::Top,
+                    default_measure_bounds(OverlayKind::Tooltip),
+                );
+                request.metrics = Some(metrics);
+                request.focusable = false;
+                request.allow_dcomp = self.allow_dcomp;
+                request.dark = dark;
+                request.transient_backdrop = true;
+                request.modal = false;
+
+                let id = self
+                    .stack
+                    .open_measured(&request, |host| {
+                        host.set_dpi(dpi);
+                        Ok(host.sync_plain_tooltip(&tip_text, dark))
+                    })
+                    .map_err(|err| err.to_string())?;
+                self.harvest_stack_events();
+                if let Some(host) = self.stack.scene_rc(id) {
+                    self.id_to_key.insert(id, tip_key);
+                    self.active.insert(
+                        tip_key,
+                        ActiveOverlay {
+                            id,
+                            parent_wire_key: None,
+                            spec,
+                            host,
+                        },
+                    );
+                }
             }
         }
 
@@ -910,6 +1075,7 @@ impl OverlayBridge {
     }
 
     /// True if `key` currently has a live open overlay surface.
+    #[cfg(test)]
     pub(crate) fn is_open(&self, key: WireKey) -> bool {
         self.active
             .get(&key)
@@ -925,6 +1091,7 @@ impl OverlayBridge {
     }
 
     /// Borrow the live `SceneHost` backing open overlay `key`.
+    #[cfg(test)]
     pub(crate) fn active_overlay_host(&self, key: WireKey) -> Option<Ref<'_, SceneHost>> {
         let entry = self.active.get(&key)?;
         if !self.stack.contains(entry.id) {
@@ -934,6 +1101,7 @@ impl OverlayBridge {
     }
 
     /// Mutably borrow the live `SceneHost` backing open overlay `key`.
+    #[cfg(test)]
     pub(crate) fn active_overlay_host_mut(&self, key: WireKey) -> Option<RefMut<'_, SceneHost>> {
         let entry = self.active.get(&key)?;
         if !self.stack.contains(entry.id) {
@@ -943,24 +1111,28 @@ impl OverlayBridge {
     }
 
     /// Return the live Win32 `HWND` for open overlay `key`.
+    #[cfg(test)]
     pub(crate) fn active_overlay_hwnd(&self, key: WireKey) -> Option<HWND> {
         let entry = self.active.get(&key)?;
         self.stack.hwnd(entry.id)
     }
 
     /// Return the resolved `PlacedOverlay` rect and side for open overlay `key`.
+    #[cfg(test)]
     pub(crate) fn active_overlay_placed(&self, key: WireKey) -> Option<PlacedOverlay> {
         let entry = self.active.get(&key)?;
         self.stack.placed(entry.id)
     }
 
     /// Return the `OverlayId` in `OverlayStack` for open overlay `key`.
+    #[cfg(test)]
     pub(crate) fn active_overlay_id(&self, key: WireKey) -> Option<OverlayId> {
         let entry = self.active.get(&key)?;
         self.stack.contains(entry.id).then_some(entry.id)
     }
 
     /// Return the last synced `WireOverlaySpec` for open overlay `key`.
+    #[cfg(test)]
     pub(crate) fn active_overlay_spec(&self, key: WireKey) -> Option<&WireOverlaySpec> {
         let entry = self.active.get(&key)?;
         self.stack.contains(entry.id).then_some(&entry.spec)
