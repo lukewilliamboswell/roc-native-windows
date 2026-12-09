@@ -183,6 +183,7 @@ Ui := [].{
 						Primitive.static_box(
 							{
 								layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+								paint: Primitive.Paint.{ fill_token: "@dialog.fill" },
 								extra_attrs: [
 									Engine.attr_s("layout-pad", has_subtitle.map(|show| if (show) "20,20,20,20" else "0,0,0,0")),
 									Engine.attr_s("layout-gap", has_subtitle.map(|show| if (show) "12" else "8")),
@@ -198,7 +199,10 @@ Ui := [].{
 					[],
 					[
 						Primitive.static_box(
-							{ layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0) } },
+							{
+								layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0) },
+								paint: Primitive.Paint.{ fill_token: "@dialog.fill" },
+							},
 							[
 								FluentLayout.hosted_vstack(
 									{ padding: 20, spacing: 12, align: Stretch },
@@ -213,7 +217,7 @@ Ui := [].{
 											pad: Primitive.edges_all(16.0),
 										},
 										paint: Primitive.Paint.{
-											fill_token: "@layer.default",
+											fill_token: "@dialog.footer",
 											border_token: "@stroke.divider",
 											border_width: PerEdge(Primitive.Edges.{ top: 1.0, right: 0.0, bottom: 0.0, left: 0.0 }),
 										},
@@ -4570,4 +4574,41 @@ expect {
 
 	ui_wire_contains(bar_bytes, "1|assertive|action-aborted|roc.infobar.error|Error: Disk full")
 		and ui_wire_contains(triggers_bytes, "a11y-action")
+}
+
+## `Ui.dialog` paints its root container with opaque `@dialog.fill` in both
+## `NoFooter` and `Footer` branches, and paints the footer with `@dialog.footer`.
+expect {
+	no_footer_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			Bool.True,
+			|open| Ui.dialog(
+				{
+					title: Engine.const("Confirm"),
+					open: open.signal(),
+					on_close_request: open.set_value(|_, _| Bool.False),
+				},
+				Ui.text(Engine.const("Body")),
+			),
+		),
+	)
+	with_footer_bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			Bool.True,
+			|open| Ui.dialog(
+				{
+					title: Engine.const("Confirm"),
+					open: open.signal(),
+					on_close_request: open.set_value(|_, _| Bool.False),
+					footer: Footer(Ui.text(Engine.const("Actions"))),
+				},
+				Ui.text(Engine.const("Body")),
+			),
+		),
+	)
+
+	ui_wire_contains(no_footer_bytes, "@dialog.fill")
+		and ui_wire_contains(with_footer_bytes, "@dialog.fill")
+		and ui_wire_contains(with_footer_bytes, "@dialog.footer")
+		and !ui_wire_contains(with_footer_bytes, "@layer.default")
 }

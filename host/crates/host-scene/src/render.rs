@@ -712,23 +712,71 @@ fn paint_node_self(
             if let Some(node) = scene.nodes.get(&node_id) {
                 paint_box_chrome(ctx, node, transform);
                 let rect = node.abs_rect;
-                let clip_ellipsis = node.text_props.wrap == TextWrap::Ellipsis;
                 let origin = Point::new(
                     rect.x0 + f64::from(node.layout_props.pad.left),
                     rect.y0 + f64::from(node.layout_props.pad.top),
                 );
-                if clip_ellipsis {
-                    ctx.set_transform(transform);
-                    let clip_path = rect.to_path(0.1);
-                    ctx.push_clip_layer(&clip_path);
-                }
                 if let Some(layout) = node.cached_text_layout.as_ref() {
+                    let clip_rect = match node.text_props.wrap {
+                        TextWrap::Ellipsis => Some(rect),
+                        TextWrap::Wrap => {
+                            let inner_w = (rect.width()
+                                - f64::from(
+                                    node.layout_props.pad.left + node.layout_props.pad.right,
+                                ))
+                            .max(0.0);
+                            let inner_h = (rect.height()
+                                - f64::from(
+                                    node.layout_props.pad.top + node.layout_props.pad.bottom,
+                                ))
+                            .max(0.0);
+                            let layout_w = f64::from(layout.full_width().max(layout.width()));
+                            let layout_h = f64::from(layout.height());
+                            let overflows_x = layout_w > inner_w + 0.5;
+                            let overflows_y = layout_h > inner_h + 0.5;
+                            if overflows_x || overflows_y {
+                                // Keep overhang headroom on any non-overflowing axis so
+                                // ascenders, descenders, and italic side bearings stay
+                                // crisp while strictly confining overflow to `rect`.
+                                let overhang = f64::from(node.text_props.font_size).max(4.0);
+                                let x0 = if overflows_x {
+                                    rect.x0
+                                } else {
+                                    rect.x0 - overhang
+                                };
+                                let x1 = if overflows_x {
+                                    rect.x1
+                                } else {
+                                    rect.x1 + overhang
+                                };
+                                let y0 = if overflows_y {
+                                    rect.y0
+                                } else {
+                                    rect.y0 - overhang
+                                };
+                                let y1 = if overflows_y {
+                                    rect.y1
+                                } else {
+                                    rect.y1 + overhang
+                                };
+                                Some(Rect::new(x0, y0, x1, y1))
+                            } else {
+                                None
+                            }
+                        }
+                        TextWrap::Nowrap => None,
+                    };
+                    if let Some(clip) = clip_rect {
+                        ctx.set_transform(transform);
+                        let clip_path = clip.to_path(0.1);
+                        ctx.push_clip_layer(&clip_path);
+                    }
                     let paint = PaintType::from(node.effective_text_color());
                     let text_transform = transform * Affine::translate((origin.x, origin.y));
                     draw_glyph_runs(ctx, resources, layout, text_transform, true, Some(&paint));
-                }
-                if clip_ellipsis {
-                    ctx.pop_layer();
+                    if clip_rect.is_some() {
+                        ctx.pop_layer();
+                    }
                 }
             }
         }

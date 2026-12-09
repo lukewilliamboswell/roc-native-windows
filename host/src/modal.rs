@@ -36,7 +36,6 @@ pub(crate) fn create(owner: HWND, route: WNDPROC, title: &str) -> Result<HWND> {
                 | WS_SYSMENU
                 | WS_THICKFRAME
                 | WS_CLIPCHILDREN
-                | WS_VSCROLL
                 | DS_MODALFRAME as u32,
             dwExtendedStyle: WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
             x: 0,
@@ -389,6 +388,9 @@ mod tests {
                 assert_eq!(String::from_utf16_lossy(&title[..count]), "Owned example");
                 assert_eq!(GetWindow(dialog, GW_OWNER), owner);
                 assert_eq!(IsWindowVisible(dialog), 0);
+                // SceneHost modal dialogs scroll via `prim-scroll`; classic Win32
+                // `WS_VSCROLL` must stay unset so Dark mode never paints a white scrollbar.
+                assert_eq!(GetWindowLongPtrW(dialog, GWL_STYLE) as u32 & WS_VSCROLL, 0);
                 let notes = CreateWindowExW(
                     0,
                     w!("EDIT"),

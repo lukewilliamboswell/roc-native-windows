@@ -46,6 +46,7 @@ use crate::viewport::{
 #[derive(Clone, Copy)]
 struct ParentLayoutContext {
     dir: Option<LayoutDir>,
+    is_grid: bool,
     is_stack: bool,
     is_scroll: bool,
     is_root_scroll: bool,
@@ -57,6 +58,7 @@ impl ParentLayoutContext {
     const fn root() -> Self {
         Self {
             dir: None,
+            is_grid: false,
             is_stack: false,
             is_scroll: false,
             is_root_scroll: false,
@@ -2556,6 +2558,30 @@ impl Scene {
             }
         }
 
+        // CSS Grid children default to `min-width: auto`, which lets wide
+        // intrinsic content blow out `minmax(0, 1fr)` tracks. Clamp to
+        // `min-width: 0` unless an explicit `layout-min-w` was set.
+        if is_relative && parent.is_grid && style.min_size.width == auto() {
+            style.min_size.width = length(0.0);
+        }
+
+        // Ellipsized text inside a `Column` or `Grid` keeps its natural width
+        // when it fits, but must never exceed its container's track/column width.
+        if is_relative
+            && (parent.dir == Some(LayoutDir::Column) || parent.is_grid)
+            && !parent.is_stack
+            && node.kind == NodeKind::Text
+            && node.text_props.wrap == TextWrap::Ellipsis
+            && node.layout_props.width == auto()
+        {
+            if style.min_size.width == auto() {
+                style.min_size.width = length(0.0);
+            }
+            if style.max_size.width == auto() {
+                style.max_size.width = percent(1.0);
+            }
+        }
+
         // Defect 2: Inside a `Row` (`Ui.hstack`), `Fill`-width text (`width: Fill`)
         // must take remaining horizontal space (`flex: 1 1 auto; min-width: 0`)
         // instead of claiming a 100% flex basis that squeezes sibling buttons.
@@ -2685,12 +2711,14 @@ impl Scene {
             id_map.insert(node_id, tid);
             tid
         } else {
+            let is_grid = node.layout_props.grid_columns != GridColumns::None;
             let child_parent = ParentLayoutContext {
-                dir: if node.layout_props.grid_columns != GridColumns::None {
+                dir: if is_grid {
                     None
                 } else {
                     Some(node.layout_props.dir)
                 },
+                is_grid,
                 is_stack,
                 is_scroll,
                 is_root_scroll,

@@ -388,6 +388,7 @@ pub(crate) struct Compositor {
     use_dcomp: bool,
     last_hwnd: HWND,
     bottom_inset_px: u32,
+    opaque_backdrop: Option<[u8; 3]>,
     force_full_upload: bool,
     blit_scratch: Vec<u8>,
 }
@@ -406,8 +407,21 @@ impl Compositor {
             use_dcomp: allow_dcomp,
             last_hwnd: null_mut(),
             bottom_inset_px: 0,
+            opaque_backdrop: None,
             force_full_upload: false,
             blit_scratch: Vec::new(),
+        }
+    }
+
+    /// Update the solid BGR backdrop color used to composite solid-backdrop
+    /// windows and modal dialogs (when no DWM or baked shader ground is active).
+    pub(crate) fn set_opaque_backdrop(&mut self, backdrop: Option<[u8; 3]>) {
+        if self.opaque_backdrop != backdrop {
+            self.opaque_backdrop = backdrop;
+            self.force_full_upload = true;
+            if let Some(surface) = &mut self.dcomp {
+                surface.needs_full = true;
+            }
         }
     }
 
@@ -509,20 +523,17 @@ impl Compositor {
             let _span = work::span(Span::SceneUpload);
             if let Some(surface) = self.dcomp.as_mut() {
                 // Keep Mica/Acrylic transparent (`DXGI_ALPHA_MODE_PREMULTIPLIED`
-                // over DWM). Only composite when `Material::Shader` has baked
-                // window pixels ready in `theme::ground`.
-                let upload_pixels = if let Some(shader_bg) = window_shader_backdrop(hwnd, fw, fh)
-                    && composite_premul_over_backdrop(
-                        fw,
-                        fh,
-                        pixels,
-                        &shader_bg,
-                        &mut self.blit_scratch,
-                    ) {
-                    self.blit_scratch.as_slice()
-                } else {
-                    pixels
-                };
+                // over DWM). Composite when `Material::Shader` has baked window
+                // pixels ready in `theme::ground`, or when no DWM/shader ground
+                // is active (solid windows and modal dialogs) over `opaque_backdrop`.
+                let upload_pixels = resolve_dcomp_upload_pixels(
+                    hwnd,
+                    fw,
+                    fh,
+                    pixels,
+                    self.opaque_backdrop,
+                    &mut self.blit_scratch,
+                );
                 surface.present(fw, fh, upload_pixels, &damage)
             } else {
                 None
@@ -542,7 +553,15 @@ impl Compositor {
             // SAFETY: `hwnd` is a live window on this UI thread.
             let hdc = unsafe { GetDC(hwnd) };
             if !hdc.is_null() {
-                blit_premul_to_dc(hdc, hwnd, fw, fh, pixels, &mut self.blit_scratch);
+                blit_premul_to_dc(
+                    hdc,
+                    hwnd,
+                    fw,
+                    fh,
+                    pixels,
+                    self.opaque_backdrop,
+                    &mut self.blit_scratch,
+                );
                 work::add(Op::SceneUpload, u64::from(fw) * u64::from(fh) * 4);
                 // SAFETY: Matches the `GetDC` call above.
                 unsafe { ReleaseDC(hwnd, hdc) };
@@ -588,7 +607,15 @@ impl Compositor {
         let h = eff_height_px.min(u32::from(u16::MAX)) as u16;
         self.render_damage(scene, w, h);
         if let Some((fw, fh, pixels)) = self.renderer.bgra_frame() {
-            blit_premul_to_dc(hdc, hwnd, fw, fh, pixels, &mut self.blit_scratch);
+            blit_premul_to_dc(
+                hdc,
+                hwnd,
+                fw,
+                fh,
+                pixels,
+                self.opaque_backdrop,
+                &mut self.blit_scratch,
+            );
         }
         self.force_full_upload = false;
         scene.clear_damage();
@@ -617,7 +644,15 @@ impl Compositor {
         {
             let hwnd = self.resolve_hwnd(hdc);
             if let Some((fw, fh, pixels)) = self.renderer.bgra_frame() {
-                blit_premul_to_dc(hdc, hwnd, fw, fh, pixels, &mut self.blit_scratch);
+                blit_premul_to_dc(
+                    hdc,
+                    hwnd,
+                    fw,
+                    fh,
+                    pixels,
+                    self.opaque_backdrop,
+                    &mut self.blit_scratch,
+                );
             }
             return;
         }
@@ -798,18 +833,56 @@ fn composite_premul_over_backdrop(
     }
 }
 
+/// Choose the BGRA8 pixel buffer to upload to DirectComposition.
+///
+/// - When `Material::Shader` has baked window pixels ready in `theme::ground`,
+///   composite premultiplied `pixels` over the baked shader backdrop.
+/// - When `theme::ground::current(hwnd).is_none()` (solid-backdrop windows and
+///   modal dialogs) and `opaque_backdrop` is configured, composite premultiplied
+///   `pixels` over `opaque_backdrop` so transparent areas never expose an
+///   un-erased Win32 surface.
+/// - When a DWM system material (`Mica` / `MicaAlt` / `Acrylic`) is active
+///   (`theme::ground::current(hwnd).is_some()`), return `pixels` unchanged so
+///   `DXGI_ALPHA_MODE_PREMULTIPLIED` lets the DWM backdrop show through cleanly.
+fn resolve_dcomp_upload_pixels<'a>(
+    hwnd: HWND,
+    fw: u32,
+    fh: u32,
+    pixels: &'a [u8],
+    opaque_backdrop: Option<[u8; 3]>,
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if let Some(shader_bg) = window_shader_backdrop(hwnd, fw, fh)
+        && composite_premul_over_backdrop(fw, fh, pixels, &shader_bg, scratch)
+    {
+        return scratch.as_slice();
+    }
+    if crate::theme::ground::current(hwnd).is_none()
+        && let Some(bgr) = opaque_backdrop
+        && composite_premul_over_backdrop(fw, fh, pixels, &ChildBackdrop::Solid(bgr), scratch)
+    {
+        return scratch.as_slice();
+    }
+    pixels
+}
+
 /// Blit a premultiplied BGRA8 frame to `hdc`, first compositing over `hwnd`'s
-/// resolved parent surface / baked shader / Mica key when available.
+/// resolved parent surface / baked shader / Mica key (or `opaque_backdrop`)
+/// when available.
 fn blit_premul_to_dc(
     hdc: HDC,
     hwnd: HWND,
     width: u32,
     height: u32,
     premul_bgra: &[u8],
+    opaque_backdrop: Option<[u8; 3]>,
     scratch: &mut Vec<u8>,
 ) {
-    if !hwnd.is_null()
-        && let Some(backdrop) = crate::theme::ground::child_backdrop(hwnd, width, height)
+    let backdrop = (!hwnd.is_null())
+        .then(|| crate::theme::ground::child_backdrop(hwnd, width, height))
+        .flatten()
+        .or_else(|| opaque_backdrop.map(ChildBackdrop::Solid));
+    if let Some(backdrop) = backdrop
         && composite_premul_over_backdrop(width, height, premul_bgra, &backdrop, scratch)
     {
         blit_frame_to_dc(hdc, width, height, scratch);
@@ -997,6 +1070,68 @@ mod tests {
             &inset_cap[bottom_row..bottom_row + 4],
             &[0x11, 0x22, 0x33, 0xFF]
         );
+
+        ground::forget(window.0);
+    }
+
+    #[test]
+    fn compositor_present_composites_solid_backdrop_and_preserves_mica_alpha() {
+        use crate::backdrop::Material;
+        use crate::theme::ground;
+        use host_scene::{NodeId, NodeKind};
+
+        crate::window::register_test_class();
+        let window = crate::window::create_window("comp-solid-backdrop").unwrap();
+        // SAFETY: Resize test HWND to a known non-empty client area on this thread.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::MoveWindow(window.0, 0, 0, 64, 64, 0);
+        }
+
+        // 2x1 premultiplied frame: transparent pixel + opaque green pixel.
+        let premul = [0u8, 0, 0, 0, 0x30, 0xA0, 0x10, 0xFF];
+        let dark_bgr = [0x28u8, 0x1D, 0x1A];
+        let mut scratch = Vec::new();
+
+        // 1. Solid backdrop (no active DWM/shader ground): transparent pixels
+        //    composite over `opaque_backdrop` with alpha=255.
+        ground::apply(window.0, None);
+        assert!(ground::current(window.0).is_none());
+        let solid_upload =
+            resolve_dcomp_upload_pixels(window.0, 2, 1, &premul, Some(dark_bgr), &mut scratch);
+        assert_eq!(
+            solid_upload,
+            &[0x28, 0x1D, 0x1A, 0xFF, 0x30, 0xA0, 0x10, 0xFF]
+        );
+
+        // 2. Mica / MicaAlt / Acrylic grounds: premultiplied pixels stay
+        //    transparent so DWM backdrop shows through cleanly.
+        for material in [Material::Mica, Material::MicaAlt, Material::Acrylic] {
+            ground::apply(window.0, Some((material, 0x0020_2020)));
+            assert!(ground::current(window.0).is_some());
+            let dwm_upload =
+                resolve_dcomp_upload_pixels(window.0, 2, 1, &premul, Some(dark_bgr), &mut scratch);
+            assert_eq!(
+                dwm_upload, &premul,
+                "{material:?} must preserve transparent premultiplied alpha"
+            );
+        }
+
+        // 3. Full `Compositor::present` on a solid-backdrop HWND composites the
+        //    scene's transparent regions over `opaque_backdrop` into `blit_scratch`.
+        ground::apply(window.0, None);
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        scene.create_node(root, NodeKind::Box);
+        scene.set_attr(root, "layout-w", "100%");
+        scene.set_attr(root, "layout-h", "100%");
+        scene.set_root(Some(root));
+
+        let mut comp = Compositor::new(true);
+        comp.set_hwnd(window.0);
+        comp.set_opaque_backdrop(Some(dark_bgr));
+        comp.present(window.0, &mut scene, 16, 16, 1.0).unwrap();
+        assert_eq!(comp.blit_scratch.len(), 16 * 16 * 4);
+        assert_eq!(&comp.blit_scratch[0..4], &[0x28, 0x1D, 0x1A, 0xFF]);
 
         ground::forget(window.0);
     }

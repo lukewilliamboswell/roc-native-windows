@@ -164,8 +164,10 @@ impl LayoutProps {
             GridColumns::None => {}
             GridColumns::Fixed(n) => {
                 style.display = Display::Grid;
-                style.grid_template_columns =
-                    vec![repeat(RepetitionCount::Count(n), vec![fr(1.0)])];
+                style.grid_template_columns = vec![repeat(
+                    RepetitionCount::Count(n),
+                    vec![minmax(length(0.0), fr(1.0))],
+                )];
                 if style.align_items == AlignItems::default() {
                     style.align_items = AlignItems::STRETCH;
                 }

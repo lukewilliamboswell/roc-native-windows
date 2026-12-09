@@ -723,10 +723,13 @@ impl SceneHost {
     }
 
     /// Update the opaque BGR fallback backdrop color used when compositing
-    /// deterministic PNG/GIF captures over transparent Mica/Acrylic backgrounds.
+    /// solid-backdrop windows/modal dialogs and deterministic PNG/GIF captures
+    /// over transparent Mica/Acrylic backgrounds.
     pub(crate) fn set_backdrop_colorref(&mut self, colorref: u32) {
         let [r, g, b, _] = colorref.to_le_bytes();
-        self.opaque_backdrop = Some([b, g, r]);
+        let bgr = Some([b, g, r]);
+        self.opaque_backdrop = bgr;
+        self.compositor.set_opaque_backdrop(bgr);
     }
 
     /// Update DPI (e.g. on `WM_DPICHANGED`).

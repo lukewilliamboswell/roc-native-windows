@@ -12,7 +12,7 @@
 use super::choice::{ChoiceKind, ChoicePalette};
 use super::collections::{DataGridPalette, ListViewPalette, TreeViewPalette};
 use super::split_pane::SplitPanePalette;
-use super::system_facts::{ContrastPalette, Rgba, SystemFacts};
+use super::system_facts::{ContrastPalette, CustomPalette, Rgba, SystemFacts};
 
 const WHITE: Rgba = Rgba::rgb(255, 255, 255);
 const BLACK: Rgba = Rgba::rgb(0, 0, 0);
@@ -169,6 +169,29 @@ pub(crate) fn readable(preferred: Rgba, foreground: Rgba, background: Rgba, mini
     }
 }
 
+/// Pick the lowest alpha >= `preferred_alpha` such that `with_alpha(base, alpha)`
+/// composited over both `bg1` and `bg2` meets `minimum` WCAG contrast, falling
+/// back to `readable(base, ink(bg2), bg2, minimum)`.
+#[must_use]
+fn readable_alpha_text(
+    base: Rgba,
+    preferred_alpha: u8,
+    bg1: Rgba,
+    bg2: Rgba,
+    minimum: f64,
+) -> Rgba {
+    for alpha in [preferred_alpha, 0xB8, 0xCC, 0xE0, 0xF0, 0xFF] {
+        let a = alpha.max(preferred_alpha);
+        let candidate = with_alpha(base, a);
+        let on1 = contrast_ratio(blend_over(candidate, bg1), bg1);
+        let on2 = contrast_ratio(blend_over(candidate, bg2), bg2);
+        if on1 >= minimum && on2 >= minimum {
+            return candidate;
+        }
+    }
+    readable(base, ink(bg2), bg2, minimum)
+}
+
 /// WinUI 3 7-shade system accent palette (`Dark3..Dark1`, `Accent`, `Light1..Light3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AccentPalette {
@@ -242,6 +265,7 @@ pub(crate) struct SceneTokens {
     pub(crate) reduced_motion: bool,
     pub(crate) accent_input: Rgba,
     pub(crate) contrast_palette: Option<ContrastPalette>,
+    pub(crate) custom_palette: Option<CustomPalette>,
     pub(crate) ui_font: String,
     small_font: String,
     body_font: String,
@@ -456,16 +480,18 @@ impl SceneTokens {
         } else {
             Some(facts.ui_font.as_str())
         };
-        Self::derive(
+        Self::derive_with_palette(
             facts.dark,
             facts.accent,
             facts.reduced_motion,
             font,
             facts.high_contrast,
+            facts.custom_palette,
         )
     }
 
-    /// Derive a [`SceneTokens`] table from explicit appearance parameters.
+    /// Derive a [`SceneTokens`] table from explicit appearance parameters using
+    /// the default system palette.
     #[must_use]
     pub(crate) fn derive(
         dark: bool,
@@ -473,6 +499,28 @@ impl SceneTokens {
         reduced_motion: bool,
         font_family: Option<&str>,
         high_contrast: Option<ContrastPalette>,
+    ) -> Self {
+        Self::derive_with_palette(
+            dark,
+            accent,
+            reduced_motion,
+            font_family,
+            high_contrast,
+            None,
+        )
+    }
+
+    /// Derive a [`SceneTokens`] table from explicit appearance parameters and
+    /// an optional app-supplied [`CustomPalette`] (ignored when `high_contrast`
+    /// is `Some`).
+    #[must_use]
+    pub(crate) fn derive_with_palette(
+        dark: bool,
+        accent: Rgba,
+        reduced_motion: bool,
+        font_family: Option<&str>,
+        high_contrast: Option<ContrastPalette>,
+        custom_palette: Option<CustomPalette>,
     ) -> Self {
         let ui_font = font_family
             .map(str::trim)
@@ -517,6 +565,7 @@ impl SceneTokens {
                 small_font,
                 body_font,
                 display_font,
+                custom_palette,
             )
         }
     }
@@ -551,6 +600,7 @@ impl SceneTokens {
             reduced_motion,
             accent_input: with_alpha(accent_input, 255),
             contrast_palette: Some(hc),
+            custom_palette: None,
             ui_font,
             small_font,
             body_font,
@@ -738,6 +788,7 @@ impl SceneTokens {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn derive_standard(
         dark: bool,
         accent: Rgba,
@@ -746,53 +797,68 @@ impl SceneTokens {
         small_font: String,
         body_font: String,
         display_font: String,
+        custom_palette: Option<CustomPalette>,
     ) -> Self {
-        let window = if dark {
-            Rgba::rgb(0x20, 0x20, 0x20)
-        } else {
-            Rgba::rgb(0xF3, 0xF3, 0xF3)
+        let custom = custom_palette.map(|cp| CustomPalette {
+            window: with_alpha(cp.window, 255),
+            surface: with_alpha(cp.surface, 255),
+            text: with_alpha(cp.text, 255),
+        });
+        let window = match custom {
+            Some(cp) => cp.window,
+            None if dark => Rgba::rgb(0x20, 0x20, 0x20),
+            None => Rgba::rgb(0xF3, 0xF3, 0xF3),
         };
-        let card_default = if dark {
-            rgba(0xFF, 0xFF, 0xFF, 0x0D)
-        } else {
-            rgba(0xFF, 0xFF, 0xFF, 0xB3)
+        let card_default = match custom {
+            Some(cp) => cp.surface,
+            None if dark => rgba(0xFF, 0xFF, 0xFF, 0x0D),
+            None => rgba(0xFF, 0xFF, 0xFF, 0xB3),
         };
-        let card_secondary = if dark {
-            rgba(0xFF, 0xFF, 0xFF, 0x08)
-        } else {
-            rgba(0xF6, 0xF6, 0xF6, 0x80)
+        let card_secondary = match custom {
+            Some(cp) => mix(cp.window, cp.surface, if dark { 55 } else { 45 }),
+            None if dark => rgba(0xFF, 0xFF, 0xFF, 0x08),
+            None => rgba(0xF6, 0xF6, 0xF6, 0x80),
         };
-        let card_elevated = if dark {
-            rgba(0xFF, 0xFF, 0xFF, 0x12)
-        } else {
-            WHITE
+        let card_elevated = match custom {
+            Some(cp) => mix(cp.surface, WHITE, if dark { 6 } else { 50 }),
+            None if dark => rgba(0xFF, 0xFF, 0xFF, 0x12),
+            None => WHITE,
         };
 
-        let text_primary = if dark {
-            rgba(0xFF, 0xFF, 0xFF, 0xFF)
-        } else {
-            rgba(0x00, 0x00, 0x00, 0xE4)
-        };
-        let text_secondary = if dark {
-            rgba(0xFF, 0xFF, 0xFF, 0xC5)
-        } else {
-            rgba(0x00, 0x00, 0x00, 0x9E)
-        };
-        let text_tertiary = if dark {
-            rgba(0xFF, 0xFF, 0xFF, 0x87)
-        } else {
-            rgba(0x00, 0x00, 0x00, 0x72)
-        };
-        let text_disabled = if dark {
-            rgba(0xFF, 0xFF, 0xFF, 0x5D)
-        } else {
-            rgba(0x00, 0x00, 0x00, 0x5C)
-        };
-        let text_inverse = if dark {
-            rgba(0x00, 0x00, 0x00, 0xE4)
-        } else {
-            rgba(0xFF, 0xFF, 0xFF, 0xFF)
-        };
+        let (text_primary, text_secondary, text_tertiary, text_disabled, text_inverse) =
+            if let Some(cp) = custom {
+                let on_surface = readable(cp.text, ink(cp.surface), cp.surface, 4.5);
+                let base_text = readable(on_surface, ink(cp.window), cp.window, 4.5);
+                (
+                    base_text,
+                    readable_alpha_text(
+                        base_text,
+                        if dark { 0xC5 } else { 0x9E },
+                        cp.window,
+                        cp.surface,
+                        4.5,
+                    ),
+                    with_alpha(base_text, if dark { 0x87 } else { 0x72 }),
+                    with_alpha(base_text, if dark { 0x5D } else { 0x5C }),
+                    ink(base_text),
+                )
+            } else if dark {
+                (
+                    rgba(0xFF, 0xFF, 0xFF, 0xFF),
+                    rgba(0xFF, 0xFF, 0xFF, 0xC5),
+                    rgba(0xFF, 0xFF, 0xFF, 0x87),
+                    rgba(0xFF, 0xFF, 0xFF, 0x5D),
+                    rgba(0x00, 0x00, 0x00, 0xE4),
+                )
+            } else {
+                (
+                    rgba(0x00, 0x00, 0x00, 0xE4),
+                    rgba(0x00, 0x00, 0x00, 0x9E),
+                    rgba(0x00, 0x00, 0x00, 0x72),
+                    rgba(0x00, 0x00, 0x00, 0x5C),
+                    rgba(0xFF, 0xFF, 0xFF, 0xFF),
+                )
+            };
         let text_primary_opaque = blend_over(text_primary, window);
 
         let control_default = if dark {
@@ -810,10 +876,11 @@ impl SceneTokens {
         } else {
             rgba(0xF9, 0xF9, 0xF9, 0x4D)
         };
-        let control_input_active = if dark {
-            rgba(0x1E, 0x1E, 0x1E, 0xB3)
-        } else {
-            rgba(0xFF, 0xFF, 0xFF, 0xFF)
+        let control_input_active = match custom {
+            Some(cp) if dark => with_alpha(cp.window, 0xCC),
+            Some(_) => WHITE,
+            None if dark => rgba(0x1E, 0x1E, 0x1E, 0xB3),
+            None => rgba(0xFF, 0xFF, 0xFF, 0xFF),
         };
         let control_disabled = if dark {
             rgba(0xFF, 0xFF, 0xFF, 0x0B)
@@ -830,10 +897,11 @@ impl SceneTokens {
         } else {
             rgba(0x00, 0x00, 0x00, 0x51)
         };
-        let control_solid = if dark {
-            Rgba::rgb(0x45, 0x45, 0x45)
-        } else {
-            WHITE
+        let control_solid = match custom {
+            Some(cp) if dark => mix(cp.surface, WHITE, 16),
+            Some(_) => WHITE,
+            None if dark => Rgba::rgb(0x45, 0x45, 0x45),
+            None => WHITE,
         };
         let control_alt_secondary = if dark {
             rgba(0x00, 0x00, 0x00, 0x19)
@@ -905,20 +973,21 @@ impl SceneTokens {
             rgba(0x00, 0x00, 0x00, 0x0F)
         };
         let smoke = rgba(0x00, 0x00, 0x00, 0x4D);
-        let layer_default = if dark {
-            rgba(0x3A, 0x3A, 0x3A, 0x4C)
-        } else {
-            rgba(0xFF, 0xFF, 0xFF, 0x80)
+        let layer_default = match custom {
+            Some(cp) => mix(cp.window, cp.surface, if dark { 70 } else { 65 }),
+            None if dark => rgba(0x3A, 0x3A, 0x3A, 0x4C),
+            None => rgba(0xFF, 0xFF, 0xFF, 0x80),
         };
-        let layer_alt = if dark {
-            rgba(0xFF, 0xFF, 0xFF, 0x0D)
-        } else {
-            WHITE
+        let layer_alt = match custom {
+            Some(cp) => cp.surface,
+            None if dark => rgba(0xFF, 0xFF, 0xFF, 0x0D),
+            None => WHITE,
         };
-        let acrylic_fallback = if dark {
-            Rgba::rgb(0x2C, 0x2C, 0x2C)
-        } else {
-            Rgba::rgb(0xF9, 0xF9, 0xF9)
+        let acrylic_fallback = match custom {
+            Some(cp) if dark => mix(cp.surface, WHITE, 4),
+            Some(cp) => cp.surface,
+            None if dark => Rgba::rgb(0x2C, 0x2C, 0x2C),
+            None => Rgba::rgb(0xF9, 0xF9, 0xF9),
         };
         let focus_outer = if dark {
             rgba(0xFF, 0xFF, 0xFF, 0xFF)
@@ -934,9 +1003,21 @@ impl SceneTokens {
         // WinUI 7-shade accent palette derivation (`FluentTokens.roc` lines 1486-1525).
         let accent_opaque = with_alpha(accent, 255);
         let pal = derive_accent_palette(accent_opaque);
-        let is_default_accent = accent_opaque == DEFAULT_WINUI_ACCENT;
+        let is_default_accent = accent_opaque == DEFAULT_WINUI_ACCENT && custom.is_none();
 
-        let accent_ref_bg = if dark {
+        let accent_ref_bg = if let Some(cp) = custom {
+            if dark {
+                if luminance(cp.surface) >= luminance(cp.window) {
+                    cp.surface
+                } else {
+                    cp.window
+                }
+            } else if luminance(cp.window) <= luminance(cp.surface) {
+                cp.window
+            } else {
+                cp.surface
+            }
+        } else if dark {
             // Representative elevated/tinted dark card surface (covers #202020, #282828,
             // #323A33 Forest Dark, and #33323D Iris Dark) so accent controls and nav
             // selection pills always clear WCAG 1.4.11 (>= 3.0:1) on cards as well as ground.
@@ -1074,7 +1155,10 @@ impl SceneTokens {
         let badge_accent_fill = if dark {
             blend_over(with_alpha(accent_default, 0x38), window)
         } else {
-            blend_over(with_alpha(accent_default, 0x24), WHITE)
+            blend_over(
+                with_alpha(accent_default, 0x24),
+                custom.map_or(WHITE, |cp| cp.surface),
+            )
         };
         let badge_accent_text = readable(text_accent, text_primary_opaque, badge_accent_fill, 4.5);
         let badge_neutral_fill = if dark {
@@ -1089,6 +1173,7 @@ impl SceneTokens {
             reduced_motion,
             accent_input: accent_opaque,
             contrast_palette: None,
+            custom_palette: custom,
             ui_font,
             small_font,
             body_font,
@@ -1713,7 +1798,8 @@ impl SceneTokens {
         }
 
         let header_bg = if self.dark {
-            Rgba::rgb(0x2D, 0x2D, 0x2D)
+            self.custom_palette
+                .map_or(Rgba::rgb(0x2D, 0x2D, 0x2D), |cp| mix(cp.surface, WHITE, 4))
         } else {
             TRANSPARENT_WHITE
         };
@@ -1791,7 +1877,8 @@ impl SceneTokens {
         }
 
         let bg = if self.dark {
-            Rgba::rgb(0x28, 0x28, 0x28)
+            self.custom_palette
+                .map_or(Rgba::rgb(0x28, 0x28, 0x28), |cp| cp.surface)
         } else {
             TRANSPARENT_WHITE
         };
@@ -1862,12 +1949,14 @@ impl SceneTokens {
         }
 
         let bg = if self.dark {
-            Rgba::rgb(0x28, 0x28, 0x28)
+            self.custom_palette
+                .map_or(Rgba::rgb(0x28, 0x28, 0x28), |cp| cp.surface)
         } else {
             TRANSPARENT_WHITE
         };
         let header_bg = if self.dark {
-            Rgba::rgb(0x2D, 0x2D, 0x2D)
+            self.custom_palette
+                .map_or(Rgba::rgb(0x2D, 0x2D, 0x2D), |cp| mix(cp.surface, WHITE, 4))
         } else {
             TRANSPARENT_WHITE
         };
@@ -2575,5 +2664,177 @@ mod tests {
         assert_eq!(light.split_pane_palette().hover, "#0000000F");
         assert_eq!(dark.split_pane_palette().hover, "#FFFFFF0B");
         assert_eq!(hc.split_pane_palette().pressed, "#8EE3F0FF");
+    }
+
+    #[test]
+    fn custom_palette_applies_in_dark_and_light_while_high_contrast_overrides() {
+        let cool_slate_dark = CustomPalette {
+            window: Rgba::rgb(0x11, 0x13, 0x1A),
+            surface: Rgba::rgb(0x1A, 0x1D, 0x28),
+            text: Rgba::rgb(0xF1, 0xF3, 0xF9),
+        };
+        let dark_facts = SystemFacts {
+            dark: true,
+            high_contrast: None,
+            accent: Rgba::rgb(0x63, 0x5B, 0xFF),
+            custom_palette: Some(cool_slate_dark),
+            dpi_scale: 1.0,
+            reduced_motion: false,
+            ui_font: "Segoe UI Variable Text".to_owned(),
+        };
+        let dark = SceneTokens::from_system_facts(&dark_facts);
+
+        // Core surfaces, dialogs, cards, layers, and text honor the cool-slate Dark palette
+        // instead of hardcoded #202020 / #2B2B2B neutral greys.
+        assert_eq!(
+            dark.resolve_color("@bg.solid").as_deref(),
+            Some("#11131AFF")
+        );
+        assert_eq!(
+            dark.resolve_color("@dialog.fill").as_deref(),
+            Some("#11131AFF")
+        );
+        assert_eq!(
+            dark.resolve_color("@dialog.footer").as_deref(),
+            Some("#11131AFF")
+        );
+        assert_eq!(
+            dark.resolve_color("@dialog.content").as_deref(),
+            Some("#1A1D28FF")
+        );
+        assert_eq!(
+            dark.resolve_color("@card.default").as_deref(),
+            Some("#1A1D28FF")
+        );
+        assert_eq!(
+            dark.resolve_color("@layer.alt").as_deref(),
+            Some("#1A1D28FF")
+        );
+        assert_ne!(
+            dark.resolve_color("@card.secondary").as_deref(),
+            Some("#FFFFFF08")
+        );
+        assert_ne!(
+            dark.resolve_color("@layer.default").as_deref(),
+            Some("#3A3A3A4C")
+        );
+        assert_eq!(
+            dark.resolve_color("@text.primary").as_deref(),
+            Some("#F1F3F9FF")
+        );
+
+        // Projected widget default palettes also honor CustomPalette (never #282828 / #2D2D2D).
+        assert_eq!(dark.data_grid_palette().bg, "#1A1D28FF");
+        assert_ne!(dark.data_grid_palette().header_bg, "#2D2D2DFF");
+        assert_eq!(dark.list_view_palette().bg, "#1A1D28FF");
+        assert_ne!(dark.list_view_palette().header_bg, "#2D2D2DFF");
+        assert_eq!(dark.tree_view_palette().bg, "#1A1D28FF");
+        assert_eq!(dark.choice_palette(ChoiceKind::ListBox).fill, "#1A1D28FF");
+        assert_ne!(
+            dark.choice_palette(ChoiceKind::ComboBox).popup_fill,
+            "#2C2C2CFF"
+        );
+
+        // WCAG AA contrast (>= 4.5:1) on both window and card surface.
+        assert!(contrast_on(dark.text_primary, cool_slate_dark.window) >= 4.5);
+        assert!(contrast_on(dark.text_primary, cool_slate_dark.surface) >= 4.5);
+        assert!(contrast_on(dark.text_secondary, cool_slate_dark.window) >= 4.5);
+        assert!(contrast_on(dark.text_secondary, cool_slate_dark.surface) >= 4.5);
+        assert!(contrast_on(dark.text_accent, cool_slate_dark.surface) >= 4.5);
+        assert!(contrast_ratio(dark.accent_default, cool_slate_dark.surface) >= 3.0);
+
+        // Light CustomPalette (warm lavender/indigo) also resolves cleanly and meets WCAG AA.
+        let iris_light = CustomPalette {
+            window: Rgba::rgb(0xF4, 0xF3, 0xFB),
+            surface: Rgba::rgb(0xFC, 0xFC, 0xFF),
+            text: Rgba::rgb(0x1C, 0x1A, 0x2E),
+        };
+        let light_facts = SystemFacts {
+            dark: false,
+            high_contrast: None,
+            accent: Rgba::rgb(0x63, 0x5B, 0xFF),
+            custom_palette: Some(iris_light),
+            dpi_scale: 1.0,
+            reduced_motion: false,
+            ui_font: "Segoe UI Variable Text".to_owned(),
+        };
+        let light = SceneTokens::from_system_facts(&light_facts);
+
+        assert_eq!(
+            light.resolve_color("@bg.solid").as_deref(),
+            Some("#F4F3FBFF")
+        );
+        assert_eq!(
+            light.resolve_color("@dialog.fill").as_deref(),
+            Some("#F4F3FBFF")
+        );
+        assert_eq!(
+            light.resolve_color("@dialog.footer").as_deref(),
+            Some("#F4F3FBFF")
+        );
+        assert_eq!(
+            light.resolve_color("@dialog.content").as_deref(),
+            Some("#FCFCFFFF")
+        );
+        assert_eq!(
+            light.resolve_color("@card.default").as_deref(),
+            Some("#FCFCFFFF")
+        );
+        assert_ne!(
+            light.resolve_color("@card.secondary").as_deref(),
+            Some("#F6F6F680")
+        );
+        assert_ne!(
+            light.resolve_color("@layer.default").as_deref(),
+            Some("#FFFFFF80")
+        );
+        assert_eq!(
+            light.resolve_color("@text.primary").as_deref(),
+            Some("#1C1A2EFF")
+        );
+        assert!(contrast_on(light.text_primary, iris_light.window) >= 4.5);
+        assert!(contrast_on(light.text_primary, iris_light.surface) >= 4.5);
+        assert!(contrast_on(light.text_secondary, iris_light.window) >= 4.5);
+        assert!(contrast_on(light.text_secondary, iris_light.surface) >= 4.5);
+        assert!(contrast_on(light.text_accent, iris_light.window) >= 4.5);
+
+        // High Contrast ALWAYS wins over CustomPalette.
+        let hc = aquatic_hc();
+        let hc_facts = SystemFacts {
+            high_contrast: Some(hc),
+            ..dark_facts.clone()
+        };
+        let hc_tokens = SceneTokens::from_system_facts(&hc_facts);
+        assert!(hc_tokens.high_contrast);
+        assert_eq!(hc_tokens.custom_palette, None);
+        assert_eq!(hc_tokens.resolve_rgba("@dialog.fill"), Some(hc.window));
+        assert_eq!(hc_tokens.resolve_rgba("@card.default"), Some(hc.window));
+        assert_eq!(
+            hc_tokens.resolve_rgba("@text.primary"),
+            Some(hc.window_text)
+        );
+
+        // SystemPalette (`custom_palette: None`) matches exact WinUI 3 defaults byte-for-byte.
+        let sys_dark_facts = SystemFacts {
+            dark: true,
+            high_contrast: None,
+            accent: DEFAULT_WINUI_ACCENT,
+            custom_palette: None,
+            dpi_scale: 1.0,
+            reduced_motion: false,
+            ui_font: "Segoe UI Variable Text".to_owned(),
+        };
+        assert_eq!(
+            SceneTokens::from_system_facts(&sys_dark_facts),
+            SceneTokens::default_dark()
+        );
+        let sys_light_facts = SystemFacts {
+            dark: false,
+            ..sys_dark_facts
+        };
+        assert_eq!(
+            SceneTokens::from_system_facts(&sys_light_facts),
+            SceneTokens::default_light()
+        );
     }
 }

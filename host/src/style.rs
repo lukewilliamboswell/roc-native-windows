@@ -459,6 +459,7 @@ pub(crate) mod native {
         background: COLORREF,
         foreground: COLORREF,
         accent: COLORREF,
+        custom_tokens: Option<super::Tokens>,
         caption: Option<COLORREF>,
         border: WindowBorder,
         corners: WindowCorners,
@@ -516,33 +517,37 @@ pub(crate) mod native {
                         && style & WS_EX_DLGMODALFRAME == 0
                         && crate::theme::ground::supported(material)
                 });
-                let (background, foreground) =
-                    if let (false, Some(tokens)) = (high_contrast, appearance.palette) {
-                        let tokens = tokens[usize::from(dark)];
-                        (tokens.window, tokens.text)
-                    } else if let Some(tone) =
-                        material.and_then(|material| material_tone(material, dark))
-                    {
-                        if dark {
-                            (tone, DARK.1)
-                        } else {
-                            (tone, GetSysColor(COLOR_WINDOWTEXT))
-                        }
-                    } else if dark {
-                        DARK
+                let custom_tokens = if !high_contrast {
+                    appearance.palette.map(|tokens| tokens[usize::from(dark)])
+                } else {
+                    None
+                };
+                let (background, foreground) = if let Some(tokens) = custom_tokens {
+                    (tokens.window, tokens.text)
+                } else if let Some(tone) =
+                    material.and_then(|material| material_tone(material, dark))
+                {
+                    if dark {
+                        (tone, DARK.1)
                     } else {
-                        let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
-                            (COLOR_BTNFACE, COLOR_BTNTEXT)
-                        } else {
-                            (COLOR_WINDOW, COLOR_WINDOWTEXT)
-                        };
-                        (GetSysColor(background), GetSysColor(foreground))
+                        (tone, GetSysColor(COLOR_WINDOWTEXT))
+                    }
+                } else if dark {
+                    DARK
+                } else {
+                    let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
+                        (COLOR_BTNFACE, COLOR_BTNTEXT)
+                    } else {
+                        (COLOR_WINDOW, COLOR_WINDOWTEXT)
                     };
+                    (GetSysColor(background), GetSysColor(foreground))
+                };
                 let ground = material.map(|material| (material, ground_key(background)));
                 Self {
                     background,
                     foreground,
                     accent,
+                    custom_tokens,
                     caption: match appearance.caption {
                         _ if high_contrast => None,
                         Caption::System => None,
@@ -628,6 +633,12 @@ pub(crate) mod native {
 
         pub(crate) fn accent(&self) -> COLORREF {
             self.accent
+        }
+
+        /// Active custom palette tokens for the resolved Light/Dark scheme, or
+        /// `None` when using `SystemPalette` or while High Contrast is active.
+        pub(crate) fn custom_tokens(&self) -> Option<super::Tokens> {
+            self.custom_tokens
         }
 
         pub(crate) fn rtl(&self) -> bool {
@@ -948,6 +959,7 @@ pub(crate) mod native {
                     background: 0x00f0_f0f0,
                     foreground: 0,
                     accent,
+                    custom_tokens: None,
                     caption: Some(accent),
                     border: WindowBorder::System,
                     corners: WindowCorners::System,
