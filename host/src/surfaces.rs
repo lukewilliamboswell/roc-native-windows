@@ -551,9 +551,58 @@ fn close_request(tree: &Tree, key: Key, required: bool) -> Result<Option<Key>> {
     }
 }
 
+/// Screen-space rectangle in virtual-screen pixels (`left <= right`, `top <= bottom`),
+/// used by startup window placement clamping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlacementRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
+/// Clamp `desired` into `work_area` so a restored or positioned startup window
+/// is never opened off-screen (e.g. on an unplugged monitor or above a top
+/// taskbar) and never exceeds the nearest monitor's work area.
+///
+/// - If `desired` already fits inside `work_area`, it is returned unchanged.
+/// - Width and height are capped to `work_area`'s dimensions.
+/// - Top-left is clamped into `[work_area.left, work_area.right - width]` and
+///   `[work_area.top, work_area.bottom - height]`, keeping the title bar visible.
+pub(crate) fn clamp_window_rect_to_work_area(
+    desired: PlacementRect,
+    work_area: PlacementRect,
+) -> PlacementRect {
+    let work_left = i64::from(work_area.left);
+    let work_top = i64::from(work_area.top);
+    let work_right = i64::from(work_area.right);
+    let work_bottom = i64::from(work_area.bottom);
+    let work_w = (work_right - work_left).max(0);
+    let work_h = (work_bottom - work_top).max(0);
+
+    let desired_w = (i64::from(desired.right) - i64::from(desired.left)).max(0);
+    let desired_h = (i64::from(desired.bottom) - i64::from(desired.top)).max(0);
+
+    let width = desired_w.min(work_w);
+    let height = desired_h.min(work_h);
+
+    let left = i64::from(desired.left).clamp(work_left, work_right - width);
+    let top = i64::from(desired.top).clamp(work_top, work_bottom - height);
+
+    PlacementRect {
+        left: left as i32,
+        top: top as i32,
+        right: (left + width) as i32,
+        bottom: (top + height) as i32,
+    }
+}
+
 #[cfg(windows)]
 mod native {
-    use super::{Declaration, PlanCache, Startup, StartupPosition, StartupState, Title};
+    use super::{
+        Declaration, PlacementRect, PlanCache, Startup, StartupPosition, StartupState, Title,
+        clamp_window_rect_to_work_area,
+    };
     use crate::Result;
     use crate::display_preferences::DisplayPreferences;
     use crate::modal::{self, Modal};
@@ -566,9 +615,11 @@ mod native {
     use crate::wire::{Changes, Key, ROOT, Tree};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    #[cfg(test)]
+    use windows_sys::Win32::Graphics::Gdi::MonitorFromWindow;
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
     };
     use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -578,24 +629,62 @@ mod native {
         WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
     };
 
+    impl From<RECT> for PlacementRect {
+        fn from(rect: RECT) -> Self {
+            Self {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            }
+        }
+    }
+
+    impl From<PlacementRect> for RECT {
+        fn from(rect: PlacementRect) -> Self {
+            Self {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            }
+        }
+    }
+
     fn place_startup(hwnd: HWND, startup: Startup) -> Result<()> {
         if let Some((width, height)) = startup.size
             && startup.state != StartupState::Fullscreen
         {
             size_client(hwnd, width, height)?;
         }
-        if startup.position == StartupPosition::System && startup.state != StartupState::Fullscreen
+        if startup.position == StartupPosition::System
+            && startup.state != StartupState::Fullscreen
+            && startup.size.is_none()
         {
             return Ok(());
         }
         // SAFETY: The validated HWND belongs to this thread and has yet to be shown.
         unsafe {
-            let monitor = match startup.position {
+            let mut current = RECT::default();
+            if GetWindowRect(hwnd, &mut current) == 0 {
+                return Err("could not measure the startup window".into());
+            }
+            let cur_w = (current.right - current.left).max(0);
+            let cur_h = (current.bottom - current.top).max(0);
+            let probe = match startup.position {
                 StartupPosition::At(x, y) => {
-                    MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST)
+                    let left = x.min(i32::MAX - cur_w);
+                    let top = y.min(i32::MAX - cur_h);
+                    RECT {
+                        left,
+                        top,
+                        right: left + cur_w,
+                        bottom: top + cur_h,
+                    }
                 }
-                _ => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                StartupPosition::Centered | StartupPosition::System => current,
             };
+            let monitor = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..MONITORINFO::default()
@@ -603,9 +692,8 @@ mod native {
             if GetMonitorInfoW(monitor, &mut info) == 0 {
                 return Err("could not read the startup window's monitor".into());
             }
-            let mut bounds = info.rcMonitor;
             let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
-            if startup.state == StartupState::Fullscreen {
+            let bounds: RECT = if startup.state == StartupState::Fullscreen {
                 let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
                 if SetWindowLongPtrW(
                     hwnd,
@@ -616,27 +704,35 @@ mod native {
                     return Err("could not set the startup window's fullscreen style".into());
                 }
                 flags |= SWP_FRAMECHANGED;
+                info.rcMonitor
             } else {
-                if GetWindowRect(hwnd, &mut bounds) == 0 {
-                    return Err("could not measure the startup window".into());
-                }
-                let work = info.rcWork;
-                let wide = work.right - work.left;
-                let high = work.bottom - work.top;
-                let width = (bounds.right - bounds.left).min(wide);
-                let height = (bounds.bottom - bounds.top).min(high);
-                let (x, y) = match startup.position {
-                    StartupPosition::At(x, y) => (x, y),
-                    _ => (
-                        work.left + (wide - width) / 2,
-                        work.top + (high - height) / 2,
-                    ),
+                let work = PlacementRect::from(info.rcWork);
+                let desired = match startup.position {
+                    StartupPosition::At(_, _) => PlacementRect::from(probe),
+                    StartupPosition::System => PlacementRect::from(current),
+                    StartupPosition::Centered => {
+                        let work_w = (i64::from(work.right) - i64::from(work.left)).max(0);
+                        let work_h = (i64::from(work.bottom) - i64::from(work.top)).max(0);
+                        let width = i64::from(cur_w).min(work_w);
+                        let height = i64::from(cur_h).min(work_h);
+                        let left = (i64::from(work.left) + (work_w - width) / 2) as i32;
+                        let top = (i64::from(work.top) + (work_h - height) / 2) as i32;
+                        PlacementRect {
+                            left,
+                            top,
+                            right: left.saturating_add(width as i32),
+                            bottom: top.saturating_add(height as i32),
+                        }
+                    }
                 };
-                bounds.left = x.clamp(work.left, work.right - width);
-                bounds.top = y.clamp(work.top, work.bottom - height);
-                bounds.right = bounds.left + width;
-                bounds.bottom = bounds.top + height;
-            }
+                let clamped = clamp_window_rect_to_work_area(desired, work);
+                if startup.position == StartupPosition::System
+                    && clamped == PlacementRect::from(current)
+                {
+                    return Ok(());
+                }
+                clamped.into()
+            };
             if !crate::native::set_window_pos(
                 hwnd,
                 null_mut(),
@@ -786,6 +882,75 @@ mod native {
                     work.right,
                     work.bottom
                 )
+            );
+
+            let current_work = || {
+                let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut m_info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..MONITORINFO::default()
+                };
+                assert_ne!(GetMonitorInfoW(m, &mut m_info), 0);
+                PlacementRect {
+                    left: m_info.rcWork.left,
+                    top: m_info.rcWork.top,
+                    right: m_info.rcWork.right,
+                    bottom: m_info.rcWork.bottom,
+                }
+            };
+
+            place_startup(
+                hwnd,
+                Startup {
+                    position: StartupPosition::At(-100_000, -100_000),
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            let neg_rect = rect();
+            let neg_work = current_work();
+            assert!(
+                neg_rect.0 >= neg_work.left
+                    && neg_rect.1 >= neg_work.top
+                    && neg_rect.2 <= neg_work.right
+                    && neg_rect.3 <= neg_work.bottom,
+                "unplugged negative monitor rect {neg_rect:?} must clamp inside work area {neg_work:?}"
+            );
+
+            place_startup(
+                hwnd,
+                Startup {
+                    position: StartupPosition::At(100_000, 100_000),
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            let pos_rect = rect();
+            let pos_work = current_work();
+            assert!(
+                pos_rect.0 >= pos_work.left
+                    && pos_rect.1 >= pos_work.top
+                    && pos_rect.2 <= pos_work.right
+                    && pos_rect.3 <= pos_work.bottom,
+                "unplugged positive monitor rect {pos_rect:?} must clamp inside work area {pos_work:?}"
+            );
+
+            place_startup(
+                hwnd,
+                Startup {
+                    size: Some((16_000, 16_000)),
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            let big_rect = rect();
+            let big_work = current_work();
+            assert!(
+                big_rect.0 >= big_work.left
+                    && big_rect.1 >= big_work.top
+                    && big_rect.2 <= big_work.right
+                    && big_rect.3 <= big_work.bottom,
+                "oversized startup rect {big_rect:?} must clamp inside work area {big_work:?}"
             );
 
             place_startup(
@@ -1797,5 +1962,199 @@ mod tests {
 
         element(&mut tree, 6, 4, "ui-dialog");
         assert!(WindowPlan::read(&tree, Some(false)).is_err());
+    }
+
+    #[test]
+    fn clamp_window_rect_keeps_on_screen_rect_unchanged() {
+        let work = PlacementRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let desired = PlacementRect {
+            left: 120,
+            top: 80,
+            right: 920,
+            bottom: 680,
+        };
+        assert_eq!(clamp_window_rect_to_work_area(desired, work), desired);
+    }
+
+    #[test]
+    fn clamp_window_rect_recovers_from_unplugged_monitors_and_top_taskbar() {
+        let primary = PlacementRect {
+            left: 0,
+            top: 40, // Top taskbar
+            right: 1920,
+            bottom: 1080,
+        };
+
+        // Window saved on a disconnected monitor to the left (negative coords).
+        let unplugged_left = PlacementRect {
+            left: -2560,
+            top: 120,
+            right: -1760,
+            bottom: 720,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(unplugged_left, primary),
+            PlacementRect {
+                left: 0,
+                top: 120,
+                right: 800,
+                bottom: 720,
+            }
+        );
+
+        // Window saved on a disconnected monitor to the right and below.
+        let unplugged_right = PlacementRect {
+            left: 3200,
+            top: 1400,
+            right: 4000,
+            bottom: 2000,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(unplugged_right, primary),
+            PlacementRect {
+                left: 1120,
+                top: 480,
+                right: 1920,
+                bottom: 1080,
+            }
+        );
+
+        // Title bar hidden above top taskbar (y < work.top) is pushed down so it stays visible.
+        let titlebar_hidden = PlacementRect {
+            left: 200,
+            top: -30,
+            right: 1000,
+            bottom: 570,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(titlebar_hidden, primary),
+            PlacementRect {
+                left: 200,
+                top: 40,
+                right: 1000,
+                bottom: 640,
+            }
+        );
+    }
+
+    #[test]
+    fn clamp_window_rect_caps_oversized_windows_and_handles_multi_monitor_coords() {
+        let work = PlacementRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Oversized height and width.
+        let oversized = PlacementRect {
+            left: 100,
+            top: 100,
+            right: 2600,
+            bottom: 1800,
+        };
+        assert_eq!(clamp_window_rect_to_work_area(oversized, work), work);
+
+        // Live secondary monitor to the left of primary (negative coordinates).
+        let left_monitor = PlacementRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let on_left = PlacementRect {
+            left: -1600,
+            top: 100,
+            right: -800,
+            bottom: 700,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(on_left, left_monitor),
+            on_left
+        );
+        let overhanging_left = PlacementRect {
+            left: -2100,
+            top: -50,
+            right: -1300,
+            bottom: 550,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(overhanging_left, left_monitor),
+            PlacementRect {
+                left: -1920,
+                top: 0,
+                right: -1120,
+                bottom: 600,
+            }
+        );
+
+        // Live secondary monitor to the right of primary (positive coordinates).
+        let right_monitor = PlacementRect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        let on_right = PlacementRect {
+            left: 2000,
+            top: 50,
+            right: 2800,
+            bottom: 650,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(on_right, right_monitor),
+            on_right
+        );
+        let overhanging_right = PlacementRect {
+            left: 3400,
+            top: 700,
+            right: 4200,
+            bottom: 1300,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(overhanging_right, right_monitor),
+            PlacementRect {
+                left: 3040,
+                top: 440,
+                right: 3840,
+                bottom: 1040,
+            }
+        );
+
+        // Extreme coordinates never overflow.
+        let extreme_neg = PlacementRect {
+            left: i32::MIN,
+            top: i32::MIN,
+            right: i32::MIN + 800,
+            bottom: i32::MIN + 600,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(extreme_neg, work),
+            PlacementRect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            }
+        );
+        let extreme_pos = PlacementRect {
+            left: i32::MAX - 800,
+            top: i32::MAX - 600,
+            right: i32::MAX,
+            bottom: i32::MAX,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(extreme_pos, work),
+            PlacementRect {
+                left: 1120,
+                top: 440,
+                right: 1920,
+                bottom: 1040,
+            }
+        );
     }
 }

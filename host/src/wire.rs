@@ -380,6 +380,11 @@ pub(crate) const SYSTEM_FACTS_EVENT: &str = "roc-system-facts";
 /// kind 121, `buffer_bridge`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const BUFFER_BIND_EVENT: &str = "roc-buffer-bind";
+/// Policy bit on opcode 11 (`LISTEN`) marking a document-level key listener
+/// (`Engine.on_document_key` in `roc-signals`).
+pub(crate) const DOCUMENT_KEY_POLICY: u32 = 16;
+/// Listener payload kind for keyboard events (`Engine.on_key` / `Engine.on_document_key`).
+pub(crate) const KEY_LISTENER_KIND: u8 = 4;
 const INDEXED_TAGS: [&str; 1] = [ASSET_IMAGE_TAG];
 const INDEXED_EVENTS: [&str; 3] = [RASTER_BIND_EVENT, SYSTEM_FACTS_EVENT, BUFFER_BIND_EVENT];
 
@@ -909,6 +914,9 @@ pub(crate) struct Tree {
     changes: Changes,
     tagged: BTreeMap<&'static str, BTreeSet<Key>>,
     listening: BTreeMap<&'static str, BTreeSet<Key>>,
+    /// Active document-level key registrations (`Engine.on_document_key`), in
+    /// mount order so reverse iteration finds the most recently mounted match.
+    document_keys: Vec<(Key, String)>,
 }
 
 impl Tree {
@@ -927,6 +935,7 @@ impl Tree {
             changes: Changes::default(),
             tagged: BTreeMap::new(),
             listening: BTreeMap::new(),
+            document_keys: Vec::new(),
         }
     }
 
@@ -1015,6 +1024,33 @@ impl Tree {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn listening(&self, event: &str) -> impl Iterator<Item = Key> + '_ {
         self.listening.get(event).into_iter().flatten().copied()
+    }
+
+    /// Whether any document-level key listeners are currently registered.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn has_document_keys(&self) -> bool {
+        !self.document_keys.is_empty()
+    }
+
+    /// Active document-level key registrations for `event` (`"keydown"` or
+    /// `"keyup"`), ordered most-recently-mounted first.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn document_key_listeners<'a>(
+        &'a self,
+        event: &'a str,
+    ) -> impl Iterator<Item = (Key, u32, Listener)> + 'a {
+        self.document_keys
+            .iter()
+            .rev()
+            .filter_map(move |(key, ev)| {
+                if ev != event {
+                    return None;
+                }
+                let (node, listener) = self.mounted_event(*key, event)?;
+                (listener.kind == KEY_LISTENER_KIND
+                    && (listener.policies & DOCUMENT_KEY_POLICY) != 0)
+                    .then_some((*key, node, listener))
+            })
     }
 
     pub(crate) fn event(&self, mut key: Key, name: &str) -> Option<(u32, Listener)> {
@@ -1141,7 +1177,26 @@ impl Tree {
         if let Some(event) = INDEXED_EVENTS.into_iter().find(|event| *event == name) {
             self.listening.entry(event).or_default().insert(key);
         }
+        let is_doc_key =
+            listener.kind == KEY_LISTENER_KIND && (listener.policies & DOCUMENT_KEY_POLICY) != 0;
+        if is_doc_key {
+            if !self
+                .document_keys
+                .iter()
+                .any(|(existing, event)| *existing == key && event == &name)
+            {
+                self.document_keys.push((key, name.clone()));
+            }
+        } else if !self.document_keys.is_empty() {
+            self.document_keys
+                .retain(|(existing, event)| !(*existing == key && event == &name));
+        }
         self.node_mut(key).listeners.insert(name, listener) != Some(listener)
+    }
+
+    /// Release all out-of-tree document key registrations owned by `key`.
+    fn release_document_keys(&mut self, key: Key) {
+        self.document_keys.retain(|(existing, _)| *existing != key);
     }
 
     /// Fail unless `parent` may take a child: it is not `key` or inside
@@ -1239,6 +1294,9 @@ impl Tree {
                 if let Some(keys) = self.listening.get_mut(name.as_str()) {
                     keys.remove(&key);
                 }
+            }
+            if !self.document_keys.is_empty() {
+                self.release_document_keys(key);
             }
             self.changes.changed.remove(&key);
             self.changes.structure.remove(&key);
@@ -1505,7 +1563,10 @@ impl Tree {
                 }
             }
             23 => {
-                reader.u32()?; // No out-of-tree document registrations.
+                let id = reader.u32()?;
+                if let Some(&key) = self.ids.get(&id) {
+                    self.release_document_keys(key);
+                }
             }
             _ => return Ok(false),
         }
@@ -1747,6 +1808,30 @@ impl Tree {
             let keys = carrying(&|node| node.listens(event));
             if self.listening(event).collect::<BTreeSet<_>>() != keys {
                 return Err(format!("the {event} listener index is stale"));
+            }
+        }
+        let mut seen_document_keys = BTreeSet::new();
+        for (key, event) in &self.document_keys {
+            if !seen_document_keys.insert((*key, event.as_str())) {
+                return Err(format!(
+                    "duplicate document key registration ({key}, {event})"
+                ));
+            }
+            let Some(node) = self.nodes.get(key) else {
+                return Err(format!(
+                    "document key registration targets removed node {key}"
+                ));
+            };
+            let Some(listener) = node.listeners.get(event) else {
+                return Err(format!(
+                    "document key registration ({key}, {event}) has no matching listener"
+                ));
+            };
+            if listener.kind != KEY_LISTENER_KIND || (listener.policies & DOCUMENT_KEY_POLICY) == 0
+            {
+                return Err(format!(
+                    "document key registration ({key}, {event}) is not a document key listener"
+                ));
             }
         }
 
@@ -2122,5 +2207,83 @@ mod tests {
         Commands::new().remove(2).apply(&mut tree).unwrap();
         assert!(tree.removed_revision() > rev0);
         assert_eq!(tree.take_changes().removed, vec![k2]);
+    }
+
+    #[test]
+    fn tracks_document_key_listeners_in_mount_order_and_releases_on_opcode_23_or_removal() {
+        use crate::wire_builder::Commands;
+        let mut tree = Tree::new();
+        assert!(!tree.has_document_keys());
+
+        Commands::new()
+            .element(1, 0, 0, "prim-box")
+            .element(2, 1, 0, "prim-box")
+            .element(3, 1, 0, "prim-box")
+            .element(4, 1, 0, "prim-box")
+            // Node 1: document keydown (handler 10, DOCUMENT = 16)
+            .prop(1, 4, "pa----P1:k")
+            .listen_with(1, 10, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY)
+            // Node 2: non-document element keydown (policies = 0) — must not enter document_keys.
+            .prop(2, 4, "pa-----5:Enter")
+            .listen_with(2, 20, "keydown", KEY_LISTENER_KIND, 0)
+            // Node 3: document keydown with STOP + DOCUMENT (18) and document keyup (16).
+            .prop(3, 4, "pa-----6:Escape")
+            .listen_with(3, 30, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY | 2)
+            .prop(3, 5, "ka-----2:F5")
+            .listen_with(3, 31, "keyup", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY)
+            // Node 4: document keydown mounted last (handler 40).
+            .prop(4, 4, "pa----P1:s")
+            .listen_with(4, 40, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY)
+            .apply(&mut tree)
+            .unwrap();
+        tree.check_invariants().unwrap();
+        assert!(tree.has_document_keys());
+
+        // Most-recently-mounted order: 4 -> 3 -> 1 (node 2 is element-level only).
+        let down: Vec<(u32, u32)> = tree
+            .document_key_listeners("keydown")
+            .map(|(_, node, l)| (node, l.handler))
+            .collect();
+        assert_eq!(down, vec![(4, 40), (3, 30), (1, 10)]);
+        let up: Vec<(u32, u32)> = tree
+            .document_key_listeners("keyup")
+            .map(|(_, node, l)| (node, l.handler))
+            .collect();
+        assert_eq!(up, vec![(3, 31)]);
+
+        // Opcode 23 releases node 3's document registrations (both keydown & keyup).
+        let mut release = vec![23];
+        ints(&mut release, &[3]);
+        apply(&mut tree, &release);
+        tree.check_invariants().unwrap();
+        let down: Vec<(u32, u32)> = tree
+            .document_key_listeners("keydown")
+            .map(|(_, node, l)| (node, l.handler))
+            .collect();
+        assert_eq!(down, vec![(4, 40), (1, 10)]);
+        assert_eq!(tree.document_key_listeners("keyup").count(), 0);
+
+        // Opcode 23 for an unknown/already-gone wire id is a benign no-op.
+        let mut release_unknown = vec![23];
+        ints(&mut release_unknown, &[999]);
+        apply(&mut tree, &release_unknown);
+        tree.check_invariants().unwrap();
+
+        // Replacing a document listener with a non-document one drops its registration.
+        Commands::new()
+            .listen_with(4, 41, "keydown", KEY_LISTENER_KIND, 0)
+            .apply(&mut tree)
+            .unwrap();
+        tree.check_invariants().unwrap();
+        let down: Vec<(u32, u32)> = tree
+            .document_key_listeners("keydown")
+            .map(|(_, node, l)| (node, l.handler))
+            .collect();
+        assert_eq!(down, vec![(1, 10)]);
+
+        // Removing node 1 via opcode 5 cleans up its registration even without opcode 23.
+        Commands::new().remove(1).apply(&mut tree).unwrap();
+        tree.check_invariants().unwrap();
+        assert!(!tree.has_document_keys());
     }
 }

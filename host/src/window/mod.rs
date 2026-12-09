@@ -2090,9 +2090,18 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                     return Ok((owner, false, true));
                 }
             }
+            if app.surface_key(message)? {
+                return Ok((owner, false, true));
+            }
+            if app.document_key(id, message)? {
+                return Ok((owner, false, true));
+            }
             return Ok((owner, true, false));
         }
         if app.surface_key(message)? {
+            return Ok((owner, false, true));
+        }
+        if app.document_key(id, message)? {
             return Ok((owner, false, true));
         }
         if message.message != WM_KEYDOWN {
@@ -6343,6 +6352,246 @@ mod turn_tests {
             received.borrow().iter().any(|(h, _)| *h == 103),
             "expected drop handler 103 to fire, got {:?}",
             *received.borrow()
+        );
+    }
+
+    #[test]
+    fn document_keys_deliver_shortcuts_respect_priority_release_and_guards() {
+        use crate::surface_input::Phase;
+        use crate::wire::{DOCUMENT_KEY_POLICY, KEY_LISTENER_KIND, ROOT};
+        use crate::wire_builder::Commands;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F5;
+
+        let (mut app, _send) = scripted_app();
+        let received = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u32, u32, Vec<u8>)>::new()));
+        app.script = Some(Box::new({
+            let received = received.clone();
+            move |event| {
+                if let Event::Turn {
+                    node,
+                    handler,
+                    payload,
+                } = event
+                {
+                    received
+                        .borrow_mut()
+                        .push((*node, *handler, payload.clone()));
+                }
+                vec![0]
+            }
+        }));
+
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch)
+        };
+
+        // Mount a window with:
+        // - node 10: earlier document keydown for Ctrl+K, Ctrl+S, F5, Escape (handler 101)
+        // - node 20: later document keydown for Escape (handler 201) + outside_text `/` (handler 201)
+        // - node 30: focusable prim-text-edit
+        // - node 40: non-modal OverlayBridge popover (initially closed)
+        let mut mount = Commands::new();
+        mount
+            .clear(3)
+            .attr(1, "window-title", Some("text:Shortcuts"))
+            .attr(3, "layout-dir", Some("column"))
+            .attr(3, "layout-w", Some("100%"))
+            .attr(3, "layout-h", Some("100%"))
+            .element(10, 3, 0, "prim-box")
+            .prop(10, 4, "pa----P1:kpa----P1:ska-----2:F5pa-----6:Escape")
+            .listen_with(10, 101, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY)
+            .element(20, 3, 0, "prim-box")
+            .prop(20, 4, "pa-----6:Escapepo-----1:/")
+            .listen_with(20, 201, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY)
+            .element(30, 3, 0, "prim-text-edit")
+            .attr(30, "edit-value", Some("hello"))
+            .attr(30, "layout-w", Some("200"))
+            .attr(30, "layout-h", Some("32"))
+            .element(40, 3, 0, "prim-box")
+            .attr(40, "overlay-kind", Some("flyout"))
+            .attr(40, "overlay-open", Some("false"))
+            .attr(40, "overlay-placement", Some("center"))
+            .attr(40, "layout-w", Some("120"))
+            .attr(40, "layout-h", Some("60"))
+            .listen(40, 401, "overlay-dismiss");
+        apply_cmds(&mut app, mount).unwrap();
+
+        let decode = |bytes: &[u8]| -> (u8, String, String, u8, String) {
+            let mut r = Reader::new(bytes);
+            let flags = r.u8().unwrap();
+            let key = r.str().unwrap();
+            let code = r.str().unwrap();
+            let heard = r.u8().unwrap();
+            let heard_key = r.str().unwrap();
+            assert!(r.done());
+            (flags, key, code, heard, heard_key)
+        };
+
+        // 1. Ctrl+K fires handler 101 (prevent = true), F5 fires handler 101 (prevent = false).
+        assert!(
+            app.dispatch_document_key(ROOT, Phase::KeyDown, u16::from(b'K'), 0, 1, false, false)
+                .unwrap()
+        );
+        assert!(
+            !app.dispatch_document_key(ROOT, Phase::KeyDown, VK_F5, 0, 0, false, false)
+                .unwrap()
+        );
+        {
+            let log = received.borrow();
+            assert_eq!(log.len(), 2);
+            assert_eq!((log[0].0, log[0].1), (10, 101));
+            assert_eq!(
+                decode(&log[0].2),
+                (1, "k".into(), "KeyK".into(), 16, "k".into())
+            );
+            assert_eq!((log[1].0, log[1].1), (10, 101));
+            assert_eq!(
+                decode(&log[1].2),
+                (0, "F5".into(), "F5".into(), 0, "F5".into())
+            );
+        }
+        received.borrow_mut().clear();
+
+        // 2. Most recently mounted matching listener wins for Escape (node 20 > node 10).
+        assert!(
+            app.dispatch_document_key(ROOT, Phase::KeyDown, VK_ESCAPE, 0, 0, false, false)
+                .unwrap()
+        );
+        assert_eq!(received.borrow().len(), 1);
+        assert_eq!((received.borrow()[0].0, received.borrow()[0].1), (20, 201));
+        received.borrow_mut().clear();
+
+        // 3. Opcode 23 releases node 20; Escape now falls back to node 10.
+        let mut release_20 = vec![0, 23];
+        release_20.extend_from_slice(&20u32.to_le_bytes());
+        app.apply(&release_20).unwrap();
+        assert!(
+            app.dispatch_document_key(ROOT, Phase::KeyDown, VK_ESCAPE, 0, 0, false, false)
+                .unwrap()
+        );
+        assert_eq!(received.borrow().len(), 1);
+        assert_eq!((received.borrow()[0].0, received.borrow()[0].1), (10, 101));
+        received.borrow_mut().clear();
+
+        // Re-register node 20 with outside_text `/` for text-edit guard check.
+        let mut rebind = Commands::new();
+        rebind.listen_with(20, 201, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY);
+        apply_cmds(&mut app, rebind).unwrap();
+
+        // 4. Focus prim-text-edit: `focused_is_text_edit` detects it; `/` (`outside_text`)
+        //    and native Ctrl+C are NOT stolen, while `anywhere` Ctrl+S still fires.
+        let edit_key = app.tree.key(30).unwrap();
+        let root_hwnd = app.surface.handle(ROOT).unwrap();
+        app.surface.at_mut(ROOT).unwrap().focus_scene_node(edit_key);
+        assert!(
+            app.surface
+                .at(ROOT)
+                .unwrap()
+                .focused_is_text_edit(&app.tree, root_hwnd)
+        );
+        // Slash (`VK_OEM_2` = 0xBF) is skipped inside text edit.
+        assert!(
+            !app.dispatch_document_key(ROOT, Phase::KeyDown, 0xBF, 0, 0, false, true)
+                .unwrap()
+        );
+        // Ctrl+C is not registered and never stolen.
+        assert!(
+            !app.dispatch_document_key(ROOT, Phase::KeyDown, u16::from(b'C'), 0, 1, false, true)
+                .unwrap()
+        );
+        assert!(received.borrow().is_empty());
+        // Anywhere Ctrl+S fires even while text edit holds focus.
+        assert!(
+            app.dispatch_document_key(ROOT, Phase::KeyDown, u16::from(b'S'), 0, 1, false, true)
+                .unwrap()
+        );
+        assert_eq!(received.borrow().len(), 1);
+        assert_eq!((received.borrow()[0].0, received.borrow()[0].1), (10, 101));
+        received.borrow_mut().clear();
+
+        // 5. Open OverlayBridge popover consumes Escape FIRST in `route_key`, before document keys.
+        let mut open_overlay = Commands::new();
+        open_overlay.attr(40, "overlay-open", Some("true"));
+        apply_cmds(&mut app, open_overlay).unwrap();
+        assert!(app.surface.at(ROOT).unwrap().overlays().open_count() > 0);
+        // Install into thread-local `APP` to test full `route_key` flow including OverlayBridge + IME + modal guards.
+        let _guard = AppGuard::install(app);
+        let esc_msg = MSG {
+            hwnd: root_hwnd,
+            message: WM_KEYDOWN,
+            wParam: usize::from(VK_ESCAPE),
+            lParam: 0,
+            ..MSG::default()
+        };
+        let (_, _, handled) = route_key(&esc_msg).unwrap();
+        assert!(handled, "open OverlayBridge must consume Escape first");
+        assert!(
+            received.borrow().is_empty(),
+            "document key Escape must NOT fire when OverlayBridge consumed Escape"
+        );
+
+        // Close overlay and test IME composing guard via WM_IME_STARTCOMPOSITION on SceneHost.
+        APP.with(|state| {
+            let mut st = state.borrow_mut();
+            let app = st.as_mut().unwrap();
+            let mut close_overlay = Commands::new();
+            close_overlay.attr(40, "overlay-open", Some("false"));
+            apply_cmds(app, close_overlay).unwrap();
+        });
+        let host = crate::scene::lookup_host(root_hwnd).expect("scene host mounted");
+        {
+            let mut h = host.borrow_mut();
+            let _ = h.handle_message(WM_IME_STARTCOMPOSITION, 0, 0);
+            assert!(h.is_ime_composing(), "SceneHost must report IME composing");
+        }
+        let f5_msg = MSG {
+            hwnd: root_hwnd,
+            message: WM_KEYDOWN,
+            wParam: usize::from(VK_F5),
+            lParam: 0,
+            ..MSG::default()
+        };
+        let _ = route_key(&f5_msg).unwrap();
+        assert!(
+            received.borrow().is_empty(),
+            "document keys must NOT fire while IME is composing"
+        );
+        // End IME composition -> F5 now fires through `route_key`!
+        {
+            let mut h = host.borrow_mut();
+            let _ = h.handle_message(WM_IME_ENDCOMPOSITION, 0, 0);
+            assert!(!h.is_ime_composing());
+        }
+        let _ = route_key(&f5_msg).unwrap();
+        assert_eq!(received.borrow().len(), 1);
+        assert_eq!((received.borrow()[0].0, received.borrow()[0].1), (10, 101));
+        received.borrow_mut().clear();
+
+        // 6. Modal-blocked window guard: mounting a `ui-dialog` blocks the owner window.
+        APP.with(|state| {
+            let mut st = state.borrow_mut();
+            let app = st.as_mut().unwrap();
+            let mut open_dialog = Commands::new();
+            open_dialog
+                .element(500, 3, 0, "ui-dialog")
+                .attr(500, "dialog-title", Some("Modal"))
+                .listen(500, 501, "close-request")
+                .element(501, 500, 0, "ui-dialog-content")
+                .element(502, 501, 0, "prim-box");
+            apply_cmds(app, open_dialog).unwrap();
+            assert!(app.window_blocked(ROOT));
+            assert!(
+                !app.dispatch_document_key(ROOT, Phase::KeyDown, VK_F5, 0, 0, false, false)
+                    .unwrap()
+            );
+        });
+        let (_, _, blocked_handled) = route_key(&f5_msg).unwrap();
+        assert!(blocked_handled);
+        assert!(
+            received.borrow().is_empty(),
+            "modal-blocked window must NOT deliver document keys"
         );
     }
 }

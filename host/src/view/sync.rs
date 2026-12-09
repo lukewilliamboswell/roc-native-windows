@@ -807,6 +807,51 @@ impl Surface {
             scale,
         )
     }
+
+    /// Whether this surface currently has an open modal overlay.
+    pub(crate) fn has_modal_overlay(&self, tree: &Tree) -> bool {
+        self.overlays.open_count() > 0
+            && self.overlay_keys.iter().any(|&key| {
+                tree.contains(key)
+                    && crate::scene::overlay::bridge::parse_overlay_spec(tree, key)
+                        .is_some_and(|spec| spec.open && spec.modal)
+            })
+    }
+
+    /// Whether the currently focused node in this surface's `SceneHost` (or
+    /// the scene host owning `focus`) is an editable text input (`prim-text-edit`).
+    pub(crate) fn focused_is_text_edit(&self, tree: &Tree, focus: HWND) -> bool {
+        let key_is_text_edit = |host: &crate::scene::SceneHost, key: Key| -> bool {
+            host.text_edit_value(host_scene::NodeId(key as u64))
+                .is_some()
+                || (tree.contains(key)
+                    && matches!(
+                        &tree.node(key).kind,
+                        Kind::Element(tag) if tag == "prim-text-edit"
+                    ))
+        };
+        if !focus.is_null()
+            && focus != self.window
+            && let Some(host) = crate::scene::lookup_host(focus)
+            && let Ok(h) = host.try_borrow()
+        {
+            return h
+                .focused_wire_key()
+                .is_some_and(|key| key_is_text_edit(&h, key));
+        }
+        if let Some(host) = &self.scene_host
+            && let Ok(h) = host.inner().try_borrow()
+            && let Some(key) = h.focused_wire_key()
+        {
+            return key_is_text_edit(&h, key);
+        }
+        self.focus_key(focus)
+            .or_else(|| self.focus_key(self.window))
+            .filter(|&key| tree.contains(key))
+            .is_some_and(
+                |key| matches!(&tree.node(key).kind, Kind::Element(tag) if tag == "prim-text-edit"),
+            )
+    }
 }
 
 fn is_scene_image_node(tag: &str, node: &Node) -> bool {
