@@ -49,6 +49,15 @@ pub struct SceneImage {
     pub pixmap: Arc<Pixmap>,
 }
 
+/// Cache key for `SceneNode::cached_text_layout`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextLayoutCacheKey {
+    avail_w_bits: u32,
+    color: Color,
+    wrap: TextWrap,
+    font_rev: u64,
+}
+
 /// One retained node in a `Scene`.
 pub struct SceneNode {
     pub id: NodeId,
@@ -78,6 +87,11 @@ pub struct SceneNode {
     pub abs_rect: Rect,
     /// Cached Parley layout for `NodeKind::Text`.
     pub(crate) cached_text_layout: Option<Layout<ColorBrush>>,
+    /// Cache key for `cached_text_layout` (width, colour, wrap mode, font rev).
+    cached_text_layout_key: Option<TextLayoutCacheKey>,
+    /// Display string actually laid out when `TextWrap::Ellipsis` truncated
+    /// `text_content` (`None` when `text_content` fits untruncated).
+    cached_display_text: Option<String>,
     /// `shape-path` parsed once when the attribute changes (never per paint).
     /// `None` when the path is empty or not valid SVG path data.
     pub shape_path: Option<BezPath>,
@@ -138,6 +152,8 @@ impl SceneNode {
             local_rect: Rect::ZERO,
             abs_rect: Rect::ZERO,
             cached_text_layout: None,
+            cached_text_layout_key: None,
+            cached_display_text: None,
             shape_path: None,
             content_rev: 0,
             transform_rev: 0,
@@ -152,6 +168,31 @@ impl SceneNode {
             image_fit: ImageFit::default(),
             image: None,
         }
+    }
+
+    /// Width in logical DIPs of the cached Parley layout for `NodeKind::Text`,
+    /// if laid out.
+    #[must_use]
+    pub fn cached_text_layout_width(&self) -> Option<f32> {
+        self.cached_text_layout.as_ref().map(Layout::width)
+    }
+
+    /// Display text currently laid out for a `NodeKind::Text` node.
+    ///
+    /// Returns the `"…"`-truncated string when `TextWrap::Ellipsis` clipped
+    /// overflowing content, and `&self.text_content` otherwise. `text_content`
+    /// itself is never mutated so accessibility keeps the full caption.
+    #[must_use]
+    pub fn display_text(&self) -> &str {
+        self.cached_display_text
+            .as_deref()
+            .unwrap_or(&self.text_content)
+    }
+
+    fn invalidate_text_layout(&mut self) {
+        self.cached_text_layout = None;
+        self.cached_text_layout_key = None;
+        self.cached_display_text = None;
     }
 
     /// Content box of a box-like node: the layout rect inside border and
@@ -403,6 +444,7 @@ pub struct Scene {
     pub(crate) root: Option<NodeId>,
     pub(crate) font_cx: FontContext,
     pub(crate) layout_cx: LayoutContext<ColorBrush>,
+    font_rev: u64,
     word_breaker: Box<dyn WordBreaker>,
     focused: Option<NodeId>,
     hovered: Option<NodeId>,
@@ -507,6 +549,7 @@ impl Scene {
             root: None,
             font_cx,
             layout_cx: LayoutContext::new(),
+            font_rev: 0,
             word_breaker: Box::new(DefaultWordBreaker),
             focused: None,
             hovered: None,
@@ -548,12 +591,14 @@ impl Scene {
         self.font_cx
             .collection
             .register_fonts(parley::fontique::Blob::new(data), None);
+        self.font_rev += 1;
         self.layout_dirty = true;
         self.damage.mark_full();
     }
 
     /// Access the scene's `FontContext` mutably (for font registration or `host-a11y`).
     pub fn font_context_mut(&mut self) -> &mut FontContext {
+        self.font_rev += 1;
         &mut self.font_cx
     }
 
@@ -878,7 +923,7 @@ impl Scene {
                     // before their layout goes. Layout damages the new ones.
                     let bounds = node.damage_bounds();
                     node.text_content = text.to_owned();
-                    node.cached_text_layout = None;
+                    node.invalidate_text_layout();
                     node.content_rev += 1;
                     self.layout_dirty = true;
                     self.damage.mark_rect(bounds);
@@ -1443,7 +1488,7 @@ impl Scene {
                 };
                 if node.text_props.font_family != family {
                     node.text_props.font_family.clone_from(&family);
-                    node.cached_text_layout = None;
+                    node.invalidate_text_layout();
                     layout_changed = true;
                 }
                 if node.text_edit_props.font_family != family {
@@ -1457,7 +1502,7 @@ impl Scene {
                     let sz = sz.max(1.0);
                     if (node.text_props.font_size - sz).abs() > f32::EPSILON {
                         node.text_props.font_size = sz;
-                        node.cached_text_layout = None;
+                        node.invalidate_text_layout();
                         layout_changed = true;
                     }
                     if (node.text_edit_props.font_size - sz).abs() > f32::EPSILON {
@@ -1472,7 +1517,7 @@ impl Scene {
                     let w = w.clamp(1, 1000);
                     if node.text_props.font_weight != w {
                         node.text_props.font_weight = w;
-                        node.cached_text_layout = None;
+                        node.invalidate_text_layout();
                         layout_changed = true;
                     }
                 }
@@ -1488,7 +1533,7 @@ impl Scene {
                             AnimValue::Color(c),
                             now_ms,
                         );
-                        node.cached_text_layout = None;
+                        node.invalidate_text_layout();
                         visual_changed = true;
                     }
                     if node.text_edit_props.color != c {
@@ -1506,7 +1551,7 @@ impl Scene {
                 };
                 if node.text_props.align != align {
                     node.text_props.align = align;
-                    node.cached_text_layout = None;
+                    node.invalidate_text_layout();
                     visual_changed = true;
                 }
             }
@@ -1518,7 +1563,7 @@ impl Scene {
                 };
                 if node.text_props.wrap != wrap {
                     node.text_props.wrap = wrap;
-                    node.cached_text_layout = None;
+                    node.invalidate_text_layout();
                     layout_changed = true;
                 }
             }
@@ -1531,7 +1576,7 @@ impl Scene {
                 };
                 if changed {
                     node.text_props.line_height = line_height;
-                    node.cached_text_layout = None;
+                    node.invalidate_text_layout();
                     layout_changed = true;
                     visual_changed = true;
                 }
@@ -1540,7 +1585,7 @@ impl Scene {
                 let italic = value.trim() == "true";
                 if node.text_props.italic != italic {
                     node.text_props.italic = italic;
-                    node.cached_text_layout = None;
+                    node.invalidate_text_layout();
                     layout_changed = true;
                     visual_changed = true;
                 }
@@ -1549,7 +1594,7 @@ impl Scene {
                 let tabular = value.trim() == "true";
                 if node.text_props.tabular != tabular {
                     node.text_props.tabular = tabular;
-                    node.cached_text_layout = None;
+                    node.invalidate_text_layout();
                     layout_changed = true;
                     visual_changed = true;
                 }
@@ -2165,12 +2210,13 @@ impl Scene {
     }
 
     fn refresh_text_caches(&mut self, node_id: NodeId) {
-        let Some((kind, children, width, text_props, text_content)) =
+        let Some((kind, children, width, pad_h, text_props, text_content)) =
             self.nodes.get(&node_id).map(|n| {
                 (
                     n.kind,
                     n.children.clone(),
                     n.abs_rect.width() as f32,
+                    n.layout_props.pad.left + n.layout_props.pad.right,
                     n.text_props.clone(),
                     n.text_content.clone(),
                 )
@@ -2185,27 +2231,67 @@ impl Scene {
                     .nodes
                     .get(&node_id)
                     .map_or(text_props.color, SceneNode::effective_text_color);
-                let max_advance = match text_props.wrap {
-                    TextWrap::Wrap => (width > 0.0).then_some(width),
-                    TextWrap::Nowrap | TextWrap::Ellipsis => None,
+                let avail_w = match text_props.wrap {
+                    TextWrap::Wrap => width.max(0.0),
+                    TextWrap::Ellipsis => (width - pad_h).max(0.0),
+                    TextWrap::Nowrap => 0.0,
                 };
-                let layout = build_parley_text_layout(
-                    &mut self.font_cx,
-                    &mut self.layout_cx,
-                    &text_content,
-                    &text_props,
+                let cache_key = TextLayoutCacheKey {
+                    avail_w_bits: avail_w.to_bits(),
                     color,
-                    max_advance,
-                    1.0,
-                );
-                if let Some(node) = self.nodes.get_mut(&node_id) {
-                    // Glyphs that overflow the box widen its damage bounds.
-                    let before = node.damage_bounds();
-                    node.cached_text_layout = Some(layout);
-                    let after = node.damage_bounds();
-                    if after != before {
-                        self.damage.mark_rect(before);
-                        self.damage.mark_rect(after);
+                    wrap: text_props.wrap,
+                    font_rev: self.font_rev,
+                };
+                let cache_hit = self.nodes.get(&node_id).is_some_and(|n| {
+                    n.cached_text_layout.is_some() && n.cached_text_layout_key == Some(cache_key)
+                });
+                if !cache_hit {
+                    let (layout, display_text) = match text_props.wrap {
+                        TextWrap::Ellipsis => build_ellipsis_text_layout(
+                            &mut self.font_cx,
+                            &mut self.layout_cx,
+                            &text_content,
+                            &text_props,
+                            color,
+                            avail_w,
+                            1.0,
+                        ),
+                        TextWrap::Wrap => (
+                            build_parley_text_layout(
+                                &mut self.font_cx,
+                                &mut self.layout_cx,
+                                &text_content,
+                                &text_props,
+                                color,
+                                (width > 0.0).then_some(width),
+                                1.0,
+                            ),
+                            None,
+                        ),
+                        TextWrap::Nowrap => (
+                            build_parley_text_layout(
+                                &mut self.font_cx,
+                                &mut self.layout_cx,
+                                &text_content,
+                                &text_props,
+                                color,
+                                None,
+                                1.0,
+                            ),
+                            None,
+                        ),
+                    };
+                    if let Some(node) = self.nodes.get_mut(&node_id) {
+                        // Glyphs that overflow the box widen its damage bounds.
+                        let before = node.damage_bounds();
+                        node.cached_text_layout = Some(layout);
+                        node.cached_text_layout_key = Some(cache_key);
+                        node.cached_display_text = display_text;
+                        let after = node.damage_bounds();
+                        if after != before {
+                            self.damage.mark_rect(before);
+                            self.damage.mark_rect(after);
+                        }
                     }
                 }
             }
@@ -4655,6 +4741,76 @@ fn measure_image_node(
 }
 
 const TABULAR_NUMS_FEATURES: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnum"), 1)];
+const ELLIPSIS: &str = "\u{2026}";
+const ELLIPSIS_EPSILON: f32 = 0.5;
+
+/// Build a single-line Parley layout for `TextWrap::Ellipsis`.
+///
+/// Lays out the full text first with `max_advance = None`. When `avail_w > 0.0`
+/// and the full layout exceeds `avail_w + 0.5`, binary-searches valid UTF-8
+/// `char` boundaries (trimming trailing whitespace before `"…"`) for the
+/// longest prefix + `"…"` that fits within `avail_w + 0.5`. Falls back to
+/// `"…"` if it fits, or `""` otherwise.
+///
+/// Returns `(layout, truncated_text)` where `truncated_text` is `Some(s)` only
+/// when truncation occurred.
+#[allow(clippy::too_many_arguments)]
+fn build_ellipsis_text_layout(
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+    text: &str,
+    props: &TextProps,
+    color: Color,
+    avail_w: f32,
+    scale: f32,
+) -> (Layout<ColorBrush>, Option<String>) {
+    let full_layout = build_parley_text_layout(font_cx, layout_cx, text, props, color, None, scale);
+    let max_w = avail_w + ELLIPSIS_EPSILON;
+    if avail_w <= 0.0 || full_layout.width() <= max_w {
+        return (full_layout, None);
+    }
+
+    let char_ends: Vec<usize> = text
+        .char_indices()
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .collect();
+    if char_ends.is_empty() {
+        return (full_layout, None);
+    }
+
+    // Binary search over k in 0..char_ends.len() for the longest prefix such
+    // that `format!("{prefix}…")` fits within `max_w`. k = 0 tests bare `"…"`.
+    let mut lo: usize = 0;
+    let mut hi: usize = char_ends.len();
+    let mut best: Option<(Layout<ColorBrush>, String)> = None;
+    let mut candidate = String::with_capacity(text.len() + ELLIPSIS.len());
+
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        candidate.clear();
+        if mid > 0 {
+            let prefix = text[..char_ends[mid - 1]].trim_end();
+            candidate.push_str(prefix);
+        }
+        candidate.push_str(ELLIPSIS);
+
+        let layout =
+            build_parley_text_layout(font_cx, layout_cx, &candidate, props, color, None, scale);
+        if layout.width() <= max_w {
+            best = Some((layout, candidate.clone()));
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if let Some((layout, truncated)) = best {
+        (layout, Some(truncated))
+    } else {
+        let empty = build_parley_text_layout(font_cx, layout_cx, "", props, color, None, scale);
+        (empty, Some(String::new()))
+    }
+}
 
 pub(crate) fn build_parley_text_layout(
     font_cx: &mut FontContext,
