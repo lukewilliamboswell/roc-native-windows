@@ -1,8 +1,6 @@
 //! Native Win32 control projections and their portable models.
 
 #[cfg(windows)]
-pub(crate) mod command_icon;
-#[cfg(windows)]
 pub(crate) mod picture;
 #[cfg(any(test, windows))]
 pub(crate) mod progress;

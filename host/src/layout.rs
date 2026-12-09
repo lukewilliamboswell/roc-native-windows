@@ -36,9 +36,6 @@ pub(crate) struct Font(pub(crate) usize);
 /// entry per text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Slot {
-    Caption,
-    /// One line of a caption, measured on its own for a row.
-    Line(u32),
     Label,
     Note,
     Chooser,
@@ -281,24 +278,17 @@ impl GridColumns {
 /// device-independent pixels, before clamping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Natural {
-    Text {
-        ellipsize: bool,
-    },
-    /// A push button, with its command icon's width in pixels.
-    Button {
-        icon: i32,
-    },
     /// Embedded composable UI scene (`prim-*`), with optional width/height fill or fixed DIP override.
     Scene {
         width: Option<i32>,
         height: i32,
+        /// Unconstrained content width in DIPs when `width` is `None`, so layout
+        /// fingerprinting detects wrapping-length changes on fill-width scenes.
+        wrap_width: i32,
         height_spec: HeightSpec,
     },
     /// Images, shader views, and embedded scenes. `width: None` fills the available width.
-    Fixed {
-        width: Option<i32>,
-        height: i32,
-    },
+    Fixed { width: Option<i32>, height: i32 },
     /// A container with nothing to contain.
     Container,
 }
@@ -2119,30 +2109,8 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         let mut cur_w = 0;
         let mut cur_h = 0;
         for &(index, child) in &items {
-            let (pref_w, child_rigid) = if let Item::Leaf(Leaf {
-                natural: Natural::Text { .. },
-                font,
-                caption,
-                ..
-            }) = self.source.item(child)
-            {
-                let width = caption
-                    .lines()
-                    .enumerate()
-                    .map(|(line, text)| {
-                        self.measure.text_width(
-                            TextId::new(child, Slot::Line(line as u32)),
-                            font,
-                            text,
-                        )
-                    })
-                    .max()
-                    .unwrap_or(1);
-                (width.clamp(1, inner), width <= inner)
-            } else {
-                let measured = self.measured(child, inner, None).size;
-                (measured.width.clamp(1, inner), measured.rigid)
-            };
+            let measured = self.measured(child, inner, None).size;
+            let (pref_w, child_rigid) = (measured.width.clamp(1, inner), measured.rigid);
             all_rigid &= child_rigid;
             let measured = self.measured(child, pref_w, None).size;
             let cw = measured.width;
@@ -2575,29 +2543,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             // their own preferred width is never used.
             if !matches!(kind, RowKind::Fixed) {
                 preferred.push(0);
-                continue;
-            }
-            if let Item::Leaf(Leaf {
-                natural: Natural::Text { .. },
-                font,
-                caption,
-                ..
-            }) = self.source.item(child)
-            {
-                let width = caption
-                    .lines()
-                    .enumerate()
-                    .map(|(line, text)| {
-                        self.measure.text_width(
-                            TextId::new(child, Slot::Line(line as u32)),
-                            font,
-                            text,
-                        )
-                    })
-                    .max()
-                    .unwrap_or(1);
-                rigid &= width <= inner;
-                preferred.push(width.clamp(1, inner));
                 continue;
             }
             let child_ah = if row_avail_h.is_some() && self.wants_vfill_in_row(child) {
@@ -3228,29 +3173,15 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         _detail_height: i32,
         avail_height: Option<i32>,
     ) -> (i32, i32, bool, bool) {
-        let font = leaf.font;
         let dpi = self.dpi;
         let dip = |value| scale(dpi, value);
-        let caption = TextId::new(key, Slot::Caption);
-        let single_line = |measure: &mut M| dip(30).max(measure.line_height(font) + dip(10));
         let m = &mut *self.measure;
         let mut height_rigid = true;
         let (width, height, fixed) = match leaf.natural {
-            Natural::Text { ellipsize: true } => (max_width, m.line_height(font), false),
-            Natural::Text { ellipsize: false } => (
-                max_width,
-                m.wrap_height(caption, font, leaf.caption, max_width)
-                    .max(dip(20)),
-                false,
-            ),
-            Natural::Button { icon } => (
-                (m.text_width(caption, font, leaf.caption) + dip(30) + icon).max(dip(80)),
-                single_line(m),
-                true,
-            ),
             Natural::Scene {
                 width,
                 height,
+                wrap_width: _,
                 height_spec,
             } => {
                 let (w, w_rigid) = match width {
@@ -3259,8 +3190,8 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 };
                 let h = match height_spec {
                     HeightSpec::Auto => {
-                        if width.is_none() {
-                            m.scene_height(key, max_width, dpi)
+                        if width.is_none() || w > max_width {
+                            m.scene_height(key, w.min(max_width), dpi)
                                 .unwrap_or_else(|| dip(height.clamp(0, 4096)).max(1))
                         } else {
                             dip(height.clamp(0, 4096)).max(1)
@@ -3463,6 +3394,7 @@ fn distribute_flex_widths<K: Copy>(
 pub(crate) struct TextCache {
     texts: HashMap<Key, Vec<(Slot, TextEntry)>>,
     lines: HashMap<Font, i32>,
+    scenes: HashMap<(Key, i32, u32), Option<i32>>,
     epoch: u64,
     generation: u64,
 }
@@ -3505,16 +3437,19 @@ impl TextCache {
     /// removed nodes' texts this way instead of with `sweep`.
     pub(crate) fn retain(&mut self, keep: impl Fn(Key) -> bool) {
         self.texts.retain(|&key, _| keep(key));
+        self.scenes.retain(|&(key, _, _), _| keep(key));
     }
 
     /// Drop one removed node's cached text measurements in O(1).
     pub(crate) fn remove(&mut self, key: Key) {
         self.texts.remove(&key);
+        self.scenes.retain(|&(k, _, _), _| k != key);
     }
 
     pub(crate) fn clear(&mut self) {
         self.texts.clear();
         self.lines.clear();
+        self.scenes.clear();
     }
 
     fn entry(&mut self, id: TextId, font: Font, text: &str) -> &mut TextEntry {
@@ -3604,7 +3539,12 @@ impl<M: Measure> Measure for Cached<'_, M> {
     }
 
     fn scene_height(&mut self, key: Key, width: i32, dpi: u32) -> Option<i32> {
-        self.inner.scene_height(key, width, dpi)
+        if let Some(&cached) = self.cache.scenes.get(&(key, width, dpi)) {
+            return cached;
+        }
+        let h = self.inner.scene_height(key, width, dpi);
+        self.cache.scenes.insert((key, width, dpi), h);
+        h
     }
 }
 

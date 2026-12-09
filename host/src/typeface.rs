@@ -9,10 +9,12 @@ use std::io::Read;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::rc::{Rc, Weak};
-use windows_sys::Win32::Foundation::{HANDLE, HWND, S_FALSE};
-use windows_sys::Win32::Globalization::{
-    CSTR_EQUAL, CompareStringOrdinal, SIC_COMPLEX, ScriptIsComplex,
-};
+#[cfg(test)]
+use windows_sys::Win32::Foundation::S_FALSE;
+use windows_sys::Win32::Foundation::{HANDLE, HWND};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+#[cfg(test)]
+use windows_sys::Win32::Globalization::{SIC_COMPLEX, ScriptIsComplex};
 use windows_sys::Win32::Graphics::Gdi::*;
 
 const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
@@ -312,6 +314,7 @@ impl PackagedFont {
         self.handle
     }
 
+    #[cfg(test)]
     pub(crate) fn for_caption(&self, window: HWND, caption: &str, fallback: HFONT) -> HFONT {
         // Tabs and line breaks are handled by DrawText, independent of glyph coverage.
         let units = caption

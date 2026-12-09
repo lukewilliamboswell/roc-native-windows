@@ -308,37 +308,37 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_detects_font_and_button_differences() {
+    fn snapshot_detects_surface_and_enabled_differences() {
         let mut a = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-vstack")
-                .element(10, 3, 0, "ui-text")
-                .text(11, 10, 0, "Heading")
-                .element(20, 3, 0, "ui-file-button")
-                .text(21, 20, 0, "Open");
+                .element(10, 3, 0, "ui-panel")
+                .attr(10, "surface", Some("inset"))
+                .element(20, 3, 0, "ui-file-drop-target")
+                .attr(20, "label", Some("Drop here"));
         });
         let baseline = take(&a);
 
-        // Font change on text (title vs body) must be detected via LOGFONTW.
+        // Surface style change on panel must be detected.
         a.apply(|c| {
-            c.attr(10, "text-style", Some("title"));
+            c.attr(10, "surface", Some("elevated"));
         });
-        let font_diff = baseline.differences(&take(&a), &a.tree);
+        let panel_diff = baseline.differences(&take(&a), &a.tree);
         assert!(
-            font_diff.iter().any(|line| line.contains("ui-text")),
-            "expected font mismatch on ui-text: {font_diff:?}"
+            panel_diff.iter().any(|line| line.contains("ui-panel")),
+            "expected surface mismatch on ui-panel: {panel_diff:?}"
         );
 
-        // Button enabled state change must be detected.
-        let before_field = take(&a);
+        // Drop-target enabled state change must be detected.
+        let before_disable = take(&a);
         a.apply(|c| {
             c.attr(20, "enabled", Some("false"));
         });
-        let field_diff = before_field.differences(&take(&a), &a.tree);
+        let field_diff = before_disable.differences(&take(&a), &a.tree);
         assert!(
             field_diff
                 .iter()
-                .any(|line| line.contains("ui-file-button")),
-            "expected button mismatch: {field_diff:?}"
+                .any(|line| line.contains("ui-file-drop-target")),
+            "expected enabled mismatch: {field_diff:?}"
         );
     }
 }

@@ -16,13 +16,14 @@ fn page(c: &mut Commands) {
     c.element(3, CONTENT, 0, "ui-vstack")
         .attr(3, "padding", Some("24"))
         .attr(3, "spacing", Some("16"))
-        .element(10, 3, 0, "ui-text")
+        .element(10, 3, 0, "prim-text")
         .text(11, 10, 0, "On the ground")
         .element(12, 3, 0, "ui-panel")
         .attr(12, "surface", Some("elevated"))
         .attr(12, "padding", Some("16"))
-        .element(13, 12, 0, "ui-file-button")
-        .text(14, 13, 0, "On a card");
+        .element(13, 12, 0, "prim-box")
+        .attr(13, "spec-kind", Some("file-button"))
+        .attr(13, "a11y-name", Some("On a card"));
 }
 
 fn client(hwnd: HWND) -> RECT {
@@ -287,7 +288,7 @@ fn card_corners_and_shadows_blend_with_the_shader_backdrop() {
             .attr(12, "border", Some("subtle"))
             .attr(12, "radius", Some("8"))
             .attr(12, "padding", Some("24"))
-            .element(13, 12, 0, "ui-text")
+            .element(13, 12, 0, "prim-text")
             .text(14, 13, 0, "A hero card");
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
@@ -336,7 +337,7 @@ fn backdrop_repaints_only_what_shows_it() {
         c.element(3, CONTENT, 0, "ui-vstack")
             .attr(3, "padding", Some("24"))
             .attr(3, "spacing", Some("16"))
-            .element(10, 3, 0, "ui-text")
+            .element(10, 3, 0, "prim-text")
             .text(11, 10, 0, "On the ground")
             .element(12, 3, 0, "ui-panel")
             .attr(12, "surface", Some("elevated"))
@@ -345,7 +346,7 @@ fn backdrop_repaints_only_what_shows_it() {
             .element(13, 12, 0, "ui-vstack");
         for row in 0..40 {
             let id = 100 + row * 2;
-            c.element(id, 13, 0, "ui-folder-button")
+            c.element(id, 13, 0, "prim-text")
                 .text(id + 1, id, 0, "Item A");
         }
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
@@ -367,7 +368,7 @@ fn backdrop_repaints_only_what_shows_it() {
     let mut work = None;
     let moved = repainted(|| {
         work = Some(host.apply(|c| {
-            c.attr(10, "text-style", Some("title"));
+            c.attr(10, "font-size", Some("28"));
         }));
     });
     let work = work.unwrap();
@@ -406,10 +407,11 @@ fn a_shader_card_bakes_its_own_backdrop() {
             .attr(12, "width", Some("fill"))
             .attr(12, "fill", Some("true"))
             .element(13, 12, 0, "ui-vstack")
-            .element(14, 13, 0, "ui-text")
+            .element(14, 13, 0, "prim-text")
             .text(15, 14, 0, "Hero")
-            .element(16, 13, 0, "ui-file-button")
-            .text(17, 16, 0, "On the hero card");
+            .element(16, 13, 0, "prim-box")
+            .attr(16, "spec-kind", Some("file-button"))
+            .attr(16, "a11y-name", Some("On the hero card"));
     });
     host.surface_mut().set_assets(assets());
     let window = host.window();
@@ -485,13 +487,14 @@ fn scroll_view_children_stay_unlayered_and_capture_keys_through_backdrop() {
             .element(11, 10, 0, "ui-vstack")
             .attr(11, "padding", Some("24"))
             .attr(11, "spacing", Some("16"))
-            .element(20, 11, 0, "ui-text")
+            .element(20, 11, 0, "prim-text")
             .text(21, 20, 0, "Scrolled ground")
             .element(22, 11, 0, "ui-panel")
             .attr(22, "surface", Some("elevated"))
             .attr(22, "padding", Some("16"))
-            .element(23, 22, 0, "ui-file-button")
-            .text(24, 23, 0, "Scrolled card");
+            .element(23, 22, 0, "prim-box")
+            .attr(23, "spec-kind", Some("file-button"))
+            .attr(23, "a11y-name", Some("Scrolled card"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
     let window = host.window();
@@ -554,17 +557,19 @@ fn shader_backdrop_keeps_opaque_card_and_self_painted_controls_unlayered() {
         c.element(3, CONTENT, 0, "ui-vstack")
             .attr(3, "padding", Some("16"))
             .attr(3, "spacing", Some("8"))
-            .element(10, 3, 0, "ui-text")
+            .element(10, 3, 0, "prim-text")
             .text(11, 10, 0, "Header")
             .element(12, 3, 0, "ui-panel")
             .attr(12, "surface", Some("elevated"))
             .attr(12, "radius", Some("8"))
             .attr(12, "padding", Some("12"))
             .element(13, 12, 0, "ui-vstack")
-            .element(14, 13, 0, "ui-file-button")
-            .text(15, 14, 0, "Card Action")
-            .element(16, 13, 0, "ui-folder-button")
-            .text(17, 16, 0, "Folder");
+            .element(14, 13, 0, "prim-box")
+            .attr(14, "spec-kind", Some("file-button"))
+            .attr(14, "a11y-name", Some("Card Action"))
+            .element(16, 13, 0, "prim-box")
+            .attr(16, "spec-kind", Some("folder-button"))
+            .attr(16, "a11y-name", Some("Folder"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
     let window = host.window();
@@ -625,13 +630,16 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
         c.element(3, CONTENT, 0, "ui-vstack")
             .attr(3, "padding", Some("16"))
             .attr(3, "spacing", Some("8"))
-            .element(10, 3, 0, "ui-file-button")
-            .attr(10, "emphasis", Some("subtle"))
-            .attr(10, "width", Some("220"))
-            .text(11, 10, 0, "Hi")
-            .element(12, 3, 0, "ui-file-button")
-            .attr(12, "emphasis", Some("standard"))
-            .text(13, 12, 0, "Run")
+            .element(10, 3, 0, "prim-box")
+            .attr(10, "spec-kind", Some("file-button"))
+            .attr(10, "layout-w", Some("220"))
+            .attr(10, "layout-h", Some("32"))
+            .attr(10, "a11y-name", Some("Hi"))
+            .element(12, 3, 0, "prim-box")
+            .attr(12, "spec-kind", Some("file-button"))
+            .attr(12, "layout-w", Some("80"))
+            .attr(12, "layout-h", Some("32"))
+            .attr(12, "a11y-name", Some("Run"))
             .element(29, 3, 0, "ui-file-drop-target")
             .attr(29, "drop-style", Some("borderless"))
             .attr(29, "label", Some("Drop"));

@@ -38,14 +38,7 @@ const APPEARANCES: &[&str] = &[
     "dark;200,40,40;system;accent",
 ];
 const CONTAINERS: &[&str] = &["ui-vstack", "ui-hstack", "ui-panel"];
-const LEAVES: &[&str] = &[
-    "ui-text",
-    "ui-status-text",
-    "ui-file-button",
-    "prim-box",
-    "ui-image",
-    "ui-spacer",
-];
+const LEAVES: &[&str] = &["prim-box", "prim-text", "ui-image", "ui-spacer"];
 const WORDS: &[&str] = &[
     "",
     "Save",
@@ -159,7 +152,7 @@ impl Gen {
                         .push((id, Child::Element(self.shape(depth + 1))));
                 }
             }
-            "ui-text" | "ui-status-text" | "ui-file-button" => {
+            "prim-text" => {
                 let id = self.id();
                 let word = self.word();
                 shape.children.push((id, Child::Text(word)));
@@ -213,19 +206,10 @@ impl Gen {
             ("ui-panel", 1) => ("border", pick(rng, &["", "none", "subtle", "outline"])),
             ("ui-panel", 2) => ("padding", number(rng, 0, 16)),
             ("ui-panel", 4) => ("radius", number(rng, 0, 16)),
-            ("ui-text" | "ui-status-text", 0) => {
-                ("text-tone", pick(rng, &["", "secondary", "accent"]))
-            }
-            ("ui-text" | "ui-status-text", 1) => {
-                ("text-align", pick(rng, &["", "start", "center", "end"]))
-            }
-            ("ui-text" | "ui-status-text", 2) => ("ellipsize-end", flag(rng)),
-            ("ui-text" | "ui-status-text", _) => {
-                ("text-style", pick(rng, &["", "title", "caption"]))
-            }
-            ("ui-file-button", 0) => ("emphasis", pick(rng, &["", "accent", "subtle"])),
             ("prim-box", 0) => ("a11y-name", Some(self.word())),
             ("prim-box", 1) => ("a11y-disabled", flag(rng)),
+            ("prim-text", 0) => ("text-align", pick(rng, &["", "start", "center", "end"])),
+            ("prim-text", 1) => ("text-wrap", pick(rng, &["", "wrap", "ellipsis"])),
             ("ui-image", 0) => ("width", number(rng, 0, 48)),
             ("ui-image", 1) => ("fit", pick(rng, &["", "contain", "stretch"])),
             (_, 3) => ("enabled", flag(rng)),
@@ -322,7 +306,7 @@ fn generate(maker: &mut Gen, live: &mut Live) -> Edit {
                     text: maker.word(),
                 };
             }
-            12 if matches!(tag, Some("ui-text" | "ui-status-text" | "ui-file-button")) => {
+            12 if tag == Some("prim-text") => {
                 // Replaces the element's text children with one new text.
                 let children: Vec<u32> = live
                     .iter()
@@ -452,9 +436,7 @@ fn encode(tree: &Tree, edit: &Edit, c: &mut Commands) -> bool {
             let Some(key) = key(*id) else { return false };
             let ok = match &tree.node(key).kind {
                 Kind::Text => true,
-                Kind::Element(tag) => {
-                    tag == "ui-text" || tag == "ui-status-text" || tag == "ui-file-button"
-                }
+                Kind::Element(tag) => tag == "prim-text",
                 Kind::Comment => false,
             };
             if !ok {

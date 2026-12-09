@@ -2,6 +2,7 @@ import engine.EngineHost
 import Effects
 import Engine
 import FileInternal
+import FluentControls
 import IconInternal
 import ServiceWire
 
@@ -312,16 +313,16 @@ Files := [].{
 				_ => FolderRefused(Unavailable)
 			},
 		)
-		Engine.element(
-			"ui-folder-button",
-			[
-				Engine.attr_s("enabled", props.enabled.map(folder_bool_word)),
-				Engine.attr("emphasis", IconInternal.button_emphasis_wire(props.emphasis)),
-				Engine.attr_s("command-icon", props.icon.map(IconInternal.command_icon_wire)),
-				Engine.attr_s("tooltip", props.tooltip),
-				Engine.on_files(Change, handler),
-			],
-			[Engine.text_s(title)],
+		FluentControls.hosted_host_button(
+			title,
+			{
+				spec_kind: "folder-button",
+				enabled: props.enabled,
+				icon: props.icon,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+				extra_attrs: [Engine.on_files(Change, handler)],
+			},
 		)
 	}
 

@@ -5,25 +5,22 @@
 pub(crate) mod abi;
 
 use crate::Result;
-use crate::win32::com::safe_array_unknown;
-use crate::win32::wide;
 use abi::SimpleAbi;
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{E_NOINTERFACE, HWND, LPARAM, VARIANT_BOOL, WPARAM};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::*;
 use windows::Win32::UI::Accessibility::*;
-use windows::core::{BSTR, Error, HRESULT, IUnknown, Interface, PCWSTR, implement};
+use windows::core::{BSTR, Error, HRESULT, IUnknown, implement};
 use windows_sys::Win32::Foundation::{
     HWND as RawHwnd, LPARAM as RawLparam, LRESULT, WPARAM as RawWparam,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, ISMEX_NOSEND, InSendMessageEx, IsWindowVisible, OBJID_CLIENT,
-    WM_GETOBJECT, WM_NCDESTROY,
+    GA_ROOT, GetAncestor, ISMEX_NOSEND, InSendMessageEx, IsWindowVisible, WM_GETOBJECT,
+    WM_NCDESTROY,
 };
 
 thread_local! {
@@ -49,115 +46,9 @@ pub(crate) fn enter_apartment() -> Result<crate::win32::com::Apartment> {
         .map_err(|error| format!("initialize Windows accessibility: {error}"))
 }
 
-pub(crate) struct NativeName {
-    hwnd: HWND,
-    service: IAccPropServices,
-    related: bool,
-}
-
-impl NativeName {
-    pub(crate) fn annotate(hwnd: RawHwnd, name: &str, current: &mut Option<Self>) {
-        if name.trim().is_empty() {
-            *current = None;
-            return;
-        }
-        // SAFETY: This is a live UI-thread HWND and COM is initialized there.
-        unsafe {
-            if current.is_none()
-                && let Ok(service) =
-                    CoCreateInstance(&CLSID_AccPropServices, None, CLSCTX_INPROC_SERVER)
-            {
-                *current = Some(Self {
-                    hwnd: HWND(hwnd),
-                    service,
-                    related: false,
-                });
-            }
-            if let Some(current) = current {
-                let name = wide(name);
-                for property in [PROPID_ACC_NAME, Name_Property_GUID] {
-                    let _ = current.service.SetHwndPropStr(
-                        current.hwnd,
-                        OBJID_CLIENT as u32,
-                        0,
-                        property,
-                        PCWSTR(name.as_ptr()),
-                    );
-                }
-            }
-        }
-    }
-
-    pub(crate) fn relate(&mut self, label: RawHwnd, description: Option<RawHwnd>) {
-        if self.related || label.is_null() {
-            return;
-        }
-        self.related = true;
-        // These sibling HWNDs are owned by the same mounted control.
-        self.set_relation(LabeledBy_Property_GUID, label, false);
-        if let Some(description) = description {
-            self.set_relation(DescribedBy_Property_GUID, description, true);
-        }
-    }
-
-    fn set_relation(&self, property: windows::core::GUID, target: RawHwnd, list: bool) {
-        if let Ok(mut value) = related_element(target, list) {
-            // SAFETY: The target and owner are live on this UI thread. The
-            // annotation copies the variant before the call returns.
-            unsafe {
-                let _ =
-                    self.service
-                        .SetHwndProp(self.hwnd, OBJID_CLIENT as u32, 0, property, &value);
-                let _ = VariantClear(&mut value);
-            }
-        }
-    }
-}
-
-impl Drop for NativeName {
-    fn drop(&mut self) {
-        // SAFETY: Clearing the native annotation is safe before window teardown.
-        unsafe {
-            let _ = self.service.ClearHwndProps(
-                self.hwnd,
-                OBJID_CLIENT as u32,
-                0,
-                &[
-                    PROPID_ACC_NAME,
-                    Name_Property_GUID,
-                    PROPID_ACC_HELP,
-                    HelpText_Property_GUID,
-                    LabeledBy_Property_GUID,
-                    DescribedBy_Property_GUID,
-                ],
-            );
-        }
-    }
-}
-
-fn related_element(hwnd: RawHwnd, list: bool) -> windows::core::Result<VARIANT> {
-    // SAFETY: The target is an owned, mounted STATIC. Its native provider stays
-    // accessible through a COM reference while the property is annotated.
-    let provider = unsafe { UiaHostProviderFromHwnd(HWND(hwnd)) }?.cast::<IUnknown>()?;
-    if !list {
-        return Ok(variant(
-            VT_UNKNOWN,
-            VARIANT_0_0_0 {
-                punkVal: ManuallyDrop::new(Some(provider)),
-            },
-        ));
-    }
-    let array = safe_array_unknown([provider])?;
-    Ok(variant(
-        VARENUM(VT_ARRAY.0 | VT_UNKNOWN.0),
-        VARIANT_0_0_0 { parray: array },
-    ))
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     Graphic { included: bool },
-    Status { polite: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,20 +79,12 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
         Ok(match (property, &state.role) {
             (UIA_NamePropertyId, _) => string(&state.name),
             (UIA_ControlTypePropertyId, Role::Graphic { .. }) => integer(UIA_ImageControlTypeId.0),
-            (UIA_ControlTypePropertyId, Role::Status { .. }) => integer(UIA_TextControlTypeId.0),
             (
                 UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId,
                 Role::Graphic { included },
             ) => boolean(*included),
-            (
-                UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId,
-                Role::Status { .. },
-            ) => boolean(true),
             (UIA_FullDescriptionPropertyId, _) if !state.details.is_empty() => {
                 string(&state.details)
-            }
-            (UIA_LiveSettingPropertyId, Role::Status { polite }) => {
-                integer(if *polite { Polite.0 } else { Off.0 })
             }
             _ => VARIANT::default(),
         })
@@ -312,43 +195,32 @@ impl ElementProvider {
         if !self.mount.events_allowed() {
             return;
         }
-        if let Role::Status { polite: true } = new.role {
-            if !new.name.trim().is_empty() && new.name != old.name {
-                // SAFETY: The provider is retained for this synchronous event call.
-                unsafe {
-                    let _ = UiaRaiseAutomationEvent(
-                        self.mount.provider(),
-                        UIA_LiveRegionChangedEventId,
-                    );
-                }
-            }
-        } else if matches!(new.role, Role::Graphic { .. }) {
-            if old.name != new.name {
-                text_changed(
+        let Role::Graphic { .. } = new.role;
+        if old.name != new.name {
+            text_changed(
+                self.mount.provider(),
+                UIA_NamePropertyId,
+                &old.name,
+                &new.name,
+            );
+        }
+        if old.details != new.details {
+            text_changed(
+                self.mount.provider(),
+                UIA_FullDescriptionPropertyId,
+                &old.details,
+                &new.details,
+            );
+        }
+        if old.role != new.role {
+            // SAFETY: The semantic node membership changed on this HWND.
+            unsafe {
+                let _ = UiaRaiseStructureChangedEvent(
                     self.mount.provider(),
-                    UIA_NamePropertyId,
-                    &old.name,
-                    &new.name,
+                    StructureChangeType_ChildrenInvalidated,
+                    std::ptr::null_mut(),
+                    0,
                 );
-            }
-            if old.details != new.details {
-                text_changed(
-                    self.mount.provider(),
-                    UIA_FullDescriptionPropertyId,
-                    &old.details,
-                    &new.details,
-                );
-            }
-            if old.role != new.role {
-                // SAFETY: The semantic node membership changed on this HWND.
-                unsafe {
-                    let _ = UiaRaiseStructureChangedEvent(
-                        self.mount.provider(),
-                        StructureChangeType_ChildrenInvalidated,
-                        std::ptr::null_mut(),
-                        0,
-                    );
-                }
             }
         }
     }

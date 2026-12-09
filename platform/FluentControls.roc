@@ -117,6 +117,17 @@ FluentControls := [].{
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
 	}
 
+	## Props for `FluentControls.hosted_host_button` (host-handled action buttons
+	## such as native file and folder pickers).
+	HostButtonProps(ctx) := {
+		spec_kind : Str,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
 	## Props for `FluentControls.link`.
 	LinkProps(ctx) := {
 		on_press : HandlerOf(ctx, Engine.Click),
@@ -438,6 +449,45 @@ FluentControls := [].{
 		)
 	}
 
+	## Self-hosted Fluent 2 button whose activation is intercepted by the host
+	## (file and folder pickers) via `spec-kind` and caller-supplied `extra_attrs`.
+	hosted_host_button : Signal(ctx, Str), HostButtonProps(ctx) -> Elem(ctx)
+	hosted_host_button = |title, props| {
+		outer_a11y = { title, enabled: props.enabled, tooltip: props.tooltip }.Engine.Signal.map(
+			|{ title: name, enabled, tooltip }| Primitive.A11y.{
+				name: if (name.is_empty()) tooltip else name,
+				disabled: !enabled,
+			},
+		)
+		tooltip_attr = Engine.attr_presence(
+			"tooltip",
+			props.tooltip.map(|text| if (text.is_empty()) Absent else Present(text)),
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Stack }),
+				a11y: outer_a11y,
+				extra_attrs: [Engine.attr("spec-kind", props.spec_kind), tooltip_attr].concat(props.extra_attrs),
+			},
+			[
+				FluentControls.with_system_facts_handler(
+					|facts, on_facts| button_view(
+						title.lift(),
+						HostAction,
+						props.enabled.lift(),
+						Standard,
+						props.icon.lift(),
+						props.emphasis,
+						props.tooltip.lift(),
+						Handle(on_facts),
+						Bool.False,
+						facts.map(FluentTokens.derive),
+					),
+				),
+			],
+		)
+	}
+
 	## Pure-Roc Fluent 2 accessible HyperlinkButton (`link.md`, `Role::Link`, 83 ms fill transition).
 	link : Signal(ctx, Str), LinkProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	link = |label, props, tokens| Engine.state(
@@ -662,8 +712,8 @@ FluentControls := [].{
 				layout: Engine.const(
 					Primitive.Layout.{
 						dir: Row,
-						gap: 14.0,
-						pad: Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 16.0 },
+						gap: 10.0,
+						pad: Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 },
 						align: Center,
 						w: Pct(100.0),
 						min_h: Px(44.0),
@@ -3308,7 +3358,7 @@ hex_to_u32 = |raw| {
 	Ok($acc)
 }
 
-button_view : Signal(ctx, Str), [Press(HandlerOf(ctx, Engine.Click)), HostCopy({ text : Signal(ctx, Str), on_result : Handler(ctx) })], Signal(ctx, Bool), [Standard, WindowDefault], Signal(ctx, IconInternal.CommandIcon), FluentControls.ButtonEmphasis, Signal(ctx, Str), [NoHandler, Handle(Handler(ctx))], Bool, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+button_view : Signal(ctx, Str), [Press(HandlerOf(ctx, Engine.Click)), HostCopy({ text : Signal(ctx, Str), on_result : Handler(ctx) }), HostAction], Signal(ctx, Bool), [Standard, WindowDefault], Signal(ctx, IconInternal.CommandIcon), FluentControls.ButtonEmphasis, Signal(ctx, Str), [NoHandler, Handle(Handler(ctx))], Bool, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 button_view = |title, action, enabled, enter_action, icon, emphasis, tooltip, on_system_facts, emit_spec_root, tokens| Engine.state(
 	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
 	|local| {
@@ -3444,6 +3494,7 @@ button_view = |title, action, enabled, enter_action, icon, emphasis, tooltip, on
 					Engine.on("host-copy-result", on_result.lift()),
 				],
 			)
+			HostAction => (OnClickRaw(local.set_value(|s, _| s)), [])
 		}
 		spec_root_attrs = if emit_spec_root {
 			default_attrs = if (enter_action == WindowDefault) [Engine.attr("window-default", "true")] else []

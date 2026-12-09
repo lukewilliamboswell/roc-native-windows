@@ -62,15 +62,19 @@ impl Surface {
                     && tree.contains(fkey)
                     && matches!(
                         tree.node(fkey).attr("spec-kind"),
-                        Some("text-area" | "search-box" | "button" | "link" | "expander")
+                        Some(
+                            "text-area"
+                                | "search-box"
+                                | "button"
+                                | "file-button"
+                                | "folder-button"
+                                | "link"
+                                | "expander"
+                        )
                     )
                 {
                     return None;
                 }
-            } else if view.kind.is_push_button() {
-                // SAFETY: The focused push button is a mounted control on this thread.
-                return (unsafe { IsWindowEnabled(view.handle) } != 0)
-                    .then_some(DefaultButtonTarget::Native(view.handle));
             } else if !focus.is_null() {
                 let parameter = message.map_or(0, |msg| std::ptr::from_ref(msg) as isize);
                 // SAFETY: The message pointer, when present, is live for this SendMessage call.

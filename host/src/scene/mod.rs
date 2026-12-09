@@ -441,6 +441,8 @@ pub(crate) struct SceneHost {
     pending_wire_events: Vec<SceneWireEvent>,
     pending_hwnd_focus: bool,
     non_activating: bool,
+    /// Cached `(avail_w_bits, avail_h_bits, dpi, (w, h))` from `measure_preferred_dip`.
+    measure_cache: Option<(u32, u32, u32, (f32, f32))>,
 }
 
 impl SceneHost {
@@ -494,6 +496,7 @@ impl SceneHost {
             pending_wire_events: Vec::new(),
             pending_hwnd_focus: false,
             non_activating: false,
+            measure_cache: None,
         }
     }
 
@@ -523,7 +526,11 @@ impl SceneHost {
 
     /// Update DPI (e.g. on `WM_DPICHANGED`).
     pub(crate) fn set_dpi(&mut self, dpi: u32) {
-        self.dpi = dpi.max(96);
+        let next = dpi.max(96);
+        if self.dpi != next {
+            self.dpi = next;
+            self.measure_cache = None;
+        }
     }
 
     /// Suppress Win32 `SetFocus(hwnd)` on pointer-down and UIA focus actions
@@ -660,6 +667,7 @@ impl SceneHost {
         tree: &WireTree,
         root_key: WireKey,
     ) -> Result<Option<QueuedEvents>> {
+        self.measure_cache = None;
         let now_ms = self.now_ms();
         self.scene.set_now_ms(now_ms);
         // Canvas inertia and animated viewport jumps follow the OS setting.
@@ -1411,17 +1419,28 @@ impl SceneHost {
     /// Measure intrinsic size of the scene root in logical DIPs (for embedded
     /// `Control::Scene` inside legacy Win32 layout containers).
     pub(crate) fn measure_preferred_dip(&mut self, avail_w: f32, avail_h: f32) -> (f32, f32) {
+        let cache_key = (avail_w.to_bits(), avail_h.to_bits(), self.dpi);
+        if let Some((w_bits, h_bits, dpi, size)) = self.measure_cache
+            && (w_bits, h_bits, dpi) == cache_key
+            && !self.scene.damage().is_dirty()
+            && self.split_panes.is_empty()
+        {
+            return size;
+        }
         let scale = self.scale();
         self.layout_scene_with_splits(avail_w.max(1.0), avail_h.max(1.0), scale);
-        self.scene
-            .root()
-            .and_then(|id| self.scene.node(id))
-            .map_or((120.0, 32.0), |n| {
-                (
-                    (n.abs_rect.width() as f32).max(1.0),
-                    (n.abs_rect.height() as f32).max(1.0),
-                )
-            })
+        let size =
+            self.scene
+                .root()
+                .and_then(|id| self.scene.node(id))
+                .map_or((120.0, 32.0), |n| {
+                    (
+                        (n.abs_rect.width() as f32).max(1.0),
+                        (n.abs_rect.height() as f32).max(1.0),
+                    )
+                });
+        self.measure_cache = Some((cache_key.0, cache_key.1, cache_key.2, size));
+        size
     }
 
     /// Lay out the scene to match the HWND's current client rect.
@@ -1577,6 +1596,7 @@ impl SceneHost {
         target: NodeId,
         text: &str,
     ) -> Option<QueuedEvents> {
+        self.measure_cache = None;
         self.ensure_fonts_for_text(text);
         self.scene.set_text(target, text);
         let _ = self.present_if_dirty();

@@ -243,6 +243,7 @@ pub(super) fn pair(hwnd: HWND, name: PCWSTR) -> Option<(COLORREF, COLORREF, usiz
 
 /// Paint a push button in Fluent rounded style and, when disabled, as a flat
 /// disabled face. `None` keeps native drawing (used in High Contrast themes).
+#[cfg(test)]
 pub(crate) fn set_button(
     hwnd: HWND,
     button: Option<ButtonPalette>,
@@ -312,6 +313,7 @@ thread_local! {
 }
 
 /// Record a vector glyph and cached Segoe Fluent Icons `HFONT` for a push button.
+#[cfg(test)]
 pub(crate) fn set_button_glyph(hwnd: HWND, glyph: Option<(char, HFONT)>) {
     if hwnd.is_null() {
         return;

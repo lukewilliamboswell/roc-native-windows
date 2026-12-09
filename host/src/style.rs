@@ -19,7 +19,7 @@ pub(crate) struct Tokens {
     pub(crate) text: u32,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ButtonEmphasis {
     #[default]
@@ -29,7 +29,7 @@ pub(crate) enum ButtonEmphasis {
     Critical,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 impl ButtonEmphasis {
     pub(crate) fn parse(value: Option<&str>) -> Self {
         match value {
@@ -397,7 +397,9 @@ mod appearance_tests {
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::{Appearance, ButtonEmphasis, Caption, Scheme, WindowBorder, WindowCorners};
+    #[cfg(test)]
+    use super::ButtonEmphasis;
+    use super::{Appearance, Caption, Scheme, WindowBorder, WindowCorners};
     use crate::Result;
     use crate::backdrop::Material;
     use crate::win32::{wide, window_text};
@@ -465,6 +467,7 @@ pub(crate) mod native {
             Self::Monospace,
         ];
 
+        #[cfg(test)]
         pub(crate) fn read(value: &str) -> Self {
             match value {
                 "body-strong" => Self::BodyStrong,
@@ -572,6 +575,7 @@ pub(crate) mod native {
     pub(crate) struct Fonts {
         handles: Vec<HFONT>,
         message_font: LOGFONTW,
+        #[cfg_attr(not(test), allow(dead_code))]
         dpi: u32,
         /// Cached 16-DIP vector icon font (Segoe Fluent Icons or MDL2 fallback).
         icon_default: Option<HFONT>,
@@ -632,6 +636,7 @@ pub(crate) mod native {
 
         /// Return the cached per-DPI Segoe Fluent Icons (or MDL2) font at `size_dip`
         /// (16 DIP uses the pre-created default handle), or `None` if unavailable.
+        #[cfg(test)]
         pub(crate) fn icon(&self, size_dip: u16) -> Option<HFONT> {
             let size = size_dip.clamp(8, 256);
             if size == 16 {
@@ -884,6 +889,7 @@ pub(crate) mod native {
 
         /// Whether custom-painted controls should use crisp sharp architectural
         /// corners (`WindowCorners::Square`) instead of Fluent rounding.
+        #[cfg(test)]
         pub(crate) fn square_corners(&self) -> bool {
             self.corners == WindowCorners::Square
         }
@@ -1183,6 +1189,7 @@ pub(crate) mod native {
 
     /// Black or white, whichever reads better on a fill. The better of the
     /// two always reaches at least 4.58:1, so text on any fill passes 4.5:1.
+    #[cfg(test)]
     pub(crate) fn ink(fill: COLORREF) -> COLORREF {
         if contrast(0x00ff_ffff, fill) >= contrast(0, fill) {
             0x00ff_ffff
@@ -1191,6 +1198,7 @@ pub(crate) mod native {
         }
     }
 
+    #[cfg(test)]
     fn button_text(preferred: COLORREF, fills: [COLORREF; 3]) -> COLORREF {
         let candidate = readable(preferred, preferred, fills[0], 4.5);
         if fills.iter().all(|&bg| contrast(candidate, bg) >= 4.5) {
@@ -1252,6 +1260,7 @@ pub(crate) mod native {
             readable(self.accent, self.foreground, background, 3.0)
         }
 
+        #[cfg(test)]
         pub(crate) fn button(
             &self,
             background: COLORREF,
@@ -1271,6 +1280,7 @@ pub(crate) mod native {
             Some(colors)
         }
 
+        #[cfg(test)]
         fn button_states(
             &self,
             background: COLORREF,
@@ -1394,6 +1404,7 @@ pub(crate) mod native {
         /// A disabled button: a flat, faint face with dimmed text that is
         /// clearly unlike an enabled button. Disabled text is exempt from the
         /// contrast minimum, as in Windows.
+        #[cfg(test)]
         pub(crate) fn disabled_button(&self, background: COLORREF) -> Option<ButtonFace> {
             (!self.high_contrast).then(|| ButtonFace {
                 fill: mix(background, self.foreground, 5),
@@ -2343,6 +2354,7 @@ pub(crate) mod native {
     }
 
     /// Measure the single-line width in pixels of `text` with uniform tabular digit cells.
+    #[cfg(test)]
     pub(crate) fn tabular_text_width(dc: HDC, text: &str) -> i32 {
         if !text.bytes().any(|b| b.is_ascii_digit()) {
             return crate::win32::text_width(dc, text);

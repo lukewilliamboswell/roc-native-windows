@@ -42,12 +42,11 @@ mod uxtheme;
 
 pub(crate) use brushes::Brushes;
 pub(crate) use paint::{attach_painter, ctl_color, custom_draw, erase};
-#[cfg(test)]
-pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
-    DropTargetConfig, clear_props, set_button, set_button_glyph, set_colors, set_drop_target,
-    set_drop_target_active,
+    DropTargetConfig, clear_props, set_colors, set_drop_target, set_drop_target_active,
 };
+#[cfg(test)]
+pub(crate) use props::{reset_class_cache, set_button};
 pub(crate) use uxtheme::{ControlTheme, control, frame, refresh_policy, system_dark};
 
 #[cfg(test)]
@@ -229,7 +228,7 @@ mod tests {
                     .attr(10, "label", Some("Drop files here"))
                     .attr(10, "drop-style", Some("drop-zone"))
                     .attr(10, "radius", Some("8"))
-                    .element(11, 10, 0, "ui-text")
+                    .element(11, 10, 0, "prim-text")
                     .text(12, 11, 0, "PDF or CSV");
             });
             let drop_key = host.tree.key(10).unwrap();
@@ -291,86 +290,6 @@ mod tests {
             );
             set_drop_target_active(hwnd, false);
         }
-    }
-
-    #[test]
-    fn vector_glyphs_paint_on_buttons_without_gdi_leaks() {
-        use crate::style::{Appearance, ButtonEmphasis, native::Fonts};
-        use crate::test_host::{CONTENT, TestHost};
-
-        let mut host = TestHost::mount("light;0,120,215;system;system", |c| {
-            c.element(3, CONTENT, 0, "ui-vstack")
-                .element(10, 3, 0, "ui-file-button")
-                .attr(10, "emphasis", Some("critical"))
-                .attr(10, "command-icon", Some("glyph:E74D"))
-                .text(11, 10, 0, "Delete");
-        });
-
-        let btn_hwnd = host.handle(10);
-
-        // Push button (Critical + Disabled + High Contrast) custom draw with 0 GDI leaks.
-        let appearance = Appearance::parse("light;0,120,215;system;system").unwrap();
-        let palette = Palette::new(&appearance, host.window());
-        let fonts = Fonts::new(96, 1.0).unwrap();
-        // SAFETY: Memory DC and bitmap are owned and freed before returning.
-        unsafe {
-            let screen = GetDC(null_mut());
-            let dc = CreateCompatibleDC(screen);
-            let bitmap = CreateCompatibleBitmap(screen, 140, 40);
-            let previous = SelectObject(dc, bitmap);
-            let rect = RECT {
-                left: 0,
-                top: 0,
-                right: 140,
-                bottom: 36,
-            };
-
-            let ((), work) = crate::work::measure(|| {
-                let mut details = NMCUSTOMDRAW::default();
-                details.hdr.hwndFrom = btn_hwnd;
-                details.hdr.code = NM_CUSTOMDRAW;
-                details.dwDrawStage = CDDS_PREPAINT;
-                details.hdc = dc;
-                details.rc = rect;
-                assert_eq!(
-                    custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
-                    Some(CDRF_SKIPDEFAULT as LRESULT)
-                );
-
-                // High Contrast glyph button also paints cleanly via system colors.
-                set_button(btn_hwnd, None, None, false);
-                if let Some(icon_font) = fonts.icon(16) {
-                    set_button_glyph(btn_hwnd, Some(('\u{E74D}', icon_font)));
-                    assert_eq!(
-                        custom_draw(std::ptr::from_mut(&mut details) as LPARAM),
-                        Some(CDRF_SKIPDEFAULT as LRESULT)
-                    );
-                }
-
-                // Restore Critical button palette.
-                set_button(
-                    btn_hwnd,
-                    palette.button(0x00ff_ffff, ButtonEmphasis::Critical, false),
-                    palette.disabled_button(0x00ff_ffff),
-                    false,
-                );
-            });
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-
-            SelectObject(dc, previous);
-            crate::native::delete_object(bitmap);
-            DeleteDC(dc);
-            ReleaseDC(null_mut(), screen);
-        }
-
-        // Removing the glyph from the button clears cleanly.
-        host.apply(|c| {
-            c.attr(10, "command-icon", Some(""));
-        });
-        assert!(props::button_glyph(btn_hwnd).is_none());
     }
 
     /// Render a control via `WM_PRINT` (`PRF_NONCLIENT | PRF_CLIENT`) into a 32-bit DIB.
@@ -615,8 +534,9 @@ mod tests {
                 .attr(13, "overlay-placement", Some("bottom-start"))
                 .element(20, 3, 0, "prim-box")
                 .attr(20, "spec-kind", Some("context-menu"))
-                .element(21, 20, 0, "ui-text")
-                .text(22, 21, 0, "Right click me")
+                .element(21, 20, 0, "ui-panel")
+                .element(22, 21, 0, "prim-text")
+                .text(220, 22, 0, "Right click me")
                 .element(23, 20, 0, "prim-box")
                 .attr(23, "overlay-kind", Some("menu"))
                 .attr(23, "overlay-open", Some("false"))
@@ -661,7 +581,7 @@ mod tests {
             c.set_text(12, "Share")
                 .attr(10, "a11y-name", Some("Share"))
                 .attr(10, "tooltip", Some(""))
-                .set_text(22, "Right click updated")
+                .set_text(220, "Right click updated")
                 .attr(30, "a11y-name", Some("Critical: Retry"))
                 .set_text(32, "Retry")
                 .attr(61, "value", Some("hello"));

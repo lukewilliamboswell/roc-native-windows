@@ -656,18 +656,20 @@ mod tests {
                 .attr(3, "min-secondary", Some("160"))
                 .attr(3, "height", Some("fill"))
                 .element(10, 3, 0, "ui-vstack")
-                .element(11, 10, 0, "ui-file-button")
-                .text(12, 11, 0, "Primary")
+                .element(11, 10, 0, "prim-box")
+                .attr(11, "spec-kind", Some("file-button"))
+                .element(12, 11, 0, "prim-text")
+                .text(120, 12, 0, "Primary")
                 .element(13, 10, 0, "prim-box")
                 .attr(13, "spec-kind", Some("divider"))
                 .attr(13, "height", Some("1"))
                 .element(20, 3, 0, "ui-grid")
                 .attr(20, "columns", Some("fixed:2"))
                 .element(21, 20, 0, "ui-panel")
-                .element(22, 21, 0, "ui-text")
+                .element(22, 21, 0, "prim-text")
                 .text(23, 22, 0, "Cell A")
                 .element(24, 20, 0, "ui-panel")
-                .element(25, 24, 0, "ui-text")
+                .element(25, 24, 0, "prim-text")
                 .text(26, 25, 0, "Cell B");
         };
         let mut host = TestHost::mount(LIGHT, build);
@@ -757,9 +759,11 @@ mod tests {
                 .attr(3, "min-secondary", Some("160"))
                 .attr(3, "height", Some("fill"))
                 .element(10, 3, 0, "ui-vstack")
-                .element(11, 10, 0, "ui-file-button")
-                .text(12, 11, 0, "Primary action")
-                .element(14, 10, 0, "ui-text")
+                .element(11, 10, 0, "prim-box")
+                .attr(11, "spec-kind", Some("file-button"))
+                .element(12, 11, 0, "prim-text")
+                .text(120, 12, 0, "Primary action")
+                .element(14, 10, 0, "prim-text")
                 .text(
                     15,
                     14,
@@ -767,9 +771,11 @@ mod tests {
                     "Primary pane text that wraps across the pane width",
                 )
                 .element(20, 3, 0, "ui-vstack")
-                .element(21, 20, 0, "ui-file-button")
-                .text(22, 21, 0, "Secondary action")
-                .element(24, 20, 0, "ui-text")
+                .element(21, 20, 0, "prim-box")
+                .attr(21, "spec-kind", Some("file-button"))
+                .element(22, 21, 0, "prim-text")
+                .text(220, 22, 0, "Secondary action")
+                .element(24, 20, 0, "prim-text")
                 .text(25, 24, 0, "Secondary option");
         });
         host.resync();

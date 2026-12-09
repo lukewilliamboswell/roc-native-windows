@@ -325,7 +325,17 @@ impl Surface {
                 }
                 if !matches!(
                     node.attr("spec-kind"),
-                    Some("info-bar" | "link" | "expander" | "badge" | "button") | None
+                    Some(
+                        "info-bar"
+                            | "link"
+                            | "expander"
+                            | "badge"
+                            | "button"
+                            | "file-button"
+                            | "folder-button"
+                            | "text"
+                            | "status-text"
+                    ) | None
                 ) {
                     return false;
                 }

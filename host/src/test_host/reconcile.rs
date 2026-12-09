@@ -3,22 +3,30 @@
 use super::*;
 
 const LIGHT: &str = "light;0,120,215;system;system";
-const LIGHT_HUE: &str = "light;0,200,56;system;system";
 
-/// A column of `n` texts, buttons and text fields, in that rotation,
+/// A column of `n` scene texts and buttons, in that rotation,
 /// with wire ids from 10.
 fn column(c: &mut Commands, n: u32) {
     c.element(3, CONTENT, 0, "ui-vstack");
     for i in 0..n {
         let id = 10 + 2 * i;
         match i % 3 {
-            0 => c.element(id, 3, 0, "ui-text").text(id + 1, id, 0, "Row"),
+            0 => c
+                .element(id, 3, 0, "prim-text")
+                .attr(id, "layout-w", Some("100%"))
+                .text(id + 1, id, 0, "Row"),
             1 => c
-                .element(id, 3, 0, "ui-file-button")
-                .text(id + 1, id, 0, "Act"),
+                .element(id, 3, 0, "prim-box")
+                .attr(id, "spec-kind", Some("file-button"))
+                .attr(id, "layout-w", Some("80"))
+                .attr(id, "layout-h", Some("32"))
+                .attr(id, "a11y-name", Some("Act")),
             _ => c
-                .element(id, 3, 0, "ui-folder-button")
-                .text(id + 1, id, 0, "Folder A"),
+                .element(id, 3, 0, "prim-box")
+                .attr(id, "spec-kind", Some("folder-button"))
+                .attr(id, "layout-w", Some("96"))
+                .attr(id, "layout-h", Some("32"))
+                .attr(id, "a11y-name", Some("Folder A")),
         };
     }
 }
@@ -29,9 +37,12 @@ fn nested_rows(c: &mut Commands, depth: u32) {
     for level in 0..depth {
         let row = 100 + 4 * level;
         c.element(row, parent, 0, "ui-hstack")
-            .element(row + 1, row, 0, "ui-text")
+            .element(row + 1, row, 0, "prim-text")
+            .attr(row + 1, "layout-w", Some("100%"))
             .text(row + 2, row + 1, 0, "Cell")
-            .element(row + 3, row, 0, "ui-file-button");
+            .element(row + 3, row, 0, "prim-box")
+            .attr(row + 3, "layout-w", Some("80"))
+            .attr(row + 3, "layout-h", Some("32"));
         parent = row;
     }
 }
@@ -97,12 +108,12 @@ fn unchanged_resync_measures_nothing() {
 fn one_field_change_touches_one_control() {
     let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
     host.resync();
-    // Row 2 is the first folder button, at wire id 14 (caption text at 15).
+    // Row 2 is the first folder button, at wire id 14.
     let work = host.apply(|c| {
-        c.set_text(15, "Folder B");
+        c.attr(14, "a11y-name", Some("Folder B"));
     });
     work.at_most(&[
-        (Op::SetText, 1),
+        (Op::SyncVisit, 1),
         (Op::SetWindowPos, 0),
         (Op::Invalidate, 0),
         (Op::InvalidateErase, 0),
@@ -111,8 +122,6 @@ fn one_field_change_touches_one_control() {
         (Op::SetProp, 0),
         (Op::CreateBrush, 0),
     ]);
-    let field = host.handle(14) as usize;
-    assert_eq!(host.touched(Op::SetText), BTreeSet::from([field]));
 }
 
 #[test]
@@ -124,7 +133,7 @@ fn one_text_change_touches_one_control() {
         c.set_text(11, "Raw");
     });
     work.at_most(&[
-        (Op::SetText, 1),
+        (Op::SyncVisit, 1),
         (Op::SetWindowPos, 0),
         (Op::Invalidate, 0),
         (Op::InvalidateErase, 0),
@@ -133,48 +142,6 @@ fn one_text_change_touches_one_control() {
         (Op::SetProp, 0),
         (Op::CreateBrush, 0),
     ]);
-    assert_eq!(
-        host.touched(Op::SetText),
-        BTreeSet::from([host.handle(10) as usize])
-    );
-}
-
-// (c) A hue change repaints only the controls drawn in the accent.
-#[test]
-fn hue_change_invalidates_only_accent_controls() {
-    let mut host = TestHost::mount(LIGHT, |c| {
-        column(c, 30);
-        c.element(200, 3, 0, "ui-text")
-            .attr(200, "text-tone", Some("accent"))
-            .text(201, 200, 0, "Hue")
-            .element(202, 3, 0, "ui-file-button")
-            .attr(202, "emphasis", Some("accent"))
-            .text(203, 202, 0, "Save");
-    });
-    host.resync();
-    host.show();
-    let work = host.apply(|c| {
-        c.attr(WINDOW, "appearance", Some(LIGHT_HUE));
-    });
-    work.at_most(&[
-        (Op::RedrawAllChildren, 0),
-        (Op::RedrawErase, 0),
-        (Op::RedrawFrame, 0),
-        (Op::FrameChanged, 0),
-        (Op::InvalidateErase, 0),
-        (Op::SetWindowPos, 0),
-        (Op::SetText, 0),
-        (Op::SetTheme, 0),
-        (Op::DwmSet, 0),
-        (Op::CreateFont, 0),
-    ]);
-    let accent = BTreeSet::from([host.handle(200) as usize, host.handle(202) as usize]);
-    let invalidated = host.touched(Op::Invalidate);
-    assert!(
-        !invalidated.is_empty() && invalidated.is_subset(&accent),
-        "invalidated {invalidated:?}, accent controls {accent:?}\n{work}"
-    );
-    assert!(!invalidated.contains(&(host.window() as usize)));
 }
 
 // A scheme switch is the one change that repaints the whole frame.
@@ -336,10 +303,14 @@ fn rows(c: &mut Commands, n: u32) {
     for i in 0..n {
         let row = 100 + 8 * i;
         c.element(row, 3, 0, "ui-hstack")
-            .element(row + 1, row, 0, "ui-text")
+            .element(row + 1, row, 0, "prim-text")
+            .attr(row + 1, "layout-w", Some("100%"))
             .text(row + 2, row + 1, 0, "Item")
-            .element(row + 3, row, 0, "ui-file-button")
-            .text(row + 4, row + 3, 0, "Open")
+            .element(row + 3, row, 0, "prim-box")
+            .attr(row + 3, "spec-kind", Some("file-button"))
+            .attr(row + 3, "layout-h", Some("32"))
+            .element(row + 4, row + 3, 0, "prim-text")
+            .text(row + 6, row + 4, 0, "Open")
             .element(row + 5, row, 0, "prim-box")
             .attr(row + 5, "spec-kind", Some("icon"));
     }
@@ -353,11 +324,13 @@ fn nested_panels(c: &mut Commands, depth: u32) {
         let panel = 2000 + 4 * level;
         c.element(panel, parent, 0, "ui-panel")
             .element(panel + 1, panel, 0, "ui-vstack")
-            .element(panel + 2, panel + 1, 0, "ui-text")
+            .element(panel + 2, panel + 1, 0, "prim-text")
+            .attr(panel + 2, "layout-w", Some("100%"))
             .text(panel + 3, panel + 2, 0, "Level");
         parent = panel + 1;
     }
-    c.element(1000, parent, 0, "ui-text")
+    c.element(1000, parent, 0, "prim-text")
+        .attr(1000, "layout-w", Some("100%"))
         .text(1001, 1000, 0, "Item 0: 0");
 }
 
@@ -378,7 +351,7 @@ fn one_row_change_places_only_that_row() {
             c.set_text(102, "A much longer item");
         }),
         ("relabel a button wider", |c| {
-            c.set_text(104, "Open the item");
+            c.set_text(106, "Open the item");
         }),
     ];
     for (what, change) in changes {
@@ -444,9 +417,9 @@ fn remounted_panels_style_each_node_once() {
             let panel = 5000 + 8 * i;
             c.element(panel, 3, 0, "ui-panel")
                 .element(panel + 1, panel, 0, "ui-hstack")
-                .element(panel + 2, panel + 1, 0, "ui-text")
+                .element(panel + 2, panel + 1, 0, "prim-text")
                 .text(panel + 3, panel + 2, 0, "Item")
-                .element(panel + 4, panel + 1, 0, "ui-folder-button");
+                .element(panel + 4, panel + 1, 0, "prim-box");
         }
     };
     for n in [32, 64] {
@@ -516,16 +489,16 @@ fn scroll_work_is_constant_in_node_count() {
 /// A column of a text, a panel holding two buttons, and a checkbox.
 fn sections(c: &mut Commands, inserted: bool) {
     c.element(3, CONTENT, 0, "ui-vstack")
-        .element(20, 3, 0, "ui-text")
+        .element(20, 3, 0, "prim-text")
         .text(21, 20, 0, "Intro")
         .element(30, 3, 0, "ui-panel")
         .element(31, 30, 0, "ui-vstack")
-        .element(32, 31, 0, "ui-file-button")
-        .text(33, 32, 0, "One")
-        .element(34, 31, 0, "ui-file-button")
-        .text(35, 34, 0, "Two")
-        .element(40, 3, 0, "ui-folder-button")
-        .text(41, 40, 0, "More");
+        .element(32, 31, 0, "prim-box")
+        .attr(32, "a11y-name", Some("One"))
+        .element(34, 31, 0, "prim-box")
+        .attr(34, "a11y-name", Some("Two"))
+        .element(40, 3, 0, "prim-box")
+        .attr(40, "a11y-name", Some("More"));
     if inserted {
         inserted_sections(c);
     }
@@ -535,11 +508,11 @@ fn sections(c: &mut Commands, inserted: bool) {
 /// inside the existing panel, and a text appended.
 fn inserted_sections(c: &mut Commands) {
     c.element(50, 3, 20, "ui-panel")
-        .element(51, 50, 0, "ui-file-button")
-        .text(52, 51, 0, "Early")
-        .element(53, 31, 32, "ui-file-button")
-        .text(54, 53, 0, "Zero")
-        .element(55, 3, 0, "ui-text")
+        .element(51, 50, 0, "prim-box")
+        .attr(51, "a11y-name", Some("Early"))
+        .element(53, 31, 32, "prim-box")
+        .attr(53, "a11y-name", Some("Zero"))
+        .element(55, 3, 0, "prim-text")
         .text(56, 55, 0, "Outro");
 }
 
@@ -646,7 +619,7 @@ fn batch_mounting_controls_scales_linearly() {
         let work = host.apply(|c| {
             for i in 0..n as u32 {
                 let id = 10 + 2 * i;
-                c.element(id, 3, 0, "ui-text").text(id + 1, id, 0, "Row");
+                c.element(id, 3, 0, "prim-text").text(id + 1, id, 0, "Row");
             }
         });
         assert_eq!(work.get(Op::SetWindowPosRedundant), 0, "{work}");
@@ -682,35 +655,20 @@ fn repeated_window_resizes_scale_linearly_without_redundant_moves() {
 }
 
 #[test]
-fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
+fn scene_and_drop_target_labels_preserve_literal_ampersands() {
     use crate::win32::window_text;
-    use windows_sys::Win32::UI::Controls::{BCM_GETIMAGELIST, BUTTON_IMAGELIST};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 
-    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("examples")
-        .join("starter")
-        .join("assets");
-    let mut host = TestHost::mount(LIGHT, |c| {
-        c.element(3, CONTENT, 0, "ui-vstack");
-    });
-    host.surface_mut().set_assets(assets);
-    host.apply(|c| {
-        c.element(10, 3, 0, "prim-box")
+    let host = TestHost::mount(LIGHT, |c| {
+        c.element(3, CONTENT, 0, "ui-vstack")
+            .element(10, 3, 0, "prim-box")
             .attr(10, "spec-kind", Some("button"))
             .attr(10, "a11y-name", Some("Formats & Leading Zeroes"))
-            .element(12, 3, 0, "ui-file-button")
-            .attr(12, "emphasis", Some("accent"))
-            .attr(12, "command-icon", Some("reading-list.ico"))
-            .attr(12, "enabled", Some("false"))
-            .text(13, 12, 0, "Open & Inspect")
-            .element(14, 3, 0, "ui-folder-button")
-            .attr(14, "emphasis", Some("subtle"))
-            .attr(14, "command-icon", Some("reading-list.ico"))
-            .text(15, 14, 0, "Choose & Scan")
+            .element(12, 3, 0, "prim-box")
+            .attr(12, "spec-kind", Some("file-button"))
+            .attr(12, "a11y-name", Some("Open & Inspect"))
+            .element(14, 3, 0, "prim-box")
+            .attr(14, "spec-kind", Some("folder-button"))
+            .attr(14, "a11y-name", Some("Choose & Scan"))
             .element(16, 3, 0, "prim-box")
             .attr(16, "spec-kind", Some("checkbox"))
             .attr(16, "a11y-name", Some("Trim & Normalize"))
@@ -728,9 +686,6 @@ fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
             .attr(21, "a11y-name", Some("Fast & Simple"));
     });
 
-    // Native BUTTON window text escapes `&` to `&&` so Win32/UIA render literal `&`.
-    assert_eq!(window_text(host.handle(12)), "Open && Inspect");
-    assert_eq!(window_text(host.handle(14)), "Choose && Scan");
     assert_eq!(window_text(host.handle(19)), "Drop && Load");
 
     // Spec helpers return the unescaped Roc captions.
@@ -752,146 +707,6 @@ fn button_captions_escape_ampersands_and_picker_buttons_support_icons() {
             assert_eq!(host.surface().spec_text(&host.tree, key).unwrap(), expected);
         }
     }
-
-    // FileButton and FolderButton attach command icons and respect enabled state.
-    for id in [12, 14] {
-        let mut images = BUTTON_IMAGELIST::default();
-        // SAFETY: Querying BCM_GETIMAGELIST on a live button HWND.
-        unsafe {
-            SendMessageW(
-                host.handle(id),
-                BCM_GETIMAGELIST,
-                0,
-                (&mut images as *mut BUTTON_IMAGELIST) as isize,
-            );
-        }
-        assert_ne!(images.himl, 0, "button {id} should have an icon image list");
-    }
-    // SAFETY: IsWindowEnabled queries a live HWND.
-    assert_eq!(unsafe { IsWindowEnabled(host.handle(12)) }, 0);
-    assert_ne!(unsafe { IsWindowEnabled(host.handle(14)) }, 0);
-}
-
-#[test]
-fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_back_safely() {
-    use crate::native_snapshot::NativeSnapshot;
-    use std::ffi::c_void;
-    use windows_sys::Win32::Graphics::Gdi::{GetObjectW, HFONT, HGDIOBJ, LOGFONTW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_GETFONT};
-
-    const SANS: &[u8] = include_bytes!("../../tests/fixtures/fonts/IBMPlexSans-Bold.ttf");
-    const MONO: &[u8] =
-        include_bytes!("../../../examples/http/assets/fonts/IBMPlexMono-Regular.ttf");
-
-    let face_of = |hwnd| -> String {
-        // SAFETY: Querying WM_GETFONT + GetObjectW on a live HWND.
-        unsafe {
-            let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
-            assert!(!font.is_null());
-            let mut log = LOGFONTW::default();
-            assert_ne!(
-                GetObjectW(
-                    font as HGDIOBJ,
-                    std::mem::size_of::<LOGFONTW>() as i32,
-                    (&mut log as *mut LOGFONTW).cast::<c_void>(),
-                ),
-                0
-            );
-            let len = log
-                .lfFaceName
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(log.lfFaceName.len());
-            String::from_utf16_lossy(&log.lfFaceName[..len])
-        }
-    };
-
-    let scratch = Scratch::new("app-font");
-    let assets = scratch.path().to_owned();
-    std::fs::write(assets.join("sans.ttf"), SANS).unwrap();
-    std::fs::write(assets.join("mono.ttf"), MONO).unwrap();
-
-    let build_controls = |c: &mut Commands| {
-        c.element(3, CONTENT, 0, "ui-vstack")
-            .element(10, 3, 0, "ui-folder-button")
-            .text(11, 10, 0, "Apply")
-            .element(12, 3, 0, "ui-file-button")
-            .text(13, 12, 0, "Open")
-            .element(14, 3, 0, "ui-folder-button")
-            .text(15, 14, 0, "Folder")
-            .element(30, 3, 0, "ui-text")
-            .text(31, 30, 0, "Body text")
-            .element(32, 3, 0, "ui-text")
-            .attr(32, "text-style", Some("heading"))
-            .text(33, 32, 0, "Heading text")
-            .element(34, 3, 0, "ui-text")
-            .attr(34, "text-style", Some("monospace"))
-            .text(35, 34, 0, "Monospace text")
-            .element(36, 3, 0, "ui-text")
-            .attr(36, "font-asset", Some("mono.ttf"))
-            .attr(36, "font-family", Some("IBM Plex Mono"))
-            .attr(36, "font-face", Some("regular"))
-            .text(37, 36, 0, "Override text");
-    };
-
-    let packaged = "light;system;system;system;packaged|bold|IBM Plex Sans|sans.ttf";
-
-    let mut host = TestHost::mount(LIGHT, |_| {});
-    host.surface_mut().set_assets(assets.clone());
-    host.apply(build_controls);
-    let system_face = face_of(host.handle(10));
-    assert_ne!(system_face, "IBM Plex Sans");
-
-    // Incrementally switch to the packaged appearance font.
-    host.apply(|c| {
-        c.attr(WINDOW, "appearance", Some(packaged));
-    });
-
-    for id in [10, 12, 14, 30, 32] {
-        assert_eq!(
-            face_of(host.handle(id)),
-            "IBM Plex Sans",
-            "control {id} should use the app packaged font"
-        );
-    }
-    assert_eq!(face_of(host.handle(34)), "Consolas");
-    assert_eq!(face_of(host.handle(36)), "IBM Plex Mono");
-
-    // Fresh reference mount with the same packaged font produces an identical NativeSnapshot.
-    let mut reference = TestHost::reference(LIGHT, |_| {});
-    reference.surface_mut().set_assets(assets.clone());
-    reference.apply(|c| {
-        c.attr(WINDOW, "appearance", Some(packaged));
-        build_controls(c);
-    });
-    assert_eq!(
-        NativeSnapshot::take(host.window(), host.surface(), &host.tree),
-        NativeSnapshot::take(reference.window(), reference.surface(), &reference.tree)
-    );
-
-    // Invalid/missing packaged font falls back safely to the system font.
-    host.apply(|c| {
-        c.attr(
-            WINDOW,
-            "appearance",
-            Some("light;system;system;system;packaged|regular|Missing|missing.ttf"),
-        );
-    });
-    for id in [10, 30, 32] {
-        assert_eq!(face_of(host.handle(id)), system_face);
-    }
-    assert_eq!(face_of(host.handle(34)), "Consolas");
-    assert_eq!(face_of(host.handle(36)), "IBM Plex Mono");
-
-    // Switching back to SystemFont restores the system font cleanly.
-    host.apply(|c| {
-        c.attr(WINDOW, "appearance", Some(LIGHT));
-    });
-    assert_eq!(face_of(host.handle(10)), system_face);
-
-    drop(host);
-    drop(reference);
-    scratch.remove();
 }
 
 #[test]
@@ -903,7 +718,7 @@ fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() 
             .element(50, 3, 0, "ui-file-drop-target")
             .attr(50, "label", Some("Upload drop zone"))
             .attr(50, "label-visibility", Some(visibility))
-            .element(51, 50, 0, "ui-text")
+            .element(51, 50, 0, "prim-text")
             .text(52, 51, 0, "Drop here");
     };
 
@@ -1001,7 +816,8 @@ fn borderless_drop_target_has_zero_inset_and_matches_fresh_mount() {
             .element(10, 3, 0, "ui-file-drop-target")
             .attr(10, "label", Some("Drop anywhere"))
             .attr(10, "drop-style", Some(style))
-            .element(11, 10, 0, "ui-text")
+            .element(11, 10, 0, "prim-text")
+            .attr(11, "layout-w", Some("100%"))
             .text(12, 11, 0, "Content");
     };
 
@@ -1154,17 +970,13 @@ fn mounting_styled_text_icons_and_panels_avoids_redundant_set_font() {
             .element(23, 10, 0, "prim-box")
             .attr(23, "spec-kind", Some("slider"))
             .attr(23, "a11y-value", Some("25"))
-            .element(30, 10, 0, "ui-text")
-            .attr(30, "text-style", Some("heading"))
+            .element(30, 10, 0, "prim-text")
             .text(31, 30, 0, "Heading")
-            .element(32, 10, 0, "ui-text")
-            .attr(32, "text-style", Some("title"))
+            .element(32, 10, 0, "prim-text")
             .text(33, 32, 0, "Title")
-            .element(34, 10, 0, "ui-text")
-            .attr(34, "text-style", Some("caption"))
+            .element(34, 10, 0, "prim-text")
             .text(35, 34, 0, "Caption")
-            .element(36, 10, 0, "ui-text")
-            .attr(36, "text-style", Some("monospace"))
+            .element(36, 10, 0, "prim-text")
             .text(37, 36, 0, "Mono")
             .element(40, 10, 0, "prim-box")
             .attr(40, "spec-kind", Some("icon"))

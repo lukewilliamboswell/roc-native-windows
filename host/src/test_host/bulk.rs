@@ -12,8 +12,11 @@ const BUTTONS: std::ops::Range<u32> = 20..30;
 
 fn buttons(c: &mut Commands) {
     for id in BUTTONS {
-        c.element(id, STACK, 0, "ui-file-button")
-            .text(id + 100, id, 0, &format!("Action {id}"));
+        c.element(id, STACK, 0, "prim-box")
+            .attr(id, "spec-kind", Some("file-button"))
+            .attr(id, "layout-w", Some("96"))
+            .attr(id, "layout-h", Some("32"))
+            .attr(id, "a11y-name", Some(&format!("Action {id}")));
     }
 }
 
@@ -126,8 +129,10 @@ fn removal(removed: u32, pixels: bool) {
         for panel in 0..220 {
             let id = PANELS + panel * 4;
             c.element(id, STACK, 0, "ui-panel")
-                .element(id + 1, id, 0, "ui-file-button")
-                .text(id + 2, id + 1, 0, &format!("Panel {panel}"));
+                .element(id + 1, id, 0, "prim-box")
+                .attr(id + 1, "spec-kind", Some("file-button"))
+                .attr(id + 1, "layout-h", Some("32"))
+                .attr(id + 1, "a11y-name", Some(&format!("Panel {panel}")));
         }
         buttons(c);
     });
@@ -229,8 +234,10 @@ fn clamped_scroll(name: &str, first: u32, pixels: bool) {
         c.element(STACK, CONTENT, 0, "ui-vstack");
         for row in 0..ROWS_LONG {
             let id = LONG + 2 * row;
-            c.element(id, STACK, 0, "ui-file-button")
-                .text(id + 1, id, 0, &format!("Row {row}"));
+            c.element(id, STACK, 0, "prim-box")
+                .attr(id, "spec-kind", Some("file-button"))
+                .attr(id, "layout-h", Some("32"))
+                .attr(id, "a11y-name", Some(&format!("Row {row}")));
         }
     });
     host.resync();
@@ -296,13 +303,19 @@ fn tab_content(c: &mut Commands, tab: u32) {
     for row in 0..tab_rows(tab) {
         let id = page + 1 + row * 8;
         c.element(id, page, 0, "ui-hstack")
-            .element(id + 1, id, 0, "ui-text")
+            .element(id + 1, id, 0, "prim-text")
             .text(id + 2, id + 1, 0, &format!("Setting {tab}.{row}"))
-            .element(id + 3, id, 0, "ui-folder-button")
-            .text(id + 7, id + 3, 0, &format!("Value {row}"))
-            .element(id + 4, id, 0, "ui-folder-button")
-            .element(id + 5, id, 0, "ui-file-button")
-            .text(id + 6, id + 5, 0, &format!("Apply {row}"));
+            .element(id + 3, id, 0, "prim-box")
+            .attr(id + 3, "spec-kind", Some("folder-button"))
+            .attr(id + 3, "layout-h", Some("32"))
+            .attr(id + 3, "a11y-name", Some(&format!("Value {row}")))
+            .element(id + 4, id, 0, "prim-box")
+            .attr(id + 4, "spec-kind", Some("folder-button"))
+            .attr(id + 4, "layout-h", Some("32"))
+            .element(id + 5, id, 0, "prim-box")
+            .attr(id + 5, "spec-kind", Some("file-button"))
+            .attr(id + 5, "layout-h", Some("32"))
+            .attr(id + 5, "a11y-name", Some(&format!("Apply {row}")));
     }
     // A list on the second page, filled in the sync that creates it and
     // shown by that sync's arrange.
@@ -436,13 +449,19 @@ fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
             for row in 0..55 {
                 let id = page + 1 + row * 8;
                 c.element(id, page, 0, "ui-hstack")
-                    .element(id + 1, id, 0, "ui-text")
+                    .element(id + 1, id, 0, "prim-text")
                     .text(id + 2, id + 1, 0, &format!("Field {row}"))
-                    .element(id + 3, id, 0, "ui-folder-button")
-                    .element(id + 4, id, 0, "ui-file-button")
-                    .text(id + 5, id + 4, 0, &format!("Go {row}"))
-                    .element(id + 6, id, 0, "ui-folder-button")
-                    .text(id + 7, id + 6, 0, "Dir");
+                    .element(id + 3, id, 0, "prim-box")
+                    .attr(id + 3, "spec-kind", Some("folder-button"))
+                    .attr(id + 3, "layout-h", Some("32"))
+                    .element(id + 4, id, 0, "prim-box")
+                    .attr(id + 4, "spec-kind", Some("file-button"))
+                    .attr(id + 4, "layout-h", Some("32"))
+                    .attr(id + 4, "a11y-name", Some(&format!("Go {row}")))
+                    .element(id + 6, id, 0, "prim-box")
+                    .attr(id + 6, "spec-kind", Some("folder-button"))
+                    .attr(id + 6, "layout-h", Some("32"))
+                    .attr(id + 6, "a11y-name", Some("Dir"));
             }
             c.element(HEAVY_GRID, page, 0, "prim-box")
                 .attr(HEAVY_GRID, "spec-kind", Some("data-grid"))
@@ -467,7 +486,7 @@ fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
         } else {
             for row in 0..8 {
                 let id = page + 1 + row * 2;
-                c.element(id, page, 0, "ui-text").text(
+                c.element(id, page, 0, "prim-text").text(
                     id + 1,
                     id,
                     0,

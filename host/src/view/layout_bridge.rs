@@ -111,7 +111,6 @@ impl Surface {
             tree,
             views: &self.views,
             font: self.font,
-            dpi: self.dpi,
         }
     }
 
@@ -177,7 +176,6 @@ impl Surface {
             tree,
             views: &self.views,
             font: self.font,
-            dpi: self.dpi,
         };
         let mut measure = Cached {
             inner: Hdc {
@@ -439,7 +437,6 @@ pub(super) struct Nodes<'a> {
     tree: &'a Tree,
     views: &'a BTreeMap<Key, View>,
     font: HFONT,
-    dpi: u32,
 }
 
 impl Source for Nodes<'_> {
@@ -553,12 +550,6 @@ impl Source for Nodes<'_> {
             _ => {}
         }
         let natural = match view.kind {
-            Control::Text => Natural::Text {
-                ellipsize: view.props.ellipsize,
-            },
-            Control::FileButton | Control::FolderButton => Natural::Button {
-                icon: view.button_icon.width(self.dpi),
-            },
             Control::Image => Natural::Fixed {
                 width: Some(number(node, "width", 128)),
                 height: number(node, "height", 96),
@@ -574,6 +565,7 @@ impl Source for Nodes<'_> {
             Control::Scene => {
                 let height_spec = HeightSpec::parse(node.attr("height"));
                 let spec_kind = node.attr("spec-kind");
+                let is_text = matches!(spec_kind, Some("text" | "status-text"));
                 let is_list_box = spec_kind == Some("list-box");
                 let is_collection =
                     matches!(spec_kind, Some("list-view" | "tree-view" | "data-grid"));
@@ -599,7 +591,10 @@ impl Source for Nodes<'_> {
                 } else {
                     0.0
                 };
-                let avail_h = if is_list_box && height_spec == HeightSpec::Auto {
+                let avail_w = if is_text { 4096.0 } else { 1280.0 };
+                let avail_h = if is_text {
+                    4096.0
+                } else if is_list_box && height_spec == HeightSpec::Auto {
                     (list_rows * 34 + 64) as f32
                 } else if is_collection && height_spec == HeightSpec::Auto {
                     coll_auto_h + 64.0
@@ -611,7 +606,7 @@ impl Source for Nodes<'_> {
                     .as_ref()
                     .and_then(|s| s.inner().try_borrow_mut().ok())
                     .map_or((128.0, 36.0), |mut host| {
-                        host.measure_preferred_dip(1280.0, avail_h)
+                        host.measure_preferred_dip(avail_w, avail_h)
                     });
                 let h = if is_list_box && height_spec == HeightSpec::Fill {
                     let has_label = node.attr("label-visibility") != Some("accessible-only")
@@ -642,9 +637,11 @@ impl Source for Nodes<'_> {
                                 | "toolbar"
                         )
                     );
+                let measured_w = w.ceil().max(1.0) as i32;
                 Natural::Scene {
-                    width: (!fill_width).then_some(w.ceil().max(1.0) as i32),
+                    width: (!fill_width).then_some(measured_w),
                     height: h.ceil().max(1.0) as i32,
+                    wrap_width: if fill_width { measured_w } else { 0 },
                     height_spec,
                 }
             }
@@ -654,12 +651,7 @@ impl Source for Nodes<'_> {
         };
         let detail = Detail::None;
         Item::Leaf(Leaf {
-            // A text control paints and measures in its own resolved font.
-            font: if view.kind == Control::Text {
-                Font(view.label_font as usize)
-            } else {
-                surface
-            },
+            font: surface,
             natural,
             caption: &view.props.caption,
             label: label(),
@@ -727,18 +719,9 @@ impl Hdc<'_> {
 }
 
 impl Measure for Hdc<'_> {
-    fn text_width(&mut self, id: TextId, font: Font, text: &str) -> i32 {
+    fn text_width(&mut self, _: TextId, font: Font, text: &str) -> i32 {
         self.select(font);
-        if id.slot == crate::layout::Slot::Caption
-            && self
-                .views
-                .get(&id.key)
-                .is_some_and(|view| view.props.tabular)
-        {
-            crate::style::native::tabular_text_width(self.dc, text)
-        } else {
-            text_width(self.dc, text)
-        }
+        text_width(self.dc, text)
     }
 
     fn wrap_height(&mut self, _: TextId, font: Font, text: &str, width: i32) -> i32 {
