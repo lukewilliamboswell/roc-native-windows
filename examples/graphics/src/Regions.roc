@@ -55,6 +55,33 @@ Regions := [].{
 		_ => "Very wet"
 	}
 
+	## Rainfall range bounds (mm) for the interactive filter slider.
+	rainfall_min : I32
+	rainfall_min = 400
+
+	rainfall_max : I32
+	rainfall_max = 1300
+
+	rainfall_step : I32
+	rainfall_step = 50
+
+	## Whether a region's annual rainfall lies within the inclusive filter bounds.
+	in_range : Region, I32, I32 -> Bool
+	in_range = |region, low, high| {
+		mm = region.rainfall.to_i64()
+		mm >= low.to_i64() and mm <= high.to_i64()
+	}
+
+	## Nine 100 mm histogram bins across `rainfall_min..rainfall_max` for the
+	## range slider's inline distribution preview.
+	histogram_bins : List(U32)
+	histogram_bins = [400, 500, 600, 700, 800, 900, 1000, 1100, 1200].map(
+		|start|
+			Regions.all
+				.count_if(|r| r.rainfall >= start and r.rainfall < start + 100)
+				.to_u32_wrap(),
+	)
+
 	## One outline per region, as typed path features.
 	features : List(Win.Ui.Feature)
 	features = Regions.all.map_with_index(
@@ -138,3 +165,9 @@ expect Regions.band(470) == 0 and Regions.band(700) == 2 and Regions.band(1240) 
 
 ## Ids find their regions.
 expect Regions.find(103).map_ok(|r| r.name) == Ok("Calder") and Regions.find(7) == Err(UnknownRegion(7))
+
+## Histogram bins partition all twelve regions and range checks stay inclusive.
+expect Regions.histogram_bins.len() == 9
+	and Regions.histogram_bins.sum() == 12
+	and Regions.all.all(|r| Regions.in_range(r, Regions.rainfall_min, Regions.rainfall_max))
+	and !Regions.in_range({ id: 109, name: "Ironbridge", rainfall: 470 }, 600, 1000)
