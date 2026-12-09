@@ -1,0 +1,18 @@
+# TLS fixture for tests/specs/demo.scm: one kept-alive TLS connection
+# answering two HEAD requests, followed by a streaming GET connection.
+roc-spec-io 1 tcp
+
+connection
+tls ok
+send text "HEAD / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: roc-native-windows-tcp-example\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n"
+recv text "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 42\r\nServer: example-tls\r\n\r\n"
+send text "HEAD /status HTTP/1.1\r\nHost: example.com\r\nUser-Agent: roc-native-windows-tcp-example\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n"
+recv text "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-Status: healthy\r\n\r\n"
+
+connection
+tls ok
+send text "GET /status HTTP/1.1\r\nHost: example.com\r\nUser-Agent: roc-native-windows-tcp-example\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+recv text "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nstatus: ok\r\n"
+recv text "tls: verified\r\n"
+recv text "stream: complete\r\n"
+end clean

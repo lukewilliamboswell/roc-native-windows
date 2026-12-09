@@ -201,6 +201,26 @@ stream_problem = |problem| match problem {
 	other => "The stream stopped: ${Str.inspect(other)}"
 }
 
+connect_failure_title : Worker.Error(ConnectProblem) -> Str
+connect_failure_title = |problem| match problem {
+	Failed(Tls(Tls(_))) => "TLS handshake failed"
+	Failed(Tls(NotPermitted)) | Failed(Plain(NotPermitted)) => "Connection not permitted"
+	_ => "Connection failed"
+}
+
+ask_failure_title : Worker.Error(AskProblem) -> Str
+ask_failure_title = |problem| match problem {
+	Failed(Io(Truncated)) | Failed(Line(Truncated)) => "TLS stream truncated"
+	_ => "Request failed"
+}
+
+stream_failure_title : Worker.StreamError(FollowProblem) -> Str
+stream_failure_title = |problem| match problem {
+	NotStarted(Connect(Tls(Tls(_)))) | Failed(Connect(Tls(Tls(_)))) => "TLS handshake failed"
+	NotStarted(Io(Truncated)) | Failed(Io(Truncated)) | NotStarted(Line(Truncated)) | Failed(Line(Truncated)) => "TLS stream truncated"
+	_ => "Stream failed"
+}
+
 # ── The page ───────────────────────────────────────────────────────────
 
 ## The page's connection: none, being opened, held in state between
@@ -213,6 +233,8 @@ Held : { connection : Win.Tcp.Connection, target : Target, requests : U64 }
 
 ## A streamed response, by its serial.
 Streaming : [NotStreaming, Following(U64, Fetch)]
+
+FailureBanner : [NoFailure, Failure({ title : Str, message : Str })]
 
 OutputLine : { key : Str, text : Str }
 
@@ -230,6 +252,7 @@ store = Engine.store(
 		streaming: Engine.cell(NotStreaming),
 		stream_status: Engine.cell("Streams a GET on a connection of its own."),
 		stream_lines: Engine.cell([]),
+		error_banner: Engine.cell(NoFailure),
 	}.Engine.Cells,
 )
 
@@ -264,9 +287,85 @@ busy = |session| match session {
 	_ => Bool.False
 }
 
+connection_badge_label : Session -> Str
+connection_badge_label = |session| match session {
+	Disconnected => "Disconnected"
+	Opening(_, _) => "Connecting"
+	Connected(held) | Asking(_, held, _) => match held.target.security {
+		Tls => "Connected · TLS"
+		Plain => "Connected · Plain"
+	}
+}
+
+connection_badge_tone : Session -> Win.Ui.SemanticTone
+connection_badge_tone = |session| match session {
+	Disconnected => Secondary
+	Opening(_, _) => Accent
+	Connected(held) | Asking(_, held, _) => match held.target.security {
+		Tls => Positive
+		Plain => Warning
+	}
+}
+
+request_count_label : Session -> Str
+request_count_label = |session| match session {
+	Connected(held) | Asking(_, held, _) => count(held.requests, "request")
+	Disconnected | Opening(_, _) => "0 requests"
+}
+
+request_count_tone : Session -> Win.Ui.SemanticTone
+request_count_tone = |session| match session {
+	Asking(_, _, _) => Accent
+	Connected(held) if held.requests > 0 => Positive
+	_ => Secondary
+}
+
+stream_badge_label : Streaming, U64 -> Str
+stream_badge_label = |streaming, line_count| match streaming {
+	Following(_, _) => "Streaming · ${count(line_count, "line")}"
+	NotStreaming => if (line_count == 0) "Idle" else count(line_count, "line")
+}
+
+stream_badge_tone : Streaming, U64 -> Win.Ui.SemanticTone
+stream_badge_tone = |streaming, line_count| match streaming {
+	Following(_, _) => Accent
+	NotStreaming => if (line_count > 0) Positive else Secondary
+}
+
+window_status_text : { session : Session, streaming : Streaming, error : FailureBanner } -> Str
+window_status_text = |{ session, streaming, error }| match error {
+	Failure({ title, message: _ }) => title
+	NoFailure => match streaming {
+		Following(_, { target, path }) => "Streaming GET ${path} from ${describe(target)}…"
+		NotStreaming => match session {
+			Opening(_, target) => "Connecting to ${describe(target)}…"
+			Asking(_, _, path) => "Sending HEAD ${path}…"
+			Connected(held) => "${describe(held.target)} · ${count(held.requests, "request")}"
+			Disconnected => "Ready · connect over TLS on port 443"
+		}
+	}
+}
+
 view : () -> Elem(Engine.StoreRoot(_))
 view = || {
 	design = TcpStyle.{}
+	session = cells.session.signal()
+	streaming = cells.streaming.signal()
+	error_banner = cells.error_banner.signal()
+	status_text = { session, streaming, error: error_banner }.Signal.map(window_status_text)
+	status_trailing = session.map(connection_badge_label)
+	banner_title = error_banner.map(
+		|banner| match banner {
+			Failure({ title, message: _ }) => title
+			NoFailure => ""
+		},
+	)
+	banner_message = error_banner.map(
+		|banner| match banner {
+			Failure({ title: _, message }) => message
+			NoFailure => ""
+		},
+	)
 	content = Win.Ui.vstack(
 		design.page,
 		[
@@ -277,19 +376,41 @@ view = || {
 					Win.Ui.text_with("A worker task opens a TLS connection and answers it; the page keeps it and sends it with each request, which hands it back. Disconnect drops it.", design.subtitle),
 				],
 			),
+			Engine.when(
+				error_banner.map(|banner| banner != NoFailure),
+				|| Win.Ui.info_bar({
+					severity: Engine.const(Critical),
+					title: banner_title,
+					message: banner_message,
+					dismiss: Dismissible(Engine.handle(|_| [cells.error_banner.set(NoFailure)])),
+				}),
+				|| Win.Ui.vstack({}, []),
+			),
 			Win.Ui.vstack(design.cards, [connection_card(design), ask_card(design), stream_card(design)]),
 		],
 	)
-	Win.Ui.window({ appearance: Engine.const(design.appearance) }, Win.Ui.scroll_view({}, content))
+	Win.Ui.window(
+		{
+			appearance: Engine.const(design.appearance),
+			status_bar: StatusBar({ text: status_text, trailing: [{ text: status_trailing, width: 148 }] }),
+		},
+		Win.Ui.scroll_view({}, content),
+	)
 }
 
-card : TcpStyle, Str, Str, List(Elem(ctx)) -> Elem(ctx)
-card = |design, title, explanation, body| Win.Ui.panel(
+card : TcpStyle, Str, Signal(ctx, Str), Signal(ctx, Win.Ui.SemanticTone), Str, List(Elem(ctx)) -> Elem(ctx)
+card = |design, title, badge_text, badge_tone, explanation, body| Win.Ui.panel(
 	design.card,
 	Win.Ui.vstack(
 		design.card_body,
 		[
-			Win.Ui.text_with(Engine.const(title), design.card_title),
+			Win.Ui.hstack(
+				design.card_header,
+				[
+					Win.Ui.text_with(Engine.const(title), design.card_title),
+					Win.Ui.badge(badge_text, { tone: badge_tone }),
+				],
+			),
 			Win.Ui.text_with(Engine.const(explanation), design.explanation),
 		].concat(body),
 	),
@@ -300,9 +421,17 @@ target_signal = || { host: cells.host.signal(), local: cells.local.signal() }.Si
 connection_card = |design| {
 	session = cells.session.signal()
 	target = target_signal()
+	opening_progress = session.map(
+		|s| match s {
+			Opening(_, _) => Win.Ui.Progress.Indeterminate
+			_ => Win.Ui.Progress.Idle
+		},
+	)
 	card(
 		design,
 		"Connection",
+		session.map(connection_badge_label),
+		session.map(connection_badge_tone),
 		"Any host on port 443, over TLS. The certificate is checked against the Windows certificate store, and there is no switch to skip that.",
 		[
 			Win.Ui.hstack(
@@ -313,6 +442,7 @@ connection_card = |design| {
 						{
 							label: "Host",
 							placeholder: "example.com",
+							tooltip: Engine.const("Host name to connect to on port 443 over TLS"),
 							enabled: cells.local.signal().map(|local| !local),
 							on_input: Engine.handle(|typed| [cells.host.set(typed)]),
 						},
@@ -327,6 +457,8 @@ connection_card = |design| {
 						"Connect",
 						{
 							emphasis: Accent,
+							icon: target.map(|t| if (t.security == Tls) IconGlyph(Lock) else IconGlyph(Link)),
+							tooltip: target.map(|t| if (t.security == Tls) "Open a verified TLS connection on port 443" else "Open a plain TCP connection to the local test server"),
 							enabled: { session, target }.Signal.map(|{ session: s, target: t }| !busy(s) and !t.host.is_empty()),
 							on_press: Engine.handle_by(
 								{ target, serial: cells.serial.signal() }.Signal.map(|both| both),
@@ -335,6 +467,7 @@ connection_card = |design| {
 									# The old connection, if any, is dropped and so closed.
 									cells.session.set(Opening(serial + 1, t)),
 									cells.connection_status.set("Connecting to ${describe(t)}…"),
+									cells.error_banner.set(NoFailure),
 								],
 							),
 						},
@@ -342,15 +475,20 @@ connection_card = |design| {
 					Win.Ui.button(
 						"Disconnect",
 						{
+							emphasis: Subtle,
+							icon: Engine.const(IconGlyph(Close)),
+							tooltip: Engine.const("Drop the held TCP connection to close it"),
 							enabled: session.map(|s| connected(s)),
 							on_press: Engine.handle(
 								|_| [
 									cells.session.set(Disconnected),
 									cells.connection_status.set("Disconnected. Dropping the connection closed it."),
+									cells.error_banner.set(NoFailure),
 								],
 							),
 						},
 					),
+					Win.Ui.progress_ring(opening_progress, { label: "Connection activity", size: 20 }),
 				],
 			),
 			Win.Ui.status_text(cells.connection_status.signal(), { text: design.status }),
@@ -375,10 +513,12 @@ connection_card = |design| {
 							Ok(connection) => [
 								cells.session.set(Connected({ connection, target: t, requests: 0 })),
 								cells.connection_status.set("Connected to ${describe(t)}."),
+								cells.error_banner.set(NoFailure),
 							]
 							Err(problem) => [
 								cells.session.set(Disconnected),
-								cells.connection_status.set(task_problem(problem, format_connect_problem)),
+								cells.connection_status.set("Not connected."),
+								cells.error_banner.set(Failure({ title: connect_failure_title(problem), message: task_problem(problem, format_connect_problem) })),
 							]
 						}
 					},
@@ -402,12 +542,28 @@ local_toggle = |local| match local {
 
 ask_card = |design| {
 	session = cells.session.signal()
+	asking_progress = session.map(
+		|s| match s {
+			Asking(_, _, _) => Win.Ui.Progress.Indeterminate
+			_ => Win.Ui.Progress.Idle
+		},
+	)
 	card(
 		design,
 		"Requests on the open connection",
+		session.map(request_count_label),
+		session.map(request_count_tone),
 		"Each request takes the connection from the page's state to a task, which sends HEAD and reads the response's head, and gives it back.",
 		[
-			Win.Ui.text_field(cells.path.signal(), { label: "Path", placeholder: "/", on_input: Engine.handle(|typed| [cells.path.set(typed)]) }),
+			Win.Ui.text_field(
+				cells.path.signal(),
+				{
+					label: "Path",
+					placeholder: "/",
+					tooltip: Engine.const("HTTP request path starting with /"),
+					on_input: Engine.handle(|typed| [cells.path.set(typed)]),
+				},
+			),
 			Win.Ui.hstack(
 				design.actions,
 				[
@@ -415,6 +571,8 @@ ask_card = |design| {
 						"Send HEAD",
 						{
 							emphasis: Accent,
+							icon: Engine.const(IconGlyph(Link)),
+							tooltip: Engine.const("Send an HTTP HEAD request over the held connection and reuse it"),
 							enabled: session.map(|s| connected(s)),
 							on_press: Engine.handle_by(
 								{ session, path: cells.path.signal(), serial: cells.serial.signal() }.Signal.map(|all| all),
@@ -423,6 +581,7 @@ ask_card = |design| {
 										cells.serial.set(serial + 1),
 										cells.session.set(Asking(serial + 1, held, path)),
 										cells.answer_status.set("Sending HEAD ${path}…"),
+										cells.error_banner.set(NoFailure),
 									]
 									Connected(_) => [cells.answer_status.set("A path starts with / and has no spaces.")]
 									_ => []
@@ -430,6 +589,7 @@ ask_card = |design| {
 							),
 						},
 					),
+					Win.Ui.progress_ring(asking_progress, { label: "HEAD request activity", size: 20 }),
 				],
 			),
 			Win.Ui.status_text(cells.answer_status.signal(), { text: design.status }),
@@ -454,13 +614,15 @@ ask_card = |design| {
 								cells.session.set(Connected({ ..held, connection, requests })),
 								cells.answer_status.set("${status}: request ${requests.to_str()} on this connection."),
 								cells.head.set(keyed(head)),
+								cells.error_banner.set(NoFailure),
 							]
 						}
 						(_, Err(problem)) => [
 							# The connection went with the request and ended with its job.
 							cells.session.set(Disconnected),
 							cells.connection_status.set("Not connected."),
-							cells.answer_status.set(task_problem(problem, format_ask_problem)),
+							cells.answer_status.set("Request failed."),
+							cells.error_banner.set(Failure({ title: ask_failure_title(problem), message: task_problem(problem, format_ask_problem) })),
 						]
 						(NoneAsked, Ok(_)) => []
 					},
@@ -472,9 +634,14 @@ ask_card = |design| {
 
 stream_card = |design| {
 	streaming = cells.streaming.signal()
+	stream_lines = cells.stream_lines.signal()
+	stream_progress = streaming.map(|s| if (s != NotStreaming) Win.Ui.Progress.Indeterminate else Win.Ui.Progress.Idle)
+	stream_badge = { streaming, count: stream_lines.map(|lines| lines.len()) }.Signal.map(|state| state)
 	card(
 		design,
 		"A long response, as it arrives",
+		stream_badge.map(|{ streaming: s, count: n }| stream_badge_label(s, n)),
+		stream_badge.map(|{ streaming: s, count: n }| stream_badge_tone(s, n)),
 		"A streaming task opens its own connection, sends GET, and sends each line of the response to the page as it is read.",
 		[
 			Win.Ui.hstack(
@@ -484,6 +651,8 @@ stream_card = |design| {
 						"Stream GET",
 						{
 							emphasis: Accent,
+							icon: Engine.const(IconGlyph(Refresh)),
+							tooltip: Engine.const("Open a dedicated connection, send HTTP GET, and stream lines as they arrive"),
 							enabled: { streaming, target: target_signal() }.Signal.map(|{ streaming: s, target: t }| s == NotStreaming and !t.host.is_empty()),
 							on_press: Engine.handle_by(
 								{ target: target_signal(), path: cells.path.signal(), serial: cells.serial.signal() }.Signal.map(|all| all),
@@ -494,6 +663,7 @@ stream_card = |design| {
 											cells.streaming.set(Following(serial + 1, { target: t, path })),
 											cells.stream_lines.set([]),
 											cells.stream_status.set("Streaming GET ${path} from ${describe(t)}…"),
+											cells.error_banner.set(NoFailure),
 										]
 									} else {
 										[cells.stream_status.set("A path starts with / and has no spaces.")]
@@ -504,17 +674,21 @@ stream_card = |design| {
 					Win.Ui.button(
 						"Stop",
 						{
+							emphasis: Subtle,
+							icon: Engine.const(IconGlyph(Close)),
+							tooltip: Engine.const("Stop streaming and close the dedicated connection"),
 							enabled: streaming.map(|s| s != NotStreaming),
 							on_press: Engine.handle_by(
-								cells.stream_lines.signal(),
+								stream_lines,
 								|lines, _| [cells.streaming.set(NotStreaming), cells.stream_status.set("Stopped after ${count(lines.len(), "line")}. Ending the job closed its connection.")],
 							),
 						},
 					),
+					Win.Ui.progress_ring(stream_progress, { label: "Stream activity", size: 20 }),
 				],
 			),
 			Win.Ui.status_text(cells.stream_status.signal(), { text: design.status }),
-			output_well(design, cells.stream_lines.signal()),
+			output_well(design, stream_lines),
 			Engine.watch_latest(
 				streaming,
 				|s| match s {
@@ -528,7 +702,11 @@ stream_card = |design| {
 							cells.streaming.set(NotStreaming),
 							cells.stream_status.update(|_| "The server ended the response."),
 						]
-						Err(problem) => [cells.streaming.set(NotStreaming), cells.stream_status.set(stream_problem(problem))]
+						Err(problem) => [
+							cells.streaming.set(NotStreaming),
+							cells.stream_status.set("Stream failed."),
+							cells.error_banner.set(Failure({ title: stream_failure_title(problem), message: stream_problem(problem) })),
+						]
 					},
 				),
 			),
@@ -595,5 +773,12 @@ expect {
 	# Every failure says something of its own.
 	messages.all(|m| messages.count_if(|other| other == m) == 1)
 }
+expect connection_badge_label(Disconnected) == "Disconnected"
+expect connection_badge_tone(Disconnected) == Secondary
+expect request_count_label(Disconnected) == "0 requests"
+expect stream_badge_label(NotStreaming, 0) == "Idle"
+expect stream_badge_label(NotStreaming, 3) == "3 lines"
+expect connect_failure_title(Failed(Tls(Tls(Expired)))) == "TLS handshake failed"
+expect ask_failure_title(Failed(Io(Truncated))) == "TLS stream truncated"
 expect count(1, "line") == "1 line"
 expect Engine.mounts(main) > 0
