@@ -44,6 +44,9 @@ FluentControls := [].{
 	## Row-counted, fixed-DIP, or available-height-filling sizing for multiline editors.
 	ControlHeight : [AutoRows, Fixed(U32), Fill]
 
+	## Natural, fixed-DIP, or available-space-filling horizontal sizing for controls.
+	SizeSpec : [Natural, Fixed(U32), Fill]
+
 	## Editability mode for `FluentControls.text_area`.
 	TextAreaMode(ctx) : [ReadOnly, Editable(HandlerOf(ctx, Str))]
 
@@ -200,6 +203,7 @@ FluentControls := [].{
 		input_mode : [PlainText, Password] ?? PlainText,
 		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		width : SizeSpec ?? Fill,
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
 	}
 
@@ -317,6 +321,7 @@ FluentControls := [].{
 		selected : Signal(ctx, Selection),
 		on_select : HandlerOf(ctx, Selection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		width : SizeSpec ?? Fill,
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
@@ -2450,7 +2455,7 @@ FluentControls := [].{
 		is_invalid = props.feedback.map(is_feedback_invalid)
 		Primitive.static_box(
 			{
-				layout: { dir: Column, w: Pct(100.0) },
+				layout: FluentControls.control_width_layout(props.width),
 				extra_attrs: [
 					Engine.attr("spec-kind", "text-field"),
 					Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
@@ -4235,7 +4240,7 @@ FluentControls := [].{
 		)
 		Primitive.box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				layout: Engine.const(FluentControls.control_width_layout(props.width)),
 				a11y,
 				extra_attrs: [
 					Engine.attr("spec-kind", "combo-box"),
@@ -4255,7 +4260,7 @@ FluentControls := [].{
 	hosted_combo_box : ComboBoxProps(ctx), Elem(ctx) -> Elem(ctx)
 	hosted_combo_box = |props, choices| Primitive.static_box(
 		{
-			layout: { dir: Column, w: Pct(100.0) },
+			layout: FluentControls.control_width_layout(props.width),
 			a11y: { role: Role(ComboBox) },
 			extra_attrs: [
 				Engine.attr("spec-kind", "combo-box"),
@@ -4269,6 +4274,14 @@ FluentControls := [].{
 	)
 
 	# --- Pure helpers (exported for unit testing) ---
+
+	## Map a horizontal `SizeSpec` onto an outer control `prim-box` column layout.
+	control_width_layout : SizeSpec -> Primitive.Layout
+	control_width_layout = |width| match width {
+		Natural => Primitive.Layout.{ dir: Column, w: Auto }
+		Fixed(px) => Primitive.Layout.{ dir: Column, w: Px(px.to_f32()), shrink: 0.0 }
+		Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0) }
+	}
 
 	## Resolve visual interaction state with precedence Disabled > Pressed > Hover > Rest.
 	control_visual_state : Bool, Bool, Bool -> ControlVisualState
@@ -5223,7 +5236,7 @@ text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
 		spec_attrs = if (emit_spec_root) [Engine.attr("spec-kind", "text-field")] else []
 		Primitive.box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				layout: Engine.const(FluentControls.control_width_layout(props.width)),
 				a11y: root_a11y,
 				extra_attrs: spec_attrs.concat(system_facts_attrs(props.on_system_facts)),
 			},
@@ -7357,8 +7370,13 @@ hosted_text_field_body = |value, props| Engine.state(
 			|| empty_static_box(),
 		)
 
+		body_width : Primitive.Dim
+		body_width = match props.width {
+			Natural => Auto
+			Fixed(_) | Fill => Pct(100.0)
+		}
 		Primitive.static_box(
-			{ layout: { dir: Column, w: Pct(100.0) } },
+			{ layout: { dir: Column, w: body_width } },
 			[label_elem, field_box, feedback_elem],
 		)
 	},
@@ -9429,4 +9447,17 @@ expect {
 		),
 	)
 	wire_contains(tok_bytes, "roc-system-facts")
+}
+
+## Horizontal `SizeSpec` maps cleanly onto outer control layouts (`Fixed` pins shrink to 0, `Natural` uses `Auto`, `Fill` uses `100%`).
+expect {
+	fixed = FluentControls.control_width_layout(Fixed(240))
+	natural = FluentControls.control_width_layout(Natural)
+	fill = FluentControls.control_width_layout(Fill)
+	fixed.w == Px(240.0)
+		and fixed.shrink == 0.0
+		and natural.w == Auto
+		and natural.shrink == 1.0
+		and fill.w == Pct(100.0)
+		and fill.shrink == 1.0
 }

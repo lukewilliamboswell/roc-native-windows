@@ -352,6 +352,15 @@ FluentLayout := [].{
 	hosted_spacer : () -> Elem(ctx)
 	hosted_spacer = || Primitive.static_box({ layout: Primitive.Layout.{ grow: 1.0 } }, [])
 
+	## An empty zero-hole placeholder element with no layout footprint, suited to
+	## the false branch of `Engine.when`.
+	empty : () -> Elem(ctx)
+	empty = || FluentLayout.hosted_empty()
+
+	## A zero-hole empty placeholder element with no layout footprint.
+	hosted_empty : () -> Elem(ctx)
+	hosted_empty = || Engine.text("")
+
 	## Give a child a weighted share of leftover space along its parent stack's main axis.
 	flex : U32, Elem(ctx) -> Elem(ctx)
 	flex = |weight, child| FluentLayout.hosted_flex(weight, child)

@@ -108,6 +108,13 @@ pub(crate) fn emit(record: Record) {
 
 #[cold]
 fn emit_slow(record: Record) {
+    let record = match record {
+        Record::Sync(mut sync) if take_sync_mount(sync.id) => {
+            sync.full = true;
+            Record::SyncMount(sync)
+        }
+        other => other,
+    };
     buffer::emit(&record);
 }
 
@@ -141,6 +148,7 @@ const LIVE_BATCH_BYTES: u64 = 64 * 1024;
 
 thread_local! {
     static CURRENT_TURN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static MOUNT_SYNC_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static ALLOC: std::cell::RefCell<AllocTally> = const {
         std::cell::RefCell::new(AllocTally {
             bytes: 0,
@@ -181,6 +189,31 @@ pub(crate) fn set_current_turn(id: u64) -> u64 {
         flush_alloc_totals();
     }
     CURRENT_TURN.with(|turn| turn.replace(id))
+}
+
+/// Mark the currently running native sync on this thread as an initial
+/// surface mount. Consumed when that sync's `Record::Sync` is emitted so
+/// the `syncs` row records both `is_mount = 1` and `full_sync = 1`.
+#[inline]
+pub(crate) fn mark_current_sync_mount() {
+    if !on() {
+        return;
+    }
+    let id = crate::work::current_sync();
+    if id != 0 {
+        MOUNT_SYNC_ID.with(|cell| cell.set(id));
+    }
+}
+
+fn take_sync_mount(sync_id: u64) -> bool {
+    MOUNT_SYNC_ID.with(|cell| {
+        if sync_id != 0 && cell.get() == sync_id {
+            cell.set(0);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 #[inline]
@@ -1468,6 +1501,101 @@ pub(crate) mod tests {
                 gap as f64 / 1e6,
             );
             drop(db);
+        }
+
+        #[test]
+        fn sync_mount_and_host_init_spans_record_in_sqlite() {
+            let _session = session_lock();
+            let Some(dir) = scratch("sync_mount_spans") else {
+                return;
+            };
+            let path = dir.join("capture.db");
+            let config = Config::new(path.clone(), Detail::Standard);
+            assert_eq!(start(config), Ok(path.clone()));
+
+            let tick_id = next_id();
+            let mount_sync_id = next_id();
+            let steady_sync_id = next_id();
+            let full_steady_sync_id = next_id();
+
+            // Simulate a surface initial mount during `mount_sync_id`.
+            let prev = crate::work::set_current_sync(mount_sync_id);
+            mark_current_sync_mount();
+            {
+                let _d3d = crate::work::span(crate::work::Span::D3d11Init);
+                let _font = crate::work::span(crate::work::Span::FontLoad);
+                let _shader = crate::work::span(crate::work::Span::ShaderBake);
+            }
+            crate::work::set_current_sync(prev);
+
+            emit(Record::Sync(Sync {
+                id: mount_sync_id,
+                tick: tick_id,
+                full: false,
+                changed: 12,
+                changed_paths: "window [0]".into(),
+                ..Sync::default()
+            }));
+            emit(Record::Sync(Sync {
+                id: steady_sync_id,
+                tick: tick_id,
+                full: false,
+                changed: 1,
+                changed_paths: "text [0 1]".into(),
+                ..Sync::default()
+            }));
+            emit(Record::Sync(Sync {
+                id: full_steady_sync_id,
+                tick: tick_id,
+                full: true,
+                changed: 2,
+                changed_paths: "box [0]".into(),
+                ..Sync::default()
+            }));
+            flush_thread();
+            stop(Ending::Normal);
+
+            let db = reopen(&path);
+            let rows = db
+                .query_rows(
+                    &format!(
+                        "SELECT id, full_sync, is_mount FROM syncs \
+                         WHERE id IN ({mount_sync_id}, {steady_sync_id}, {full_steady_sync_id}) \
+                         ORDER BY id"
+                    ),
+                    3,
+                )
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![
+                    vec![
+                        Some(mount_sync_id.to_string()),
+                        Some("1".into()),
+                        Some("1".into()),
+                    ],
+                    vec![
+                        Some(steady_sync_id.to_string()),
+                        Some("0".into()),
+                        Some("0".into()),
+                    ],
+                    vec![
+                        Some(full_steady_sync_id.to_string()),
+                        Some("1".into()),
+                        Some("0".into()),
+                    ],
+                ]
+            );
+            for span_name in ["d3d11-init", "font-load", "shader-bake"] {
+                assert_eq!(
+                    count(
+                        &db,
+                        &format!("SELECT count(*) FROM spans WHERE span = '{span_name}'")
+                    ),
+                    1,
+                    "missing span {span_name}"
+                );
+            }
         }
     }
 }

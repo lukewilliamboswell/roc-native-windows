@@ -113,6 +113,7 @@ CREATE TABLE syncs (
     structure INTEGER NOT NULL,
     removed INTEGER NOT NULL,
     full_sync INTEGER NOT NULL,
+    is_mount INTEGER NOT NULL DEFAULT 0,
     layout_ns INTEGER NOT NULL,
     arrange_ns INTEGER NOT NULL,
     paint_ns INTEGER NOT NULL,
