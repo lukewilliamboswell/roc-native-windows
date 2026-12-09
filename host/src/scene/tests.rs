@@ -1659,3 +1659,266 @@ fn scene_host_delivers_expand_and_collapse_a11y_actions_on_wire() {
         ]
     );
 }
+
+#[test]
+fn scene_host_delivers_function_and_context_menu_keys_on_wire() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_F2, VK_F4, VK_F10};
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_SYSKEYDOWN;
+
+    let mut host = SceneHost::new(null_mut(), false, "Overlay Keys");
+    {
+        let s = host.scene_mut();
+        let root = NodeId(1);
+        s.create_node(root, NodeKind::Box);
+        let target = NodeId(7);
+        s.create_node(target, NodeKind::Box);
+        s.set_attr(target, "focusable", "true");
+        s.set_children(root, &[target]);
+        s.set_root(Some(root));
+        s.layout(200.0, 100.0, 1.0);
+    }
+
+    assert!(host.scene_mut().set_focus(Some(NodeId(7))));
+    host.drain_wire_events();
+
+    host.handle_message(WM_KEYDOWN, usize::from(VK_F2), 1);
+    host.handle_message(WM_KEYDOWN, usize::from(VK_F4), 1);
+    host.handle_message(WM_SYSKEYDOWN, usize::from(VK_F10), 1);
+    host.handle_message(WM_KEYDOWN, usize::from(VK_APPS), 1);
+
+    let key_names: Vec<String> = host
+        .drain_wire_events()
+        .into_iter()
+        .filter(|e| e.node == 7 && e.event == "key-down")
+        .map(|e| {
+            e.payload
+                .split_once('|')
+                .map_or(e.payload.as_str(), |(k, _)| k)
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(key_names, vec!["F2", "F4", "F10", "ContextMenu"]);
+}
+
+#[test]
+fn scene_host_synthesizes_click_for_menu_item_and_honors_disabled() {
+    use crate::wire::Tree;
+
+    let mut host = SceneHost::new(null_mut(), false, "MenuItem Activation");
+    {
+        let s = host.scene_mut();
+        let root = NodeId(1);
+        s.create_node(root, NodeKind::Box);
+        s.set_attr(root, "a11y-role", "menu");
+
+        let enabled_item = NodeId(2);
+        s.create_node(enabled_item, NodeKind::Box);
+        s.set_attr(enabled_item, "a11y-role", "menu-item");
+        s.set_attr(enabled_item, "a11y-name", "Rename");
+        s.set_attr(enabled_item, "focusable", "true");
+
+        let disabled_item = NodeId(3);
+        s.create_node(disabled_item, NodeKind::Box);
+        s.set_attr(disabled_item, "a11y-role", "menu-item");
+        s.set_attr(disabled_item, "a11y-name", "Delete");
+        s.set_attr(disabled_item, "a11y-disabled", "true");
+        s.set_attr(disabled_item, "focusable", "true");
+
+        let disabled_group = NodeId(4);
+        s.create_node(disabled_group, NodeKind::Box);
+        s.set_attr(disabled_group, "a11y-disabled", "true");
+        let inherited_disabled_item = NodeId(5);
+        s.create_node(inherited_disabled_item, NodeKind::Box);
+        s.set_attr(inherited_disabled_item, "a11y-role", "menu-item");
+        s.set_attr(inherited_disabled_item, "a11y-name", "Share");
+        s.set_attr(inherited_disabled_item, "focusable", "true");
+        s.set_children(disabled_group, &[inherited_disabled_item]);
+
+        s.set_children(root, &[enabled_item, disabled_item, disabled_group]);
+        s.set_root(Some(root));
+        s.layout(240.0, 160.0, 1.0);
+    }
+
+    // Enabled MenuItem consumes Enter and synthesizes click on unmodified Enter and Space.
+    assert!(host.scene_mut().set_focus(Some(NodeId(2))));
+    host.drain_wire_events();
+    let empty_tree = Tree::new();
+    assert!(host.focused_consumes_enter(&empty_tree));
+
+    host.scene_mut()
+        .key_down(SceneKey::Enter, Modifiers::default());
+    let enter_evs = host.drain_wire_events();
+    assert!(
+        enter_evs
+            .iter()
+            .any(|e| e.node == 2 && e.event == "key-down" && e.payload == "Enter|"),
+        "expected Enter key-down, got {enter_evs:?}"
+    );
+    assert!(
+        enter_evs.iter().any(|e| e.node == 2 && e.event == "click"),
+        "expected synthesized click on Enter for MenuItem, got {enter_evs:?}"
+    );
+
+    host.scene_mut()
+        .key_down(SceneKey::Space, Modifiers::default());
+    let space_evs = host.drain_wire_events();
+    assert!(
+        space_evs.iter().any(|e| e.node == 2 && e.event == "click"),
+        "expected synthesized click on Space for MenuItem, got {space_evs:?}"
+    );
+
+    // Modified Enter/Space must not synthesize click.
+    host.scene_mut().key_down(
+        SceneKey::Enter,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    let mod_evs = host.drain_wire_events();
+    assert!(
+        !mod_evs.iter().any(|e| e.event == "click"),
+        "Ctrl+Enter must not synthesize click, got {mod_evs:?}"
+    );
+
+    // Directly disabled MenuItem cannot receive focus; ancestor-disabled MenuItem suppresses click.
+    assert!(
+        !host.scene_mut().set_focus(Some(NodeId(3))),
+        "directly disabled MenuItem must not be focus-eligible"
+    );
+    assert!(host.scene_mut().set_focus(Some(NodeId(5))));
+    host.drain_wire_events();
+    host.scene_mut()
+        .key_down(SceneKey::Enter, Modifiers::default());
+    host.scene_mut()
+        .key_down(SceneKey::Space, Modifiers::default());
+    let disabled_evs = host.drain_wire_events();
+    assert!(
+        !disabled_evs.iter().any(|e| e.event == "click"),
+        "ancestor-disabled MenuItem must suppress synthesized click, got {disabled_evs:?}"
+    );
+
+    // Dynamically disabling a currently focused MenuItem also suppresses Enter/Space click.
+    assert!(host.scene_mut().set_focus(Some(NodeId(2))));
+    host.drain_wire_events();
+    host.scene_mut()
+        .set_attr(NodeId(2), "a11y-disabled", "true");
+    host.scene_mut()
+        .key_down(SceneKey::Enter, Modifiers::default());
+    host.scene_mut()
+        .key_down(SceneKey::Space, Modifiers::default());
+    let dyn_disabled_evs = host.drain_wire_events();
+    assert!(
+        !dyn_disabled_evs.iter().any(|e| e.event == "click"),
+        "dynamically disabled MenuItem must suppress synthesized click, got {dyn_disabled_evs:?}"
+    );
+}
+
+#[test]
+fn scene_host_non_activating_suppresses_set_focus_while_handling_pointer_events() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+
+    // SAFETY: Creates two temporary windows on this UI thread and destroys both before returning.
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(uia_test_wndproc),
+            hInstance: instance,
+            lpszClassName: UIA_TEST_CLASS,
+            ..WNDCLASSEXW::default()
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let owner = CreateWindowExW(
+            0,
+            UIA_TEST_CLASS,
+            w!("Non-Activating Focus Owner"),
+            WS_OVERLAPPEDWINDOW,
+            40,
+            40,
+            240,
+            160,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        let overlay = CreateWindowExW(
+            0,
+            UIA_TEST_CLASS,
+            w!("Non-Activating Overlay"),
+            WS_OVERLAPPEDWINDOW,
+            300,
+            40,
+            200,
+            120,
+            owner,
+            null_mut(),
+            instance,
+            null(),
+        );
+        assert!(!owner.is_null() && !overlay.is_null());
+        ShowWindow(owner, SW_SHOWNOACTIVATE);
+        ShowWindow(overlay, SW_SHOWNOACTIVATE);
+        let _ = SetFocus(owner);
+        let focus_before = GetFocus();
+
+        let mut host = SceneHost::new(overlay, false, "Non-Activating Surface");
+        assert!(!host.is_non_activating());
+        host.set_non_activating(true);
+        assert!(host.is_non_activating());
+        {
+            let s = host.scene_mut();
+            let root = NodeId(1);
+            s.create_node(root, NodeKind::Box);
+            s.set_attr(root, "layout-w", "200");
+            s.set_attr(root, "layout-h", "120");
+            let item = NodeId(10);
+            s.create_node(item, NodeKind::Box);
+            s.set_attr(item, "layout-w", "160");
+            s.set_attr(item, "layout-h", "40");
+            s.set_attr(item, "focusable", "true");
+            s.set_children(root, &[item]);
+            s.set_root(Some(root));
+            s.layout(200.0, 120.0, 1.0);
+        }
+
+        let pos = ((20u32) << 16) | 20u32;
+        host.handle_message(WM_MOUSEMOVE, 0, pos as LPARAM);
+        host.handle_message(WM_LBUTTONDOWN, 0, pos as LPARAM);
+        let focus_after_down = GetFocus();
+        host.handle_message(WM_LBUTTONUP, 0, pos as LPARAM);
+
+        assert_ne!(
+            focus_after_down, overlay,
+            "non-activating SceneHost must never call SetFocus(overlay) on pointer down"
+        );
+        assert_eq!(
+            focus_after_down, focus_before,
+            "non-activating SceneHost must leave thread focus untouched"
+        );
+
+        let events = host.drain_wire_events();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.node == 10 && e.event == "hover-change" && e.payload == "true"),
+            "expected hover-change on non-activating host, got {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.node == 10 && e.event == "pointer-down"),
+            "expected pointer-down on non-activating host, got {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e.node == 10 && e.event == "click"),
+            "expected click on non-activating host, got {events:?}"
+        );
+
+        DestroyWindow(overlay);
+        DestroyWindow(owner);
+    }
+}

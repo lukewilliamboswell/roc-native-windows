@@ -75,15 +75,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowsHookExW,
     ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WA_INACTIVE, WH_CALLWNDPROC,
     WH_KEYBOARD, WH_MOUSE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN,
-    WM_NCRBUTTONDOWN, WM_NCXBUTTONDOWN, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
-    WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCXBUTTONDOWN, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::{PCWSTR, w};
 
-use super::{SCENE_CHILD_EVENTS, SceneHandle, SceneHost, handle_wm_getobject, lookup_host};
+use super::{
+    SCENE_CHILD_EVENTS, SceneHandle, SceneHost, SceneWireEvent, handle_wm_getobject, lookup_host,
+};
 
 // =============================================================================
 // Geometry (pure)
@@ -1605,11 +1607,31 @@ impl OverlayRequest {
     }
 }
 
+/// Callback invoked synchronously when a standalone callback-driven popup
+/// (`ScenePopup`) produces wire events. Returning `true` dismisses the popup
+/// and restores focus to its owner.
+pub(crate) type PopupEventCallback =
+    Box<dyn FnMut(HWND, &mut SceneHost, Vec<SceneWireEvent>) -> bool>;
+
+/// Callback invoked once when a standalone popup (`ScenePopup`) is dismissed.
+pub(crate) type PopupDismissCallback = Box<dyn FnMut(DismissReason)>;
+
+struct PopupCallbacks {
+    dismissed: bool,
+    on_events: Option<PopupEventCallback>,
+    on_dismiss: Option<PopupDismissCallback>,
+}
+
+enum OverlayBinding {
+    Stack(Weak<RefCell<StackInner>>),
+    Popup(PopupCallbacks),
+}
+
 struct OverlayWindowInfo {
     kind: OverlayKind,
     activating: bool,
     owner: HWND,
-    stack: Weak<RefCell<StackInner>>,
+    binding: OverlayBinding,
 }
 
 thread_local! {
@@ -1631,8 +1653,75 @@ pub(crate) fn is_overlay_window(hwnd: HWND) -> bool {
     !hwnd.is_null() && window_info(hwnd, |_| ()).is_some()
 }
 
+fn is_popup_overlay(hwnd: HWND) -> bool {
+    window_info(hwnd, |info| {
+        matches!(info.binding, OverlayBinding::Popup(_))
+    }) == Some(true)
+}
+
 fn stack_for(hwnd: HWND) -> Option<Rc<RefCell<StackInner>>> {
-    window_info(hwnd, |info| info.stack.upgrade()).flatten()
+    window_info(hwnd, |info| match &info.binding {
+        OverlayBinding::Stack(weak) => weak.upgrade(),
+        OverlayBinding::Popup(_) => None,
+    })
+    .flatten()
+}
+
+fn take_popup_event_callback(hwnd: HWND) -> Option<PopupEventCallback> {
+    OVERLAY_WINDOWS.with(|map| {
+        let mut map = map.try_borrow_mut().ok()?;
+        let info = map.get_mut(&(hwnd as usize))?;
+        match &mut info.binding {
+            OverlayBinding::Popup(popup) => popup.on_events.take(),
+            OverlayBinding::Stack(_) => None,
+        }
+    })
+}
+
+fn restore_popup_event_callback(hwnd: HWND, cb: Option<PopupEventCallback>) {
+    let Some(cb) = cb else {
+        return;
+    };
+    OVERLAY_WINDOWS.with(|map| {
+        if let Ok(mut map) = map.try_borrow_mut()
+            && let Some(info) = map.get_mut(&(hwnd as usize))
+            && let OverlayBinding::Popup(popup) = &mut info.binding
+            && !popup.dismissed
+        {
+            popup.on_events = Some(cb);
+        }
+    });
+}
+
+fn trigger_popup_dismiss(hwnd: HWND, reason: DismissReason, restore_owner_focus: bool) {
+    let taken = OVERLAY_WINDOWS.with(|map| {
+        let mut map = map.try_borrow_mut().ok()?;
+        let info = map.get_mut(&(hwnd as usize))?;
+        let OverlayBinding::Popup(popup) = &mut info.binding else {
+            return None;
+        };
+        if popup.dismissed {
+            return None;
+        }
+        popup.dismissed = true;
+        popup.on_events = None;
+        Some((info.owner, popup.on_dismiss.take()))
+    });
+
+    if let Some((owner, callback)) = taken {
+        // SAFETY: Hide the popup window before restoring focus / notifying the owner.
+        unsafe {
+            if IsWindow(hwnd) != 0 {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            if restore_owner_focus && !owner.is_null() && IsWindow(owner) != 0 {
+                SetFocus(owner);
+            }
+        }
+        if let Some(mut cb) = callback {
+            cb(reason);
+        }
+    }
 }
 
 fn live_stacks() -> Vec<Rc<RefCell<StackInner>>> {
@@ -1786,14 +1875,9 @@ fn dpi_of(hwnd: HWND) -> u32 {
     }
 }
 
-/// The bounds an overlay is placed in: the work area of the monitor nearest
-/// the anchor, further constrained to the owner window for flyouts
-/// (`flyout.md` *Windowing*: `ShouldConstrainToRootBounds`).
-fn placement_bounds(
-    kind: OverlayKind,
-    owner: HWND,
-    anchor: OverlayRect,
-) -> Result<OverlayRect, OverlayError> {
+/// Query the monitor work area containing (or nearest to) `anchor` in physical
+/// screen pixels.
+pub(crate) fn monitor_work_area(anchor: OverlayRect) -> Result<OverlayRect, OverlayError> {
     let anchor_rect = RECT::from(anchor);
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -1803,14 +1887,25 @@ fn placement_bounds(
     // handle comes straight from `MonitorFromRect`.
     let ok = unsafe {
         let monitor = MonitorFromRect(&anchor_rect, MONITOR_DEFAULTTONEAREST);
-        GetMonitorInfoW(monitor, &mut info) != 0
+        !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0
     };
     if !ok {
         return Err(OverlayError::MonitorInfo {
             code: last_win32_error(),
         });
     }
-    let work = OverlayRect::from(info.rcWork);
+    Ok(OverlayRect::from(info.rcWork))
+}
+
+/// The bounds an overlay is placed in: the work area of the monitor nearest
+/// the anchor, further constrained to the owner window for flyouts
+/// (`flyout.md` *Windowing*: `ShouldConstrainToRootBounds`).
+fn placement_bounds(
+    kind: OverlayKind,
+    owner: HWND,
+    anchor: OverlayRect,
+) -> Result<OverlayRect, OverlayError> {
+    let work = monitor_work_area(anchor)?;
     if kind != OverlayKind::Flyout || owner.is_null() {
         return Ok(work);
     }
@@ -1840,23 +1935,27 @@ pub(crate) struct OverlaySurface {
 }
 
 impl OverlaySurface {
-    fn create(
-        request: &OverlayRequest,
+    #[allow(clippy::too_many_arguments)]
+    fn create_with_binding(
+        kind: OverlayKind,
+        title: String,
         owner: HWND,
-        stack: Weak<RefCell<StackInner>>,
+        activating: bool,
+        dark: bool,
+        transient_backdrop: bool,
+        allow_dcomp: bool,
+        binding: OverlayBinding,
     ) -> Result<Self, OverlayError> {
         ensure_overlay_class()?;
-        let kind = request.kind;
-        let activating = request.activating();
         let (style, ex_style) = overlay_window_styles(kind, activating);
-        let title = crate::win32::wide(&request.title);
+        let wide_title = crate::win32::wide(&title);
         // SAFETY: The class is registered and `owner` (possibly null) is a
         // window of this thread; the title outlives the call.
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
                 OVERLAY_CLASS,
-                title.as_ptr(),
+                wide_title.as_ptr(),
                 style,
                 0,
                 0,
@@ -1880,13 +1979,20 @@ impl OverlaySurface {
                     kind,
                     activating,
                     owner,
-                    stack,
+                    binding,
                 },
             );
         });
-        let wanted = choose_backdrop(kind, BackdropEnvironment::read());
-        let backdrop = apply_dwm(hwnd, kind, wanted, request.dark);
-        let scene = SceneHandle::new(hwnd, request.allow_dcomp, request.title.clone());
+        let wanted = if transient_backdrop {
+            choose_backdrop(kind, BackdropEnvironment::read())
+        } else {
+            OverlayBackdrop::Opaque
+        };
+        let backdrop = apply_dwm(hwnd, kind, wanted, dark);
+        let scene = SceneHandle::new(hwnd, allow_dcomp, title);
+        if !activating {
+            scene.borrow_mut().set_non_activating(true);
+        }
         Ok(Self {
             hwnd,
             owner,
@@ -1897,6 +2003,53 @@ impl OverlaySurface {
             scene: Some(scene),
             owner_guard: None,
         })
+    }
+
+    fn create(
+        request: &OverlayRequest,
+        owner: HWND,
+        stack: Weak<RefCell<StackInner>>,
+    ) -> Result<Self, OverlayError> {
+        Self::create_with_binding(
+            request.kind,
+            request.title.clone(),
+            owner,
+            request.activating(),
+            request.dark,
+            true,
+            request.allow_dcomp,
+            OverlayBinding::Stack(stack),
+        )
+    }
+
+    /// Create a standalone callback-driven popup surface (used by `ScenePopup` /
+    /// `ComboBox`) sharing the single `RocSceneOverlay` window class and
+    /// DirectComposition + DWM lifecycle.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_popup(
+        owner: HWND,
+        title: String,
+        focusable: bool,
+        dark_mode: bool,
+        transient_backdrop: bool,
+        allow_dcomp: bool,
+        on_events: Option<PopupEventCallback>,
+        on_dismiss: Option<PopupDismissCallback>,
+    ) -> Result<Self, OverlayError> {
+        Self::create_with_binding(
+            OverlayKind::Menu,
+            title,
+            owner,
+            focusable,
+            dark_mode,
+            transient_backdrop,
+            allow_dcomp,
+            OverlayBinding::Popup(PopupCallbacks {
+                dismissed: false,
+                on_events,
+                on_dismiss,
+            }),
+        )
     }
 
     pub(crate) const fn hwnd(&self) -> HWND {
@@ -1915,10 +2068,39 @@ impl OverlaySurface {
         self.placed
     }
 
+    pub(crate) fn scene_handle(&self) -> Option<&SceneHandle> {
+        self.scene.as_ref()
+    }
+
     fn with_host<R>(&self, f: impl FnOnce(&mut SceneHost) -> R) -> Option<R> {
         let scene = self.scene.as_ref()?;
         let mut host = scene.inner().try_borrow_mut().ok()?;
         Some(f(&mut host))
+    }
+
+    /// Move and resize the overlay window to `rect` in physical screen pixels,
+    /// syncing DPI and laying out the scene to match.
+    pub(crate) fn place_rect(&mut self, rect: OverlayRect) -> Result<(), OverlayError> {
+        let moved = crate::native::set_window_pos(
+            self.hwnd,
+            HWND_TOP,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            SWP_NOACTIVATE,
+        );
+        if !moved {
+            return Err(OverlayError::Position {
+                code: last_win32_error(),
+            });
+        }
+        let dpi = dpi_of(self.hwnd);
+        let _ = self.with_host(|host| {
+            host.set_dpi(dpi);
+            host.layout_to_client();
+        });
+        Ok(())
     }
 
     /// Size, place and move the (hidden or visible) window.
@@ -1945,35 +2127,24 @@ impl OverlaySurface {
         );
         let bounds = placement_bounds(self.kind, self.owner, anchor)?;
         let placed = place_overlay_rect(anchor, size, placement, bounds, metrics);
-        let rect = placed.rect;
-        let moved = crate::native::set_window_pos(
-            self.hwnd,
-            HWND_TOP,
-            rect.left,
-            rect.top,
-            rect.width(),
-            rect.height(),
-            SWP_NOACTIVATE,
-        );
-        if !moved {
-            return Err(OverlayError::Position {
-                code: last_win32_error(),
-            });
-        }
-        let dpi = dpi_of(self.hwnd);
-        let _ = self.with_host(|host| {
-            host.set_dpi(dpi);
-            host.layout_to_client();
-        });
+        self.place_rect(placed.rect)?;
         self.placed = Some(placed);
         Ok(placed)
     }
 
-    /// Show the window (disabling a dialog's owner first) and present.
-    fn show(&mut self) -> Result<(), OverlayError> {
-        if self.kind == OverlayKind::Dialog && self.owner_guard.is_none() && !self.owner.is_null() {
-            self.owner_guard = Some(OwnerDisableGuard::engage(Win32Owner::new(self.owner)));
-        }
+    /// Present the underlying scene to this overlay surface.
+    pub(crate) fn present(&self) -> Result<(), OverlayError> {
+        self.with_host(SceneHost::present)
+            .unwrap_or(Ok(()))
+            .map_err(|detail| OverlayError::Present { detail })
+    }
+
+    /// Lay out, show (activating only when `self.activating`), and present the
+    /// overlay surface.
+    pub(crate) fn show_and_present(&self) -> Result<(), OverlayError> {
+        let _ = self.with_host(|host| {
+            host.layout_to_client();
+        });
         // SAFETY: `self.hwnd` is a live window of this thread; no borrow on
         // the stack or the scene host is held across these calls.
         unsafe {
@@ -1989,9 +2160,50 @@ impl OverlaySurface {
                 SetFocus(self.hwnd);
             }
         }
-        self.with_host(SceneHost::present)
-            .unwrap_or(Ok(()))
-            .map_err(|detail| OverlayError::Present { detail })
+        self.present()
+    }
+
+    /// Show the window (disabling a dialog's owner first) and present.
+    fn show(&mut self) -> Result<(), OverlayError> {
+        if self.kind == OverlayKind::Dialog && self.owner_guard.is_none() && !self.owner.is_null() {
+            self.owner_guard = Some(OwnerDisableGuard::engage(Win32Owner::new(self.owner)));
+        }
+        self.show_and_present()
+    }
+
+    /// Mark a standalone popup dismissed, detach its callbacks, hide it, and
+    /// optionally restore keyboard focus to its owner.
+    pub(crate) fn dismiss_popup(&mut self, restore_owner_focus: bool) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let already_dismissed = OVERLAY_WINDOWS.with(|map| {
+            let Ok(mut map) = map.try_borrow_mut() else {
+                return true;
+            };
+            if let Some(info) = map.get_mut(&(self.hwnd as usize))
+                && let OverlayBinding::Popup(popup) = &mut info.binding
+            {
+                let prev = popup.dismissed;
+                popup.dismissed = true;
+                popup.on_dismiss = None;
+                popup.on_events = None;
+                prev
+            } else {
+                true
+            }
+        });
+        if !already_dismissed {
+            // SAFETY: Hide the popup before restoring focus so the owner activates cleanly.
+            unsafe {
+                if IsWindow(self.hwnd) != 0 {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
+                if restore_owner_focus && !self.owner.is_null() && IsWindow(self.owner) != 0 {
+                    SetFocus(self.owner);
+                }
+            }
+        }
     }
 
     /// Hide and destroy the window. A dialog's owner is re-enabled first;
@@ -2552,13 +2764,22 @@ unsafe extern "system" fn overlay_proc(
             }
         }
         WM_KEYDOWN | WM_SYSKEYDOWN if wparam as u16 == VK_ESCAPE => {
-            // Reached only when the keyboard hook is absent.
+            // Reached for stack overlays when the keyboard hook is absent, and
+            // directly for standalone `ScenePopup` surfaces.
             if let Some(stack) = stack_for(hwnd) {
                 let _ = stack_escape(&stack);
                 return 0;
             }
+            if is_popup_overlay(hwnd) {
+                trigger_popup_dismiss(hwnd, DismissReason::Escape, true);
+                return 0;
+            }
         }
         WM_ACTIVATE if (wparam & 0xFFFF) as u32 == WA_INACTIVE => {
+            if is_popup_overlay(hwnd) {
+                trigger_popup_dismiss(hwnd, DismissReason::Deactivated, false);
+                return 0;
+            }
             // Activation left the overlay chain (another app, or the owner
             // activated programmatically): light-dismiss after this sent
             // message returns.
@@ -2570,8 +2791,23 @@ unsafe extern "system" fn overlay_proc(
                 }
             }
         }
+        WM_KILLFOCUS => {
+            if is_popup_overlay(hwnd) {
+                trigger_popup_dismiss(hwnd, DismissReason::Deactivated, false);
+                // SAFETY: Stop processing if the dismiss callback destroyed `hwnd`.
+                if unsafe { IsWindow(hwnd) } == 0 {
+                    return 0;
+                }
+            }
+        }
         WM_CANCELMODE => {
-            if is_overlay_window(hwnd) {
+            if is_popup_overlay(hwnd) {
+                trigger_popup_dismiss(hwnd, DismissReason::Deactivated, false);
+                // SAFETY: Stop processing if the dismiss callback destroyed `hwnd`.
+                if unsafe { IsWindow(hwnd) } == 0 {
+                    return 0;
+                }
+            } else if is_overlay_window(hwnd) {
                 // SAFETY: Posting to our own live window.
                 unsafe {
                     PostMessageW(hwnd, OVERLAY_DEACTIVATE, 0, 0);
@@ -2579,25 +2815,27 @@ unsafe extern "system" fn overlay_proc(
             }
         }
         WM_DPICHANGED => {
-            let light = window_info(hwnd, |info| info.kind.light_dismiss());
-            if light == Some(true) {
-                // SAFETY: Posting to our own live window.
-                unsafe {
-                    PostMessageW(hwnd, OVERLAY_DEACTIVATE, 1, 0);
+            if !is_popup_overlay(hwnd) {
+                let light = window_info(hwnd, |info| info.kind.light_dismiss());
+                if light == Some(true) {
+                    // SAFETY: Posting to our own live window.
+                    unsafe {
+                        PostMessageW(hwnd, OVERLAY_DEACTIVATE, 1, 0);
+                    }
+                } else if light == Some(false) && lparam != 0 {
+                    // Dialogs re-lay out in DIPs at the suggested rect.
+                    // SAFETY: For `WM_DPICHANGED`, `lparam` points at a `RECT`.
+                    let suggested = unsafe { *(lparam as *const RECT) };
+                    let _ = crate::native::set_window_pos(
+                        hwnd,
+                        null_mut(),
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
                 }
-            } else if light == Some(false) && lparam != 0 {
-                // Dialogs re-lay out in DIPs at the suggested rect.
-                // SAFETY: For `WM_DPICHANGED`, `lparam` points at a `RECT`.
-                let suggested = unsafe { *(lparam as *const RECT) };
-                let _ = crate::native::set_window_pos(
-                    hwnd,
-                    null_mut(),
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
             }
         }
         OVERLAY_DEACTIVATE => {
@@ -2622,15 +2860,22 @@ unsafe extern "system" fn overlay_proc(
     }
 
     if let Some(host) = lookup_host(hwnd) {
-        let (handled, a11y_events, has_wire_events, needs_focus) = match host.try_borrow_mut() {
-            Ok(mut host) => {
-                let (handled, a11y) = host.handle_message(message, wparam, lparam);
-                let has_events = !host.pending_wire_events.is_empty();
-                let focus = host.take_pending_hwnd_focus();
-                (handled, a11y, has_events, focus)
-            }
-            Err(_) => (false, None, false, false),
-        };
+        let is_popup = is_popup_overlay(hwnd);
+        let (handled, a11y_events, has_wire_events, popup_wire_events, needs_focus) =
+            match host.try_borrow_mut() {
+                Ok(mut host) => {
+                    let (handled, a11y) = host.handle_message(message, wparam, lparam);
+                    let focus = host.take_pending_hwnd_focus();
+                    if is_popup {
+                        let events = host.drain_wire_events();
+                        (handled, a11y, false, events, focus)
+                    } else {
+                        let has_events = !host.pending_wire_events.is_empty();
+                        (handled, a11y, has_events, Vec::new(), focus)
+                    }
+                }
+                Err(_) => (false, None, false, Vec::new(), false),
+            };
         if needs_focus && window_info(hwnd, |info| info.activating) == Some(true) {
             // SAFETY: Claim keyboard focus for this overlay outside borrows.
             unsafe {
@@ -2640,7 +2885,23 @@ unsafe extern "system" fn overlay_proc(
         if let Some(events) = a11y_events {
             events.raise();
         }
-        if has_wire_events && let Some(owner) = window_info(hwnd, |info| info.owner) {
+        if is_popup {
+            if !popup_wire_events.is_empty() {
+                // Temporarily take the event callback out of `OVERLAY_WINDOWS` so
+                // it may inspect or dismiss the popup without a `RefCell` conflict.
+                let mut cb = take_popup_event_callback(hwnd);
+                let mut should_dismiss = false;
+                if let Some(ref mut handler) = cb
+                    && let Ok(mut h) = host.try_borrow_mut()
+                {
+                    should_dismiss = handler(hwnd, &mut h, popup_wire_events);
+                }
+                restore_popup_event_callback(hwnd, cb);
+                if should_dismiss {
+                    trigger_popup_dismiss(hwnd, DismissReason::Programmatic, true);
+                }
+            }
+        } else if has_wire_events && let Some(owner) = window_info(hwnd, |info| info.owner) {
             // The owner route drains this overlay's host by HWND, exactly as
             // it does for embedded `RocSceneHost` children.
             // SAFETY: `GetAncestor` and `PostMessageW` tolerate stale HWNDs.

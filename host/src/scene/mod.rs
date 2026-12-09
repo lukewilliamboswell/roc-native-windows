@@ -35,8 +35,9 @@ use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F4, VK_F10,
+    VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetClientRect, GetParent, IDC_ARROW, IDC_HAND,
@@ -249,6 +250,7 @@ pub(crate) struct SceneHost {
     open_combo_popup: Option<OpenComboPopup>,
     pending_wire_events: Vec<SceneWireEvent>,
     pending_hwnd_focus: bool,
+    non_activating: bool,
 }
 
 impl SceneHost {
@@ -286,6 +288,7 @@ impl SceneHost {
             open_combo_popup: None,
             pending_wire_events: Vec::new(),
             pending_hwnd_focus: false,
+            non_activating: false,
         }
     }
 
@@ -316,6 +319,19 @@ impl SceneHost {
     /// Update DPI (e.g. on `WM_DPICHANGED`).
     pub(crate) fn set_dpi(&mut self, dpi: u32) {
         self.dpi = dpi.max(96);
+    }
+
+    /// Suppress Win32 `SetFocus(hwnd)` on pointer-down and UIA focus actions
+    /// for non-activating overlay surfaces (such as Tooltips and
+    /// `WS_EX_NOACTIVATE` popups).
+    pub(crate) fn set_non_activating(&mut self, non_activating: bool) {
+        self.non_activating = non_activating;
+    }
+
+    /// Returns `true` when Win32 `SetFocus(hwnd)` is suppressed for this host.
+    #[cfg(test)]
+    pub(crate) fn is_non_activating(&self) -> bool {
+        self.non_activating
     }
 
     /// Current DPI scale factor (`dpi / 96.0`).
@@ -800,6 +816,7 @@ impl SceneHost {
                     | A11yRole::Disclosure
                     | A11yRole::ComboBox
                     | A11yRole::Tab
+                    | A11yRole::MenuItem
             )
         ) {
             return true;
@@ -836,8 +853,9 @@ impl SceneHost {
         self.scene.set_now_ms(self.now_ms());
         match message {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                // SAFETY: Claim keyboard focus on click so key/IME routing activates.
-                if !self.hwnd.is_null() {
+                // SAFETY: Claim keyboard focus on click so key/IME routing activates
+                // unless this host serves a non-activating overlay (e.g. Tooltip).
+                if !self.non_activating && !self.hwnd.is_null() {
                     unsafe {
                         SetFocus(self.hwnd);
                     }
@@ -1072,7 +1090,7 @@ impl SceneHost {
             }
             SCENE_A11Y_ACTION => {
                 let (applied, focus_requested) = self.a11y.apply_pending_actions(&mut self.scene);
-                if focus_requested {
+                if focus_requested && !self.non_activating {
                     self.pending_hwnd_focus = true;
                 }
                 if applied {
@@ -1257,7 +1275,7 @@ impl SceneHost {
                     });
                     // Platform Primitive contract:
                     // - Enter or Space (unmodified) on an enabled `button`, `link`, `tab`,
-                    //   or `disclosure` synthesizes `click`.
+                    //   `disclosure`, or `menu-item` synthesizes `click`.
                     // - Space (unmodified) on an enabled `checkbox`, `switch`, or `radio`
                     //   synthesizes `click` (required by Windows UIA / ToggleSwitch Space
                     //   interaction).
@@ -1273,6 +1291,7 @@ impl SceneHost {
                                         | A11yRole::Link
                                         | A11yRole::Disclosure
                                         | A11yRole::Tab
+                                        | A11yRole::MenuItem
                                 )
                             ),
                             SceneKey::Space => matches!(
@@ -1282,6 +1301,7 @@ impl SceneHost {
                                         | A11yRole::Link
                                         | A11yRole::Disclosure
                                         | A11yRole::Tab
+                                        | A11yRole::MenuItem
                                         | A11yRole::CheckBox
                                         | A11yRole::Switch
                                         | A11yRole::Radio
@@ -1599,6 +1619,10 @@ fn vk_to_key(vk: u16) -> Option<SceneKey> {
         VK_END => Some(SceneKey::End),
         VK_PRIOR => Some(SceneKey::PageUp),
         VK_NEXT => Some(SceneKey::PageDown),
+        VK_F2 => Some(SceneKey::Named("F2".to_owned())),
+        VK_F4 => Some(SceneKey::Named("F4".to_owned())),
+        VK_F10 => Some(SceneKey::Named("F10".to_owned())),
+        VK_APPS => Some(SceneKey::Named("ContextMenu".to_owned())),
         // ASCII letters (`A`..=`Z`) and digits (`0`..=`9`) for shortcuts like Ctrl+A.
         0x30..=0x39 => Some(SceneKey::Character(((vk as u8) as char).to_string())),
         0x41..=0x5A => Some(SceneKey::Character(
