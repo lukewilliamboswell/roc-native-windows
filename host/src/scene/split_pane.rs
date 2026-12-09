@@ -756,6 +756,7 @@ impl SplitPaneWidget {
             },
         );
         scene.set_attr(owner, "layout-align", "stretch");
+        scene.set_attr(owner, "layout-fill-w", "true");
         scene.set_attr(owner, "layout-min-w", "0");
         scene.set_attr(owner, "layout-min-h", "0");
         scene.set_attr(owner, "clip", "true");

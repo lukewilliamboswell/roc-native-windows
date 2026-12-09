@@ -53,6 +53,9 @@ pub(crate) const TREE_CHEVRON_SIZE_DIP: f32 = 12.0;
 const DEFAULT_COLUMN_WIDTH_DIP: u32 = 120;
 /// Minimum column width in DIPs (`data-grid.md` §5).
 const MIN_COLUMN_WIDTH_DIP: u32 = 20;
+/// Reserved track height in DIPs below the rows viewport when a horizontal
+/// scrollbar is visible so the thumb never paints across row text.
+pub(crate) const HSCROLL_TRACK_HEIGHT_DIP: f32 = 10.0;
 
 /// Synthetic slot constants under an owning collection `WireKey`.
 const SLOT_HEADER: u64 = 1;
@@ -64,6 +67,7 @@ const SLOT_LABEL: u64 = 6;
 const SLOT_FRAME: u64 = 7;
 const SLOT_VSCROLL_THUMB: u64 = 8;
 const SLOT_HSCROLL_THUMB: u64 = 9;
+const SLOT_HSCROLL_TRACK: u64 = 10;
 const SLOT_HEADER_CELL_BASE: u64 = 64;
 const SLOT_HEADER_CELL_STRIDE: u64 = 4;
 const SLOT_ROW_BASE: u64 = 4096;
@@ -1108,7 +1112,7 @@ impl ListViewWidget {
         } else if let Some(laid_h) = scene
             .node(self.scroll_node_id())
             .map(|n| n.abs_rect.height() as f32)
-            .filter(|&h| h >= self.density.row_height_dip())
+            .filter(|&h| h > 1.0)
         {
             self.viewport_height = laid_h;
         }
@@ -1176,6 +1180,35 @@ impl ListViewWidget {
             self.viewport_height = viewport_height;
         }
         self.rebuild_scene(scene, targets);
+    }
+
+    /// Re-project scrollbars and materialized rows when post-layout viewport
+    /// dimensions diverge from the last projected size.
+    pub(crate) fn sync_laid_out_viewport(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        let Some(rect) = scene.node(self.scroll_node_id()).map(|n| n.abs_rect) else {
+            return false;
+        };
+        let laid_w = rect.width() as f32;
+        let laid_h = rect.height() as f32;
+        let width_changed = laid_w > 1.0 && (laid_w - self.viewport_width).abs() > 1.0;
+        let height_changed = self.height_mode != CollectionHeightMode::AutoRows
+            && laid_h > 1.0
+            && (laid_h - self.viewport_height).abs() > 1.0;
+        if !width_changed && !height_changed {
+            return false;
+        }
+        if width_changed {
+            self.viewport_width = laid_w;
+        }
+        if height_changed {
+            self.viewport_height = laid_h;
+        }
+        self.rebuild_scene(scene, targets);
+        true
     }
 
     /// Update hovered data row and refresh row visuals when changed.
@@ -2031,17 +2064,20 @@ impl ListViewWidget {
             next_synth.push(vthumb_id);
         }
         if has_hscroll {
-            let hthumb_id = project_horizontal_scrollbar(
+            let (htrack_id, hthumb_id) = project_horizontal_scrollbar(
                 scene,
                 self.owner_wire_key,
-                view_w,
-                total_cols_w + vscroll_gutter,
-                scroll_x,
-                has_vscroll,
-                &thumb_color,
+                HorizontalScrollbarSpec {
+                    viewport_width_dip: view_w,
+                    total_width_dip: total_cols_w + vscroll_gutter,
+                    scroll_x_dip: scroll_x,
+                    has_vscroll,
+                    thumb_color: &thumb_color,
+                    divider_color: &self.palette.divider,
+                },
             );
-            root_children.push(hthumb_id);
-            next_synth.push(hthumb_id);
+            root_children.push(htrack_id);
+            next_synth.extend([htrack_id, hthumb_id]);
         }
 
         scene.set_children(container_id, &root_children);
@@ -2662,6 +2698,30 @@ impl TreeViewWidget {
             self.viewport_height = viewport_height;
         }
         self.rebuild_scene(scene, targets);
+    }
+
+    /// Re-project scrollbar and visible rows when post-layout viewport height changes.
+    pub(crate) fn sync_laid_out_viewport(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        if self.height_mode == CollectionHeightMode::AutoRows {
+            return false;
+        }
+        let Some(laid_h) = scene
+            .node(self.scroll_node_id())
+            .map(|n| n.abs_rect.height() as f32)
+            .filter(|&h| h > 1.0)
+        else {
+            return false;
+        };
+        if (laid_h - self.viewport_height).abs() <= 1.0 {
+            return false;
+        }
+        self.viewport_height = laid_h;
+        self.rebuild_scene(scene, targets);
+        true
     }
 
     /// Update hovered visible row and refresh row visuals when changed.
@@ -4207,7 +4267,7 @@ impl DataGridWidget {
         } else if let Some(laid_h) = scene
             .node(self.scroll_node_id())
             .map(|n| n.abs_rect.height() as f32)
-            .filter(|&h| h >= self.density.row_height_dip())
+            .filter(|&h| h > 1.0)
         {
             self.viewport_height = laid_h;
         }
@@ -4320,6 +4380,35 @@ impl DataGridWidget {
             self.viewport_height = viewport_height;
         }
         self.rebuild_scene(scene, targets);
+    }
+
+    /// Re-project scrollbars and materialized rows when post-layout viewport
+    /// dimensions diverge from the last projected size.
+    pub(crate) fn sync_laid_out_viewport(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        let Some(rect) = scene.node(self.scroll_node_id()).map(|n| n.abs_rect) else {
+            return false;
+        };
+        let laid_w = rect.width() as f32;
+        let laid_h = rect.height() as f32;
+        let width_changed = laid_w > 1.0 && (laid_w - self.viewport_width).abs() > 1.0;
+        let height_changed = self.height_mode != CollectionHeightMode::AutoRows
+            && laid_h > 1.0
+            && (laid_h - self.viewport_height).abs() > 1.0;
+        if !width_changed && !height_changed {
+            return false;
+        }
+        if width_changed {
+            self.viewport_width = laid_w;
+        }
+        if height_changed {
+            self.viewport_height = laid_h;
+        }
+        self.rebuild_scene(scene, targets);
+        true
     }
 
     /// Update hovered row and refresh visuals when changed.
@@ -5627,17 +5716,20 @@ impl DataGridWidget {
             next_synth.push(vthumb_id);
         }
         if has_hscroll {
-            let hthumb_id = project_horizontal_scrollbar(
+            let (htrack_id, hthumb_id) = project_horizontal_scrollbar(
                 scene,
                 self.owner_wire_key,
-                view_w,
-                total_cols_w + vscroll_gutter,
-                scroll_x,
-                has_vscroll,
-                &thumb_color,
+                HorizontalScrollbarSpec {
+                    viewport_width_dip: view_w,
+                    total_width_dip: total_cols_w + vscroll_gutter,
+                    scroll_x_dip: scroll_x,
+                    has_vscroll,
+                    thumb_color: &thumb_color,
+                    divider_color: &self.palette.gridline,
+                },
             );
-            root_children.push(hthumb_id);
-            next_synth.push(hthumb_id);
+            root_children.push(htrack_id);
+            next_synth.extend([htrack_id, hthumb_id]);
         }
 
         scene.set_children(container_id, &root_children);
@@ -6290,12 +6382,13 @@ fn project_vertical_scrollbar(
     thumb_color: &str,
 ) -> NodeId {
     let thumb_id = collection_synth_id(owner_wire_key, SLOT_VSCROLL_THUMB);
-    let track_h = (viewport_height_dip - 8.0).max(16.0);
+    let inset = if viewport_height_dip < 16.0 { 2.0 } else { 4.0 };
+    let track_h = (viewport_height_dip - inset * 2.0).max(4.0);
     let visible_ratio = (viewport_height_dip / total_height_dip).clamp(0.0, 1.0);
     let thumb_h = (track_h * visible_ratio).clamp(24.0_f32.min(track_h), track_h);
     let max_scroll = (total_height_dip - viewport_height_dip).max(1.0);
     let scroll_frac = (scroll_y_dip / max_scroll).clamp(0.0, 1.0);
-    let thumb_top = header_offset_dip + 4.0 + scroll_frac * (track_h - thumb_h).max(0.0);
+    let thumb_top = header_offset_dip + inset + scroll_frac * (track_h - thumb_h).max(0.0);
 
     ensure_node(scene, thumb_id, NodeKind::Box);
     scene.set_attr(thumb_id, "layout-pos", "absolute");
@@ -6310,35 +6403,55 @@ fn project_vertical_scrollbar(
     thumb_id
 }
 
-fn project_horizontal_scrollbar(
-    scene: &mut Scene,
-    owner_wire_key: WireKey,
+struct HorizontalScrollbarSpec<'a> {
     viewport_width_dip: f32,
     total_width_dip: f32,
     scroll_x_dip: f32,
     has_vscroll: bool,
-    thumb_color: &str,
-) -> NodeId {
+    thumb_color: &'a str,
+    divider_color: &'a str,
+}
+
+fn project_horizontal_scrollbar(
+    scene: &mut Scene,
+    owner_wire_key: WireKey,
+    spec: HorizontalScrollbarSpec<'_>,
+) -> (NodeId, NodeId) {
+    let track_id = collection_synth_id(owner_wire_key, SLOT_HSCROLL_TRACK);
     let thumb_id = collection_synth_id(owner_wire_key, SLOT_HSCROLL_THUMB);
-    let right_reserve = if has_vscroll { 12.0 } else { 4.0 };
-    let track_w = (viewport_width_dip - 4.0 - right_reserve).max(24.0);
-    let visible_ratio = (viewport_width_dip / total_width_dip).clamp(0.0, 1.0);
+    let right_reserve = if spec.has_vscroll { 12.0 } else { 4.0 };
+    let track_w = (spec.viewport_width_dip - 4.0 - right_reserve).max(24.0);
+    let visible_ratio = (spec.viewport_width_dip / spec.total_width_dip).clamp(0.0, 1.0);
     let thumb_w = (track_w * visible_ratio).clamp(24.0_f32.min(track_w), track_w);
-    let max_scroll = (total_width_dip - viewport_width_dip).max(1.0);
-    let scroll_frac = (scroll_x_dip / max_scroll).clamp(0.0, 1.0);
+    let max_scroll = (spec.total_width_dip - spec.viewport_width_dip).max(1.0);
+    let scroll_frac = (spec.scroll_x_dip / max_scroll).clamp(0.0, 1.0);
     let thumb_left = 4.0 + scroll_frac * (track_w - thumb_w).max(0.0);
+
+    ensure_node(scene, track_id, NodeKind::Box);
+    scene.set_attr(track_id, "layout-dir", "row");
+    scene.set_attr(track_id, "layout-w", "100%");
+    scene.set_attr(track_id, "layout-h", &format!("{HSCROLL_TRACK_HEIGHT_DIP}"));
+    scene.set_attr(track_id, "layout-shrink", "0");
+    scene.set_attr(track_id, "border-color", spec.divider_color);
+    scene.set_attr(track_id, "border-width", "1,0,0,0");
+    scene.set_attr(track_id, "clip", "true");
+    scene.set_attr(track_id, "pick", "none");
+    scene.set_attr(track_id, "a11y-hidden", "true");
+    scene.set_attr(track_id, "a11y-role", "generic");
 
     ensure_node(scene, thumb_id, NodeKind::Box);
     scene.set_attr(thumb_id, "layout-pos", "absolute");
-    scene.set_attr(thumb_id, "layout-inset", &format!(",,4,{thumb_left:.1}"));
+    scene.set_attr(thumb_id, "layout-inset", &format!("3,,,{thumb_left:.1}"));
     scene.set_attr(thumb_id, "layout-w", &format!("{thumb_w:.1}"));
     scene.set_attr(thumb_id, "layout-h", "4");
     scene.set_attr(thumb_id, "radius", "2");
-    scene.set_attr(thumb_id, "fill", thumb_color);
+    scene.set_attr(thumb_id, "fill", spec.thumb_color);
     scene.set_attr(thumb_id, "pick", "none");
     scene.set_attr(thumb_id, "a11y-hidden", "true");
     scene.set_attr(thumb_id, "a11y-role", "generic");
-    thumb_id
+
+    scene.set_children(track_id, &[thumb_id]);
+    (track_id, thumb_id)
 }
 
 fn reconcile_synth_nodes(

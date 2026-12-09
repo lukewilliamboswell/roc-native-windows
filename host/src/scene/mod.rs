@@ -347,6 +347,18 @@ impl CollectionWidget {
         }
     }
 
+    fn sync_laid_out_viewport(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        match self {
+            Self::ListView(w) => w.sync_laid_out_viewport(scene, targets),
+            Self::TreeView(w) => w.sync_laid_out_viewport(scene, targets),
+            Self::DataGrid(w) => w.sync_laid_out_viewport(scene, targets),
+        }
+    }
+
     fn needs_extended_fonts(&self) -> bool {
         match self {
             Self::ListView(lv) => {
@@ -1077,6 +1089,8 @@ impl SceneHost {
             // Preserve explicit outer container sizing/positioning attrs if specified on wire.
             for &attr_key in &[
                 "layout-w",
+                "layout-fill-w",
+                "layout-align-self",
                 "layout-max-w",
                 "layout-max-h",
                 "layout-margin",
@@ -1601,16 +1615,37 @@ impl SceneHost {
     }
 
     /// Run `self.scene.layout(...)` and propagate measured container extents to
-    /// all active `SplitPaneWidget`s, re-running layout cleanly when clamping
-    /// adjusts any primary pane size.
+    /// all active `SplitPaneWidget`s and `CollectionWidget`s, re-running layout
+    /// cleanly when clamping or scrollbar track reservation changes geometry.
     pub(crate) fn layout_scene_with_splits(&mut self, logical_w: f32, logical_h: f32, scale: f32) {
         self.scene.layout(logical_w, logical_h, scale);
-        for _ in 0..2 {
-            if !self.sync_split_pane_extents() {
+        for _ in 0..3 {
+            let splits_changed = self.sync_split_pane_extents();
+            let collections_changed = self.sync_collection_viewports();
+            if !splits_changed && !collections_changed {
                 break;
             }
             self.scene.layout(logical_w, logical_h, scale);
         }
+    }
+
+    fn sync_collection_viewports(&mut self) -> bool {
+        if self.collections.is_empty() {
+            return false;
+        }
+        let mut needs_relayout = false;
+        let SceneHost {
+            collections,
+            collection_targets,
+            scene,
+            ..
+        } = self;
+        for widget in collections.values_mut() {
+            if widget.sync_laid_out_viewport(scene, collection_targets) {
+                needs_relayout = true;
+            }
+        }
+        needs_relayout
     }
 
     fn sync_split_pane_extents(&mut self) -> bool {
@@ -1672,25 +1707,28 @@ impl SceneHost {
         size
     }
 
-    /// Lay out the scene to match the HWND's current client rect.
+    /// Lay out the scene to match the HWND's current client rect minus any
+    /// reserved bottom status-bar inset.
     pub(crate) fn layout_to_client(&mut self) -> (u32, u32) {
         let (w, h) = self.client_size_px();
-        if w > 0 && h > 0 {
+        let eff_h = h.saturating_sub(self.compositor.bottom_inset_px());
+        if w > 0 && eff_h > 0 {
             let scale = self.scale();
-            self.layout_scene_with_splits(w as f32 / scale, h as f32 / scale, scale);
+            self.layout_scene_with_splits(w as f32 / scale, eff_h as f32 / scale, scale);
         }
-        (w, h)
+        (w, eff_h)
     }
 
     /// Render and present the scene to its HWND via DirectComposition (or GDI
     /// fallback), and update the animation timer.
     pub(crate) fn present(&mut self) -> Result<()> {
         let (w, h) = self.client_size_px();
-        if w == 0 || h == 0 {
+        let eff_h = h.saturating_sub(self.compositor.bottom_inset_px());
+        if w == 0 || eff_h == 0 {
             return Ok(());
         }
         let scale = self.scale();
-        self.layout_scene_with_splits(w as f32 / scale, h as f32 / scale, scale);
+        self.layout_scene_with_splits(w as f32 / scale, eff_h as f32 / scale, scale);
         self.compositor
             .present(self.hwnd, &mut self.scene, w, h, scale)?;
         self.collect_scene_events();
@@ -1717,12 +1755,13 @@ impl SceneHost {
         // SAFETY: `self.hwnd` is a live window on this UI thread.
         let hdc = unsafe { BeginPaint(self.hwnd, &mut ps) };
         let (w, h) = self.client_size_px();
-        if w > 0 && h > 0 {
+        let eff_h = h.saturating_sub(self.compositor.bottom_inset_px());
+        if w > 0 && eff_h > 0 {
             if self.compositor.is_direct_composition() {
                 let _ = self.present_if_dirty();
             } else if !hdc.is_null() {
                 let scale = self.scale();
-                self.layout_scene_with_splits(w as f32 / scale, h as f32 / scale, scale);
+                self.layout_scene_with_splits(w as f32 / scale, eff_h as f32 / scale, scale);
                 self.compositor
                     .paint_cached_or_render(hdc, &mut self.scene, w, h, scale);
             }
@@ -1737,9 +1776,10 @@ impl SceneHost {
     /// Paint synchronously into an arbitrary `HDC` (e.g. `WM_PRINTCLIENT`).
     pub(crate) fn paint_to_dc(&mut self, hdc: HDC) {
         let (w, h) = self.client_size_px();
-        if w > 0 && h > 0 {
+        let eff_h = h.saturating_sub(self.compositor.bottom_inset_px());
+        if w > 0 && eff_h > 0 {
             let scale = self.scale();
-            self.layout_scene_with_splits(w as f32 / scale, h as f32 / scale, scale);
+            self.layout_scene_with_splits(w as f32 / scale, eff_h as f32 / scale, scale);
             self.compositor
                 .paint_to_dc(hdc, &mut self.scene, w, h, scale);
         }
@@ -1752,8 +1792,12 @@ impl SceneHost {
         height_px: u32,
     ) -> Result<(u32, u32, Vec<u8>)> {
         let scale = self.scale();
+        let eff_h = height_px
+            .saturating_sub(self.compositor.bottom_inset_px())
+            .max(1)
+            .min(height_px);
         if width_px > 0 && height_px > 0 {
-            self.layout_scene_with_splits(width_px as f32 / scale, height_px as f32 / scale, scale);
+            self.layout_scene_with_splits(width_px as f32 / scale, eff_h as f32 / scale, scale);
         }
         self.compositor.capture_bgra(
             &mut self.scene,
@@ -5171,5 +5215,172 @@ mod token_engine_tests {
         let overridden = super::overlay::bridge::parse_overlay_spec_with_default(&tree, key, true)
             .expect("overridden spec");
         assert!(!overridden.dark);
+    }
+
+    #[test]
+    fn split_pane_in_1120x700_vstack_fills_full_width_and_toolbar_has_zero_overlap() {
+        // Reproduce CleanView's exact layout: root prim-scroll -> padded vstack (align: start)
+        // -> uncontrolled split-pane (initial_primary=276, min_primary=210, min_secondary=480)
+        // -> secondary pane containing an action_bar hstack with [flex(1, toolbar[3 btns]), fixed(220) search_box].
+        let mut tree = Tree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-scroll")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-align", Some("stretch"))
+            .attr(1, "layout-w", Some("100%"))
+            .attr(1, "layout-h", Some("100%"));
+        c.element(2, 1, 0, "prim-box")
+            .attr(2, "layout-dir", Some("column"))
+            .attr(2, "layout-align", Some("start"))
+            .attr(2, "layout-fill-w", Some("true"))
+            .attr(2, "layout-pad", Some("12,16,12,16"))
+            .attr(2, "layout-gap", Some("8"));
+        c.element(3, 2, 0, "prim-box")
+            .attr(3, "spec-kind", Some("split-pane"))
+            .attr(3, "layout-dir", Some("row"))
+            .attr(3, "layout-align", Some("stretch"))
+            .attr(3, "layout-fill-w", Some("true"))
+            .attr(3, "layout-grow", Some("1"))
+            .attr(3, "layout-min-w", Some("0"))
+            .attr(3, "layout-min-h", Some("0"))
+            .attr(3, "split-orientation", Some("horizontal"))
+            .attr(3, "split-initial-primary", Some("276"))
+            .attr(3, "split-min-primary", Some("210"))
+            .attr(3, "split-min-secondary", Some("480"))
+            .attr(3, "split-height", Some("fill"));
+        // Primary pane
+        c.element(4, 3, 0, "prim-box")
+            .attr(4, "layout-dir", Some("column"))
+            .attr(4, "layout-align", Some("stretch"))
+            .attr(4, "clip", Some("true"));
+        // Secondary pane
+        c.element(5, 3, 0, "prim-box")
+            .attr(5, "layout-dir", Some("column"))
+            .attr(5, "layout-align", Some("stretch"))
+            .attr(5, "clip", Some("true"));
+        // Action bar inside secondary pane
+        c.element(6, 5, 0, "prim-box")
+            .attr(6, "layout-dir", Some("row"))
+            .attr(6, "layout-align", Some("end"))
+            .attr(6, "layout-fill-w", Some("true"))
+            .attr(6, "layout-gap", Some("8"));
+        // flex(1, toolbar)
+        c.element(7, 6, 0, "prim-box")
+            .attr(7, "layout-dir", Some("column"))
+            .attr(7, "layout-align", Some("stretch"))
+            .attr(7, "layout-fill-w", Some("true"))
+            .attr(7, "layout-grow", Some("1"))
+            .attr(7, "layout-min-w", Some("0"))
+            .attr(7, "layout-min-h", Some("0"));
+        c.element(8, 7, 0, "prim-box")
+            .attr(8, "spec-kind", Some("toolbar"))
+            .attr(8, "layout-dir", Some("row"))
+            .attr(8, "layout-align", Some("center"))
+            .attr(8, "layout-fill-w", Some("true"))
+            .attr(8, "layout-gap", Some("4"))
+            .attr(8, "layout-pad", Some("4"))
+            .attr(8, "layout-min-w", Some("0"))
+            .attr(8, "layout-min-h", Some("40"))
+            .attr(8, "layout-wrap", Some("wrap"));
+        // Three toolbar buttons totaling ~420 DIP
+        for (idx, w) in [(9u32, "165"), (10u32, "170"), (11u32, "85")] {
+            c.element(idx, 8, 0, "prim-box")
+                .attr(idx, "layout-w", Some(w))
+                .attr(idx, "layout-h", Some("32"))
+                .attr(idx, "layout-shrink", Some("0"));
+        }
+        // Fixed(220) search box sibling
+        c.element(12, 6, 0, "prim-box")
+            .attr(12, "layout-dir", Some("column"))
+            .attr(12, "layout-w", Some("220"))
+            .attr(12, "layout-h", Some("32"))
+            .attr(12, "layout-shrink", Some("0"));
+        c.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let split_id = NodeId(tree.key(3).unwrap() as u64);
+        let primary_id = NodeId(tree.key(4).unwrap() as u64);
+        let secondary_id = NodeId(tree.key(5).unwrap() as u64);
+        let action_bar_id = NodeId(tree.key(6).unwrap() as u64);
+        let last_btn_id = NodeId(tree.key(11).unwrap() as u64);
+        let search_box_id = NodeId(tree.key(12).unwrap() as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "SplitPaneWidthTest");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.layout_scene_with_splits(1120.0, 700.0, 1.0);
+
+        let split_rect = host.scene.node(split_id).unwrap().abs_rect;
+        let primary_rect = host.scene.node(primary_id).unwrap().abs_rect;
+        let secondary_rect = host.scene.node(secondary_id).unwrap().abs_rect;
+        let bar_rect = host.scene.node(action_bar_id).unwrap().abs_rect;
+        let last_btn_rect = host.scene.node(last_btn_id).unwrap().abs_rect;
+        let search_rect = host.scene.node(search_box_id).unwrap().abs_rect;
+
+        // SplitPane stretches to 100% of padded vstack width (1120 - 32 = 1088),
+        // with secondary filling 1088 - 276 - 16 = 796 DIP (zero 30% dead space!).
+        assert_eq!(split_rect.width(), 1088.0);
+        assert_eq!(primary_rect.width(), 276.0);
+        assert_eq!(secondary_rect.width(), 796.0);
+        assert_eq!(secondary_rect.x1, split_rect.x1);
+        assert_eq!(bar_rect.width(), 796.0);
+        assert_eq!(search_rect.width(), 220.0);
+        assert_eq!(search_rect.x1, secondary_rect.x1);
+        assert!(
+            last_btn_rect.x1 <= search_rect.x0 - 8.0 + 0.5,
+            "toolbar button overlapped search box: btn.x1={} search.x0={}",
+            last_btn_rect.x1,
+            search_rect.x0
+        );
+    }
+
+    #[test]
+    fn root_scroll_with_bottom_inset_strictly_clips_rendered_pixels_above_status_bar() {
+        let mut tree = Tree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-scroll")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-align", Some("stretch"))
+            .attr(1, "layout-w", Some("100%"))
+            .attr(1, "layout-h", Some("100%"));
+        // Tall bright-red card taller than the 200px window (300px tall).
+        c.element(2, 1, 0, "prim-box")
+            .attr(2, "layout-w", Some("100%"))
+            .attr(2, "layout-h", Some("300"))
+            .attr(2, "fill", Some("#FF0000FF"));
+        c.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let root_id = NodeId(root_key as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "BottomInsetClipTest");
+        host.set_bottom_inset_px(24);
+        // COLORREF 0x00FF0000 -> R=0, G=0, B=255 (pure blue backdrop for inset band).
+        host.set_backdrop_colorref(0x00FF_0000);
+        host.sync_wire_tree(&tree, root_key).unwrap();
+
+        let (w, h, bgra) = host.capture_bgra(400, 200).unwrap();
+        assert_eq!((w, h), (400, 200));
+        assert_eq!(host.scene.node(root_id).unwrap().abs_rect.height(), 176.0);
+        assert_eq!(host.scene.node(root_id).unwrap().content_h, 300.0);
+
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * w + x) * 4) as usize;
+            [bgra[idx], bgra[idx + 1], bgra[idx + 2], bgra[idx + 3]]
+        };
+        // Above status bar (y = 170 < 176): red card renders cleanly (BGRA = [0, 0, 255, 255]).
+        assert_eq!(px(200, 170), [0, 0, 255, 255]);
+        // Inside 24px bottom status bar inset (y = 180 >= 176): strictly clipped to backdrop blue!
+        assert_eq!(px(200, 180), [255, 0, 0, 255]);
+        assert_eq!(px(200, 199), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn fluent_icon_pua_glyphs_do_not_trigger_extended_cjk_emoji_fonts() {
+        assert!(!super::fonts::needs_extended_fonts("Activate Cubit"));
+        assert!(!super::fonts::needs_extended_fonts(
+            "Search \u{E721} Sort \u{E70D} \u{E70E} \u{E73E}"
+        ));
+        assert!(super::fonts::needs_extended_fonts("Freight 貨物"));
+        assert!(super::fonts::needs_extended_fonts("Status 🚀"));
     }
 }

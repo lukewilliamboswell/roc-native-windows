@@ -2882,3 +2882,77 @@ fn collections_project_vertical_and_horizontal_scrollbar_thumbs_only_on_overflow
         g_vthumb.abs_rect.x0
     );
 }
+
+#[test]
+fn datagrid_horizontal_scrollbar_reserves_track_below_rows_on_compact_viewport() {
+    // Reproduce 06-profile-unified heatmap DataGrid: compact height (72 DIP = 36 header + 36 body)
+    // and horizontal overflow (8 x 100 = 800 DIP across a 420 DIP container).
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    let cols_spec = (0..8)
+        .map(|i| format!("c{i}\u{001F}100\u{001F}start\u{001F}fixed\u{001F}Col{i}"))
+        .collect::<Vec<_>>()
+        .join("\u{001E}");
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("data-grid"))
+        .attr(1, "height", Some("fixed:72"))
+        .attr(1, "dg-columns", Some(&cols_spec));
+    for r in 0..6u32 {
+        let rid = 20 + r * 20;
+        c.element(rid, 1, 0, "ui-grid-row")
+            .attr(rid, "grid-key", Some(&format!("r{r}")));
+        for col in 0..8u32 {
+            let cid = rid + 1 + col * 2;
+            c.element(cid, rid, 0, "ui-grid-cell")
+                .attr(cid, "grid-col", Some(&format!("c{col}")))
+                .text(cid + 1, cid, 0, &format!("MEL -> DRW {r}:{col}"));
+        }
+    }
+    c.apply(&mut tree).unwrap();
+
+    let owner = tree.key(1).unwrap();
+    let mut scene = make_scene_with_owner(owner);
+    scene.layout(420.0, 200.0, 1.0);
+    let mut targets = HashMap::new();
+    let mut dg = DataGridWidget::new(owner, DataGridPalette::from_wire(tree.node(owner), None));
+    dg.sync_from_wire(&tree, &mut scene, &mut targets).unwrap();
+    scene.layout(420.0, 200.0, 1.0);
+    if dg.sync_laid_out_viewport(&mut scene, &mut targets) {
+        scene.layout(420.0, 200.0, 1.0);
+    }
+
+    let scroll_node = scene
+        .node(dg.scroll_node_id())
+        .expect("grid scroll viewport");
+    let htrack_node = scene
+        .node(collection_synth_id(owner, 10))
+        .expect("horizontal scrollbar track");
+    let hthumb_node = scene
+        .node(collection_synth_id(owner, 9))
+        .expect("horizontal scrollbar thumb");
+    let vthumb_node = scene
+        .node(collection_synth_id(owner, 8))
+        .expect("vertical scrollbar thumb");
+
+    // Horizontal scrollbar track reserves 10 DIP strictly BELOW the clipped rows viewport,
+    // so the thumb never paints over row 1 (`MEL -> DRW`).
+    assert_eq!(htrack_node.abs_rect.height(), 10.0);
+    assert!(
+        scroll_node.abs_rect.y1 <= htrack_node.abs_rect.y0 + 0.5,
+        "rows clip rect must end at or above hscroll track: scroll.y1={} track.y0={}",
+        scroll_node.abs_rect.y1,
+        htrack_node.abs_rect.y0
+    );
+    assert!(
+        scroll_node.abs_rect.y1 <= hthumb_node.abs_rect.y0 + 0.5,
+        "hscroll thumb must sit strictly below rows clip rect: scroll.y1={} thumb.y0={}",
+        scroll_node.abs_rect.y1,
+        hthumb_node.abs_rect.y0
+    );
+    assert!(
+        vthumb_node.abs_rect.y1 <= htrack_node.abs_rect.y0 + 0.5,
+        "vscroll thumb must stop above hscroll track: vthumb.y1={} track.y0={}",
+        vthumb_node.abs_rect.y1,
+        htrack_node.abs_rect.y0
+    );
+}

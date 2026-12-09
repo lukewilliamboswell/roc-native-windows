@@ -81,10 +81,15 @@ pub(crate) fn register_extended_fallback_fonts(scene: &mut Scene) {
 
 /// Returns `true` if `text` contains CJK, Hangul, Kana, or emoji/symbol scalars
 /// that benefit from loading the extended Windows fallback font pack.
+///
+/// Excludes the Unicode Private Use Area (`U+E000..=U+F8FF`), which holds
+/// `Segoe Fluent Icons` glyphs already registered in `CORE_UI_FONTS`
+/// (`SegoeIcons.ttf`), so pure-Latin + Fluent icon UIs avoid loading ~45 MiB
+/// of CJK/emoji font collections on cold startup.
 pub(crate) fn needs_extended_fonts(text: &str) -> bool {
     text.chars().any(|ch| {
         let cp = ch as u32;
-        cp >= 0x2600
+        cp >= 0x2600 && !(0xE000..=0xF8FF).contains(&cp)
     })
 }
 

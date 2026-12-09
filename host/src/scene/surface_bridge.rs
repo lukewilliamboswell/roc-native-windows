@@ -184,11 +184,7 @@ impl SceneHost {
         {
             return self.apply_fast_sync_changes(tree, changes);
         }
-        let events = self.sync_wire_tree(tree, root_key)?;
-        if self.compositor.bottom_inset_px() > 0 {
-            self.layout_to_client_with_inset();
-        }
-        Ok(events)
+        self.sync_wire_tree(tree, root_key)
     }
 
     fn can_fast_sync_changes(&self, tree: &WireTree, root_key: WireKey, changes: &Changes) -> bool {
