@@ -293,6 +293,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "host-desktop"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "host-handles"
 version = "0.1.0"
 dependencies = [
