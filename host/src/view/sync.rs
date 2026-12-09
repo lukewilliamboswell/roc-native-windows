@@ -910,7 +910,7 @@ fn decode_wic_extra_asset(root: &Path, resolved_name: &str, is_ico: bool) -> Res
     file.take((crate::raster::MAX_ENCODED_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    let _com = crate::win32::com::Apartment::mta().map_err(|e| e.to_string())?;
+    let _com = crate::win32::com::Apartment::ensure_any().map_err(|e| e.to_string())?;
     // SAFETY: WIC uses this MTA apartment and `bytes` outlives the WIC stream.
     unsafe {
         let factory: IWICImagingFactory =

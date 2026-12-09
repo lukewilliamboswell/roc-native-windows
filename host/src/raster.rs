@@ -242,7 +242,7 @@ mod native {
             return Err("encoded image exceeds 32 MiB".into());
         }
         let format = Format::content(bytes).ok_or("expected a PNG, JPEG or BMP image")?;
-        let _com = crate::win32::com::Apartment::mta().map_err(wic)?;
+        let _com = crate::win32::com::Apartment::ensure_any().map_err(wic)?;
         // SAFETY: WIC uses this apartment only. The stream borrows bytes that outlive all decoder objects.
         let image = unsafe {
             let factory: IWICImagingFactory =
