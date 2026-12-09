@@ -18,9 +18,9 @@ pub mod viewport;
 
 pub use attrs::{
     DEFAULT_FONT_FAMILY, GradientKind, GradientSpec, InputProps, LayoutProps, PaintProps,
-    ScrollProps, ShapeProps, TextEditProps, TextProps, parse_color, parse_elevation_border,
-    parse_fill_rule, parse_gradient, parse_pick, parse_shadows, parse_stroke_cap,
-    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
+    ScrollProps, ShapeProps, TextEditProps, TextProps, parse_a11y_announce, parse_color,
+    parse_elevation_border, parse_fill_rule, parse_gradient, parse_pick, parse_shadows,
+    parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
     resolve_font_stack,
 };
 pub use buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, prepare_layer_buffer};
@@ -47,11 +47,12 @@ pub use transition::{
     ActiveTransition, AnimValue, Easing, NodeTransitions, TransitionProp, TransitionSpec,
 };
 pub use types::{
-    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, ColorBrush,
-    CursorKind, DamageTracker, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping,
-    ElevationStop, FillRule, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind,
-    PickMode, PointerButton, PointerKind, SceneEvent, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind,
-    StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
+    A11yActions, A11yAnnouncement, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort,
+    AnnouncementKind, AnnouncementPoliteness, CapturePolicy, ColorBrush, CursorKind, DamageTracker,
+    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule,
+    InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode, PointerButton,
+    PointerKind, SceneEvent, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, StrokeCap, StrokeJoin,
+    StrokeScaling, TextAlign, TextWrap, Transform2D,
 };
 pub use viewport::{
     GestureSource, GestureState, Interaction, ViewportChange, ViewportFrame, ViewportGesture,

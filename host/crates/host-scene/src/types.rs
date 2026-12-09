@@ -521,9 +521,12 @@ pub enum A11ySort {
 pub enum A11yRole {
     Table,
     Grid,
+    TreeGrid,
+    Header,
     Row,
     Cell,
     ColumnHeader,
+    RowHeader,
     Tree,
     TreeItem,
     Menu,
@@ -585,6 +588,36 @@ pub enum A11yChecked {
     Mixed,
 }
 
+/// Politeness level for an imperative screen-reader announcement (`a11y-announce`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnnouncementPoliteness {
+    Polite,
+    Assertive,
+}
+
+/// Semantic category for an imperative screen-reader announcement (`a11y-announce`),
+/// matching Win32 UIA `NotificationKind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnnouncementKind {
+    ActionCompleted,
+    ActionAborted,
+    ItemAdded,
+    ItemRemoved,
+    Other,
+}
+
+/// Imperative screen-reader announcement parsed from `a11y-announce`
+/// (`<seq>|<politeness>|<kind>|<activity_id>|<display_text>`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct A11yAnnouncement {
+    pub node: NodeId,
+    pub seq: u64,
+    pub politeness: AnnouncementPoliteness,
+    pub kind: AnnouncementKind,
+    pub activity_id: String,
+    pub text: String,
+}
+
 /// Supported accessibility action flags (`a11y-actions` wire attr).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct A11yActions {
@@ -593,13 +626,27 @@ pub struct A11yActions {
     pub set_value: bool,
     pub increment: bool,
     pub decrement: bool,
+    pub expand: bool,
+    pub collapse: bool,
+    pub select: bool,
+    pub add_to_selection: bool,
+    pub remove_from_selection: bool,
 }
 
 impl A11yActions {
     /// True if no explicit actions are set.
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !self.click && !self.focus && !self.set_value && !self.increment && !self.decrement
+        !self.click
+            && !self.focus
+            && !self.set_value
+            && !self.increment
+            && !self.decrement
+            && !self.expand
+            && !self.collapse
+            && !self.select
+            && !self.add_to_selection
+            && !self.remove_from_selection
     }
 }
 
@@ -633,10 +680,18 @@ pub struct A11yProps {
     pub row_count: Option<usize>,
     /// Total column count of a table / grid (`a11y-col-count`).
     pub col_count: Option<usize>,
+    /// Row span for merged grid/table cells (`a11y-row-span`, >= 1).
+    pub row_span: Option<usize>,
+    /// Column span for merged grid/table cells (`a11y-col-span`, >= 1).
+    pub col_span: Option<usize>,
     /// 1-based hierarchical level for tree items and headings (`a11y-level`).
     pub level: Option<usize>,
     /// Whether a dialog is modal (`a11y-modal`).
     pub modal: bool,
+    /// Whether a collection/grid allows multiple selected items (`a11y-multiselectable`).
+    pub multiselectable: bool,
+    /// Stable identity key for collection rows/cells across sort/reorder (`a11y-stable-key`).
+    pub stable_key: Option<String>,
     /// Column-header sort direction (`a11y-sort`).
     pub sort: Option<A11ySort>,
     /// Decorative: the node and its subtree are omitted from the

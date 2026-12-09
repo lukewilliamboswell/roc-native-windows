@@ -301,9 +301,12 @@ Primitive := [].{
 		Toolbar,
 		Table,
 		Grid,
+		TreeGrid,
+		Header,
 		Row,
 		Cell,
 		ColumnHeader,
+		RowHeader,
 		Tree,
 		TreeItem,
 		Menu,
@@ -326,7 +329,18 @@ Primitive := [].{
 	CheckedState : [Unchecked, Checked, Mixed]
 
 	## Supported UIA/a11y actions (`a11y-actions`).
-	A11yActionKind : [Click, Focus, SetValue, Increment, Decrement]
+	A11yActionKind : [
+		Click,
+		Focus,
+		SetValue,
+		Increment,
+		Decrement,
+		Expand,
+		Collapse,
+		Select,
+		AddToSelection,
+		RemoveFromSelection,
+	]
 
 	## Accessibility attributes shared by all `prim-*` elements.
 	A11y := {
@@ -392,7 +406,8 @@ Primitive := [].{
 	}
 
 	## Decoded `a11y-action` payload (`click` | `increment` | `decrement` |
-	## `expand` | `collapse` | `set-value:<f64>`, or on a canvas
+	## `expand` | `collapse` | `select` | `add-to-selection` |
+	## `remove-from-selection` | `set-value:<f64>`, or on a canvas
 	## `mark:<layer>:<mark_id>:click` | `mark:<layer>:<mark_id>:focus`).
 	A11yActionEvent : [
 		Click,
@@ -401,6 +416,9 @@ Primitive := [].{
 		SetValue(F64),
 		Expand,
 		Collapse,
+		Select,
+		AddToSelection,
+		RemoveFromSelection,
 		MarkClick({ layer : Str, mark_id : U32 }),
 		MarkFocus({ layer : Str, mark_id : U32 }),
 	]
@@ -1792,9 +1810,12 @@ Primitive := [].{
 		Toolbar => "toolbar"
 		Table => "table"
 		Grid => "grid"
+		TreeGrid => "tree-grid"
+		Header => "header"
 		Row => "row"
 		Cell => "cell"
 		ColumnHeader => "column-header"
+		RowHeader => "row-header"
 		Tree => "tree"
 		TreeItem => "tree-item"
 		Menu => "menu"
@@ -1833,6 +1854,11 @@ Primitive := [].{
 				SetValue => "set-value"
 				Increment => "increment"
 				Decrement => "decrement"
+				Expand => "expand"
+				Collapse => "collapse"
+				Select => "select"
+				AddToSelection => "add-to-selection"
+				RemoveFromSelection => "remove-from-selection"
 			},
 		),
 		",",
@@ -2052,6 +2078,7 @@ Primitive := [].{
 	}
 
 	## Decode `click` | `increment` | `decrement` | `expand` | `collapse` |
+	## `select` | `add-to-selection` | `remove-from-selection` |
 	## `set-value:<f64>` | `mark:<layer>:<mark_id>:<click|focus>` into an
 	## [A11yActionEvent]. A layer key may itself contain `:`.
 	decode_a11y_action : Str -> Try(A11yActionEvent, A11yActionDecodeError)
@@ -2066,6 +2093,12 @@ Primitive := [].{
 			Ok(Expand)
 		} else if payload == "collapse" {
 			Ok(Collapse)
+		} else if payload == "select" {
+			Ok(Select)
+		} else if payload == "add-to-selection" {
+			Ok(AddToSelection)
+		} else if payload == "remove-from-selection" {
+			Ok(RemoveFromSelection)
 		} else if payload.starts_with("set-value:") {
 			raw = payload.drop_prefix("set-value:")
 			val = parse_finite_f64(raw) ? |err| InvalidSetValue(err)
@@ -3578,9 +3611,12 @@ expect {
 		Toolbar,
 		Table,
 		Grid,
+		TreeGrid,
+		Header,
 		Row,
 		Cell,
 		ColumnHeader,
+		RowHeader,
 		Tree,
 		TreeItem,
 		Menu,
@@ -3595,7 +3631,18 @@ expect {
 		List,
 		ListItem,
 	].map(Primitive.encode_role)
-	actions = Primitive.encode_a11y_actions([Click, Focus, SetValue, Increment, Decrement])
+	actions = Primitive.encode_a11y_actions([
+		Click,
+		Focus,
+		SetValue,
+		Increment,
+		Decrement,
+		Expand,
+		Collapse,
+		Select,
+		AddToSelection,
+		RemoveFromSelection,
+	])
 	axes = [Y, X, Both].map(Primitive.encode_scroll_axis)
 	captures = [NoCapture, CaptureOnPress].map(Primitive.encode_capture)
 	borders == ["1", "1,1,2,1"]
@@ -3626,9 +3673,12 @@ expect {
 			"toolbar",
 			"table",
 			"grid",
+			"tree-grid",
+			"header",
 			"row",
 			"cell",
 			"column-header",
+			"row-header",
 			"tree",
 			"tree-item",
 			"menu",
@@ -3643,7 +3693,7 @@ expect {
 			"list",
 			"list-item",
 		]
-		and actions == "click,focus,set-value,increment,decrement"
+		and actions == "click,focus,set-value,increment,decrement,expand,collapse,select,add-to-selection,remove-from-selection"
 		and axes == ["y", "x", "both"]
 		and captures == ["none", "on-press"]
 }
@@ -3712,12 +3762,25 @@ expect {
 		Primitive.decode_a11y_action("decrement"),
 		Primitive.decode_a11y_action("expand"),
 		Primitive.decode_a11y_action("collapse"),
+		Primitive.decode_a11y_action("select"),
+		Primitive.decode_a11y_action("add-to-selection"),
+		Primitive.decode_a11y_action("remove-from-selection"),
 		Primitive.decode_a11y_action("set-value:42.5"),
 	]
 	a11y_bad = ["", "focus", "set-value:", "set-value:nan", "unknown"]
 	scroll_ok = Primitive.decode_scroll("0,120.5,800,600,800,2400")
 	scroll_bad = ["", "0,120,800,600,800", "0,abc,800,600,800,2400"]
-	a11y_ok == [Ok(Click), Ok(Increment), Ok(Decrement), Ok(Expand), Ok(Collapse), Ok(SetValue(42.5))]
+	a11y_ok == [
+		Ok(Click),
+		Ok(Increment),
+		Ok(Decrement),
+		Ok(Expand),
+		Ok(Collapse),
+		Ok(Select),
+		Ok(AddToSelection),
+		Ok(RemoveFromSelection),
+		Ok(SetValue(42.5)),
+	]
 		and a11y_bad.all(|p| Primitive.decode_a11y_action(p).is_err())
 		and scroll_ok == Ok(Primitive.ScrollEvent.{ x: 0.0, y: 120.5, view_w: 800.0, view_h: 600.0, content_w: 800.0, content_h: 2400.0 })
 		and scroll_bad.all(|p| Primitive.decode_scroll(p).is_err())

@@ -233,8 +233,9 @@ pub struct TextEditState {
     /// Character-index `(anchor, focus)` selection mirror for `Password` mode
     /// (ensures password editing stays exact even in zero-font headless tests).
     password_sel: (usize, usize),
-    /// Fallback full-buffer selection flag for zero-font headless `select_all()`.
-    fallback_select_all: bool,
+    /// Fallback byte selection `(anchor, focus)` for zero-font headless tests
+    /// where Parley has no shaped glyphs to anchor cursors against.
+    fallback_selection: Option<(usize, usize)>,
     /// Active IME session flag (true from `ime_start_composition` until `ime_end_composition`,
     /// or while `editor.is_composing()`).
     ime_active: bool,
@@ -288,7 +289,7 @@ impl TextEditState {
             mask_char: DEFAULT_PASSWORD_MASK,
             secret: String::new(),
             password_sel: (0, 0),
-            fallback_select_all: false,
+            fallback_selection: None,
             ime_active: false,
             pending_controlled_value: None,
             ime_deferred_count: 0,
@@ -469,7 +470,7 @@ impl TextEditState {
     }
 
     fn set_value_immediate(&mut self, value: &str) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let sanitized = self.sanitize_input(value);
         match self.mode {
             InputMode::Plain => {
@@ -508,7 +509,7 @@ impl TextEditState {
         if !self.enabled || self.read_only || text.is_empty() {
             return false;
         }
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let sanitized = self.sanitize_input(text);
         if sanitized.is_empty() {
             return false;
@@ -550,7 +551,7 @@ impl TextEditState {
         if !self.enabled || self.read_only {
             return false;
         }
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let sanitized = self.sanitize_input(text);
         match self.mode {
             InputMode::Plain => {
@@ -587,7 +588,7 @@ impl TextEditState {
         if !self.enabled || self.read_only {
             return false;
         }
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let before = self.committed_text();
         match self.mode {
             InputMode::Plain => {
@@ -632,7 +633,7 @@ impl TextEditState {
         if !self.enabled || self.read_only {
             return false;
         }
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let before = self.committed_text();
         match self.mode {
             InputMode::Plain => {
@@ -672,7 +673,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         if self.mode == InputMode::Password {
             let (anchor, focus) = self.password_sel;
             let next_focus = focus.saturating_sub(1);
@@ -697,7 +698,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         if self.mode == InputMode::Password {
             let max_chars = self.secret.chars().count();
             let (anchor, focus) = self.password_sel;
@@ -727,7 +728,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         if self.mode == InputMode::Password {
             let anchor_chars = self.password_sel.0;
             self.password_sel = if extend { (anchor_chars, 0) } else { (0, 0) };
@@ -763,7 +764,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         if self.mode == InputMode::Password {
             let max_chars = self.secret.chars().count();
             let anchor_chars = self.password_sel.0;
@@ -801,7 +802,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.select_up();
@@ -817,7 +818,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.select_down();
@@ -833,7 +834,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.select_to_line_start();
@@ -849,7 +850,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.select_to_line_end();
@@ -868,8 +869,9 @@ impl TextEditState {
             self.password_sel = (0, self.secret.chars().count());
         }
         self.editor.driver(font_cx, layout_cx).select_all();
-        self.fallback_select_all = self.editor.raw_selection().text_range().is_empty()
-            && !self.editor.raw_text().is_empty();
+        let len = self.editor.raw_text().len();
+        self.fallback_selection =
+            (self.editor.raw_selection().text_range().is_empty() && len > 0).then_some((0, len));
     }
 
     /// Select a UTF-8 byte range inside `displayed_text()`.
@@ -880,7 +882,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let text_len = self.editor.raw_text().len();
         let a = clamp_char_boundary(self.editor.raw_text(), anchor.min(text_len));
         let f = clamp_char_boundary(self.editor.raw_text(), focus.min(text_len));
@@ -894,6 +896,10 @@ impl TextEditState {
         self.editor
             .driver(font_cx, layout_cx)
             .select_byte_range(a, f);
+        let sel = self.editor.raw_selection();
+        if sel.anchor().index() != a || sel.focus().index() != f {
+            self.fallback_selection = Some((a, f));
+        }
     }
 
     /// Move caret to a local point inside the editor.
@@ -905,7 +911,7 @@ impl TextEditState {
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) {
-        self.fallback_select_all = false;
+        self.fallback_selection = None;
         let mut drv = self.editor.driver(font_cx, layout_cx);
         if extend {
             drv.extend_selection_to_point(x, y);
@@ -1066,11 +1072,45 @@ impl TextEditState {
     /// Return the current UTF-8 byte range of the active selection in `displayed_text()`.
     #[must_use]
     pub fn selection_byte_range(&self) -> Range<usize> {
-        let range = self.editor.raw_selection().text_range();
-        if range.is_empty() && self.fallback_select_all {
-            0..self.editor.raw_text().len()
+        if let Some((a, f)) = self.fallback_selection {
+            let text = self.editor.raw_text();
+            let start = clamp_char_boundary(text, a.min(f).min(text.len()));
+            let end = clamp_char_boundary(text, a.max(f).min(text.len()));
+            start..end
         } else {
-            range
+            self.editor.raw_selection().text_range()
+        }
+    }
+
+    /// Return the directional `(anchor, focus)` UTF-8 byte offsets of the active
+    /// selection in `displayed_text()`.
+    ///
+    /// In `Password` mode this maps the character-indexed `password_sel` into
+    /// byte offsets of the masked bullet string; in `Plain` mode it reads the
+    /// underlying editor's directional `raw_selection()` (preserving zero-font
+    /// headless fallback selections).
+    #[must_use]
+    pub fn selection_endpoints(&self) -> (usize, usize) {
+        match self.mode {
+            InputMode::Password => {
+                let max_c = self.secret.chars().count();
+                let mask_len = self.mask_len();
+                let anchor = self.password_sel.0.min(max_c) * mask_len;
+                let focus = self.password_sel.1.min(max_c) * mask_len;
+                (anchor, focus)
+            }
+            InputMode::Plain => {
+                if let Some((a, f)) = self.fallback_selection {
+                    let text = self.editor.raw_text();
+                    (
+                        clamp_char_boundary(text, a.min(text.len())),
+                        clamp_char_boundary(text, f.min(text.len())),
+                    )
+                } else {
+                    let sel = self.editor.raw_selection();
+                    (sel.anchor().index(), sel.focus().index())
+                }
+            }
         }
     }
 

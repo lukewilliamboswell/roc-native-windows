@@ -10,10 +10,11 @@ use taffy::style_helpers::{auto, fr, length, minmax, percent, repeat};
 
 use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
-    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, CursorKind,
-    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule,
-    GridColumns, ImageFit, InputMode, LayoutDir, PickMode, ScrollAxis, ShadowLayer, ShapeBar,
-    ShapeKind, StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
+    A11yActions, A11yAnnouncement, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort,
+    AnnouncementKind, AnnouncementPoliteness, CapturePolicy, CursorKind, EdgeWidths,
+    ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule, GridColumns,
+    ImageFit, InputMode, LayoutDir, NodeId, PickMode, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind,
+    StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -1190,9 +1191,12 @@ pub fn parse_a11y_role(value: &str) -> Option<A11yRole> {
     match value.trim() {
         "table" => Some(A11yRole::Table),
         "grid" | "data-grid" => Some(A11yRole::Grid),
+        "tree-grid" | "treegrid" => Some(A11yRole::TreeGrid),
+        "header" => Some(A11yRole::Header),
         "row" => Some(A11yRole::Row),
         "cell" => Some(A11yRole::Cell),
         "column-header" => Some(A11yRole::ColumnHeader),
+        "row-header" | "rowheader" => Some(A11yRole::RowHeader),
         "tree" => Some(A11yRole::Tree),
         "tree-item" => Some(A11yRole::TreeItem),
         "menu" => Some(A11yRole::Menu),
@@ -1258,7 +1262,7 @@ pub fn parse_a11y_checked(value: &str) -> Option<A11yChecked> {
     }
 }
 
-/// Parse `a11y-actions` (comma-separated `click,focus,set-value,increment,decrement`).
+/// Parse `a11y-actions` (comma-separated action keywords).
 #[must_use]
 pub fn parse_a11y_actions(value: &str) -> A11yActions {
     let mut actions = A11yActions::default();
@@ -1269,10 +1273,52 @@ pub fn parse_a11y_actions(value: &str) -> A11yActions {
             "set-value" => actions.set_value = true,
             "increment" => actions.increment = true,
             "decrement" => actions.decrement = true,
+            "expand" => actions.expand = true,
+            "collapse" => actions.collapse = true,
+            "select" => actions.select = true,
+            "add-to-selection" => actions.add_to_selection = true,
+            "remove-from-selection" => actions.remove_from_selection = true,
             _ => {}
         }
     }
     actions
+}
+
+/// Parse `a11y-announce` (`<seq>|<politeness>|<kind>|<activity_id>|<display_text>`).
+///
+/// The `display_text` field is everything after the fourth `|` so embedded pipes
+/// in localized messages are preserved intact. Empty `display_text` or malformed
+/// metadata returns `None`.
+#[must_use]
+pub fn parse_a11y_announce(node: NodeId, value: &str) -> Option<A11yAnnouncement> {
+    let mut parts = value.splitn(5, '|');
+    let seq = parts.next()?.trim().parse::<u64>().ok()?;
+    let politeness = match parts.next()?.trim() {
+        "polite" => AnnouncementPoliteness::Polite,
+        "assertive" => AnnouncementPoliteness::Assertive,
+        _ => return None,
+    };
+    let kind = match parts.next()?.trim() {
+        "action-completed" => AnnouncementKind::ActionCompleted,
+        "action-aborted" => AnnouncementKind::ActionAborted,
+        "item-added" => AnnouncementKind::ItemAdded,
+        "item-removed" => AnnouncementKind::ItemRemoved,
+        "other" => AnnouncementKind::Other,
+        _ => return None,
+    };
+    let activity_id = parts.next()?.trim().to_owned();
+    let text = parts.next()?;
+    if text.is_empty() {
+        return None;
+    }
+    Some(A11yAnnouncement {
+        node,
+        seq,
+        politeness,
+        kind,
+        activity_id,
+        text: text.to_owned(),
+    })
 }
 
 /// Apply an `a11y-*` attribute to `A11yProps`. Returns `true` if `key` was an `a11y-*` attr.
@@ -1302,8 +1348,12 @@ pub fn apply_a11y_attr(a11y: &mut A11yProps, key: &str, value: &str) -> bool {
         "a11y-col-index" => a11y.col_index = parse_usize(value),
         "a11y-row-count" => a11y.row_count = parse_usize(value),
         "a11y-col-count" => a11y.col_count = parse_usize(value),
+        "a11y-row-span" => a11y.row_span = parse_usize(value).filter(|&n| n > 0),
+        "a11y-col-span" => a11y.col_span = parse_usize(value).filter(|&n| n > 0),
         "a11y-level" => a11y.level = parse_usize(value).filter(|&l| l > 0),
         "a11y-modal" => a11y.modal = parse_bool(value).unwrap_or(false),
+        "a11y-multiselectable" => a11y.multiselectable = parse_bool(value).unwrap_or(false),
+        "a11y-stable-key" => a11y.stable_key = opt_str(value),
         "a11y-sort" => a11y.sort = parse_a11y_sort(value),
         "a11y-hidden" => a11y.hidden = parse_bool(value).unwrap_or(false),
         "a11y-role-description" => a11y.role_description = opt_str(value),

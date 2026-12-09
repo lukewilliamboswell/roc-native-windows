@@ -4,10 +4,18 @@ use accesskit::{
     Action, ActionData, ActionRequest, Live, Role, SortDirection, TextSelection, Toggled, TreeId,
 };
 use host_a11y::{
-    A11yTree, ParleyAccessBridge, SceneAction, WINDOW_NODE_ID, a11y_to_mark_id, a11y_to_scene_id,
-    mark_node_id, scene_to_a11y_id,
+    A11yTree, CUSTOM_ACTION_ADD_TO_SELECTION, CUSTOM_ACTION_REALIZE_ROW,
+    CUSTOM_ACTION_REMOVE_FROM_SELECTION, CUSTOM_ACTION_SCROLL_BY_AMOUNT,
+    CUSTOM_ACTION_SCROLL_TO_PERCENT, CUSTOM_ACTION_SELECT, OverlayTargetKey, ParleyAccessBridge,
+    SceneAction, ScrollAmount, VirtualCollectionSnapshot, VirtualRowEntry, WINDOW_NODE_ID,
+    a11y_to_mark_id, a11y_to_scene_id, encode_custom_action_request, encode_realize_row_request,
+    encode_scroll_by_amount_request, encode_scroll_to_percent_request, mark_node_id,
+    scene_to_a11y_id, stable_key_hash,
 };
-use host_scene::{ColorBrush, Key, Modifiers, NodeId, NodeKind, Scene, SceneEvent};
+use host_scene::{
+    AnnouncementKind, AnnouncementPoliteness, ColorBrush, DefaultWordBreaker, Key, Modifiers,
+    NodeId, NodeKind, Scene, SceneEvent, WordBreaker,
+};
 use parley::{FontContext, LayoutContext, PlainEditor};
 use proptest::prelude::*;
 
@@ -688,6 +696,7 @@ proptest! {
             &mut font_cx,
             &mut layout_cx,
             (4.0, 4.0),
+            &DefaultWordBreaker,
             |idx| accesskit::NodeId(1000 + u64::from(idx)),
         );
 
@@ -1437,4 +1446,543 @@ fn flat_tree_items_nest_under_ancestor_by_a11y_level() {
         "level-2 TreeItem must be nested under its preceding level-1 TreeItem"
     );
     assert!(ak_node(&tree, group_md).children().is_empty());
+}
+
+#[test]
+fn new_roles_multiselectable_spans_and_status_text_label_propagation() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "600"), ("layout-h", "400")]);
+
+    let tree_grid = add_node(
+        &mut scene,
+        10,
+        &[
+            ("a11y-role", "tree-grid"),
+            ("a11y-name", "Inventory"),
+            ("a11y-multiselectable", "true"),
+            ("a11y-row-count", "10"),
+            ("a11y-col-count", "3"),
+        ],
+    );
+    let header_bar = add_node(&mut scene, 11, &[("a11y-role", "header")]);
+    let row_hdr = add_node(
+        &mut scene,
+        12,
+        &[
+            ("a11y-role", "row-header"),
+            ("a11y-name", "Group A"),
+            ("a11y-row-span", "2"),
+            ("a11y-col-span", "3"),
+        ],
+    );
+
+    // Live-region Status text without explicit `a11y-name` propagates text_content to label.
+    let http_status = NodeId(20);
+    scene.create_node(http_status, NodeKind::Text);
+    scene.set_text(http_status, "HTTP 200 OK");
+    scene.set_attr(http_status, "a11y-role", "status");
+    scene.set_attr(http_status, "a11y-live", "polite");
+
+    // Plain Text (Role::Label) without explicit `a11y-name` also propagates text_content to label.
+    let plain_label = NodeId(21);
+    scene.create_node(plain_label, NodeKind::Text);
+    scene.set_text(plain_label, "Count: 1");
+
+    // Explicit `a11y-name` takes precedence over text_content.
+    let named_status = NodeId(22);
+    scene.create_node(named_status, NodeKind::Text);
+    scene.set_text(named_status, "42%");
+    scene.set_attr(named_status, "a11y-role", "status");
+    scene.set_attr(named_status, "a11y-name", "Sync status");
+
+    scene.set_children(tree_grid, &[header_bar, row_hdr]);
+    scene.set_children(root, &[tree_grid, http_status, plain_label, named_status]);
+    scene.set_root(Some(root));
+    scene.layout(600.0, 400.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Phase1");
+
+    let ak_tg = ak_node(&tree, tree_grid);
+    assert_eq!(ak_tg.role(), Role::TreeGrid);
+    assert!(ak_tg.is_multiselectable());
+
+    assert_eq!(ak_node(&tree, header_bar).role(), Role::Header);
+
+    let ak_rh = ak_node(&tree, row_hdr);
+    assert_eq!(ak_rh.role(), Role::RowHeader);
+    assert_eq!(ak_rh.row_span(), Some(2));
+    assert_eq!(ak_rh.column_span(), Some(3));
+
+    let ak_http = ak_node(&tree, http_status);
+    assert_eq!(ak_http.role(), Role::Status);
+    assert_eq!(ak_http.label(), Some("HTTP 200 OK"));
+    assert_eq!(ak_http.value(), Some("HTTP 200 OK"));
+
+    let ak_plain = ak_node(&tree, plain_label);
+    assert_eq!(ak_plain.role(), Role::Label);
+    assert_eq!(ak_plain.label(), Some("Count: 1"));
+
+    let ak_named = ak_node(&tree, named_status);
+    assert_eq!(ak_named.label(), Some("Sync status"));
+    assert_eq!(ak_named.value(), Some("42%"));
+}
+
+#[test]
+fn ancestor_scoped_labelled_by_prevents_cross_section_collision() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "600"), ("layout-h", "400")]);
+
+    let global_hint = NodeId(2);
+    scene.create_node(global_hint, NodeKind::Text);
+    scene.set_text(global_hint, "Global guidance");
+    scene.set_attr(global_hint, "a11y-id", "shared-hint");
+
+    let section_a = add_node(&mut scene, 10, &[]);
+    let label_a = NodeId(11);
+    scene.create_node(label_a, NodeKind::Text);
+    scene.set_text(label_a, "Work Notes");
+    scene.set_attr(label_a, "a11y-id", "notes-label");
+    let wrapper_a = add_node(&mut scene, 12, &[]);
+    let input_a = NodeId(13);
+    scene.create_node(input_a, NodeKind::TextEdit);
+    scene.set_attr(input_a, "a11y-labelled-by", "notes-label");
+    scene.set_attr(input_a, "a11y-described-by", "shared-hint");
+    scene.set_children(wrapper_a, &[input_a]);
+    scene.set_children(section_a, &[label_a, wrapper_a]);
+
+    let section_b = add_node(&mut scene, 20, &[]);
+    let label_b = NodeId(21);
+    scene.create_node(label_b, NodeKind::Text);
+    scene.set_text(label_b, "Personal Notes");
+    scene.set_attr(label_b, "a11y-id", "notes-label");
+    let input_b = NodeId(22);
+    scene.create_node(input_b, NodeKind::TextEdit);
+    scene.set_attr(input_b, "a11y-labelled-by", "notes-label");
+    scene.set_children(section_b, &[label_b, input_b]);
+
+    scene.set_children(root, &[global_hint, section_a, section_b]);
+    scene.set_root(Some(root));
+    scene.layout(600.0, 400.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "ScopedLabels");
+
+    assert_eq!(
+        ak_node(&tree, input_a).labelled_by(),
+        &[scene_to_a11y_id(label_a)],
+        "input_a must resolve to its nearest ancestor-scoped label_a"
+    );
+    assert_eq!(
+        ak_node(&tree, input_b).labelled_by(),
+        &[scene_to_a11y_id(label_b)],
+        "input_b must resolve to its nearest ancestor-scoped label_b"
+    );
+    assert_eq!(
+        ak_node(&tree, input_a).described_by(),
+        &[scene_to_a11y_id(global_hint)],
+        "unique window-global id must resolve via fallback"
+    );
+}
+
+#[test]
+fn diff_with_sidecar_populates_announcements_stable_ids_and_scroll_metrics() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "400"), ("layout-h", "200")]);
+
+    let scroll = NodeId(2);
+    scene.create_node(scroll, NodeKind::Scroll);
+    scene.set_attr(scroll, "scroll-axis", "y");
+    scene.set_attr(scroll, "layout-w", "200");
+    scene.set_attr(scroll, "layout-h", "100");
+
+    let tall_row = add_node(
+        &mut scene,
+        3,
+        &[
+            ("layout-w", "200"),
+            ("layout-h", "400"),
+            ("a11y-role", "row"),
+            ("a11y-stable-key", "row:paper"),
+        ],
+    );
+    scene.set_children(scroll, &[tall_row]);
+    scene.set_children(root, &[scroll]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 200.0, 1.0);
+    scene.scroll_to(scroll, 0.0, 150.0);
+
+    scene.set_attr(
+        tall_row,
+        "a11y-announce",
+        "1|assertive|action-aborted|roc.validation|Enter a whole number.",
+    );
+
+    let mut tree = A11yTree::new();
+    let (_, sidecar) =
+        tree.build_initial_update_with_sidecar(&mut scene, "Sidecar", &DefaultWordBreaker);
+
+    assert_eq!(sidecar.announcements.len(), 1);
+    assert_eq!(
+        sidecar.announcements[0].politeness,
+        AnnouncementPoliteness::Assertive
+    );
+    assert_eq!(
+        sidecar.announcements[0].kind,
+        AnnouncementKind::ActionAborted
+    );
+    assert_eq!(sidecar.announcements[0].text, "Enter a whole number.");
+
+    assert_eq!(
+        sidecar.stable_ids.get(&scene_to_a11y_id(tall_row)),
+        Some(&stable_key_hash("row:paper"))
+    );
+
+    let metrics = sidecar
+        .scroll_metrics
+        .get(&scene_to_a11y_id(scroll))
+        .expect("scroll metrics populated");
+    assert!(!metrics.horizontally_scrollable());
+    assert!(metrics.vertically_scrollable());
+    assert_eq!(metrics.view_h, 100.0);
+    assert_eq!(metrics.content_h, 400.0);
+    assert!((metrics.vertical_view_size() - 25.0).abs() < 0.01);
+    assert!((metrics.vertical_scroll_percent().unwrap() - 50.0).abs() < 0.01);
+    assert_eq!(metrics.horizontal_scroll_percent(), None);
+
+    // Unchanged frame with no new announcement -> None.
+    assert!(
+        tree.diff_with_sidecar(&mut scene, "Sidecar", &DefaultWordBreaker)
+            .is_none()
+    );
+
+    // Same text with bumped seq emits a sidecar even with zero node diffs.
+    scene.set_attr(
+        tall_row,
+        "a11y-announce",
+        "2|assertive|action-aborted|roc.validation|Enter a whole number.",
+    );
+    let (update, sidecar2) = tree
+        .diff_with_sidecar(&mut scene, "Sidecar", &DefaultWordBreaker)
+        .expect("announcement-only diff must emit");
+    assert!(update.nodes.is_empty());
+    assert_eq!(sidecar2.announcements.len(), 1);
+    assert_eq!(sidecar2.announcements[0].seq, 2);
+
+    // Verify VirtualCollectionSnapshot & OverlayTargetKey pure sidecar structs.
+    let snap = VirtualCollectionSnapshot {
+        generation: 1,
+        total_rows: 100_000,
+        column_count: 4,
+        rows: vec![VirtualRowEntry {
+            row_index: 75_000,
+            stable_slot: 42,
+            key: "row-75000".to_owned(),
+            name: "Row 75000".to_owned(),
+            cell_values: vec!["Row 75000".to_owned(), "Active".to_owned()],
+            selected: false,
+        }],
+    };
+    assert_eq!(snap.total_rows, 100_000);
+    let overlay_key = OverlayTargetKey {
+        surface_id: 0x1234,
+        root_node: WINDOW_NODE_ID,
+    };
+    assert_eq!(overlay_key.root_node, WINDOW_NODE_ID);
+}
+
+#[test]
+fn custom_actions_one_through_six_translate_and_apply() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "400"), ("layout-h", "200")]);
+
+    let cell = add_node(
+        &mut scene,
+        10,
+        &[
+            ("a11y-role", "cell"),
+            ("a11y-name", "Paper"),
+            (
+                "a11y-actions",
+                "expand,collapse,select,add-to-selection,remove-from-selection",
+            ),
+        ],
+    );
+    let grid = add_node(&mut scene, 11, &[("a11y-role", "grid")]);
+    let scroll = NodeId(12);
+    scene.create_node(scroll, NodeKind::Scroll);
+    scene.set_attr(scroll, "scroll-axis", "both");
+    scene.set_attr(scroll, "layout-w", "100");
+    scene.set_attr(scroll, "layout-h", "100");
+    let big_child = add_node(&mut scene, 13, &[("layout-w", "500"), ("layout-h", "500")]);
+    scene.set_children(scroll, &[big_child]);
+    scene.set_children(root, &[cell, grid, scroll]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 200.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "CustomActions");
+
+    // Verify exposed actions on `cell`.
+    let ak_cell = ak_node(&tree, cell);
+    assert!(ak_cell.supports_action(Action::Expand));
+    assert!(ak_cell.supports_action(Action::Collapse));
+    assert!(ak_cell.supports_action(Action::CustomAction));
+    let custom_ids: Vec<i32> = ak_cell.custom_actions().iter().map(|c| c.id).collect();
+    assert_eq!(
+        custom_ids,
+        vec![
+            CUSTOM_ACTION_SELECT,
+            CUSTOM_ACTION_ADD_TO_SELECTION,
+            CUSTOM_ACTION_REMOVE_FROM_SELECTION,
+        ]
+    );
+
+    // 1..=3 Selection actions.
+    let req1 = encode_custom_action_request(scene_to_a11y_id(cell), CUSTOM_ACTION_SELECT);
+    let req2 = encode_custom_action_request(scene_to_a11y_id(cell), CUSTOM_ACTION_ADD_TO_SELECTION);
+    let req3 =
+        encode_custom_action_request(scene_to_a11y_id(cell), CUSTOM_ACTION_REMOVE_FROM_SELECTION);
+    let act1 = tree.translate_action(&req1).unwrap();
+    let act2 = tree.translate_action(&req2).unwrap();
+    let act3 = tree.translate_action(&req3).unwrap();
+    assert_eq!(act1, SceneAction::Select { node: cell });
+    assert_eq!(act2, SceneAction::AddToSelection { node: cell });
+    assert_eq!(act3, SceneAction::RemoveFromSelection { node: cell });
+
+    // 4 RealizeRow action.
+    let req4 = encode_realize_row_request(scene_to_a11y_id(grid), 75_000);
+    let act4 = tree.translate_action(&req4).unwrap();
+    assert_eq!(
+        act4,
+        SceneAction::RealizeRow {
+            node: grid,
+            row_index: 75_000,
+        }
+    );
+    // Bare CustomAction(4) also translates cleanly.
+    let bare4 = encode_custom_action_request(scene_to_a11y_id(grid), CUSTOM_ACTION_REALIZE_ROW);
+    assert_eq!(
+        tree.translate_action(&bare4),
+        Some(SceneAction::RealizeRow {
+            node: grid,
+            row_index: 0,
+        })
+    );
+
+    // 5 ScrollToPercent action.
+    let req5 = encode_scroll_to_percent_request(scene_to_a11y_id(scroll), Some(25.0), Some(50.0));
+    let act5 = tree.translate_action(&req5).unwrap();
+    assert_eq!(
+        act5,
+        SceneAction::ScrollToPercent {
+            node: scroll,
+            horizontal: Some(25.0),
+            vertical: Some(50.0),
+        }
+    );
+    let bare5 =
+        encode_custom_action_request(scene_to_a11y_id(scroll), CUSTOM_ACTION_SCROLL_TO_PERCENT);
+    assert_eq!(
+        tree.translate_action(&bare5),
+        Some(SceneAction::ScrollToPercent {
+            node: scroll,
+            horizontal: None,
+            vertical: None,
+        })
+    );
+
+    // 6 ScrollByAmount action.
+    let req6 = encode_scroll_by_amount_request(
+        scene_to_a11y_id(scroll),
+        ScrollAmount::SmallIncrement,
+        ScrollAmount::LargeIncrement,
+    );
+    let act6 = tree.translate_action(&req6).unwrap();
+    assert_eq!(
+        act6,
+        SceneAction::ScrollByAmount {
+            node: scroll,
+            horizontal: ScrollAmount::SmallIncrement,
+            vertical: ScrollAmount::LargeIncrement,
+        }
+    );
+    let bare6 =
+        encode_custom_action_request(scene_to_a11y_id(scroll), CUSTOM_ACTION_SCROLL_BY_AMOUNT);
+    assert_eq!(
+        tree.translate_action(&bare6),
+        Some(SceneAction::ScrollByAmount {
+            node: scroll,
+            horizontal: ScrollAmount::NoAmount,
+            vertical: ScrollAmount::NoAmount,
+        })
+    );
+
+    // Unknown custom action ID returns None.
+    let bad = encode_custom_action_request(scene_to_a11y_id(cell), 99);
+    assert_eq!(tree.translate_action(&bad), None);
+
+    // Apply all 6 actions and verify wire payloads + direct scroll mutation.
+    for action in [&act1, &act2, &act3, &act4, &act5, &act6] {
+        tree.apply_action(&mut scene, action);
+    }
+
+    let scroll_node = scene.node(scroll).unwrap();
+    assert!(
+        scroll_node.scroll_x > 100.0 && scroll_node.scroll_y > 200.0,
+        "ScrollToPercent + ScrollByAmount must advance scroll offsets: ({}, {})",
+        scroll_node.scroll_x,
+        scroll_node.scroll_y
+    );
+
+    let payloads: Vec<(NodeId, String)> = scene
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            SceneEvent::A11yAction { node, payload } => Some((node, payload)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        payloads,
+        vec![
+            (cell, "select".to_owned()),
+            (cell, "add-to-selection".to_owned()),
+            (cell, "remove-from-selection".to_owned()),
+            (grid, "realize-row:75000".to_owned()),
+            (scroll, "scroll-to-percent:25,50".to_owned()),
+            (
+                scroll,
+                "scroll-by-amount:small-increment,large-increment".to_owned()
+            ),
+        ]
+    );
+}
+
+struct FixedTwoByteWordBreaker;
+
+impl WordBreaker for FixedTwoByteWordBreaker {
+    fn prev_word_boundary(&self, _text: &str, byte_index: usize) -> usize {
+        byte_index.saturating_sub(2)
+    }
+
+    fn next_word_boundary(&self, text: &str, byte_index: usize) -> usize {
+        (byte_index + 2).min(text.len())
+    }
+}
+
+#[test]
+fn word_breaker_blink_independent_selection_and_multiline_newlines() {
+    // 1. Custom WordBreaker drives `word_starts` on generated TextRuns.
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "320"), ("layout-h", "240")]);
+
+    let empty_edit = NodeId(2);
+    scene.create_node(empty_edit, NodeKind::TextEdit);
+    scene.set_attr(empty_edit, "layout-w", "280");
+    scene.set_attr(empty_edit, "layout-h", "32");
+
+    let multi_edit = NodeId(3);
+    scene.create_node(multi_edit, NodeKind::TextEdit);
+    scene.set_attr(multi_edit, "layout-w", "280");
+    scene.set_attr(multi_edit, "layout-h", "120");
+    scene.set_attr(multi_edit, "multiline", "true");
+    scene.set_attr(multi_edit, "edit-read-only", "true");
+    scene.set_attr(multi_edit, "value", "abcdef\nline two\n\nlast\n");
+
+    scene.set_children(root, &[empty_edit, multi_edit]);
+    scene.set_root(Some(root));
+    scene.layout(320.0, 240.0, 1.0);
+
+    // Focus empty edit — collapsed caret at byte 0 is always emitted.
+    assert!(scene.set_focus(Some(empty_edit)));
+
+    // Also verify selection emission when `PlainEditor::is_cursor_visible()` is false
+    // (e.g. during IME composition with hidden cursor).
+    let hidden_cursor_edit = NodeId(4);
+    scene.create_node(hidden_cursor_edit, NodeKind::TextEdit);
+    scene.set_attr(hidden_cursor_edit, "layout-w", "280");
+    scene.set_attr(hidden_cursor_edit, "layout-h", "32");
+    scene.set_attr(hidden_cursor_edit, "value", "hello");
+    scene.set_children(root, &[empty_edit, multi_edit, hidden_cursor_edit]);
+    scene.layout(320.0, 240.0, 1.0);
+    {
+        let mut edit = scene
+            .node_mut(hidden_cursor_edit)
+            .unwrap()
+            .text_edit
+            .take()
+            .unwrap();
+        let (font_cx, layout_cx) = scene.text_contexts_mut();
+        edit.ime_preedit("x", None, font_cx, layout_cx);
+        assert!(
+            !edit.editor().is_cursor_visible(),
+            "IME preedit with cursor=None hides visual cursor"
+        );
+        let mut bridge = ParleyAccessBridge::default();
+        let mut node = accesskit::Node::new(Role::TextInput);
+        let mut runs = Vec::new();
+        bridge.build_text_runs(
+            &mut runs,
+            &mut node,
+            edit.editor_mut(),
+            font_cx,
+            layout_cx,
+            (0.0, 0.0),
+            &FixedTwoByteWordBreaker,
+            |idx| accesskit::NodeId(5000 + u64::from(idx)),
+        );
+        assert!(
+            node.text_selection().is_some(),
+            "TextSelection must be emitted even when editor.is_cursor_visible() is false"
+        );
+        scene.node_mut(hidden_cursor_edit).unwrap().text_edit = Some(edit);
+    }
+
+    // Select "line" (bytes 7..11) on unfocused read-only multiline editor.
+    let mut multi_state = scene
+        .node_mut(multi_edit)
+        .unwrap()
+        .text_edit
+        .take()
+        .unwrap();
+    {
+        let (font_cx, layout_cx) = scene.text_contexts_mut();
+        multi_state.select_byte_range(7, 11, font_cx, layout_cx);
+    }
+    scene.node_mut(multi_edit).unwrap().text_edit = Some(multi_state);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update_with_sidecar(&mut scene, "Text", &FixedTwoByteWordBreaker);
+
+    // Focused empty edit emits collapsed caret at (run0, 0).
+    let ak_empty = ak_node(&tree, empty_edit);
+    let empty_sel = ak_empty
+        .text_selection()
+        .expect("focused empty edit must emit collapsed caret at byte 0");
+    assert_eq!(empty_sel.anchor.character_index, 0);
+    assert_eq!(empty_sel.focus.character_index, 0);
+    assert_eq!(empty_sel.anchor.node, ak_empty.children()[0]);
+
+    // Unfocused read-only multiline edit with selection emits exact TextSelection.
+    let ak_multi = ak_node(&tree, multi_edit);
+    let multi_sel = ak_multi
+        .text_selection()
+        .expect("unfocused read-only edit with selection must emit TextSelection");
+    let bridge = tree.text_bridge(multi_edit).unwrap();
+    assert_eq!(bridge.text_selection_to_bytes(multi_sel), Some((7, 11)));
+
+    // Concatenating all TextRun values round-trips exact multiline text with `\n`.
+    let mut joined = String::new();
+    for &cid in ak_multi.children() {
+        let run = tree.emitted_node(cid).unwrap();
+        joined.push_str(run.value().unwrap_or(""));
+    }
+    assert_eq!(joined, "abcdef\nline two\n\nlast\n");
+
+    // First run (`"abcdef\n"`) must have `word_starts` computed via FixedTwoByteWordBreaker (`[0, 2, 4]`)
+    // and must NOT link `next_on_line` across the hard `\n` into line 2.
+    let first_run = tree.emitted_node(ak_multi.children()[0]).unwrap();
+    assert_eq!(first_run.word_starts(), &[0, 2, 4]);
+    assert_eq!(first_run.next_on_line(), None);
 }

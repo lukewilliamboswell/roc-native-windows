@@ -17,8 +17,8 @@ use vello_cpu::{PixelMetadata, Pixmap};
 
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, StateInherit, TextEditProps,
-    TextProps, apply_a11y_attr, parse_align, parse_align_self, parse_bool, parse_color,
-    parse_dimension, parse_edges, parse_elevation_border, parse_f32, parse_fill_rule,
+    TextProps, apply_a11y_attr, parse_a11y_announce, parse_align, parse_align_self, parse_bool,
+    parse_color, parse_dimension, parse_edges, parse_elevation_border, parse_f32, parse_fill_rule,
     parse_gradient, parse_grid_columns, parse_image_fit, parse_inset, parse_justify,
     parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars, parse_signed_edges,
     parse_state_inherit, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
@@ -32,10 +32,10 @@ use crate::canvas::{
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
-    A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, FillRule,
-    GridColumns, ImageFit, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind,
-    PickMode, PointerButton, PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign, TextWrap,
-    Transform2D,
+    A11yAnnouncement, A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths,
+    FillRule, GridColumns, ImageFit, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId,
+    NodeKind, PickMode, PointerButton, PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign,
+    TextWrap, Transform2D,
 };
 use crate::viewport::{
     GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, Motion, ViewportChange, ViewportFrame,
@@ -640,6 +640,12 @@ pub struct Scene {
     mark_focus: Option<FocusedMark>,
     /// Candidate marks tested by `pick_mark` since the last drain (`Op::Pick`).
     pick_candidates: u64,
+    /// Queued imperative accessibility announcements (`a11y-announce`) waiting
+    /// to be drained by `A11yTree::diff_with_sidecar`.
+    pending_announcements: Vec<A11yAnnouncement>,
+    /// Already-enqueued `(node, seq)` pairs so unchanged frame re-syncs never
+    /// double-announce.
+    seen_announcement_seqs: HashSet<(NodeId, u64)>,
 }
 
 /// A keyboard- or UIA-focused mark, with its place in navigation order so
@@ -733,6 +739,8 @@ impl Scene {
             viewport_commits: Vec::new(),
             mark_focus: None,
             pick_candidates: 0,
+            pending_announcements: Vec::new(),
+            seen_announcement_seqs: HashSet::new(),
         }
     }
 
@@ -1004,6 +1012,10 @@ impl Scene {
         if self.pending_move.as_ref().is_some_and(|m| m.node == id) {
             self.pending_move = None;
         }
+        // Release dedup state for recycled node IDs while preserving any
+        // already-queued announcements (e.g. a transient toast unmounting in
+        // the same frame must still be announced).
+        self.seen_announcement_seqs.retain(|&(nid, _)| nid != id);
         self.sync_interactive_states(None, None, None);
         self.validate_marks();
         self.layout_dirty = true;
@@ -1246,6 +1258,15 @@ impl Scene {
     /// Handles all layout, paint, text, shape, scroll, text-edit, input,
     /// transition, and `a11y-*` attributes from the shared wire contract.
     pub fn set_attr(&mut self, id: NodeId, key: &str, value: &str) {
+        if key == "a11y-announce" {
+            if self.nodes.contains_key(&id)
+                && let Some(ann) = parse_a11y_announce(id, value)
+                && self.seen_announcement_seqs.insert((id, ann.seq))
+            {
+                self.pending_announcements.push(ann);
+            }
+            return;
+        }
         let now_ms = self.now_ms;
         // A transform moves the whole subtree, so damage covers all of it.
         let old_subtree_bounds = matches!(key, "transform" | "scale" | "transition")
@@ -4730,6 +4751,12 @@ impl Scene {
     pub fn drain_events(&mut self) -> Vec<SceneEvent> {
         self.flush_pending_move();
         std::mem::take(&mut self.events)
+    }
+
+    /// Drain all queued imperative accessibility announcements (`a11y-announce`)
+    /// in FIFO order.
+    pub fn drain_announcements(&mut self) -> Vec<A11yAnnouncement> {
+        std::mem::take(&mut self.pending_announcements)
     }
 
     // -------------------------------------------------------------------------

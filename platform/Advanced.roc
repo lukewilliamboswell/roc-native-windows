@@ -565,7 +565,8 @@ Advanced := [].{
 	## Tri-state checked value (`Unchecked`, `Checked`, `Mixed`).
 	CheckedState : Primitive.CheckedState
 
-	## Supported UI Automation actions (`Click`, `Focus`, `SetValue`, `Increment`, `Decrement`).
+	## Supported UI Automation actions (`Click`, `Focus`, `SetValue`, `Increment`,
+	## `Decrement`, `Expand`, `Collapse`, `Select`, `AddToSelection`, `RemoveFromSelection`).
 	A11yActionKind : Primitive.A11yActionKind
 
 	## Accessibility properties for primitive elements.

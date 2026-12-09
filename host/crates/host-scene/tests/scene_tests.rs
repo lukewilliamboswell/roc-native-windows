@@ -1638,3 +1638,172 @@ fn image_fit_modes_radius_opacity_and_clear_render_correctly() {
     assert_eq!(px(&cleared.pixels, 60, 30, 30), [0, 0, 0, 0]);
     assert!(cleared.pixels.iter().all(|&b| b == 0));
 }
+
+#[test]
+fn a11y_roles_props_spans_and_extended_actions_parse() {
+    use host_scene::A11yRole;
+
+    let mut scene = Scene::new();
+    let header = NodeId(10);
+    let tree_grid = NodeId(11);
+    let row_header = NodeId(12);
+    for id in [header, tree_grid, row_header] {
+        scene.create_node(id, NodeKind::Box);
+    }
+
+    scene.set_attr(header, "a11y-role", "header");
+    scene.set_attr(tree_grid, "a11y-role", "tree-grid");
+    scene.set_attr(tree_grid, "a11y-multiselectable", "true");
+    scene.set_attr(tree_grid, "a11y-stable-key", "grid:stock");
+    scene.set_attr(row_header, "a11y-role", "row-header");
+    scene.set_attr(row_header, "a11y-row-span", "2");
+    scene.set_attr(row_header, "a11y-col-span", "3");
+    scene.set_attr(
+        row_header,
+        "a11y-actions",
+        "expand,collapse,select,add-to-selection,remove-from-selection",
+    );
+
+    assert_eq!(
+        scene.node(header).unwrap().a11y.role,
+        Some(A11yRole::Header)
+    );
+    let tg = &scene.node(tree_grid).unwrap().a11y;
+    assert_eq!(tg.role, Some(A11yRole::TreeGrid));
+    assert!(tg.multiselectable);
+    assert_eq!(tg.stable_key.as_deref(), Some("grid:stock"));
+
+    let rh = &scene.node(row_header).unwrap().a11y;
+    assert_eq!(rh.role, Some(A11yRole::RowHeader));
+    assert_eq!(rh.row_span, Some(2));
+    assert_eq!(rh.col_span, Some(3));
+    assert!(!rh.actions.is_empty());
+    assert!(rh.actions.expand);
+    assert!(rh.actions.collapse);
+    assert!(rh.actions.select);
+    assert!(rh.actions.add_to_selection);
+    assert!(rh.actions.remove_from_selection);
+
+    // Zero spans are rejected.
+    scene.set_attr(row_header, "a11y-row-span", "0");
+    scene.set_attr(row_header, "a11y-col-span", "0");
+    let rh = &scene.node(row_header).unwrap().a11y;
+    assert_eq!(rh.row_span, None);
+    assert_eq!(rh.col_span, None);
+}
+
+#[test]
+fn a11y_announce_parsing_dedup_and_unmount_retention() {
+    use host_scene::{A11yAnnouncement, AnnouncementKind, AnnouncementPoliteness};
+
+    let mut scene = Scene::new();
+    let toast = NodeId(20);
+    let field = NodeId(21);
+    scene.create_node(toast, NodeKind::Box);
+    scene.create_node(field, NodeKind::Box);
+
+    // Malformed / empty announcements are ignored.
+    scene.set_attr(toast, "a11y-announce", "");
+    scene.set_attr(toast, "a11y-announce", "bad|polite|other|id|msg");
+    scene.set_attr(toast, "a11y-announce", "1|loud|other|id|msg");
+    scene.set_attr(toast, "a11y-announce", "1|polite|bogus|id|msg");
+    scene.set_attr(toast, "a11y-announce", "1|polite|other|id|");
+    assert!(scene.drain_announcements().is_empty());
+
+    // Valid announcement preserves embedded pipes in display text.
+    scene.set_attr(
+        toast,
+        "a11y-announce",
+        "1|polite|action-completed|roc.toast.save|Saved | 3 items",
+    );
+    // Duplicate (node, seq) is ignored.
+    scene.set_attr(
+        toast,
+        "a11y-announce",
+        "1|polite|action-completed|roc.toast.save|Saved | 3 items",
+    );
+    // Same seq on a DIFFERENT node is NOT deduplicated.
+    scene.set_attr(
+        field,
+        "a11y-announce",
+        "1|assertive|action-aborted|roc.validation.date|Enter a valid date.",
+    );
+    // Incremented seq with identical text re-announces cleanly.
+    scene.set_attr(
+        field,
+        "a11y-announce",
+        "2|assertive|action-aborted|roc.validation.date|Enter a valid date.",
+    );
+    // Remaining AnnouncementKind variants parse cleanly.
+    scene.set_attr(toast, "a11y-announce", "2|polite|item-added|roc.list|Added");
+    scene.set_attr(
+        toast,
+        "a11y-announce",
+        "3|polite|item-removed|roc.list|Removed",
+    );
+    scene.set_attr(toast, "a11y-announce", "4|polite|other|roc.misc|Done");
+
+    // Removing `toast` before draining preserves its already-queued announcements.
+    scene.remove_node(toast);
+
+    let drained = scene.drain_announcements();
+    assert_eq!(drained.len(), 6);
+    assert_eq!(
+        drained[0],
+        A11yAnnouncement {
+            node: toast,
+            seq: 1,
+            politeness: AnnouncementPoliteness::Polite,
+            kind: AnnouncementKind::ActionCompleted,
+            activity_id: "roc.toast.save".to_owned(),
+            text: "Saved | 3 items".to_owned(),
+        }
+    );
+    assert_eq!(drained[1].node, field);
+    assert_eq!(drained[1].seq, 1);
+    assert_eq!(drained[1].politeness, AnnouncementPoliteness::Assertive);
+    assert_eq!(drained[1].kind, AnnouncementKind::ActionAborted);
+    assert_eq!(drained[2].node, field);
+    assert_eq!(drained[2].seq, 2);
+    assert_eq!(drained[2].text, "Enter a valid date.");
+    assert_eq!(drained[3].kind, AnnouncementKind::ItemAdded);
+    assert_eq!(drained[4].kind, AnnouncementKind::ItemRemoved);
+    assert_eq!(drained[5].kind, AnnouncementKind::Other);
+    assert!(scene.drain_announcements().is_empty());
+
+    // Recreating `toast` with the same NodeId resets dedup state so seq 1 fires again.
+    scene.create_node(toast, NodeKind::Box);
+    scene.set_attr(
+        toast,
+        "a11y-announce",
+        "1|polite|action-completed|roc.toast.save|Saved again",
+    );
+    assert_eq!(scene.drain_announcements().len(), 1);
+}
+
+#[test]
+fn text_edit_selection_endpoints_handle_plain_and_password_modes() {
+    let mut scene = Scene::new();
+    let plain = NodeId(30);
+    let pwd = NodeId(31);
+    scene.create_node(plain, NodeKind::TextEdit);
+    scene.set_attr(plain, "value", "hello world");
+    scene.create_node(pwd, NodeKind::TextEdit);
+    scene.set_attr(pwd, "input-mode", "password");
+    scene.set_attr(pwd, "value", "abc");
+
+    let mut plain_edit = scene.node_mut(plain).unwrap().text_edit.take().unwrap();
+    {
+        let (font_cx, layout_cx) = scene.text_contexts_mut();
+        plain_edit.select_byte_range(6, 11, font_cx, layout_cx);
+    }
+    assert_eq!(plain_edit.selection_endpoints(), (6, 11));
+
+    let mut pwd_edit = scene.node_mut(pwd).unwrap().text_edit.take().unwrap();
+    let bullet_len = host_scene::DEFAULT_PASSWORD_MASK.len_utf8();
+    {
+        let (font_cx, layout_cx) = scene.text_contexts_mut();
+        pwd_edit.select_byte_range(bullet_len, 3 * bullet_len, font_cx, layout_cx);
+    }
+    assert_eq!(pwd_edit.selection_endpoints(), (bullet_len, 3 * bullet_len));
+}

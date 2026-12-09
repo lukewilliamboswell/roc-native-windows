@@ -3,15 +3,21 @@
 use std::collections::HashMap;
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Affine as AkAffine, Invalid, Live, Node, NodeId as AkNodeId,
-    Rect as AkRect, Role, SortDirection, Toggled, TreeId, TreeInfo, TreeUpdate,
+    Action, ActionData, ActionRequest, Affine as AkAffine, CustomAction, Invalid, Live, Node,
+    NodeId as AkNodeId, Rect as AkRect, Role, SortDirection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
 use host_scene::{
-    A11yChecked, A11yLive, A11yRole, A11ySort, InputMode, NodeId, NodeKind, Scene, SceneEvent,
-    SceneNode,
+    A11yChecked, A11yLive, A11yRole, A11ySort, DefaultWordBreaker, InputMode, NodeId, NodeKind,
+    Scene, SceneEvent, SceneNode, ScrollAxis, WordBreaker,
 };
 
 use crate::bridge::ParleyAccessBridge;
+use crate::sidecar::{
+    A11ySidecar, CUSTOM_ACTION_ADD_TO_SELECTION, CUSTOM_ACTION_REALIZE_ROW,
+    CUSTOM_ACTION_REMOVE_FROM_SELECTION, CUSTOM_ACTION_SCROLL_BY_AMOUNT,
+    CUSTOM_ACTION_SCROLL_TO_PERCENT, CUSTOM_ACTION_SELECT, ScrollA11yMetrics, ScrollAmount,
+    stable_key_hash,
+};
 
 /// Reserved `accesskit::NodeId` for the top-level window root.
 pub const WINDOW_NODE_ID: AkNodeId = AkNodeId(1);
@@ -118,6 +124,35 @@ pub enum SceneAction {
         layer: NodeId,
         mark_id: u32,
     },
+    /// Select a single item/cell (`ISelectionItemProvider::Select`).
+    Select {
+        node: NodeId,
+    },
+    /// Add an item/cell to the current selection (`ISelectionItemProvider::AddToSelection`).
+    AddToSelection {
+        node: NodeId,
+    },
+    /// Remove an item/cell from the current selection (`ISelectionItemProvider::RemoveFromSelection`).
+    RemoveFromSelection {
+        node: NodeId,
+    },
+    /// Realize an off-screen virtualized collection row (`IVirtualizedItemProvider::Realize`).
+    RealizeRow {
+        node: NodeId,
+        row_index: usize,
+    },
+    /// Scroll a container to normalized horizontal/vertical percentages (`0.0..=100.0`).
+    ScrollToPercent {
+        node: NodeId,
+        horizontal: Option<f64>,
+        vertical: Option<f64>,
+    },
+    /// Scroll a container by discrete UIA scroll amounts (`IScrollProvider::Scroll`).
+    ScrollByAmount {
+        node: NodeId,
+        horizontal: ScrollAmount,
+        vertical: ScrollAmount,
+    },
 }
 
 /// Pure retained accessibility tree mirroring a `host_scene::Scene`.
@@ -145,21 +180,54 @@ impl A11yTree {
     /// Build a full initial `TreeUpdate` (including `TreeInfo::new(WINDOW_NODE_ID)`),
     /// resetting any prior diff snapshot.
     pub fn build_initial_update(&mut self, scene: &mut Scene, window_title: &str) -> TreeUpdate {
+        self.build_initial_update_with_sidecar(scene, window_title, &DefaultWordBreaker)
+            .0
+    }
+
+    /// Build a full initial `(TreeUpdate, A11ySidecar)` using a caller-supplied
+    /// `WordBreaker`, resetting any prior diff snapshot.
+    pub fn build_initial_update_with_sidecar(
+        &mut self,
+        scene: &mut Scene,
+        window_title: &str,
+        breaker: &dyn WordBreaker,
+    ) -> (TreeUpdate, A11ySidecar) {
         self.initialized = false;
         self.prev_nodes.clear();
         self.prev_focus = None;
-        self.diff(scene, window_title)
+        self.diff_with_sidecar(scene, window_title, breaker)
             .expect("initial update always emits a TreeUpdate")
     }
 
     /// Compute a minimal `TreeUpdate` against the previously committed snapshot.
     ///
-    /// Returns `None` if already initialized and no nodes or focus changed.
+    /// Returns `None` if already initialized and no nodes, focus, or announcements changed.
     pub fn diff(&mut self, scene: &mut Scene, window_title: &str) -> Option<TreeUpdate> {
-        let mut current_nodes: HashMap<AkNodeId, Node> = HashMap::new();
-        let mut id_lookup: HashMap<String, AkNodeId> = HashMap::new();
+        self.diff_with_sidecar(scene, window_title, &DefaultWordBreaker)
+            .map(|(update, _)| update)
+    }
 
-        // Pass 1: collect `a11y-id` -> `accesskit::NodeId` map for live nodes.
+    /// Compute a minimal `(TreeUpdate, A11ySidecar)` against the previously
+    /// committed snapshot, using `breaker` for `Role::TextRun` word boundaries.
+    ///
+    /// Drains any pending imperative announcements from `scene` into
+    /// `A11ySidecar::announcements`. Even if no `accesskit::Node` properties
+    /// changed, returns `Some` when pending announcements exist so repeated
+    /// identical announcements are never dropped.
+    pub fn diff_with_sidecar(
+        &mut self,
+        scene: &mut Scene,
+        window_title: &str,
+        breaker: &dyn WordBreaker,
+    ) -> Option<(TreeUpdate, A11ySidecar)> {
+        let mut current_nodes: HashMap<AkNodeId, Node> = HashMap::new();
+        let mut id_lookup: HashMap<String, Vec<NodeId>> = HashMap::new();
+        let mut sidecar = A11ySidecar {
+            announcements: scene.drain_announcements(),
+            ..A11ySidecar::default()
+        };
+
+        // Pass 1: collect `a11y-id` -> live `NodeId` candidates (for ancestor-scoped resolution).
         if let Some(root_id) = scene.root() {
             collect_a11y_ids(scene, root_id, &mut id_lookup);
         }
@@ -191,7 +259,9 @@ impl A11yTree {
                 scene,
                 root_id,
                 &id_lookup,
+                breaker,
                 &mut current_nodes,
+                &mut sidecar,
                 &mut active_text_edits,
             );
         }
@@ -222,12 +292,15 @@ impl A11yTree {
             self.prev_nodes = current_nodes;
             self.prev_focus = Some(focus_ak);
             self.initialized = true;
-            return Some(TreeUpdate {
-                nodes,
-                tree: Some(TreeInfo::new(WINDOW_NODE_ID)),
-                tree_id: TreeId::ROOT,
-                focus: focus_ak,
-            });
+            return Some((
+                TreeUpdate {
+                    nodes,
+                    tree: Some(TreeInfo::new(WINDOW_NODE_ID)),
+                    tree_id: TreeId::ROOT,
+                    focus: focus_ak,
+                },
+                sidecar,
+            ));
         }
 
         // Minimal diff: emit only nodes that are new or changed.
@@ -245,27 +318,37 @@ impl A11yTree {
             .keys()
             .any(|id| !current_nodes.contains_key(id));
 
-        if changed_nodes.is_empty() && !focus_changed && !removed_any {
+        if changed_nodes.is_empty()
+            && !focus_changed
+            && !removed_any
+            && sidecar.announcements.is_empty()
+        {
             return None;
         }
 
         self.prev_nodes = current_nodes;
         self.prev_focus = Some(focus_ak);
 
-        Some(TreeUpdate {
-            nodes: changed_nodes,
-            tree: None,
-            tree_id: TreeId::ROOT,
-            focus: focus_ak,
-        })
+        Some((
+            TreeUpdate {
+                nodes: changed_nodes,
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: focus_ak,
+            },
+            sidecar,
+        ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_subtree(
         &mut self,
         scene: &mut Scene,
         node_id: NodeId,
-        id_lookup: &HashMap<String, AkNodeId>,
+        id_lookup: &HashMap<String, Vec<NodeId>>,
+        breaker: &dyn WordBreaker,
         out: &mut HashMap<AkNodeId, Node>,
+        sidecar: &mut A11ySidecar,
         active_text_edits: &mut Vec<NodeId>,
     ) {
         let Some((
@@ -277,6 +360,11 @@ impl A11yTree {
             text_content,
             text_edit_props,
             pad,
+            scroll_axis,
+            scroll_x,
+            scroll_y,
+            content_w,
+            content_h,
             enabled,
             focus_eligible,
         )) = scene.node(node_id).map(|n| {
@@ -289,6 +377,11 @@ impl A11yTree {
                 n.text_content.clone(),
                 n.text_edit_props.clone(),
                 n.layout_props.pad,
+                n.scroll_props.axis,
+                n.scroll_x,
+                n.scroll_y,
+                n.content_w,
+                n.content_h,
                 n.is_enabled(),
                 n.is_focus_eligible(),
             )
@@ -296,6 +389,33 @@ impl A11yTree {
         else {
             return;
         };
+
+        let ak_id = scene_to_a11y_id(node_id);
+        if let Some(stable_key) = a11y.stable_key.as_deref() {
+            sidecar
+                .stable_ids
+                .insert(ak_id, stable_key_hash(stable_key));
+        }
+        if kind == NodeKind::Scroll {
+            let view_w = abs_rect.width().max(0.0) as f32;
+            let view_h = abs_rect.height().max(0.0) as f32;
+            let (allow_x, allow_y) = match scroll_axis {
+                ScrollAxis::Y => (false, true),
+                ScrollAxis::X => (true, false),
+                ScrollAxis::Both => (true, true),
+            };
+            sidecar.scroll_metrics.insert(
+                ak_id,
+                ScrollA11yMetrics {
+                    scroll_x: if allow_x { scroll_x } else { 0.0 },
+                    scroll_y: if allow_y { scroll_y } else { 0.0 },
+                    content_w: if allow_x { content_w } else { view_w },
+                    content_h: if allow_y { content_h } else { view_h },
+                    view_w,
+                    view_h,
+                },
+            );
+        }
 
         let role = match resolve_role(
             kind,
@@ -333,6 +453,11 @@ impl A11yTree {
 
         if let Some(name) = a11y.name.as_deref() {
             ak_node.set_label(name);
+        } else if kind == NodeKind::Text
+            && matches!(role, Role::Status | Role::Alert | Role::Label)
+            && !text_content.is_empty()
+        {
+            ak_node.set_label(text_content.clone());
         }
         if let Some(desc) = a11y.description.as_deref() {
             ak_node.set_description(desc);
@@ -405,11 +530,20 @@ impl A11yTree {
         if let Some(n) = a11y.col_count {
             ak_node.set_column_count(n);
         }
+        if let Some(span) = a11y.row_span {
+            ak_node.set_row_span(span);
+        }
+        if let Some(span) = a11y.col_span {
+            ak_node.set_column_span(span);
+        }
         if let Some(level) = a11y.level {
             ak_node.set_level(level);
         }
         if a11y.modal {
             ak_node.set_modal();
+        }
+        if a11y.multiselectable {
+            ak_node.set_multiselectable();
         }
         if let Some(sort) = a11y.sort {
             ak_node.set_sort_direction(match sort {
@@ -418,15 +552,15 @@ impl A11yTree {
             });
         }
 
-        // Cross-reference resolution via `a11y-id`.
+        // Cross-reference resolution via `a11y-id` (nearest ancestor-scoped before global fallback).
         if let Some(ref raw) = a11y.labelled_by {
-            let refs = resolve_id_refs(raw, id_lookup);
+            let refs = resolve_id_refs(scene, node_id, raw, id_lookup);
             if !refs.is_empty() {
                 ak_node.set_labelled_by(refs);
             }
         }
         if let Some(ref raw) = a11y.described_by {
-            let refs = resolve_id_refs(raw, id_lookup);
+            let refs = resolve_id_refs(scene, node_id, raw, id_lookup);
             if !refs.is_empty() {
                 ak_node.set_described_by(refs);
             }
@@ -448,6 +582,12 @@ impl A11yTree {
         if a11y.actions.decrement {
             ak_node.add_action(Action::Decrement);
         }
+        if enabled && a11y.actions.expand {
+            ak_node.add_action(Action::Expand);
+        }
+        if enabled && a11y.actions.collapse {
+            ak_node.add_action(Action::Collapse);
+        }
         // Expandable nodes offer the action that toggles their current state.
         if enabled && let Some(expanded) = a11y.expanded {
             ak_node.add_action(if expanded {
@@ -455,6 +595,33 @@ impl A11yTree {
             } else {
                 Action::Expand
             });
+        }
+        if enabled
+            && (a11y.actions.select
+                || a11y.actions.add_to_selection
+                || a11y.actions.remove_from_selection)
+        {
+            let mut custom_actions = Vec::new();
+            if a11y.actions.select {
+                custom_actions.push(CustomAction {
+                    id: CUSTOM_ACTION_SELECT,
+                    description: "Select".into(),
+                });
+            }
+            if a11y.actions.add_to_selection {
+                custom_actions.push(CustomAction {
+                    id: CUSTOM_ACTION_ADD_TO_SELECTION,
+                    description: "Add to selection".into(),
+                });
+            }
+            if a11y.actions.remove_from_selection {
+                custom_actions.push(CustomAction {
+                    id: CUSTOM_ACTION_REMOVE_FROM_SELECTION,
+                    description: "Remove from selection".into(),
+                });
+            }
+            ak_node.add_action(Action::CustomAction);
+            ak_node.set_custom_actions(custom_actions);
         }
 
         if kind == NodeKind::TextEdit {
@@ -470,6 +637,7 @@ impl A11yTree {
                 ak_node.add_action(Action::SetTextSelection);
             }
 
+            let is_focused = scene.focused() == Some(node_id);
             let mut run_nodes = Vec::new();
             let bridge = self.text_bridges.entry(node_id).or_default();
 
@@ -481,14 +649,19 @@ impl A11yTree {
                 if a11y.value_text.is_none() {
                     ak_node.set_value(edit.displayed_text().to_owned());
                 }
+                let (anchor_byte, focus_byte) = edit.selection_endpoints();
+                let selection =
+                    (is_focused || anchor_byte != focus_byte).then_some((anchor_byte, focus_byte));
                 let (font_cx, layout_cx) = scene.text_contexts_mut();
-                bridge.build_text_runs(
+                bridge.build_text_runs_with_selection(
                     &mut run_nodes,
                     &mut ak_node,
                     edit.editor_mut(),
                     font_cx,
                     layout_cx,
                     (f64::from(pad.left), f64::from(pad.top)),
+                    breaker,
+                    selection,
                     |idx| text_run_node_id(node_id, idx),
                 );
                 if let Some(node) = scene.node_mut(node_id) {
@@ -507,7 +680,15 @@ impl A11yTree {
                 .filter(|&cid| scene.node(cid).is_some_and(is_exposed))
                 .collect();
             for &cid in &exposed {
-                self.build_subtree(scene, cid, id_lookup, out, active_text_edits);
+                self.build_subtree(
+                    scene,
+                    cid,
+                    id_lookup,
+                    breaker,
+                    out,
+                    sidecar,
+                    active_text_edits,
+                );
             }
             // Virtualized tree views lay out rows as flat siblings tagged with
             // `a11y-level` (`1`, `2`, ...). Reconstruct the parent-child
@@ -634,6 +815,7 @@ impl A11yTree {
                     text: text.to_string(),
                 })
             }
+            Action::CustomAction => translate_custom_action(node, request.data.as_ref()?),
             _ => None,
         }
     }
@@ -751,6 +933,112 @@ impl A11yTree {
                     scene.push_event(SceneEvent::TextInput { node: *node, text });
                 }
             }
+            SceneAction::Select { node } => {
+                if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_a11y_action(*node, "select".to_owned());
+                }
+            }
+            SceneAction::AddToSelection { node } => {
+                if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_a11y_action(*node, "add-to-selection".to_owned());
+                }
+            }
+            SceneAction::RemoveFromSelection { node } => {
+                if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_a11y_action(*node, "remove-from-selection".to_owned());
+                }
+            }
+            SceneAction::RealizeRow { node, row_index } => {
+                if scene.is_live_in_tree(*node) && scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    scene.push_a11y_action(*node, format!("realize-row:{row_index}"));
+                }
+            }
+            SceneAction::ScrollToPercent {
+                node,
+                horizontal,
+                vertical,
+            } => {
+                if !scene.is_live_in_tree(*node)
+                    || !scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    return;
+                }
+                if let Some((cur_x, cur_y, content_w, content_h, view_w, view_h)) = scene
+                    .node(*node)
+                    .filter(|n| n.kind == NodeKind::Scroll)
+                    .map(|n| {
+                        (
+                            n.scroll_x,
+                            n.scroll_y,
+                            n.content_w,
+                            n.content_h,
+                            n.abs_rect.width().max(0.0) as f32,
+                            n.abs_rect.height().max(0.0) as f32,
+                        )
+                    })
+                {
+                    let max_x = (content_w - view_w).max(0.0);
+                    let max_y = (content_h - view_h).max(0.0);
+                    let next_x = horizontal.map_or(cur_x, |pct| {
+                        ((pct.clamp(0.0, 100.0) / 100.0) as f32) * max_x
+                    });
+                    let next_y = vertical.map_or(cur_y, |pct| {
+                        ((pct.clamp(0.0, 100.0) / 100.0) as f32) * max_y
+                    });
+                    scene.scroll_to(*node, next_x, next_y);
+                }
+                let fmt_opt = |v: Option<f64>| match v {
+                    Some(p) if p.is_finite() => format_numeric(p.clamp(0.0, 100.0)),
+                    _ => "none".to_owned(),
+                };
+                scene.push_a11y_action(
+                    *node,
+                    format!(
+                        "scroll-to-percent:{},{}",
+                        fmt_opt(*horizontal),
+                        fmt_opt(*vertical)
+                    ),
+                );
+            }
+            SceneAction::ScrollByAmount {
+                node,
+                horizontal,
+                vertical,
+            } => {
+                if !scene.is_live_in_tree(*node)
+                    || !scene.node(*node).is_some_and(|n| n.is_enabled())
+                {
+                    return;
+                }
+                if let Some((cur_x, cur_y, view_w, view_h)) = scene
+                    .node(*node)
+                    .filter(|n| n.kind == NodeKind::Scroll)
+                    .map(|n| {
+                        (
+                            n.scroll_x,
+                            n.scroll_y,
+                            n.abs_rect.width().max(0.0) as f32,
+                            n.abs_rect.height().max(0.0) as f32,
+                        )
+                    })
+                {
+                    let dx = scroll_amount_delta(*horizontal, view_w);
+                    let dy = scroll_amount_delta(*vertical, view_h);
+                    scene.scroll_to(*node, (cur_x + dx).max(0.0), (cur_y + dy).max(0.0));
+                }
+                scene.push_a11y_action(
+                    *node,
+                    format!(
+                        "scroll-by-amount:{},{}",
+                        horizontal.as_wire(),
+                        vertical.as_wire()
+                    ),
+                );
+            }
         }
     }
 
@@ -775,7 +1063,7 @@ fn is_exposed(node: &SceneNode) -> bool {
             || node.a11y.name.as_deref().is_some_and(|n| !n.is_empty()))
 }
 
-fn collect_a11y_ids(scene: &Scene, node_id: NodeId, out: &mut HashMap<String, AkNodeId>) {
+fn collect_a11y_ids(scene: &Scene, node_id: NodeId, out: &mut HashMap<String, Vec<NodeId>>) {
     let Some(node) = scene.node(node_id) else {
         return;
     };
@@ -783,18 +1071,157 @@ fn collect_a11y_ids(scene: &Scene, node_id: NodeId, out: &mut HashMap<String, Ak
         return;
     }
     if let Some(ref a11y_id) = node.a11y.id {
-        out.insert(a11y_id.clone(), scene_to_a11y_id(node_id));
+        out.entry(a11y_id.clone()).or_default().push(node_id);
     }
     for &cid in &node.children {
         collect_a11y_ids(scene, cid, out);
     }
 }
 
-fn resolve_id_refs(raw: &str, lookup: &HashMap<String, AkNodeId>) -> Vec<AkNodeId> {
+/// Resolve space/comma-separated `a11y-id` references, preferring the nearest
+/// ancestor-scoped match before falling back to window-global lookup.
+fn resolve_id_refs(
+    scene: &Scene,
+    from_node: NodeId,
+    raw: &str,
+    lookup: &HashMap<String, Vec<NodeId>>,
+) -> Vec<AkNodeId> {
+    let mut ancestors: Option<Vec<NodeId>> = None;
     raw.split(|c: char| c == ',' || c.is_whitespace())
         .filter(|tok| !tok.is_empty())
-        .filter_map(|tok| lookup.get(tok).copied())
+        .filter_map(|tok| {
+            let candidates = lookup.get(tok)?;
+            if candidates.is_empty() {
+                return None;
+            }
+            if candidates.len() == 1 {
+                return Some(scene_to_a11y_id(candidates[0]));
+            }
+            let chain = ancestors.get_or_insert_with(|| ancestor_chain(scene, from_node));
+            let best = candidates
+                .iter()
+                .copied()
+                .min_by_key(|&cand| scope_rank(scene, chain, cand))?;
+            Some(scene_to_a11y_id(best))
+        })
         .collect()
+}
+
+fn ancestor_chain(scene: &Scene, start: NodeId) -> Vec<NodeId> {
+    let mut chain = Vec::new();
+    let mut cur = Some(start);
+    while let Some(id) = cur {
+        chain.push(id);
+        cur = scene.node(id).and_then(|n| n.parent);
+    }
+    chain
+}
+
+/// Rank candidate `cand` relative to `from_ancestors` (`[from, parent, ...]`).
+/// Smaller `(lca_distance_from_node, cand_depth_below_lca)` wins.
+fn scope_rank(scene: &Scene, from_ancestors: &[NodeId], cand: NodeId) -> (usize, usize) {
+    let mut depth = 0usize;
+    let mut cur = Some(cand);
+    while let Some(id) = cur {
+        if let Some(anc_dist) = from_ancestors.iter().position(|&a| a == id) {
+            return (anc_dist, depth);
+        }
+        depth += 1;
+        cur = scene.node(id).and_then(|n| n.parent);
+    }
+    (usize::MAX, depth)
+}
+
+fn translate_custom_action(node: NodeId, data: &ActionData) -> Option<SceneAction> {
+    match data {
+        ActionData::CustomAction(id) => match *id {
+            CUSTOM_ACTION_SELECT => Some(SceneAction::Select { node }),
+            CUSTOM_ACTION_ADD_TO_SELECTION => Some(SceneAction::AddToSelection { node }),
+            CUSTOM_ACTION_REMOVE_FROM_SELECTION => Some(SceneAction::RemoveFromSelection { node }),
+            CUSTOM_ACTION_REALIZE_ROW => Some(SceneAction::RealizeRow { node, row_index: 0 }),
+            CUSTOM_ACTION_SCROLL_TO_PERCENT => Some(SceneAction::ScrollToPercent {
+                node,
+                horizontal: None,
+                vertical: None,
+            }),
+            CUSTOM_ACTION_SCROLL_BY_AMOUNT => Some(SceneAction::ScrollByAmount {
+                node,
+                horizontal: ScrollAmount::NoAmount,
+                vertical: ScrollAmount::NoAmount,
+            }),
+            _ => None,
+        },
+        ActionData::Value(raw) => {
+            let (id_str, rest) = match raw.split_once(':') {
+                Some((id, args)) => (id.trim(), Some(args)),
+                None => (raw.trim(), None),
+            };
+            let id = id_str.parse::<i32>().ok()?;
+            match id {
+                CUSTOM_ACTION_SELECT => Some(SceneAction::Select { node }),
+                CUSTOM_ACTION_ADD_TO_SELECTION => Some(SceneAction::AddToSelection { node }),
+                CUSTOM_ACTION_REMOVE_FROM_SELECTION => {
+                    Some(SceneAction::RemoveFromSelection { node })
+                }
+                CUSTOM_ACTION_REALIZE_ROW => {
+                    let row_index = rest?.trim().parse::<usize>().ok()?;
+                    Some(SceneAction::RealizeRow { node, row_index })
+                }
+                CUSTOM_ACTION_SCROLL_TO_PERCENT => {
+                    let (h_s, v_s) = rest?.split_once(',')?;
+                    let horizontal = parse_optional_percent(h_s)?;
+                    let vertical = parse_optional_percent(v_s)?;
+                    Some(SceneAction::ScrollToPercent {
+                        node,
+                        horizontal,
+                        vertical,
+                    })
+                }
+                CUSTOM_ACTION_SCROLL_BY_AMOUNT => {
+                    let (h_s, v_s) = rest?.split_once(',')?;
+                    let horizontal = ScrollAmount::from_wire(h_s)?;
+                    let vertical = ScrollAmount::from_wire(v_s)?;
+                    Some(SceneAction::ScrollByAmount {
+                        node,
+                        horizontal,
+                        vertical,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parse an optional scroll percentage token (`"none"` / `"-1"` -> `Some(None)`,
+/// finite `0.0..=100.0` -> `Some(Some(p))`, malformed -> `None`).
+fn parse_optional_percent(token: &str) -> Option<Option<f64>> {
+    let trimmed = token.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    let val = trimmed.parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    if val < 0.0 {
+        Some(None)
+    } else {
+        Some(Some(val.clamp(0.0, 100.0)))
+    }
+}
+
+fn scroll_amount_delta(amount: ScrollAmount, view_extent: f32) -> f32 {
+    let small = (view_extent * 0.1).max(40.0);
+    let large = (view_extent * 0.9).max(small);
+    match amount {
+        ScrollAmount::LargeDecrement => -large,
+        ScrollAmount::SmallDecrement => -small,
+        ScrollAmount::NoAmount => 0.0,
+        ScrollAmount::SmallIncrement => small,
+        ScrollAmount::LargeIncrement => large,
+    }
 }
 
 fn resolve_role(
@@ -806,9 +1233,12 @@ fn resolve_role(
     match explicit {
         Some(A11yRole::Table) => Role::Table,
         Some(A11yRole::Grid) => Role::Grid,
+        Some(A11yRole::TreeGrid) => Role::TreeGrid,
+        Some(A11yRole::Header) => Role::Header,
         Some(A11yRole::Row) => Role::Row,
         Some(A11yRole::Cell) => Role::Cell,
         Some(A11yRole::ColumnHeader) => Role::ColumnHeader,
+        Some(A11yRole::RowHeader) => Role::RowHeader,
         Some(A11yRole::Tree) => Role::Tree,
         Some(A11yRole::TreeItem) => Role::TreeItem,
         Some(A11yRole::Menu) => Role::Menu,
