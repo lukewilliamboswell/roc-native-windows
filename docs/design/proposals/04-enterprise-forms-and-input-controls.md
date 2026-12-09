@@ -81,7 +81,7 @@ flowchart TD
 
 ---
 
-## 2. Module Architecture & Backward Compatibility
+## 2. Module Architecture & Direct Platform Refinements
 
 ### 2.1 Exposed Modules
 
@@ -96,10 +96,10 @@ flowchart TD
      - `platform/FormsDateRange.roc` — `DateRange`, `DateRangePreset`, preset calculators, dual/single-month range calendar, `date_range_picker`, `date_time_picker`
      - `platform/FormsMask.roc` — `MaskSlot`, `MaskPattern`, `compile_mask`, pure edit/paste/caret delta engine, `masked_text_field`
      - `platform/FormsHistory.roc` — `UndoStack(s)`, coalescing, `saved_revision`, `wizard`/`stepper`
-2. **Additive, 100% backward-compatible upgrades to existing modules:**
-   - `platform/Ui.roc`: `Ui.Feedback` remains `[Clear, Invalid(Str)]` (no breaking match exhaustiveness changes for 0.3.0 apps); `Ui.TextFieldProps`, `Ui.DatePickerProps`, `Ui.TimePickerProps`, and `Ui.RangeSliderProps` only gain optional fields with `??` defaults.
-   - `platform/FluentPickers.roc`: `CivilTime` adds `second : U8 ?? 0` (all existing `{ hour, minute }` call sites remain valid); `DatePickerProps` gains defaulted `show_today`, `show_clear`, `first_day_of_week`, `is_date_disabled`, and `feedback`.
-   - `platform/FluentControls.roc`: `hosted_text_field` and `hosted_range_slider` keep their exact existing signatures and wire behavior when new defaulted props are omitted.
+2. **Direct, clean upgrades to existing modules (pre-1.0 — no duplicate shadow types):**
+   - `platform/Ui.roc`: Upgrade `Ui.Feedback` directly to `[Clear, Info(Str), Warning(Str), Invalid(Str), Success(Str)]` (one unified `Feedback` type across `Ui` and `Forms`, updating existing `match` sites in the same commit); upgrade `Ui.range_slider` directly to full-precision domains (`I64` / `F64`) with `on_change_committed`, ticks, thumb tooltips, and paired inputs rather than maintaining a legacy `I32`-only `Ui.range_slider` beside a duplicate `Forms.range_slider`.
+   - `platform/FluentPickers.roc`: Upgrade `CivilTime` directly with `second : U8 ?? 0` and clean ISO formatting (`"HH:MM"` when `second == 0`, `"HH:MM:SS"` when `second > 0`, or explicit precision formatters); upgrade `DatePickerProps` with `show_today`, `show_clear`, `first_day_of_week`, `is_date_disabled`, and `feedback`.
+   - `platform/FluentControls.roc`: Upgrade `hosted_text_field` and `hosted_range_slider` directly in place and update examples/tests in the same commit.
 
 ### 2.2 Zero-Waste Static Primitive Discipline
 
@@ -863,12 +863,12 @@ show_clear : Bool ?? Bool.True,
 #### 5. `CivilTime` Optional Seconds Precision
 
 ```roc
-## Extended backward-compatibly with defaulted `second : U8 ?? 0`.
+## Direct upgrade with defaulted `second : U8 ?? 0`.
 CivilTime := { hour : U8, minute : U8, second : U8 ?? 0 }.{
 	from_parts : { hour : U8, minute : U8, second : U8 ?? 0 } -> Try(CivilTime, [HourOutOfRange, MinuteOutOfRange, SecondOutOfRange])
 	parts : CivilTime -> { hour : U8, minute : U8, second : U8 }
-	to_iso : CivilTime -> Str           # "HH:MM" (unchanged for backward compat)
-	to_iso_seconds : CivilTime -> Str   # "HH:MM:SS"
+	to_iso : CivilTime -> Str           # "HH:MM" when second == 0, else "HH:MM:SS"
+	to_iso_with : CivilTime, TimePrecision -> Str
 	is_eq : CivilTime, CivilTime -> Bool
 }
 
@@ -997,7 +997,7 @@ DateRangePickerProps(ctx) := {
 
 ### 8.1 Typed `I64` & `F64` Sliders with `on_change_committed`
 
-Existing `Ui.range_slider` (`I32`) stays untouched for 100% compatibility. `Forms` introduces full-precision integer and floating-point range and single sliders:
+Upgrade `Ui.range_slider` directly (and re-export via `Forms` as needed) to full-precision integer and floating-point domains — replacing the legacy `I32`-only signature rather than keeping two separate range sliders:
 
 ```roc
 RangeI64 := { low : I64, high : I64 }.{ is_eq : _ }

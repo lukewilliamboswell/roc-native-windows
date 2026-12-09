@@ -300,14 +300,11 @@ sequenceDiagram
 
 #### 2.2.1 Unified `Density` Type & Wire Encoding
 
-Unify `Ui.RowDensity` and window/subtree density under one canonical tag union in `platform/Ui.roc`:
+Unify `Ui.RowDensity` and window/subtree density by renaming `RowDensity` directly to `Density` across `platform/` and all examples (pre-1.0: one canonical name, no redundant alias):
 
 ```roc
 ## Visual density scale for controls, spacing, rows, and typography.
 Density : [Compact, Standard, Comfortable]
-
-## Backwards-compatible alias for collections (`list_view`, `tree_view`, `data_grid`).
-RowDensity : Density
 ```
 
 Add `density : Density ?? Standard` to `Ui.AppearanceProps` (`platform/Ui.roc:55`):
@@ -326,12 +323,11 @@ AppearanceProps := {
 }
 ```
 
-**Backward-Compatible Wire Format (`platform/Ui.roc:2916`, `host/src/style.rs:86`):**
-- `appearance_word` keeps 4, 5, and 7 segments unchanged when `density == Standard` (preserving every existing `expect` test in `platform/Ui.roc:3002-3064`).
-- When `density != Standard`, `appearance_word` emits 8 semicolon-delimited fields:
+**Canonical 8-Field Wire Format (`platform/Ui.roc:2916`, `host/src/style.rs:86`):**
+- `appearance_word` always emits the single canonical 8 semicolon-delimited fields:
   `${scheme};${accent};${palette};${caption};${font};${border};${corners};${density}`
-  where `${density}` is `"compact"`, `"standard"`, or `"comfortable"`.
-- `Appearance::parse` (`host/src/style.rs:86`) accepts 4, 5, 7, or 8 segments and stores `pub(crate) density: Density` (default `Density::Standard`).
+  where `${density}` is `"compact"`, `"standard"`, or `"comfortable"` (update existing `appearance_word` `expect` tests in the same commit rather than maintaining multi-length legacy parsers).
+- `Appearance::parse` (`host/src/style.rs:86`) parses the canonical 8-segment format and stores `pub(crate) density: Density`.
 - **Subtree Density Override Attribute:** Any `prim-box` / `Ui.panel` / `Dashboard.density_scope` may carry `density="compact" | "standard" | "comfortable" | "inherit"`. Absent or `"inherit"` inherits the nearest ancestor override, falling back to the window's `SceneTokens.density`.
 
 #### 2.2.2 Complete WinUI 3 Standard vs Compact vs Comfortable DIP Metric Table
@@ -492,7 +488,7 @@ prim-box (dir: Stack, w: 100%, h: 100%, spec-kind: "window-frame")
 
 #### 2.4.1 Retiring Legacy `ui-dialog` & Upgrading `Ui.DialogProps`
 
-`Ui.dialog` (`platform/Ui.roc:151-239`) is migrated to delegate directly to `FluentOverlays.hosted_dialog` (`platform/FluentOverlays.roc:620`), eliminating the duplicate Win32 popup shell path in `host/src/surfaces.rs` for modern apps while remaining **100% source-compatible** with every existing `Ui.dialog` call site:
+`Ui.dialog` (`platform/Ui.roc:151-239`) is migrated directly to `FluentOverlays.hosted_dialog` (`platform/FluentOverlays.roc:620`), removing the duplicate Win32 popup shell path in `host/src/surfaces.rs` immediately:
 
 ```roc
 ## Width preset for a modal Fluent 2 ContentDialog.
@@ -552,7 +548,7 @@ prim-box (spec-kind="dialog", overlay-kind="dialog", overlay-modal="true",
    - If `props.initial_focus` is empty, `OverlayBridge` focuses the first focusable node inside the dialog body, else the window-default Accent button, else the first footer button (`dialog.md` §3).
    - `Tab` / `Shift+Tab` inside an `overlay-modal="true"` `SceneHost` wraps strictly within the dialog's focusable node list (never escaping to the disabled owner window).
    - On close, if `return_focus` is empty, `OverlayStack` automatically restores focus to the saved owner `NodeId`.
-4. **Legacy `"ui-dialog"` Retirement:** Keep `"ui-dialog"` parsing in `host/src/surfaces.rs` deprecated for `0.4.0` (so existing unit tests in `host/src/surfaces.rs` and `host/src/window/mod.rs` continue passing unchanged), and schedule removal for `0.5.0`.
+4. **Immediate Legacy `"ui-dialog"` Deletion (Pre-1.0):** Delete `"ui-dialog"` / `"ui-dialog-content"` popup shell code in `host/src/surfaces.rs` and migrate its unit tests to `OverlayBridge` in the same phase — do not deprecate or defer removal to a later release.
 
 ---
 
@@ -1294,7 +1290,7 @@ teaching_tip : TeachingTipProps(ctx), Elem(ctx) -> Elem(ctx)
 
 #### 3.6.1 `Ui.tabs` Upgrades (WinUI 3 `TabView` Document Tabs)
 
-Extend `Ui.TabStyle`, `Ui.TabProps`, and `Ui.TabsProps` (`platform/Ui.roc:1220-1288`, `platform/FluentControls.roc:4018`) in a 100% backward-compatible way (every new field has a `??` default), implementing `docs/design/fluent/tabs.md` §6 completely:
+Upgrade `Ui.TabStyle`, `Ui.TabProps`, and `Ui.TabsProps` (`platform/Ui.roc:1220-1288`, `platform/FluentControls.roc:4018`) directly, implementing `docs/design/fluent/tabs.md` §6 completely:
 
 ```roc
 TabStyle : [Underline, Segmented, Document]
@@ -1330,7 +1326,7 @@ TabsProps(ctx) := {
 
 #### 3.6.2 Interactive Fluent Status Bar Upgrade (`Ui.StatusBarProps`)
 
-Replace the legacy Win32 `STATUSCLASSNAMEW` (`host/src/window_chrome.rs:152`) limitation for rich apps by rendering an interactive Fluent single-surface status bar inside `Ui.window`'s `SceneHost` chrome whenever any rich feature is used (or unconditionally across all single-surface `Ui.window` apps while keeping `status_texts()` spec introspection reading `spec-kind="status-bar"` / `spec-kind="status-part"` nodes):
+Replace the legacy Win32 `STATUSCLASSNAMEW` (`host/src/window_chrome.rs:152`) unconditionally with an interactive Fluent single-surface status bar inside `Ui.window`'s `SceneHost` chrome (deleting `STATUSCLASSNAMEW` chrome code in the same phase and updating `status_texts()` spec introspection to read `spec-kind="status-bar"` / `spec-kind="status-part"` nodes):
 
 ```roc
 StatusPart(ctx) := {

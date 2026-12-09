@@ -103,7 +103,7 @@ flowchart LR
 
 ## 2. Host & Scene Primitive Upgrades (Exact Wire + Rust Design)
 
-Every upgrade below preserves 100% backward compatibility with existing `prim-canvas`, `prim-layer`, and `overlay-*` attributes and existing tests.
+Because `roc-native-windows` is pre-1.0, each upgrade below replaces legacy formats with one clean canonical wire and Roc representation (updating existing tests and `examples/graphics` in the same commit rather than maintaining dual parsers or duplicate types).
 
 ### 2.1 Upgrade 1: Per-Layer Screen-Space Clip Rect (`layer-clip`)
 
@@ -164,19 +164,18 @@ Every upgrade below preserves 100% backward compatibility with existing `prim-ca
 ### 2.2 Upgrade 2: Axis-Locked & Anisotropic Viewport (`scale_x`, `scale_y`, `zoom-axis`, `pan-axis`)
 
 #### Wire Contract
-1. **`canvas-viewport` attribute:**
-   - Accepts **3 floats** `tx,ty,scale` (sets `scale_x = scale`, `scale_y = scale` — 100% backward compatible) **or 4 floats** `tx,ty,scale_x,scale_y` (requires `scale_x > 0.0 && scale_y > 0.0`, all finite).
-   - `Primitive.encode_viewport` emits `"tx,ty,scale_x"` when `scale_x == scale_y` (preserving exact existing wire tests like `"4,-2.5,2"`), and `"tx,ty,scale_x,scale_y"` when `scale_x != scale_y`.
+1. **`canvas-viewport` attribute (single canonical 4-float format):**
+   - Format: `tx,ty,scale_x,scale_y` (requires `scale_x > 0.0 && scale_y > 0.0`, all finite).
+   - `Primitive.encode_viewport` always emits `"tx,ty,scale_x,scale_y"` (updating existing unit tests in `Primitive.roc` and `host-scene` in the same commit — no dual 3/4-float parser baggage).
 2. **`canvas-interaction` attribute (semicolon-separated tokens):**
    - Existing tokens unchanged: `none`, `pan`, `bounds:clamp|unbounded`, `zoom:<min>..<max>`, `wheel:scroll|zoom|ctrl-zoom`, `inertia`.
    - New tokens:
      - `pan-axis:both|x|y` (default `both`).
      - `zoom-axis:both|x|y` (default `both`).
      - `zoom-x:<min>..<max>` and `zoom-y:<min>..<max>` (optional per-axis zoom bounds; default to `zoom:<min>..<max>` when omitted).
-3. **`viewport-change` event payload:**
-   - When `scale_x == scale_y` and `zoom_axis == AxisLock::Both`: emits existing 6-field format `phase,tx,ty,scale,source,momentum` (preserving 100% compatibility with existing tests and `examples/graphics`).
-   - When `scale_x != scale_y` or `zoom_axis != AxisLock::Both`: emits 7-field format `phase,tx,ty,scale_x,scale_y,source,momentum`.
-   - `Primitive.decode_viewport_change` accepts both 6-field (`scale_x = scale, scale_y = scale`) and 7-field (`scale_x, scale_y`) payloads.
+3. **`viewport-change` event payload (single canonical 7-field format):**
+   - Always emits `phase,tx,ty,scale_x,scale_y,source,momentum`.
+   - `Primitive.decode_viewport_change` parses the single canonical 7-field payload cleanly.
 
 #### Exact Rust Changes
 1. **`host/crates/host-scene/src/canvas.rs`:**
@@ -199,7 +198,7 @@ Every upgrade below preserves 100% backward compatibility with existing `prim-ca
          }
      }
      ```
-   - Update `parse_viewport(value: &str) -> Option<Viewport>` to try `parse_floats::<4>` first, then `parse_floats::<3>`.
+   - Update `parse_viewport(value: &str) -> Option<Viewport>` to parse `parse_floats::<4>` cleanly.
    - Update `CanvasTransform::compute_at`:
      ```rust
      let viewport_xf = Affine::translate((viewport.tx, viewport.ty))
@@ -235,25 +234,21 @@ Every upgrade below preserves 100% backward compatibility with existing `prim-ca
    - In `LayerCaches::reuse`: `near(a, 1.0) && near(b, 0.0) && near(c, 0.0) && near(d, 1.0)` already detects pure pan regardless of whether `scale_x != scale_y`, so panning an X-zoomed time series remains a 100% `CacheComposite::Panned` hit!
 4. **Roc `platform/Primitive.roc` & `platform/Ui.roc`:**
    - `AxisLock : [BothAxes, XAxis, YAxis]`
-   - Update `Primitive.Viewport`:
+   - Update `Primitive.Viewport` directly to symmetric `scale_x` / `scale_y` fields (no asymmetric `scale` + `scale_y` workaround; update `examples/graphics` and tests in the same commit):
      ```roc
      Viewport := {
          tx : F32 ?? 0.0,
          ty : F32 ?? 0.0,
-         scale : F32 ?? 1.0,
-         scale_y : [SameAsX, ScaleY(F32)] ?? SameAsX,
+         scale_x : F32 ?? 1.0,
+         scale_y : F32 ?? 1.0,
      }.{
          is_eq : _
          rest : Viewport
-         rest = Viewport.{ tx: 0.0, ty: 0.0, scale: 1.0, scale_y: SameAsX }
-         effective_scale_y : Viewport -> F32
-         effective_scale_y = |v| match v.scale_y {
-             SameAsX => v.scale
-             ScaleY(sy) => sy
-         }
+         rest = Viewport.{ tx: 0.0, ty: 0.0, scale_x: 1.0, scale_y: 1.0 }
+         uniform : { tx : F32 ?? 0.0, ty : F32 ?? 0.0, scale : F32 } -> Viewport
+         uniform = |{ tx, ty, scale }| Viewport.{ tx, ty, scale_x: scale, scale_y: scale }
      }
      ```
-     Using `scale` + `scale_y : [SameAsX, ScaleY(F32)] ?? SameAsX` keeps every existing `Viewport.{ tx, ty, scale }` literal and `v.scale` field access **100% source-compatible**!
    - Add `pan_axis : AxisLock ?? BothAxes` and `zoom_axis : AxisLock ?? BothAxes` to `Primitive.Interaction` and `Ui.CanvasInteractionProps`.
 
 ---
@@ -439,7 +434,7 @@ Support optional `@token/AA` or `@token*0.25` alpha suffix in `SceneTokens::reso
    - Because `SceneHost::set_tokens` iterates `self.tokenized_nodes` and calls `self.scene.set_attr(id, k, &resolved)`, every chart layer automatically updates `content_rev`, invalidates `LayerCaches`, and repaints on Light/Dark/High-Contrast/Accent change in **0 Roc turns**.
 3. **Roc `platform/Primitive.roc` & `platform/Ui.roc`:**
    - `MarkColor : [NoColor, Color(Rgba), Token(Str)]`
-   - `GradientStop : { color : MarkColor, offset : F32 }` (with `color_stop : Rgba, F32 -> GradientStop` and `token_stop : Str, F32 -> GradientStop` helpers, or `color : Rgba` preserved via `TokenGradient` — to keep 100% source compatibility with existing `GradientStop : { color : Rgba, offset : F32 }` tests in `Primitive.roc:4010`, add `TokenGradientStop : { token : Str, offset : F32 }` and `LinearToken({ angle_deg : F32, stops : List(TokenGradientStop) })` / `RadialToken(...)` variants to `Primitive.Gradient`!).
+   - Update `GradientStop` directly to `{ color : MarkColor, offset : F32 }` (with `color_stop : Rgba, F32 -> GradientStop` and `token_stop : Advanced.Token, F32 -> GradientStop` helpers — one clean `Gradient` type, updating existing `Primitive.roc` gradient tests in the same commit rather than duplicating `LinearToken`/`RadialToken` variants!).
    - Extend `HoverStyle`: `fill : [Keep, Color(Rgba), Token(Str)] ?? Keep`, `stroke : [Keep, Color(Rgba), Token(Str)] ?? Keep`.
 
 ---
@@ -453,7 +448,7 @@ Add two optional attributes to any `overlay-kind` root element (`FluentOverlays.
 |---|---|---|---|
 | `overlay-anchor-rect` | `"<x>,<y>,<w>,<h>"` (4 finite DIP floats, `w >= 0`, `h >= 0`) | Absent (use parent element rect) | Virtual anchor box in DIPs. `w == 0, h == 0` represents a point anchor (e.g., crosshair position on a line chart). |
 | `overlay-anchor-space` | `"parent"` \| `"window"` | `"parent"` | `"parent"`: `(x, y)` is relative to the nearest non-empty parent element's layout origin (e.g., the `prim-canvas` box). `"window"`: `(x, y)` is relative to the owner window's client origin. |
-| `overlay-placement` (extended) | Adds `"top-start"`, `"top-center"`, `"top-end"`, `"bottom-center"`, `"bottom-end"`, `"left-start"` | Unchanged per kind | `"top-center"` aliases `"top"`, `"bottom-center"` aliases `"bottom"`. Enables chart tooltips to sit cleanly above-left, above-right, below-right, or to the left of a hovered mark without occluding the active data point. |
+| `overlay-placement` (extended) | Canonical 12-anchor set: `"top-start"`, `"top"`, `"top-end"`, `"bottom-start"`, `"bottom"`, `"bottom-end"`, `"left-start"`, `"left"`, `"right-start"`, `"right"`, `"cursor"`, `"center"` | Unchanged per kind | Single canonical spelling per placement (no redundant `"top-center"`/`"bottom-center"` aliases). Enables chart tooltips to sit cleanly around a hovered mark without occluding the active data point. |
 | `overlay-gap-dip` | Optional non-negative integer DIPs (e.g. `"8"`) | Kind default (`tooltip`: 20/12/44, `flyout`: 4) | Allows chart crosshair tooltips to sit close (`8` DIPs) to the active mark or crosshair dot instead of the 20 DIP mouse-cursor clearance used for button tooltips. |
 
 #### Exact Rust Changes

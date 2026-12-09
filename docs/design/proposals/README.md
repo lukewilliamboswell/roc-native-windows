@@ -4,6 +4,14 @@ Coherent, implementation-ready design proposals for the `integration-0.4.0` trac
 
 All proposed Roc APIs follow the [Roc Style Guide](https://gist.github.com/lukewilliamboswell/241a4e8adb7c89c7e0e02f1d303a8fa1) (closed tag unions over `Bool`/`[Some, None]`, nominal `:=` props records with `??` defaults, opaque `::` validated/controller types, structured `Try` error tags, `##`-documented `expect` tests, and `roc glue` verification across every host boundary).
 
+## Pre-1.0 Clean-Design Policy (No Backwards-Compatibility Baggage)
+
+`roc-native-windows` is **pre-1.0**: breaking API and wire changes are expected and welcomed whenever they produce a cleaner, smaller, more cohesive platform.
+
+- **Refine in place, never duplicate:** Upgrade existing types and controls (`Ui.data_grid`, `Ui.list_view`, `Ui.tree_view`, `Ui.dialog`, `Ui.Feedback`, `Ui.range_slider`, `Viewport`, `GradientStop`, `Density`) directly rather than adding parallel `v2`, `virtual_*`, or `*Token` shadow APIs or redundant type aliases.
+- **Delete retired code immediately:** When a pure-Roc composition replaces a legacy host implementation (such as `host/src/scene/collections.rs`, `Win.Features.grid`, `"ui-dialog"` in `host/src/surfaces.rs`, Win32 `STATUSCLASSNAMEW`, or `layout-grid-columns`), remove the old code path, feature stub, and wire parser in the same phase — do not keep deprecated shims or defer cleanup to a later release.
+- **Update examples and tests together:** Migrate all in-repo examples, specs, and unit tests in the same commit as the API refinement and record the change in `docs/releases/unreleased.adoc`.
+
 ## Proposals
 
 | # | Proposal | Scope & Key Deliverables |

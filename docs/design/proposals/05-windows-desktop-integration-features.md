@@ -375,7 +375,7 @@ ProgramProps := {
      - Forbidden built-in / dangerous schemes: `http`, `https`, `file`, `ftp`, `ws`, `wss`, `data`, `javascript`, `vbscript`, `mailto`, `tel`, `ms-settings`, `ms-windows-store`, `shell`, `cmd`, `powershell`.
    - At launch, `host_desktop::launch::classify_args` inspects `std::env::args_os().skip(1)`:
      - An argument matching `<scheme>://...` (or `<scheme>:...` for opaque URIs) whose ASCII-lowercased scheme is in `declarations.url_schemes`, is valid UTF-8, has length `<= 4096` bytes, and contains no NUL or ASCII control characters (`< 0x20`) becomes `Boot.Facts.url` (Boot Section `1`, replacing the hardcoded `"/"`).
-     - If no allowlisted URI is present, `Boot.Facts.url` remains `"/"` (100% backwards-compatible with 0.3.0).
+     - If no allowlisted URI is present, `Boot.Facts.url` defaults to `"/"`.
 2. **Explorer "Open With" / File-Association Launch (`launch_files` -> `Boot.launch_files`)**:
    - Requires **both** `ProgramProps.launch_files: AcceptLaunchFiles` **and** `Win.Features.files` in `native`. If either is absent, positional file arguments are ignored and `Boot.launch_files` is `[]`.
    - For each non-flag (`!arg.starts_with('-')`), non-URI positional argument (up to `MAX_LAUNCH_FILES = 64`; extras increment `launch_files_refused`):

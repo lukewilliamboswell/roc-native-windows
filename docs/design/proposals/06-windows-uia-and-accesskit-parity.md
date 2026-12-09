@@ -341,7 +341,7 @@ sequenceDiagram
    - When `kind == NodeKind::Text` and `a11y.name.is_none()` and `!text_content.is_empty()`:
      - For `Role::Status` (and `Role::Alert` / `Role::Label`), set `ak_node.set_label(text_content)` (not only `set_value`) so `UIA_NamePropertyId` always exposes the live status string (`Probe.cs` `Http` L460: `item.Current.Name.StartsWith("HTTP 200")`).
 2. **Add `Assertive` Politeness to `Ui.status_text` (`platform/FluentLayout.roc` & `platform/Ui.roc`)**:
-   - Extend `Announcement : [Quiet, Polite, Assertive]` (backward-compatible extension).
+   - Extend `Announcement : [Quiet, Polite, Assertive]`.
    - Map `Assertive` -> `a11y-live="assertive"` (`UIA_LiveSettingPropertyId = Assertive (2)`).
 3. **Pure-Rust Imperative Announcement Channel (`host-scene` + `host-a11y`)**:
    - Add wire attribute `a11y-announce` parsed on any node: format `"<seq>|<politeness>|<kind>|<activity_id>|<display_text>"`:

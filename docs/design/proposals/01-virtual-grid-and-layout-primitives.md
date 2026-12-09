@@ -5,7 +5,7 @@
 - **Primary Goals:**
   1. Add four composable, general-purpose primitives to `host-scene` and `platform/Advanced.roc`: **virtualized `prim-scroll` viewports**, **full CSS Grid track templates**, **sticky positioning**, and **in-scene drag-and-drop**.
   2. Build a pure-Roc, custom-cell enterprise **`DataGrid`**, **`ListView`**, and **`TreeGrid`** layer directly on `Engine.table_view_counted` / `Engine.ordered_view_counted` and these primitives.
-  3. Progressively and completely **retire `host/src/scene/collections.rs` (6,671 LOC)** while preserving 100% backward compatibility for existing `Ui.data_grid`, `Ui.list_view`, and `Ui.tree_view` callers.
+  3. Completely **retire `host/src/scene/collections.rs` (6,671 LOC)** and `Win.Features.grid` by upgrading `Ui.data_grid`, `Ui.list_view`, and `Ui.tree_view` directly onto the pure-Roc virtualized architecture (pre-1.0: no compatibility shims or duplicate `virtual_*` APIs).
 
 ---
 
@@ -271,7 +271,7 @@ When `!self.grid_tracks.is_empty()` or `!self.grid_row_tracks.is_empty()`:
 - `style.grid_template_columns = self.grid_tracks.clone()`
 - `style.grid_template_rows = self.grid_row_tracks.clone()`
 - `align_items` defaults to `AlignItems::STRETCH` unless explicitly overridden.
-- `layout-grid-columns` remains untouched when `grid_tracks` is empty, preserving 100% compatibility with `Ui.grid`.
+- `layout-grid-tracks` supersedes `layout-grid-columns`; update `Ui.grid` to emit `layout-grid-tracks` (`repeat(N, 1fr)` / `repeat(auto-fill, minmax(min_w, 1fr))`) and remove `layout-grid-columns` cleanly in the same phase.
 
 #### 2.3.2 Sticky Positioning (`layout-sticky`) — Layout, Scroll, Paint & Hit-Test
 
@@ -414,7 +414,7 @@ The exact same primitive drives:
 | `platform/Advanced.roc` | Public (`Win.Advanced` / `pf.Advanced`) | Ergonomic, type-safe low-level builders (`virtual_scroll`, `grid_container`, `grid_item`, `sticky_box`, `draggable`, `drop_zone`, `scroll_to_index`, `VirtualViewport` opaque state) for custom virtual lists, kanban boards, timelines, and dashboards |
 | `platform/FluentDataGrid.roc` | Platform-private (re-exported via `Ui`) | Pure-Roc Fluent 2 enterprise `DataGrid`: `GridController`, custom `Elem(ctx)` cells, typed inline editors, resize/reorder/pin, multi-column sort, header filter popovers, grouping + sticky summary totals, checkbox multi-select, TSV/CSV export |
 | `platform/FluentCollections.roc` | Platform-private (re-exported via `Ui`) | Pure-Roc Fluent 2 virtualized `ListView` and `TreeGrid` / `TreeView` built on `Advanced.virtual_scroll` + `layout-grid-tracks` + `layout-sticky` |
-| `platform/Ui.roc` | Public (`Win.Ui` / `pf.Ui`) | Public high-level API: new `Ui.virtual_data_grid`, `Ui.virtual_list_view`, `Ui.tree_grid`, plus 100% backward-compatible `Ui.data_grid`, `Ui.list_view`, `Ui.tree_view` |
+| `platform/Ui.roc` | Public (`Win.Ui` / `pf.Ui`) | Public high-level API: upgraded pure-Roc virtualized `Ui.data_grid`, `Ui.list_view`, `Ui.tree_view`, and `Ui.tree_grid` (single canonical API per control — no parallel `virtual_*` duplicates) |
 
 #### 2.5.2 Anatomy of the Pure-Roc Enterprise DataGrid
 
@@ -484,7 +484,7 @@ prim-box [a11y-role="grid", a11y-row-count=N, a11y-col-count=C, border=@grid.lin
 Once `Ui.list_view`, `Ui.tree_view`, and `Ui.data_grid` delegate to the pure-Roc implementations:
 - **Deleted:** `host/src/scene/collections.rs` (**6,671 LOC**), `host/src/scene/collections_tests.rs`, `CollectionWidget`, `CollectionTarget`, `CollectionKind`, `SYNTH_COLLECTION_TAG`, `SceneHost.collections`, `SceneTokens::{list_view_palette, tree_view_palette, data_grid_palette}`, and the collection bypass checks in `host/src/scene/surface_bridge.rs:206,230,277,666,736`.
 - **Unlocked:** `surface_bridge.rs::apply_fast_sync_changes` now runs on single-cell text/attribute updates inside every `DataGrid`, `ListView`, and `TreeGrid` — reducing single-cell edit sync from a full tree walk to `O(1)` (`<= 3` nodes touched).
-- **Retained for ABI compatibility:** `roc_windows_register_grid` (`Feature::Grid = 4`) remains a 3-line no-op registration in `host/src/grants.rs` so existing apps declaring `Win.Features.grid` continue to compile and launch unchanged.
+- **Removed cleanly (pre-1.0):** Delete `Win.Features.grid` and `roc_windows_register_grid` (`Feature::Grid = 4`) from `platform/Features.roc`, `platform/FeatureHost.roc`, `platform/main.roc`, and `host/src/grants.rs` once `collections.rs` is retired (update all examples and `docs/allocations.adoc` in the same commit — no no-op stub left behind).
 
 ---
 
@@ -1207,17 +1207,17 @@ New Observatory `Op` counters (`host/src/work.rs`):
 
 ## 5. Migration Strategy & Phased Work Breakdown
 
-### 5.1 Backward Compatibility Guarantees
+### 5.1 Pre-1.0 Direct Upgrade Policy (No Parallel Legacy APIs)
 
-Existing applications using `Ui.list_view`, `Ui.tree_view`, `Ui.data_grid`, `Ui.list_row`, `Ui.list_cell`, `Ui.grid_row`, `Ui.grid_cell`, `Ui.tree_node`, `Ui.rows_by`, and `Win.Features.grid` will experience **zero breaking changes**:
+Because `roc-native-windows` is pre-1.0, this proposal **replaces and refines the existing collection APIs directly** rather than maintaining duplicate legacy and virtualized controls or leaving no-op stubs behind:
 
-| Legacy Public API | 0.4.0 Implementation Strategy | Compatibility Guarantee |
+| Public API | 0.4.0 Direct Upgrade | Clean-up Performed in Same Phase |
 |---|---|---|
-| `Ui.data_grid(props, rows)` + `Ui.grid_row` + `Ui.grid_cell` | Re-implemented in pure Roc (`FluentDataGrid.roc`) on top of `prim-scroll` + `layout-grid-tracks` + `layout-sticky`. Reads `ui-grid-row`/`ui-grid-cell` or delegates directly when using `grid_row`/`grid_cell` builders that now emit `prim-box` + `prim-text` directly! | Exact same Roc signatures, keyboard bindings, TSV paste, validation `Feedback`, UIA roles, and spec locators. **Removes the 1,024-row host cap.** |
-| `Ui.list_view(props, rows)` + `Ui.list_row` + `Ui.list_cell` | Re-implemented in pure Roc (`FluentCollections.roc`) on top of `prim-scroll` + `layout-grid-tracks` + `layout-sticky`. | Exact same signatures, Fluent pill selection, tones/heatmaps, sort chevrons, and spec locators. |
-| `Ui.tree_view(props, nodes)` + `Ui.tree_node` + `Ui.tree_literal` | Re-implemented in pure Roc (`FluentCollections.roc`) using `flatten_tree_visible` + `prim-scroll` virtual viewport. | Exact same signatures, 16 DIP level indent, chevron glyphs, UIA `Level`/`ExpandCollapseState`, and spec locators. |
-| `Ui.rows_by(table, sort, template)` | Preserved untouched for short lists (`Ui.combo_box`, `Ui.list_box`, small tables). Doc-comment recommends `Ui.virtual_data_grid` / `Engine.table_view_counted` for `> 200` rows. | 100% source compatible. |
-| `Win.Features.grid` | Retained as a valid no-op registration (`Feature::Grid = 4`) in `platform/Features.roc` and `host/src/grants.rs`. | Existing `native = [Win.Features.grid, ...]` compiles and runs unchanged. |
+| `Ui.data_grid` | Upgraded directly to the pure-Roc virtualized implementation (`prim-scroll` + `layout-grid-tracks` + `layout-sticky`) with `TextCell`/`CustomCell`, typed inline editors, pinning, multi-sort, and 100k–1M row windowing. | Remove legacy `ui-grid-row`/`ui-grid-cell` host interception; update examples & specs in the same commit. |
+| `Ui.list_view` | Upgraded directly to pure-Roc virtualized `FluentCollections.roc`. | Remove `ListViewWidget` from `host/src/scene/collections.rs`. |
+| `Ui.tree_view` & `Ui.tree_grid` | Upgraded directly to pure-Roc `flatten_tree_visible` + `prim-scroll` virtual viewport. | Remove `TreeViewWidget` from `host/src/scene/collections.rs`. |
+| `Ui.rows_by` | Updated to take a `VirtualViewport` / window directly for collections (or replaced by `Engine.table_view_counted` helpers where appropriate); short choice lists (`combo_box`, `list_box`) use their own lightweight option list. | No silent `every_row` footgun on large tables. |
+| `Win.Features.grid` | **Deleted** once `DataGrid` is 100% pure Roc (zero host grid feature remains to grant). | Remove `roc_windows_register_grid` and update `examples/` + `docs/allocations.adoc`. |
 
 ### 5.2 Phased, Commit-Sized Implementation Plan
 
@@ -1278,6 +1278,6 @@ Each phase is a self-contained, reviewable PR/commit series with explicit file s
 #### Phase 7: Retire `host/src/scene/collections.rs` & Enforce Performance Budgets
 - **Files:**
   - **Remove:** `host/src/scene/collections.rs` (6,671 LOC), `host/src/scene/collections_tests.rs`
-  - **Clean up:** `host/src/scene/mod.rs`, `host/src/scene/surface_bridge.rs` (remove `self.collections` and unlock `apply_fast_sync_changes` for grid cell edits!), `host/src/scene/tokens.rs` (remove legacy `ListViewPalette` / `TreeViewPalette` / `DataGridPalette` structs), `host/src/grants.rs` (move 3-line no-op `roc_windows_register_grid` here)
+  - **Clean up:** `host/src/scene/mod.rs`, `host/src/scene/surface_bridge.rs` (remove `self.collections` and unlock `apply_fast_sync_changes` for grid cell edits!), `host/src/scene/tokens.rs` (remove legacy `ListViewPalette` / `TreeViewPalette` / `DataGridPalette` structs), `host/src/grants.rs` / `platform/Features.roc` (delete `Win.Features.grid` / `roc_windows_register_grid` cleanly and update examples)
   - **Docs:** update `docs/architecture.adoc`, `docs/ui.adoc`, `docs/spec-runner.adoc`, `docs/allocations.adoc`
 - **Exit Criteria:** `blueprint run check` green; all Quint models pass; all specs pass; 100,000-row Observatory benchmark capture meets every latency, zero-turn scroll, allocation, and handle budget in Section 4.3; binary size reduced (measured via `--profile size`).
