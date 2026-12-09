@@ -1,6 +1,7 @@
 app [main, native] { pf: platform "../../../platform/main.roc" }
 
 import Build
+import VariantsStyle
 import pf.Engine exposing [Elem, In, Root, State]
 import pf.Win
 
@@ -9,19 +10,47 @@ main = Engine.program(|| Engine.state(0.I64, view))
 
 native = Win.Features.use([])
 
+design = VariantsStyle.{}
+
+variant_badge : Build.Kind -> { label : Str, tone : Win.Ui.SemanticTone }
+variant_badge = |kind| match kind {
+	Release => { label: "Release", tone: Positive }
+	Development => { label: "Dev", tone: Warning }
+}
+
 ## Everything shown comes from `Build.config`, which was fixed when the app
 ## was built. Rebuild with another `--config` to change it.
 view : State(In(Root, I64), I64) -> Elem(In(Root, I64))
 view = |_state| {
 	config = Build.config
+	badge = variant_badge(config.kind)
 	Win.Ui.window(
-		{ title: Engine.const(Win.Ui.WindowTitle.Title("Variants: ${config.label}")) },
+		{
+			appearance: Engine.const(design.appearance),
+			title: Engine.const(Win.Ui.WindowTitle.Title("Variants: ${config.label}")),
+		},
 		Win.Ui.vstack(
-			{ padding: 24, spacing: 12 },
+			design.page,
 			[
-				Win.Ui.text_with(Engine.const(config.label), { style: Title }),
-				Win.Ui.text(Engine.const("Service: ${config.service}")),
-			].concat(debug_panel(config)),
+				Win.Ui.hstack(
+					design.header,
+					[
+						Win.Ui.text_with(Engine.const(config.label), design.title),
+						Win.Ui.badge(Engine.const(badge.label), { tone: Engine.const(badge.tone) }),
+					],
+				),
+				Win.Ui.panel(
+					design.card,
+					Win.Ui.vstack(
+						design.card_body,
+						[
+							Win.Ui.text(Engine.const("Service: ${config.service}")),
+							Win.Ui.divider({}),
+							Win.Ui.text_with(Engine.const("Values in this window come from Build.config, chosen when the executable was built."), design.caption),
+						].concat(debug_panel(config)),
+					),
+				),
+			],
 		),
 	)
 }
@@ -33,12 +62,18 @@ debug_panel = |config|
 	if config.debug_panel {
 		account = if (config.test_account.is_empty()) "none" else config.test_account
 		[
+			Win.Ui.divider({}),
+			Win.Ui.info_bar({
+				severity: Engine.const(Warning),
+				title: Engine.const("Development build active"),
+				message: Engine.const("Diagnostic tools are compiled into this variant only and are excluded from release builds."),
+			}),
 			Win.Ui.panel(
-				{ border: Outline, width: Fill },
+				design.debug_card,
 				Win.Ui.vstack(
-					{ spacing: 4 },
+					design.debug_body,
 					[
-						Win.Ui.text_with(Engine.const("Debug panel"), { style: BodyStrong }),
+						Win.Ui.text_with(Engine.const("Debug panel"), design.section),
 						Win.Ui.text(Engine.const("Test account: ${account}")),
 					],
 				),
@@ -47,3 +82,6 @@ debug_panel = |config|
 	} else {
 		[]
 	}
+
+expect variant_badge(Release) == { label: "Release", tone: Positive }
+expect variant_badge(Development) == { label: "Dev", tone: Warning }
