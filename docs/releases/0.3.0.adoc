@@ -1,0 +1,318 @@
+= roc-native-windows 0.3.0
+
+This release rebuilds the `Ui` control suite as pure-Roc Fluent 2 controls rendered onto a single DirectComposition surface with retained vector graphics and an `Advanced` authoring seam, and adds effects that wait—TCP/TLS connections, running other programs, streaming worker tasks, job clocks, and preemptive fiber-backed workers with memory budgets—alongside build variants, Windows 11 backdrops, SQLite observatory recording, and structured Roc error tags.
+
+== Roc compiler
+
+Built and tested with Roc `{roc-version}`. Earlier versions may be incompatible.
+Use `roc version` to check your installation.
+https://github.com/roc-lang/nightlies/releases/tag/{roc-version}[Download the tested Roc nightly].
+
+== Use this release
+
+Use this header in the Reading List starter's `src/main.roc`. Update the `pf`
+declaration in an existing app to use the same platform bundle.
+
+[source,roc]
+----
+app [main, native] {
+    logic: "../logic/main.roc",
+    pf: platform "{platform-url}",
+}
+----
+
+The platform uses
+https://github.com/lukewilliamboswell/roc-signals/releases/tag/0.9.0[Roc Signals 0.9.0]
+and wire protocol 25. If your app declares its own Roc Signals dependency,
+update it to 0.9.0 when updating the platform.
+
+== Getting started
+
+With the tested compiler available as `roc`, run this in PowerShell on Windows x64.
+
+[source,powershell]
+----
+$tool = '{cli-url}'
+roc $tool -- init reading-list
+Set-Location reading-list
+roc windows.roc -- test --target x64mingw
+roc windows.roc -- package --target x64mingw
+----
+
+Packaging writes `dist/reading-list-x64mingw.msi`. Use `--target arm64mingw`
+to package for Windows ARM64.
+
+== Fluent 2 controls, retained graphics and single-surface DirectComposition
+
+* `Ui` controls are now built as pure-Roc Fluent 2 controls across six
+  modules—`platform/FluentControls.roc` (leaf, command, input, status,
+  disclosure and choice controls), `platform/FluentPickers.roc` (date and
+  time pickers), `platform/FluentCollections.roc` (virtualised report-style
+  list views and tree views), `platform/FluentDataGrid.roc` (editable data
+  grids), `platform/FluentLayout.roc` (layout containers, scroll views,
+  split panes and typography) and `platform/FluentOverlays.roc` (menus,
+  cascading submenus, flyouts, tooltips and modal dialogs)—in place of
+  Win32 common controls. Each control is composed from eight primitive
+  elements (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`,
+  `prim-text-edit`, `prim-image`, `prim-canvas` and `prim-layer`).
+* Their look follows the specs in `docs/design/fluent/`, whose colours,
+  sizes, timings, keys and UIA properties were read from WinUI 3's own
+  theme resources, templates and automation peers.
+* Controls follow the system as it changes: Light or Dark, High Contrast
+  colours, the accent colour, DPI, reduced motion and the UI font. Design
+  tokens are derived in `platform/FluentTokens.roc`, and semantic `@token`
+  resolution lets primitives resolve colour tokens directly in `host-scene`
+  against the window's active palette without per-control re-derivation or
+  wire churn.
+* Retained vector graphics canvases (`Ui.canvas` and `Ui.CanvasLayer`,
+  backed by `prim-canvas` and `prim-layer`) draw world- and screen-space
+  columnar mark layers (`Rects`, `Lines`, `Shapes`, `Symbols` and `Labels`)
+  over binary column buffers, with interactive pan/zoom/inertia and
+  precision-touchpad gestures, pixel layer caching, colour-blind-safe
+  `Ui.data_viz` palettes, UIA mark exposure and `Ui.canvas_data_table`.
+* Two new pure crates hold the engine: `host-scene` (flexbox and CSS Grid
+  layout, text shaping with true single-line ellipsis, CPU rendering,
+  retained vector graphics and bitmaps, semantic `@token` resolution,
+  input, text editing and transitions) and `host-a11y` (the UI Automation
+  tree through AccessKit).
+* A thin Win32 shell (`SceneHost` and `OverlayBridge` in `host/src/scene/`)
+  renders the entire window scene onto a single DirectComposition surface
+  with premultiplied alpha and zero per-control child HWNDs (falling back
+  to GDI where DirectComposition is unavailable), hosts owned borderless
+  popup surfaces for overlays, routes IME composition, and takes word
+  boundaries from Windows' `icu.dll`. Apps gain no static import of
+  Direct3D, DirectComposition or ICU.
+* Four Quint models check the scene engine: `models/scene_input.qnt`,
+  `models/scene_canvas.qnt`, `models/scene_overlay.qnt` and
+  `models/scene_collections.qnt`.
+* New `Advanced` and `Geometry` modules are exposed alongside `Ui` for
+  authors and pure-Roc packages building custom controls and graphics on
+  top of the retained scene engine with typed `@token` brushes,
+  host-driven state paint and required accessibility descriptors.
+* `Ui` adds `Ui.empty`, `Ui.flyout`, standalone `Ui.tooltip`,
+  `Ui.controlled_split_pane`, `Ui.list_group`, `MenuSubmenu` and menu item
+  icons, `Ui.TreeNodeProps` `icon` (Segoe Fluent Icons glyphs or `.ico`
+  assets), `Ui.data_grid` column sorting and tabular numerals, `Ui.canvas`
+  `on_size` and pointer events, picker constraints and formatting props,
+  and `Ui.text_field` / `Ui.combo_box` focus, submit, read-only,
+  placeholder and feedback options.
+* `Engine.on_document_key` is wired end-to-end on Windows for window-level
+  keyboard shortcuts (`Ctrl+K`, `Ctrl+S`, `F5`, etc.) with IME, modal,
+  overlay and text-input guards. `Chord.primary` now returns one chord
+  (requiring Ctrl on Windows) and `heard` reports the declared primary chord.
+* Restored startup window placements (`WindowStartup`) are clamped to the
+  nearest monitor work area (`MONITOR_DEFAULTTONEAREST`) so windows never
+  open off-screen after monitor changes.
+* `System.locale_info` reads Windows user locale formatting conventions
+  (`GetLocaleInfoEx`) once so apps can format numbers, currencies and CSV
+  synchronously in pure Roc.
+* Programs can declare an explicit environment variable allowlist via
+  `env_vars` on `Engine.ProgramProps`, with hermetic `(env "KEY" "VAL")`
+  test setup in the spec runner.
+* Added the Fluent 2 gallery showcase (`examples/fluent`) and Graphics
+  example (`examples/graphics`), and refreshed all README recordings.
+* The host is built with fat LTO, one codegen unit and size optimisation,
+  with only the layout and rendering features the scene uses.
+
+== Window backdrops
+
+* `Ui.AppearanceProps` takes `backdrop : Backdrop` (default `Solid`).
+  `Mica`, `MicaAlt` and `Acrylic` use the Windows 11 system materials.
+  `ShaderBackdrop({ shader, parameters })` bakes a packaged `ps_5_0`
+  pixel shader into a cached bitmap once per size, DPI, scheme or
+  parameter change. The host fills the shader's `width`, `height`,
+  `aspect`, `scale` and `dark` constants when it declares them.
+* `Ui.PanelSurface` has `ShaderSurface({ shader, parameters })`: an
+  elevated hero card that bakes its own shader for its size.
+* Windows 10, contrast themes, dialogs and a shader that fails to bake
+  fall back to the solid window color. The platform's application manifest
+  now declares Windows 10 and 11 as supported operating systems.
+* The Appearance and Fluent examples showcase the three materials and
+  accent glow shaders.
+
+== TCP and TLS in worker tasks
+
+* `Win.Tcp` opens TCP connections from worker tasks. `connect_tls!` is
+  encrypted and verified from the first byte; `connect!` is plain, and
+  `start_tls!` upgrades it after a protocol's own negotiation, such as
+  LDAP's StartTLS. A `Connection` has `read!`, `write!`, `close!` and the
+  lazy `chunks` and `lines` streams. Every call waits without holding a
+  worker thread, and a task that has used a connection is never run again
+  from the start.
+* Grant endpoints with
+  `Win.Features.tcp({ endpoints: [Exact("ldap.example.com", 636)] })`, or
+  the wider `AnyHostOn(port)` and `AnyEndpoint`. A connect to anything else
+  answers `NotPermitted` before any name is looked up or socket made. The
+  host checks the list at startup: a malformed or repeated endpoint, or
+  more than 64, stops the app with a message naming the entry.
+* TLS uses TLS 1.2 or 1.3 through SChannel and checks the certificate
+  against the Windows certificate store and the name connected to, with no
+  way to turn the check off. `extra_roots` adds trusted roots (PEM) for one
+  connection, such as a private CA, without touching the store.
+* A `Connection` is a host-owned handle: return it from a task, keep it in
+  state and send it to a later task, which carries on mid-conversation,
+  TLS session included. It moves with each send, and dropping its last copy
+  closes it.
+* An app that does not use `Win.Tcp` links none of its code: no Winsock,
+  SChannel or CryptoAPI import.
+
+== Run other programs
+
+* `Win.Cmd` runs other programs from worker tasks. Register
+  `Win.Features.cmd` to use it. Without the registration every call
+  answers `NotPermitted`, no process starts, and the app does not contain
+  the code that starts one. With it, the app and every package it depends
+  on can run any program. Build a command with `Win.Cmd.new` or
+  `Win.Cmd.asset` (a packaged program), then add `args`, `arg_asset`,
+  `arg_file`, `cwd`, `env` and `stderr`. Run it to its end with `output!`,
+  or start it with `spawn!` and read its `stdout`, `stdout_lines` and
+  `stderr` streams. A `Process` also has `write!`, `close_input!`, `wait!`
+  and `kill!`.
+* Arguments reach the program exactly as given. Batch files are refused
+  (`BatchFile`). A program ends when its `Process` is dropped, when its job
+  ends, and when the app closes, together with every program it started.
+* The new Programs example (`examples/programs`) runs a bundled tool and
+  shows its output as it arrives, with a Stop button and the exit code,
+  alongside a bundled PowerShell script and `certutil` on a picked file.
+
+== Preemptive workers, waiting jobs, streaming tasks and job clocks
+
+* Roc worker jobs run on dedicated Windows fiber worker threads with
+  per-job arenas, separate from the native effect pool. Cancelling,
+  superseding, or timing out a worker job stops it promptly—even inside a
+  non-allocating loop—and releases its arena and in-progress files without
+  leaving orphaned threads behind.
+* `Worker.TaskProps` and `Worker.PreparedTaskProps` add optional
+  `memory_expect : [Auto, Mib(U32)]` and `memory_limit : [Unlimited, Mib(U32)]`.
+  `Program.with_worker_budget` sets the pool's memory budget
+  (`[Auto, Mib(U32)]`), overridden by `ROC_HOST_WORKER_BUDGET_MIB` and
+  automatically reduced under Windows low-memory notifications.
+  `Worker.capacity` subscribes to live pool snapshots (`budget`, `reserved`,
+  `committed`, `running`, `waiting_cpu`, `waiting_memory`, `waiting_io`,
+  and `low_memory`).
+* A `crash` inside a worker job answers `Lost(AppCrash)` and exceeding
+  `memory_limit` or system memory answers `Lost(OutOfMemory)` instead of
+  terminating the application.
+* A worker job that waits on the outside world parks its fiber on an IOCP
+  reactor with a deadline heap instead of holding a worker thread or
+  admission slot. Up to 10,000 jobs can wait at once, and the queued-request
+  bound rises from 256 to 10,000.
+* `Worker.stream({ name, run! })` makes a streaming task that delivers
+  updates to the page in order through a bounded queue (up to eight unread
+  updates or 4 MiB, or `keep: Latest`). `Worker.stream_resource` and
+  `stream_resource_when` expose stream state and stop the job on disposal.
+* A worker task can call `System.random_bytes!(count)` (up to 65,536 bytes
+  from Windows CNG), `System.now_ms!()`, `System.monotonic_ms!()` and
+  `System.sleep!(ms)` (waking with ~1 ms resolution without holding a
+  worker thread).
+* Live apps run Roc UI turns asynchronously on a dedicated `roc-engine`
+  thread so painting, window movement, resizing, and non-client chrome stay
+  responsive during long turns while client input is held and replayed in
+  order.
+* An app may now hold 4,096 open files at once (up from 512), and one
+  background job 256. A worker request and answer may each carry up to 64
+  files. A task calling `Files.build!` while holding 256 handles with some
+  still closing now parks until one closes.
+* `Files.build!`, `Builder.append_file!` and `Builder.finish!` return
+  typed `Files.BuildError` results (`TooLarge`, `Unreadable`,
+  `TooManyHandles`, `Unwritable`) instead of crashing.
+* On Windows ARM64 the host still switches worker jobs cooperatively until
+  clock preemption is verified on ARM64 hardware (`ROC_WINDOWS_ARM64_PREEMPT=1`
+  opts in).
+
+== Simulated connections and processes in specs
+
+* The new TCP example (`examples/tcp`) leads with `connect_tls!` to any
+  host on port 443, keeps a connection in state across requests, and
+  streams responses line by line.
+* Specs accept `(tcp-fixture "host" PORT "path")`,
+  `(process-fixture "name" "path")`, `(process-fixture (asset "alias") "path")`
+  and `(job-inputs "path")` in `setup`, plus `(live-effects tcp)` and
+  `(live-effects cmd)`. Without `live-effects`, connections, processes,
+  random draws and job clocks run deterministically on virtual time.
+* `roc windows.roc -- record-fixtures <spec>` records TCP, process and
+  job-input fixtures from a live run (loopback-only unless `--allow-host`
+  names a host).
+* `test --specs DIR` runs specs from an alternate folder, and `(text "...")`
+  now matches `Ui.info_bar` title and message text.
+
+== Build variants
+
+* `build`, `dev`, `test`, `package`, `record` and `record-fixtures` take
+  `--config <name>` and copy `config/<name>/` to `config/selected/` before
+  Roc runs. `package` refuses `dev` and `dev-*` variants, and missing
+  git-ignored files with committed `.example` files fail before Roc runs.
+  See `examples/variants` for a working setup.
+
+== Record performance with the observatory
+
+* Run any build with `--host-observe` or `ROC_HOST_OBSERVE=1` (and optional
+  `--host-observe-detail=summary|standard|full`) to record UI ticks, Roc
+  turns, native syncs, effects, workers, input latency, threads and
+  resource use to a SQLite capture via Windows' built-in `winsqlite3.dll`.
+* `roc windows.roc -- dev --observe[=PATH]` and `test --observe` record
+  captures directly, and `observatory/queries/` provides ready-made SQL
+  reports (`health.sql`, `summary.sql`, `slow_ticks.sql`, `turns.sql`).
+
+== Structured errors and explicit failure causes
+
+* The platform, the `windows.roc` CLI and the build scripts report failures
+  as structured tag unions instead of `Str` messages.
+* Platform services report distinct failure causes rather than folding
+  timeouts and host refusals into one tag: `Engine.environment` returns
+  `EnvironmentError`, `Engine.timer` / `Engine.interval` return
+  `Unavailable` outside signed Unix milliseconds, `System.regional_settings`
+  returns `RegionalFailure`, `System.format_timestamps` and `Ui.RasterError`
+  add `TimedOut` / `Refused`, and `Folder.files` / `Folder.children` return
+  `FolderListError`.
+* `Engine.WorkFault` gains `Interrupted`, `HandleUnavailable` and
+  `ExclusiveInPreparation`. `Worker.Capacity` gains `waiting_io`.
+
+== MSI packager marker check
+
+* `roc-windows-msi` now parses executables with the `object` crate, judging
+  sections by virtual size as the Windows loader does and rejecting
+  truncated or malformed PE resource directories. The fix reaches
+  `windows.roc -- package` with the next packager release pinned in
+  `packaging/msi-release.sha256`.
+
+== Breaking: native features in `native`
+
+* A `Win.Features` registration is now an opaque value, not an effectful
+  function, so the names lose their `!`. Replace each
+  `Win.Features.<name>!` in `native` with `Win.Features.<name>`, for example
+  `native = Win.Features.use([Win.Features.direct3d, Win.Features.files])`.
+* Listing a feature twice in `native` stops the app at startup with a
+  message naming the entry.
+* HTTP origins are granted in `native`, not in `windows.json`. Replace
+  `Win.Features.http` with `Win.Features.http({ origins: [...] })`, listing
+  the origins from the old `capabilities.http.origins`, and remove
+  `capabilities` from `windows.json`. `windows.json` now holds package
+  identity only.
+
+To migrate an app that fetched HTTP, move its origins from `windows.json`:
+
+[source,json]
+----
+{ "capabilities": { "version": 1, "http": { "origins": ["https://api.example.com"] } } }
+----
+
+into the registration in `src/main.roc`, then delete `capabilities`, or the
+whole file if nothing else is left in it:
+
+[source,roc]
+----
+native = Win.Features.use([Win.Features.http({ origins: ["https://api.example.com"] })])
+----
+
+== Known issues
+
+* The tested Roc nightly can miscompile `List.map` over UI elements or
+  signals under `--opt=speed`, the default for `build` and `package`.
+  If an app crashes while mounting a window, try `--profile size` or
+  construct the list with a fold.
+  https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391].
+* With the tested Roc nightly, a crashing compile-time constant in an
+  imported module can stop a warm-cache build with a compiler access
+  violation instead of the message naming the file. The build still fails,
+  and `roc check --no-cache` prints the message.

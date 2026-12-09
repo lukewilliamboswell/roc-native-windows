@@ -121,6 +121,7 @@ def rust_graph(manifest, target, notices):
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version=1", "--manifest-path", str(manifest), "--filter-platform", target))
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     records = {pkg["id"]: pkg for pkg in metadata["packages"]}
+    workspace_members = set(metadata["workspace_members"])
     root = metadata["resolve"]["root"]
     used = set()
     edges = []
@@ -144,7 +145,7 @@ def rust_graph(manifest, target, notices):
     for ident in sorted(used):
         pkg = records[ident]
         name, version = pkg["name"], pkg["version"]
-        if ident == root:
+        if ident in workspace_members and pkg["source"] is None:
             components[ident] = package(name, version, REPO, "UPL-1.0", comment=f"Workspace crate for {target}.")
             continue
         if pkg["source"] != REGISTRY:

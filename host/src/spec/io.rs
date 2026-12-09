@@ -528,7 +528,10 @@ pub(crate) fn simulate_job_inputs(time: bool, entropy: bool, now: i64, mono: u64
         entropy,
     };
     if time {
+        #[cfg(windows)]
         crate::effects::simulation_time(mono);
+        #[cfg(not(windows))]
+        let _ = mono;
     }
 }
 
@@ -540,7 +543,10 @@ pub(crate) fn publish_clocks(now: i64, mono: u64) {
     if simulation.clocks.is_some() {
         simulation.clocks = Some((now, mono));
         drop(simulation);
+        #[cfg(windows)]
         crate::effects::simulation_time(mono);
+        #[cfg(not(windows))]
+        let _ = mono;
     }
 }
 
