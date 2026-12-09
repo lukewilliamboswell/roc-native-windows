@@ -38,6 +38,9 @@ Primitive := [].{
 	## Positioning mode (`layout-pos`).
 	Position : [Relative, Absolute]
 
+	## CSS Grid column track specification (`layout-grid-columns`).
+	GridColumns : [NoGrid, FixedColumns(U32), AutoFill(F32)]
+
 	## Layout properties shared by all `prim-*` elements.
 	Layout := {
 		dir : Direction ?? Column,
@@ -58,6 +61,9 @@ Primitive := [].{
 		inset : Insets ?? Insets.{ top: Auto, right: Auto, bottom: Auto, left: Auto },
 		wrap : Bool ?? Bool.False,
 		stack_below : F32 ?? 0.0,
+		grid_columns : GridColumns ?? NoGrid,
+		row_gap : F32 ?? 0.0,
+		col_gap : F32 ?? 0.0,
 	}.{
 		is_eq : _
 	}
@@ -1143,6 +1149,14 @@ Primitive := [].{
 		Absolute => "absolute"
 	}
 
+	## `fixed:<N>` or `auto-fill:<min_w>`, or absent when not a grid.
+	encode_grid_columns : GridColumns -> [Absent, Present(Str)]
+	encode_grid_columns = |cols| match cols {
+		NoGrid => Absent
+		FixedColumns(count) => if (count > 0) Present("fixed:${count.to_str()}") else Absent
+		AutoFill(min_w) => if (min_w > 0.0) Present("auto-fill:${min_w.to_str()}") else Absent
+	}
+
 	encode_border_width : BorderWidth -> Str
 	encode_border_width = |bw| match bw {
 		Uniform(w) => w.to_str()
@@ -1815,6 +1829,9 @@ layout_attrs = |sig| [
 	Engine.attr_presence("layout-inset", sig.map(|l| if (has_any_inset(l.inset)) Present(Primitive.encode_insets(l.inset)) else Absent)),
 	Engine.attr_presence("layout-wrap", sig.map(|l| if (l.wrap) Present("wrap") else Absent)),
 	Engine.attr_presence("layout-stack-below", sig.map(|l| if (l.stack_below > 0.0) Present(l.stack_below.to_str()) else Absent)),
+	Engine.attr_presence("layout-grid-columns", sig.map(|l| Primitive.encode_grid_columns(l.grid_columns))),
+	Engine.attr_presence("layout-row-gap", sig.map(|l| if (l.row_gap > 0.0) Present(l.row_gap.to_str()) else Absent)),
+	Engine.attr_presence("layout-col-gap", sig.map(|l| if (l.col_gap > 0.0) Present(l.col_gap.to_str()) else Absent)),
 ]
 
 paint_attrs : Signal(ctx, Primitive.Paint) -> List(Attr(ctx))
@@ -2903,5 +2920,31 @@ expect {
 		and styled.line_height == 24.0
 		and styled.italic == Bool.True
 		and styled.tabular == Bool.True
+		and bytes > 0
+}
+
+## CSS Grid columns and dual-axis gap fields preserve defaults, encode cleanly, and mount.
+expect {
+	defaults = Primitive.Layout.{}
+	fixed = Primitive.Layout.{ grid_columns: FixedColumns(3), col_gap: 12.0, row_gap: 8.0 }
+	auto_fill = Primitive.Layout.{ grid_columns: AutoFill(120.0), col_gap: 16.0, row_gap: 10.0 }
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Primitive.box(
+				{ layout: Engine.const(fixed) },
+				[Primitive.box({ layout: Engine.const(auto_fill) }, [])],
+			),
+		),
+	)
+	defaults.grid_columns == NoGrid
+		and defaults.row_gap == 0.0
+		and defaults.col_gap == 0.0
+		and Primitive.encode_grid_columns(NoGrid) == Absent
+		and Primitive.encode_grid_columns(FixedColumns(3)) == Present("fixed:3")
+		and Primitive.encode_grid_columns(FixedColumns(0)) == Absent
+		and Primitive.encode_grid_columns(AutoFill(120.0)) == Present("auto-fill:120")
+		and Primitive.encode_grid_columns(AutoFill(0.0)) == Absent
+		and fixed.col_gap == 12.0
+		and fixed.row_gap == 8.0
 		and bytes > 0
 }

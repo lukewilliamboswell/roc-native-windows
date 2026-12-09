@@ -4,16 +4,16 @@ use kurbo::{Point, Rect};
 use peniko::Color;
 use taffy::style::{
     AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
-    LengthPercentageAuto, Position, Style,
+    LengthPercentageAuto, Position, RepetitionCount, Style,
 };
-use taffy::style_helpers::{auto, length, percent};
+use taffy::style_helpers::{auto, fr, length, minmax, percent, repeat};
 
 use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
     A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, CursorKind,
     EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule,
-    InputMode, LayoutDir, PickMode, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, StrokeCap,
-    StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
+    GridColumns, InputMode, LayoutDir, PickMode, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind,
+    StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -44,6 +44,12 @@ pub struct LayoutProps {
     /// container whose available width is below this lays out as a column.
     /// `0` disables the breakpoint.
     pub stack_below: f32,
+    /// CSS Grid column track specification (`layout-grid-columns`).
+    pub grid_columns: GridColumns,
+    /// Explicit vertical gap between rows (`layout-row-gap`); falls back to `gap`.
+    pub row_gap: Option<f32>,
+    /// Explicit horizontal gap between columns (`layout-col-gap`); falls back to `gap`.
+    pub col_gap: Option<f32>,
 }
 
 impl Default for LayoutProps {
@@ -67,6 +73,9 @@ impl Default for LayoutProps {
             inset: [auto(), auto(), auto(), auto()],
             wrap: false,
             stack_below: 0.0,
+            grid_columns: GridColumns::None,
+            row_gap: None,
+            col_gap: None,
         }
     }
 }
@@ -96,8 +105,8 @@ impl LayoutProps {
                 FlexWrap::NoWrap
             },
             gap: taffy::Size {
-                width: length(self.gap),
-                height: length(self.gap),
+                width: length(self.col_gap.unwrap_or(self.gap)),
+                height: length(self.row_gap.unwrap_or(self.gap)),
             },
             padding: taffy::Rect {
                 top: LengthPercentage::length(self.pad.top),
@@ -142,6 +151,28 @@ impl LayoutProps {
             },
             ..Default::default()
         };
+
+        match self.grid_columns {
+            GridColumns::None => {}
+            GridColumns::Fixed(n) => {
+                style.display = Display::Grid;
+                style.grid_template_columns =
+                    vec![repeat(RepetitionCount::Count(n), vec![fr(1.0)])];
+                if style.align_items == AlignItems::default() {
+                    style.align_items = AlignItems::STRETCH;
+                }
+            }
+            GridColumns::AutoFill(min_w) => {
+                style.display = Display::Grid;
+                style.grid_template_columns = vec![repeat(
+                    RepetitionCount::AutoFill,
+                    vec![minmax(length(min_w), fr(1.0))],
+                )];
+                if style.align_items == AlignItems::default() {
+                    style.align_items = AlignItems::STRETCH;
+                }
+            }
+        }
 
         if clip_overflow {
             style.overflow = taffy::Point {
@@ -608,6 +639,29 @@ pub fn parse_inset(value: &str) -> Option<[LengthPercentageAuto; 4]> {
         parse_length_pct_auto(parts[2])?,
         parse_length_pct_auto(parts[3])?,
     ])
+}
+
+/// Parse `layout-grid-columns` (`fixed:<N>` with `N >= 1` or `auto-fill:<min_w>` with `min_w > 0`).
+#[must_use]
+pub fn parse_grid_columns(value: &str) -> GridColumns {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix("fixed:") {
+        if let Ok(n) = rest.trim().parse::<u16>()
+            && n >= 1
+        {
+            return GridColumns::Fixed(n);
+        }
+        return GridColumns::None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("auto-fill:") {
+        if let Some(min_w) = parse_f32(rest)
+            && min_w > 0.0
+        {
+            return GridColumns::AutoFill(min_w);
+        }
+        return GridColumns::None;
+    }
+    GridColumns::None
 }
 
 /// Parse `layout-align` (`start` | `center` | `end` | `stretch`).

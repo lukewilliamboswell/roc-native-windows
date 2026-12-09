@@ -17,10 +17,10 @@ use taffy::prelude::{AvailableSpace, Size, TaffyTree};
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
     apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
-    parse_elevation_border, parse_f32, parse_fill_rule, parse_gradient, parse_inset, parse_justify,
-    parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars, parse_signed_edges,
-    parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
-    parse_transitions, resolve_font_stack,
+    parse_elevation_border, parse_f32, parse_fill_rule, parse_gradient, parse_grid_columns,
+    parse_inset, parse_justify, parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars,
+    parse_signed_edges, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
+    parse_stroke_scaling, parse_transform, parse_transitions, resolve_font_stack,
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
@@ -31,8 +31,9 @@ use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
     A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths, FillRule,
-    InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode, PointerButton,
-    PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign, TextWrap, Transform2D,
+    GridColumns, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode,
+    PointerButton, PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign, TextWrap,
+    Transform2D,
 };
 use crate::viewport::{
     GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, Motion, ViewportChange, ViewportFrame,
@@ -1104,6 +1105,37 @@ impl Scene {
                     layout_changed = true;
                 }
             }
+            "layout-grid-columns" => {
+                let grid_columns = parse_grid_columns(value);
+                if node.layout_props.grid_columns != grid_columns {
+                    node.layout_props.grid_columns = grid_columns;
+                    layout_changed = true;
+                }
+            }
+            "layout-row-gap" => {
+                let row_gap = parse_f32(value).filter(|&v| v >= 0.0);
+                let changed = match (node.layout_props.row_gap, row_gap) {
+                    (Some(a), Some(b)) => (a - b).abs() > f32::EPSILON,
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
+                    node.layout_props.row_gap = row_gap;
+                    layout_changed = true;
+                }
+            }
+            "layout-col-gap" => {
+                let col_gap = parse_f32(value).filter(|&v| v >= 0.0);
+                let changed = match (node.layout_props.col_gap, col_gap) {
+                    (Some(a), Some(b)) => (a - b).abs() > f32::EPSILON,
+                    (None, None) => false,
+                    _ => true,
+                };
+                if changed {
+                    node.layout_props.col_gap = col_gap;
+                    layout_changed = true;
+                }
+            }
 
             // --- Paint attrs ---
             "fill" => {
@@ -1771,6 +1803,7 @@ impl Scene {
             .filter_map(|id| {
                 let n = nodes.get(id)?;
                 (n.layout_props.dir == LayoutDir::Row
+                    && n.layout_props.grid_columns == GridColumns::None
                     && n.layout_props.stack_below > 0.0
                     && !n.children.is_empty())
                 .then_some((*id, n.layout_props.stack_below))
@@ -1860,7 +1893,8 @@ impl Scene {
                 .new_leaf_with_context(taffy::Style::default(), None)
                 .expect("taffy leaf");
         };
-        let is_stack = node.layout_props.dir == LayoutDir::Stack;
+        let is_stack = node.layout_props.dir == LayoutDir::Stack
+            && node.layout_props.grid_columns == GridColumns::None;
         let is_scroll = node.kind == NodeKind::Scroll;
         let clip_overflow = node.paint_props.clip || is_scroll;
         let mut style = node.layout_props.to_taffy_style(

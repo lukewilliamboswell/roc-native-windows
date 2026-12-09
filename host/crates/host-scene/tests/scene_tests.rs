@@ -1268,3 +1268,170 @@ fn observes_size_emits_on_initial_layout_dedups_and_reemits_on_resize() {
         }]
     );
 }
+
+#[test]
+fn layout_grid_fixed_columns_and_dual_axis_gaps() {
+    let mut scene = Scene::new();
+    // 3 columns with 10 DIP col-gap inside 320 DIP -> each column is (320 - 20) / 3 = 100 DIP.
+    let grid = make_box(&mut scene, 1, "320", "auto");
+    scene.set_attr(grid, "layout-grid-columns", "fixed:3");
+    scene.set_attr(grid, "layout-col-gap", "10");
+    scene.set_attr(grid, "layout-row-gap", "20");
+
+    // 5 children -> 2 rows: row 0 has 3 items (tallest 60 DIP stretches siblings),
+    // row 1 has 2 items (height 30 DIP).
+    let c0 = make_box(&mut scene, 2, "auto", "auto");
+    scene.set_attr(c0, "layout-min-h", "40");
+    let c1 = make_box(&mut scene, 3, "auto", "auto");
+    scene.set_attr(c1, "layout-min-h", "60");
+    let c2 = make_box(&mut scene, 4, "auto", "auto");
+    scene.set_attr(c2, "layout-min-h", "30");
+    let c3 = make_box(&mut scene, 5, "auto", "30");
+    let c4 = make_box(&mut scene, 6, "auto", "30");
+
+    scene.set_children(grid, &[c0, c1, c2, c3, c4]);
+    scene.set_root(Some(grid));
+    scene.layout(320.0, 400.0, 1.0);
+
+    let r0 = scene.node(c0).unwrap().abs_rect;
+    let r1 = scene.node(c1).unwrap().abs_rect;
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    let r3 = scene.node(c3).unwrap().abs_rect;
+    let r4 = scene.node(c4).unwrap().abs_rect;
+
+    // Row 0: 3 equal 100 DIP columns separated by 10 DIP col-gap.
+    assert!((r0.x0 - 0.0).abs() < 0.1 && (r0.width() - 100.0).abs() < 0.1);
+    assert!((r1.x0 - 110.0).abs() < 0.1 && (r1.width() - 100.0).abs() < 0.1);
+    assert!((r2.x0 - 220.0).abs() < 0.1 && (r2.width() - 100.0).abs() < 0.1);
+    assert_eq!((r0.y0, r1.y0, r2.y0), (0.0, 0.0, 0.0));
+    // Default align_items stretches row 0 items to the row track height (60 DIP).
+    assert!((r0.height() - 60.0).abs() < 0.1, "r0 stretched: {r0:?}");
+    assert!((r1.height() - 60.0).abs() < 0.1, "r1 height: {r1:?}");
+    assert!((r2.height() - 60.0).abs() < 0.1, "r2 stretched: {r2:?}");
+
+    // Row 1 starts at 60 + 20 (row-gap) = 80 DIP with identical column widths.
+    assert!((r3.y0 - 80.0).abs() < 0.1 && (r3.x0 - 0.0).abs() < 0.1);
+    assert!((r4.y0 - 80.0).abs() < 0.1 && (r4.x0 - 110.0).abs() < 0.1);
+    assert!((r3.width() - 100.0).abs() < 0.1 && (r4.width() - 100.0).abs() < 0.1);
+    assert!((scene.node(grid).unwrap().abs_rect.height() - 110.0).abs() < 0.1);
+
+    // Invalid or empty grid-columns clears back to GridColumns::None.
+    for invalid in ["fixed:0", "auto-fill:0", "auto-fill:-10", "bogus", ""] {
+        scene.set_attr(grid, "layout-grid-columns", "fixed:3");
+        scene.set_attr(grid, "layout-grid-columns", invalid);
+        assert_eq!(
+            scene.node(grid).unwrap().layout_props.grid_columns,
+            host_scene::types::GridColumns::None,
+            "invalid value {invalid:?} should clear grid_columns"
+        );
+    }
+}
+
+#[test]
+fn layout_grid_auto_fill_reflows_with_available_width() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "100%", "100%");
+    let grid = make_box(&mut scene, 2, "100%", "auto");
+    scene.set_attr(grid, "layout-grid-columns", "auto-fill:120");
+    scene.set_attr(grid, "layout-col-gap", "10");
+    scene.set_attr(grid, "layout-row-gap", "12");
+
+    let items: Vec<NodeId> = (3..=6)
+        .map(|id| make_box(&mut scene, id, "auto", "30"))
+        .collect();
+    scene.set_children(grid, &items);
+    scene.set_children(root, &[grid]);
+    scene.set_root(Some(root));
+
+    // At 400 DIP width: 3 * 120 + 2 * 10 = 380 <= 400 -> 3 columns.
+    scene.layout(400.0, 300.0, 1.0);
+    let rects_400: Vec<_> = items
+        .iter()
+        .map(|&id| scene.node(id).unwrap().abs_rect)
+        .collect();
+    assert_eq!(rects_400[0].y0, 0.0);
+    assert_eq!(rects_400[1].y0, 0.0);
+    assert_eq!(rects_400[2].y0, 0.0);
+    assert!(
+        (rects_400[3].y0 - 42.0).abs() < 0.1,
+        "4th item wraps to row 1 at 30 + 12 = 42: {:?}",
+        rects_400[3]
+    );
+    let expected_w3 = (400.0 - 20.0) / 3.0;
+    for r in &rects_400 {
+        assert!(
+            (r.width() - expected_w3).abs() <= 1.0,
+            "3-col width ~{expected_w3}, got {:?}",
+            r
+        );
+    }
+    assert_eq!(rects_400[0].x0, 0.0);
+    assert_eq!(rects_400[2].x1, 400.0);
+
+    // At 260 DIP width: 2 * 120 + 1 * 10 = 250 <= 260 < 380 -> reflows to 2 columns.
+    scene.layout(260.0, 300.0, 1.0);
+    let rects_260: Vec<_> = items
+        .iter()
+        .map(|&id| scene.node(id).unwrap().abs_rect)
+        .collect();
+    assert_eq!(rects_260[0].y0, 0.0);
+    assert_eq!(rects_260[1].y0, 0.0);
+    assert!(
+        (rects_260[2].y0 - 42.0).abs() < 0.1,
+        "3rd item wraps to row 1 at 260 DIP: {:?}",
+        rects_260[2]
+    );
+    assert!((rects_260[3].y0 - 42.0).abs() < 0.1);
+    let expected_w2 = (260.0 - 10.0) / 2.0;
+    for r in &rects_260 {
+        assert!(
+            (r.width() - expected_w2).abs() <= 1.0,
+            "2-col width ~{expected_w2}, got {:?}",
+            r
+        );
+    }
+    assert_eq!(rects_260[0].x0, 0.0);
+    assert_eq!(rects_260[1].x1, 260.0);
+}
+
+#[test]
+fn layout_wrap_honors_independent_col_gap_and_row_gap() {
+    let mut scene = Scene::new();
+    let root = make_box(&mut scene, 1, "300", "200");
+    scene.set_attr(root, "layout-dir", "column");
+    scene.set_attr(root, "layout-align", "start");
+
+    // 200 DIP wide: two 80 DIP items + 16 DIP col-gap = 176 <= 200; 3rd item wraps.
+    let bar = make_box(&mut scene, 2, "200", "auto");
+    scene.set_attr(bar, "layout-dir", "row");
+    scene.set_attr(bar, "layout-align", "start");
+    scene.set_attr(bar, "layout-wrap", "wrap");
+    scene.set_attr(bar, "layout-col-gap", "16");
+    scene.set_attr(bar, "layout-row-gap", "6");
+
+    let c1 = make_box(&mut scene, 3, "80", "20");
+    let c2 = make_box(&mut scene, 4, "80", "20");
+    let c3 = make_box(&mut scene, 5, "80", "20");
+    scene.set_children(bar, &[c1, c2, c3]);
+    scene.set_children(root, &[bar]);
+    scene.set_root(Some(root));
+    scene.layout(300.0, 200.0, 1.0);
+
+    let r1 = scene.node(c1).unwrap().abs_rect;
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    let r3 = scene.node(c3).unwrap().abs_rect;
+    assert_eq!((r1.x0, r1.y0), (0.0, 0.0));
+    assert_eq!((r2.x0, r2.y0), (96.0, 0.0), "16 DIP horizontal col-gap");
+    assert_eq!((r3.x0, r3.y0), (0.0, 26.0), "6 DIP vertical row-gap");
+    assert_eq!(scene.node(bar).unwrap().abs_rect.height(), 46.0);
+
+    // Explicit `0` overrides a non-zero `layout-gap`, while empty clears back to `layout-gap`.
+    scene.set_attr(bar, "layout-gap", "10");
+    scene.set_attr(bar, "layout-col-gap", "0");
+    scene.set_attr(bar, "layout-row-gap", "");
+    scene.layout(300.0, 200.0, 1.0);
+    let r2 = scene.node(c2).unwrap().abs_rect;
+    let r3 = scene.node(c3).unwrap().abs_rect;
+    assert_eq!(r2.x0, 80.0, "explicit col-gap=0 overrides layout-gap");
+    assert_eq!(r3.y0, 30.0, "cleared row-gap falls back to layout-gap=10");
+}

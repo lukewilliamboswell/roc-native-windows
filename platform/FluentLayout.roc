@@ -54,6 +54,17 @@ FluentLayout := [].{
 		padding : Padding ?? 0,
 	}
 
+	## Column track specification for a responsive grid container.
+	GridColumns : [FixedColumns(U32), AutoFill({ min_width : U32 })]
+
+	## Responsive grid layout properties in device-independent pixels.
+	GridProps := {
+		columns : GridColumns ?? FixedColumns(2),
+		column_gap : U32 ?? 12,
+		row_gap : U32 ?? 12,
+		padding : Padding ?? 0,
+	}
+
 	## Surface fill of a panel: inset layer, elevated card, accent tint or the parent ground.
 	PanelSurface : [Inset, Elevated, AccentTint, Transparent]
 
@@ -155,6 +166,16 @@ FluentLayout := [].{
 		height : SizeSpec ?? Fill,
 	}
 
+	## Uncontrolled resizable two-pane split container properties in
+	## device-independent pixels, matching `Ui.SplitPaneProps`.
+	UncontrolledSplitPaneProps := {
+		orientation : SplitOrientation ?? Horizontal,
+		initial_primary : U32 ?? 260,
+		min_primary : U32 ?? 140,
+		min_secondary : U32 ?? 180,
+		height : SizeSpec ?? Fill,
+	}
+
 	## Named entries of the Fluent 2 type ramp (`tokens.json` `typography.ramp`).
 	TypeRamp : [Caption, Body, BodyStrong, BodyLarge, BodyLargeStrong, Subtitle, Title, TitleLarge, Display]
 
@@ -188,6 +209,7 @@ FluentLayout := [].{
 		style : TextStyle ?? Body,
 		tone : TextTone ?? PrimaryText,
 		align : [Start, Center, End] ?? Start,
+		numerals : [Proportional, Tabular] ?? Proportional,
 		font : TextFont ?? SystemFont,
 		width : [Natural, Fill] ?? Natural,
 	}
@@ -259,18 +281,17 @@ FluentLayout := [].{
 	wrap : WrapProps, List(Elem(ctx)) -> Elem(ctx)
 	wrap = |props, children| Primitive.box(
 		{
-			layout: Engine.const(
-				Primitive.Layout.{
-					dir: Row,
-					gap: props.spacing_x.to_f32(),
-					pad: FluentLayout.padding_dips(props.padding),
-					align: Start,
-					wrap: Bool.True,
-				},
-			),
-			extra_attrs: [
-				Engine.attr("layout-row-gap", props.spacing_y.to_str()),
-			],
+			layout: Engine.const(FluentLayout.wrap_layout(props)),
+		},
+		children,
+	)
+
+	## Lay out children in equal-width column tracks with equalized row heights.
+	grid : GridProps, List(Elem(ctx)) -> Elem(ctx)
+	grid = |props, children| Primitive.box(
+		{
+			layout: Engine.const(FluentLayout.grid_layout(props)),
+			extra_attrs: [Engine.attr("spec-kind", "grid")],
 		},
 		children,
 	)
@@ -390,6 +411,58 @@ FluentLayout := [].{
 		split_pane_view(props, first, second, strip)
 	}
 
+	## Self-hosted uncontrolled split pane matching `Ui.split_pane`. Keeps both
+	## `Elem(ctx)` panes directly in `ctx` under a `prim-box` carrying
+	## `spec-kind="split-pane"`, `split-orientation`, `split-initial-primary`,
+	## `split-min-primary`, `split-min-secondary`, and `split-height`, plus a
+	## zero-sized `spec-kind="split-theme"` child subscribed to `roc-system-facts`.
+	hosted_uncontrolled_split_pane : UncontrolledSplitPaneProps, Elem(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_uncontrolled_split_pane = |props, primary, secondary| {
+		orientation = props.orientation
+		initial = FluentLayout.clamp_split_value(
+			FluentLayout.split_value(Primary(props.initial_primary)),
+			props.min_primary,
+			props.min_secondary,
+		)
+		layouts = FluentLayout.split_pane_layouts(initial, Expanded, orientation, props.min_primary, props.min_secondary)
+		pane = |layout, content| Primitive.box(
+			{
+				layout: Engine.const(layout),
+				paint: Engine.const(Primitive.Paint.{ clip: Bool.True }),
+			},
+			[content],
+		)
+		theme_carrier = FluentControls.with_system_facts(
+			|facts, facts_attr| Primitive.box(
+				{
+					layout: Engine.const(Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) }),
+					extra_attrs: [Engine.attr("spec-kind", "split-theme"), facts_attr]
+						.concat(splitter_theme_attrs(facts.map(|f| FluentLayout.splitter_tokens(FluentTokens.derive(f))))),
+				},
+				[],
+			),
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(split_container_layout(orientation, props.height)),
+				paint: Engine.const(Primitive.Paint.{ clip: Bool.True }),
+				extra_attrs: [
+					Engine.attr("spec-kind", "split-pane"),
+					Engine.attr("split-orientation", if (orientation == Horizontal) "horizontal" else "vertical"),
+					Engine.attr("split-initial-primary", props.initial_primary.to_str()),
+					Engine.attr("split-min-primary", props.min_primary.to_str()),
+					Engine.attr("split-min-secondary", props.min_secondary.to_str()),
+					Engine.attr("split-height", size_spec_word(props.height)),
+				].concat(splitter_theme_attrs(Engine.const(FluentLayout.splitter_tokens(FluentTokens.default_light)))),
+			},
+			[
+				theme_carrier,
+				pane(layouts.first, primary),
+				pane(layouts.second, secondary),
+			],
+		)
+	}
+
 	# --- Typography ---
 
 	## A Body label whose text follows a signal.
@@ -478,6 +551,30 @@ FluentLayout := [].{
 			SpaceBetween => Between
 		},
 		stack_below: if (dir == Row) props.stack_below.to_f32() else 0.0,
+	}
+
+	## Map wrap props onto a `prim-box` wrapping row layout with independent horizontal and vertical gaps.
+	wrap_layout : WrapProps -> Primitive.Layout
+	wrap_layout = |props| Primitive.Layout.{
+		dir: Row,
+		col_gap: props.spacing_x.to_f32(),
+		row_gap: props.spacing_y.to_f32(),
+		pad: FluentLayout.padding_dips(props.padding),
+		align: Start,
+		wrap: Bool.True,
+	}
+
+	## Map grid props onto a `prim-box` CSS Grid layout with equal-height rows.
+	grid_layout : GridProps -> Primitive.Layout
+	grid_layout = |props| Primitive.Layout.{
+		grid_columns: match props.columns {
+			FixedColumns(count) => FixedColumns(count.max(1))
+			AutoFill({ min_width }) => AutoFill(min_width.max(1).to_f32())
+		},
+		col_gap: props.column_gap.to_f32(),
+		row_gap: props.row_gap.to_f32(),
+		pad: FluentLayout.padding_dips(props.padding),
+		align: Stretch,
 	}
 
 	## Map panel sizing and padding onto a `prim-box` column layout.
@@ -846,6 +943,7 @@ FluentLayout := [].{
 			},
 			line_height: ramp.line_height,
 			italic,
+			tabular: props.numerals == Tabular,
 		}
 	}
 
@@ -884,6 +982,13 @@ optional_px = |dip| if (dip == 0) Auto else Px(dip.to_f32())
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
 
+size_spec_word : FluentLayout.SizeSpec -> Str
+size_spec_word = |spec| match spec {
+	Natural => "natural"
+	Fixed(dip) => dip.to_str()
+	Fill => "fill"
+}
+
 text_layout : FluentLayout.TextProps -> Primitive.Layout
 text_layout = |props| match props.width {
 	Natural => Primitive.Layout.{}
@@ -919,6 +1024,19 @@ scroll_bar_attrs = |bar| [
 	Engine.attr_s("sv-arrow-disabled", bar.map(|b| FluentTokens.format_rgba(b.arrow_disabled))),
 	Engine.attr_s("sv-hc", bar.map(|b| bool_word(b.high_contrast))),
 	Engine.attr_s("sv-reduced-motion", bar.map(|b| bool_word(b.reduced_motion))),
+]
+
+splitter_theme_attrs : Signal(ctx, FluentLayout.SplitterTokens) -> List(Attr(ctx))
+splitter_theme_attrs = |st| [
+	Engine.attr_s("split-rest", st.map(|s| FluentTokens.format_rgba(s.rest))),
+	Engine.attr_s("split-hover", st.map(|s| FluentTokens.format_rgba(s.hover))),
+	Engine.attr_s("split-pressed", st.map(|s| FluentTokens.format_rgba(s.pressed))),
+	Engine.attr_s("split-dragging", st.map(|s| FluentTokens.format_rgba(s.dragging))),
+	Engine.attr_s("split-disabled", st.map(|s| FluentTokens.format_rgba(s.disabled))),
+	Engine.attr_s("split-grip", st.map(|s| FluentTokens.format_rgba(s.grip))),
+	Engine.attr_s("split-focus-outer", st.map(|s| FluentTokens.format_rgba(s.focus_outer))),
+	Engine.attr_s("split-focus-inner", st.map(|s| FluentTokens.format_rgba(s.focus_inner))),
+	Engine.attr_s("split-reduced-motion", st.map(|s| bool_word(s.reduced_motion))),
 ]
 
 split_container_layout : FluentLayout.SplitOrientation, FluentLayout.SizeSpec -> Primitive.Layout
@@ -1552,4 +1670,50 @@ expect {
 		),
 	)
 	bytes > 0 and hosted_bytes > 0
+}
+
+## Grid, dual-axis wrap, tabular numerals, and uncontrolled hosted split pane resolve cleanly and mount.
+expect {
+	light = FluentTokens.default_light
+	grid_fixed = FluentLayout.grid_layout({ columns: FixedColumns(3), column_gap: 16, row_gap: 8, padding: Axes({ x: 12, y: 6 }) })
+	grid_clamped = FluentLayout.grid_layout({ columns: FixedColumns(0) })
+	grid_auto = FluentLayout.grid_layout({ columns: AutoFill({ min_width: 140 }), column_gap: 10, row_gap: 14 })
+	grid_auto_clamped = FluentLayout.grid_layout({ columns: AutoFill({ min_width: 0 }) })
+	wrap = FluentLayout.wrap_layout({ spacing_x: 14, spacing_y: 6, padding: 4 })
+	proportional = FluentLayout.text_paint({}, light)
+	tabular = FluentLayout.text_paint({ style: BodyStrong, numerals: Tabular }, light)
+	bytes = Engine.mounts(
+		Engine.program(
+			|| FluentLayout.hosted_uncontrolled_split_pane(
+				{ orientation: Horizontal, initial_primary: 240, min_primary: 120, min_secondary: 160, height: Fixed(400) },
+				FluentLayout.grid(
+					{ columns: FixedColumns(2), column_gap: 8, row_gap: 12, padding: 8 },
+					[
+						FluentLayout.hosted_text_with(Engine.const("123.45"), { numerals: Tabular }),
+						FluentLayout.hosted_text(Engine.const("Cell 2")),
+					],
+				),
+				FluentLayout.hosted_uncontrolled_split_pane(
+					{ orientation: Vertical, height: Natural },
+					FluentLayout.wrap(
+						{ spacing_x: 12, spacing_y: 4 },
+						[FluentLayout.hosted_text(Engine.const("A")), FluentLayout.hosted_text(Engine.const("B"))],
+					),
+					FluentLayout.grid(
+						{ columns: AutoFill({ min_width: 120 }) },
+						[FluentLayout.hosted_text(Engine.const("Card"))],
+					),
+				),
+			),
+		),
+	)
+	grid_fixed == Primitive.Layout.{ grid_columns: FixedColumns(3), col_gap: 16.0, row_gap: 8.0, pad: Primitive.edges_xy(12.0, 6.0), align: Stretch }
+		and grid_clamped.grid_columns == FixedColumns(1)
+		and grid_auto == Primitive.Layout.{ grid_columns: AutoFill(140.0), col_gap: 10.0, row_gap: 14.0, align: Stretch }
+		and grid_auto_clamped.grid_columns == AutoFill(1.0)
+		and wrap == Primitive.Layout.{ dir: Row, col_gap: 14.0, row_gap: 6.0, pad: Primitive.edges_all(4.0), align: Start, wrap: Bool.True }
+		and wrap.gap == 0.0
+		and proportional.tabular == Bool.False
+		and tabular.tabular == Bool.True
+		and bytes > 0
 }
