@@ -1001,3 +1001,175 @@ pub(crate) fn child_key(child: HWND) -> Option<COLORREF> {
             .then_some(key)
     }
 }
+
+/// The resolved ground directly behind a child `Control::Scene` HWND for
+/// software premultiplied BGRA compositing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChildBackdrop {
+    /// Top-down `w * h` pixels (`0xAARRGGBB` / little-endian `[B, G, R, A]`,
+    /// matching `backdrop_under`).
+    Baked(Vec<u32>),
+    /// Solid `BGR` `[b, g, r]` fallback color.
+    Solid([u8; 3]),
+}
+
+/// Convert a Win32 `COLORREF` (`0x00BBGGRR`) to `[b, g, r]`.
+#[inline]
+const fn colorref_to_bgr(color: COLORREF) -> [u8; 3] {
+    [
+        ((color >> 16) & 0xFF) as u8,
+        ((color >> 8) & 0xFF) as u8,
+        (color & 0xFF) as u8,
+    ]
+}
+
+/// Resolve the ground surface directly behind `hwnd` for software premultiplied
+/// BGRA compositing (`width` x `height` client pixels) without modifying parent
+/// state.
+///
+/// Walks `hwnd` and its `GetParent` ancestors up to `root_of(hwnd)` to find the
+/// nearest recorded `OUTER_BG` / `theme::props::colors` background `COLORREF`
+/// so controls sitting on an opaque card never punch through onto a window
+/// shader behind it. Falls back to `current(root)`'s ground key if no explicit
+/// outer background is recorded yet. Returns `None` when `hwnd` is null,
+/// zero-sized, or has no tracked theme/ground surface.
+pub(crate) fn child_backdrop(hwnd: HWND, width: u32, height: u32) -> Option<ChildBackdrop> {
+    if hwnd.is_null() || width == 0 || height == 0 {
+        return None;
+    }
+    let width_i32 = i32::try_from(width).ok()?;
+    let height_i32 = i32::try_from(height).ok()?;
+
+    let root = root_of(hwnd);
+    let mut fill = None;
+    let mut at = hwnd;
+    while !at.is_null() {
+        if let Some(surface) = outer_surface_of(at) {
+            fill = Some(surface.background);
+            break;
+        }
+        if at == root {
+            break;
+        }
+        // SAFETY: `GetParent` only reads the window hierarchy; a destroyed or
+        // top-level handle returns null and ends the walk.
+        at = unsafe { GetParent(at) };
+    }
+    let fill = fill.or_else(|| {
+        (!root.is_null())
+            .then(|| current(root))
+            .flatten()
+            .map(|(_, key)| key)
+    })?;
+
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: width_i32,
+        bottom: height_i32,
+    };
+    if let Some(pixels) = backdrop_under(hwnd, rect, fill) {
+        return Some(ChildBackdrop::Baked(pixels));
+    }
+    Some(ChildBackdrop::Solid(colorref_to_bgr(fill)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backdrop::Material;
+    use crate::raster::Pixels;
+
+    #[test]
+    fn colorref_to_bgr_unpacks_win32_bgr_order() {
+        assert_eq!(colorref_to_bgr(0x0012_3456), [0x12, 0x34, 0x56]);
+        assert_eq!(colorref_to_bgr(0x00F3_F3F3), [0xF3, 0xF3, 0xF3]);
+        assert_eq!(colorref_to_bgr(0x0000_00FF), [0x00, 0x00, 0xFF]);
+    }
+
+    #[test]
+    fn child_backdrop_returns_none_for_null_or_zero_size() {
+        assert_eq!(child_backdrop(null_mut(), 16, 16), None);
+        crate::window::register_test_class();
+        let window = crate::window::create_window("backdrop-zero").unwrap();
+        assert_eq!(child_backdrop(window.0, 0, 16), None);
+        assert_eq!(child_backdrop(window.0, 16, 0), None);
+        assert_eq!(child_backdrop(window.0, 16, 16), None);
+    }
+
+    #[test]
+    fn child_backdrop_resolves_baked_shader_opaque_card_and_solid_fallback() {
+        crate::window::register_test_class();
+        let window = crate::window::create_window("child-backdrop").unwrap();
+        let on_ground =
+            crate::win32::child(window.0, null_mut(), 0, w!("STATIC"), WS_VISIBLE).unwrap();
+        let on_card =
+            crate::win32::child(window.0, null_mut(), 0, w!("STATIC"), WS_VISIBLE).unwrap();
+        let unstyled =
+            crate::win32::child(window.0, null_mut(), 0, w!("STATIC"), WS_VISIBLE).unwrap();
+
+        // SAFETY: All HWNDs belong to this thread.
+        unsafe {
+            MoveWindow(window.0, 0, 0, 120, 120, 0);
+            MoveWindow(on_ground, 4, 4, 16, 16, 0);
+            MoveWindow(on_card, 24, 4, 16, 16, 0);
+            MoveWindow(unstyled, 44, 4, 16, 16, 0);
+        }
+
+        // Unregistered window/children return None.
+        assert_eq!(child_backdrop(on_ground, 4, 4), None);
+
+        let window_key: COLORREF = 0x00F3_F3F3;
+        let card_fill: COLORREF = 0x00FF_FFFF;
+        apply(window.0, Some((Material::Shader, window_key)));
+
+        // Before the shader finishes baking, fall back to the solid key color.
+        set_outer_bg(on_ground, window_key, false);
+        set_outer_bg(on_card, card_fill, false);
+        assert_eq!(
+            child_backdrop(on_ground, 4, 4),
+            Some(ChildBackdrop::Solid([0xF3, 0xF3, 0xF3]))
+        );
+        assert_eq!(
+            child_backdrop(on_card, 4, 4),
+            Some(ChildBackdrop::Solid([0xFF, 0xFF, 0xFF]))
+        );
+        assert_eq!(
+            child_backdrop(unstyled, 4, 4),
+            Some(ChildBackdrop::Solid([0xF3, 0xF3, 0xF3]))
+        );
+
+        // Bake a flat shader backdrop (B=0x20, G=0x60, R=0xD0, A=0xFF).
+        let mut bgra = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            bgra.extend_from_slice(&[0x20, 0x60, 0xD0, 0xFF]);
+        }
+        let baked = Pixels {
+            width: 16,
+            height: 16,
+            bgra,
+        };
+        set_image(window.0, Some(&baked));
+
+        let expected_px = u32::from_le_bytes([0x20, 0x60, 0xD0, 0xFF]);
+        assert_eq!(
+            child_backdrop(on_ground, 4, 4),
+            Some(ChildBackdrop::Baked(vec![expected_px; 16]))
+        );
+        // Opaque card child MUST keep its solid card fill and NOT punch through to the shader.
+        assert_eq!(
+            child_backdrop(on_card, 4, 4),
+            Some(ChildBackdrop::Solid([0xFF, 0xFF, 0xFF]))
+        );
+        // Unstyled child inherits the root's baked shader backdrop.
+        assert_eq!(
+            child_backdrop(unstyled, 4, 4),
+            Some(ChildBackdrop::Baked(vec![expected_px; 16]))
+        );
+
+        forget_child(on_ground);
+        forget_child(on_card);
+        forget_child(unstyled);
+        forget(window.0);
+    }
+}

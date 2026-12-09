@@ -34,11 +34,13 @@ use windows_core::{GUID, HRESULT, Interface};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, HDC, ReleaseDC, SetDIBitsToDevice,
+    WindowFromDC,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::core::w;
 
 use crate::Result;
+use crate::theme::ground::ChildBackdrop;
 use crate::work::{self, Op, Span};
 
 type D3D11CreateDeviceFn = unsafe extern "system" fn(
@@ -382,6 +384,8 @@ pub(crate) struct Compositor {
     dcomp: Option<DirectCompSurface>,
     dcomp_attempted: bool,
     use_dcomp: bool,
+    last_hwnd: HWND,
+    blit_scratch: Vec<u8>,
 }
 
 impl Compositor {
@@ -396,12 +400,27 @@ impl Compositor {
             dcomp: None,
             dcomp_attempted: false,
             use_dcomp: allow_dcomp,
+            last_hwnd: null_mut(),
+            blit_scratch: Vec::new(),
         }
     }
 
     /// True if DirectComposition is currently active on this compositor.
     pub(crate) fn is_direct_composition(&self) -> bool {
         self.dcomp.is_some()
+    }
+
+    fn resolve_hwnd(&mut self, hdc: HDC) -> HWND {
+        if !self.last_hwnd.is_null() {
+            return self.last_hwnd;
+        }
+        // SAFETY: `WindowFromDC` only inspects `hdc` and returns null for
+        // memory DCs (such as `WM_PRINTCLIENT` capture scratch DCs).
+        let hwnd = unsafe { WindowFromDC(hdc) };
+        if !hwnd.is_null() {
+            self.last_hwnd = hwnd;
+        }
+        hwnd
     }
 
     /// Render `scene` at physical pixel dimensions `(width_px, height_px)` and
@@ -415,6 +434,9 @@ impl Compositor {
         height_px: u32,
         scale: f32,
     ) -> Result<()> {
+        if !hwnd.is_null() {
+            self.last_hwnd = hwnd;
+        }
         if width_px == 0 || height_px == 0 {
             return Ok(());
         }
@@ -456,7 +478,7 @@ impl Compositor {
             // SAFETY: `hwnd` is a live window on this UI thread.
             let hdc = unsafe { GetDC(hwnd) };
             if !hdc.is_null() {
-                blit_frame_to_dc(hdc, fw, fh, pixels);
+                blit_premul_to_dc(hdc, hwnd, fw, fh, pixels, &mut self.blit_scratch);
                 work::add(Op::SceneUpload, u64::from(fw) * u64::from(fh) * 4);
                 // SAFETY: Matches the `GetDC` call above.
                 unsafe { ReleaseDC(hwnd, hdc) };
@@ -491,6 +513,7 @@ impl Compositor {
         if hdc.is_null() || width_px == 0 || height_px == 0 {
             return;
         }
+        let hwnd = self.resolve_hwnd(hdc);
         let scale = scale.max(0.25);
         let logical_w = (width_px as f32) / scale;
         let logical_h = (height_px as f32) / scale;
@@ -499,7 +522,7 @@ impl Compositor {
         let h = height_px.min(u32::from(u16::MAX)) as u16;
         self.render_damage(scene, w, h);
         if let Some((fw, fh, pixels)) = self.renderer.bgra_frame() {
-            blit_frame_to_dc(hdc, fw, fh, pixels);
+            blit_premul_to_dc(hdc, hwnd, fw, fh, pixels, &mut self.blit_scratch);
         }
         scene.clear_damage();
     }
@@ -515,11 +538,15 @@ impl Compositor {
         scale: f32,
     ) {
         if !scene.damage().is_dirty()
-            && let Some((fw, fh, pixels)) = self.renderer.bgra_frame()
-            && fw == width_px
-            && fh == height_px
+            && self
+                .renderer
+                .bgra_frame()
+                .is_some_and(|(fw, fh, _)| fw == width_px && fh == height_px)
         {
-            blit_frame_to_dc(hdc, fw, fh, pixels);
+            let hwnd = self.resolve_hwnd(hdc);
+            if let Some((fw, fh, pixels)) = self.renderer.bgra_frame() {
+                blit_premul_to_dc(hdc, hwnd, fw, fh, pixels, &mut self.blit_scratch);
+            }
             return;
         }
         self.paint_to_dc(hdc, scene, width_px, height_px, scale);
@@ -587,6 +614,92 @@ impl Compositor {
     }
 }
 
+/// Composite premultiplied BGRA8 `premul_bgra` over `backdrop` using Porter-Duff
+/// `src_over` into `dst` (opaque BGRA8 with `alpha = 255`) so `SetDIBitsToDevice`
+/// preserves transparency, semi-transparent fills, and anti-aliased rounded
+/// corners without importing `msimg32.dll`.
+fn composite_premul_over_backdrop(
+    width: u32,
+    height: u32,
+    premul_bgra: &[u8],
+    backdrop: &ChildBackdrop,
+    dst: &mut Vec<u8>,
+) -> bool {
+    let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
+        return false;
+    };
+    let Some(byte_len) = pixel_count.checked_mul(4) else {
+        return false;
+    };
+    if premul_bgra.len() != byte_len {
+        return false;
+    }
+    match backdrop {
+        ChildBackdrop::Baked(bg_u32) => {
+            if bg_u32.len() != pixel_count {
+                return false;
+            }
+            dst.resize(byte_len, 0);
+            for ((out, fg), &bg_px) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(premul_bgra.as_chunks::<4>().0)
+                .zip(bg_u32.iter())
+            {
+                let bg_b = (bg_px & 0xFF) as u8;
+                let bg_g = ((bg_px >> 8) & 0xFF) as u8;
+                let bg_r = ((bg_px >> 16) & 0xFF) as u8;
+                let inv_a = 255 - u16::from(fg[3]);
+                out[0] = (u16::from(fg[0]) + (u16::from(bg_b) * inv_a + 127) / 255).min(255) as u8;
+                out[1] = (u16::from(fg[1]) + (u16::from(bg_g) * inv_a + 127) / 255).min(255) as u8;
+                out[2] = (u16::from(fg[2]) + (u16::from(bg_r) * inv_a + 127) / 255).min(255) as u8;
+                out[3] = 255;
+            }
+            true
+        }
+        ChildBackdrop::Solid([bg_b, bg_g, bg_r]) => {
+            dst.resize(byte_len, 0);
+            let bg_b = u16::from(*bg_b);
+            let bg_g = u16::from(*bg_g);
+            let bg_r = u16::from(*bg_r);
+            for (out, fg) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(premul_bgra.as_chunks::<4>().0)
+            {
+                let inv_a = 255 - u16::from(fg[3]);
+                out[0] = (u16::from(fg[0]) + (bg_b * inv_a + 127) / 255).min(255) as u8;
+                out[1] = (u16::from(fg[1]) + (bg_g * inv_a + 127) / 255).min(255) as u8;
+                out[2] = (u16::from(fg[2]) + (bg_r * inv_a + 127) / 255).min(255) as u8;
+                out[3] = 255;
+            }
+            true
+        }
+    }
+}
+
+/// Blit a premultiplied BGRA8 frame to `hdc`, first compositing over `hwnd`'s
+/// resolved parent surface / baked shader / Mica key when available.
+fn blit_premul_to_dc(
+    hdc: HDC,
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    premul_bgra: &[u8],
+    scratch: &mut Vec<u8>,
+) {
+    if !hwnd.is_null()
+        && let Some(backdrop) = crate::theme::ground::child_backdrop(hwnd, width, height)
+        && composite_premul_over_backdrop(width, height, premul_bgra, &backdrop, scratch)
+    {
+        blit_frame_to_dc(hdc, width, height, scratch);
+        return;
+    }
+    blit_frame_to_dc(hdc, width, height, premul_bgra);
+}
+
 fn blit_frame_to_dc(hdc: HDC, width: u32, height: u32, pixels: &[u8]) {
     if hdc.is_null() || width == 0 || height == 0 {
         return;
@@ -632,3 +745,62 @@ fn blit_frame_to_dc(hdc: HDC, width: u32, height: u32, pixels: &[u8]) {
 
 /// Ensure `null` import stays unused-free if needed on future refactors.
 const _: fn() -> *const c_void = null;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_transparent_over_solid_uses_backdrop_not_black() {
+        let fg = [0u8, 0, 0, 0];
+        let backdrop = ChildBackdrop::Solid([0xF3, 0xF3, 0xF3]);
+        let mut dst = Vec::new();
+        assert!(composite_premul_over_backdrop(
+            1, 1, &fg, &backdrop, &mut dst
+        ));
+        assert_eq!(dst, [0xF3, 0xF3, 0xF3, 0xFF]);
+    }
+
+    #[test]
+    fn composite_semitransparent_white_over_light_card_avoids_muddy_gray() {
+        // 70% premultiplied white (#FFFFFFB3) over Light card (#F3F3F3).
+        let fg = [179u8, 179, 179, 179];
+        let backdrop = ChildBackdrop::Solid([243, 243, 243]);
+        let mut dst = Vec::new();
+        assert!(composite_premul_over_backdrop(
+            1, 1, &fg, &backdrop, &mut dst
+        ));
+        assert_eq!(dst, [251, 251, 251, 255]);
+    }
+
+    #[test]
+    fn composite_premul_over_baked_shader_blends_per_pixel() {
+        // 3x1 frame: transparent, 50% premultiplied red, and fully opaque pixel.
+        let fg = [
+            0u8, 0, 0, 0, // transparent
+            0, 0, 128, 128, // 50% premultiplied red
+            10, 20, 30, 255, // opaque
+        ];
+        let bg = ChildBackdrop::Baked(vec![
+            u32::from_le_bytes([0x20, 0x60, 0xD0, 0xFF]),
+            u32::from_le_bytes([0x40, 0x80, 0x20, 0xFF]),
+            u32::from_le_bytes([0xFF, 0xFF, 0xFF, 0xFF]),
+        ]);
+        let mut dst = Vec::new();
+        assert!(composite_premul_over_backdrop(3, 1, &fg, &bg, &mut dst));
+        assert_eq!(
+            dst,
+            [
+                0x20, 0x60, 0xD0, 0xFF, // exact baked pixel
+                32, 64, 144, 255, // src_over(premul [0,0,128,128], [64,128,32])
+                10, 20, 30, 255, // opaque pixel preserved
+            ]
+        );
+
+        // Mismatched baked backdrop length returns false without panicking.
+        let short_bg = ChildBackdrop::Baked(vec![0u32; 2]);
+        assert!(!composite_premul_over_backdrop(
+            3, 1, &fg, &short_bg, &mut dst
+        ));
+    }
+}
