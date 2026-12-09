@@ -57,9 +57,30 @@ format_pe_import_error = |err| match err {
 	MissingTerminator => "missing PE import terminator"
 }
 
+## How `run` launches the selected example: build once and execute directly,
+## or run an interactive `windows.roc dev` session with Ctrl+R reload.
+RunMode : [Launch, DevWatch]
+
+## Whether `run` rebuilds the selected target's `libhost.a` and manifest first.
+HostBuild : [RebuildHost, SkipHost]
+
+## Parsed options for `scripts/build.roc -- run`.
+RunOptions := {
+	name : Str,
+	mode : RunMode ?? Launch,
+	host_build : HostBuild ?? RebuildHost,
+	target : Str ?? "x64mingw",
+	config : Str ?? "",
+}.{
+	is_eq : _
+}
+
 BuildError : [
-	Usage([General, TestNative, TestNativeVerify]),
-	WindowsOnly([TestNative, TestAccessibility]),
+	Usage([General, TestNative, TestNativeVerify, RunExample]),
+	WindowsOnly([TestNative, TestAccessibility, RunExample]),
+	UnknownExample(Str),
+	UnknownTarget(Str),
+	ExampleExited({ label : Str, code : I32 }),
 	CommandRunFailed({ label : Str, detail : Str }),
 	CommandExited({ label : Str, status : Str }),
 	FsFailed({ action : Str, detail : Str }),
@@ -93,9 +114,14 @@ format_build_error : BuildError -> Str
 format_build_error = |err| match err {
 	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]"
 	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
-	Usage(General) => "Usage: scripts/build.roc -- check | build | bundle | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
+	Usage(RunExample) => "Usage: scripts/build.roc -- run <name> [--dev] [--skip-host] [--target x64mingw|arm64mingw] [--config CONFIG]\nExamples: ${Str.join_with(examples, ", ")}"
+	Usage(General) => "Usage: scripts/build.roc -- check | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
 	WindowsOnly(TestNative) => "Run the test-native task on Windows"
 	WindowsOnly(TestAccessibility) => "Run test-accessibility in an interactive Windows desktop session"
+	WindowsOnly(RunExample) => "Run an example on Windows"
+	UnknownExample(name) => "Unknown example \"${name}\". Valid examples: ${Str.join_with(examples, ", ")}"
+	UnknownTarget(target) => "Unknown target \"${target}\". Valid targets: ${Str.join_with(windows_targets.map(|entry| entry.roc), ", ")}"
+	ExampleExited({ label, code }) => "${label}: Exited(${code.to_str()})"
 	CommandRunFailed({ label, detail }) => "${label}: ${detail}"
 	CommandExited({ label, status }) => "${label}: ${status}"
 	FsFailed({ action, detail }) => "${action}: ${detail}"
@@ -132,7 +158,10 @@ main! = |args| {
 		Ok({}) => Ok({})
 		Err(problem) => {
 			Stderr.line!(format_build_error(problem))?
-			Err(Exit(1))
+			match problem {
+				ExampleExited({ code, .. }) => Err(Exit(code))
+				_ => Err(Exit(1))
+			}
 		}
 	}
 }
@@ -141,6 +170,10 @@ dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
 	["build"] => build!(roc)
+	["run", .. as options] => {
+		parsed = parse_run_options(options)?
+		run_example!(roc, parsed)
+	}
 	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
 		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.False)
 		_ => Err(Usage(TestNative))
@@ -155,6 +188,137 @@ dispatch! = |args, roc| match args {
 		bundle!(roc)
 	}
 	_ => Err(Usage(General))
+}
+
+## Parse arguments for `scripts/build.roc -- run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG]`.
+parse_run_options : List(Str) -> Try(RunOptions, BuildError)
+parse_run_options = |args| match args {
+	[] => Err(Usage(RunExample))
+	[name, .. as rest] => {
+		if name.is_empty() or name.starts_with("-") {
+			return Err(Usage(RunExample))
+		}
+		if !examples.contains(name) {
+			return Err(UnknownExample(name))
+		}
+		initial : RunOptions
+		initial = { name: name }
+		parse_run_flags(rest, initial)
+	}
+}
+
+parse_run_flags : List(Str), RunOptions -> Try(RunOptions, BuildError)
+parse_run_flags = |args, options| match args {
+	[] => Ok(options)
+	["--dev", .. as rest] => parse_run_flags(rest, { ..options, mode: DevWatch })
+	["--skip-host", .. as rest] => parse_run_flags(rest, { ..options, host_build: SkipHost })
+	["--target", target, .. as rest] => {
+		if windows_targets.any(|entry| entry.roc == target) {
+			parse_run_flags(rest, { ..options, target })
+		} else {
+			Err(UnknownTarget(target))
+		}
+	}
+	["--config", config, .. as rest] if !config.is_empty() and !config.starts_with("-") =>
+		parse_run_flags(rest, { ..options, config })
+	_ => Err(Usage(RunExample))
+}
+
+## Build the `cli/windows.roc` arguments for a parsed `run` command.
+run_cli_args : RunOptions -> List(Str)
+run_cli_args = |options| {
+	base = match options.mode {
+		DevWatch => ["dev", "--target", options.target]
+		Launch => ["build", "--target", options.target, "--profile", "dev"]
+	}
+	if (options.config.is_empty()) base else base.concat(["--config", options.config])
+}
+
+## Default `run fluent` selects x64mingw, rebuilds the host, and launches directly.
+expect parse_run_options(["fluent"]) == Ok({ name: "fluent", mode: Launch, host_build: RebuildHost, target: "x64mingw", config: "" })
+
+## `--dev` switches the run mode to interactive watch (`windows.roc dev`).
+expect parse_run_options(["fluent", "--dev"]) == Ok({ name: "fluent", mode: DevWatch, host_build: RebuildHost, target: "x64mingw", config: "" })
+
+## `--skip-host` reuses the already-built host library and manifest.
+expect parse_run_options(["fluent", "--skip-host"]) == Ok({ name: "fluent", mode: Launch, host_build: SkipHost, target: "x64mingw", config: "" })
+
+## `--config dev` passes the selected build variant through to `windows.roc`.
+expect parse_run_options(["tcp", "--config", "dev"]) == Ok({ name: "tcp", mode: Launch, host_build: RebuildHost, target: "x64mingw", config: "dev" })
+
+## `--target arm64mingw` selects the ARM64 Windows target.
+expect parse_run_options(["starter", "--target", "arm64mingw"]) == Ok({ name: "starter", mode: Launch, host_build: RebuildHost, target: "arm64mingw", config: "" })
+
+## Missing example name returns the `run` usage error.
+expect parse_run_options([]) == Err(Usage(RunExample))
+
+## `--help` returns the `run` usage error rather than an unknown example error.
+expect parse_run_options(["--help"]) == Err(Usage(RunExample))
+
+## An unknown example name returns `UnknownExample` whose message lists valid examples.
+expect {
+	result = parse_run_options(["missing"])
+	result == Err(UnknownExample("missing")) and format_build_error(UnknownExample("missing")).contains("fluent")
+}
+
+## Unknown flags return the `run` usage error.
+expect parse_run_options(["fluent", "--unknown"]) == Err(Usage(RunExample))
+
+## An unknown target returns `UnknownTarget`.
+expect parse_run_options(["fluent", "--target", "wasm32"]) == Err(UnknownTarget("wasm32"))
+
+## Launch mode builds with `--profile dev`, while DevWatch invokes `dev`.
+expect {
+	launch : RunOptions
+	launch = { name: "tcp", config: "dev" }
+	dev : RunOptions
+	dev = { name: "fluent", mode: DevWatch, target: "arm64mingw" }
+	run_cli_args(launch) == ["build", "--target", "x64mingw", "--profile", "dev", "--config", "dev"]
+		and run_cli_args(dev) == ["dev", "--target", "arm64mingw"]
+}
+
+## Build and launch a single example on Windows, rebuilding only the selected
+## target's host library and Windows manifest unless `--skip-host` is passed.
+run_example! : Str, RunOptions => Try({}, BuildError)
+run_example! = |roc, options| {
+	system = System.target!()
+	match system.os() {
+		Windows(_) => {}
+		_ => return Err(WindowsOnly(RunExample))
+	}
+	target = windows_targets.find_first(|entry| entry.roc == options.target) ? |_| UnknownTarget(options.target)
+	match options.host_build {
+		RebuildHost => {
+			if bundle_url!().is_empty() {
+				build_host_target!(target)?
+			}
+		}
+		SkipHost => {}
+	}
+	if options.name == "programs" {
+		cmd_tool!({})?
+	}
+	dir = "examples/${options.name}"
+	cli_args = run_cli_args(options)
+	match options.mode {
+		DevWatch => app_tool!(roc, dir, cli_args)
+		Launch => {
+			app_tool!(roc, dir, cli_args)?
+			out_dir = "${dir}/build/${options.target}"
+			exe_rel = "${out_dir}/${options.name}.exe"
+			exe = Path.absolute!(Path.utf8(exe_rel)) ? |error| FsFailed({ action: "Could not resolve ${exe_rel}", detail: Str.inspect(error) })
+			_ = Stdout.line!("+ ${exe_rel}")
+			result = Cmd.new(exe.to_os_str())
+				.cwd(Path.utf8(out_dir))
+				.inherit_stdio()
+				.run!() ? |error| CommandRunFailed({ label: exe_rel, detail: Str.inspect(error) })
+			match result.status {
+				Exited(0) => Ok({})
+				Exited(code) => Err(ExampleExited({ label: exe_rel, code }))
+				other => Err(CommandExited({ label: exe_rel, status: Str.inspect(other) }))
+			}
+		}
+	}
 }
 
 bundle! = |roc| {
@@ -551,16 +715,22 @@ hosts! = || {
 	Ok({})
 }
 
-stage! = |target| {
+## Build `libhost.a` and the compiled Windows manifest for one target.
+build_host_target! = |target| {
 	dir = "platform/targets/${target.roc}"
-	scratch = "build/link-inputs/${target.roc}"
 	mkdir!(dir)?
-	mkdir!(scratch)?
 	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust])?
 	copy!("host/target/${target.rust}/release/libroc_native_windows.a", "${dir}/libhost.a")?
 	resource = command("zig", ["rc", "windows.rc", "../../${dir}/windows.res"]).cwd(Path.utf8("host/windows"))
 	# The resource compiler resolves the manifest relative to the source's directory.
-	run!(resource, "compile the Windows manifest for ${target.roc}")?
+	run!(resource, "compile the Windows manifest for ${target.roc}")
+}
+
+stage! = |target| {
+	dir = "platform/targets/${target.roc}"
+	scratch = "build/link-inputs/${target.roc}"
+	build_host_target!(target)?
+	mkdir!(scratch)?
 	probe_args = ["cc", "-target", target.zig, "-O2", "-fno-sanitize=all", "-s", "-v", "-mwindows", "host/windows/link_probe.c", "-o", "${scratch}/probe.exe"]
 	libraries = ["unwind", "comctl32", "comdlg32", "ole32", "oleaut32", "shell32", "user32", "gdi32", "winhttp", "bcrypt", "windowscodecs", "d3d11", "uiautomationcore", "oleacc", "dwmapi", "usp10", "shlwapi", "ws2_32", "advapi32", "secur32", "crypt32", "ntdll", "userenv", "psapi", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0"]
 	probe = command("zig", probe_args.concat(libraries.map(|name| "-l${name}")))

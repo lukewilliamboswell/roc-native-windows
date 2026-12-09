@@ -44,6 +44,7 @@ config = [
 	Task("test-accessibility", [Use("release"), Run(["roc-stable", "scripts/build.roc", "--", "test-accessibility"])]),
 	Task("test-models", [Use("release"), Run(["roc-stable", "scripts/models.roc", "--"])]),
 	Task("build", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "build"])]),
+	Task("example", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "run"])]),
 	Task("bundle", [Use("dev"), Run(["roc-stable", "scripts/build.roc", "--", "bundle"])]),
 	Task("packager", [Use("dev"), Run(["cargo", "build", "--locked", "--release", "--manifest-path", "packaging/Cargo.toml"])]),
 	Task("release", [Use("release"), Run(["roc-stable", "scripts/release.roc", "--"])]),

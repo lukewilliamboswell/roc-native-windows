@@ -38,13 +38,23 @@ Cargo needs it.
 Run `blueprint run bundle` from a checkout with spaces in its path as part
 of the first native contributor verification.
 
-To develop one example interactively, open PowerShell at the repository root.
+To build and launch one example from the repository root (rebuilding only the
+selected target's host library and Windows manifest instead of every example),
+run the `example` task:
 
 [source,powershell]
 ----
-Set-Location examples/starter
-roc ../../cli/windows.roc -- dev --target x64mingw
+blueprint run example -- fluent
+blueprint run example -- fluent --dev
+blueprint run example -- fluent --skip-host
+blueprint run example -- tcp --config dev
+blueprint run example -- starter --target arm64mingw
 ----
+
+Pass `--dev` to start an interactive `windows.roc dev` session with Ctrl+R live
+reload, `--skip-host` to reuse the already-built `libhost.a` and manifest,
+`--config` to select a build variant under `config/`, and `--target` to choose
+`x64mingw` (default) or `arm64mingw`.
 
 When verifying a release, use the same staged bundle on each architecture
 and bootstrap a fresh project with an empty Roc package cache. Use an
