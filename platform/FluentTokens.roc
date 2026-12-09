@@ -158,9 +158,9 @@ FluentTokens := [].{
 				dark2: mix(base, black, 38),
 				dark1: mix(base, black, 18),
 				accent: base,
-				light1: mix(base, white, 28),
-				light2: mix(base, white, 42),
-				light3: mix(base, white, 62),
+				light1: mix(base, white, 4),
+				light2: mix(base, white, 8),
+				light3: mix(base, white, 42),
 			}
 		}
 	}
@@ -1528,7 +1528,6 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 	system_critical = if (dark) SystemFacts.rgb(0xFF, 0x99, 0xA4) else SystemFacts.rgb(0xC4, 0x2B, 0x1C)
 	system_success = if (dark) SystemFacts.rgb(0x6C, 0xCB, 0x5F) else SystemFacts.rgb(0x0F, 0x7B, 0x0F)
 	system_caution = if (dark) SystemFacts.rgb(0xFC, 0xE1, 0x00) else SystemFacts.rgb(0x9D, 0x5D, 0x00)
-	system_solid_neutral = if (dark) SystemFacts.rgb(0x9D, 0x9D, 0x9D) else SystemFacts.rgb(0x8A, 0x8A, 0x8A)
 	system_attention = if is_default_accent {
 		if (dark) pal.light2 else pal.accent
 	} else {
@@ -1710,11 +1709,11 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 	# Tab strip tokens (`tabs.md` §2 SelectorBar + Segmented track).
 	tab : FluentTokens.TabTokens
 	tab = {
-		text: text_primary,
-		hover_text: text_secondary,
+		text: text_secondary,
+		hover_text: text_primary,
 		pressed_text: text_tertiary,
 		selected_text: text_primary,
-		selected_hover_text: text_secondary,
+		selected_hover_text: text_primary,
 		selected_pressed_text: text_secondary,
 		disabled_text: text_disabled,
 		hover_fill: subtle_secondary,
@@ -1824,16 +1823,22 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		critical: system_critical,
 	}
 
-	# Badge tokens (`badge.md` §2).
-	badge_text = if (dark) black else white
+	# Badge tokens (soft semantic tint fills + crisp semantic ink text in Light & Dark).
+	badge_accent_fill = if dark {
+		FluentTokens.blend_over(FluentTokens.with_alpha(accent_default, 0x38), window)
+	} else {
+		FluentTokens.blend_over(FluentTokens.with_alpha(accent_default, 0x24), white)
+	}
+	badge_accent_text = FluentTokens.readable(accent_text_primary, text_primary_opaque, badge_accent_fill, 4.5)
+	badge_neutral_fill = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x14) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
 	badge : FluentTokens.BadgeTokens
 	badge = {
-		accent: { fill: accent_default, text: text_on_accent_primary },
-		primary: { fill: system_attention, text: if (is_default_accent) text_on_accent_primary else FluentTokens.ink(system_attention) },
-		secondary: { fill: system_solid_neutral, text: badge_text },
-		positive: { fill: system_success, text: badge_text },
-		warning: { fill: system_caution, text: badge_text },
-		critical: { fill: system_critical, text: badge_text },
+		accent: { fill: badge_accent_fill, text: badge_accent_text },
+		primary: { fill: badge_neutral_fill, text: text_primary },
+		secondary: { fill: badge_neutral_fill, text: text_secondary },
+		positive: { fill: system_success_bg, text: system_success },
+		warning: { fill: system_caution_bg, text: system_caution },
+		critical: { fill: system_critical_bg, text: system_critical },
 	}
 
 	{
@@ -2132,9 +2137,18 @@ expect {
 		and fmt(l.info_bar.error.icon_bg) == "#C42B1CFF"
 		and fmt(l.progress.track) == "#00000072"
 		and fmt(l.slider.thumb_outer) == "#FFFFFFFF"
-		and fmt(l.badge.accent.fill) == "#005FB8FF"
-		and fmt(l.badge.primary.fill) == "#0078D4FF"
-		and fmt(l.badge.secondary.fill) == "#8A8A8AFF"
+		and fmt(l.badge.accent.fill) == "#DBE8F5FF"
+		and fmt(l.badge.accent.text) == "#003E92FF"
+		and fmt(l.badge.primary.fill) == "#0000000F"
+		and fmt(l.badge.primary.text) == "#000000E4"
+		and fmt(l.badge.secondary.fill) == "#0000000F"
+		and fmt(l.badge.secondary.text) == "#0000009E"
+		and fmt(l.badge.positive.fill) == "#DFF6DDFF"
+		and fmt(l.badge.positive.text) == "#0F7B0FFF"
+		and fmt(l.badge.warning.fill) == "#FFF4CEFF"
+		and fmt(l.badge.warning.text) == "#9D5D00FF"
+		and fmt(l.badge.critical.fill) == "#FDE7E9FF"
+		and fmt(l.badge.critical.text) == "#C42B1CFF"
 		and fmt(l.checkbox.unchecked.rest.fill) == "#00000006"
 		and fmt(l.checkbox.unchecked.rest.border) == "#00000072"
 		and fmt(l.checkbox.unchecked.hover.fill) == "#0000000F"
@@ -2155,6 +2169,8 @@ expect {
 		and fmt(l.inline_button.pressed.text) == "#00000072"
 		and fmt(l.toolbar_button.hover.fill) == "#00000009"
 		and fmt(l.toolbar_button.pressed.fill) == "#00000006"
+		and fmt(l.tab.text) == "#0000009E"
+		and fmt(l.tab.selected_text) == "#000000E4"
 		and fmt(l.tab.indicator) == "#005FB8FF"
 		and fmt(l.tab.hover_fill) == "#00000009"
 		and fmt(l.tab.pressed_fill) == "#00000006"
@@ -2214,9 +2230,18 @@ expect {
 		and fmt(d.info_bar.error.icon_bg) == "#FF99A4FF"
 		and fmt(d.progress.track) == "#FFFFFF8B"
 		and fmt(d.slider.thumb_outer) == "#454545FF"
-		and fmt(d.badge.accent.fill) == "#60CDFFFF"
-		and fmt(d.badge.accent.text) == "#000000FF"
-		and fmt(d.badge.secondary.fill) == "#9D9D9DFF"
+		and fmt(d.badge.accent.fill) == "#2E4651FF"
+		and fmt(d.badge.accent.text) == "#99EBFFFF"
+		and fmt(d.badge.primary.fill) == "#FFFFFF14"
+		and fmt(d.badge.primary.text) == "#FFFFFFFF"
+		and fmt(d.badge.secondary.fill) == "#FFFFFF14"
+		and fmt(d.badge.secondary.text) == "#FFFFFFC5"
+		and fmt(d.badge.positive.fill) == "#393D1BFF"
+		and fmt(d.badge.positive.text) == "#6CCB5FFF"
+		and fmt(d.badge.warning.fill) == "#433519FF"
+		and fmt(d.badge.warning.text) == "#FCE100FF"
+		and fmt(d.badge.critical.fill) == "#442726FF"
+		and fmt(d.badge.critical.text) == "#FF99A4FF"
 		and fmt(d.checkbox.unchecked.rest.fill) == "#00000019"
 		and fmt(d.checkbox.unchecked.rest.border) == "#FFFFFF8B"
 		and fmt(d.checkbox.unchecked.hover.fill) == "#FFFFFF0B"
@@ -2237,6 +2262,8 @@ expect {
 		and fmt(d.inline_button.pressed.text) == "#FFFFFF87"
 		and fmt(d.toolbar_button.hover.fill) == "#FFFFFF0F"
 		and fmt(d.toolbar_button.pressed.fill) == "#FFFFFF0A"
+		and fmt(d.tab.text) == "#FFFFFFC5"
+		and fmt(d.tab.selected_text) == "#FFFFFFFF"
 		and fmt(d.tab.indicator) == "#60CDFFFF"
 		and fmt(d.tab.hover_fill) == "#FFFFFF0F"
 		and fmt(d.tab.pressed_fill) == "#FFFFFF0A"
@@ -2289,6 +2316,21 @@ expect {
 				and FluentTokens.contrast_on(t.link.hover, t.window) >= 4.5
 				and FluentTokens.contrast_on(t.link.pressed, t.window) >= 4.5
 
+		badge_ok =
+			[
+				t.badge.accent,
+				t.badge.primary,
+				t.badge.secondary,
+				t.badge.positive,
+				t.badge.warning,
+				t.badge.critical,
+			].all(
+				|b| {
+					bg = FluentTokens.blend_over(b.fill, t.window)
+					FluentTokens.contrast_on(b.text, bg) >= 4.5
+				},
+			)
+
 		primary_ok
 			and secondary_ok
 			and accent_text_ok
@@ -2301,6 +2343,7 @@ expect {
 			and info_ok
 			and field_ok
 			and link_ok
+			and badge_ok
 	}
 
 	light = FluentTokens.default_light
@@ -2719,4 +2762,69 @@ expect {
 		and t.picker.flyout.fill == distinct.window
 		and t.picker.flyout.border == distinct.window_text
 		and t.picker.command.hover.fill == distinct.highlight_text
+}
+
+## Badges use soft light tints with dark semantic ink in Light Mode and muted dark fills with bright ink in Dark Mode,
+## inactive tabs use muted secondary text, and custom iris accents stay rich with white button text in Dark Mode.
+expect {
+	iris_accent = SystemFacts.rgb(0x5B, 0x4A, 0xE0)
+	indigo_accent = SystemFacts.rgb(0x4F, 0x46, 0xE5)
+	light = FluentTokens.derive({ ..SystemFacts.default_light, accent: iris_accent })
+	dark = FluentTokens.derive({ ..SystemFacts.default_dark, accent: iris_accent })
+	dark_indigo = FluentTokens.derive({ ..SystemFacts.default_dark, accent: indigo_accent })
+	iris_pal = FluentTokens.derive_accent_palette(iris_accent)
+
+	light_tones = [
+		light.badge.accent,
+		light.badge.primary,
+		light.badge.secondary,
+		light.badge.positive,
+		light.badge.warning,
+		light.badge.critical,
+	]
+	dark_tones = [
+		dark.badge.accent,
+		dark.badge.primary,
+		dark.badge.secondary,
+		dark.badge.positive,
+		dark.badge.warning,
+		dark.badge.critical,
+	]
+
+	light_polarity_ok = light_tones.all(
+		|b| {
+			bg = FluentTokens.blend_over(b.fill, light.window)
+			fg = FluentTokens.blend_over(b.text, bg)
+			FluentTokens.luminance(bg) > 0.70
+				and FluentTokens.luminance(fg) < 0.25
+				and FluentTokens.contrast_on(b.text, bg) >= 4.5
+		},
+	)
+	dark_polarity_ok = dark_tones.all(
+		|b| {
+			bg = FluentTokens.blend_over(b.fill, dark.window)
+			fg = FluentTokens.blend_over(b.text, bg)
+			FluentTokens.luminance(bg) < 0.12
+				and FluentTokens.luminance(fg) > 0.35
+				and FluentTokens.contrast_on(b.text, bg) >= 4.5
+		},
+	)
+	tabs_ok = light.tab.text == light.text_secondary
+		and light.tab.selected_text == light.text_primary
+		and dark.tab.text == dark.text_secondary
+		and dark.tab.selected_text == dark.text_primary
+		and dark.tab.text != dark.tab.selected_text
+	dark_iris_ok = dark.accent_fill == iris_pal.light2
+		and dark.choice_list.pill == iris_pal.light2
+		and dark.button.accent.rest.fill == iris_pal.light2
+		and FluentTokens.luminance(dark.accent_fill) < 0.18
+		and dark.button.accent.rest.text == SystemFacts.rgb(255, 255, 255)
+		and FluentTokens.contrast_on(dark.button.accent.rest.text, dark.button.accent.rest.fill) >= 4.5
+		and FluentTokens.contrast_on(dark.accent_fill, dark.window) >= 3.0
+		and FluentTokens.luminance(dark_indigo.accent_fill) < 0.18
+		and dark_indigo.button.accent.rest.text == SystemFacts.rgb(255, 255, 255)
+		and FluentTokens.contrast_on(dark_indigo.button.accent.rest.text, dark_indigo.button.accent.rest.fill) >= 4.5
+		and FluentTokens.contrast_on(dark_indigo.accent_fill, dark_indigo.window) >= 3.0
+
+	light_polarity_ok and dark_polarity_ok and tabs_ok and dark_iris_ok
 }

@@ -521,16 +521,17 @@ FluentControls := [].{
 		},
 	)
 
-	## Pure-Roc Fluent 2 pill InfoBadge (`badge.md`), snapped with no border and 11 DIP text.
+	## Pure-Roc Fluent 2 pill InfoBadge (`badge.md`), snapped with soft semantic tint fill and 11 DIP text.
 	badge : Signal(ctx, Str), BadgeProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	badge = |label, props, tokens| {
 		tone_tokens = { tone: props.tone, tokens }.Engine.Signal.map(
 			|{ tone, tokens: t }| badge_tone_tokens(t, tone),
 		)
-		paint = tone_tokens.map(
-			|bt| Primitive.Paint.{
+		paint = { bt: tone_tokens, tokens }.Engine.Signal.map(
+			|{ bt, tokens: t }| Primitive.Paint.{
 				fill: Color(bt.fill),
-				border_width: Uniform(0.0),
+				border_color: if (t.high_contrast) Color(t.stroke_strong) else NoBorder,
+				border_width: Uniform(if (t.high_contrast) 1.0 else 0.0),
 				radius: 999.0,
 			},
 		)
@@ -542,11 +543,11 @@ FluentControls := [].{
 				layout: Engine.const(
 					Primitive.Layout.{
 						dir: Row,
-						pad: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 2.0, left: 4.0 },
+						pad: Primitive.Edges.{ top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 },
 						align: Center,
 						justify: Center,
-						min_w: Px(16.0),
-						min_h: Px(16.0),
+						min_w: Px(18.0),
+						min_h: Px(20.0),
 					},
 				),
 				paint,
@@ -1210,6 +1211,7 @@ FluentControls := [].{
 					|| Primitive.text(
 						label_l,
 						{
+							layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } }),
 							style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
 								|{ enabled, tokens: t }|
 									text_paint_from_preset(
@@ -1228,7 +1230,14 @@ FluentControls := [].{
 					has_bins,
 					|| Primitive.canvas(
 						{
-							layout: Engine.const(Primitive.Layout.{ w: Pct(100.0), h: Px(36.0) }),
+							layout: Engine.const(
+								Primitive.Layout.{
+									layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 },
+									w: Pct(100.0),
+									h: Px(44.0),
+								},
+							),
+							paint: Engine.const(Primitive.Paint.{ fill: NoFill }),
 							a11y: Engine.const(Primitive.A11y.{ hidden: Bool.True }),
 							world: bins_l.map(histogram_world),
 							fit: Fill,
@@ -1466,7 +1475,7 @@ FluentControls := [].{
 				Primitive.box(
 					{
 						reference: props.reference,
-						layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 4.0, w: Pct(100.0) }),
+						layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 0.0, w: Pct(100.0) }),
 						a11y: { label: label_l, enabled: enabled_l }.Engine.Signal.map(
 							|{ label: name, enabled }| Primitive.A11y.{
 								role: Role(Group),
@@ -2323,8 +2332,8 @@ FluentControls := [].{
 				},
 			)
 
-			show_clear = { value: value_l, local: local.signal(), enabled: enabled_l }.Engine.Signal.map(
-				|{ value: v, local: s, enabled }| enabled and s.focused and !v.is_empty(),
+			show_clear = { value: value_l, enabled: enabled_l }.Engine.Signal.map(
+				|{ value: v, enabled }| enabled and !v.is_empty(),
 			)
 			clear_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
 				|{ local: s, enabled, tokens: t }| {
@@ -2359,7 +2368,7 @@ FluentControls := [].{
 								dir: Stack,
 								align: Center,
 								justify: Center,
-								w: Px(32.0),
+								w: Px(28.0),
 								h: Px(24.0),
 								shrink: 0.0,
 							},
@@ -2378,21 +2387,26 @@ FluentControls := [].{
 				|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
 			)
 
+			can_submit = match props.on_submit {
+				Ignore => Bool.False
+				Handle(_) => Bool.True
+			}
 			query_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
 				|{ local: s, enabled, tokens: t }| {
-					st = variant_state_tokens(t.inline_button, control_visual_state(enabled, s.query_hovered, s.query_pressed))
+					interactive = enabled and can_submit
+					st = variant_state_tokens(t.inline_button, control_visual_state(interactive, s.query_hovered, s.query_pressed))
 					Primitive.Paint.{
-						fill: if (st.fill.a > 0) Color(st.fill) else NoFill,
+						fill: if (interactive and st.fill.a > 0) Color(st.fill) else NoFill,
 						radius: 4.0,
-						opacity: if (enabled) 1.0 else 0.0,
-						cursor: if (enabled) Pointer else Default,
+						cursor: if (interactive) Pointer else Default,
 						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.control_faster_ms, ease: EaseOut }]),
 					}
 				},
 			)
 			query_icon_style = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
 				|{ local: s, enabled, tokens: t }| {
-					st = variant_state_tokens(t.inline_button, control_visual_state(enabled, s.query_hovered, s.query_pressed))
+					vs = if (can_submit) control_visual_state(enabled, s.query_hovered, s.query_pressed) else if (enabled) Rest else Disabled
+					st = variant_state_tokens(t.inline_button, vs)
 					Primitive.TextPaint.{
 						font_family: "Segoe Fluent Icons",
 						font_size: 12.0,
@@ -2410,9 +2424,8 @@ FluentControls := [].{
 							dir: Stack,
 							align: Center,
 							justify: Center,
-							layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 2.0 },
-							w: Px(30.0),
-							h: Px(22.0),
+							w: Px(28.0),
+							h: Px(24.0),
 							shrink: 0.0,
 						},
 					),
@@ -2433,6 +2446,7 @@ FluentControls := [].{
 				|| Primitive.text(
 					label_l,
 					{
+						layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 8.0, left: 0.0 } }),
 						style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
 							|{ enabled, tokens: t }|
 								text_paint_from_preset(
@@ -2471,13 +2485,14 @@ FluentControls := [].{
 								Primitive.Layout.{
 									dir: Row,
 									align: Center,
-									pad: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 0.0, left: 0.0 },
+									pad: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 0.0, left: 4.0 },
 									w: Pct(100.0),
 									h: Pct(100.0),
 								},
 							),
 						},
 						[
+							query_btn,
 							Primitive.text_edit({
 								value: value_l,
 								placeholder: props.placeholder,
@@ -2486,7 +2501,7 @@ FluentControls := [].{
 								enabled: enabled_l,
 								layout: Engine.const(
 									Primitive.Layout.{
-										pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 10.0 },
+										pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 4.0 },
 										grow: 1.0,
 										shrink: 1.0,
 										min_h: Px(30.0),
@@ -2499,7 +2514,6 @@ FluentControls := [].{
 								on_key_down: Handle(key_handler),
 							}),
 							clear_btn,
-							query_btn,
 						],
 					),
 					Primitive.box(
@@ -2514,7 +2528,7 @@ FluentControls := [].{
 
 			Primitive.box(
 				{
-					layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 8.0, w: Pct(100.0) }),
+					layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 0.0, w: Pct(100.0) }),
 					a11y: { label: label_l, enabled: enabled_l }.Engine.Signal.map(
 						|{ label: name, enabled }| Primitive.A11y.{
 							name,
@@ -2596,25 +2610,11 @@ FluentControls := [].{
 		)
 		(row_layout, row_paint) = match props.style {
 			Underline => (
-				Engine.const(
-					Primitive.Layout.{
-						dir: Row,
-						gap: 0.0,
-						pad: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 4.0, left: 0.0 },
-						align: Center,
-					},
-				),
+				Engine.const(tab_strip_row_layout(Underline)),
 				Engine.const(Primitive.Paint.{}),
 			)
 			Segmented => (
-				Engine.const(
-					Primitive.Layout.{
-						dir: Row,
-						gap: 2.0,
-						pad: Primitive.edges_all(3.0),
-						align: Center,
-					},
-				),
+				Engine.const(tab_strip_row_layout(Segmented)),
 				tokens.map(
 					|t| Primitive.Paint.{
 						fill: Color(t.tab.track_fill),
@@ -2634,7 +2634,7 @@ FluentControls := [].{
 		)
 		Primitive.box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 0.0, align: Start, w: Pct(100.0) }),
+				layout: Engine.const(tab_strip_root_layout),
 				a11y: props.label.map(|name| Primitive.A11y.{ role: Role(TabList), name }),
 				extra_attrs: [Engine.attr("spec-kind", "tabs-strip")].concat(props.extra_attrs),
 			},
@@ -4478,13 +4478,13 @@ radio_item_view = |item, selected, group_enabled, items_enabled, on_select, toke
 	},
 )
 
-## Gap before each histogram bar, in bins (11% each side of a 78% bar).
+## Gap before each histogram bar, in bins (5% each side of a 90% bar for crisp ~1-2px spacing).
 histogram_bar_inset : F32
-histogram_bar_inset = 0.11
+histogram_bar_inset = 0.05
 
 ## Width of each histogram bar, in bins.
 histogram_bar_width : F32
-histogram_bar_width = 0.78
+histogram_bar_width = 0.90
 
 ## Histogram bar corner radius (`layer-rect-radius`). The host applies it in
 ## world units, where it is clamped to half the bar width.
@@ -4598,47 +4598,89 @@ slugify_id = |text| {
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
 
-list_box_theme_attrs : Signal(ctx, FluentTokens.Tokens) -> List(Attr(ctx))
-list_box_theme_attrs = |tokens| [
-	Engine.attr_s("choice-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.list_bg))),
-	Engine.attr_s("choice-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.list_border))),
-	Engine.attr_s("choice-hover-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.hover_fill))),
-	Engine.attr_s("choice-pressed-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.pressed_fill))),
-	Engine.attr_s("choice-selected-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_fill))),
-	Engine.attr_s("choice-selected-hover-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_hover_fill))),
-	Engine.attr_s("choice-pill-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.pill))),
-	Engine.attr_s("choice-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.text))),
-	Engine.attr_s("choice-selected-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_text))),
-	Engine.attr_s("choice-disabled-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.disabled_text))),
-	Engine.attr_s("choice-hc", tokens.map(|t| bool_word(t.high_contrast))),
-	Engine.attr_s("choice-font-family", tokens.map(|t| t.typography.body.font_family)),
-	Engine.attr_s("choice-label-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.label))),
+tab_strip_root_layout : Primitive.Layout
+tab_strip_root_layout = Primitive.Layout.{
+	dir: Column,
+	gap: 0.0,
+	align: Start,
+	justify: Start,
+	w: Auto,
+}
+
+tab_strip_row_layout : FluentControls.TabStyle -> Primitive.Layout
+tab_strip_row_layout = |style| match style {
+	Underline => Primitive.Layout.{
+		dir: Row,
+		gap: 0.0,
+		pad: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 4.0, left: 0.0 },
+		align: Center,
+		justify: Start,
+		w: Auto,
+	}
+	Segmented => Primitive.Layout.{
+		dir: Row,
+		gap: 2.0,
+		pad: Primitive.edges_all(3.0),
+		align: Center,
+		justify: Start,
+		w: Auto,
+	}
+}
+
+list_box_theme_specs : List((Engine.AttrName, (FluentTokens.Tokens -> Str)))
+list_box_theme_specs = [
+	("choice-bg", |t| FluentTokens.format_rgba(t.choice_list.list_bg)),
+	("choice-border", |t| FluentTokens.format_rgba(t.choice_list.list_border)),
+	("choice-focus-border", |t| FluentTokens.format_rgba(t.choice_list.combo_focus_border)),
+	("choice-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.hover_fill)),
+	("choice-item-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.hover_fill)),
+	("choice-pressed-fill", |t| FluentTokens.format_rgba(t.choice_list.pressed_fill)),
+	("choice-selected-fill", |t| FluentTokens.format_rgba(t.choice_list.selected_fill)),
+	("choice-selected-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.selected_hover_fill)),
+	("choice-pill", |t| FluentTokens.format_rgba(t.choice_list.pill)),
+	("choice-text", |t| FluentTokens.format_rgba(t.choice_list.text)),
+	("choice-selected-text", |t| FluentTokens.format_rgba(t.choice_list.selected_text)),
+	("choice-disabled-text", |t| FluentTokens.format_rgba(t.choice_list.disabled_text)),
+	("choice-hc", |t| bool_word(t.high_contrast)),
+	("choice-font-family", |t| t.typography.body.font_family),
+	("choice-label-color", |t| FluentTokens.format_rgba(t.choice_list.label)),
 ]
 
-combo_box_theme_attrs : Signal(ctx, FluentTokens.Tokens) -> List(Attr(ctx))
-combo_box_theme_attrs = |tokens| [
-	Engine.attr_s("choice-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_bg))),
-	Engine.attr_s("choice-hover-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_hover_bg))),
-	Engine.attr_s("choice-pressed-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_pressed_bg))),
-	Engine.attr_s("choice-disabled-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_disabled_bg))),
-	Engine.attr_s("choice-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_border))),
-	Engine.attr_s("choice-hover-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_hover_border))),
-	Engine.attr_s("choice-focus-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.combo_focus_border))),
-	Engine.attr_s("choice-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.text))),
-	Engine.attr_s("choice-disabled-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.disabled_text))),
-	Engine.attr_s("choice-chevron-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.chevron))),
-	Engine.attr_s("choice-popup-bg", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.popup_bg))),
-	Engine.attr_s("choice-popup-border", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.popup_border))),
-	Engine.attr_s("choice-hover-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.hover_fill))),
-	Engine.attr_s("choice-pressed-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.pressed_fill))),
-	Engine.attr_s("choice-selected-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_fill))),
-	Engine.attr_s("choice-selected-hover-fill", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_hover_fill))),
-	Engine.attr_s("choice-pill-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.pill))),
-	Engine.attr_s("choice-selected-text-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.selected_text))),
-	Engine.attr_s("choice-hc", tokens.map(|t| bool_word(t.high_contrast))),
-	Engine.attr_s("choice-font-family", tokens.map(|t| t.typography.body.font_family)),
-	Engine.attr_s("choice-label-color", tokens.map(|t| FluentTokens.format_rgba(t.choice_list.label))),
+combo_box_theme_specs : List((Engine.AttrName, (FluentTokens.Tokens -> Str)))
+combo_box_theme_specs = [
+	("choice-bg", |t| FluentTokens.format_rgba(t.choice_list.combo_bg)),
+	("choice-hover-bg", |t| FluentTokens.format_rgba(t.choice_list.combo_hover_bg)),
+	("choice-pressed-bg", |t| FluentTokens.format_rgba(t.choice_list.combo_pressed_bg)),
+	("choice-disabled-bg", |t| FluentTokens.format_rgba(t.choice_list.combo_disabled_bg)),
+	("choice-border", |t| FluentTokens.format_rgba(t.choice_list.combo_border)),
+	("choice-hover-border", |t| FluentTokens.format_rgba(t.choice_list.combo_hover_border)),
+	("choice-focus-border", |t| FluentTokens.format_rgba(t.choice_list.combo_focus_border)),
+	("choice-text", |t| FluentTokens.format_rgba(t.choice_list.text)),
+	("choice-disabled-text", |t| FluentTokens.format_rgba(t.choice_list.disabled_text)),
+	("choice-chevron", |t| FluentTokens.format_rgba(t.choice_list.chevron)),
+	("choice-popup-bg", |t| FluentTokens.format_rgba(t.choice_list.popup_bg)),
+	("choice-popup-border", |t| FluentTokens.format_rgba(t.choice_list.popup_border)),
+	("choice-item-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.hover_fill)),
+	("choice-selected-fill", |t| FluentTokens.format_rgba(t.choice_list.selected_fill)),
+	("choice-selected-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.selected_hover_fill)),
+	("choice-pill", |t| FluentTokens.format_rgba(t.choice_list.pill)),
+	("choice-selected-text", |t| FluentTokens.format_rgba(t.choice_list.selected_text)),
+	("choice-hc", |t| bool_word(t.high_contrast)),
+	("choice-font-family", |t| t.typography.body.font_family),
+	("choice-label-color", |t| FluentTokens.format_rgba(t.choice_list.label)),
 ]
+
+list_box_theme_pairs : FluentTokens.Tokens -> List((Engine.AttrName, Str))
+list_box_theme_pairs = |t| fresh_map(list_box_theme_specs, |(name, read)| (name, read(t)))
+
+combo_box_theme_pairs : FluentTokens.Tokens -> List((Engine.AttrName, Str))
+combo_box_theme_pairs = |t| fresh_map(combo_box_theme_specs, |(name, read)| (name, read(t)))
+
+list_box_theme_attrs : Signal(ctx, FluentTokens.Tokens) -> List(Attr(ctx))
+list_box_theme_attrs = |tokens| fresh_map(list_box_theme_specs, |(name, read)| Engine.attr_s(name, tokens.map(read)))
+
+combo_box_theme_attrs : Signal(ctx, FluentTokens.Tokens) -> List(Attr(ctx))
+combo_box_theme_attrs = |tokens| fresh_map(combo_box_theme_specs, |(name, read)| Engine.attr_s(name, tokens.map(read)))
 
 tab_item_view : FluentControls.TabItem(ctx), Signal(ctx, Str), HandlerOf(ctx, Str), FluentControls.TabStyle, List(Str), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.state(
@@ -4791,7 +4833,12 @@ tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.stat
 		badge_paint = { selected: is_selected, tokens: tokens_l }.Engine.Signal.map(
 			|{ selected: sel, tokens: t }| {
 				bt = if (sel) t.badge.accent else t.badge.secondary
-				Primitive.Paint.{ fill: Color(bt.fill), radius: 999.0 }
+				Primitive.Paint.{
+					fill: Color(bt.fill),
+					border_color: if (t.high_contrast) Color(t.stroke_strong) else NoBorder,
+					border_width: Uniform(if (t.high_contrast) 1.0 else 0.0),
+					radius: 999.0,
+				}
 			},
 		)
 		badge_text_style = { selected: is_selected, tokens: tokens_l }.Engine.Signal.map(
@@ -4802,7 +4849,18 @@ tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.stat
 		)
 		icon_elem = Engine.when(
 			has_glyph,
-			|| Primitive.text(glyph_text, { layout: Engine.const(Primitive.Layout.{ shrink: 0.0 }), style: icon_style }),
+			|| Primitive.text(
+				glyph_text,
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							layout_margin: Primitive.Edges.{ top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 },
+							shrink: 0.0,
+						},
+					),
+					style: icon_style,
+				},
+			),
 			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
 		)
 		badge_elem = Engine.when(
@@ -4812,11 +4870,12 @@ tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.stat
 					layout: Engine.const(
 						Primitive.Layout.{
 							dir: Row,
-							pad: Primitive.Edges.{ top: 0.0, right: 5.0, bottom: 1.0, left: 5.0 },
+							pad: Primitive.Edges.{ top: 1.0, right: 6.0, bottom: 1.0, left: 6.0 },
+							layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 6.0 },
 							align: Center,
 							justify: Center,
-							min_w: Px(16.0),
-							min_h: Px(16.0),
+							min_w: Px(18.0),
+							min_h: Px(18.0),
 							shrink: 0.0,
 						},
 					),
@@ -4828,14 +4887,14 @@ tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.stat
 		)
 		content_pad = match style {
 			Underline => Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 }
-			Segmented => Primitive.Edges.{ top: 6.0, right: 12.0, bottom: 6.0, left: 12.0 }
+			Segmented => Primitive.Edges.{ top: 5.0, right: 10.0, bottom: 5.0, left: 10.0 }
 		}
 		content_row = Primitive.box(
 			{
 				layout: Engine.const(
 					Primitive.Layout.{
 						dir: Row,
-						gap: 8.0,
+						gap: 0.0,
 						pad: content_pad,
 						align: Center,
 						justify: Center,
@@ -4897,7 +4956,8 @@ tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.stat
 						dir: Stack,
 						align: Stretch,
 						justify: Center,
-						min_h: Px(if (style == Underline) 40.0 else 32.0),
+						shrink: 0.0,
+						min_h: Px(if (style == Underline) 40.0 else 28.0),
 					},
 				),
 				paint: item_paint,
@@ -5139,14 +5199,14 @@ expect {
 	world == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 4.0, h: 40.0 }
 		and FluentControls.histogram_world([]) == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
 		and FluentControls.histogram_world([0, 0]) == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 2.0, h: 1.0 }
-		and FluentControls.histogram_x(3) == [0.11, 1.11, 2.11]
+		and FluentControls.histogram_x(3) == [0.05, 1.05, 2.05]
 		and FluentControls.histogram_x(0) == []
 		and FluentControls.histogram_heights([10, 40, 20, 0]) == [10.0, 40.0, 20.0, 0.0]
 		and FluentControls.histogram_heights([1, 100]) == [8.0, 100.0]
 		and FluentControls.histogram_heights([0, 0, 0]) == [0.0, 0.0, 0.0]
 		and fills == [Color(muted), Color(active), Color(active), Color(muted)]
 		and FluentControls.histogram_fills(0, { low: 0, high: 100 }, d, active, muted) == []
-		and Primitive.encode_f32_list(FluentControls.histogram_x(3)) == "0.11,1.11,2.11"
+		and Primitive.encode_f32_list(FluentControls.histogram_x(3)) == "0.05,1.05,2.05"
 }
 
 ## Control helper functions map Progress, InfoBar a11y names, Expander chevron, visual state, and field a11y IDs.
@@ -5589,4 +5649,42 @@ expect {
 		and idle.opacity == 0.0
 		and progress_a11y(Indeterminate, "Sync", Bool.True).name == "Sync (busy)"
 		and progress_a11y(Idle, "Sync", Bool.False).role == NoRole
+}
+
+## Segmented tab strip hugs its content (w: Auto, align: Start, justify: Start) and choice-pill wire attrs follow custom app accents.
+expect {
+	iris_accent = SystemFacts.rgb(0x5B, 0x4A, 0xE0)
+	dark_iris = FluentTokens.derive({ ..SystemFacts.default_dark, accent: iris_accent })
+	light_iris = FluentTokens.derive({ ..SystemFacts.default_light, accent: iris_accent })
+	dark_pill_hex = FluentTokens.format_rgba(dark_iris.choice_list.pill)
+	light_pill_hex = FluentTokens.format_rgba(light_iris.choice_list.pill)
+
+	find_attr = |pairs, wanted| pairs.fold(
+		"",
+		|found, (k, v)| if (k == wanted) v else found,
+	)
+
+	seg_row = tab_strip_row_layout(Segmented)
+	und_row = tab_strip_row_layout(Underline)
+
+	lb_dark_pairs = list_box_theme_pairs(dark_iris)
+	cb_dark_pairs = combo_box_theme_pairs(dark_iris)
+	lb_light_pairs = list_box_theme_pairs(light_iris)
+
+	tab_strip_root_layout.w == Auto
+		and tab_strip_root_layout.align == Start
+		and tab_strip_root_layout.justify == Start
+		and seg_row.w == Auto
+		and seg_row.justify == Start
+		and seg_row.gap == 2.0
+		and und_row.w == Auto
+		and und_row.justify == Start
+		and find_attr(lb_dark_pairs, "choice-pill") == dark_pill_hex
+		and find_attr(cb_dark_pairs, "choice-pill") == dark_pill_hex
+		and dark_pill_hex != "#005FB8FF"
+		and dark_pill_hex != "#60CDFFFF"
+		and find_attr(lb_light_pairs, "choice-pill") == light_pill_hex
+		and light_pill_hex != "#005FB8FF"
+		and find_attr(cb_dark_pairs, "choice-hover-fill") == ""
+		and find_attr(cb_dark_pairs, "choice-item-hover-fill") == FluentTokens.format_rgba(dark_iris.choice_list.hover_fill)
 }
