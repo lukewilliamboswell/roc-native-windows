@@ -97,3 +97,32 @@ fn a_damage_tile_repaints_recoloured_text_like_a_full_frame() {
         .count();
     assert!(red > 100, "the tile holds the recoloured glyphs: {red}");
 }
+
+#[test]
+fn line_height_italic_and_tabular_apply_to_parley_layout() {
+    let mut scene = label();
+    let natural_h = scene.node(LABEL).unwrap().abs_rect.height();
+    assert!(natural_h < 32.0, "natural line height: {natural_h}");
+
+    // Explicit line-height expands the measured text box height in Parley.
+    scene.set_attr(LABEL, "text-line-height", "32");
+    scene.layout(f32::from(W), f32::from(H), 1.0);
+    let expanded_h = scene.node(LABEL).unwrap().abs_rect.height();
+    assert!(
+        (expanded_h - 32.0).abs() < 0.5,
+        "expected 32 DIP height, got {expanded_h}"
+    );
+
+    // Clearing line-height returns to the font's natural height.
+    scene.set_attr(LABEL, "text-line-height", "0");
+    scene.layout(f32::from(W), f32::from(H), 1.0);
+    assert!((scene.node(LABEL).unwrap().abs_rect.height() - natural_h).abs() < 0.5);
+
+    // Italic and tabular numerals build and rasterize cleanly.
+    scene.set_text(LABEL, "0123456789");
+    scene.set_attr(LABEL, "text-italic", "true");
+    scene.set_attr(LABEL, "text-tabular", "true");
+    scene.layout(f32::from(W), f32::from(H), 1.0);
+    let (solid, _) = ink(&scene.render_rgba(W, H).pixels);
+    assert!(solid > 50, "italic tabular text renders glyphs: {solid}");
+}

@@ -719,6 +719,13 @@ pub enum SceneEvent {
         node: NodeId,
         change: crate::viewport::ViewportChange,
     },
+    /// The laid-out logical DIP size of a size-observing node changed (`size`,
+    /// payload `<width>,<height>`).
+    Size {
+        node: NodeId,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// Tracks dirty screen regions (in logical DIPs) since the last rasterization.
