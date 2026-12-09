@@ -49,7 +49,7 @@ fn parse_scene_slider_value(node: &Node) -> Option<i32> {
         .map(|v| v.round() as i32)
 }
 
-/// Find the clickable node for a `Control::Scene` root (the root itself if it
+/// Find the clickable node for a primitive control root (the root itself if it
 /// listens to `"click"` or carries `"host-copy"`, otherwise the first enabled
 /// descendant that listens to `"click"` or carries `"host-copy"`, such as an
 /// expander header button).
@@ -72,7 +72,7 @@ pub(crate) fn spec_scene_click_target(tree: &Tree, key: Key) -> Option<Key> {
     None
 }
 
-/// Find the radio item node inside a `Control::Scene` `radio-group` matching
+/// Find the radio item node inside a `radio-group` matching
 /// `spec-choice-key == wanted`, rejecting disabled items.
 pub(crate) fn spec_radio_choice_target(tree: &Tree, key: Key, wanted: &str) -> Result<Key> {
     let mut stack = vec![key];
@@ -94,9 +94,9 @@ pub(crate) fn spec_radio_choice_target(tree: &Tree, key: Key, wanted: &str) -> R
     Err(format!("no option has key {wanted:?}"))
 }
 
-/// Find the tab item node inside a `tabs` (`ui-vstack` with `spec-kind="tabs"`)
-/// matching `spec-choice-key == wanted`, preferring its `spec-kind="tabs-strip"`
-/// child so nested controls inside the active tab page never collide.
+/// Find the tab item node inside a `tabs` (`spec-kind="tabs"`) matching
+/// `spec-choice-key == wanted`, preferring its `spec-kind="tabs-strip"` child
+/// so nested controls inside the active tab page never collide.
 pub(crate) fn spec_tabs_choice_target(tree: &Tree, key: Key, wanted: &str) -> Result<Key> {
     let strip_root = find_tabs_strip(tree, key).unwrap_or(key);
     let mut stack = vec![strip_root];
@@ -139,7 +139,7 @@ fn find_tabs_strip(tree: &Tree, root: Key) -> Option<Key> {
     None
 }
 
-/// Find the descendant `prim-text-edit` inside a `Control::Scene` subtree
+/// Find the descendant `prim-text-edit` inside a primitive subtree
 /// (e.g. `search-box`, `text-field`, `text-area`).
 pub(crate) fn spec_scene_text_edit(tree: &Tree, key: Key) -> Option<Key> {
     if !tree.contains(key) {
@@ -157,7 +157,7 @@ pub(crate) fn spec_scene_text_edit(tree: &Tree, key: Key) -> Option<Key> {
     None
 }
 
-/// Find the key-down listener target inside a `Control::Scene` subtree.
+/// Find the key-down listener target inside a primitive subtree.
 pub(crate) fn spec_scene_key_target(tree: &Tree, key: Key) -> Option<Key> {
     if !tree.contains(key) {
         return None;
@@ -190,7 +190,7 @@ impl Surface {
                 }
                 Some("tree-view") => {
                     let scene = self
-                        .scene_host_rc_for_key(tree, key)
+                        .scene_host_rc_for_key(key)
                         .ok_or("tree-view is not mounted in a scene")?;
                     let host = scene.try_borrow().map_err(|_| "the scene is busy")?;
                     return host
@@ -204,31 +204,24 @@ impl Surface {
     }
 
     pub(crate) fn spec_drop_point(&self, tree: &Tree, target: Option<Key>) -> Result<POINT> {
-        // SAFETY: The rectangles are writable and their HWNDs are live views.
+        // SAFETY: The client rect is writable and `self.window` is a live HWND.
         let candidates = unsafe {
             let mut client = RECT::default();
             GetClientRect(self.window, &mut client);
             let bounds = if let Some(key) = target {
-                let frame = if let Some(host) = &self.scene_host {
-                    if !tree.contains(key)
-                        || tree.node(key).attr("spec-kind") != Some("file-drop-target")
-                    {
-                        return Err("drop-files requires a file drop target".into());
-                    }
-                    let host = host.inner().try_borrow().map_err(|_| "the scene is busy")?;
-                    host.node_client_rect(host_scene::NodeId(key as u64))
-                        .ok_or("drop area is outside the viewport")?
-                } else {
-                    let view = self
-                        .views
-                        .get(&key)
-                        .filter(|view| view.kind == Control::FileDropTarget)
-                        .ok_or("drop-files requires a file drop target")?;
-                    let mut frame = RECT::default();
-                    GetWindowRect(view.handle, &mut frame);
-                    MapWindowPoints(null_mut(), self.window, (&mut frame as *mut RECT).cast(), 2);
-                    frame
-                };
+                let host = self
+                    .scene_host
+                    .as_ref()
+                    .ok_or("drop-files requires a mounted scene surface")?;
+                if !tree.contains(key)
+                    || tree.node(key).attr("spec-kind") != Some("file-drop-target")
+                {
+                    return Err("drop-files requires a file drop target".into());
+                }
+                let host = host.inner().try_borrow().map_err(|_| "the scene is busy")?;
+                let frame = host
+                    .node_client_rect(host_scene::NodeId(key as u64))
+                    .ok_or("drop area is outside the viewport")?;
                 RECT {
                     left: frame.left.max(client.left),
                     top: frame.top.max(client.top),
@@ -270,17 +263,9 @@ impl Surface {
             .ok_or_else(|| "no exposed point for the requested drop area".into())
     }
 
-    pub(crate) fn spec_handle(&self, key: Key) -> Option<HWND> {
-        self.views.get(&key).map(|view| view.handle)
-    }
-
-    /// Native HWND representing a mounted pointer/key-enabled surface node:
-    /// the child control's HWND for legacy views, or `self.window` when `key`
-    /// is mounted inside a top-level `SceneHost`.
+    /// Native HWND representing a mounted pointer/key-enabled surface node
+    /// (`self.window` when `key` is mounted inside a top-level `SceneHost`).
     pub(crate) fn surface_input_handle(&self, key: Key) -> Option<HWND> {
-        if let Some(view) = self.views.get(&key) {
-            return Some(view.handle);
-        }
         let host = self.scene_host.as_ref()?;
         let id = host_scene::NodeId(key as u64);
         host.inner()
@@ -292,13 +277,13 @@ impl Surface {
     /// Whether `key` is currently mounted and enabled to receive surface
     /// pointer or navigation-key input.
     pub(crate) fn surface_input_eligible(&self, tree: &Tree, key: Key) -> bool {
-        if let Some(view) = self.views.get(&key) {
-            return self.input_eligible(view.handle);
-        }
         let Some(host) = self.scene_host.as_ref() else {
             return false;
         };
-        if !tree.contains(key) || tree.node(key).attr("a11y-disabled") == Some("true") {
+        if !tree.contains(key)
+            || tree.node(key).attr("a11y-disabled") == Some("true")
+            || tree.node(key).attr("enabled") == Some("false")
+        {
             return false;
         }
         let id = host_scene::NodeId(key as u64);
@@ -309,44 +294,7 @@ impl Surface {
         unsafe { IsWindowEnabled(self.window) != 0 }
     }
 
-    /// The colours a view was last styled with, for snapshots: its fill,
-    /// text and scheme, the background it sits on, and what it and its
-    /// label paint.
-    pub(crate) fn spec_style(&self, key: Key) -> Option<String> {
-        let view = self.views.get(&key)?;
-        Some(format!(
-            "colors {:?} on {:?} paint {:?} label {:?}",
-            view.colors,
-            view.chrome.1,
-            view.styled.as_ref().map(StyledWindow::paint),
-            view.label_style.as_ref().map(StyledWindow::paint),
-        ))
-    }
-
-    /// The placements of the last arrange.
-    #[cfg(test)]
-    pub(crate) fn placements(&self) -> &[Placement] {
-        &self.placements
-    }
-
-    /// Scroll the content to `position`, as dragging the thumb there does,
-    /// and return where it settled and the page height.
-    #[cfg(test)]
-    pub(crate) fn scroll_for_tests(&mut self, position: i32) -> Result<(i32, i32)> {
-        self.scroll_to(position)?;
-        Ok((self.scroll_position, self.page_height))
-    }
-
     /// Whether the control `key` carries `label` for a `kind` selector.
-    ///
-    /// For `Control::Scene` controls:
-    /// - `info-bar`: matches if `a11y-name == label` OR any descendant `prim-text`
-    ///   has text equal to `label`.
-    /// - Other `spec-kind` controls (`checkbox`, `toggle-switch`, `radio-group`,
-    ///   `slider`, `search-box`, `progress-bar`, `progress-ring`, `range-slider`,
-    ///   `link`, `expander`,
-    ///   `badge`): matches `a11y-name` (with optional `" (busy)"` suffix stripped),
-    ///   falling back to descendant `prim-text` when `a11y-name` is absent.
     pub(crate) fn spec_label_matches(
         &self,
         tree: &Tree,
@@ -435,23 +383,10 @@ impl Surface {
             collect_prim_texts(tree, key, &mut texts);
             return (!texts.is_empty()).then(|| texts.join(" "));
         }
-        let view = self.views.get(&key)?;
-        if matches!(kind, "text-field" | "text-area") {
-            return Some(view.props.label.clone());
-        }
-        if view.kind.separate_label() {
-            return Some(view.props.label.clone());
-        }
-        if kind == "image" {
-            return Some(view.props.label.clone());
-        }
-        if view.kind.is_button_class() {
-            return Some(view.props.caption.clone());
-        }
-        Some(window_text(view.handle))
+        None
     }
 
-    /// Inspect a `Control::Scene` `slider`, returning its `(target_key, value)`.
+    /// Inspect a `slider`, returning its `(target_key, value)`.
     pub(crate) fn spec_slider(&self, tree: &Tree, key: Key) -> Result<(Key, i32)> {
         if !is_scene_node(tree, key) || tree.node(key).attr("spec-kind") != Some("slider") {
             return Err("locator needs a slider".into());
@@ -468,8 +403,8 @@ impl Surface {
         Err("slider has no numeric value".into())
     }
 
-    /// Inspect a `Control::Scene` `checkbox` or `toggle-switch`, returning its
-    /// `a11y-checked` wire state (`"true"`, `"false"`, or `"mixed"`).
+    /// Inspect a `checkbox` or `toggle-switch`, returning its `a11y-checked`
+    /// wire state (`"true"`, `"false"`, or `"mixed"`).
     pub(crate) fn spec_checked<'a>(&self, tree: &'a Tree, key: Key) -> Result<&'a str> {
         if !is_scene_node(tree, key)
             || !matches!(
@@ -486,16 +421,8 @@ impl Surface {
 
     fn scene_host_rc_for_key(
         &self,
-        tree: &Tree,
         key: Key,
     ) -> Option<std::rc::Rc<RefCell<crate::scene::SceneHost>>> {
-        let mut cursor = Some(key);
-        while let Some(cur) = cursor {
-            if let Some(scene) = self.views.get(&cur).and_then(|v| v.scene.as_ref()) {
-                return Some(scene.inner().clone());
-            }
-            cursor = tree.parent(cur);
-        }
         let target = host_scene::NodeId(key as u64);
         if let Some(host) = &self.scene_host
             && host
@@ -509,11 +436,11 @@ impl Surface {
             .or_else(|| self.scene_host.as_ref().map(|h| h.inner().clone()))
     }
 
-    /// Update a live `prim-text-edit` inside a mounted `Control::Scene`, top-level
-    /// `SceneHost`, or open `OverlayBridge` dialog when the spec runner fills a
-    /// `search-box`, `text-field`, or `text-area`.
-    pub(crate) fn set_scene_text_edit(&self, tree: &Tree, key: Key, edit_key: Key, text: &str) {
-        if let Some(scene) = self.scene_host_rc_for_key(tree, key)
+    /// Update a live `prim-text-edit` inside a mounted top-level `SceneHost`
+    /// or open `OverlayBridge` dialog when the spec runner fills a `search-box`,
+    /// `text-field`, or `text-area`.
+    pub(crate) fn set_scene_text_edit(&self, _tree: &Tree, key: Key, edit_key: Key, text: &str) {
+        if let Some(scene) = self.scene_host_rc_for_key(key)
             && let Ok(mut host) = scene.try_borrow_mut()
         {
             let _ = host.set_text_edit_value(host_scene::NodeId(edit_key as u64), text);
@@ -522,7 +449,7 @@ impl Surface {
 
     fn read_scene_text_edit(&self, tree: &Tree, root_key: Key, edit_key: Key) -> String {
         let target = host_scene::NodeId(edit_key as u64);
-        if let Some(scene) = self.scene_host_rc_for_key(tree, root_key)
+        if let Some(scene) = self.scene_host_rc_for_key(root_key)
             && let Ok(host) = scene.try_borrow()
             && let Some(text) = host.text_edit_value(target)
         {
@@ -536,8 +463,8 @@ impl Surface {
             .to_owned()
     }
 
-    /// Inspect a `Control::Scene` `range-slider`, returning its `(low_key, high_key)`
-    /// thumb keys and their current `(low, high)` values.
+    /// Inspect a `range-slider`, returning its `(low_key, high_key)` thumb keys
+    /// and their current `(low, high)` values.
     pub(crate) fn spec_range_slider(
         &self,
         tree: &Tree,
@@ -587,33 +514,26 @@ impl Surface {
     }
 
     pub(crate) fn spec_text(&self, tree: &Tree, key: Key) -> Result<String> {
-        if is_scene_node(tree, key) {
-            let node = tree.node(key);
-            if matches!(
-                node.attr("spec-kind"),
-                Some("search-box" | "text-field" | "text-area" | "date-picker" | "time-picker")
-            ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
-            {
-                return Ok(self.read_scene_text_edit(tree, key, edit_key));
-            }
-            if matches!(&node.kind, Kind::Element(tag) if tag == "prim-text-edit") {
-                return Ok(self.read_scene_text_edit(tree, key, key));
-            }
-            if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
-                return Ok(name.to_owned());
-            }
-            let mut texts = Vec::new();
-            collect_prim_texts(tree, key, &mut texts);
-            return Ok(texts.join(" "));
+        if !is_scene_node(tree, key) {
+            return Err("locator is not a primitive control".into());
         }
-        let view = self
-            .views
-            .get(&key)
-            .ok_or("locator is not a native control")?;
-        if view.kind.is_button_class() {
-            return Ok(view.props.caption.clone());
+        let node = tree.node(key);
+        if matches!(
+            node.attr("spec-kind"),
+            Some("search-box" | "text-field" | "text-area" | "date-picker" | "time-picker")
+        ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
+        {
+            return Ok(self.read_scene_text_edit(tree, key, edit_key));
         }
-        Ok(window_text(view.handle))
+        if matches!(&node.kind, Kind::Element(tag) if tag == "prim-text-edit") {
+            return Ok(self.read_scene_text_edit(tree, key, key));
+        }
+        if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
+            return Ok(name.to_owned());
+        }
+        let mut texts = Vec::new();
+        collect_prim_texts(tree, key, &mut texts);
+        Ok(texts.join(" "))
     }
 
     pub(crate) fn spec_disabled(&self, tree: &Tree, key: Key) -> Result<bool> {
@@ -623,38 +543,30 @@ impl Surface {
                 node.attr("a11y-disabled") == Some("true") || node.attr("enabled") == Some("false")
             );
         }
-        if is_scene_node(tree, key) {
-            let node = tree.node(key);
-            if node.attr("a11y-disabled") == Some("true")
-                || node.attr("enabled") == Some("false")
-                || node.attr("edit-enabled") == Some("false")
+        if !is_scene_node(tree, key) {
+            return Err("locator is not a primitive control".into());
+        }
+        let node = tree.node(key);
+        if node.attr("a11y-disabled") == Some("true")
+            || node.attr("enabled") == Some("false")
+            || node.attr("edit-enabled") == Some("false")
+        {
+            return Ok(true);
+        }
+        if matches!(
+            node.attr("spec-kind"),
+            Some("text-field" | "text-area" | "search-box" | "date-picker" | "time-picker")
+        ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
+        {
+            let edit = tree.node(edit_key);
+            if edit.attr("a11y-disabled") == Some("true")
+                || edit.attr("enabled") == Some("false")
+                || edit.attr("edit-enabled") == Some("false")
             {
                 return Ok(true);
             }
-            if matches!(
-                node.attr("spec-kind"),
-                Some("text-field" | "text-area" | "search-box" | "date-picker" | "time-picker")
-            ) && let Some(edit_key) = spec_scene_text_edit(tree, key)
-            {
-                let edit = tree.node(edit_key);
-                if edit.attr("a11y-disabled") == Some("true")
-                    || edit.attr("enabled") == Some("false")
-                    || edit.attr("edit-enabled") == Some("false")
-                {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
         }
-        self.spec_disabled_view(key)
-    }
-
-    fn spec_disabled_view(&self, key: Key) -> Result<bool> {
-        let handle = self
-            .spec_handle(key)
-            .ok_or("locator is not a native control")?;
-        // SAFETY: The HWND is a live control on the UI thread.
-        Ok(unsafe { IsWindowEnabled(handle) } == 0)
+        Ok(false)
     }
 
     pub(crate) fn spec_civil_invalid(&self, tree: &Tree, key: Key) -> Result<bool> {

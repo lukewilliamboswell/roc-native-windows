@@ -102,6 +102,7 @@ impl Queue {
 
 /// Normalize against the live client pixels. The last drawable pixel reaches
 /// the endpoint while the first pixel beyond the client remains outside.
+#[cfg(test)]
 pub(crate) fn normalized(x: i32, y: i32, width: i32, height: i32) -> Option<(u16, u16)> {
     if x < 0 || y < 0 || x >= width || y >= height {
         return None;
@@ -217,76 +218,9 @@ fn encode_key(key: &str, chord: &str, modifiers: u8, heard: u8, repeat: bool) ->
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::Phase;
-    use crate::Result;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{
-        ClientToScreen, DrawFocusRect, GetDC, ReleaseDC, ScreenToClient,
-    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetFocus, GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-    const SUBCLASS: usize = 0x5243_494e;
-
-    pub(crate) fn attach(hwnd: HWND, keys: bool) -> Result<()> {
-        // SAFETY: The custom surface HWND and subclass live on the app UI thread.
-        unsafe {
-            if SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, usize::from(keys)) == 0 {
-                return Err("could not attach native surface input".into());
-            }
-            if keys {
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_TABSTOP as isize);
-            }
-        }
-        Ok(())
-    }
-
-    unsafe extern "system" fn subclass(
-        hwnd: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-        id: usize,
-        keys: usize,
-    ) -> LRESULT {
-        // SAFETY: The window and all messages refer to this UI thread's subclass.
-        unsafe {
-            match message {
-                WM_NCHITTEST => return HTCLIENT as isize,
-                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
-                | WM_CANCELMODE => {
-                    crate::window::queue_surface_mouse(hwnd, message, wparam, lparam);
-                }
-                WM_SETFOCUS | WM_KILLFOCUS if keys != 0 => {
-                    crate::native::invalidate(hwnd, false);
-                }
-                WM_NCDESTROY => {
-                    RemoveWindowSubclass(hwnd, Some(subclass), id);
-                }
-                _ => {}
-            }
-            let result = DefSubclassProc(hwnd, message, wparam, lparam);
-            if message == WM_PAINT && keys != 0 && GetFocus() == hwnd {
-                let dc = GetDC(hwnd);
-                if !dc.is_null() {
-                    let mut rect = RECT::default();
-                    if GetClientRect(hwnd, &mut rect) != 0 && rect.right > 4 && rect.bottom > 4 {
-                        rect.left += 2;
-                        rect.top += 2;
-                        rect.right -= 2;
-                        rect.bottom -= 2;
-                        DrawFocusRect(dc, &rect);
-                    }
-                    ReleaseDC(hwnd, dc);
-                }
-            }
-            result
-        }
-    }
 
     pub(crate) fn modifiers() -> u8 {
         // SAFETY: Read thread-message modifier state using documented key codes.
@@ -299,59 +233,23 @@ pub(crate) mod native {
         }
     }
 
-    pub(crate) fn phase(message: u32) -> Phase {
+    #[cfg(test)]
+    pub(crate) fn phase(message: u32) -> super::Phase {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
         match message {
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => Phase::Down,
-            WM_LBUTTONUP => Phase::Up,
-            WM_MOUSEMOVE => Phase::Move,
-            _ => Phase::Cancel,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => super::Phase::Down,
+            WM_LBUTTONUP => super::Phase::Up,
+            WM_MOUSEMOVE => super::Phase::Move,
+            _ => super::Phase::Cancel,
         }
     }
 
-    pub(crate) fn mouse_buttons(wparam: WPARAM) -> u16 {
+    #[cfg(test)]
+    pub(crate) fn mouse_buttons(wparam: windows_sys::Win32::Foundation::WPARAM) -> u16 {
         let state = wparam as u16;
         (state & 3) | (state & 0x70) >> 2
-    }
-
-    pub(crate) fn hit(hwnd: HWND, lparam: LPARAM) -> Option<(HWND, u16, u16)> {
-        let mut point = POINT {
-            x: i32::from(lparam as i16),
-            y: i32::from((lparam >> 16) as i16),
-        };
-        // SAFETY: The source HWND is live; points and rectangle are writable.
-        unsafe {
-            if ClientToScreen(hwnd, &mut point) == 0 {
-                return None;
-            }
-            let mut target = WindowFromPoint(point);
-            if target.is_null() {
-                return None;
-            }
-            // A static child can be skipped by WindowFromPoint. Use its
-            // top-level window to find the deepest visible client child.
-            target = GetAncestor(target, GA_ROOT);
-            for _ in 0..32 {
-                let mut client = point;
-                if ScreenToClient(target, &mut client) == 0 {
-                    return None;
-                }
-                let child = ChildWindowFromPointEx(
-                    target,
-                    client,
-                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
-                );
-                if child == target || child.is_null() {
-                    let mut rect = RECT::default();
-                    if GetClientRect(target, &mut rect) == 0 {
-                        return None;
-                    }
-                    let (x, y) = super::normalized(client.x, client.y, rect.right, rect.bottom)?;
-                    return Some((target, x, y));
-                }
-                target = child;
-            }
-            None
-        }
     }
 }
 

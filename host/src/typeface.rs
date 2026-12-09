@@ -1,7 +1,6 @@
 use crate::Result;
 use crate::rooted::{Identity, identity, read_asset};
 use crate::win32::wide;
-use crate::wire::Node;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -33,14 +32,6 @@ impl Typeface {
             family,
             face,
         }
-    }
-
-    pub(crate) fn read(node: &Node) -> Option<Self> {
-        Some(Self {
-            asset: node.attr("font-asset")?.into(),
-            family: node.attr("font-family").unwrap_or("").into(),
-            face: node.attr("font-face").unwrap_or("").into(),
-        })
     }
 
     fn selection(&self) -> Result<Selection> {

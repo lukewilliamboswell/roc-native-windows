@@ -10,8 +10,6 @@ mod abi;
 #[cfg(all(test, windows))]
 mod abi_test_app;
 #[cfg(windows)]
-mod accessibility;
-#[cfg(windows)]
 mod asset_catalog;
 #[cfg(any(test, windows))]
 mod backdrop;
@@ -35,15 +33,10 @@ mod drop_target;
 mod effects;
 #[cfg(windows)]
 mod grants;
-#[cfg(any(test, windows))]
-#[cfg_attr(not(windows), allow(dead_code))]
-mod layout;
 #[cfg(windows)]
 mod modal;
 #[cfg(windows)]
 mod native;
-#[cfg(windows)]
-mod native_snapshot;
 #[cfg(windows)]
 mod net;
 #[cfg(any(test, windows))]
@@ -74,8 +67,6 @@ mod style;
 mod surface_input;
 #[cfg(any(test, windows))]
 mod surfaces;
-#[cfg(all(test, windows))]
-mod sync_differential;
 #[cfg(any(test, windows))]
 mod taskbar;
 #[cfg(all(test, windows))]
@@ -104,6 +95,13 @@ mod work;
 
 #[cfg(any(test, windows))]
 pub(crate) type Result<T> = std::result::Result<T, String>;
+
+/// Scale a device-independent pixel value to physical pixels at `dpi`.
+#[cfg(any(test, windows))]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn scale(dpi: u32, value: i32) -> i32 {
+    ((i64::from(value) * i64::from(dpi) + 48) / 96) as i32
+}
 
 #[cfg(windows)]
 thread_local! {

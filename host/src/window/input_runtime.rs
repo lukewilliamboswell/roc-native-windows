@@ -1,11 +1,15 @@
+#[cfg(test)]
+use super::APP;
+use super::App;
 use super::turn_executor::PumpState;
-use super::{APP, App};
 use crate::surface_input::{
     self, CAPTURE, Packet, PacketPayload, Phase, Queue, Target, ZoneSample, native,
 };
 use crate::wire::Key;
 use crate::{Event, Result};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::Foundation::HWND;
+#[cfg(test)]
+use windows_sys::Win32::Foundation::{LPARAM, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT,
     VK_PRIOR, VK_RIGHT, VK_UP,
@@ -383,7 +387,11 @@ impl App {
         let Some(&(_, name)) = KEYS.iter().find(|(code, _)| *code == message.wParam as u16) else {
             return Ok(false);
         };
-        let Some(key) = self.surface.current().and_then(|s| s.key(message.hwnd)) else {
+        let Some(key) = self
+            .surface
+            .current()
+            .and_then(|s| s.focus_key(message.hwnd))
+        else {
             return Ok(false);
         };
         self.key_input(
@@ -396,7 +404,8 @@ impl App {
     }
 }
 
-pub(crate) fn queue_surface_mouse(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) {
+#[cfg(test)]
+pub(crate) fn queue_surface_mouse(hwnd: HWND, message: u32, wparam: WPARAM, _lparam: LPARAM) {
     APP.with(|state| {
         let Ok(mut state) = state.try_borrow_mut() else {
             return;
@@ -415,17 +424,13 @@ pub(crate) fn queue_surface_mouse(hwnd: HWND, message: u32, wparam: WPARAM, lpar
         if !app.select_message(hwnd) {
             return;
         }
-        let Some(key) = app.surface.current().and_then(|s| s.key(hwnd)) else {
+        let Some(key) = app.surface.current().and_then(|s| s.focus_key(hwnd)) else {
             return;
         };
-        let location = native::hit(hwnd, lparam).and_then(|(hit, x, y)| {
-            let owner = app.surface.for_handle(hit)?;
-            Some((app.surface.at(owner)?.key(hit)?, x, y))
-        });
         app.pointer(
             key,
             phase,
-            location,
+            None,
             native::mouse_buttons(wparam),
             native::modifiers(),
             true,

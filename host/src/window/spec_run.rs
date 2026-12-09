@@ -6,7 +6,6 @@ use crate::capture::{self, Recorder};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
 use crate::controls::progress::Progress;
 use crate::effects::SpecOptions;
-use crate::native_snapshot::NativeSnapshot;
 use crate::spec::plan::{Locator, MAX_PLAN_BYTES, Mode, PROTOCOL, Plan, Step, valid_file_name};
 use crate::surface_input::Phase;
 use crate::surfaces::{OwnedWindow, SurfaceRegistry};
@@ -331,23 +330,9 @@ fn verify_fresh(windows: &Windows) -> Result<()> {
         }
         let mut problems = Vec::new();
         for surface in &surfaces {
-            match (
-                app.surface.at(surface.id),
-                twin.at(surface.id),
-                twin.handle(surface.id),
-            ) {
-                (Some(incremental), Some(fresh), Some(fresh_window)) => {
-                    let ours = NativeSnapshot::take(surface.handle, incremental, &app.tree);
-                    let theirs = NativeSnapshot::take(fresh_window, fresh, &app.tree);
-                    let lines = ours.differences(&theirs, &app.tree);
-                    if !lines.is_empty() {
-                        problems.push(format!(
-                            "window {}: synced {}; fresh {}",
-                            surface.id,
-                            crate::native_snapshot::geometry(surface.handle),
-                            crate::native_snapshot::geometry(fresh_window)
-                        ));
-                    }
+            match (app.surface.at(surface.id), twin.at(surface.id)) {
+                (Some(incremental), Some(fresh)) => {
+                    let lines = incremental.verify_matches(fresh);
                     problems.extend(
                         lines
                             .into_iter()
@@ -1267,46 +1252,31 @@ impl App {
                 *value,
             ),
             ("press-enter", []) => {
-                if matches!(
+                if !matches!(
                     &self.tree.node(key).kind,
                     Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
                 ) {
-                    if self.surface.active()?.spec_disabled(&self.tree, key)? {
-                        return Err("control is disabled".into());
+                    return Err("locator is not a primitive control".into());
+                }
+                if self.surface.active()?.spec_disabled(&self.tree, key)? {
+                    return Err("control is disabled".into());
+                }
+                match self.tree.node(key).attr("spec-kind") {
+                    Some("text-field") => {
+                        self.enter(surface.handle, None)?;
+                        Ok(())
                     }
-                    match self.tree.node(key).attr("spec-kind") {
-                        Some("text-field") => {
-                            let focused = self
-                                .surface
-                                .active()?
-                                .spec_handle(key)
-                                .unwrap_or(surface.handle);
-                            self.enter(focused, None)?;
-                            return Ok(());
-                        }
-                        Some("button" | "file-button" | "folder-button") => {
-                            let target = crate::view::spec_scene_click_target(&self.tree, key)
-                                .unwrap_or(key);
-                            return self.invoke_scene_click(target);
-                        }
-                        _ => {
-                            let target =
-                                crate::view::spec_scene_text_edit(&self.tree, key).unwrap_or(key);
-                            return self.deliver_control_event(
-                                target,
-                                "key-down",
-                                "Enter|".to_owned(),
-                            );
-                        }
+                    Some("button" | "file-button" | "folder-button") => {
+                        let target =
+                            crate::view::spec_scene_click_target(&self.tree, key).unwrap_or(key);
+                        self.invoke_scene_click(target)
+                    }
+                    _ => {
+                        let target =
+                            crate::view::spec_scene_text_edit(&self.tree, key).unwrap_or(key);
+                        self.deliver_control_event(target, "key-down", "Enter|".to_owned())
                     }
                 }
-                let focused = self
-                    .surface
-                    .active()?
-                    .spec_handle(key)
-                    .ok_or("locator is not a native control")?;
-                self.enter(focused, None)?;
-                Ok(())
             }
             ("expect-disabled", [value]) => expect(
                 self.surface.active()?.spec_disabled(&self.tree, key)?,
@@ -1545,8 +1515,8 @@ impl App {
         }
     }
 
-    /// The primitive scene holding located element `key`: the nearest
-    /// embedded scene around it, else the surface's own.
+    /// The primitive scene holding located element `key`: the surface's own
+    /// top-level `SceneHost` or an open `OverlayBridge` dialog host.
     fn spec_scene_host(
         &self,
         surface: &SpecSurface,
@@ -1556,20 +1526,9 @@ impl App {
         let holds = |host: &Rc<RefCell<crate::scene::SceneHost>>| {
             host.try_borrow().is_ok_and(|host| host.contains_node(node))
         };
-        let active = self.surface.active()?;
-        let mut cursor = Some(key);
-        while let Some(at) = cursor {
-            if let Some(host) = active
-                .spec_handle(at)
-                .and_then(crate::scene::lookup_host)
-                .filter(holds)
-            {
-                return Ok(host);
-            }
-            cursor = self.tree.parent(at);
-        }
         crate::scene::lookup_host(surface.handle)
             .filter(holds)
+            .or_else(|| crate::scene::surface_bridge::find_host_containing_node(node))
             .ok_or_else(|| "the locator does not name a primitive in a scene".into())
     }
 
@@ -1679,46 +1638,24 @@ impl App {
         if self.surface.active()?.spec_disabled(&self.tree, key)? {
             return Err("control is disabled".into());
         }
-        if matches!(&self.tree.node(key).kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
-        {
-            let host = self.spec_scene_host(surface, key)?;
-            let (events, a11y) = {
-                let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
-                host.spec_focus_node(host_scene::NodeId(key as u64))?
-            };
-            if let Some(a11y) = a11y {
-                a11y.raise();
-            }
-            return self.deliver_scene_events(events);
+        let host = self.spec_scene_host(surface, key)?;
+        let (events, a11y) = {
+            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            host.spec_focus_node(host_scene::NodeId(key as u64))?
+        };
+        if let Some(a11y) = a11y {
+            a11y.raise();
         }
-        let handle = self
-            .surface
-            .active()?
-            .spec_handle(key)
-            .ok_or("locator is not a native control")?;
-        // SAFETY: Live control HWND on this UI thread.
-        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(handle) };
-        Ok(())
+        self.deliver_scene_events(events)
     }
 
     fn spec_expect_focus(&self, surface: &SpecSurface, key: Key) -> Result<()> {
-        if matches!(&self.tree.node(key).kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
-        {
-            let host = self.spec_scene_host(surface, key)?;
-            let focused = host
-                .try_borrow()
-                .map_err(|_| "the scene is busy")?
-                .node_has_focus(host_scene::NodeId(key as u64));
-            return expect(focused, true);
-        }
-        let handle = self
-            .surface
-            .active()?
-            .spec_handle(key)
-            .ok_or("locator is not a native control")?;
-        // SAFETY: Query thread focus on this UI thread.
-        let current = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
-        expect(current == handle, true)
+        let host = self.spec_scene_host(surface, key)?;
+        let focused = host
+            .try_borrow()
+            .map_err(|_| "the scene is busy")?
+            .node_has_focus(host_scene::NodeId(key as u64));
+        expect(focused, true)
     }
 
     fn grid_step(

@@ -7,7 +7,8 @@ use crate::display_preferences::DisplayPreferences;
 #[test]
 fn scene_range_slider_spec_helpers_locate_thumbs_and_report_disabled() {
     let mut host = TestHost::mount("", |c| {
-        c.element(3, CONTENT, 0, "ui-vstack")
+        c.element(3, CONTENT, 0, "prim-box")
+            .attr(3, "layout-dir", Some("col"))
             .element(10, 3, 0, "prim-box")
             .attr(10, "spec-kind", Some("range-slider"))
             .attr(10, "a11y-role", Some("group"))
@@ -63,7 +64,8 @@ fn scene_range_slider_spec_helpers_locate_thumbs_and_report_disabled() {
 #[test]
 fn scene_progress_bar_info_bar_link_expander_and_badge_spec_introspection() {
     let mut host = TestHost::mount("", |c| {
-        c.element(3, CONTENT, 0, "ui-vstack")
+        c.element(3, CONTENT, 0, "prim-box")
+            .attr(3, "layout-dir", Some("col"))
             // ProgressBar (20)
             .element(20, 3, 0, "prim-box")
             .attr(20, "spec-kind", Some("progress-bar"))

@@ -286,13 +286,7 @@ impl View {
         })();
         match result {
             Ok(frame) => Display::Rendered(frame),
-            Err(error) => {
-                let original = images.images[0]
-                    .as_ref()
-                    .and_then(|image| image.as_ref().ok())
-                    .cloned();
-                Display::Failed(error, original)
-            }
+            Err(error) => Display::Failed(error),
         }
     }
 }

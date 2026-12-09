@@ -1,6 +1,6 @@
 //! DWM window framing and uxtheme dark-mode control styling.
 
-use super::props::{BORDER_CORNERS, CAPTION, pair, set_pair};
+use super::props::{BORDER_CORNERS, CAPTION, pair, set_colors_no_invalidate, set_pair};
 use super::*;
 
 /// Whether Windows asks apps to use dark mode. Contrast themes are handled
@@ -142,16 +142,28 @@ pub(crate) fn frame(
     previous: Option<bool>,
 ) -> bool {
     let dark = palette.dark();
-    set_colors(
-        window,
-        brush,
-        palette.background(),
-        palette.foreground_on(palette.background()),
-        dark,
-        false,
-        palette.high_contrast(),
-        palette.rtl(),
-    );
+    let redraw = previous.is_some_and(|previous| previous != dark);
+    if redraw {
+        set_colors_no_invalidate(
+            window,
+            brush,
+            palette.background(),
+            palette.foreground_on(palette.background()),
+            dark,
+            palette.high_contrast(),
+            palette.rtl(),
+        );
+    } else {
+        set_colors(
+            window,
+            brush,
+            palette.background(),
+            palette.foreground_on(palette.background()),
+            dark,
+            palette.high_contrast(),
+            palette.rtl(),
+        );
+    }
     // Light is the native default, so a light first frame changes nothing.
     if previous.unwrap_or(false) != dark {
         let ux = uxtheme();
@@ -234,7 +246,6 @@ pub(crate) fn frame(
             set_dword(window, DWMWA_WINDOW_CORNER_PREFERENCE, corners);
         }
     }
-    let redraw = previous.is_some_and(|previous| previous != dark);
     if redraw {
         // The caption only repaints with dark mode after a frame change.
         crate::native::set_window_pos(
@@ -252,25 +263,4 @@ pub(crate) fn frame(
         );
     }
     redraw
-}
-
-/// The native theme class a stock control should use for the scheme.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ControlTheme {
-    /// Buttons, checkboxes, radios, text areas, owner-drawn list boxes,
-    /// list and tree views.
-    Explorer,
-    /// Controls with no dark theme class; colors only.
-    None,
-}
-
-/// Switch a control between its light and dark theme classes.
-pub(crate) fn control(hwnd: HWND, theme: ControlTheme, dark: bool) {
-    let name = match (theme, dark) {
-        (ControlTheme::None, _) => return,
-        (_, false) => None,
-        (ControlTheme::Explorer, true) => Some(w!("DarkMode_Explorer")),
-    };
-    allow_dark(hwnd, dark);
-    set_window_theme(hwnd, name);
 }
