@@ -42,7 +42,7 @@ use crate::window_chrome::{WindowDeclaration, native::StatusBar};
 use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree, enabled_flag};
 use crate::work::{self, Op};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -384,6 +384,16 @@ impl Drop for View {
     }
 }
 
+/// Active shader bake state for a `prim-box` `ShaderSurface` card or
+/// `prim-image` `spec-kind="shader-view"` node inside a top-level `SceneHost`.
+struct SceneShader {
+    bake: Box<dyn BackdropBake>,
+    status: &'static str,
+    last_frame: Option<Arc<Pixels>>,
+    last_inputs: Option<ShaderInputs>,
+    last_size: Option<(i32, i32)>,
+}
+
 pub(crate) struct Surface {
     window: HWND,
     content: Key,
@@ -451,6 +461,26 @@ pub(crate) struct Surface {
     memo_epoch: u64,
     /// Full-window composable primitive `SceneHost` when `content` is a `prim-*` root.
     scene_host: Option<crate::scene::SceneHandle>,
+    /// Unwrapped `prim-*` root key synced into `scene_host` (may be `self.content`
+    /// itself or the single primitive child inside `ui-window-content` / `ROOT`).
+    scene_root: Option<Key>,
+    /// Live `spec-kind="file-drop-target"` wire keys inside `scene_host`.
+    scene_drop_targets: BTreeSet<Key>,
+    /// Currently highlighted scene drop target during OLE drag-over.
+    active_scene_drop: Cell<Option<Key>>,
+    /// Live `prim-image` (`image`/`asset-image`) wire keys inside `scene_host`.
+    scene_images: BTreeSet<Key>,
+    /// Cached decoded packaged assets keyed by `prim-image` wire key.
+    scene_assets: BTreeMap<Key, (String, Option<Arc<Pixels>>)>,
+    /// Last uploaded `RasterBridge` raster per `prim-image` wire key.
+    scene_rasters: BTreeMap<Key, Option<Arc<Pixels>>>,
+    /// Live shader-backed wire keys (`prim-box` `backdrop="shader..."` or
+    /// `prim-image` `spec-kind="shader-view"`) inside `scene_host`.
+    scene_shader_keys: BTreeSet<Key>,
+    /// Active shader bakes for `scene_shader_keys`.
+    scene_shaders: BTreeMap<Key, SceneShader>,
+    /// Last arranged status bar height in physical pixels (for `scene_host` inset).
+    status_height_px: u32,
     /// Deferred AccessKit UIA events queued during `sync` to be raised outside `APP` borrows.
     pending_a11y: Vec<accesskit_windows::QueuedEvents>,
     /// The placements of the last arrange, for the differential tests.
@@ -516,6 +546,15 @@ impl Surface {
             mounted: false,
             memo_epoch: 0,
             scene_host: None,
+            scene_root: None,
+            scene_drop_targets: BTreeSet::new(),
+            active_scene_drop: Cell::new(None),
+            scene_images: BTreeSet::new(),
+            scene_assets: BTreeMap::new(),
+            scene_rasters: BTreeMap::new(),
+            scene_shader_keys: BTreeSet::new(),
+            scene_shaders: BTreeMap::new(),
+            status_height_px: 0,
             pending_a11y: Vec::new(),
             #[cfg(test)]
             placements: Vec::new(),
@@ -533,6 +572,88 @@ impl Surface {
 
     pub(crate) fn has_scene_host(&self) -> bool {
         self.scene_host.is_some()
+    }
+
+    /// Deterministic offscreen `vello_cpu` BGRA8 capture for a top-level
+    /// `SceneHost` window.
+    #[cfg(test)]
+    pub(crate) fn capture_bgra(
+        &mut self,
+        width_px: u32,
+        height_px: u32,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        let host = self
+            .scene_host
+            .as_ref()
+            .ok_or("surface is not backed by a top-level SceneHost")?;
+        host.borrow_mut().capture_bgra(width_px, height_px)
+    }
+
+    /// Push any pending `raster_changes` into `self.scene_host` (and re-present
+    /// if dirty) without running a full tree sync.
+    pub(crate) fn sync_rasters(&mut self, tree: &Tree) -> Result<()> {
+        if self.scene_host.is_none() || self.raster_changes.is_empty() {
+            return Ok(());
+        }
+        let changed = self.apply_pending_scene_rasters(tree)?;
+        if changed
+            && let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            host.present_with_inset_if_dirty()?;
+        }
+        Ok(())
+    }
+
+    /// Open `OverlayBridge` dialogs (`overlay-kind="dialog"`, `overlay-open="true"`)
+    /// owned by this surface: `(dialog_key, overlay_hwnd, title, modal)`.
+    pub(crate) fn overlay_dialogs(&self, tree: &Tree) -> Vec<(Key, HWND, String, bool)> {
+        let mut out = Vec::new();
+        for &key in &self.overlay_keys {
+            let Some(spec) = crate::scene::overlay::bridge::parse_overlay_spec(tree, key) else {
+                continue;
+            };
+            if spec.kind != crate::scene::overlay::OverlayKind::Dialog || !spec.open {
+                continue;
+            }
+            if let Some((hwnd, _)) = crate::scene::surface_bridge::find_host_for_root(key) {
+                out.push((key, hwnd, spec.title, spec.modal));
+            }
+        }
+        out
+    }
+
+    /// Update the active OLE drag-over highlight (`drop-active`) on a
+    /// `spec-kind="file-drop-target"` node inside `self.scene_host`.
+    pub(crate) fn set_scene_drop_active(&self, next: Option<Key>) {
+        let prev = self.active_scene_drop.get();
+        if prev == next {
+            return;
+        }
+        self.active_scene_drop.set(next);
+        let Some(host) = &self.scene_host else {
+            return;
+        };
+        let Ok(mut host) = host.inner().try_borrow_mut() else {
+            return;
+        };
+        let (border, tint) = if self.palette.dark() {
+            ("#60CDFFFF", "#60CDFF1F")
+        } else {
+            ("#0067C0FF", "#0067C014")
+        };
+        if let Some(old_key) = prev {
+            host.set_drop_target_active(old_key, false, border, tint);
+        }
+        if let Some(new_key) = next {
+            host.set_drop_target_active(new_key, true, border, tint);
+        }
+    }
+
+    /// Currently highlighted scene drop target key during OLE drag-over.
+    #[cfg(test)]
+    pub(crate) fn active_scene_drop_target(&self) -> Option<Key> {
+        self.active_scene_drop.get()
     }
 
     pub(crate) fn take_pending_a11y(&mut self) -> Vec<accesskit_windows::QueuedEvents> {
@@ -600,6 +721,7 @@ impl Surface {
 
     pub(crate) fn register_file_drop(&mut self, root_listener: bool) {
         let accepted = root_listener
+            || !self.scene_drop_targets.is_empty()
             || self
                 .views
                 .values()
@@ -665,6 +787,13 @@ impl Surface {
     }
 
     pub(crate) fn drop_target(&self, tree: &Tree, mut point: POINT) -> Option<Key> {
+        if let Some(host) = &self.scene_host {
+            return host
+                .inner()
+                .try_borrow()
+                .ok()
+                .and_then(|h| h.hit_test_drop_target(point, &self.scene_drop_targets));
+        }
         // SAFETY: The point is in the root coordinate system. Walk down through
         // nested scroll view containers until reaching the leaf child HWND.
         let mut container = self.window;
@@ -717,6 +846,12 @@ impl Surface {
             let focus = unsafe { GetFocus() };
             self.focus_key(focus).or_else(|| self.key(target_hwnd))
         } else {
+            if let Some(host) = &self.scene_host
+                && let Ok(h) = host.inner().try_borrow()
+                && let Some(hit) = h.hit_test_screen_wire_key(screen_pt)
+            {
+                return Some(hit);
+            }
             let from_hwnd = (target_hwnd != self.window)
                 .then(|| self.focus_key(target_hwnd))
                 .flatten();
@@ -792,6 +927,20 @@ impl Surface {
             self.feed_bake();
         } else if self.bake.take().is_some() {
             theme::ground::set_image(self.window, None);
+            if let Some(host) = &self.scene_host
+                && let Ok(mut host) = host.inner().try_borrow_mut()
+            {
+                host.invalidate_backdrop_no_present();
+            }
+        }
+        if self.scene_host.is_some() {
+            if ground_changed
+                && let Some(host) = &self.scene_host
+                && let Ok(mut host) = host.inner().try_borrow_mut()
+            {
+                host.invalidate_backdrop_no_present();
+            }
+            return Ok(());
         }
         let had_cards = !self.cards.is_empty();
         let views = &self.views;
@@ -836,6 +985,44 @@ impl Surface {
             && let Some(baked) = bake.poll()
         {
             theme::ground::set_image(self.window, baked.as_deref());
+            if let Some(host) = &self.scene_host
+                && let Ok(mut host) = host.inner().try_borrow_mut()
+            {
+                let _ = host.invalidate_backdrop_and_present();
+            }
+        }
+        if !self.scene_shaders.is_empty()
+            && let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            let mut updated = false;
+            for (&key, entry) in &mut self.scene_shaders {
+                if let Some(baked) = entry.bake.poll() {
+                    let node_id = host_scene::NodeId(key as u64);
+                    match baked {
+                        Some(pixels) => {
+                            let rgba = crate::scene::surface_bridge::bgra_to_rgba(&pixels.bgra);
+                            host.set_node_image_premul_rgba(
+                                node_id,
+                                pixels.width,
+                                pixels.height,
+                                rgba,
+                            );
+                            entry.status = "rendered";
+                            entry.last_frame = Some(pixels);
+                        }
+                        None => {
+                            host.clear_node_image(node_id);
+                            entry.status = "error";
+                            entry.last_frame = None;
+                        }
+                    }
+                    updated = true;
+                }
+            }
+            if updated {
+                let _ = host.present_with_inset_if_dirty();
+            }
         }
         self.cards.poll();
         if self.poll_views.is_empty() {
@@ -855,10 +1042,29 @@ impl Surface {
     }
 
     pub(crate) fn shader_status(&self, key: Key) -> Result<&'static str> {
+        if let Some(entry) = self.scene_shaders.get(&key) {
+            return Ok(entry.status);
+        }
         Ok(self.shader_at(key)?.status())
     }
 
     pub(crate) fn shader_pixel(&self, key: Key, x: u32, y: u32) -> Result<[u8; 3]> {
+        if let Some(entry) = self.scene_shaders.get(&key) {
+            let frame = entry
+                .last_frame
+                .as_ref()
+                .filter(|_| entry.status == "rendered")
+                .ok_or("shader frame has not been committed")?;
+            if x >= frame.width || y >= frame.height {
+                return Err("shader pixel is outside the committed frame".into());
+            }
+            let index = (y as usize * frame.width as usize + x as usize) * 4;
+            return Ok([
+                frame.bgra[index + 2],
+                frame.bgra[index + 1],
+                frame.bgra[index],
+            ]);
+        }
         self.shader_at(key)?.pixel(x, y)
     }
 
@@ -931,7 +1137,21 @@ impl Surface {
                 }
                 return Ok(());
             }
+            if op == 2
+                && active
+                && !focus_changed
+                && let Some(host) = &self.scene_host
+            {
+                let mut h = host.borrow_mut();
+                if let Some(events) = h.clear_focus() {
+                    self.pending_a11y.push(events);
+                }
+                return Ok(());
+            }
             if matches!(op, 1 | 3 | 5) && active && !focus_changed {
+                if tree.contains(key) && self.spec_disabled(tree, key).unwrap_or(false) {
+                    return Ok(());
+                }
                 let edit_key = (op == 3 && !native_dirty)
                     .then(|| spec_scene_text_edit(tree, key))
                     .flatten();
@@ -1049,6 +1269,38 @@ impl Surface {
         Ok(())
     }
 
+    /// Resize and re-lay out the surface (called on `WM_SIZE` and display
+    /// preference changes). In single-surface `SceneHost` mode, updates the
+    /// status bar inset, re-layouts the scene, refreshes shader card/view bake
+    /// sizes, re-presents, and updates the window backdrop bake.
+    pub(crate) fn resize(&mut self, tree: &Tree) -> Result<()> {
+        if self.scene_host.is_some() {
+            let bar_height = self.arrange_status_height()?;
+            self.status_height_px = bar_height;
+            if let Some(host) = &self.scene_host {
+                let mut host = host.borrow_mut();
+                host.set_dpi(self.dpi);
+                host.set_bottom_inset_px(bar_height);
+                host.layout_to_client_with_inset();
+                for (&key, entry) in &mut self.scene_shaders {
+                    if let Some((w, h)) = host.node_pixel_size(host_scene::NodeId(key as u64))
+                        && entry.last_size != Some((w, h))
+                    {
+                        entry.bake.set_size(w, h);
+                        entry.last_size = Some((w, h));
+                    }
+                }
+                let _ = host.present_with_inset();
+                if let Some(events) = host.sync_a11y() {
+                    self.pending_a11y.push(events);
+                }
+            }
+            self.feed_bake();
+            return Ok(());
+        }
+        self.arrange(tree)
+    }
+
     pub(crate) fn dpi_changed(&mut self, tree: &Tree) -> Result<()> {
         // SAFETY: WM_DPICHANGED names our live root HWND.
         let dpi = unsafe { GetDpiForWindow(self.window) }.max(96);
@@ -1080,15 +1332,25 @@ impl Surface {
         self.dpi = dpi;
         // Icon widths and fonts are part of every layout fingerprint.
         self.prints.clear();
-        if let Some(host) = &self.scene_host
-            && let Ok(mut host) = host.inner().try_borrow_mut()
-        {
-            host.set_dpi(self.dpi);
-            host.set_backdrop_colorref(self.palette.background());
-            let _ = host.present();
-            if let Some(events) = host.sync_a11y() {
-                self.pending_a11y.push(events);
+        if self.scene_host.is_some() {
+            let bar_height = self.arrange_status_height()?;
+            self.status_height_px = bar_height;
+            if let Some(host) = &self.scene_host
+                && let Ok(mut host) = host.inner().try_borrow_mut()
+            {
+                host.set_dpi(self.dpi);
+                host.set_backdrop_colorref(self.palette.background());
+                host.set_bottom_inset_px(bar_height);
+                host.layout_to_client_with_inset();
+                let _ = host.present_with_inset();
+                if let Some(events) = host.sync_a11y() {
+                    self.pending_a11y.push(events);
+                }
             }
+            self.refresh_scene_shaders(tree, true)?;
+            self.feed_bake();
+            self.sync_overlays(tree)?;
+            return Ok(());
         }
         for view in self.views.values() {
             if let Some(scene) = &view.scene
@@ -1113,7 +1375,7 @@ impl Surface {
         if old.text_scale != preferences.text_scale {
             self.dpi_changed(tree)
         } else {
-            self.arrange(tree)
+            self.resize(tree)
         }
     }
 
@@ -1142,7 +1404,12 @@ impl Surface {
 
     #[cfg(test)]
     pub(crate) fn set_assets(&mut self, assets: PathBuf) {
-        self.assets = assets;
+        self.assets = assets.clone();
+        if let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            host.set_assets_dir(assets);
+        }
     }
 
     pub(crate) fn clear_children(&mut self) {
@@ -1151,11 +1418,25 @@ impl Surface {
         self.overlays.dismiss_all();
         self.overlays.clear_attr_tooltips();
         self.overlay_keys.clear();
+        self.clear_scene_state();
         self.views.clear();
         self.handles.clear();
         self.poll_views.clear();
         self.default_buttons.clear();
         self.status = None;
+        self.status_height_px = 0;
+    }
+
+    pub(super) fn clear_scene_state(&mut self) {
+        self.scene_host = None;
+        self.scene_root = None;
+        self.scene_drop_targets.clear();
+        self.active_scene_drop.set(None);
+        self.scene_images.clear();
+        self.scene_assets.clear();
+        self.scene_rasters.clear();
+        self.scene_shader_keys.clear();
+        self.scene_shaders.clear();
     }
 }
 
@@ -1170,6 +1451,31 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire_builder::Commands;
+
+    fn appearance_assets() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("appearance")
+            .join("assets")
+    }
+
+    fn sync_surface(surface: &mut Surface, tree: &Tree, content: Key, status: Option<Key>) {
+        let mut scopes = BTreeMap::new();
+        for (k, _) in tree.nodes() {
+            scopes.insert(k, ROOT);
+        }
+        let wrapper = match status {
+            Some(wrapper_key) => WindowDeclaration::read(tree, Some(wrapper_key), content).unwrap(),
+            None => WindowDeclaration::read(tree, None, content).unwrap(),
+        };
+        let empty = BTreeMap::new();
+        surface
+            .sync_guarded(tree, wrapper, &scopes, ROOT, Appearance::default(), &empty)
+            .unwrap();
+    }
 
     #[test]
     fn multiline_values_preserve_spacing_and_empty_lines() {
@@ -1181,5 +1487,321 @@ mod tests {
             canonical_lines("first\rsecond\r\nthird"),
             "first\nsecond\nthird"
         );
+    }
+
+    #[test]
+    fn top_level_prim_box_mounts_zero_views_resizes_handles_dpi_status_inset_and_captures() {
+        crate::window::register_test_class();
+        let window = crate::window::create_window("single-surface").unwrap();
+        // SAFETY: Resize test HWND on this UI thread.
+        unsafe {
+            MoveWindow(window.0, 0, 0, 320, 240, 0);
+        }
+        let mut tree = Tree::new();
+        let mut cmds = Commands::new();
+        cmds.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-w", Some("100%"))
+            .attr(1, "layout-h", Some("100%"))
+            .attr(1, "fill", Some("#204080FF"))
+            .element(2, 1, 0, "prim-text")
+            .text(3, 2, 0, "Hello Single Surface");
+        cmds.apply(&mut tree).unwrap();
+        let root_key = tree.key(1).unwrap();
+
+        let mut surface = Surface::new(
+            window.0,
+            DisplayPreferences {
+                text_scale: 1.0,
+                animations: true,
+            },
+            FontRegistry::default(),
+        )
+        .unwrap();
+        sync_surface(&mut surface, &tree, root_key, None);
+
+        assert!(surface.has_scene_host());
+        assert!(
+            surface.views.is_empty(),
+            "single-surface window must have 0 child control views"
+        );
+
+        // Deterministic, non-blank capture containing the root fill color (#204080 -> BGRA [0x80, 0x40, 0x20, 0xFF]).
+        let (w1, h1, frame1) = surface.capture_bgra(160, 120).unwrap();
+        let (w2, h2, frame2) = surface.capture_bgra(160, 120).unwrap();
+        assert_eq!((w1, h1), (160, 120));
+        assert_eq!((w2, h2), (160, 120));
+        assert_eq!(frame1, frame2);
+        let corner = (110 * 160 + 150) * 4;
+        assert_eq!(&frame1[corner..corner + 4], &[0x80, 0x40, 0x20, 0xFF]);
+
+        // Incremental 1-node #text change updates via fast path without dropping the host.
+        let mut text_edit = Commands::new();
+        text_edit.set_text(3, "Updated Single Surface");
+        text_edit.apply(&mut tree).unwrap();
+        let changes = tree.take_changes();
+        let mut scopes = BTreeMap::new();
+        for (k, _) in tree.nodes() {
+            scopes.insert(k, ROOT);
+        }
+        let wrapper = WindowDeclaration::read(&tree, None, root_key).unwrap();
+        let empty = BTreeMap::new();
+        surface
+            .sync_changed_guarded(
+                &tree,
+                wrapper,
+                &scopes,
+                ROOT,
+                Appearance::default(),
+                &changes,
+                &empty,
+            )
+            .unwrap();
+        assert!(surface.has_scene_host());
+        assert!(surface.views.is_empty());
+
+        // Resize & DPI change succeed cleanly.
+        // SAFETY: Resize test HWND on this UI thread.
+        unsafe {
+            MoveWindow(window.0, 0, 0, 420, 300, 0);
+        }
+        surface.resize(&tree).unwrap();
+        surface.dpi_changed(&tree).unwrap();
+        let (rw, rh, resized_frame) = surface.capture_bgra(200, 150).unwrap();
+        assert_eq!((rw, rh), (200, 150));
+        assert!(resized_frame.iter().any(|&b| b != 0));
+
+        // Mount a StatusBar wrapper alongside a top-level prim-box root: reserves bottom inset.
+        let mut with_status = Tree::new();
+        let mut sc = Commands::new();
+        sc.element(10, 0, 0, "ui-window")
+            .element(11, 10, 0, "ui-window-content")
+            .element(12, 11, 0, "prim-box")
+            .attr(12, "layout-w", Some("100%"))
+            .attr(12, "layout-h", Some("100%"))
+            .attr(12, "fill", Some("#305090FF"))
+            .element(13, 10, 0, "ui-status-bar")
+            .attr(13, "text", Some("Ready"));
+        sc.apply(&mut with_status).unwrap();
+        let wrapper_key = with_status.key(10).unwrap();
+        let content_key = with_status.key(12).unwrap();
+        sync_surface(&mut surface, &with_status, content_key, Some(wrapper_key));
+        assert!(surface.has_scene_host());
+        assert!(surface.status.is_some());
+        assert!(
+            surface.status_height_px > 0,
+            "status bar must reserve positive height"
+        );
+        let inset = surface
+            .scene_host
+            .as_ref()
+            .unwrap()
+            .inner()
+            .borrow()
+            .bottom_inset_px();
+        assert_eq!(inset, surface.status_height_px);
+    }
+
+    #[test]
+    fn prim_image_raster_asset_and_scene_shaders_render_in_top_level_scene_host() {
+        crate::shader::register_for_tests();
+        crate::shader::configure(true);
+        crate::window::register_test_class();
+        let window = crate::window::create_window("scene-media").unwrap();
+        // SAFETY: Give the test HWND a concrete client area for shader layout sizing.
+        unsafe {
+            MoveWindow(window.0, 0, 0, 320, 320, 0);
+        }
+
+        let mut tree = Tree::new();
+        let mut cmds = Commands::new();
+        cmds.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-w", Some("100%"))
+            .attr(1, "layout-h", Some("100%"))
+            // 1. RasterBridge `prim-image` (`spec-kind="image"`)
+            .element(2, 1, 0, "prim-image")
+            .attr(2, "spec-kind", Some("image"))
+            .attr(2, "layout-w", Some("40"))
+            .attr(2, "layout-h", Some("40"))
+            .attr(2, "image-fit", Some("fill"))
+            // 2. Packaged asset `prim-image` (`spec-kind="asset-image"`)
+            .element(3, 1, 0, "prim-image")
+            .attr(3, "spec-kind", Some("asset-image"))
+            .attr(3, "asset", Some("appearance.png"))
+            .attr(3, "layout-w", Some("40"))
+            .attr(3, "layout-h", Some("40"))
+            // 3. Card ShaderSurface (`prim-box` with `backdrop="shader\nglow.cso\n..."`)
+            .element(4, 1, 0, "prim-box")
+            .attr(4, "backdrop", Some("shader\nglow.cso\nhue=0.6\nstrength=1"))
+            .attr(4, "radius", Some("8"))
+            .attr(4, "layout-w", Some("64"))
+            .attr(4, "layout-h", Some("48"))
+            // 4. `shader-view` (`prim-image` with `spec-kind="shader-view"`)
+            .element(5, 1, 0, "prim-image")
+            .attr(5, "spec-kind", Some("shader-view"))
+            .attr(5, "shader", Some("glow.cso"))
+            .attr(5, "parameters", Some("hue=0.6\nstrength=1\ndark=0"))
+            .attr(5, "layout-w", Some("64"))
+            .attr(5, "layout-h", Some("48"));
+        cmds.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let img_key = tree.key(2).unwrap();
+        let asset_key = tree.key(3).unwrap();
+        let card_key = tree.key(4).unwrap();
+        let view_key = tree.key(5).unwrap();
+
+        let mut surface = Surface::new(
+            window.0,
+            DisplayPreferences {
+                text_scale: 1.0,
+                animations: true,
+            },
+            FontRegistry::default(),
+        )
+        .unwrap();
+        surface.set_assets(appearance_assets());
+        sync_surface(&mut surface, &tree, root_key, None);
+
+        // Deliver a solid orange 2x2 raster via `set_raster` + `sync_rasters`.
+        let orange = Arc::new(Pixels::from_rgba(2, 2, [0xE0, 0x70, 0x10, 0xFF].repeat(4)).unwrap());
+        surface.set_raster(img_key, Some(orange));
+        assert!(surface.rasters_pending());
+        surface.sync_rasters(&tree).unwrap();
+        assert!(!surface.rasters_pending());
+
+        // Verify `prim-image` raster and `asset-image` PNG both uploaded bitmaps into SceneHost.
+        {
+            let host = surface.scene_host.as_ref().unwrap().inner().borrow();
+            assert_eq!(
+                host.node_image_natural_size(host_scene::NodeId(img_key as u64)),
+                Some((2, 2))
+            );
+            let asset_size = host.node_image_natural_size(host_scene::NodeId(asset_key as u64));
+            assert!(
+                asset_size.is_some_and(|(w, h)| w > 0 && h > 0),
+                "expected decoded appearance.png in SceneHost, got {asset_size:?}"
+            );
+        }
+
+        // Poll shader worker until both card ShaderSurface and shader-view finish baking.
+        let start = std::time::Instant::now();
+        while !crate::shader::ready()
+            || surface.shader_status(card_key).unwrap() == "pending"
+            || surface.shader_status(view_key).unwrap() == "pending"
+        {
+            surface.poll_shaders();
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(30),
+                "scene shaders did not finish baking"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        surface.poll_shaders();
+
+        assert_eq!(surface.shader_status(card_key).unwrap(), "rendered");
+        assert_eq!(surface.shader_status(view_key).unwrap(), "rendered");
+        let _ = surface.shader_pixel(view_key, 4, 4).unwrap();
+        {
+            let host = surface.scene_host.as_ref().unwrap().inner().borrow();
+            assert!(
+                host.node_image_natural_size(host_scene::NodeId(card_key as u64))
+                    .is_some(),
+                "card ShaderSurface synthetic image must receive baked shader pixels"
+            );
+            assert!(
+                host.node_image_natural_size(host_scene::NodeId(view_key as u64))
+                    .is_some(),
+                "shader-view prim-image must receive baked shader pixels"
+            );
+        }
+
+        // Capture confirms the orange `prim-image` pixel landed in BGRA order ([0x10, 0x70, 0xE0, 0xFF]).
+        let (_, _, cap) = surface.capture_bgra(200, 220).unwrap();
+        let px = (10 * 200 + 10) * 4;
+        assert_eq!(&cap[px..px + 4], &[0x10, 0x70, 0xE0, 0xFF]);
+    }
+
+    #[test]
+    fn top_level_scene_ole_drop_target_registers_hit_tests_and_highlights() {
+        let _ole = crate::win32::com::Apartment::ole().expect("OleInitialize");
+        crate::window::register_test_class();
+        let window = crate::window::create_window("scene-drop").unwrap();
+        // SAFETY: Size test window on this UI thread.
+        unsafe {
+            MoveWindow(window.0, 0, 0, 320, 240, 0);
+        }
+
+        let mut tree = Tree::new();
+        let mut cmds = Commands::new();
+        cmds.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-w", Some("100%"))
+            .attr(1, "layout-h", Some("100%"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "spec-kind", Some("file-drop-target"))
+            .attr(2, "a11y-name", Some("Drop Files Here"))
+            .attr(2, "layout-w", Some("160"))
+            .attr(2, "layout-h", Some("80"))
+            .listen(2, 9, "drop");
+        cmds.apply(&mut tree).unwrap();
+        let root_key = tree.key(1).unwrap();
+        let drop_key = tree.key(2).unwrap();
+
+        let mut surface = Surface::new(
+            window.0,
+            DisplayPreferences {
+                text_scale: 1.0,
+                animations: true,
+            },
+            FontRegistry::default(),
+        )
+        .unwrap();
+        sync_surface(&mut surface, &tree, root_key, None);
+        assert!(surface.views.is_empty());
+
+        // OLE IDropTarget registers even with 0 child HWNDs because `scene_drop_targets` is non-empty.
+        surface.register_file_drop(false);
+        assert!(surface.ole_drop.is_some());
+
+        // Hit-testing inside vs outside the scene drop target.
+        let pt = surface.spec_drop_point(&tree, Some(drop_key)).unwrap();
+        assert_eq!(surface.drop_target(&tree, pt), Some(drop_key));
+        assert_eq!(surface.drop_target(&tree, POINT { x: 250, y: 180 }), None);
+
+        // Toggling active drop highlight updates state and clears cleanly.
+        surface.set_scene_drop_active(Some(drop_key));
+        assert_eq!(surface.active_scene_drop_target(), Some(drop_key));
+        surface.set_scene_drop_active(None);
+        assert_eq!(surface.active_scene_drop_target(), None);
+
+        // Removing the drop target revokes OLE IDropTarget.
+        let mut remove_cmds = Commands::new();
+        remove_cmds.remove(2);
+        remove_cmds.apply(&mut tree).unwrap();
+        let changes = tree.take_changes();
+        let mut scopes = BTreeMap::new();
+        for (k, _) in tree.nodes() {
+            scopes.insert(k, ROOT);
+        }
+        let wrapper = WindowDeclaration::read(&tree, None, root_key).unwrap();
+        let empty = BTreeMap::new();
+        let changed = surface
+            .sync_changed_guarded(
+                &tree,
+                wrapper,
+                &scopes,
+                ROOT,
+                Appearance::default(),
+                &changes,
+                &empty,
+            )
+            .unwrap();
+        assert!(
+            changed,
+            "removing last drop target must signal register_file_drop refresh"
+        );
+        surface.register_file_drop(false);
+        assert!(surface.ole_drop.is_none());
     }
 }

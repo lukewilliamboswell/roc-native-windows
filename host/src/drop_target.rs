@@ -158,6 +158,7 @@ impl OleDropTarget {
 
     fn clear_highlight(&self) {
         self.set_highlight(null_mut());
+        crate::window::ole_drag_leave(self.window);
     }
 
     fn update_hover(&self, pt: POINTL, pdweffect: *mut DROPEFFECT) {
@@ -275,6 +276,7 @@ impl Drop for RegisteredDropTarget {
             crate::theme::set_drop_target_active(prev, false);
         }
         if !self.window.is_null() {
+            crate::window::ole_drag_leave(self.window);
             // SAFETY: Matches the successful `RegisterDragDrop`; tolerates a closing HWND.
             let _ = unsafe { RevokeDragDrop(HWND(self.window)) };
         }
