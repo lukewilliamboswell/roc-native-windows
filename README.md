@@ -66,12 +66,16 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       <a href="examples/appearance/"><strong>Appearance</strong></a><br>
       Switch mode and theme and watch the window restyle.
     </td>
-    <td width="33%" valign="top"></td>
+    <td width="33%" valign="top">
+      <a href="examples/graphics/"><img src="docs/images/graphics.gif" width="100%" alt="Graphics pans a 12,000-sample time series, selects a node graph stage, and filters a region map"></a><br>
+      <a href="examples/graphics/"><strong>Graphics</strong></a><br>
+      Retained vector canvases: time series, node graph, and region map.
+    </td>
     <td width="33%" valign="top"></td>
   </tr>
 </table>
 
-More examples in [`examples/`](examples/): [**Graphics**](examples/graphics/) (retained vector canvases with a 12,000-sample time series, clickable node graph, and region map), [**Variants**](examples/variants/), [**Programs**](examples/programs/), and [**TCP**](examples/tcp/).
+More examples in [`examples/`](examples/): [**Variants**](examples/variants/), [**Programs**](examples/programs/), and [**TCP**](examples/tcp/).
 
 ## Architecture
 

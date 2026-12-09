@@ -1,5 +1,5 @@
 (demo "Change a count"
-  (setup (window-size 420 236))
+  (setup (window-size 480 284))
   (steps
     (wait 500)
     (click (button "Increase"))

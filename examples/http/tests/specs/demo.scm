@@ -1,5 +1,5 @@
 (demo "Fetch a local response"
-  (setup (window-size 480 320))
+  (setup (window-size 520 544))
   (steps
     (wait 450)
     (fill (text-field "URL") "http://127.0.0.1:48393/guide.txt")
