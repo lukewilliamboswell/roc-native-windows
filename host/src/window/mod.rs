@@ -2132,12 +2132,18 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
 }
 
 fn mount(window: OwnedWindow, options: Option<SpecOptions>) -> Result<()> {
-    APP.with(|state| {
+    let pending_a11y = APP.with(|state| {
         // The borrow suppresses synchronous notifications during mount.
         let mut state = state.borrow_mut();
-        *state = Some(App::start(window, options)?);
-        Ok(())
-    })
+        let mut app = App::start(window, options)?;
+        let a11y = app.take_pending_a11y();
+        *state = Some(app);
+        Ok::<_, String>(a11y)
+    })?;
+    for events in pending_a11y {
+        events.raise();
+    }
+    Ok(())
 }
 
 fn clear_app() {
@@ -2170,19 +2176,30 @@ pub(crate) unsafe extern "system" fn window_proc(
         return 0;
     }
     if message == WM_GETOBJECT
-        && let Some(deferred) = crate::scene::handle_wm_getobject(hwnd, wparam, lparam)
+        && let Some(deferred) =
+            crate::scene::a11y::handle_wm_getobject_for_hwnd(hwnd, wparam, lparam)
     {
         return deferred.into_lresult();
     }
     if message == crate::scene::SCENE_CHILD_EVENTS {
+        let app_ready = APP.with(|state| state.try_borrow().is_ok_and(|g| g.is_some()));
+        if !app_ready {
+            // SAFETY: Re-post so queued scene wire events are never dropped while APP is busy.
+            unsafe { PostMessageW(hwnd, message, wparam, lparam) };
+            return 0;
+        }
         let child_hwnd = wparam as HWND;
-        let wire_events = crate::scene::lookup_host(child_hwnd)
-            .and_then(|host| {
-                host.try_borrow_mut()
-                    .ok()
-                    .map(|mut h| h.drain_wire_events())
-            })
-            .unwrap_or_default();
+        let wire_events = match crate::scene::lookup_host(child_hwnd) {
+            Some(host) => match host.try_borrow_mut() {
+                Ok(mut h) => h.drain_wire_events(),
+                Err(_) => {
+                    // SAFETY: Re-post so queued wire events are retried once the host borrow ends.
+                    unsafe { PostMessageW(hwnd, message, wparam, lparam) };
+                    return 0;
+                }
+            },
+            None => Vec::new(),
+        };
         if !wire_events.is_empty() {
             let (result, pending_a11y) = APP.with(|state| {
                 let Ok(mut state) = state.try_borrow_mut() else {
@@ -2248,8 +2265,20 @@ pub(crate) unsafe extern "system" fn window_proc(
     if let Some(scene_host) = crate::scene::lookup_host(hwnd) {
         match message {
             WM_PAINT => {
-                if let Ok(mut host) = scene_host.try_borrow_mut() {
+                let mut a11y_events = None;
+                let painted = if let Ok(mut host) = scene_host.try_borrow_mut() {
                     let _ = host.handle_wm_paint();
+                    if crate::scene::a11y::is_placeholder(hwnd) {
+                        a11y_events = host.sync_a11y();
+                    }
+                    true
+                } else {
+                    false
+                };
+                if let Some(events) = a11y_events {
+                    events.raise();
+                }
+                if painted {
                     return 0;
                 }
             }
@@ -2309,6 +2338,13 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_POINTERCAPTURECHANGED
             | DM_POINTERHITTEST
             | SCENE_A11Y_ACTION => {
+                if message == SCENE_A11Y_ACTION
+                    && APP.with(|state| state.try_borrow().map_or(true, |g| g.is_none()))
+                {
+                    // SAFETY: Defer UIA actions until APP is mounted and unborrowed so they are never lost.
+                    unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
+                    return 0;
+                }
                 let (handled, a11y_events, wire_events, needs_hwnd_focus) =
                     match scene_host.try_borrow_mut() {
                         Ok(mut host) => {
@@ -2317,7 +2353,14 @@ pub(crate) unsafe extern "system" fn window_proc(
                             let focus_req = host.take_pending_hwnd_focus();
                             (handled, a11y, wire, focus_req)
                         }
-                        Err(_) => (false, None, Vec::new(), false),
+                        Err(_) => {
+                            if message == SCENE_A11Y_ACTION {
+                                // SAFETY: Retry UIA actions once the concurrent SceneHost borrow ends.
+                                unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
+                                return 0;
+                            }
+                            (false, None, Vec::new(), false)
+                        }
                     };
                 if needs_hwnd_focus {
                     // SAFETY: Claim Win32 keyboard focus for this scene HWND outside borrows.
@@ -2435,135 +2478,142 @@ pub(crate) unsafe extern "system" fn window_proc(
                 let paths = (message == WM_DROPFILES)
                     .then(|| crate::effects::take_drop(wparam as HDROP))
                     .flatten();
-                let handled = APP.with(|state| {
+                let (handled, pending_a11y) = APP.with(|state| {
                     let Ok(mut state) = state.try_borrow_mut() else {
-                        return Ok(false);
+                        return (Ok(false), Vec::new());
                     };
                     let Some(app) = &mut *state else {
-                        return Ok(false);
+                        return (Ok(false), Vec::new());
                     };
-                    if hwnd == app.pump.0 {
-                        match message {
-                            WM_TIMER if wparam == PUMP => app.poll()?,
-                            WAKE_PUMP => app.wake(),
-                            CLOSE_EVENTS => app.drain_closes()?,
-                            _ => return Ok(false),
-                        }
-                        return Ok(true);
-                    }
-                    if theme_change {
-                        if message == WM_SETTINGCHANGE {
-                            app.surface
-                                .display_preferences(&app.tree, app.display_settings.read())?;
-                        }
-                        if let Some(surface) = app
-                            .surface
-                            .for_handle(hwnd)
-                            .and_then(|id| app.surface.at_mut(id))
-                        {
-                            surface.theme_changed(&app.tree)?;
-                        }
-                        app.sync_system_facts()?;
-                        // Let standard controls and dialogs refresh their native theme resources.
-                        return Ok(false);
-                    }
-                    let Some(id) = app.surface.for_handle(hwnd) else {
-                        return Ok(false);
-                    };
-                    let blocked = app.window_blocked(id);
-                    if blocked
-                        && matches!(message, WM_CLOSE | WM_COMMAND | WM_NOTIFY | WM_DROPFILES)
-                    {
-                        return Ok(true);
-                    }
-                    if !blocked && app.select_surface(id).is_err() {
-                        return Ok(false);
-                    }
-                    match message {
-                        WM_CLOSE => {
-                            if let Some(surface) = app.surface.at_mut(id) {
-                                surface.overlays_mut().dismiss_all();
+                    let res = (|| -> Result<bool> {
+                        if hwnd == app.pump.0 {
+                            match message {
+                                WM_TIMER if wparam == PUMP => app.poll()?,
+                                WAKE_PUMP => app.wake(),
+                                CLOSE_EVENTS => app.drain_closes()?,
+                                _ => return Ok(false),
                             }
-                            app.request_close(id)?;
+                            return Ok(true);
                         }
-                        WM_COMMAND
-                            if lparam == 0
-                                && (wparam as u16) == IDCANCEL as u16
-                                && app.surface.is_dialog(id)
-                                && !app.driven =>
+                        if theme_change {
+                            if message == WM_SETTINGCHANGE {
+                                app.surface
+                                    .display_preferences(&app.tree, app.display_settings.read())?;
+                            }
+                            if let Some(surface) = app
+                                .surface
+                                .for_handle(hwnd)
+                                .and_then(|id| app.surface.at_mut(id))
+                            {
+                                surface.theme_changed(&app.tree)?;
+                            }
+                            app.sync_system_facts()?;
+                            // Let standard controls and dialogs refresh their native theme resources.
+                            return Ok(false);
+                        }
+                        let Some(id) = app.surface.for_handle(hwnd) else {
+                            return Ok(false);
+                        };
+                        let blocked = app.window_blocked(id);
+                        if blocked
+                            && matches!(message, WM_CLOSE | WM_COMMAND | WM_NOTIFY | WM_DROPFILES)
                         {
-                            app.request_close(id)?;
+                            return Ok(true);
                         }
-                        WM_CONTEXTMENU if !app.driven => {
-                            let target = wparam as HWND;
-                            let screen_pt = POINT {
-                                x: (lparam as i16) as i32,
-                                y: ((lparam >> 16) as i16) as i32,
-                            };
-                            if !app.open_context_menu(id, target, screen_pt)? {
+                        if !blocked && app.select_surface(id).is_err() {
+                            return Ok(false);
+                        }
+                        match message {
+                            WM_CLOSE => {
+                                if let Some(surface) = app.surface.at_mut(id) {
+                                    surface.overlays_mut().dismiss_all();
+                                }
+                                app.request_close(id)?;
+                            }
+                            WM_COMMAND
+                                if lparam == 0
+                                    && (wparam as u16) == IDCANCEL as u16
+                                    && app.surface.is_dialog(id)
+                                    && !app.driven =>
+                            {
+                                app.request_close(id)?;
+                            }
+                            WM_CONTEXTMENU if !app.driven => {
+                                let target = wparam as HWND;
+                                let screen_pt = POINT {
+                                    x: (lparam as i16) as i32,
+                                    y: ((lparam >> 16) as i16) as i32,
+                                };
+                                if !app.open_context_menu(id, target, screen_pt)? {
+                                    return Ok(false);
+                                }
+                            }
+                            WM_NOTIFY if lparam != 0 && !app.driven => {
+                                let header = &*(lparam as *const NMHDR);
+                                if matches!(header.code, NM_SETFOCUS | NM_KILLFOCUS) {
+                                    app.dirty.bump_focus();
+                                    return Ok(false);
+                                }
+                            }
+                            WM_SIZE => {
+                                if let Some(surface) = app.surface.at_mut(id) {
+                                    surface.resize(&app.tree)?;
+                                }
+                            }
+                            WM_DPICHANGED => {
+                                let rect = &*(lparam as *const RECT);
+                                crate::native::set_window_pos(
+                                    hwnd,
+                                    null_mut(),
+                                    rect.left,
+                                    rect.top,
+                                    rect.right - rect.left,
+                                    rect.bottom - rect.top,
+                                    SWP_NOZORDER | SWP_NOACTIVATE,
+                                );
+                                if let Some(surface) = app.surface.at_mut(id) {
+                                    surface.dpi_changed(&app.tree)?;
+                                }
+                                app.surface.sync_icons(id);
+                                app.sync_system_facts()?;
+                            }
+                            WM_DROPFILES if !app.driven => {
+                                let (point, files) = paths.unwrap_or_default();
+                                app.dropped(point, files)?;
+                            }
+                            WM_ACTIVATE => {
+                                app.dirty.bump_focus();
+                                if (wparam & 0xffff) as u32 == WA_INACTIVE {
+                                    app.cancel_surface_drag(id);
+                                }
                                 return Ok(false);
                             }
-                        }
-                        WM_NOTIFY if lparam != 0 && !app.driven => {
-                            let header = &*(lparam as *const NMHDR);
-                            if matches!(header.code, NM_SETFOCUS | NM_KILLFOCUS) {
+                            WM_SETFOCUS | WM_KILLFOCUS => {
                                 app.dirty.bump_focus();
                                 return Ok(false);
                             }
-                        }
-                        WM_SIZE => {
-                            if let Some(surface) = app.surface.at_mut(id) {
-                                surface.resize(&app.tree)?;
+                            WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
+                                app.modal_depth = app.modal_depth.saturating_add(1);
+                                return Ok(false);
                             }
-                        }
-                        WM_DPICHANGED => {
-                            let rect = &*(lparam as *const RECT);
-                            crate::native::set_window_pos(
-                                hwnd,
-                                null_mut(),
-                                rect.left,
-                                rect.top,
-                                rect.right - rect.left,
-                                rect.bottom - rect.top,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                            if let Some(surface) = app.surface.at_mut(id) {
-                                surface.dpi_changed(&app.tree)?;
+                            WM_EXITMENULOOP | WM_EXITSIZEMOVE => {
+                                app.modal_depth = app.modal_depth.saturating_sub(1);
+                                return Ok(false);
                             }
-                            app.surface.sync_icons(id);
-                            app.sync_system_facts()?;
-                        }
-                        WM_DROPFILES if !app.driven => {
-                            let (point, files) = paths.unwrap_or_default();
-                            app.dropped(point, files)?;
-                        }
-                        WM_ACTIVATE => {
-                            app.dirty.bump_focus();
-                            if (wparam & 0xffff) as u32 == WA_INACTIVE {
+                            WM_CANCELMODE => {
                                 app.cancel_surface_drag(id);
+                                return Ok(false);
                             }
-                            return Ok(false);
+                            _ => return Ok(false),
                         }
-                        WM_SETFOCUS | WM_KILLFOCUS => {
-                            app.dirty.bump_focus();
-                            return Ok(false);
-                        }
-                        WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
-                            app.modal_depth = app.modal_depth.saturating_add(1);
-                            return Ok(false);
-                        }
-                        WM_EXITMENULOOP | WM_EXITSIZEMOVE => {
-                            app.modal_depth = app.modal_depth.saturating_sub(1);
-                            return Ok(false);
-                        }
-                        WM_CANCELMODE => {
-                            app.cancel_surface_drag(id);
-                            return Ok(false);
-                        }
-                        _ => return Ok::<_, String>(false),
-                    }
-                    Ok(true)
+                        Ok(true)
+                    })();
+                    let a11y = app.take_pending_a11y();
+                    (res, a11y)
                 });
+                for events in pending_a11y {
+                    events.raise();
+                }
                 match handled {
                     Ok(true) => return 0,
                     Ok(false) if message == WM_CLOSE => return 0,

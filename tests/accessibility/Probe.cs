@@ -28,10 +28,7 @@ public static class RocWindowsAccessibility
         {
             process.Refresh();
             Require(!process.HasExited, "Application exited before its visible window was ready.");
-            if (process.MainWindowHandle == IntPtr.Zero) return null;
-            var element = AutomationElement.FromHandle(process.MainWindowHandle);
-            return element.Current.ProcessId == process.Id && !element.Current.IsOffscreen
-                ? element : null;
+            return FindMainWindow(process);
         });
 
         if (example == "starter" || example == "todos" || example == "http" || example == "workers"
@@ -116,6 +113,58 @@ public static class RocWindowsAccessibility
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr window, uint command);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr window, int index);
+
+    private static AutomationElement FindMainWindow(Process process)
+    {
+        const uint GW_OWNER = 4;
+        const int GWL_EXSTYLE = -20;
+        const int WS_EX_TOOLWINDOW = 0x00000080;
+        const int WS_EX_NOACTIVATE = 0x08000000;
+
+        // Process.MainWindowHandle can return Windows 11 in-process system overlays
+        // (such as UAC_InputIndicatorOverlayWnd, WS_EX_TOPMOST | WS_EX_NOACTIVATE)
+        // that sit above the app's own top-level window in Z-order.
+        AutomationElement found = null;
+        EnumWindows((hwnd, _) =>
+        {
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid != (uint)process.Id) return true;
+            if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != IntPtr.Zero) return true;
+            int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+            if ((exStyle & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) != 0) return true;
+            try
+            {
+                var element = AutomationElement.FromHandle(hwnd);
+                if (element.Current.ProcessId == process.Id
+                    && !element.Current.IsOffscreen
+                    && element.Current.ControlType == ControlType.Window)
+                {
+                    found = element;
+                    return false;
+                }
+            }
+            catch (ElementNotAvailableException) {}
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
 
     private static void Counter(AutomationElement root)
     {

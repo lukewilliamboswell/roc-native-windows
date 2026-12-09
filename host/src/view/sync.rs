@@ -271,6 +271,11 @@ impl Surface {
             } else {
                 host.present_with_inset_if_dirty()?;
             }
+            if crate::scene::a11y::is_placeholder(self.window)
+                && let Some(events) = host.sync_a11y()
+            {
+                self.pending_a11y.push(events);
+            }
         }
 
         let tokens = self.scene_tokens(top_font_loaded);

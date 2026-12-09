@@ -1368,3 +1368,73 @@ fn prim_image_defaults_to_image_role_and_honors_override_and_hidden() {
         [scene_to_a11y_id(photo), scene_to_a11y_id(overridden)]
     );
 }
+
+#[test]
+fn flat_tree_items_nest_under_ancestor_by_a11y_level() {
+    let mut scene = Scene::new();
+    let tree_box = add_node(
+        &mut scene,
+        1,
+        &[
+            ("a11y-role", "tree"),
+            ("a11y-name", "Picked files"),
+            ("layout-w", "240"),
+            ("layout-h", "180"),
+        ],
+    );
+    let scroll = NodeId(2);
+    scene.create_node(scroll, NodeKind::Scroll);
+    scene.set_attr(scroll, "a11y-role", "generic");
+    scene.set_attr(scroll, "layout-w", "240");
+    scene.set_attr(scroll, "layout-h", "180");
+
+    let group_txt = add_node(
+        &mut scene,
+        10,
+        &[
+            ("a11y-role", "tree-item"),
+            ("a11y-name", ".txt (1)"),
+            ("a11y-level", "1"),
+            ("a11y-expanded", "true"),
+        ],
+    );
+    let child_hello = add_node(
+        &mut scene,
+        11,
+        &[
+            ("a11y-role", "tree-item"),
+            ("a11y-name", "hello.txt"),
+            ("a11y-level", "2"),
+        ],
+    );
+    let group_md = add_node(
+        &mut scene,
+        12,
+        &[
+            ("a11y-role", "tree-item"),
+            ("a11y-name", ".md (1)"),
+            ("a11y-level", "1"),
+            ("a11y-expanded", "false"),
+        ],
+    );
+
+    scene.set_children(scroll, &[group_txt, child_hello, group_md]);
+    scene.set_children(tree_box, &[scroll]);
+    scene.set_root(Some(tree_box));
+    scene.layout(240.0, 180.0, 1.0);
+
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Files");
+
+    assert_eq!(
+        ak_node(&tree, scroll).children(),
+        [scene_to_a11y_id(group_txt), scene_to_a11y_id(group_md)],
+        "level-2 TreeItem must not remain a direct sibling of its level-1 group"
+    );
+    assert_eq!(
+        ak_node(&tree, group_txt).children(),
+        [scene_to_a11y_id(child_hello)],
+        "level-2 TreeItem must be nested under its preceding level-1 TreeItem"
+    );
+    assert!(ak_node(&tree, group_md).children().is_empty());
+}

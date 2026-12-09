@@ -506,16 +506,45 @@ impl A11yTree {
                 .copied()
                 .filter(|&cid| scene.node(cid).is_some_and(is_exposed))
                 .collect();
-            if !exposed.is_empty() {
-                ak_node.set_children(
-                    exposed
-                        .iter()
-                        .map(|&cid| scene_to_a11y_id(cid))
-                        .collect::<Vec<_>>(),
-                );
-            }
-            for cid in exposed {
+            for &cid in &exposed {
                 self.build_subtree(scene, cid, id_lookup, out, active_text_edits);
+            }
+            // Virtualized tree views lay out rows as flat siblings tagged with
+            // `a11y-level` (`1`, `2`, ...). Reconstruct the parent-child
+            // `Role::TreeItem` hierarchy so screen readers and UIA clients can
+            // navigate descendants inside expanded tree items.
+            let mut direct_children: Vec<AkNodeId> = Vec::with_capacity(exposed.len());
+            let mut tree_item_stack: Vec<(usize, AkNodeId)> = Vec::new();
+            for &cid in &exposed {
+                let ak_id = scene_to_a11y_id(cid);
+                let item_level = out
+                    .get(&ak_id)
+                    .filter(|n| n.role() == Role::TreeItem)
+                    .and_then(Node::level);
+                if let Some(level) = item_level {
+                    while tree_item_stack
+                        .last()
+                        .is_some_and(|&(prev_level, _)| prev_level >= level)
+                    {
+                        tree_item_stack.pop();
+                    }
+                    if let Some(&(_, parent_ak_id)) = tree_item_stack.last()
+                        && let Some(parent_node) = out.get_mut(&parent_ak_id)
+                    {
+                        let mut nested = parent_node.children().to_vec();
+                        nested.push(ak_id);
+                        parent_node.set_children(nested);
+                    } else {
+                        direct_children.push(ak_id);
+                    }
+                    tree_item_stack.push((level, ak_id));
+                } else {
+                    tree_item_stack.clear();
+                    direct_children.push(ak_id);
+                }
+            }
+            if !direct_children.is_empty() {
+                ak_node.set_children(direct_children);
             }
         }
 
