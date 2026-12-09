@@ -38,6 +38,10 @@ windows_targets = [
 	{ roc: "arm64mingw", rust: "aarch64-pc-windows-gnullvm", zig: "aarch64-windows-gnu" },
 ]
 
+target_inputs = ["crt2.obj", "libhost.a", "windows.res", "runtime.lib"]
+
+runtime_inputs = ["crt2.obj", "runtime.lib"]
+
 PeImportError : [
 	InvalidTable,
 	ImportsOutsideSections,
@@ -61,7 +65,8 @@ format_pe_import_error = |err| match err {
 ## or run an interactive `windows.roc dev` session with Ctrl+R reload.
 RunMode : [Launch, DevWatch]
 
-## Whether `run` rebuilds the selected target's `libhost.a` and manifest first.
+## Whether `run` rebuilds the selected target's host library and manifest
+## (and stages missing runtime inputs) first.
 HostBuild : [RebuildHost, SkipHost]
 
 ## Parsed options for `scripts/build.roc -- run`.
@@ -80,6 +85,7 @@ BuildError : [
 	WindowsOnly([TestNative, TestAccessibility, RunExample]),
 	UnknownExample(Str),
 	UnknownTarget(Str),
+	MissingTargetInputs({ target : Str, missing : List(Str) }),
 	ExampleExited({ label : Str, code : I32 }),
 	CommandRunFailed({ label : Str, detail : Str }),
 	CommandExited({ label : Str, status : Str }),
@@ -121,6 +127,7 @@ format_build_error = |err| match err {
 	WindowsOnly(RunExample) => "Run an example on Windows"
 	UnknownExample(name) => "Unknown example \"${name}\". Valid examples: ${Str.join_with(examples, ", ")}"
 	UnknownTarget(target) => "Unknown target \"${target}\". Valid targets: ${Str.join_with(windows_targets.map(|entry| entry.roc), ", ")}"
+	MissingTargetInputs({ target, missing }) => "Missing staged target inputs for ${target}: ${Str.join_with(missing, ", ")}. Re-run without --skip-host to build and stage them."
 	ExampleExited({ label, code }) => "${label}: Exited(${code.to_str()})"
 	CommandRunFailed({ label, detail }) => "${label}: ${detail}"
 	CommandExited({ label, status }) => "${label}: ${status}"
@@ -234,6 +241,15 @@ run_cli_args = |options| {
 	if (options.config.is_empty()) base else base.concat(["--config", options.config])
 }
 
+## Relative path of a staged link input under `platform/targets/<target>`.
+target_input_path : Str, Str -> Str
+target_input_path = |target_roc, name| "platform/targets/${target_roc}/${name}"
+
+## Fail with a structured error if any required target inputs are missing.
+require_target_inputs : Str, List(Str) -> Try({}, BuildError)
+require_target_inputs = |target_roc, missing|
+	if (missing.is_empty()) Ok({}) else Err(MissingTargetInputs({ target: target_roc, missing }))
+
 ## Default `run fluent` selects x64mingw, rebuilds the host, and launches directly.
 expect parse_run_options(["fluent"]) == Ok({ name: "fluent", mode: Launch, host_build: RebuildHost, target: "x64mingw", config: "" })
 
@@ -277,8 +293,26 @@ expect {
 		and run_cli_args(dev) == ["dev", "--target", "arm64mingw"]
 }
 
-## Build and launch a single example on Windows, rebuilding only the selected
-## target's host library and Windows manifest unless `--skip-host` is passed.
+## Target link input paths resolve under `platform/targets/<target>`.
+expect target_input_path("x64mingw", "crt2.obj") == "platform/targets/x64mingw/crt2.obj"
+
+## `require_target_inputs` succeeds when no required inputs are missing.
+expect require_target_inputs("x64mingw", []) == Ok({})
+
+## `require_target_inputs` reports missing files and instructs re-running without `--skip-host`.
+expect {
+	missing = ["crt2.obj", "runtime.lib"]
+	err = MissingTargetInputs({ target: "x64mingw", missing })
+	message = format_build_error(err)
+	require_target_inputs("x64mingw", missing) == Err(err)
+		and message.contains("x64mingw")
+		and message.contains("crt2.obj, runtime.lib")
+		and message.contains("--skip-host")
+}
+
+## Build and launch a single example on Windows, rebuilding the selected
+## target's host library and Windows manifest (and staging missing runtime
+## inputs) unless `--skip-host` is passed.
 run_example! : Str, RunOptions => Try({}, BuildError)
 run_example! = |roc, options| {
 	system = System.target!()
@@ -287,13 +321,14 @@ run_example! = |roc, options| {
 		_ => return Err(WindowsOnly(RunExample))
 	}
 	target = windows_targets.find_first(|entry| entry.roc == options.target) ? |_| UnknownTarget(options.target)
-	match options.host_build {
-		RebuildHost => {
-			if bundle_url!().is_empty() {
+	if bundle_url!().is_empty() {
+		match options.host_build {
+			RebuildHost => {
+				ensure_runtime_target!(target)?
 				build_host_target!(target)?
 			}
+			SkipHost => require_target_inputs(target.roc, missing_target_inputs!(target.roc, target_inputs))?
 		}
-		SkipHost => {}
 	}
 	if options.name == "programs" {
 		cmd_tool!({})?
@@ -331,11 +366,10 @@ bundle! = |roc| {
 	out = Path.absolute!(Path.utf8("dist/platform")) ? |error| FsFailed({ action: "Invalid platform output directory", detail: Str.inspect(error) })
 	entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
 	modules = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc"))
-	inputs = ["crt2.obj", "libhost.a", "windows.res", "runtime.lib"]
 	for target in windows_targets {
 		mkdir!("${stage}/targets/${target.roc}")?
 	}
-	link_files = windows_targets.fold([], |files, target| files.concat(inputs.map(|name| "targets/${target.roc}/${name}")))
+	link_files = windows_targets.fold([], |files, target| files.concat(target_inputs.map(|name| "targets/${target.roc}/${name}")))
 	for file in modules.concat(link_files) {
 		copy!("platform/${file}", "${stage}/${file}")?
 	}
@@ -706,9 +740,26 @@ pe_number : List(U8), U64, U64 -> U64
 pe_number = |bytes, at, width|
 	bytes.sublist({ start: at, len: width }).fold({ value: 0.U64, shift: 0.U8 }, |acc, byte| { value: acc.value + byte.to_u64().shl_wrap(acc.shift), shift: acc.shift + 8 }).value
 
-hosts! = || {
+check_zig_version! = || {
 	version = command("zig", ["version"]).capture!() ? |error| ZigVersionReadFailed(Str.inspect(error))
-	if (Str.trim(version) != zig_version) return Err(WrongZigVersion)
+	if (Str.trim(version) == zig_version) Ok({}) else Err(WrongZigVersion)
+}
+
+## Return the subset of `names` not yet staged under `platform/targets/<target_roc>`.
+missing_target_inputs! : Str, List(Str) => List(Str)
+missing_target_inputs! = |target_roc, names| {
+	var $missing = []
+	for name in names {
+		exists = Path.exists!(Path.utf8(target_input_path(target_roc, name))) ?? Bool.False
+		if !exists {
+			$missing = $missing.append(name)
+		}
+	}
+	$missing
+}
+
+hosts! = || {
+	check_zig_version!()?
 	for target in windows_targets {
 		stage!(target)?
 	}
@@ -720,17 +771,19 @@ build_host_target! = |target| {
 	dir = "platform/targets/${target.roc}"
 	mkdir!(dir)?
 	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust])?
-	copy!("host/target/${target.rust}/release/libroc_native_windows.a", "${dir}/libhost.a")?
-	resource = command("zig", ["rc", "windows.rc", "../../${dir}/windows.res"]).cwd(Path.utf8("host/windows"))
+	copy!("host/target/${target.rust}/release/libroc_native_windows.a", target_input_path(target.roc, "libhost.a"))?
+	resource = command("zig", ["rc", "windows.rc", "../../${target_input_path(target.roc, "windows.res")}"]).cwd(Path.utf8("host/windows"))
 	# The resource compiler resolves the manifest relative to the source's directory.
 	run!(resource, "compile the Windows manifest for ${target.roc}")
 }
 
-stage! = |target| {
+## Stage `crt2.obj` and `runtime.lib` from Zig's bundled GNU runtime for one target.
+stage_runtime_target! = |target| {
 	dir = "platform/targets/${target.roc}"
 	scratch = "build/link-inputs/${target.roc}"
-	build_host_target!(target)?
+	mkdir!(dir)?
 	mkdir!(scratch)?
+	_ = Stdout.line!("+ stage Windows runtime inputs for ${target.roc}")
 	probe_args = ["cc", "-target", target.zig, "-O2", "-fno-sanitize=all", "-s", "-v", "-mwindows", "host/windows/link_probe.c", "-o", "${scratch}/probe.exe"]
 	libraries = ["unwind", "comctl32", "comdlg32", "ole32", "oleaut32", "shell32", "user32", "gdi32", "winhttp", "bcrypt", "windowscodecs", "d3d11", "uiautomationcore", "oleacc", "dwmapi", "usp10", "shlwapi", "ws2_32", "advapi32", "secur32", "crypt32", "ntdll", "userenv", "psapi", "api-ms-win-core-winrt-l1-1-0", "api-ms-win-core-winrt-string-l1-1-0"]
 	probe = command("zig", probe_args.concat(libraries.map(|name| "-l${name}")))
@@ -744,7 +797,7 @@ stage! = |target| {
 	link = trace.split_on("\n").find_first(|line| line.starts_with("lld-link ")) ? |_| MissingLldLink
 	files = link_files(link)
 	crt = files.find_first(|file| file.name == "crt2.obj") ? |_| MissingStartupObject
-	copy!(crt.path, "${dir}/crt2.obj")?
+	copy!(crt.path, target_input_path(target.roc, "crt2.obj"))?
 	archives = files.keep_if(|file| file.name.ends_with(".lib"))
 	for required in ["libmingw32.lib", "unwind.lib"] {
 		if (!archives.any(|file| file.name == required)) return Err(MissingRequiredArchive(required))
@@ -758,7 +811,22 @@ stage! = |target| {
 	archive = command("zig", ["ar", "-M"]).cwd(Path.utf8(scratch)).stdin(Bytes(Str.to_utf8(mri)))
 	outcome = archive.stdout(Inherit).stderr(Inherit).run!() ? |error| CreateRuntimeLibFailed(Str.inspect(error))
 	if (outcome.status != Exited(0)) return Err(RuntimeLibExited(Str.inspect(outcome.status)))
-	copy!("${scratch}/runtime.lib", "${dir}/runtime.lib")
+	copy!("${scratch}/runtime.lib", target_input_path(target.roc, "runtime.lib"))
+}
+
+## Stage `crt2.obj` and `runtime.lib` for one target if either is missing.
+ensure_runtime_target! = |target| {
+	if missing_target_inputs!(target.roc, runtime_inputs).is_empty() {
+		Ok({})
+	} else {
+		check_zig_version!()?
+		stage_runtime_target!(target)
+	}
+}
+
+stage! = |target| {
+	build_host_target!(target)?
+	stage_runtime_target!(target)
 }
 
 # Zig 0.17.1 prints unquoted arguments. Its MinGW linker inputs are generated
