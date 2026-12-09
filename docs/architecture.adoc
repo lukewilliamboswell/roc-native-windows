@@ -845,7 +845,7 @@ CryptoAPI `HRESULT` statuses to `Tcp.TlsError`:
 | `0x80090328` | `SEC_E_CERT_EXPIRED` | `Expired`
 | `0x800B010F` | `CERT_E_CN_NO_MATCH` | `NameMismatch`
 | `0x80090322` | `SEC_E_WRONG_PRINCIPAL` | `NameMismatch`
-| anything else | | `HandshakeFailed(status)`
+| anything else | — | `HandshakeFailed(status)`
 |===
 
 Common `HandshakeFailed` statuses include `0x80090331`

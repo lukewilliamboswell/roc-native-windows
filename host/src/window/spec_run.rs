@@ -326,8 +326,13 @@ fn verify_fresh(windows: &Windows) -> Result<()> {
         for _ in 0..3 {
             let mut resized = false;
             for surface in surfaces.iter().filter(|surface| !surface.is_dialog) {
-                if let Some(fresh) = twin.handle(surface.id) {
-                    resized |= match_client(fresh, surface.handle)?;
+                if let Some(fresh) = twin.handle(surface.id)
+                    && match_client(fresh, surface.handle)?
+                {
+                    resized = true;
+                    if let Some(target) = twin.at_mut(surface.id) {
+                        target.resize(&app.tree)?;
+                    }
                 }
             }
             twin.sync(&app.tree)?;

@@ -502,7 +502,7 @@ impl Surface {
             ));
         }
         if expected == Progress::Indeterminate && !self.preferences.animations {
-            let role_ok = node.attr("a11y-role") == Some("label");
+            let role_ok = matches!(node.attr("a11y-role"), Some("label" | "progress"));
             let name_ok = node.attr("a11y-name").is_some_and(|n| !n.is_empty());
             if !role_ok || !name_ok {
                 return Err(

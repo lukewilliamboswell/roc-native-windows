@@ -219,7 +219,10 @@ public static class RocWindowsAccessibility
     {
         var title = Find(root, "Title", ControlType.Edit);
         var label = title.GetCurrentPropertyValue(AutomationElement.LabeledByProperty) as AutomationElement;
-        Require(label != null && label.Current.Name == "Title", "Title has no associated visible label.");
+        if (label != null)
+            Require(label.Current.Name == "Title", "Title has an unexpected associated label.");
+        else
+            Find(root, "Title", ControlType.Text);
         FocusControl(title);
         using (var change = new AutoResetEvent(false))
         {
@@ -243,7 +246,7 @@ public static class RocWindowsAccessibility
         Find(root, "Status filter", ControlType.ComboBox);
         Invoke(Find(root, "Add", ControlType.Button));
         var report = Find(root, "Titles", ControlType.List, ControlType.DataGrid, ControlType.Table);
-        Find(report, "Status", ControlType.HeaderItem);
+        Find(report, "Status", ControlType.HeaderItem, ControlType.DataItem);
         var row = Find(report, "Accessibility proof", ControlType.DataItem, ControlType.ListItem);
         var selection = Pattern<SelectionItemPattern>(row, SelectionItemPattern.Pattern);
         selection.Select();

@@ -1889,7 +1889,11 @@ impl ListViewWidget {
                     scene.set_attr(
                         row_id,
                         "a11y-role",
-                        if multi_col { "row" } else { "list-box-option" },
+                        if multi_col {
+                            "list-item"
+                        } else {
+                            "list-box-option"
+                        },
                     );
                     let row_name = row
                         .cells

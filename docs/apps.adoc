@@ -97,7 +97,7 @@ differ in which file was read. Choose where each value belongs.
 
 [cols="1,2,2",options="header"]
 |===
-| | Build time: a file import | Run time
+| Aspect | Build time: a file import | Run time
 | Fixed | When Roc compiles the app | When the app starts or acts
 | Change it by | Rebuilding, or Ctrl+R in `dev` | Using the app: settings, pickers, requests
 | Good for | A service address, feature flags, a build label, a public key | What the user chooses or supplies, and anything confidential
