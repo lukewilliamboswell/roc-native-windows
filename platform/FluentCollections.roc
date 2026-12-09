@@ -370,37 +370,28 @@ FluentCollections := [].{
 	}
 
 	## Self-hosted Fluent 2 ListView for `Ui.list_view`. Rows stay direct
-	## children of the root in the caller's context; live `roc-system-facts`
-	## colours ride on a zero-sized `spec-kind="collection-theme"` carrier, and
-	## the header row subscribes to the same facts for its own paint.
+	## children of the root in the caller's context; `ListViewWidget` derives
+	## its live Light/Dark/Custom-Accent/High-Contrast palette directly from
+	## the window's `SceneTokens` table (zero `roc-system-facts` / zero Roc turns).
 	hosted_list_view : ListViewProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	hosted_list_view = |props, rows| {
-		theme_carrier = FluentControls.with_system_facts(
-			|facts, facts_attr| collection_theme_carrier(
-				facts_attr,
-				FluentCollections.live_list_view_theme_attrs(facts.map(FluentTokens.derive)),
-			),
-		)
-		header = FluentControls.with_system_facts(
-			|facts, facts_attr| list_header_bar(
-				props.columns,
-				props.sort.lift(),
-				lift_sort_handler(props.on_sort),
-				props.enabled.lift(),
-				facts.map(FluentTokens.derive),
-				[facts_attr],
-			),
+		header = Primitive.static_text_literal(
+			"",
+			{
+				style: Primitive.TextPaint.{ text_style: "body", text_tone: "primary" },
+				extra_attrs: [Engine.attr("spec-kind", "list-view-header")],
+			},
 		)
 		role = if (props.columns.len() > 1) Table else ListBox
-		Primitive.box(
+		Primitive.static_box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
-				a11y: collection_a11y(role, props.label, props.enabled),
-				extra_attrs: list_view_root_attrs(props)
-					.concat(FluentCollections.list_view_theme_attrs(FluentTokens.default_light))
+				layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				a11y: Primitive.A11y.{ role: Role(role) },
+				extra_attrs: hosted_collection_a11y_attrs(props.label, props.enabled)
+					.concat(list_view_root_attrs(props))
 					.concat(props.extra_attrs),
 			},
-			[theme_carrier, header].concat(rows),
+			[header].concat(rows),
 		)
 	}
 
@@ -421,27 +412,20 @@ FluentCollections := [].{
 		)
 
 	## Self-hosted Fluent 2 TreeView for `Ui.tree_view`. Keeps `nodes : Elem(ctx)`
-	## directly under the root while carrying live `roc-system-facts` tokens
-	## via a zero-sized `spec-kind="collection-theme"` child.
+	## directly under the root while `TreeViewWidget` derives its live palette
+	## directly from the window's `SceneTokens` table (zero `roc-system-facts`).
 	hosted_tree_view : TreeViewProps(ctx), Elem(ctx) -> Elem(ctx)
-	hosted_tree_view = |props, nodes| {
-		theme_carrier = FluentControls.with_system_facts(
-			|facts, facts_attr| collection_theme_carrier(
-				facts_attr,
-				FluentCollections.live_tree_view_theme_attrs(facts.map(FluentTokens.derive)),
-			),
-		)
-		Primitive.box(
+	hosted_tree_view = |props, nodes|
+		Primitive.static_box(
 			{
-				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
-				a11y: collection_a11y(Tree, props.label, props.enabled),
-				extra_attrs: tree_view_root_attrs(props)
-					.concat(FluentCollections.tree_view_theme_attrs(FluentTokens.default_light))
+				layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				a11y: Primitive.A11y.{ role: Role(Tree) },
+				extra_attrs: hosted_collection_a11y_attrs(props.label, props.enabled)
+					.concat(tree_view_root_attrs(props))
 					.concat(props.extra_attrs),
 			},
-			[theme_carrier, nodes],
+			[nodes],
 		)
-	}
 
 	# --- Pure helpers (exported for unit testing) ---
 
@@ -973,15 +957,11 @@ collection_a11y = |role, label, enabled| { label, enabled }.Engine.Signal.map(
 	|{ label: name, enabled: on }| Primitive.A11y.{ role: Role(role), name, disabled: !on },
 )
 
-collection_theme_carrier : Attr(ctx), List(Attr(ctx)) -> Elem(ctx)
-collection_theme_carrier = |facts_attr, theme_attrs|
-	Primitive.box(
-		{
-			layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }),
-			extra_attrs: [Engine.attr("spec-kind", "collection-theme"), facts_attr].concat(theme_attrs),
-		},
-		[],
-	)
+hosted_collection_a11y_attrs : Signal(ctx, Str), Signal(ctx, Bool) -> List(Attr(ctx))
+hosted_collection_a11y_attrs = |label, enabled| [
+	Engine.attr_presence("a11y-name", label.map(|name| if (name.is_empty()) Absent else Present(name))),
+	Engine.attr_presence("a11y-disabled", enabled.map(|on| if (on) Absent else Present("true"))),
+]
 
 list_view_root_attrs : FluentCollections.ListViewProps(ctx) -> List(Attr(ctx))
 list_view_root_attrs = |props| {
@@ -1016,12 +996,6 @@ tree_view_root_attrs = |props| [
 	Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
 	Engine.on("toggle", props.on_toggle.from_payload_by(Engine.const({}), |_, payload| FluentCollections.decode_tree_toggle(payload))),
 ]
-
-lift_sort_handler : [Ignore, Handle(HandlerOf(ctx, Str))] -> [Ignore, Handle(HandlerOf(Engine.In(ctx, s), Str))]
-lift_sort_handler = |on_sort| match on_sort {
-	Ignore => Ignore
-	Handle(handler) => Handle(handler.lift())
-}
 
 ## The 32 DIP column header row (`data-grid.md` §1): one header per column,
 ## sized like `compute_column_widths`, with a 1 DIP header separator.

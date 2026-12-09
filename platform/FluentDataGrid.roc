@@ -693,33 +693,24 @@ FluentDataGrid := [].{
 	}
 
 	## Self-hosted Fluent 2 DataGrid for `Ui.data_grid`. Keeps `rows : Elem(ctx)`
-	## directly under the `prim-box` while a zero-sized `spec-kind="grid-theme"`
-	## child carries live `roc-system-facts` `dg-*` tokens; the root holds
-	## default-light fallbacks. The header bar subscribes to the facts itself.
+	## directly under the `prim-box` while `DataGridWidget` derives its live
+	## Light/Dark/Custom-Accent/High-Contrast palette directly from the window's
+	## `SceneTokens` table (zero `roc-system-facts` / zero Roc turns).
 	hosted_data_grid : DataGridProps(ctx), Elem(ctx) -> Elem(ctx)
-	hosted_data_grid = |props, rows| {
-		theme_carrier = FluentControls.with_system_facts(
-			|facts, facts_attr| Primitive.box(
-				{
-					layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }),
-					extra_attrs: [Engine.attr("spec-kind", "grid-theme"), facts_attr]
-						.concat(data_grid_theme_attrs(facts.map(data_grid_tokens))),
-				},
-				[],
-			),
+	hosted_data_grid = |props, rows|
+		Primitive.static_box(
+			{
+				layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				a11y: Primitive.A11y.{ role: Role(Table) },
+				extra_attrs: [
+					Engine.attr_presence("a11y-name", props.label.map(|name| if (name.is_empty()) Absent else Present(name))),
+					Engine.attr_presence("a11y-disabled", props.enabled.map(|on| if (on) Absent else Present("true"))),
+				]
+					.concat(grid_root_attrs(props))
+					.concat(props.extra_attrs),
+			},
+			[hosted_header_bar(props.columns), rows],
 		)
-		header_bar = FluentControls.with_system_facts(
-			|facts, facts_attr| header_bar_view(
-				props.columns,
-				props.sort.lift(),
-				props.enabled.lift(),
-				lift_sort_handler(props.on_sort),
-				facts.map(data_grid_tokens),
-				[facts_attr],
-			),
-		)
-		grid_root(props, [theme_carrier, header_bar, rows], Engine.const(default_light_tokens))
-	}
 }
 
 # --- Private helpers ---
@@ -907,17 +898,8 @@ from_fluent_tokens = |t| {
 	}
 }
 
-lift_sort_handler : [Ignore, Handle(HandlerOf(ctx, Str))] -> [Ignore, Handle(HandlerOf(Engine.In(ctx, s), Str))]
-lift_sort_handler = |handler| match handler {
-	Ignore => Ignore
-	Handle(on_sort) => Handle(on_sort.lift())
-}
-
-grid_root : FluentDataGrid.DataGridProps(ctx), List(Elem(ctx)), Signal(ctx, DataGridTokens) -> Elem(ctx)
-grid_root = |props, children, tokens| {
-	a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
-		|{ label: name, enabled }| Primitive.A11y.{ role: Role(Table), name, disabled: !enabled },
-	)
+grid_root_attrs : FluentDataGrid.DataGridProps(ctx) -> List(Attr(ctx))
+grid_root_attrs = |props| {
 	edit = match props.on_edit {
 		Ignore => []
 		Handle(handler) => [Engine.on("edit", handler.from_payload_by(Engine.const({}), |_, payload| FluentDataGrid.decode_edit(payload)))]
@@ -934,25 +916,71 @@ grid_root = |props, children, tokens| {
 		Ignore => []
 		Handle(handler) => [Engine.on("sort", handler.from_payload_by(Engine.const({}), |_, payload| payload))]
 	}
+	[
+		Engine.attr("spec-kind", "data-grid"),
+		Engine.attr("dg-columns", FluentDataGrid.encode_columns(props.columns)),
+		Engine.attr("height", FluentControls.control_height_word(props.height)),
+		Engine.attr("visible-rows", props.visible_rows.to_str()),
+		Engine.attr_s("dg-sort", props.sort.map(FluentDataGrid.sort_word)),
+	]
+		.concat(edit)
+		.concat(paste)
+		.concat(select)
+		.concat(sort)
+}
+
+grid_root : FluentDataGrid.DataGridProps(ctx), List(Elem(ctx)), Signal(ctx, DataGridTokens) -> Elem(ctx)
+grid_root = |props, children, tokens| {
+	a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
+		|{ label: name, enabled }| Primitive.A11y.{ role: Role(Table), name, disabled: !enabled },
+	)
 	Primitive.box(
 		{
 			layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
 			a11y,
-			extra_attrs: [
-				Engine.attr("spec-kind", "data-grid"),
-				Engine.attr("dg-columns", FluentDataGrid.encode_columns(props.columns)),
-				Engine.attr("height", FluentControls.control_height_word(props.height)),
-				Engine.attr("visible-rows", props.visible_rows.to_str()),
-				Engine.attr_s("dg-sort", props.sort.map(FluentDataGrid.sort_word)),
-			]
-				.concat(edit)
-				.concat(paste)
-				.concat(select)
-				.concat(sort)
+			extra_attrs: grid_root_attrs(props)
 				.concat(FluentDataGrid.data_grid_theme_attrs(tokens))
 				.concat(props.extra_attrs),
 		},
 		children,
+	)
+}
+
+hosted_header_bar : List(FluentDataGrid.GridColumn) -> Elem(ctx)
+hosted_header_bar = |columns| {
+	cells = columns.fold(
+		List.with_capacity(columns.len()),
+		|built, column| built.append(
+			Primitive.static_box(
+				{
+					a11y: Primitive.A11y.{ role: Role(ColumnHeader), name: column.heading },
+					extra_attrs: [
+						Engine.attr("spec-kind", "grid-column-header"),
+						Engine.attr("list-key", column.key),
+					],
+				},
+				[
+					Primitive.static_text_literal(
+						column.heading,
+						{
+							style: Primitive.TextPaint.{
+								text_style: "body",
+								text_tone: "primary",
+								align: column.align,
+								wrap: Ellipsis,
+							},
+						},
+					),
+				],
+			),
+		),
+	)
+	Primitive.static_box(
+		{
+			layout: Primitive.Layout.{ dir: Row, h: Px(FluentDataGrid.header_height), w: Pct(100.0), shrink: 0.0 },
+			extra_attrs: [Engine.attr("spec-kind", "grid-header")],
+		},
+		cells,
 	)
 }
 
