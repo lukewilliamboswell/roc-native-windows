@@ -2920,7 +2920,8 @@ impl SceneHost {
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
-            | SceneEvent::ViewportChange { node, .. } => *node,
+            | SceneEvent::ViewportChange { node, .. }
+            | SceneEvent::Size { node, .. } => *node,
         };
         if !is_synth_collection_node(node) {
             return false;
