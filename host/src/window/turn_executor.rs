@@ -98,24 +98,11 @@ impl BatchState {
     }
 }
 
-/// Follow-up native reconciliation that runs after a control event's turn applies.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum PostTurn {
-    #[default]
-    None,
-    RestoreTree {
-        key: Key,
-        branch: Option<String>,
-    },
-    RestoreReport(Key),
-}
-
 /// An event queued on the host pump waiting for its turn.
 pub(super) struct QueuedEvent {
     pub(super) event: Event,
     /// Native-dirty mark `(key, seq)` that this event reports to Roc.
     pub(super) dirty_clear: Option<(Key, u64)>,
-    pub(super) post_turn: PostTurn,
 }
 
 impl QueuedEvent {
@@ -123,19 +110,6 @@ impl QueuedEvent {
         Self {
             event,
             dirty_clear: None,
-            post_turn: PostTurn::None,
-        }
-    }
-
-    pub(super) fn with_post(
-        event: Event,
-        dirty_clear: Option<(Key, u64)>,
-        post_turn: PostTurn,
-    ) -> Self {
-        Self {
-            event,
-            dirty_clear,
-            post_turn,
         }
     }
 }
@@ -149,6 +123,7 @@ impl QueuedEvent {
 /// moves are skipped.
 #[derive(Debug, Default)]
 pub(super) struct DirtyGuard {
+    #[cfg(test)]
     seq: u64,
     dirty: BTreeMap<Key, u64>,
     /// Dirty marks for controls with no listener: protected for the currently
@@ -159,6 +134,7 @@ pub(super) struct DirtyGuard {
 
 impl DirtyGuard {
     /// Mark `key` native-dirty and return its unique change sequence number.
+    #[cfg(test)]
     pub(super) fn mark_dirty(&mut self, key: Key) -> u64 {
         self.seq = self.seq.wrapping_add(1).max(1);
         let seq = self.seq;
@@ -168,6 +144,7 @@ impl DirtyGuard {
 
     /// Record a dirty mark for a control without a reporting listener so it is
     /// protected against the currently in-flight turn and cleared right after.
+    #[cfg(test)]
     pub(super) fn defer_clear_after_inflight(&mut self, key: Key, seq: u64) {
         self.clear_after_inflight.push((key, seq));
     }
@@ -288,7 +265,6 @@ pub(super) struct TurnCompletion {
 pub(super) struct InFlightMeta {
     pub(super) turn_scope: Option<recording::TurnScope>,
     pub(super) dirty_clear: Option<(Key, u64)>,
-    pub(super) post_turn: PostTurn,
     pub(super) turn_start_focus: u64,
     pub(super) is_remote: bool,
 }

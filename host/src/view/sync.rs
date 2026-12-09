@@ -181,9 +181,6 @@ impl Surface {
             if !view.label.is_null() {
                 theme::ground::set_outer_bg(view.label, outer_background, true);
             }
-            if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status()) {
-                theme::ground::set_outer_bg(status, outer_background, false);
-            }
             if view.kind == Control::Panel {
                 let (surface, border, radius) = panel_style(node);
                 let panel = self.palette.panel(background, surface, border, radius);
@@ -211,12 +208,6 @@ impl Surface {
                     view.props.tabular,
                 ))?;
             }
-            if let Some(report) = &mut view.list_view {
-                report.set_rtl(view.handle, self.palette.rtl());
-            }
-            if let Some(grid) = &mut view.grid {
-                grid.report_mut().set_rtl(view.handle, self.palette.rtl());
-            }
             if !view.label.is_null() {
                 let label = self.palette.text(background, "primary", "start", false);
                 if let Some(style) = &mut view.label_style {
@@ -231,11 +222,7 @@ impl Surface {
             if let Some(shader) = &mut view.shader {
                 shader.set_background(background);
             }
-            let fill = if view.kind.is_field() {
-                self.palette.field_on(background)
-            } else {
-                background
-            };
+            let fill = background;
             let colors = (fill, self.palette.foreground_on(fill), self.palette.dark());
             let brush = self.brushes.get(fill);
             let chrome_brush = self.brushes.get(background);
@@ -257,41 +244,13 @@ impl Surface {
     /// selection, column headers, Fluent push buttons, Fluent tabs
     /// and drop targets, and slider and progress fills. Each falls back to
     /// native drawing when `None`.
-    fn decorate(&self, tree: &Tree, key: Key, fill: u32, background: u32) {
+    fn decorate(&self, tree: &Tree, key: Key, _fill: u32, background: u32) {
         let Some(view) = self.views.get(&key) else {
             return;
         };
         let node = tree.node(key);
         let palette = &self.palette;
         match view.kind {
-            Control::ListView | Control::DataGrid => {
-                theme::set_list_colors(view.handle, Some(palette.list(fill)));
-                // SAFETY: The report view is live on this thread.
-                let header = unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND;
-                theme::set_header(
-                    header,
-                    (!palette.high_contrast()).then(|| palette.header(fill)),
-                    palette.rtl(),
-                );
-            }
-            Control::TreeView => {
-                theme::set_selection(view.handle, palette.selection(fill));
-                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
-                // Remove Win95 dotted connector lines outside High Contrast; keep them in HC.
-                // SAFETY: The TreeView handle is live on this UI thread.
-                unsafe {
-                    let style = GetWindowLongPtrW(view.handle, GWL_STYLE) as u32;
-                    let lines = TVS_HASLINES | TVS_LINESATROOT;
-                    let desired = if palette.high_contrast() {
-                        style | lines
-                    } else {
-                        style & !lines
-                    };
-                    if desired != style {
-                        SetWindowLongPtrW(view.handle, GWL_STYLE, desired as isize);
-                    }
-                }
-            }
             Control::MenuButton | Control::FileButton | Control::FolderButton => {
                 let button = palette.button(background, view.props.emphasis, false);
                 let disabled = palette.disabled_button(background);
@@ -529,17 +488,8 @@ impl Surface {
         }
 
         let mut targets = BTreeSet::new();
-        // What changed below each mounted collection, so it reads only the
-        // rows those nodes belong to (data-1).
-        let mut deltas: BTreeMap<Key, Delta> = BTreeMap::new();
         let mut target_cache = TargetCache::default();
-        let parents = changes.structure.iter().map(|key| (key, true));
-        for (key, restructured) in changes
-            .changed
-            .iter()
-            .map(|key| (key, false))
-            .chain(parents)
-        {
+        for key in changes.changed.iter().chain(changes.structure.iter()) {
             if scopes.get(key).is_some_and(|&id| id != owner) {
                 continue;
             }
@@ -547,33 +497,6 @@ impl Surface {
                 && owns(&target)
             {
                 targets.insert(target);
-                if self.views.get(&target).is_some_and(View::is_collection) {
-                    let delta = deltas.entry(target).or_default();
-                    if restructured {
-                        delta.structure.push(*key);
-                    } else {
-                        delta.changed.push(*key);
-                    }
-                }
-            }
-        }
-        // A collection whose children changed places what moved, came and
-        // went by those nodes alone, instead of flattening every item.
-        for key in &changes.moved {
-            if scopes.get(key).is_some_and(|&id| id != owner) {
-                continue;
-            }
-            if let Some(target) = self.sync_target_cached(tree, *key, &mut target_cache)
-                && owns(&target)
-                && let Some(delta) = deltas.get_mut(&target)
-            {
-                delta.moved.push(*key);
-            }
-        }
-        let removed: std::rc::Rc<[Key]> = changes.removed.as_slice().into();
-        for delta in deltas.values_mut() {
-            if !delta.structure.is_empty() {
-                delta.removed = removed.clone();
             }
         }
         // A raster shows in its image, or is a shader's input.
@@ -608,15 +531,12 @@ impl Surface {
         let epoch = native::font_epoch();
         let mut moved = Vec::new();
         let mut may_have_new_hwnds = status == StatusChange::Presence;
-        // A collection that suspends its painting for a bulk edit stays
-        // suspended until it is placed, and repaints once.
         let held = native::RedrawHold::begin();
         {
             let _span = work::span(work::Span::SyncView);
             for &target in &targets {
                 let existed = self.views.contains_key(&target);
-                let (_, collection) =
-                    self.sync_view(tree, target, deltas.get(&target), native_dirty)?;
+                self.sync_view(tree, target, native_dirty)?;
                 let Some(view) = self.views.get(&target) else {
                     if self.remember_print(tree, target) {
                         moved.push(target);
@@ -629,9 +549,7 @@ impl Surface {
                 if view.kind == Control::Image {
                     pictures.insert(target);
                 }
-                // A collection is measured from its native control (row and
-                // header heights), so one that read its rows again lays out again.
-                if self.remember_print(tree, target) || collection {
+                if self.remember_print(tree, target) {
                     moved.push(target);
                 }
             }
@@ -738,23 +656,12 @@ impl Surface {
                     } else {
                         view.font(font);
                     }
-                    if let Some(grid) = &view.grid {
-                        grid.font(font);
-                    }
                 }
                 if let Some(status) = &self.status {
                     status.font(font);
                 }
                 self.font = font;
                 self.ui_fonts = ui_fonts;
-                for view in self.views.values_mut() {
-                    if let Some(report) = &mut view.list_view {
-                        report.measure(view.handle, font, self.dpi)?;
-                    }
-                    if let Some(grid) = &mut view.grid {
-                        grid.report_mut().measure(view.handle, font, self.dpi)?;
-                    }
-                }
                 self.layout_memo.clear();
                 self.text_cache.clear();
                 self.prints.clear();
@@ -844,7 +751,6 @@ impl Surface {
                 self.tooltips.remove(view.handle);
                 self.handles.remove(&(view.handle as usize));
                 self.poll_views.remove(key);
-                self.grid_views.remove(key);
                 self.default_buttons.remove(key);
                 false
             }
@@ -860,7 +766,6 @@ impl Surface {
                 self.tooltips.remove(view.handle);
                 self.handles.remove(&(view.handle as usize));
                 self.poll_views.remove(&key);
-                self.grid_views.remove(&key);
                 self.default_buttons.remove(&key);
             }
         }
@@ -1012,7 +917,7 @@ impl Surface {
         key: Key,
         native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<()> {
-        let (below, _) = self.sync_view(tree, key, None, native_dirty)?;
+        let below = self.sync_view(tree, key, native_dirty)?;
         if matches!(tree.node(key).kind, Kind::Element(_)) {
             self.remember_print(tree, key);
         }
@@ -1040,23 +945,19 @@ impl Surface {
         self.window
     }
 
-    /// Bring one node's view up to date, and say how far the walk goes
-    /// below it and whether a collection read its rows again. A collection
-    /// whose subtree, font, DPI and enabled state are unchanged since it
-    /// last read them skips its rows (data-1). Given `delta`, what changed
-    /// below it since its last sync, it reads only the rows that holds.
+    /// Bring one node's view up to date and report whether the walk should
+    /// continue into its children.
     fn sync_view(
         &mut self,
         tree: &Tree,
         key: Key,
-        delta: Option<&Delta>,
-        native_dirty: &BTreeMap<Key, u64>,
-    ) -> Result<(Below, bool)> {
+        _native_dirty: &BTreeMap<Key, u64>,
+    ) -> Result<Below> {
         work::count(Op::SyncVisit);
         let node = tree.node(key);
         if let Kind::Element(tag) = &node.kind {
             if tag == "ui-dialog" {
-                return Ok((Below::Nothing, false));
+                return Ok(Below::Nothing);
             }
             if let Some(kind) = Control::from_tag(tag)? {
                 let parent = self.parent_hwnd(tree, key);
@@ -1086,9 +987,6 @@ impl Surface {
                     if view.shader.is_some() {
                         self.poll_views.insert(key);
                     }
-                    if view.grid.is_some() {
-                        self.grid_views.insert(key);
-                    }
                     slot.insert(view);
                     created = true;
                 }
@@ -1100,10 +998,9 @@ impl Surface {
                         .attr("title")
                         .map(str::to_owned)
                         .unwrap_or_else(|| tree.caption(key)),
-                    Control::TreeView
-                    | Control::FileDropTarget
-                    | Control::Image
-                    | Control::ShaderView => node.attr("label").unwrap_or("").into(),
+                    Control::FileDropTarget | Control::Image | Control::ShaderView => {
+                        node.attr("label").unwrap_or("").into()
+                    }
                     _ => tree.caption(key),
                 };
                 let shader_inputs = (kind == Control::ShaderView).then(|| {
@@ -1145,7 +1042,6 @@ impl Surface {
                         view.set_text_font(font);
                     }
                 }
-                let is_dirty = !created && native_dirty.contains_key(&key);
                 view.update(
                     parent,
                     self.font,
@@ -1193,7 +1089,7 @@ impl Surface {
                 }
                 if let (Some(shader), Some(inputs)) = (&mut view.shader, shader_inputs) {
                     shader.set_inputs(inputs);
-                    return Ok((Below::Nothing, false));
+                    return Ok(Below::Nothing);
                 }
                 if kind.is_push_button() {
                     view.button_icon.sync(
@@ -1203,9 +1099,6 @@ impl Surface {
                         self.dpi,
                         self.fonts.icon(16),
                     );
-                }
-                if let Some(grid) = &mut view.grid {
-                    grid.mount_automation(view.handle, &view.props.label)?;
                 }
                 if kind == Control::Scene {
                     if let Some(scene) = &view.scene {
@@ -1220,65 +1113,16 @@ impl Surface {
                     self.default_buttons
                         .retain(|&k| k != key && !is_descendant_of(tree, k, key));
                     collect_window_defaults(tree, key, &mut self.default_buttons);
-                    return Ok((Below::Nothing, false));
+                    return Ok(Below::Nothing);
                 }
                 if kind == Control::MenuButton {
-                    return Ok((Below::Nothing, false));
+                    return Ok(Below::Nothing);
                 }
-                if !kind.is_collection() {
-                    return Ok((Below::Children, false));
-                }
-                if is_dirty {
-                    view.collection_synced = None;
-                    return Ok((Below::Nothing, false));
-                }
-                let stamp = (
-                    node.subtree_revision(),
-                    self.font as usize,
-                    self.dpi,
-                    view.props.enabled,
-                );
-                if view.collection_synced == Some(stamp) {
-                    return Ok((Below::Nothing, false));
-                }
-                // A delta holds every change since the last sync, so it
-                // serves only a collection that synced before.
-                let delta = delta.filter(|_| view.collection_synced.is_some());
-                view.collection_synced = None;
-                if kind == Control::TreeView {
-                    view.tree.sync(
-                        view.handle,
-                        tree,
-                        key,
-                        delta,
-                        crate::controls::tree_view::IconContext {
-                            assets: &self.assets,
-                            dpi: self.dpi,
-                            icon_font: self.fonts.icon(16),
-                        },
-                    )?;
-                } else if let Some(grid) = &mut view.grid {
-                    grid.sync(
-                        tree,
-                        key,
-                        view.handle,
-                        self.font,
-                        self.dpi,
-                        view.props.enabled,
-                        delta,
-                    )?;
-                    grid.report_mut()
-                        .sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
-                } else if let Some(report) = &mut view.list_view {
-                    report.sync_tree(view.handle, self.font, self.dpi, tree, key, delta)?;
-                    report.sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
-                }
-                view.collection_synced = Some(stamp);
-                return Ok((Below::Nothing, true));
+                return Ok(Below::Children);
             }
-            return Ok((Below::Children, false));
+            return Ok(Below::Children);
         }
-        Ok((Below::Nothing, false))
+        Ok(Below::Nothing)
     }
     pub(super) fn picture_pixels(&self, tree: &Tree, key: Key) -> Option<Arc<Pixels>> {
         let node = tree.node(key);
@@ -1353,7 +1197,6 @@ pub(super) fn apply_colors(
     rtl: bool,
 ) {
     let (fill, text, dark) = colors;
-    let field = view.kind.is_field();
     view.chrome = (chrome, background);
     theme::set_colors(
         view.handle,
@@ -1361,27 +1204,10 @@ pub(super) fn apply_colors(
         fill,
         text,
         dark,
-        field,
+        false,
         high_contrast,
         rtl,
     );
-    // The grid's status line answers WM_CTLCOLORSTATIC from the window
-    // chrome. Restyle it here too: an appearance change may not arrange,
-    // and the next sweep deletes the brush it held.
-    if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status())
-        && !chrome.is_null()
-    {
-        theme::set_colors(
-            status,
-            chrome,
-            background,
-            text,
-            dark,
-            false,
-            high_contrast,
-            rtl,
-        );
-    }
     if view.colors == Some(colors) {
         return;
     }
@@ -1390,25 +1216,6 @@ pub(super) fn apply_colors(
     // Light is the native default, so a light first style changes no theme.
     if themed.unwrap_or(false) != dark {
         theme::control(view.handle, view.kind.theme(), dark);
-        if matches!(view.kind, Control::ListView | Control::DataGrid) {
-            // SAFETY: The report view is live on this thread.
-            theme::header(
-                unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND,
-                dark,
-            );
-        }
-    }
-    match view.kind {
-        Control::ListView | Control::DataGrid => {
-            native::send_repaint(view.handle, LVM_SETBKCOLOR, 0, fill as isize);
-            native::send_repaint(view.handle, LVM_SETTEXTBKCOLOR, 0, fill as isize);
-            native::send_repaint(view.handle, LVM_SETTEXTCOLOR, 0, text as isize);
-        }
-        Control::TreeView => {
-            native::send_repaint(view.handle, TVM_SETBKCOLOR, 0, fill as isize);
-            native::send_repaint(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
-        }
-        _ => {}
     }
     native::invalidate(view.handle, true);
 }

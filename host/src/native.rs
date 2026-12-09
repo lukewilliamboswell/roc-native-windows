@@ -431,24 +431,6 @@ fn style_visible(hwnd: HWND) -> bool {
     unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 }
 }
 
-/// Stop painting `hwnd` until the outermost `RedrawHold` ends, and say
-/// whether a hold covers it: false with no hold open. A hidden window is
-/// covered without suspending it, since `WM_SETREDRAW` would show it on
-/// resume.
-pub(crate) fn hold_redraw(hwnd: HWND) -> bool {
-    if HOLDS.with(std::cell::Cell::get) == 0 {
-        return false;
-    }
-    if held(hwnd) || !style_visible(hwnd) {
-        return true;
-    }
-    let was = rect_in_parent(hwnd);
-    set_redraw(hwnd, false);
-    defer_paints(hwnd);
-    HELD.with(|held| held.borrow_mut().push((hwnd, Some(was))));
-    true
-}
-
 /// A window inside a held one whose paint messages are deferred to
 /// `WM_PAINT` after the hold, and which of them it was sent while held.
 struct Deferred {
@@ -466,49 +448,6 @@ thread_local! {
 }
 
 const DEFER_PAINTS: usize = 0x4446;
-
-/// Leave every paint message `held` and its children are sent until the
-/// hold ends unhandled, to be painted from `WM_PAINT` after the sync.
-/// Suspending a window's painting does not stop all of them: a list
-/// view's header repaints inside `LVM_SETCOLUMNWIDTH` while the list is
-/// suspended, a tab control keeps `WS_VISIBLE` through `WM_SETREDRAW` and
-/// repaints inside `TCM_SETCURSEL`, and a list view resuming after a
-/// resize scrolls, fits its scroll bars and updates itself, its frame and
-/// its header (`RDW_UPDATENOW`) inside `WM_SETREDRAW`. Unhandled, a
-/// `WM_PAINT` leaves its update region invalid; `resume` invalidates
-/// again what an unhandled `WM_ERASEBKGND` or `WM_NCPAINT` left.
-fn defer_paints(held: HWND) {
-    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
-    use windows_sys::Win32::UI::WindowsAndMessaging::EnumChildWindows;
-    unsafe extern "system" fn add(hwnd: HWND, held: LPARAM) -> i32 {
-        // One inside a window already held stays with that hold.
-        let fresh = DEFERRED.with(|deferred| {
-            let mut deferred = deferred.borrow_mut();
-            let fresh = !deferred.iter().any(|at| at.hwnd == hwnd);
-            if fresh {
-                deferred.push(Deferred {
-                    hwnd,
-                    held: held as HWND,
-                    erase: false,
-                    frame: false,
-                });
-            }
-            fresh
-        });
-        if fresh {
-            // SAFETY: The callback is static and the window belongs to
-            // this thread, as a child of one that does.
-            unsafe { SetWindowSubclass(hwnd, Some(deferring), DEFER_PAINTS, 0) };
-        }
-        1
-    }
-    // SAFETY: A live window on this thread; the callback only records and
-    // subclasses each child, and runs before the call returns.
-    unsafe {
-        add(held, held as LPARAM);
-        EnumChildWindows(held, Some(add), held as LPARAM);
-    }
-}
 
 unsafe extern "system" fn deferring(
     hwnd: HWND,
@@ -637,30 +576,6 @@ pub(crate) fn defer_paints_during<R>(hwnd: HWND, f: impl FnOnce() -> R) -> R {
     unsafe { SetWindowSubclass(hwnd, Some(deferring), DEFER_PAINTS, 0) };
     let _guard = Guard(hwnd);
     f()
-}
-
-/// Hold `hwnd`, which arrange is about to show, until the outermost
-/// `RedrawHold` ends, and say whether a hold covers it, as `hold_redraw`.
-/// A hidden window stays hidden: the move that places it does not show
-/// it, and the hold's end shows it without painting, with its frame and
-/// children invalidated for `WM_PAINT`. A list view shown inside the move
-/// fits its scroll bars there, and that frame change erases its parent
-/// and paints its frame inside the sync. Its painting is not suspended
-/// instead, since a list view resuming painting does not fit its scroll
-/// bars at all. Held hidden, it has not fitted them yet when arrange lays
-/// out its columns, so those are fitted to the client width it will have.
-pub(crate) fn hold_redraw_to_show(hwnd: HWND) -> bool {
-    if HOLDS.with(std::cell::Cell::get) == 0 {
-        return false;
-    }
-    if held(hwnd) {
-        return true;
-    }
-    if style_visible(hwnd) {
-        return hold_redraw(hwnd);
-    }
-    HELD.with(|held| held.borrow_mut().push((hwnd, None)));
-    true
 }
 
 /// Whether painting `hwnd` is held. Suspended painting clears
@@ -1062,14 +977,6 @@ pub(crate) fn dwm_set_dword(hwnd: HWND, attribute: u32, value: u32) -> bool {
     }
 }
 
-/// Send a message that makes the control repaint, such as a color, check
-/// or style change. Plain queries keep using `SendMessageW`.
-pub(crate) fn send_repaint(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    touch(Op::RepaintMessage, hwnd as usize);
-    // SAFETY: The caller sends a documented message to a live HWND.
-    unsafe { SendMessageW(hwnd, message, wparam, lparam) }
-}
-
 /// `WM_SETFONT`, which remeasures and, with `redraw`, repaints a control.
 pub(crate) fn set_font(hwnd: HWND, font: HFONT, redraw: bool) {
     touch(Op::SetFont, hwnd as usize);
@@ -1328,13 +1235,13 @@ mod tests {
     }
 
     // A paint sent straight to a control, as UpdateWindow sends it, comes
-    // through no message loop; it counts once, though a field's WM_PAINT
-    // passes through the Fluent painter and the counting subclass both.
+    // through no message loop; it counts once, though a painted control's
+    // WM_PAINT passes through the Fluent painter and the counting subclass both.
     #[test]
     fn a_paint_sent_outside_the_message_loop_counts_once() {
         use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
         let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-tree-view")
+            c.element(3, CONTENT, 0, "ui-file-drop-target")
                 .attr(3, "label", Some("Files"));
         });
         host.show();
@@ -1345,27 +1252,23 @@ mod tests {
         assert_eq!(work.get(Op::Paint), 1, "{work}");
     }
 
-    // A list's header keeps its own WS_VISIBLE while the list is hidden;
-    // it paints nothing until the list shows.
+    // A child inside a scroll view keeps its own WS_VISIBLE while the scroll
+    // view is hidden; it paints nothing until the scroll view shows.
     #[test]
     fn invalidating_a_window_inside_a_hidden_one_costs_no_call() {
-        use windows_sys::Win32::UI::Controls::LVM_GETHEADER;
         let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-list-view")
-                .attr(3, "label", Some("Items"))
-                .element(5, 3, 0, "ui-list-column")
-                .attr(5, "list-key", Some("name"))
-                .text(6, 5, 0, "Name");
+            c.element(3, CONTENT, 0, "ui-scroll-view")
+                .element(5, 3, 0, "ui-text")
+                .text(6, 5, 0, "Inside");
         });
         host.show();
-        let list = host.handle(3);
-        // SAFETY: A plain query of the live list view on this thread.
-        let header = unsafe { SendMessageW(list, LVM_GETHEADER, 0, 0) } as HWND;
-        hide(&[list]);
-        assert!(shown(header), "the header itself is shown");
+        let parent = host.handle(3);
+        let child = host.handle(5);
+        hide(&[parent]);
+        assert!(shown(child), "the child itself is shown");
         let (_, work) = measure(|| {
-            invalidate(header, false);
-            invalidate(header, true);
+            invalidate(child, false);
+            invalidate(child, true);
         });
         assert_eq!(work.get(Op::Invalidate) + work.get(Op::InvalidateErase), 0);
     }

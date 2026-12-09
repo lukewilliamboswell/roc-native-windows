@@ -6,10 +6,8 @@
 //! app state. Paint and color messages arrive while the app state is
 //! borrowed during sync, so they must not depend on it.
 
-use crate::controls::list_view::{CellStyle, TableStyles};
 use crate::style::native::{
-    ButtonFace, ButtonPalette, Canvas, DropTargetColors, FieldColors, HeaderColors, ListColors,
-    Palette, Selection, buffered, draw_tabular_text,
+    ButtonFace, ButtonPalette, Canvas, DropTargetColors, Palette, buffered,
 };
 use crate::win32::{wide, window_text};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,9 +28,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetFocus, IsWindowEnabled, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{BOOL, PCWSTR, w};
@@ -45,15 +41,14 @@ mod props;
 mod uxtheme;
 
 pub(crate) use brushes::Brushes;
-pub(crate) use paint::{attach_header, attach_painter, ctl_color, custom_draw, erase};
+pub(crate) use paint::{attach_painter, ctl_color, custom_draw, erase};
 #[cfg(test)]
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
     DropTargetConfig, clear_props, set_button, set_button_glyph, set_colors, set_drop_target,
-    set_drop_target_active, set_field_colors, set_header, set_list_colors, set_list_styles,
-    set_list_tabular, set_menu_chevron, set_selection, set_tree_glyphs,
+    set_drop_target_active, set_menu_chevron,
 };
-pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
+pub(crate) use uxtheme::{ControlTheme, control, frame, refresh_policy, system_dark};
 
 #[cfg(test)]
 mod tests {
@@ -74,14 +69,14 @@ mod tests {
             crate::win32::child(window.0, std::ptr::null_mut(), 0, class, WS_VISIBLE).unwrap()
         };
         let edit = child(w!("Edit"));
-        let list = child(w!("SysListView32"));
+        let button = child(w!("Button"));
         attach_painter(edit);
         let ((), work) = crate::work::measure(|| {
             for _ in 0..1000 {
                 // SAFETY: A plain message to a live child on this thread.
                 unsafe { SendMessageW(edit, WM_MOUSEMOVE, 0, 0) };
                 let mut details = NMCUSTOMDRAW::default();
-                details.hdr.hwndFrom = list;
+                details.hdr.hwndFrom = button;
                 details.hdr.code = NM_CUSTOMDRAW;
                 details.dwDrawStage = CDDS_PREPAINT;
                 custom_draw(std::ptr::from_mut(&mut details) as LPARAM);
@@ -89,7 +84,7 @@ mod tests {
         });
         assert!(work.get(crate::work::Op::ClassName) <= 2, "{work}");
         assert_eq!(class_of(edit), Class::Edit);
-        assert_eq!(class_of(list), Class::ListView);
+        assert_eq!(class_of(button), Class::Button);
         assert_eq!(class_of(window.0), Class::Other);
     }
 
@@ -473,240 +468,6 @@ mod tests {
     }
 
     #[test]
-    fn fluent_tree_view_removes_win95_lines_paints_chevrons_pills_and_toggles_expand() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        for appearance in [
-            "light;0,120,215;system;system",
-            "dark;0,120,215;system;system",
-        ] {
-            let host = TestHost::mount(appearance, |c| {
-                c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-tree-view")
-                    .attr(10, "label", Some("Files"))
-                    .attr(10, "selected", Some("root"))
-                    .element(11, 10, 0, "ui-tree-node")
-                    .attr(11, "key", Some("root"))
-                    .attr(11, "label", Some("Workspace"))
-                    .attr(11, "expanded", Some("false"))
-                    .element(12, 10, 0, "ui-tree-node")
-                    .attr(12, "key", Some("child"))
-                    .attr(12, "parent", Some("1root"))
-                    .attr(12, "label", Some("README.md"));
-            });
-            let tree = host.handle(10);
-            let fc = props::field_colors(tree).expect("fluent tree colors");
-
-            // Win95 dotted connector lines are removed outside High Contrast.
-            // SAFETY: Live TreeView on this thread.
-            let style = unsafe { GetWindowLongPtrW(tree, GWL_STYLE) as u32 };
-            assert_eq!(style & (TVS_HASLINES | TVS_LINESATROOT), 0);
-
-            // SAFETY: Query the mounted root item handle.
-            let root_item = unsafe { SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0) };
-            assert_ne!(root_item, 0);
-
-            // Custom draw paints selected rounded pill + accent bar with zero GDI leaks.
-            let row_rect = RECT {
-                left: 0,
-                top: 0,
-                right: 220,
-                bottom: 28,
-            };
-            let (pixels, work) = capture_dib(220, 28, |dc| {
-                let mut draw = NMTVCUSTOMDRAW::default();
-                draw.nmcd.hdr.hwndFrom = tree;
-                draw.nmcd.hdr.code = NM_CUSTOMDRAW;
-                draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
-                draw.nmcd.dwItemSpec = root_item as usize;
-                draw.nmcd.uItemState = CDIS_SELECTED;
-                draw.nmcd.hdc = dc;
-                draw.nmcd.rc = row_rect;
-                assert_eq!(
-                    custom_draw(std::ptr::from_mut(&mut draw) as LPARAM),
-                    Some(CDRF_SKIPDEFAULT as LRESULT)
-                );
-            });
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(pixels.contains(&fc.accent));
-            assert!(pixels.contains(&fc.selected_fill) || pixels.contains(&fc.selected_inactive));
-
-            // Clicking the root branch chevron toggles native expansion cleanly.
-            // SAFETY: Live TreeView on this thread.
-            unsafe {
-                let mut item_rect = RECT::default();
-                std::ptr::write_unaligned(
-                    (&mut item_rect as *mut RECT).cast::<HTREEITEM>(),
-                    root_item,
-                );
-                assert_ne!(
-                    SendMessageW(
-                        tree,
-                        TVM_GETITEMRECT,
-                        0,
-                        (&mut item_rect as *mut RECT) as LPARAM,
-                    ),
-                    0
-                );
-                let cx = item_rect.left + 14;
-                let cy = (item_rect.top + item_rect.bottom) / 2;
-                let lp = ((cy as u32 & 0xffff) << 16) | (cx as u32 & 0xffff);
-                SendMessageW(tree, WM_LBUTTONDOWN, 1, lp as LPARAM);
-                let state = SendMessageW(
-                    tree,
-                    TVM_GETITEMSTATE,
-                    root_item as usize,
-                    TVIS_EXPANDED as LPARAM,
-                ) as u32;
-                assert_ne!(
-                    state & TVIS_EXPANDED,
-                    0,
-                    "clicking chevron should expand root"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn tree_node_glyph_icons_paint_between_chevron_and_label_in_fluent_and_native_rows() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        if crate::style::native::icon_font_family().is_none() {
-            return;
-        }
-        // The first column holding a pixel other than `fill`, within `columns`.
-        let ink = |pixels: &[u32], width: i32, fill: u32, columns: std::ops::Range<i32>| {
-            columns.into_iter().find(|&x| {
-                pixels
-                    .iter()
-                    .skip(x as usize)
-                    .step_by(width as usize)
-                    .any(|&pixel| pixel != fill)
-            })
-        };
-        let (width, height) = (240, 28);
-        const MAGENTA: COLORREF = 0x00FF_00FF;
-        const GREEN: COLORREF = 0x0000_FF00;
-        for appearance in [
-            "light;0,120,215;system;system",
-            "dark;0,120,215;system;system",
-        ] {
-            let host = TestHost::mount(appearance, |c| {
-                c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-tree-view")
-                    .attr(10, "label", Some("Files"))
-                    .element(11, 10, 0, "ui-tree-node")
-                    .attr(11, "key", Some("docs"))
-                    .attr(11, "label", Some("Documents"))
-                    .attr(11, "command-icon", Some("glyph:E8B7"))
-                    .element(12, 10, 0, "ui-tree-node")
-                    .attr(12, "key", Some("notes"))
-                    .attr(12, "label", Some("Notes"));
-            });
-            let tree = host.handle(10);
-            let fc = props::field_colors(tree).expect("fluent tree colors");
-            // SAFETY: Query the mounted root items.
-            let (docs, notes) = unsafe {
-                let docs = SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT as usize, 0);
-                (
-                    docs,
-                    SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT as usize, docs),
-                )
-            };
-            let paint = |item: isize, stage: u32| {
-                capture_dib(width, height, |dc| {
-                    let mut draw = NMTVCUSTOMDRAW::default();
-                    draw.nmcd.hdr.hwndFrom = tree;
-                    draw.nmcd.hdr.code = NM_CUSTOMDRAW;
-                    draw.nmcd.dwDrawStage = stage;
-                    draw.nmcd.dwItemSpec = item as usize;
-                    draw.nmcd.hdc = dc;
-                    draw.nmcd.rc = RECT {
-                        left: 0,
-                        top: 0,
-                        right: width,
-                        bottom: height,
-                    };
-                    if stage == CDDS_ITEMPOSTPAINT {
-                        // Stand in for the native row with a color no
-                        // scheme's text uses.
-                        // SAFETY: The capture's own DC and the stock DC brush.
-                        unsafe {
-                            SetDCBrushColor(dc, MAGENTA);
-                            FillRect(dc, &draw.nmcd.rc, GetStockObject(DC_BRUSH) as HBRUSH);
-                        }
-                    }
-                    // A row's paint leaves its own text background
-                    // behind, which the glyph must not fill.
-                    // SAFETY: The capture's own DC.
-                    unsafe { SetBkColor(dc, GREEN) };
-                    custom_draw(std::ptr::from_mut(&mut draw) as LPARAM);
-                })
-            };
-            // At 96 DPI a root row's chevron ends at 24, its 16-pixel icon
-            // box spans 28..44, and its label starts 8 pixels later, at 52.
-            let (with_icon, work) = paint(docs, CDDS_ITEMPREPAINT);
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(
-                ink(&with_icon, width, fc.fill, 28..44).is_some(),
-                "{appearance}: glyph"
-            );
-            assert_eq!(
-                ink(&with_icon, width, fc.fill, 44..52),
-                None,
-                "{appearance}: gap"
-            );
-            assert!(ink(&with_icon, width, fc.fill, 52..width).is_some());
-            assert!(
-                !with_icon.contains(&GREEN),
-                "{appearance}: glyph background"
-            );
-            // A row without an icon keeps the slot, so labels align.
-            let (without, _) = paint(notes, CDDS_ITEMPREPAINT);
-            assert_eq!(
-                ink(&without, width, fc.fill, 24..52),
-                None,
-                "{appearance}: blank slot"
-            );
-            assert!(ink(&without, width, fc.fill, 52..width).is_some());
-
-            // High Contrast trees paint natively; the glyph is drawn over
-            // the blank image slot once the native row is done.
-            set_field_colors(tree, None);
-            let mut draw = NMTVCUSTOMDRAW::default();
-            draw.nmcd.hdr.hwndFrom = tree;
-            draw.nmcd.hdr.code = NM_CUSTOMDRAW;
-            draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
-            draw.nmcd.dwItemSpec = docs as usize;
-            let result = custom_draw(std::ptr::from_mut(&mut draw) as LPARAM).unwrap();
-            assert_ne!(result & CDRF_NOTIFYPOSTPAINT as LRESULT, 0);
-            let mut text = RECT::default();
-            // SAFETY: TVM_GETITEMRECT reads the item handle from the RECT.
-            unsafe {
-                std::ptr::write_unaligned((&mut text as *mut RECT).cast::<HTREEITEM>(), docs);
-                SendMessageW(tree, TVM_GETITEMRECT, 1, (&mut text as *mut RECT) as LPARAM);
-            }
-            let (native, _) = paint(docs, CDDS_ITEMPOSTPAINT);
-            let glyph = ink(&native, width, MAGENTA, 0..width).expect("native glyph");
-            assert!(
-                !native.contains(&GREEN),
-                "{appearance}: native glyph background"
-            );
-            assert!(
-                (text.left - 3 - 16..text.left - 3).contains(&glyph),
-                "{appearance}: glyph at {glyph}, text at {}",
-                text.left
-            );
-        }
-    }
-
-    #[test]
     fn fluent_status_bar_paints_flat_in_default_light_and_dark_and_defers_in_high_contrast() {
         use crate::window_chrome::native::StatusBar;
 
@@ -908,62 +669,5 @@ mod tests {
         let snap_full = NativeSnapshot::take(full.window(), full.surface(), &full.tree);
         assert_eq!(snap_inc, snap_full);
         assert_eq!(inc.surface().placements(), full.surface().placements());
-    }
-
-    #[test]
-    fn fluent_list_view_paints_all_six_heat_shades_cleanly() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        for appearance in [
-            "light;91,70,217;system;system",
-            "dark;139,124,246;system;system",
-        ] {
-            let host = TestHost::mount(appearance, |c| {
-                c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-list-view")
-                    .attr(10, "label", Some("Cohort retention"))
-                    .element(11, 10, 0, "ui-list-column")
-                    .attr(11, "list-key", Some("cohort"))
-                    .attr(11, "list-width", Some("90"))
-                    .text(12, 11, 0, "Cohort");
-                for col in 0..6u32 {
-                    let cid = 20 + col * 2;
-                    c.element(cid, 10, 0, "ui-list-column")
-                        .attr(cid, "list-key", Some(&format!("m{col}")))
-                        .attr(cid, "list-width", Some("64"))
-                        .attr(cid, "list-align", Some("end"))
-                        .attr(cid, "list-numerals", Some("tabular"))
-                        .text(cid + 1, cid, 0, &format!("M{col}"));
-                }
-                c.element(50, 10, 0, "ui-list-row")
-                    .attr(50, "list-key", Some("r0"))
-                    .element(51, 50, 0, "ui-list-cell")
-                    .attr(51, "list-key", Some("cohort"))
-                    .text(52, 51, 0, "Jan");
-                for col in 0..6u32 {
-                    let cid = 60 + col * 2;
-                    c.element(cid, 50, 0, "ui-list-cell")
-                        .attr(cid, "list-key", Some(&format!("m{col}")))
-                        .attr(cid, "cell-presentation", Some(&format!("heat-{}", col + 1)))
-                        .text(cid + 1, cid, 0, &format!("{}%", 10 + col * 15));
-                }
-            });
-            host.show();
-            let hwnd = host.handle(10);
-            let list = props::list_colors(hwnd).expect("fluent list colors");
-            let (_, _, pixels, work) = capture_control(hwnd);
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            for (level, shade) in list.heat.iter().enumerate() {
-                assert!(
-                    pixels.contains(&shade.fill),
-                    "{appearance}: expected heat-{} fill {:06x} in rendered ListView",
-                    level + 1,
-                    shade.fill
-                );
-            }
-        }
     }
 }

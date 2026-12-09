@@ -274,11 +274,3 @@ pub(crate) fn control(hwnd: HWND, theme: ControlTheme, dark: bool) {
     allow_dark(hwnd, dark);
     set_window_theme(hwnd, name);
 }
-
-/// Set a header control (list views) to its dark items theme.
-pub(crate) fn header(hwnd: HWND, dark: bool) {
-    if !hwnd.is_null() {
-        allow_dark(hwnd, dark);
-        set_window_theme(hwnd, dark.then_some(w!("DarkMode_ItemsView")));
-    }
-}

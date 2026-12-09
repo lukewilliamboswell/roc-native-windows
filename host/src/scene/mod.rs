@@ -1417,8 +1417,16 @@ impl SceneHost {
     // Collection Spec Runner Helpers (ListView, TreeView, DataGrid)
     // -------------------------------------------------------------------------
 
-    /// Select a `list-view` row by key and return the resulting `"select"` wire event.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    /// Return the currently selected row key of a `list-view`, or `""`.
+    pub(crate) fn collection_list_selected(&self, owner: NodeId) -> Result<&str> {
+        let Some(CollectionWidget::ListView(lv)) = self.collections.get(&owner) else {
+            return Err("node is not a list-view".into());
+        };
+        Ok(lv.selected_key.as_str())
+    }
+
+    /// Select a `list-view` row by key (or clear selection when `row_key` is
+    /// empty) and return the resulting `"select"` wire event.
     pub(crate) fn collection_list_select(
         &mut self,
         owner: NodeId,
@@ -1434,10 +1442,14 @@ impl SceneHost {
             let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) else {
                 return Err("node is not a list-view".into());
             };
-            let item_index = lv
-                .item_index_of_key(row_key)
-                .ok_or_else(|| format!("list row {row_key:?} not found"))?;
-            let ev = lv.handle_row_click(item_index, scene, collection_targets);
+            let ev = if row_key.is_empty() {
+                lv.clear_selection(scene, collection_targets)
+            } else {
+                let item_index = lv
+                    .item_index_of_key(row_key)
+                    .ok_or_else(|| format!("list row {row_key:?} not found"))?;
+                lv.handle_row_click(item_index, scene, collection_targets)
+            };
             let focus = (!lv.disabled).then(|| lv.scroll_node_id());
             (ev, focus)
         };
@@ -1449,7 +1461,6 @@ impl SceneHost {
     }
 
     /// Activate (double-click / Enter) a `list-view` row by key and return `"activate"`.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
     pub(crate) fn collection_list_activate(
         &mut self,
         owner: NodeId,
@@ -1473,7 +1484,6 @@ impl SceneHost {
     }
 
     /// Press a column header on a `list-view` (or `data-grid`) and return `"sort"`.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
     pub(crate) fn collection_list_column_press(
         &mut self,
         owner: NodeId,
@@ -1500,8 +1510,17 @@ impl SceneHost {
         }
     }
 
+    /// Return the current sort indicator (`""`, `"+col"`, or `"-col"`) for a
+    /// `list-view` or `data-grid`.
+    pub(crate) fn collection_sort(&self, owner: NodeId) -> Result<String> {
+        match self.collections.get(&owner) {
+            Some(CollectionWidget::ListView(lv)) => Ok(lv.sort.to_wire_string()),
+            Some(CollectionWidget::DataGrid(dg)) => Ok(dg.sort.to_wire_string()),
+            _ => Err("expect-sort requires a list view or data grid".into()),
+        }
+    }
+
     /// Return `(row_key, cell_texts)` in displayed order for a `list-view` (or `data-grid`).
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
     pub(crate) fn collection_list_rows(&self, owner: NodeId) -> Option<Vec<(String, Vec<String>)>> {
         match self.collections.get(&owner)? {
             CollectionWidget::ListView(lv) => Some(
@@ -1531,8 +1550,16 @@ impl SceneHost {
         }
     }
 
-    /// Select a visible `tree-view` item by key and return `"select"`.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    /// Return the currently visible selected key of a `tree-view`, or `""`.
+    pub(crate) fn collection_tree_selected(&self, owner: NodeId) -> Result<&str> {
+        let Some(CollectionWidget::TreeView(tv)) = self.collections.get(&owner) else {
+            return Err("node is not a tree-view".into());
+        };
+        Ok(tv.selected_key.as_str())
+    }
+
+    /// Select a visible `tree-view` item by key (or clear selection when
+    /// `item_key` is empty) and return `"select"`.
     pub(crate) fn collection_tree_select(
         &mut self,
         owner: NodeId,
@@ -1548,10 +1575,14 @@ impl SceneHost {
             let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) else {
                 return Err("node is not a tree-view".into());
             };
-            let vis_idx = tv
-                .visible_index_of(item_key)
-                .ok_or_else(|| format!("tree item {item_key:?} is not visible"))?;
-            let ev = tv.handle_row_click(vis_idx, scene, collection_targets);
+            let ev = if item_key.is_empty() {
+                tv.clear_selection(scene, collection_targets)
+            } else {
+                let vis_idx = tv
+                    .visible_index_of(item_key)
+                    .ok_or_else(|| format!("tree item {item_key:?} is not visible"))?;
+                tv.handle_row_click(vis_idx, scene, collection_targets)
+            };
             let focus = (!tv.disabled).then(|| tv.scroll_node_id());
             (ev, focus)
         };
@@ -1562,15 +1593,15 @@ impl SceneHost {
         Ok(ev)
     }
 
-    /// Expand or collapse a visible `tree-view` branch and return the `"toggle"` event.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    /// Expand or collapse a visible `tree-view` branch and return ONLY the
+    /// `"toggle"` event (preserving the app's controlled selection).
     pub(crate) fn collection_tree_expand(
         &mut self,
         owner: NodeId,
         item_key: &str,
         expand: bool,
     ) -> Result<Option<SceneWireEvent>> {
-        let events = {
+        let ev = {
             let SceneHost {
                 collections,
                 scene,
@@ -1583,18 +1614,14 @@ impl SceneHost {
             let vis_idx = tv
                 .visible_index_of(item_key)
                 .ok_or_else(|| format!("tree item {item_key:?} is not visible"))?;
-            tv.handle_a11y_expand_collapse(vis_idx, expand, scene, collection_targets)
+            tv.handle_spec_expand(vis_idx, expand, scene, collection_targets)?
         };
-        let mut iter = events.into_iter();
-        let first = iter.next();
-        self.pending_wire_events.extend(iter);
         self.ensure_fonts_for_collection_owner(owner);
         let _ = self.present_if_dirty();
-        Ok(first)
+        Ok(ev)
     }
 
     /// Return whether a `tree-view` item is currently expanded.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
     pub(crate) fn collection_tree_is_expanded(
         &self,
         owner: NodeId,
@@ -1615,8 +1642,28 @@ impl SceneHost {
         Ok(has_children && entry.expanded)
     }
 
+    /// Return whether `(row_index, col_key)` is the active cell in a `data-grid`.
+    pub(crate) fn collection_grid_is_active_cell(
+        &self,
+        owner: NodeId,
+        row_index: usize,
+        col_key: &str,
+    ) -> Result<bool> {
+        let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner) else {
+            return Err("node is not a data-grid".into());
+        };
+        let col_idx = dg
+            .columns
+            .iter()
+            .position(|c| c.key == col_key)
+            .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
+        if row_index >= dg.rows.len() {
+            return Err(format!("grid row {row_index} out of bounds"));
+        }
+        Ok(dg.is_active_cell(row_index, col_idx))
+    }
+
     /// Select cell `(row_index, col_key)` in a `data-grid` and return resulting wire events.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
     pub(crate) fn collection_grid_select_cell(
         &mut self,
         owner: NodeId,
@@ -1652,8 +1699,158 @@ impl SceneHost {
         Ok(ev.into_iter().collect())
     }
 
+    /// Select a rectangular range from `(first_row, first_col)` to `(last_row, last_col)` in a `data-grid`.
+    pub(crate) fn collection_grid_select_range(
+        &mut self,
+        owner: NodeId,
+        first_row: usize,
+        first_col: &str,
+        last_row: usize,
+        last_col: &str,
+    ) -> Result<Vec<SceneWireEvent>> {
+        let (ev, focus_id) = {
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
+                return Err("node is not a data-grid".into());
+            };
+            let c0 = dg
+                .columns
+                .iter()
+                .position(|c| c.key == first_col)
+                .ok_or_else(|| format!("grid column {first_col:?} not found"))?;
+            let c1 = dg
+                .columns
+                .iter()
+                .position(|c| c.key == last_col)
+                .ok_or_else(|| format!("grid column {last_col:?} not found"))?;
+            let ev = dg.select_range(first_row, c0, last_row, c1, scene, collection_targets)?;
+            let focus = (!dg.disabled).then(|| dg.scroll_node_id());
+            (ev, focus)
+        };
+        if let Some(focus) = focus_id {
+            let _ = self.scene.set_focus(Some(focus));
+        }
+        let _ = self.present_if_dirty();
+        Ok(ev.into_iter().collect())
+    }
+
+    /// Select cell `(row_index, col_key)` and open its inline editor in a `data-grid`.
+    pub(crate) fn collection_grid_begin_cell(
+        &mut self,
+        owner: NodeId,
+        row_index: usize,
+        col_key: &str,
+    ) -> Result<Vec<SceneWireEvent>> {
+        let events = {
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
+                return Err("node is not a data-grid".into());
+            };
+            let col_idx = dg
+                .columns
+                .iter()
+                .position(|c| c.key == col_key)
+                .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
+            if row_index >= dg.rows.len() {
+                return Err(format!("grid row {row_index} out of bounds"));
+            }
+            if dg.disabled {
+                return Err("grid is disabled".into());
+            }
+            if !dg.rows[row_index]
+                .cells
+                .get(col_idx)
+                .is_some_and(|c| c.editable)
+            {
+                return Err(format!(
+                    "cannot edit read-only grid cell ({row_index}, {col_key:?})"
+                ));
+            }
+            let sel_ev = dg.handle_cell_click(row_index, col_idx, scene, collection_targets);
+            dg.begin_edit(None, scene, collection_targets)
+                .map_err(|e| format!("cannot edit grid cell ({row_index}, {col_key:?}): {e:?}"))?;
+            sel_ev.into_iter().collect()
+        };
+        let _ = self.present_if_dirty();
+        Ok(events)
+    }
+
+    /// Replace the draft text of an open inline editor in a `data-grid`.
+    pub(crate) fn collection_grid_fill_cell(&mut self, owner: NodeId, draft: &str) -> Result<()> {
+        self.ensure_fonts_for_text(draft);
+        {
+            let SceneHost {
+                collections, scene, ..
+            } = self;
+            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
+                return Err("node is not a data-grid".into());
+            };
+            if !dg.update_editor_draft(draft, scene) {
+                return Err("no grid editor is open".into());
+            }
+        }
+        let _ = self.present_if_dirty();
+        Ok(())
+    }
+
+    /// Commit the open inline editor in a `data-grid`, or return `Ok(None)` when
+    /// no editor is currently open (for example after the edited row was filtered out).
+    pub(crate) fn collection_grid_commit_cell(
+        &mut self,
+        owner: NodeId,
+    ) -> Result<Option<SceneWireEvent>> {
+        let ev = {
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
+                return Err("node is not a data-grid".into());
+            };
+            if !dg.is_editing() {
+                return Ok(None);
+            }
+            let ev = dg
+                .commit_edit(scene, collection_targets)
+                .map_err(|e| format!("cannot commit grid cell: {e:?}"))?;
+            Some(ev)
+        };
+        let _ = self.present_if_dirty();
+        Ok(ev)
+    }
+
+    /// Cancel the open inline editor in a `data-grid`.
+    pub(crate) fn collection_grid_cancel_cell(&mut self, owner: NodeId) -> Result<()> {
+        {
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
+                return Err("node is not a data-grid".into());
+            };
+            let _ = dg.cancel_edit(scene, collection_targets);
+        }
+        let _ = self.present_if_dirty();
+        Ok(())
+    }
+
     /// Select, edit, and commit cell `(row_index, col_key)` with `draft` in a `data-grid`.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    #[cfg(test)]
     pub(crate) fn collection_grid_edit_cell(
         &mut self,
         owner: NodeId,
@@ -1710,7 +1907,9 @@ impl SceneHost {
     }
 
     /// Validate and emit a rectangular TSV paste on a `data-grid`.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    /// When the grid listens to `"grid-paste"` (`Ui.data_grid`), encodes the
+    /// `Ui.grid_paste_from_payload` wire payload so Roc validates and delivers
+    /// structured `GridPasteError`s to the app.
     pub(crate) fn collection_grid_paste(
         &mut self,
         owner: NodeId,
@@ -1719,6 +1918,13 @@ impl SceneHost {
         let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner) else {
             return Err("node is not a data-grid".into());
         };
+        if dg.listens_grid_paste {
+            let clip = crate::clipboard::read::ClipboardText::from_text(tsv);
+            let ev = dg
+                .handle_grid_paste(clip)
+                .ok_or("the grid does not accept paste")?;
+            return Ok(vec![ev]);
+        }
         let (_plan, ev) = dg
             .handle_paste(tsv)
             .map_err(|e| format!("grid paste rejected: {e:?}"))?;
@@ -1726,7 +1932,6 @@ impl SceneHost {
     }
 
     /// Return the committed text value of cell `(row_index, col_key)` in a `data-grid`.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
     pub(crate) fn collection_grid_cell_text(
         &self,
         owner: NodeId,
@@ -1742,7 +1947,6 @@ impl SceneHost {
     }
 
     /// Return the validation feedback message of cell `(row_index, col_key)` in a `data-grid`.
-    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
     pub(crate) fn collection_grid_cell_feedback(
         &self,
         owner: NodeId,
@@ -2038,23 +2242,32 @@ impl SceneHost {
                             return (true, None);
                         }
                         if ch.eq_ignore_ascii_case("v") {
-                            if let crate::clipboard::read::ClipboardText::Text(text) =
-                                crate::clipboard::read::read(self.hwnd)
-                            {
-                                self.ensure_fonts_for_text(&text);
-                                if self.scene.paste_text(&text) {
+                            let clip = crate::clipboard::read::read(self.hwnd);
+                            if let crate::clipboard::read::ClipboardText::Text(ref text) = clip {
+                                self.ensure_fonts_for_text(text);
+                                if self.scene.paste_text(text) {
                                     ime::update_ime_window_position(self.hwnd, &mut self.scene);
                                     self.collect_scene_events();
                                     let _ = self.present_if_dirty();
                                     let a11y = self.a11y.sync(&mut self.scene, &self.title);
                                     return (true, a11y);
                                 }
-                                if let Some(owner) = self.focused_closed_data_grid_owner()
-                                    && let Some(CollectionWidget::DataGrid(dg)) =
-                                        self.collections.get(&owner)
-                                    && let Ok((_plan, wire_ev)) = dg.handle_paste(&text)
+                            }
+                            if let Some(owner) = self.focused_closed_data_grid_owner()
+                                && let Some(CollectionWidget::DataGrid(dg)) =
+                                    self.collections.get(&owner)
+                            {
+                                let wire_ev = if dg.listens_grid_paste {
+                                    dg.handle_grid_paste(clip)
+                                } else if let crate::clipboard::read::ClipboardText::Text(text) =
+                                    clip
                                 {
-                                    self.pending_wire_events.push(wire_ev);
+                                    dg.handle_paste(&text).ok().map(|(_plan, ev)| ev)
+                                } else {
+                                    None
+                                };
+                                if let Some(ev) = wire_ev {
+                                    self.pending_wire_events.push(ev);
                                     let _ = self.present_if_dirty();
                                     let a11y = self.a11y.sync(&mut self.scene, &self.title);
                                     return (true, a11y);
@@ -3246,8 +3459,11 @@ impl SceneHost {
                 }
                 _ => {}
             },
-            SceneEvent::FocusChange { focused, .. } => {
-                if !*focused && let CollectionTarget::GridEditor { owner } = target {
+            SceneEvent::FocusChange { node, focused } => {
+                if !*focused
+                    && self.scene.focused() != Some(*node)
+                    && let CollectionTarget::GridEditor { owner } = target
+                {
                     let SceneHost {
                         collections,
                         scene,

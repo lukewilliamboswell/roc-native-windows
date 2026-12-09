@@ -43,8 +43,6 @@ const LEAVES: &[&str] = &[
     "ui-status-text",
     "ui-file-button",
     "prim-box",
-    "ui-list-view",
-    "ui-tree-view",
     "ui-image",
     "ui-spacer",
 ];
@@ -161,72 +159,10 @@ impl Gen {
                         .push((id, Child::Element(self.shape(depth + 1))));
                 }
             }
-            "ui-list-view" => {
-                let column = self.id();
-                let heading = self.id();
-                shape.children.push((
-                    column,
-                    Child::Element(Shape {
-                        tag: "ui-list-column",
-                        attrs: vec![("list-key", "c0".into())],
-                        children: vec![(heading, Child::Text("Name".into()))],
-                    }),
-                ));
-                for _ in 0..self.rng.below(4) {
-                    let (row, cell, text) = (self.id(), self.id(), self.id());
-                    let word = self.word();
-                    shape.children.push((
-                        row,
-                        Child::Element(Shape {
-                            tag: "ui-list-row",
-                            attrs: vec![("list-key", format!("r{row}"))],
-                            children: vec![(
-                                cell,
-                                Child::Element(Shape {
-                                    tag: "ui-list-cell",
-                                    attrs: vec![("list-key", "c0".into())],
-                                    children: vec![(text, Child::Text(word))],
-                                }),
-                            )],
-                        }),
-                    ));
-                }
-            }
             "ui-text" | "ui-status-text" | "ui-file-button" => {
                 let id = self.id();
                 let word = self.word();
                 shape.children.push((id, Child::Text(word)));
-            }
-            "ui-tree-view" => {
-                shape.attrs.push(("label", "Folders".into()));
-                let branch = self.id();
-                let leaf = self.id();
-                let expanded = if self.rng.chance(50) { "true" } else { "false" };
-                shape.children.push((
-                    branch,
-                    Child::Element(Shape {
-                        tag: "ui-tree-node",
-                        attrs: vec![
-                            ("key", "b0".into()),
-                            ("label", self.word()),
-                            ("parent", String::new()),
-                            ("expanded", expanded.into()),
-                        ],
-                        children: Vec::new(),
-                    }),
-                ));
-                shape.children.push((
-                    leaf,
-                    Child::Element(Shape {
-                        tag: "ui-tree-node",
-                        attrs: vec![
-                            ("key", "l0".into()),
-                            ("label", self.word()),
-                            ("parent", "1b0".into()),
-                        ],
-                        children: Vec::new(),
-                    }),
-                ));
             }
             "ui-image" => {
                 let size = |rng: &mut Rng| rng.range(0, 48).to_string();
@@ -290,10 +226,6 @@ impl Gen {
             ("ui-file-button", 0) => ("emphasis", pick(rng, &["", "accent", "subtle"])),
             ("prim-box", 0) => ("a11y-name", Some(self.word())),
             ("prim-box", 1) => ("a11y-disabled", flag(rng)),
-            ("ui-tree-node", 0) => ("expanded", flag(rng)),
-            ("ui-tree-node", 1) => ("label", Some(self.word())),
-            ("ui-tree-view", 0) => ("selected", pick(rng, &["", "b0", "l0"])),
-            ("ui-list-view", 0) => ("sort", pick(rng, &["", "+c0", "-c0"])),
             ("ui-image", 0) => ("width", number(rng, 0, 48)),
             ("ui-image", 1) => ("fit", pick(rng, &["", "contain", "stretch"])),
             (_, 3) => ("enabled", flag(rng)),

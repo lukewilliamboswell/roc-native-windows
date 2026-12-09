@@ -762,13 +762,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     .map(|_| self.label_height(key, font, leaf.label.as_deref(), max_width));
                 let detail_height = match &leaf.detail {
                     Detail::None => 0,
-                    Detail::Grid(status) => (self.measure.wrap_height(
-                        TextId::new(key, Slot::Status),
-                        font,
-                        status,
-                        max_width,
-                    ) + self.dip(4))
-                    .max(self.dip(22)),
                 };
                 let control_avail_h =
                     avail_height.map(|ah| (ah - fill_label_height.unwrap_or(0)).max(0));
@@ -1346,7 +1339,7 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
         key: Key,
         leaf: &Leaf<'_>,
         max_width: i32,
-        detail_height: i32,
+        _detail_height: i32,
         avail_height: Option<i32>,
     ) -> (i32, i32) {
         let font = leaf.font;
@@ -1388,30 +1381,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                     },
                 };
                 (w, h)
-            }
-            Natural::Report { rows, height } => {
-                let h = match height {
-                    HeightSpec::Auto => m.report_height(key, rows, dpi) + detail_height,
-                    HeightSpec::Fixed(h) => dip(h.clamp(0, 4096)).max(1) + detail_height,
-                    HeightSpec::Fill => match avail_height {
-                        Some(ah) => ah.max(dip(48) + detail_height),
-                        None => m.report_height(key, rows, dpi) + detail_height,
-                    },
-                };
-                (max_width, h)
-            }
-            Natural::Tree { rows, height } => {
-                let h = match height {
-                    HeightSpec::Auto => {
-                        m.tree_row_height(key).max(dip(16)) * rows.clamp(1, 100) + dip(4)
-                    }
-                    HeightSpec::Fixed(h) => dip(h.clamp(0, 4096)).max(1),
-                    HeightSpec::Fill => match avail_height {
-                        Some(ah) => ah.max(dip(44)),
-                        None => m.tree_row_height(key).max(dip(16)) * rows.clamp(1, 100) + dip(4),
-                    },
-                };
-                (max_width, h)
             }
             Natural::Fixed {
                 width: Some(width),

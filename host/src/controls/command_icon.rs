@@ -8,8 +8,7 @@ use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::HFONT;
 use windows_sys::Win32::UI::Controls::{
     BCM_SETIMAGELIST, BUTTON_IMAGELIST, BUTTON_IMAGELIST_ALIGN_LEFT, HIMAGELIST, ILC_COLOR32,
-    ILC_MASK, ImageList_Create, ImageList_Destroy, ImageList_GetImageCount, ImageList_ReplaceIcon,
-    ImageList_SetImageCount,
+    ILC_MASK, ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, DestroyIcon, HICON, LookupIconIdFromDirectoryEx, SendMessageW,
@@ -137,21 +136,6 @@ impl Images {
             ImageList_ReplaceIcon(self.0, -1, icon)
         })?;
         (index >= 0).then_some(index)
-    }
-
-    /// Reserve one transparent placeholder slot in the image list so ComCtl32
-    /// controls (`ToolbarWindow32`, `SysTabControl32`) allocate icon width for
-    /// custom-painted vector glyphs without creating extra GDI bitmaps.
-    pub(crate) fn add_blank(&self) -> Option<i32> {
-        // SAFETY: `self.0` is an owned live HIMAGELIST on this thread.
-        unsafe {
-            let count = ImageList_GetImageCount(self.0);
-            if count < 0 {
-                return None;
-            }
-            let next = u32::try_from(count + 1).ok()?;
-            (ImageList_SetImageCount(self.0, next) != 0).then_some(count)
-        }
     }
 }
 

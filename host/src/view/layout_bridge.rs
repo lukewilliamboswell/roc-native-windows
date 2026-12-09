@@ -26,72 +26,6 @@ impl Surface {
         }
         (width, height.max(scale(self.dpi, 96)))
     }
-    /// Refresh a data grid after navigation or a click: its status line,
-    /// editor and automation. Only a status line that wraps to a new
-    /// height changes the layout, so only then lay out the window again.
-    pub(crate) fn refresh_grid(&mut self, tree: &Tree, key: Key) -> Result<()> {
-        let Some((view, Some((width, height)))) = self
-            .views
-            .get(&key)
-            .filter(|view| view.grid.is_some())
-            .map(|view| (view, view.grid_placed))
-        else {
-            return self.arrange(tree);
-        };
-        let status = view.grid.as_ref().unwrap().status_text();
-        // SAFETY: The window owns the device context until ReleaseDC below.
-        let dc = unsafe { GetDC(self.window) };
-        if dc.is_null() {
-            return self.arrange(tree);
-        }
-        // SAFETY: Re-select the original font before returning the DC.
-        let previous = unsafe { SelectObject(dc, self.font) };
-        self.text_cache.begin(native::font_epoch());
-        let mut measure = Cached {
-            inner: Hdc {
-                dc,
-                selected: self.font,
-                views: &self.views,
-            },
-            cache: &mut self.text_cache,
-        };
-        let wrapped = crate::layout::grid_status_height(
-            &mut measure,
-            TextId::new(key, crate::layout::Slot::Status),
-            Font(self.font as usize),
-            &status,
-            width,
-            self.dpi,
-        );
-        // SAFETY: Restore the DC's font and return it.
-        unsafe {
-            SelectObject(dc, previous);
-            ReleaseDC(self.window, dc);
-        }
-        // The status text changed outside a sync, so the next sync must
-        // not compare against the fingerprint it had before.
-        self.prints.remove(&key);
-        if wrapped != height {
-            return self.relayout_node(tree, key);
-        }
-        let view = self.views.get_mut(&key).unwrap();
-        let parent = view.parent;
-        let grid = view.grid.as_mut().unwrap();
-        let status = grid.arrange(view.handle, parent, self.font, height)?;
-        if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
-            theme::set_colors(
-                status,
-                view.chrome.0,
-                view.chrome.1,
-                text,
-                dark,
-                false,
-                self.palette.high_contrast(),
-                self.palette.rtl(),
-            );
-        }
-        Ok(())
-    }
 
     pub(crate) fn scroll(&mut self, tree: &Tree, request: u16, wheel: Option<i16>) -> Result<()> {
         let scroll = self.scroll_info(SIF_ALL);
@@ -153,26 +87,7 @@ impl Surface {
             ..client
         };
         native::scroll_children(self.window, 0, delta, &page);
-        let moved = settle_far(self.window, delta, self.page_height);
-        if !self.grid_views.is_empty() {
-            let moved: HashSet<usize> = moved.into_iter().map(|hwnd| hwnd as usize).collect();
-            for &key in &self.grid_views {
-                if let Some(view) = self.views.get_mut(&key)
-                    && let Some(grid) = &mut view.grid
-                {
-                    let parent = view.parent;
-                    // A far grid's status line followed the grid's clamped
-                    // place, so it follows the grid again once that moves.
-                    if moved.contains(&(view.handle as usize))
-                        && let Some((_, status_height)) = view.grid_placed
-                    {
-                        grid.arrange(view.handle, parent, self.font, status_height)?;
-                    }
-                    grid.position_editor(view.handle, parent);
-                    grid.publish_automation(view.handle);
-                }
-            }
-        }
+        let _ = settle_far(self.window, delta, self.page_height);
         if let Some(status) = &mut self.status {
             status.arrange(
                 client.right,
@@ -377,7 +292,6 @@ impl Surface {
         }
         let gone = self.layout_memo.take_gone();
         let mut arranged = Vec::with_capacity(changes.len());
-        let mut arranged_lists = Vec::new();
         let mut hidden = Vec::new();
         let mut batch = WindowPosBatch::with_capacity(changes.len());
         for Change {
@@ -429,13 +343,7 @@ impl Surface {
                 hidden.push(view.label);
             }
             let control_y = y + label_height;
-            let control_height = item.height
-                - label_height
-                - if view.grid.is_some() {
-                    item.detail_height
-                } else {
-                    0
-                };
+            let control_height = item.height - label_height;
             let edit_width = item.width;
             if let Some(picture) = &mut view.picture {
                 let contain = node.attr("fit") == Some("contain");
@@ -445,24 +353,6 @@ impl Surface {
             }
             if let Some(shader) = &mut view.shader {
                 shader.set_size(item.width, control_height);
-            }
-            // A grid's in-place editor paints over the grid, so it sits
-            // just above it in the sibling order and in the chain.
-            if let Some(editor) = view.grid.as_ref().and_then(|grid| grid.editor()) {
-                batch.order_after(editor, after);
-                after = editor;
-            }
-            // A list view resized while painting scrolls and repaints
-            // its rows inside the move, and one shown by the move fits
-            // its scroll bars and paints its frame inside it; held, it
-            // paints once after. Its columns are fitted to the client
-            // width it will have, not the one it shows while held.
-            if visible && (view.list_view.is_some() || view.grid.is_some()) {
-                if !native::shown(view.handle) {
-                    native::hold_redraw_to_show(view.handle);
-                } else if size_in_parent(view.handle) != (edit_width, control_height) {
-                    native::hold_redraw(view.handle);
-                }
             }
             batch.position_visible(
                 view.handle,
@@ -491,45 +381,9 @@ impl Surface {
                 };
                 sp.set_extent(extent, self.dpi);
             }
-            if view.list_view.is_some() {
-                arranged_lists.push(item.key);
-            }
-            view.tail = if let Some(grid) = &mut view.grid {
-                // `grid.arrange` queries the grid's committed window rect to
-                // position its status bar directly below it.
-                batch.flush();
-                {
-                    let _span = work::span(work::Span::ColumnWidth);
-                    grid.report_mut().layout_columns(view.handle, self.dpi)?;
-                }
-                view.grid_placed = Some((item.width, item.detail_height));
-                let status = grid.arrange(view.handle, parent, self.font, item.detail_height)?;
-                if let (Some((_, text, dark)), false) = (view.colors, view.chrome.0.is_null()) {
-                    theme::set_colors(
-                        status,
-                        view.chrome.0,
-                        view.chrome.1,
-                        text,
-                        dark,
-                        false,
-                        self.palette.high_contrast(),
-                        self.palette.rtl(),
-                    );
-                }
-                status
-            } else {
-                view.handle
-            };
+            view.tail = view.handle;
         }
         batch.flush();
-        for key in arranged_lists {
-            if let Some(view) = self.views.get_mut(&key)
-                && let Some(report) = &mut view.list_view
-            {
-                let _span = work::span(work::Span::ColumnWidth);
-                report.layout_columns(view.handle, self.dpi)?;
-            }
-        }
         // A control layout does not place, such as a panel's second child,
         // shows nothing: hide it rather than leave it where it last was.
         if everything {
@@ -700,14 +554,6 @@ impl Source for Nodes<'_> {
                 icon: view.button_icon.width(self.dpi),
             },
             Control::MenuButton => Natural::MenuButton,
-            Control::ListView | Control::DataGrid => Natural::Report {
-                rows: number(node, "visible-rows", 8),
-                height: HeightSpec::parse(node.attr("height")),
-            },
-            Control::TreeView => Natural::Tree {
-                rows: number(node, "visible-rows", 8),
-                height: HeightSpec::parse(node.attr("height")),
-            },
             Control::Image => Natural::Fixed {
                 width: Some(number(node, "width", 128)),
                 height: number(node, "height", 96),
@@ -722,10 +568,36 @@ impl Source for Nodes<'_> {
             },
             Control::Scene => {
                 let height_spec = HeightSpec::parse(node.attr("height"));
-                let is_list_box = node.attr("spec-kind") == Some("list-box");
+                let spec_kind = node.attr("spec-kind");
+                let is_list_box = spec_kind == Some("list-box");
+                let is_collection =
+                    matches!(spec_kind, Some("list-view" | "tree-view" | "data-grid"));
                 let list_rows = number(node, "visible-rows", 6).clamp(1, 20);
+                let coll_auto_h = if is_collection {
+                    let row_h = match node.attr("row-density") {
+                        Some("compact") => 24,
+                        Some("comfortable") => 40,
+                        _ => 32,
+                    };
+                    let header_h = match spec_kind {
+                        Some("list-view") => 32,
+                        Some("data-grid") => 36,
+                        _ => 0,
+                    };
+                    let vis_rows = number(node, "visible-rows", 8).clamp(1, 100);
+                    let has_label = node.attr("label-visibility") == Some("visible")
+                        && node
+                            .attr("a11y-name")
+                            .or_else(|| node.attr("label"))
+                            .is_some_and(|l| !l.is_empty());
+                    (vis_rows * row_h + header_h + 2 + if has_label { 24 } else { 0 }) as f32
+                } else {
+                    0.0
+                };
                 let avail_h = if is_list_box && height_spec == HeightSpec::Auto {
                     (list_rows * 34 + 64) as f32
+                } else if is_collection && height_spec == HeightSpec::Auto {
+                    coll_auto_h + 64.0
                 } else {
                     480.0
                 };
@@ -745,18 +617,23 @@ impl Source for Nodes<'_> {
                             .or_else(|| node.attr("a11y-name"))
                             .is_some_and(|l| !l.is_empty());
                     (list_rows * 34 + 10 + if has_label { 24 } else { 0 }) as f32
+                } else if is_collection && height_spec == HeightSpec::Fill {
+                    coll_auto_h
                 } else {
                     measured_h
                 };
                 let fill_width = node.attr("layout-w").is_some_and(|v| v == "100%")
                     || matches!(
-                        node.attr("spec-kind"),
+                        spec_kind,
                         Some(
                             "text-field"
                                 | "text-area"
                                 | "search-box"
                                 | "list-box"
                                 | "combo-box"
+                                | "list-view"
+                                | "tree-view"
+                                | "data-grid"
                                 | "toolbar"
                         )
                     );
@@ -770,10 +647,7 @@ impl Source for Nodes<'_> {
                 Natural::Container
             }
         };
-        let detail = match (view.kind, &view.grid) {
-            (Control::DataGrid, Some(grid)) => Detail::Grid(grid.status_text()),
-            _ => Detail::None,
-        };
+        let detail = Detail::None;
         Item::Leaf(Leaf {
             // A text control paints and measures in its own resolved font.
             font: if view.kind == Control::Text {
@@ -871,20 +745,6 @@ impl Measure for Hdc<'_> {
     fn line_height(&mut self, font: Font) -> i32 {
         self.select(font);
         line_height(self.dc)
-    }
-
-    fn tree_row_height(&mut self, key: Key) -> i32 {
-        // SAFETY: This measures a live native tree using the current UI font.
-        unsafe { SendMessageW(self.views[&key].handle, TVM_GETITEMHEIGHT, 0, 0) as i32 }
-    }
-
-    fn report_height(&mut self, key: Key, rows: i32, dpi: u32) -> i32 {
-        let view = &self.views[&key];
-        view.list_view
-            .as_ref()
-            .or_else(|| view.grid.as_ref().map(|grid| grid.report()))
-            .unwrap()
-            .height(view.handle, rows, dpi)
     }
 
     fn scrollbar_width(&mut self, dpi: u32) -> i32 {
@@ -987,22 +847,6 @@ impl WindowPosBatch {
             flags,
         });
         self.far_updates.push((hwnd, x, y));
-    }
-
-    fn order_after(&mut self, hwnd: HWND, after: HWND) {
-        let after_moved = !after.is_null() && self.reordered.contains(&(after as usize));
-        if after_moved || !ordered(hwnd, after) {
-            self.reordered.insert(hwnd as usize);
-            self.moves.push(native::WindowPosMove {
-                hwnd,
-                after,
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-                flags: SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_DEFERERASE,
-            });
-        }
     }
 
     fn flush(&mut self) {
@@ -1152,14 +996,6 @@ unsafe fn client_rect_in_parent(hwnd: HWND) -> RECT {
         );
     }
     bounds
-}
-
-/// The width and height of a live child window.
-fn size_in_parent(hwnd: HWND) -> (i32, i32) {
-    let mut bounds = RECT::default();
-    // SAFETY: A live window on this thread.
-    unsafe { GetWindowRect(hwnd, &mut bounds) };
-    (bounds.right - bounds.left, bounds.bottom - bounds.top)
 }
 
 /// Follow a scroll of `window`'s children by `delta`: every far child moved

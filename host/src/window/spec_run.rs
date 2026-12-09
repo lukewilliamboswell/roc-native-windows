@@ -10,7 +10,6 @@ use crate::native_snapshot::NativeSnapshot;
 use crate::spec::plan::{Locator, MAX_PLAN_BYTES, Mode, PROTOCOL, Plan, Step, valid_file_name};
 use crate::surface_input::Phase;
 use crate::surfaces::{OwnedWindow, SurfaceRegistry};
-use crate::view::Control;
 use crate::wire::{Key, Kind};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -1287,7 +1286,10 @@ impl App {
                 .active()?
                 .spec_progress(&self.tree, key, wanted),
             ("expect-selection", [wanted]) => expect(
-                self.surface.active()?.spec_selection(&self.tree, key)?,
+                self.surface
+                    .active()?
+                    .spec_selection(&self.tree, key)?
+                    .as_str(),
                 *wanted,
             ),
             ("press-escape", []) => {
@@ -1340,31 +1342,28 @@ impl App {
                     expect(actual, CivilValue::parse(mode, value)?)
                 }
             }
-            ("expect-expanded", [item, value]) => expect(
-                self.surface.active()?.spec_tree_expanded(key, item)?,
-                number(value)?,
-            ),
+            ("expect-expanded", [item, value]) => {
+                let host = self.spec_scene_host(&surface, key)?;
+                let expanded = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_tree_is_expanded(host_scene::NodeId(key as u64), item)?;
+                expect(expanded, number(value)?)
+            }
             ("expand" | "collapse", [item]) => {
                 if self.surface.active()?.spec_disabled(&self.tree, key)? {
                     return Err("control is disabled".into());
                 }
-                let intent = self.surface.active_mut()?.spec_tree_expand(
-                    key,
-                    item,
-                    step.command == "expand",
-                )?;
-                intent.map_or(Ok(()), |intent| self.tree_event(key, intent))
-            }
-            ("select", [value])
-                if self.surface.current().is_some_and(|active| {
-                    active.spec_handle(key).is_some() && active.kind(key) == Control::TreeView
-                }) =>
-            {
-                if self.surface.active()?.spec_disabled(&self.tree, key)? {
-                    return Err("control is disabled".into());
-                }
-                let intent = self.surface.active_mut()?.spec_tree_select(key, value)?;
-                intent.map_or(Ok(()), |intent| self.tree_event(key, intent))
+                let host = self.spec_scene_host(&surface, key)?;
+                let ev = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_tree_expand(
+                        host_scene::NodeId(key as u64),
+                        item,
+                        step.command == "expand",
+                    )?;
+                self.deliver_scene_events(ev.into_iter().collect())
             }
             ("click" | "fill" | "toggle" | "select", _) => {
                 if self.surface.active()?.spec_disabled(&self.tree, key)? {
@@ -1444,6 +1443,19 @@ impl App {
                             }
                             self.deliver_control_event(key, "select", (*value).to_owned())
                         }
+                        Some("tree-view")
+                            if matches!(
+                                &self.tree.node(key).kind,
+                                Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                            ) =>
+                        {
+                            let host = self.spec_scene_host(&surface, key)?;
+                            let ev = host
+                                .try_borrow_mut()
+                                .map_err(|_| "the scene is busy")?
+                                .collection_tree_select(host_scene::NodeId(key as u64), value)?;
+                            self.deliver_scene_events(ev.into_iter().collect())
+                        }
                         _ => Err("select requires a choice control".into()),
                     },
                     ("toggle", []) => {
@@ -1470,10 +1482,11 @@ impl App {
                 }
             }
             ("expect-sort", [expected]) => {
-                let observed = match self.surface.active()?.report_sort(key)? {
-                    None => String::new(),
-                    Some((column, up)) => format!("{}{column}", if up { "+" } else { "-" }),
-                };
+                let host = self.spec_scene_host(&surface, key)?;
+                let observed = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_sort(host_scene::NodeId(key as u64))?;
                 expect(observed.as_str(), *expected)
             }
             (
@@ -1483,7 +1496,7 @@ impl App {
                 | "expect-row-selected"
                 | "expect-list-rows",
                 _,
-            ) => self.report_step(key, step.command, args),
+            ) => self.report_step(&surface, key, step.command, args),
             (
                 "focus-cell"
                 | "begin-cell"
@@ -1496,7 +1509,7 @@ impl App {
                 | "select-cell-range"
                 | "paste-grid",
                 _,
-            ) => self.grid_step(key, step.command, args),
+            ) => self.grid_step(&surface, key, step.command, args),
             _ => Err("invalid control arguments".into()),
         }
     }
@@ -1598,93 +1611,143 @@ impl App {
         self.deliver_scene_events(events)
     }
 
-    fn grid_step(&mut self, key: Key, command: &str, args: &[&str]) -> Result<()> {
-        let active = self.surface.active_mut()?;
-        let (root, font) = active.grid_coordinates();
-        let (hwnd, grid) = active.grid_mut(key).ok_or("step requires a data grid")?;
-        let cell = |grid: &dyn crate::controls::grid::MountedGrid, row: &str, column: &str| {
-            let index = number::<usize>(row)?
+    fn grid_step(
+        &mut self,
+        surface: &SpecSurface,
+        key: Key,
+        command: &str,
+        args: &[&str],
+    ) -> Result<()> {
+        let host = self.spec_scene_host(surface, key)?;
+        let owner = host_scene::NodeId(key as u64);
+        let row_index = |row: &str| -> Result<usize> {
+            number::<usize>(row)?
                 .checked_sub(1)
-                .ok_or("grid rows start at one")?;
-            grid.location(index, column)
+                .ok_or_else(|| "grid rows start at one".into())
         };
         match (command, args) {
             ("expect-cell-focused", [row, column]) => {
-                let (r, c) = cell(grid, row, column)?;
-                expect(grid.active(r, c), true)
+                let r = row_index(row)?;
+                let active = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_is_active_cell(owner, r, column)?;
+                expect(active, true)
             }
             ("expect-cell-text", [row, column, value]) => {
-                let (r, c) = cell(grid, row, column)?;
-                expect(grid.native_text(hwnd, r, c).as_str(), *value)
+                let r = row_index(row)?;
+                let text = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_cell_text(owner, r, column)
+                    .ok_or_else(|| format!("grid cell ({row}, {column:?}) not found"))?;
+                expect(text.as_str(), *value)
             }
             ("expect-cell-feedback", [row, column, value]) => {
-                let (r, c) = cell(grid, row, column)?;
-                expect(grid.error(r, c), *value)
+                let r = row_index(row)?;
+                let feedback = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_cell_feedback(owner, r, column)
+                    .ok_or_else(|| format!("grid cell ({row}, {column:?}) not found"))?;
+                expect(feedback.as_str(), *value)
             }
-            ("focus-cell" | "begin-cell", [row, column]) => {
-                let (r, c) = cell(grid, row, column)?;
-                grid.activate(hwnd, r, c)?;
-                if command == "begin-cell" {
-                    grid.begin(hwnd, root, font)?;
-                }
-                active.refresh_grid(&self.tree, key)
+            ("focus-cell", [row, column]) => {
+                let r = row_index(row)?;
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_select_cell(owner, r, column)?;
+                self.deliver_scene_events(events)
+            }
+            ("begin-cell", [row, column]) => {
+                let r = row_index(row)?;
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_begin_cell(owner, r, column)?;
+                self.deliver_scene_events(events)
             }
             ("select-cell-range", [first_row, first_column, last_row, last_column]) => {
-                let first = cell(grid, first_row, first_column)?;
-                let last = cell(grid, last_row, last_column)?;
-                grid.select_range(hwnd, first, last)?;
-                active.refresh_grid(&self.tree, key)
+                let r0 = row_index(first_row)?;
+                let r1 = row_index(last_row)?;
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_select_range(owner, r0, first_column, r1, last_column)?;
+                self.deliver_scene_events(events)
             }
             ("paste-grid", [text]) => {
-                let clipboard = crate::clipboard::read::ClipboardText::from_text(text);
-                let intent = grid
-                    .paste(key, clipboard)
-                    .ok_or("the grid does not accept paste")?;
-                self.deliver_grid(intent)
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_paste(owner, text)?;
+                self.deliver_scene_events(events)
             }
-            ("fill-cell", [text]) => grid.fill(text),
+            ("fill-cell", [text]) => host
+                .try_borrow_mut()
+                .map_err(|_| "the scene is busy")?
+                .collection_grid_fill_cell(owner, text),
             ("commit-cell", []) => {
-                if let Some(intent) = grid.commit(key, hwnd) {
-                    self.deliver_grid(intent)?;
-                }
-                Ok(())
+                let ev = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_commit_cell(owner)?;
+                self.deliver_scene_events(ev.into_iter().collect())
             }
-            ("cancel-cell", []) => {
-                grid.cancel(hwnd, true);
-                Ok(())
-            }
+            ("cancel-cell", []) => host
+                .try_borrow_mut()
+                .map_err(|_| "the scene is busy")?
+                .collection_grid_cancel_cell(owner),
             _ => Err("invalid grid arguments".into()),
         }
     }
 
-    fn report_step(&mut self, key: Key, command: &str, args: &[&str]) -> Result<()> {
-        let active = self.surface.active()?;
-        let (hwnd, report) = active.report(key).ok_or("step requires a list view")?;
+    fn report_step(
+        &mut self,
+        surface: &SpecSurface,
+        key: Key,
+        command: &str,
+        args: &[&str],
+    ) -> Result<()> {
+        let host = self.spec_scene_host(surface, key)?;
+        let owner = host_scene::NodeId(key as u64);
         match (command, args) {
             ("expect-row-selected", [expected]) => {
-                return expect(report.selection(hwnd).unwrap_or(""), *expected);
+                let selected = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_list_selected(owner)?
+                    .to_owned();
+                return expect(selected.as_str(), *expected);
             }
-            ("expect-list-rows", rows) => return expect(report.row_keys(hwnd)?.as_slice(), rows),
+            ("expect-list-rows", rows) => {
+                let observed: Vec<String> = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_list_rows(owner)
+                    .ok_or("step requires a list view")?
+                    .into_iter()
+                    .map(|(row_key, _)| row_key)
+                    .collect();
+                let observed_refs: Vec<&str> = observed.iter().map(String::as_str).collect();
+                return expect(observed_refs.as_slice(), rows);
+            }
             _ => {}
         }
-        if active.spec_disabled(&self.tree, key)? {
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
             return Err("control is disabled".into());
         }
-        match (command, args) {
-            ("select-row", [row]) => {
-                report.select(hwnd, (!row.is_empty()).then_some(*row))?;
-                self.report_selected(key)
+        let ev = {
+            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            match (command, args) {
+                ("select-row", [row]) => host.collection_list_select(owner, row)?,
+                ("activate-row", [row]) => host.collection_list_activate(owner, row)?,
+                ("press-column", [column]) => host.collection_list_column_press(owner, column)?,
+                _ => return Err("invalid report arguments".into()),
             }
-            ("activate-row", [row]) if report.has_row(row) => {
-                self.report_event(key, "activate", (*row).into())
-            }
-            ("press-column", [column]) if report.has_column(column) => {
-                self.report_event(key, "column-press", (*column).into())
-            }
-            ("activate-row", [row]) => Err(format!("unknown report row {row:?}")),
-            ("press-column", [column]) => Err(format!("unknown report column {column:?}")),
-            _ => Err("invalid report arguments".into()),
-        }
+        };
+        self.deliver_scene_events(ev.into_iter().collect())
     }
 
     fn default_spec_surface(&self) -> Result<SpecSurface> {
@@ -1884,6 +1947,9 @@ impl App {
                                     | "toolbar-button"
                                     | "list-box"
                                     | "combo-box"
+                                    | "list-view"
+                                    | "tree-view"
+                                    | "data-grid"
                                     | "tabs"
                                     | "date-picker"
                                     | "time-picker"

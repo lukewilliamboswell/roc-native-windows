@@ -23,10 +23,7 @@ impl Surface {
         {
             return true;
         }
-        self.grid_key(focus).is_some_and(|key| {
-            self.grid(key)
-                .is_some_and(|(_, grid)| grid.editing(focus) && grid.composition())
-        })
+        false
     }
 
     pub(crate) fn default_button_target(
@@ -167,7 +164,6 @@ impl Surface {
     }
 
     pub(super) fn focus_key(&self, mut handle: HWND) -> Option<Key> {
-        let focus = handle;
         while !handle.is_null() && handle != self.window {
             if let Some(&key) = self.handles.get(&(handle as usize)) {
                 return Some(key);
@@ -175,7 +171,7 @@ impl Surface {
             // SAFETY: Walk live child ownership on the UI thread.
             handle = unsafe { GetAncestor(handle, GA_PARENT) };
         }
-        self.grid_key(focus)
+        None
     }
 
     pub(super) fn focus_eligible(&self, mut handle: HWND) -> bool {

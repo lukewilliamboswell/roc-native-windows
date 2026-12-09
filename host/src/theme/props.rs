@@ -4,14 +4,11 @@ use super::*;
 
 const BRUSH: PCWSTR = w!("RocWindows.ThemeBrush");
 const COLORS: PCWSTR = w!("RocWindows.ThemeColors");
-const HEADER: PCWSTR = w!("RocWindows.Header");
-const HEADER_LINE: PCWSTR = w!("RocWindows.HeaderLine");
 pub(super) const CAPTION: PCWSTR = w!("RocWindows.Caption");
 pub(super) const BORDER_CORNERS: PCWSTR = w!("RocWindows.BorderCorners");
 const STATUS_CLASS: &str = "msctls_statusbar32";
 const BUTTON_CLASS: &str = "Button";
-const ALL_PROPS: [PCWSTR; 6] = [BRUSH, COLORS, HEADER, HEADER_LINE, CAPTION, BORDER_CORNERS];
-const RTL_FLAG: usize = 1;
+const ALL_PROPS: [PCWSTR; 4] = [BRUSH, COLORS, CAPTION, BORDER_CORNERS];
 
 /// Remove every window property installed by `theme` before HWND destruction.
 pub(crate) fn clear_props(hwnd: HWND) {
@@ -21,9 +18,6 @@ pub(crate) fn clear_props(hwnd: HWND) {
     super::ground::forget_child(hwnd);
     motion::cleanup(hwnd);
     let key = hwnd as usize;
-    TABLE_STATES.with(|states| {
-        states.borrow_mut().remove(&key);
-    });
     DROP_TARGETS.with(|map| {
         map.borrow_mut().remove(&key);
     });
@@ -33,20 +27,8 @@ pub(crate) fn clear_props(hwnd: HWND) {
     BUTTON_GLYPHS.with(|map| {
         map.borrow_mut().remove(&key);
     });
-    HEADER_INTERACTION.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
-    TREE_GLYPHS.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
-    FIELD_STATES.with(|map| {
-        map.borrow_mut().remove(&key);
-    });
     MENU_CHEVRONS.with(|set| {
         set.borrow_mut().remove(&key);
-    });
-    SELECTIONS.with(|map| {
-        map.borrow_mut().remove(&key);
     });
     BUTTONS.with(|map| {
         map.borrow_mut().remove(&key);
@@ -165,8 +147,6 @@ struct ButtonConfig {
 }
 
 thread_local! {
-    static SELECTIONS: std::cell::RefCell<std::collections::HashMap<usize, Selection>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
     static BUTTONS: std::cell::RefCell<std::collections::HashMap<usize, ButtonConfig>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
@@ -176,8 +156,6 @@ thread_local! {
 pub(super) enum Class {
     Button,
     Edit,
-    ListView,
-    TreeView,
     Status,
     Other,
 }
@@ -212,8 +190,6 @@ fn classify(hwnd: HWND) -> Class {
     [
         (BUTTON_CLASS, Class::Button),
         ("Edit", Class::Edit),
-        ("SysListView32", Class::ListView),
-        ("SysTreeView32", Class::TreeView),
         (STATUS_CLASS, Class::Status),
     ]
     .into_iter()
@@ -250,16 +226,6 @@ pub(super) fn set_pair(
     true
 }
 
-pub(super) fn pair(hwnd: HWND, name: PCWSTR) -> Option<(COLORREF, COLORREF, usize)> {
-    // SAFETY: GetPropW only reads values set by set_pair.
-    let packed = unsafe { GetPropW(hwnd, name) } as usize;
-    (packed >> 63 != 0).then_some((
-        (packed & 0xff_ffff) as u32,
-        ((packed >> 24) & 0xff_ffff) as u32,
-        (packed >> 48) & 0x7fff,
-    ))
-}
-
 fn repaint_if(hwnd: HWND, changed: bool) {
     if changed {
         // Every custom painter fills its whole area, so skip the erase.
@@ -268,25 +234,14 @@ fn repaint_if(hwnd: HWND, changed: bool) {
     }
 }
 
-/// Draw a list's, tree's, grid's or dropdown's selected rows with these
-/// colors, or with the native selection when `None`.
-pub(crate) fn set_selection(hwnd: HWND, selection: Option<Selection>) {
-    let changed = SELECTIONS.with(|map| {
-        let mut map = map.borrow_mut();
-        match selection {
-            Some(colors) if map.get(&(hwnd as usize)) == Some(&colors) => false,
-            Some(colors) => {
-                map.insert(hwnd as usize, colors);
-                true
-            }
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn selection(hwnd: HWND) -> Option<Selection> {
-    SELECTIONS.with(|map| map.borrow().get(&(hwnd as usize)).copied())
+pub(super) fn pair(hwnd: HWND, name: PCWSTR) -> Option<(COLORREF, COLORREF, usize)> {
+    // SAFETY: GetPropW only reads values set by set_pair.
+    let packed = unsafe { GetPropW(hwnd, name) } as usize;
+    (packed >> 63 != 0).then_some((
+        (packed & 0xff_ffff) as u32,
+        ((packed >> 24) & 0xff_ffff) as u32,
+        (packed >> 48) & 0x7fff,
+    ))
 }
 
 /// Paint a push button in Fluent rounded style and, when disabled, as a flat
@@ -335,275 +290,9 @@ pub(super) fn disabled_face(hwnd: HWND) -> Option<(ButtonFace, bool)> {
     })
 }
 
-/// Paint a list view's column header with these colors, or natively.
-pub(crate) fn set_header(hwnd: HWND, colors: Option<HeaderColors>, rtl: bool) {
-    if hwnd.is_null() {
-        return;
-    }
-    let flags = if rtl { RTL_FLAG } else { 0 };
-    let first = set_pair(
-        hwnd,
-        HEADER,
-        colors.map(|colors| (colors.fill, colors.text)),
-        flags,
-    );
-    let second = set_pair(hwnd, HEADER_LINE, colors.map(|colors| (colors.line, 0)), 0);
-    repaint_if(hwnd, first | second);
-}
-
-pub(super) fn header_colors(hwnd: HWND) -> Option<(HeaderColors, bool)> {
-    let (fill, text, flags) = pair(hwnd, HEADER)?;
-    let (line, _, _) = pair(hwnd, HEADER_LINE)?;
-    Some((HeaderColors { fill, text, line }, flags & RTL_FLAG != 0))
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct HeaderInteraction {
-    pub(super) hot_item: Option<usize>,
-    pub(super) pressed_item: Option<usize>,
-    pub(super) tracking_leave: bool,
-}
-
-thread_local! {
-    static HEADER_INTERACTION: std::cell::RefCell<std::collections::HashMap<usize, HeaderInteraction>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-pub(super) fn header_interaction(hwnd: HWND) -> HeaderInteraction {
-    HEADER_INTERACTION.with(|map| {
-        map.borrow()
-            .get(&(hwnd as usize))
-            .copied()
-            .unwrap_or_default()
-    })
-}
-
-pub(super) fn set_header_hot(hwnd: HWND, hot_item: Option<usize>) -> (bool, bool) {
-    HEADER_INTERACTION.with(|map| {
-        let mut map = map.borrow_mut();
-        let state = map.entry(hwnd as usize).or_default();
-        let changed = state.hot_item != hot_item;
-        state.hot_item = hot_item;
-        let arm_leave = hot_item.is_some() && !state.tracking_leave;
-        if arm_leave {
-            state.tracking_leave = true;
-        }
-        (changed, arm_leave)
-    })
-}
-
-pub(super) fn leave_header_hot(hwnd: HWND) -> bool {
-    HEADER_INTERACTION.with(|map| {
-        let mut map = map.borrow_mut();
-        let Some(state) = map.get_mut(&(hwnd as usize)) else {
-            return false;
-        };
-        state.tracking_leave = false;
-        state.hot_item.take().is_some()
-    })
-}
-
-pub(super) fn set_header_pressed(hwnd: HWND, pressed_item: Option<usize>) -> bool {
-    HEADER_INTERACTION.with(|map| {
-        let mut map = map.borrow_mut();
-        let state = map.entry(hwnd as usize).or_default();
-        let changed = state.pressed_item != pressed_item;
-        state.pressed_item = pressed_item;
-        changed
-    })
-}
-
 pub(super) fn colors_of_root(hwnd: HWND) -> Option<Colors> {
     // SAFETY: GetAncestor only reads the window hierarchy.
     colors(unsafe { GetAncestor(hwnd, GA_ROOT) })
-}
-
-#[derive(Default)]
-struct TableState {
-    colors: Option<ListColors>,
-    styles: Option<TableStyles>,
-    tabular: Vec<bool>,
-    hovered: Option<usize>,
-    tracking_leave: bool,
-}
-
-thread_local! {
-    /// Per-HWND Fluent report table colors, shared cell style table, and hover state.
-    static TABLE_STATES: std::cell::RefCell<std::collections::HashMap<usize, TableState>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Record modern Fluent colors for a report table (`ListView` or `DataGrid`).
-pub(crate) fn set_list_colors(hwnd: HWND, colors: Option<ListColors>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let changed = TABLE_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let entry = states.entry(hwnd as usize).or_default();
-        if entry.colors == colors {
-            return false;
-        }
-        entry.colors = colors;
-        if entry.colors.is_none() && entry.styles.is_none() {
-            states.remove(&(hwnd as usize));
-        }
-        true
-    });
-    repaint_if(hwnd, changed);
-}
-
-/// Attach or detach a shared cell style table for `hwnd`'s custom draw.
-pub(crate) fn set_list_styles(hwnd: HWND, styles: Option<TableStyles>) {
-    if hwnd.is_null() {
-        return;
-    }
-    TABLE_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let entry = states.entry(hwnd as usize).or_default();
-        entry.styles = styles;
-        if entry.colors.is_none() && entry.styles.is_none() {
-            states.remove(&(hwnd as usize));
-        }
-    });
-}
-
-/// Record which columns of a report table render with tabular numerals.
-pub(crate) fn set_list_tabular(hwnd: HWND, tabular: Vec<bool>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let changed = TABLE_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let entry = states.entry(hwnd as usize).or_default();
-        if entry.tabular == tabular {
-            return false;
-        }
-        entry.tabular = tabular;
-        if entry.colors.is_none() && entry.styles.is_none() && entry.tabular.is_empty() {
-            states.remove(&(hwnd as usize));
-        }
-        true
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn list_column_tabular(hwnd: HWND, column: usize) -> bool {
-    TABLE_STATES.with(|states| {
-        states
-            .borrow()
-            .get(&(hwnd as usize))
-            .and_then(|state| state.tabular.get(column))
-            .copied()
-            .unwrap_or(false)
-    })
-}
-
-pub(super) fn list_any_tabular(hwnd: HWND) -> bool {
-    TABLE_STATES.with(|states| {
-        states
-            .borrow()
-            .get(&(hwnd as usize))
-            .is_some_and(|state| state.tabular.iter().any(|&flag| flag))
-    })
-}
-
-pub(super) fn list_colors(hwnd: HWND) -> Option<ListColors> {
-    TABLE_STATES.with(|states| states.borrow().get(&(hwnd as usize))?.colors)
-}
-
-pub(super) fn has_fluent_list(hwnd: HWND) -> bool {
-    TABLE_STATES.with(|states| {
-        states
-            .borrow()
-            .get(&(hwnd as usize))
-            .and_then(|state| state.colors)
-            .is_some_and(|colors| !colors.high_contrast)
-    })
-}
-
-pub(super) fn list_cell_style(hwnd: HWND, row: usize, column: usize) -> CellStyle {
-    TABLE_STATES.with(|states| {
-        let states = states.borrow();
-        let Some(styles) = states
-            .get(&(hwnd as usize))
-            .and_then(|state| state.styles.as_ref())
-        else {
-            return CellStyle::default();
-        };
-        styles
-            .borrow()
-            .get(row)
-            .and_then(|cells| cells.get(column))
-            .copied()
-            .unwrap_or_default()
-    })
-}
-
-pub(super) fn row_has_pill(hwnd: HWND, row: usize) -> bool {
-    TABLE_STATES.with(|states| {
-        let states = states.borrow();
-        let Some(styles) = states
-            .get(&(hwnd as usize))
-            .and_then(|state| state.styles.as_ref())
-        else {
-            return false;
-        };
-        styles
-            .borrow()
-            .get(row)
-            .is_some_and(|cells| cells.iter().any(|cell| cell.is_pill()))
-    })
-}
-
-pub(super) fn row_has_heat(hwnd: HWND, row: usize) -> bool {
-    TABLE_STATES.with(|states| {
-        let states = states.borrow();
-        let Some(styles) = states
-            .get(&(hwnd as usize))
-            .and_then(|state| state.styles.as_ref())
-        else {
-            return false;
-        };
-        styles
-            .borrow()
-            .get(row)
-            .is_some_and(|cells| cells.iter().any(|cell| cell.heat_level().is_some()))
-    })
-}
-
-pub(super) fn hovered_row(hwnd: HWND) -> Option<usize> {
-    TABLE_STATES.with(|states| states.borrow().get(&(hwnd as usize))?.hovered)
-}
-
-/// Update hovered row for a Fluent table. Returns `(previous_row, should_track_leave)`
-/// when the hovered row changed or mouse-leave tracking must be armed.
-pub(super) fn update_hover(hwnd: HWND, next: Option<usize>) -> Option<(Option<usize>, bool)> {
-    TABLE_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let state = states.get_mut(&(hwnd as usize))?;
-        if state.colors.is_none_or(|colors| colors.high_contrast) {
-            return None;
-        }
-        let changed = state.hovered != next;
-        let previous = state.hovered;
-        state.hovered = next;
-        let arm_leave = !state.tracking_leave && next.is_some();
-        if arm_leave {
-            state.tracking_leave = true;
-        }
-        (changed || arm_leave).then_some((previous, arm_leave))
-    })
-}
-
-/// Clear hover state on `WM_MOUSELEAVE` and return the previously hovered row.
-pub(super) fn leave_hover(hwnd: HWND) -> Option<usize> {
-    TABLE_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let state = states.get_mut(&(hwnd as usize))?;
-        state.tracking_leave = false;
-        state.hovered.take()
-    })
 }
 
 /// Visual configuration for Fluent custom-painted file drop targets.
@@ -616,20 +305,12 @@ pub(crate) struct DropTargetConfig {
     pub(crate) rtl: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TreeGlyphs {
-    font: usize,
-    glyphs: BTreeMap<i32, char>,
-}
-
 thread_local! {
     static DROP_TARGETS: std::cell::RefCell<std::collections::HashMap<usize, DropTargetConfig>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     static DROP_ACTIVE: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
     static BUTTON_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, (char, usize)>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    static TREE_GLYPHS: std::cell::RefCell<std::collections::HashMap<usize, TreeGlyphs>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
@@ -655,42 +336,6 @@ pub(super) fn button_glyph(hwnd: HWND) -> Option<(char, HFONT)> {
             .get(&(hwnd as usize))
             .map(|&(ch, font)| (ch, font as HFONT))
     })
-}
-
-/// Record the vector glyph each blank image-list slot of a tree view shows,
-/// and the cached icon `HFONT` to draw them with.
-pub(crate) fn set_tree_glyphs(hwnd: HWND, glyphs: BTreeMap<i32, char>, font: Option<HFONT>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let next = (!glyphs.is_empty())
-        .then_some(font)
-        .flatten()
-        .map(|font| TreeGlyphs {
-            font: font as usize,
-            glyphs,
-        });
-    let changed = TREE_GLYPHS.with(|map| {
-        let mut map = map.borrow_mut();
-        match next {
-            Some(value) => map.insert(hwnd as usize, value.clone()) != Some(value),
-            None => map.remove(&(hwnd as usize)).is_some(),
-        }
-    });
-    repaint_if(hwnd, changed);
-}
-
-pub(super) fn tree_glyph(hwnd: HWND, image: i32) -> Option<(char, HFONT)> {
-    TREE_GLYPHS.with(|map| {
-        let map = map.borrow();
-        let entry = map.get(&(hwnd as usize))?;
-        let &ch = entry.glyphs.get(&image)?;
-        Some((ch, entry.font as HFONT))
-    })
-}
-
-pub(super) fn has_tree_glyphs(hwnd: HWND) -> bool {
-    TREE_GLYPHS.with(|map| map.borrow().contains_key(&(hwnd as usize)))
 }
 
 /// Set Fluent file drop target styling for `hwnd`, or `None` for native painting.
@@ -730,156 +375,6 @@ pub(crate) fn set_drop_target_active(hwnd: HWND, active: bool) {
 
 pub(crate) fn drop_target_active(hwnd: HWND) -> bool {
     DROP_ACTIVE.with(|set| set.borrow().contains(&(hwnd as usize)))
-}
-
-#[derive(Default)]
-struct FieldState {
-    colors: Option<FieldColors>,
-    hovered: bool,
-    tracking_leave: bool,
-    hovered_item: Option<isize>,
-}
-
-thread_local! {
-    static FIELD_STATES: std::cell::RefCell<std::collections::HashMap<usize, FieldState>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Record Fluent field colors for an edit, combo box, list box, or tree view.
-/// `None` delegates back to Windows (used in High Contrast themes).
-pub(crate) fn set_field_colors(hwnd: HWND, colors: Option<FieldColors>) {
-    if hwnd.is_null() {
-        return;
-    }
-    let (changed, had_previous, accent_only) = FIELD_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let entry = states.entry(hwnd as usize).or_default();
-        let prev = entry.colors;
-        let had_previous = prev.is_some();
-        if prev == colors {
-            return (false, had_previous, false);
-        }
-        let accent_only = matches!(
-            (prev, colors),
-            (Some(old), Some(next))
-                if old.outer == next.outer
-                    && old.fill == next.fill
-                    && old.fill_hover == next.fill_hover
-                    && old.fill_pressed == next.fill_pressed
-                    && old.border == next.border
-                    && old.border_hover == next.border_hover
-                    && old.bottom_border == next.bottom_border
-                    && old.critical == next.critical
-                    && old.text == next.text
-                    && old.muted_text == next.muted_text
-                    && old.selected_inactive == next.selected_inactive
-                    && old.hover_row == next.hover_row
-                    && old.focus == next.focus
-                    && old.rtl == next.rtl
-        );
-        entry.colors = colors;
-        if entry.colors.is_none() {
-            states.remove(&(hwnd as usize));
-        }
-        (true, had_previous, accent_only)
-    });
-    if !changed {
-        return;
-    }
-    let class = class_of(hwnd);
-    if accent_only && class == Class::Edit {
-        // An unfocused edit shows no accent pixels.
-        // SAFETY: GetFocus reads this thread's focus.
-        if unsafe { GetFocus() } != hwnd {
-            return;
-        }
-    }
-    repaint_if(hwnd, true);
-    if had_previous && (class == Class::Edit || (!accent_only && class == Class::TreeView)) {
-        crate::native::redraw(hwnd, RDW_FRAME | RDW_INVALIDATE);
-    }
-}
-
-pub(super) fn field_colors(hwnd: HWND) -> Option<FieldColors> {
-    if hwnd.is_null() {
-        return None;
-    }
-    FIELD_STATES.with(|states| states.borrow().get(&(hwnd as usize))?.colors)
-}
-
-pub(super) fn has_fluent_field(hwnd: HWND) -> bool {
-    field_colors(hwnd).is_some()
-}
-
-pub(super) fn field_hovered(hwnd: HWND) -> bool {
-    FIELD_STATES.with(|states| {
-        states
-            .borrow()
-            .get(&(hwnd as usize))
-            .is_some_and(|state| state.hovered)
-    })
-}
-
-pub(super) fn set_field_hover(hwnd: HWND, hovered: bool) -> (bool, bool) {
-    FIELD_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let Some(state) = states.get_mut(&(hwnd as usize)) else {
-            return (false, false);
-        };
-        if state.colors.is_none() {
-            return (false, false);
-        }
-        let changed = state.hovered != hovered;
-        state.hovered = hovered;
-        let arm_leave = hovered && !state.tracking_leave;
-        if arm_leave {
-            state.tracking_leave = true;
-        }
-        (changed, arm_leave)
-    })
-}
-
-pub(super) fn leave_field_hover(hwnd: HWND) -> bool {
-    FIELD_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let Some(state) = states.get_mut(&(hwnd as usize)) else {
-            return false;
-        };
-        state.tracking_leave = false;
-        std::mem::replace(&mut state.hovered, false)
-    })
-}
-
-pub(super) fn field_hovered_item(hwnd: HWND) -> Option<isize> {
-    FIELD_STATES.with(|states| states.borrow().get(&(hwnd as usize))?.hovered_item)
-}
-
-pub(super) fn update_field_hovered_item(
-    hwnd: HWND,
-    next: Option<isize>,
-) -> Option<(Option<isize>, bool)> {
-    FIELD_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let state = states.get_mut(&(hwnd as usize))?;
-        state.colors?;
-        let changed = state.hovered_item != next;
-        let previous = state.hovered_item;
-        state.hovered_item = next;
-        let arm_leave = !state.tracking_leave && next.is_some();
-        if arm_leave {
-            state.tracking_leave = true;
-        }
-        (changed || arm_leave).then_some((previous, arm_leave))
-    })
-}
-
-pub(super) fn leave_field_hovered_item(hwnd: HWND) -> Option<isize> {
-    FIELD_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        let state = states.get_mut(&(hwnd as usize))?;
-        state.tracking_leave = false;
-        state.hovered_item.take()
-    })
 }
 
 thread_local! {

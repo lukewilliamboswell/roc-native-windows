@@ -144,10 +144,6 @@ pub(crate) fn last_error(operation: &str) -> String {
     format!("{operation}: {}", std::io::Error::last_os_error())
 }
 
-pub(crate) fn addr_of<T>(value: &mut T) -> isize {
-    std::ptr::from_mut(value) as isize
-}
-
 /// Read the file paths carried by an `HDROP` without releasing the handle.
 pub(crate) fn paths_from_hdrop(drop: HDROP) -> Vec<PathBuf> {
     let mut paths = Vec::new();
