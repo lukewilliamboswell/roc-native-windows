@@ -763,23 +763,52 @@ FluentTokens := [].{
 	}
 
 	## Derive the full Fluent 2 token set from a [SystemFacts] snapshot.
+	## Standard Windows 11 Light/Dark/reduced-motion configurations with the
+	## default accent and Segoe UI Variable font return pre-baked top-level
+	## constants without recomputing WCAG contrast loops.
 	derive : SystemFacts -> Tokens
 	derive = |facts| {
-		typography = derive_typography(facts.ui_font)
-		match facts.high_contrast {
-			HighContrast(hc) => derive_high_contrast(hc, facts.reduced_motion, typography)
-			Off => derive_standard(facts.scheme == Dark, facts.accent, facts.reduced_motion, typography)
+		is_default_font = facts.ui_font == "Segoe UI Variable Text" or facts.ui_font == "Segoe UI Variable"
+		if facts.high_contrast == Off and is_default_font and with_alpha(facts.accent, 255) == default_winui_accent {
+			if facts.reduced_motion {
+				if (facts.scheme == Dark) baked_dark_reduced else baked_light_reduced
+			} else {
+				if (facts.scheme == Dark) baked_dark_standard else baked_light_standard
+			}
+		} else {
+			derive_uncached(facts)
 		}
 	}
 
 	## Convenience default Light Fluent 2 tokens.
 	default_light : Tokens
-	default_light = derive(SystemFacts.default_light)
+	default_light = baked_light_standard
 
 	## Convenience default Dark Fluent 2 tokens.
 	default_dark : Tokens
-	default_dark = derive(SystemFacts.default_dark)
+	default_dark = baked_dark_standard
 }
+
+derive_uncached : SystemFacts -> FluentTokens.Tokens
+derive_uncached = |facts| {
+	typography = derive_typography(facts.ui_font)
+	match facts.high_contrast {
+		HighContrast(hc) => derive_high_contrast(hc, facts.reduced_motion, typography)
+		Off => derive_standard(facts.scheme == Dark, facts.accent, facts.reduced_motion, typography)
+	}
+}
+
+baked_light_standard : FluentTokens.Tokens
+baked_light_standard = derive_uncached(SystemFacts.default_light)
+
+baked_dark_standard : FluentTokens.Tokens
+baked_dark_standard = derive_uncached(SystemFacts.default_dark)
+
+baked_light_reduced : FluentTokens.Tokens
+baked_light_reduced = derive_uncached({ ..SystemFacts.default_light, reduced_motion: Bool.True })
+
+baked_dark_reduced : FluentTokens.Tokens
+baked_dark_reduced = derive_uncached({ ..SystemFacts.default_dark, reduced_motion: Bool.True })
 
 white : SystemFacts.Rgba
 white = SystemFacts.rgb(255, 255, 255)
@@ -2827,4 +2856,19 @@ expect {
 		and FluentTokens.contrast_on(dark_indigo.accent_fill, dark_indigo.window) >= 3.0
 
 	light_polarity_ok and dark_polarity_ok and tabs_ok and dark_iris_ok
+}
+
+## Pre-baked fast path in `FluentTokens.derive` matches `derive_uncached` across Light/Dark, reduced motion, DPI scales, and Segoe font aliases.
+expect {
+	cases = [
+		SystemFacts.default_light,
+		SystemFacts.default_dark,
+		{ ..SystemFacts.default_light, dpi_scale: 1.5, ui_font: "Segoe UI Variable" },
+		{ ..SystemFacts.default_dark, dpi_scale: 2.0, reduced_motion: Bool.True },
+		{ ..SystemFacts.default_light, reduced_motion: Bool.True },
+		{ ..SystemFacts.default_light, accent: SystemFacts.rgb(0x63, 0x5B, 0xFF) },
+	]
+	cases.all(|facts| FluentTokens.derive(facts) == derive_uncached(facts))
+		and FluentTokens.default_light == derive_uncached(SystemFacts.default_light)
+		and FluentTokens.default_dark == derive_uncached(SystemFacts.default_dark)
 }
