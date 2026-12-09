@@ -161,6 +161,10 @@ sizes_for = |options, scenario| {
 		"shader" => ([32, 64, 128], [500, 1000, 2000])
 		"effects" => ([16, 32, 64], [250, 500, 1000])
 		"windows" => ([4, 8, 16], [16, 32, 64])
+		"canvas-first-frame" => ([2500, 5000, 10000], [10000, 100000, 300000])
+		"canvas-pan-120-frames" => ([2500, 5000, 10000], [25000, 50000, 100000])
+		"canvas-recolour" => ([500, 1000, 2000], [3000, 6000, 12000])
+		"canvas-hover-sweep" => ([500, 1000, 2000], [3000, 6000, 12000])
 		_ => ([16, 32, 64], [256, 512, 1024])
 	}
 	if (options.large) large else quick
@@ -852,7 +856,7 @@ compare = |fits, baseline| {
 ## Steps that return the UI to the state before an earlier step, as
 ## (scenario, first step, last step). The handles after the last must
 ## match the handles before the first.
-round_trips = [("churn", "click Toggle", "click Toggle #2"), ("appearance", "click Switch appearance", "click Switch appearance #2")]
+round_trips = [("churn", "click Toggle", "click Toggle #2"), ("appearance", "click Switch appearance", "click Switch appearance #2"), ("canvas-first-frame", "click Toggle", "click Toggle #2")]
 
 ## Steps that change only text and values, so they create no windows and
 ## keep no new GDI objects.
