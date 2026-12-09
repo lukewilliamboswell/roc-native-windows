@@ -1,10 +1,3 @@
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "SplitPaneWidget is wired into SceneHost in Wave 4B"
-    )
-)]
 //! Scene-backed uncontrolled split pane projection (`spec-kind="split-pane"`)
 //! for `FluentLayout.hosted_uncontrolled_split_pane` / `Ui.split_pane`.
 //!
