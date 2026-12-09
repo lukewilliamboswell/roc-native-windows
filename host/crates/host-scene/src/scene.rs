@@ -17,12 +17,12 @@ use vello_cpu::{PixelMetadata, Pixmap};
 
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, StateInherit, TextEditProps,
-    TextProps, apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
-    parse_elevation_border, parse_f32, parse_fill_rule, parse_gradient, parse_grid_columns,
-    parse_image_fit, parse_inset, parse_justify, parse_length_pct_auto, parse_pick, parse_shadows,
-    parse_shape_bars, parse_signed_edges, parse_state_inherit, parse_stroke_cap, parse_stroke_dash,
-    parse_stroke_join, parse_stroke_scaling, parse_transform, parse_transitions,
-    resolve_font_stack,
+    TextProps, apply_a11y_attr, parse_align, parse_align_self, parse_bool, parse_color,
+    parse_dimension, parse_edges, parse_elevation_border, parse_f32, parse_fill_rule,
+    parse_gradient, parse_grid_columns, parse_image_fit, parse_inset, parse_justify,
+    parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars, parse_signed_edges,
+    parse_state_inherit, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
+    parse_stroke_scaling, parse_transform, parse_transitions, resolve_font_stack,
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
@@ -42,7 +42,31 @@ use crate::viewport::{
     ViewportGesture, ViewportPhase, ViewportState, WHEEL_ZOOM_PER_NOTCH, WheelMode,
 };
 
-/// Premultiplied RGBA8 raster payload attached to a `NodeKind::Image` node.
+/// Context inherited from a parent container while building the Taffy layout tree.
+#[derive(Clone, Copy)]
+struct ParentLayoutContext {
+    dir: Option<LayoutDir>,
+    is_stack: bool,
+    is_scroll: bool,
+    is_root_scroll: bool,
+    constrains_height: bool,
+    stretches_cross: bool,
+}
+
+impl ParentLayoutContext {
+    const fn root() -> Self {
+        Self {
+            dir: None,
+            is_stack: false,
+            is_scroll: false,
+            is_root_scroll: false,
+            constrains_height: false,
+            stretches_cross: true,
+        }
+    }
+}
+
+/// Premultiplied RGBA8 raster payload attached to a `NodeKind::Image` or `NodeKind::Box` node.
 #[derive(Clone, Debug)]
 pub struct SceneImage {
     pub width: u32,
@@ -124,6 +148,9 @@ pub struct SceneNode {
     pub image_fit: ImageFit,
     /// Premultiplied RGBA8 bitmap attached to a `NodeKind::Image` node.
     pub image: Option<SceneImage>,
+    /// Premultiplied RGBA8 backdrop bitmap attached to a `NodeKind::Box` node
+    /// (painted across the full border-box clipped to `radius`).
+    pub bg_image: Option<SceneImage>,
     /// Whether the pointer is currently hovering this node (or inherited from parent).
     pub is_hovered: bool,
     /// Whether a primary press is currently active on this node (or inherited from parent).
@@ -176,6 +203,7 @@ impl SceneNode {
             last_reported_size: None,
             image_fit: ImageFit::default(),
             image: None,
+            bg_image: None,
             is_hovered: false,
             is_pressed: false,
             is_focused: false,
@@ -1111,19 +1139,7 @@ impl Scene {
         if node.kind != NodeKind::Image {
             return false;
         }
-        let pixmap = if pixels.capacity().is_multiple_of(4) {
-            Pixmap::from_parts(
-                pixels,
-                w16,
-                h16,
-                PixelMetadata::new(ImageAlphaType::AlphaPremultiplied, true),
-            )
-        } else {
-            let mut pm = Pixmap::new(w16, h16);
-            pm.data_as_u8_slice_mut().copy_from_slice(&pixels);
-            pm.set_may_have_transparency(true);
-            pm
-        };
+        let pixmap = make_premul_pixmap(w16, h16, pixels);
         let old_size = node.image.as_ref().map(|img| (img.width, img.height));
         let bounds = node.damage_bounds();
         node.image = Some(SceneImage {
@@ -1139,8 +1155,52 @@ impl Scene {
         true
     }
 
+    /// Attach a premultiplied RGBA8 backdrop bitmap to a `NodeKind::Box` node.
+    ///
+    /// Painted across the box's full border-box (never shifted by padding) and
+    /// clipped to the box's corner `radius` before borders and children paint.
+    pub fn set_bg_image_premul_rgba(
+        &mut self,
+        id: NodeId,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let (Ok(w16), Ok(h16)) = (u16::try_from(width), u16::try_from(height)) else {
+            return false;
+        };
+        let Some(expected_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        if pixels.len() != expected_len {
+            return false;
+        }
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return false;
+        };
+        if node.kind != NodeKind::Box {
+            return false;
+        }
+        let pixmap = make_premul_pixmap(w16, h16, pixels);
+        let bounds = node.damage_bounds();
+        node.bg_image = Some(SceneImage {
+            width,
+            height,
+            pixmap: Arc::new(pixmap),
+        });
+        node.content_rev += 1;
+        self.damage.mark_rect(bounds);
+        true
+    }
+
     /// Remove any bitmap attached to node `id`, marking node damage and layout
-    /// dirty if an image was present.
+    /// dirty if an image was present on an `Image` node.
     pub fn clear_image(&mut self, id: NodeId) {
         let Some(node) = self.nodes.get_mut(&id) else {
             return;
@@ -1151,6 +1211,26 @@ impl Scene {
             self.layout_dirty = true;
             self.damage.mark_rect(bounds);
         }
+    }
+
+    /// Remove any backdrop bitmap attached to a `NodeKind::Box` node `id`.
+    pub fn clear_bg_image(&mut self, id: NodeId) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if node.bg_image.take().is_some() {
+            let bounds = node.damage_bounds();
+            node.content_rev += 1;
+            self.damage.mark_rect(bounds);
+        }
+    }
+
+    /// Return the natural pixel dimensions `(width, height)` of the backdrop
+    /// bitmap currently attached to a `NodeKind::Box` node `id`, if any.
+    #[must_use]
+    pub fn bg_image_natural_size(&self, id: NodeId) -> Option<(u32, u32)> {
+        let node = self.nodes.get(&id)?;
+        node.bg_image.as_ref().map(|img| (img.width, img.height))
     }
 
     /// Return the natural pixel dimensions `(width, height)` of the bitmap
@@ -1285,6 +1365,20 @@ impl Scene {
                 let align = parse_align(value);
                 if node.layout_props.align != align {
                     node.layout_props.align = align;
+                    layout_changed = true;
+                }
+            }
+            "layout-align-self" => {
+                let align_self = parse_align_self(value);
+                if node.layout_props.align_self != align_self {
+                    node.layout_props.align_self = align_self;
+                    layout_changed = true;
+                }
+            }
+            "layout-fill-w" => {
+                let fill_width = parse_bool(value).unwrap_or(false);
+                if node.layout_props.fill_width != fill_width {
+                    node.layout_props.fill_width = fill_width;
                     layout_changed = true;
                 }
             }
@@ -2186,8 +2280,12 @@ impl Scene {
 
         let mut taffy: TaffyTree<Option<NodeId>> = TaffyTree::new();
         let mut id_map: HashMap<NodeId, taffy::NodeId> = HashMap::new();
-        let root_taffy =
-            self.build_taffy_subtree(&mut taffy, &mut id_map, root_id, false, false, false);
+        let root_taffy = self.build_taffy_subtree(
+            &mut taffy,
+            &mut id_map,
+            root_id,
+            ParentLayoutContext::root(),
+        );
         if let Ok(mut root_style) = taffy.style(root_taffy).cloned() {
             use taffy::MaybeResolve;
             let mut changed = false;
@@ -2308,15 +2406,61 @@ impl Scene {
         }
     }
 
+    /// Whether `node_id`'s vertical layout tree contains a filling child along a
+    /// `Column` axis (e.g. `Ui.flex`, `SplitPane(height: Fill)`, `ScrollView(height: Fill)`,
+    /// `ListView/TreeView/DataGrid(height: Fill)`), stopping at fixed-height boxes
+    /// and horizontal `Row` containers (whose `grow` is horizontal, not vertical).
+    fn subtree_has_vertical_fill(&self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        if node.layout_props.pos == taffy::style::Position::Absolute {
+            return false;
+        }
+        let has_fixed_height =
+            node.layout_props.height.into_raw().tag() == taffy::CompactLength::LENGTH_TAG;
+        if has_fixed_height {
+            return false;
+        }
+        if node.kind == NodeKind::Scroll {
+            return true;
+        }
+        if node.kind != NodeKind::Box {
+            return false;
+        }
+        if node.layout_props.grid_columns != GridColumns::None {
+            return false;
+        }
+        match node.layout_props.dir {
+            LayoutDir::Row => false,
+            LayoutDir::Stack => node
+                .children
+                .iter()
+                .any(|&cid| self.subtree_has_vertical_fill(cid)),
+            LayoutDir::Column => node.children.iter().any(|&cid| {
+                let Some(child) = self.nodes.get(&cid) else {
+                    return false;
+                };
+                if child.layout_props.pos == taffy::style::Position::Absolute {
+                    return false;
+                }
+                child.layout_props.grow > 0.0
+                    || child.layout_props.height == taffy::style_helpers::percent(1.0)
+                    || self.subtree_has_vertical_fill(cid)
+            }),
+        }
+    }
+
     fn build_taffy_subtree(
         &self,
         taffy: &mut TaffyTree<Option<NodeId>>,
         id_map: &mut HashMap<NodeId, taffy::NodeId>,
         node_id: NodeId,
-        parent_is_stack: bool,
-        parent_is_scroll: bool,
-        parent_is_root_scroll: bool,
+        parent: ParentLayoutContext,
     ) -> taffy::NodeId {
+        use taffy::style::{AlignItems, AlignSelf, Position};
+        use taffy::style_helpers::{auto, length, percent};
+
         let Some(node) = self.nodes.get(&node_id) else {
             return taffy
                 .new_leaf_with_context(taffy::Style::default(), None)
@@ -2328,25 +2472,117 @@ impl Scene {
         let is_root_scroll = is_scroll && self.root == Some(node_id);
         let clip_overflow = node.paint_props.clip || is_scroll;
         let mut style = node.layout_props.to_taffy_style(
-            parent_is_stack,
+            parent.is_stack,
             node.paint_props.border_width,
             clip_overflow,
         );
-        // Direct children of a scroll container must keep their natural size along
-        // the scroll axis instead of being shrunk to fit the viewport. For the
-        // window's top-level root scroll, allow container children to grow to at
-        // least the viewport height so Fill-height layouts (`SplitPane`,
-        // `ScrollView`, `Ui.flex`) span 100% of the window while taller content
-        // still overflows and scrolls cleanly.
-        if parent_is_root_scroll && matches!(node.kind, NodeKind::Box | NodeKind::Scroll) {
-            style.flex_grow = style.flex_grow.max(1.0);
-            if node.kind != NodeKind::Scroll && node.layout_props.grow == 0.0 {
-                style.flex_shrink = 0.0;
+
+        let is_relative = node.layout_props.pos == Position::Relative;
+        let width_is_pct_100 = node.layout_props.width == percent(1.0);
+        let height_is_pct_100 = node.layout_props.height == percent(1.0);
+        let has_fixed_height =
+            node.layout_props.height.into_raw().tag() == taffy::CompactLength::LENGTH_TAG;
+
+        // Defect 1: Inside a `Column` (`Ui.vstack`), containers and filling
+        // controls stretch horizontally to 100% even when the column uses
+        // `align: Start`, while leaf controls (buttons, badges, natural text)
+        // keep their intrinsic width. Using `align_self = Stretch` only in
+        // `Column` parents avoids bloating widths inside `Row` (`Ui.hstack`).
+        if is_relative && parent.dir == Some(LayoutDir::Column) && !parent.is_stack {
+            let wants_col_stretch = node.layout_props.fill_width
+                || width_is_pct_100
+                || (is_scroll && node.layout_props.width == auto());
+            if wants_col_stretch && node.layout_props.align_self.is_none() {
+                style.align_self = Some(AlignSelf::STRETCH);
+                if style.min_size.width == auto()
+                    && (node.layout_props.width == auto() || width_is_pct_100)
+                {
+                    style.min_size.width = length(0.0);
+                }
             }
-        } else if parent_is_scroll {
-            style.flex_shrink = 0.0;
         }
+
+        // Defect 2: Inside a `Row` (`Ui.hstack`), `Fill`-width text (`width: Fill`)
+        // must take remaining horizontal space (`flex: 1 1 auto; min-width: 0`)
+        // instead of claiming a 100% flex basis that squeezes sibling buttons.
+        if is_relative
+            && parent.dir == Some(LayoutDir::Row)
+            && !parent.is_stack
+            && node.kind == NodeKind::Text
+            && (node.layout_props.fill_width || width_is_pct_100)
+        {
+            style.size.width = auto();
+            style.flex_grow = style.flex_grow.max(1.0);
+            style.flex_shrink = 1.0;
+            if style.min_size.width == auto() {
+                style.min_size.width = length(0.0);
+            }
+        }
+
+        // Defect 4: Direct children of a scroll container keep their natural
+        // size along the scroll axis so tall non-Fill pages overflow and scroll.
+        // For the window's top-level root scroll, when the child tree uses
+        // Fill-height layout (`Ui.flex`, `SplitPane(height: Fill)`,
+        // `ScrollView(height: Fill)`, etc.), constrain the root child strictly
+        // to the viewport height so footers and status bars stay pinned on-screen.
+        let mut node_constrains_height = has_fixed_height;
+        if parent.is_root_scroll && matches!(node.kind, NodeKind::Box | NodeKind::Scroll) {
+            let has_fill = is_scroll
+                || node.layout_props.grow > 0.0
+                || height_is_pct_100
+                || self.subtree_has_vertical_fill(node_id);
+            if has_fill {
+                style.size.height = percent(1.0);
+                style.flex_grow = style.flex_grow.max(1.0);
+                style.flex_shrink = 1.0;
+                if style.min_size.height == auto() {
+                    style.min_size.height = length(0.0);
+                }
+                node_constrains_height = true;
+            } else {
+                style.flex_grow = style.flex_grow.max(1.0);
+                if node.kind != NodeKind::Scroll && node.layout_props.grow == 0.0 {
+                    style.flex_shrink = 0.0;
+                }
+            }
+        } else if parent.is_scroll {
+            style.flex_shrink = 0.0;
+        } else if is_relative && parent.dir == Some(LayoutDir::Column) && !parent.is_stack {
+            if parent.constrains_height
+                && node.kind == NodeKind::Box
+                && node.layout_props.dir == LayoutDir::Column
+                && node.layout_props.grid_columns == GridColumns::None
+                && node.layout_props.height == auto()
+                && node.layout_props.grow == 0.0
+                && self.subtree_has_vertical_fill(node_id)
+            {
+                style.flex_grow = 1.0;
+            }
+            if (style.flex_grow > 0.0 || height_is_pct_100) && node.kind != NodeKind::Text {
+                if style.min_size.height == auto() {
+                    style.min_size.height = length(0.0);
+                }
+                node_constrains_height = true;
+            }
+        } else if is_relative && parent.dir == Some(LayoutDir::Row) && !parent.is_stack {
+            if parent.constrains_height
+                && (height_is_pct_100
+                    || (parent.stretches_cross && node.layout_props.height == auto()))
+                && node.kind != NodeKind::Text
+            {
+                if style.min_size.height == auto() {
+                    style.min_size.height = length(0.0);
+                }
+                node_constrains_height = true;
+            }
+        } else if is_relative && parent.is_stack && parent.constrains_height {
+            node_constrains_height = true;
+        }
+
         if is_scroll {
+            // Scroll viewports always constrain their own height if filling, but
+            // their direct children should overflow and scroll rather than shrink.
+            node_constrains_height = false;
             style.overflow = match node.scroll_props.axis {
                 ScrollAxis::Y => taffy::Point {
                     x: taffy::Overflow::Hidden,
@@ -2379,19 +2615,23 @@ impl Scene {
             id_map.insert(node_id, tid);
             tid
         } else {
+            let child_parent = ParentLayoutContext {
+                dir: if node.layout_props.grid_columns != GridColumns::None {
+                    None
+                } else {
+                    Some(node.layout_props.dir)
+                },
+                is_stack,
+                is_scroll,
+                is_root_scroll,
+                constrains_height: node_constrains_height,
+                stretches_cross: node.layout_props.align == AlignItems::STRETCH
+                    || node.layout_props.align == AlignItems::default(),
+            };
             let child_tids: Vec<taffy::NodeId> = node
                 .children
                 .iter()
-                .map(|&cid| {
-                    self.build_taffy_subtree(
-                        taffy,
-                        id_map,
-                        cid,
-                        is_stack,
-                        is_scroll,
-                        is_root_scroll,
-                    )
-                })
+                .map(|&cid| self.build_taffy_subtree(taffy, id_map, cid, child_parent))
                 .collect();
             let tid = taffy
                 .new_with_children(style, &child_tids)
@@ -5126,6 +5366,22 @@ fn point_in_node_bounds(node: &SceneNode, pt: Point) -> bool {
     }
 }
 
+fn make_premul_pixmap(w16: u16, h16: u16, pixels: Vec<u8>) -> Pixmap {
+    if pixels.capacity().is_multiple_of(4) {
+        Pixmap::from_parts(
+            pixels,
+            w16,
+            h16,
+            PixelMetadata::new(ImageAlphaType::AlphaPremultiplied, true),
+        )
+    } else {
+        let mut pm = Pixmap::new(w16, h16);
+        pm.data_as_u8_slice_mut().copy_from_slice(&pixels);
+        pm.set_may_have_transparency(true);
+        pm
+    }
+}
+
 fn measure_text_node(
     node: &SceneNode,
     known_dims: Size<Option<f32>>,
@@ -5153,7 +5409,15 @@ fn measure_text_node(
         1.0,
     );
 
-    let mut w = layout.width().ceil();
+    let mut w = layout.full_width().max(layout.width()).ceil();
+    if has_fonts
+        && !node.text_content.is_empty()
+        && matches!(node.text_props.wrap, TextWrap::Nowrap | TextWrap::Ellipsis)
+    {
+        // Reserve 1 DIP headroom so DirectWrite/Parley subpixel rounding at
+        // fractional DPI scales never triggers ellipsis truncation on intrinsic labels.
+        w += 1.0;
+    }
     let mut h = layout.height().ceil();
 
     // Deterministic fallback when no fonts are registered in `FontContext`
@@ -5725,5 +5989,354 @@ mod state_paint_tests {
         assert_eq!(nested.node(root).unwrap().content_h, 600.0);
         assert_eq!(nested.node(inner_scroll).unwrap().abs_rect.height(), 600.0);
         assert_eq!(nested.node(inner_scroll).unwrap().content_h, 1400.0);
+    }
+
+    #[test]
+    fn column_align_start_stretches_containers_while_keeping_buttons_intrinsic() {
+        let mut scene = Scene::new();
+        let root = NodeId(100);
+        let header_row = NodeId(101);
+        let title = NodeId(102);
+        let spacer = NodeId(103);
+        let right_btn = NodeId(104);
+        let leaf_btn = NodeId(105);
+        let nested_row_holder = NodeId(106);
+        let nested_row = NodeId(107);
+        let nested_chip = NodeId(108);
+
+        scene.create_node(root, NodeKind::Box);
+        scene.set_attr(root, "layout-dir", "column");
+        scene.set_attr(root, "layout-align", "start");
+        scene.set_attr(root, "layout-w", "100%");
+        scene.set_attr(root, "layout-h", "100%");
+
+        scene.create_node(header_row, NodeKind::Box);
+        scene.set_attr(header_row, "layout-dir", "row");
+        scene.set_attr(header_row, "layout-align", "center");
+        scene.set_attr(header_row, "layout-fill-w", "true");
+
+        scene.create_node(title, NodeKind::Box);
+        scene.set_attr(title, "layout-w", "160");
+        scene.set_attr(title, "layout-h", "32");
+        scene.set_attr(title, "layout-shrink", "0");
+
+        scene.create_node(spacer, NodeKind::Box);
+        scene.set_attr(spacer, "layout-grow", "1");
+
+        scene.create_node(right_btn, NodeKind::Box);
+        scene.set_attr(right_btn, "layout-w", "120");
+        scene.set_attr(right_btn, "layout-h", "32");
+        scene.set_attr(right_btn, "layout-shrink", "0");
+        scene.set_children(header_row, &[title, spacer, right_btn]);
+
+        // Leaf button without `layout-fill-w` keeps intrinsic width and left-aligns.
+        scene.create_node(leaf_btn, NodeKind::Box);
+        scene.set_attr(leaf_btn, "layout-dir", "row");
+        scene.set_attr(leaf_btn, "layout-w", "140");
+        scene.set_attr(leaf_btn, "layout-h", "32");
+        scene.set_attr(leaf_btn, "layout-shrink", "0");
+
+        // Nested `layout-fill-w` row inside a `Row` must NOT bloat to 100% width
+        // and must keep vertical centering (`align: center`).
+        scene.create_node(nested_row_holder, NodeKind::Box);
+        scene.set_attr(nested_row_holder, "layout-dir", "row");
+        scene.set_attr(nested_row_holder, "layout-align", "center");
+        scene.set_attr(nested_row_holder, "layout-fill-w", "true");
+        scene.set_attr(nested_row_holder, "layout-h", "60");
+
+        scene.create_node(nested_row, NodeKind::Box);
+        scene.set_attr(nested_row, "layout-dir", "row");
+        scene.set_attr(nested_row, "layout-fill-w", "true");
+        scene.create_node(nested_chip, NodeKind::Box);
+        scene.set_attr(nested_chip, "layout-w", "80");
+        scene.set_attr(nested_chip, "layout-h", "20");
+        scene.set_children(nested_row, &[nested_chip]);
+        scene.set_children(nested_row_holder, &[nested_row]);
+
+        scene.set_children(root, &[header_row, leaf_btn, nested_row_holder]);
+        scene.set_root(Some(root));
+        scene.layout(1120.0, 700.0, 1.0);
+
+        assert_eq!(scene.node(header_row).unwrap().abs_rect.width(), 1120.0);
+        assert_eq!(scene.node(right_btn).unwrap().abs_rect.x0, 1000.0);
+        assert_eq!(scene.node(right_btn).unwrap().abs_rect.x1, 1120.0);
+        assert_eq!(scene.node(leaf_btn).unwrap().abs_rect.width(), 140.0);
+        assert_eq!(scene.node(leaf_btn).unwrap().abs_rect.x0, 0.0);
+        assert_eq!(scene.node(nested_row).unwrap().abs_rect.width(), 80.0);
+        assert_eq!(scene.node(nested_row).unwrap().abs_rect.height(), 20.0);
+    }
+
+    #[test]
+    fn row_buttons_with_shrink_zero_and_fill_text_never_clip() {
+        let mut scene = Scene::new();
+        let row = NodeId(200);
+        let back_btn = NodeId(201);
+        let back_lbl = NodeId(202);
+        let note = NodeId(203);
+        let next_btn = NodeId(204);
+        let next_lbl = NodeId(205);
+
+        scene.create_node(row, NodeKind::Box);
+        scene.set_attr(row, "layout-dir", "row");
+        scene.set_attr(row, "layout-align", "center");
+        scene.set_attr(row, "layout-gap", "8");
+        scene.set_attr(row, "layout-w", "420");
+        scene.set_attr(row, "layout-h", "40");
+
+        scene.create_node(back_btn, NodeKind::Box);
+        scene.set_attr(back_btn, "layout-dir", "row");
+        scene.set_attr(back_btn, "layout-pad", "5,11,6,11");
+        scene.set_attr(back_btn, "layout-shrink", "0");
+        scene.create_node(back_lbl, NodeKind::Text);
+        scene.set_attr(back_lbl, "layout-shrink", "0");
+        scene.set_attr(back_lbl, "text-wrap", "ellipsis");
+        scene.set_text(back_lbl, "Back: Setup");
+        scene.set_children(back_btn, &[back_lbl]);
+
+        // Fill-width ellipsis text between buttons must absorb only leftover width.
+        scene.create_node(note, NodeKind::Text);
+        scene.set_attr(note, "layout-w", "100%");
+        scene.set_attr(note, "text-wrap", "ellipsis");
+        scene.set_text(
+            note,
+            "Long status summary that should ellipsize without squeezing sibling buttons",
+        );
+
+        scene.create_node(next_btn, NodeKind::Box);
+        scene.set_attr(next_btn, "layout-dir", "row");
+        scene.set_attr(next_btn, "layout-pad", "5,11,6,11");
+        scene.set_attr(next_btn, "layout-shrink", "0");
+        scene.create_node(next_lbl, NodeKind::Text);
+        scene.set_attr(next_lbl, "layout-shrink", "0");
+        scene.set_attr(next_lbl, "text-wrap", "ellipsis");
+        scene.set_text(next_lbl, "Next: Profile");
+        scene.set_children(next_btn, &[next_lbl]);
+
+        scene.set_children(row, &[back_btn, note, next_btn]);
+        scene.set_root(Some(row));
+        scene.layout(420.0, 40.0, 1.0);
+
+        let back_rect = scene.node(back_btn).unwrap().abs_rect;
+        let note_rect = scene.node(note).unwrap().abs_rect;
+        let next_rect = scene.node(next_btn).unwrap().abs_rect;
+        assert_eq!(scene.node(back_lbl).unwrap().display_text(), "Back: Setup");
+        assert_eq!(
+            scene.node(next_lbl).unwrap().display_text(),
+            "Next: Profile"
+        );
+        assert!(back_rect.width() > 60.0);
+        assert!(next_rect.width() > 60.0);
+        assert!(note_rect.width() > 20.0);
+        assert!((next_rect.x1 - 420.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn box_bg_image_fills_border_box_ignoring_padding_and_clips_to_radius() {
+        let mut scene = Scene::new();
+        let root = NodeId(300);
+        let card = NodeId(301);
+        let inner = NodeId(302);
+
+        scene.create_node(root, NodeKind::Box);
+        scene.set_attr(root, "layout-dir", "column");
+        scene.set_attr(root, "layout-align", "start");
+        scene.set_attr(root, "layout-w", "240");
+        scene.set_attr(root, "layout-h", "140");
+
+        scene.create_node(card, NodeKind::Box);
+        scene.set_attr(card, "layout-w", "200");
+        scene.set_attr(card, "layout-h", "100");
+        scene.set_attr(card, "layout-pad", "16,20,16,20");
+        scene.set_attr(card, "radius", "12");
+
+        scene.create_node(inner, NodeKind::Box);
+        scene.set_attr(inner, "layout-w", "40");
+        scene.set_attr(inner, "layout-h", "20");
+        scene.set_children(card, &[inner]);
+        scene.set_children(root, &[card]);
+        scene.set_root(Some(root));
+
+        // Solid opaque green 4x4 premultiplied RGBA bitmap as card shader backdrop.
+        let mut green = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            green.extend_from_slice(&[0, 255, 0, 255]);
+        }
+        assert!(scene.set_bg_image_premul_rgba(card, 4, 4, green));
+        assert_eq!(scene.bg_image_natural_size(card), Some((4, 4)));
+
+        scene.layout(240.0, 140.0, 1.0);
+        let frame = scene.render_rgba(240, 140);
+        let pixel_at = |x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * frame.width + x) * 4) as usize;
+            [
+                frame.pixels[idx],
+                frame.pixels[idx + 1],
+                frame.pixels[idx + 2],
+                frame.pixels[idx + 3],
+            ]
+        };
+
+        // Inside the top-left padding band (x=14 < pad_left=20, y=6 < pad_top=16),
+        // well past the 12px corner arc -> must be green (not shifted by padding).
+        assert_eq!(pixel_at(14, 6), [0, 255, 0, 255]);
+        // Inside bottom-right edge of the card -> green.
+        assert_eq!(pixel_at(186, 94), [0, 255, 0, 255]);
+        // Outside the 12px rounded corner at (0, 0) -> transparent (clipped).
+        assert_eq!(pixel_at(0, 0), [0, 0, 0, 0]);
+        // Outside right and bottom edges of the 200x100 card -> zero overhang.
+        assert_eq!(pixel_at(205, 50), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(100, 105), [0, 0, 0, 0]);
+
+        // Also confirm 1-value and 2-value `parse_inset` forms work.
+        assert!(parse_inset("0").is_some());
+        assert!(parse_inset("4,8").is_some());
+    }
+
+    #[test]
+    fn root_scroll_fill_workspace_fits_1120x700_without_footer_clipping() {
+        let mut scene = Scene::new();
+        let root = NodeId(400);
+        let page = NodeId(401);
+        let header = NodeId(402);
+        let outer_flex = NodeId(403);
+        let workspace = NodeId(404);
+        let tabs = NodeId(405);
+        let tab_strip = NodeId(406);
+        let step_vstack = NodeId(407);
+        let split = NodeId(408);
+        let left_pane = NodeId(409);
+        let left_scroll = NodeId(410);
+        let left_tall = NodeId(411);
+        let right_pane = NodeId(412);
+        let right_scroll = NodeId(413);
+        let right_tall = NodeId(414);
+        let step_footer = NodeId(415);
+        let status_strip = NodeId(416);
+
+        scene.create_node(root, NodeKind::Scroll);
+        scene.set_attr(root, "layout-w", "100%");
+        scene.set_attr(root, "layout-h", "100%");
+
+        scene.create_node(page, NodeKind::Box);
+        scene.set_attr(page, "layout-dir", "column");
+        scene.set_attr(page, "layout-align", "start");
+        scene.set_attr(page, "layout-gap", "10");
+        scene.set_attr(page, "layout-pad", "12,16,12,16");
+        scene.set_attr(page, "layout-fill-w", "true");
+
+        scene.create_node(header, NodeKind::Box);
+        scene.set_attr(header, "layout-dir", "row");
+        scene.set_attr(header, "layout-fill-w", "true");
+        scene.set_attr(header, "layout-h", "40");
+
+        scene.create_node(outer_flex, NodeKind::Box);
+        scene.set_attr(outer_flex, "layout-dir", "column");
+        scene.set_attr(outer_flex, "layout-align", "stretch");
+        scene.set_attr(outer_flex, "layout-fill-w", "true");
+        scene.set_attr(outer_flex, "layout-grow", "1");
+        scene.set_attr(outer_flex, "layout-min-w", "0");
+        scene.set_attr(outer_flex, "layout-min-h", "0");
+
+        scene.create_node(workspace, NodeKind::Box);
+        scene.set_attr(workspace, "layout-dir", "column");
+        scene.set_attr(workspace, "layout-align", "start");
+        scene.set_attr(workspace, "layout-gap", "8");
+        scene.set_attr(workspace, "layout-fill-w", "true");
+
+        scene.create_node(tabs, NodeKind::Box);
+        scene.set_attr(tabs, "layout-dir", "column");
+        scene.set_attr(tabs, "layout-align", "stretch");
+        scene.set_attr(tabs, "layout-w", "100%");
+        scene.set_attr(tabs, "layout-min-w", "0");
+        scene.set_attr(tabs, "layout-min-h", "0");
+
+        scene.create_node(tab_strip, NodeKind::Box);
+        scene.set_attr(tab_strip, "layout-h", "40");
+        scene.set_attr(tab_strip, "layout-shrink", "0");
+
+        scene.create_node(step_vstack, NodeKind::Box);
+        scene.set_attr(step_vstack, "layout-dir", "column");
+        scene.set_attr(step_vstack, "layout-align", "start");
+        scene.set_attr(step_vstack, "layout-gap", "8");
+        scene.set_attr(step_vstack, "layout-fill-w", "true");
+
+        scene.create_node(split, NodeKind::Box);
+        scene.set_attr(split, "layout-dir", "row");
+        scene.set_attr(split, "layout-align", "stretch");
+        scene.set_attr(split, "layout-fill-w", "true");
+        scene.set_attr(split, "layout-grow", "1");
+        scene.set_attr(split, "layout-min-w", "0");
+        scene.set_attr(split, "layout-min-h", "0");
+
+        scene.create_node(left_pane, NodeKind::Box);
+        scene.set_attr(left_pane, "layout-dir", "column");
+        scene.set_attr(left_pane, "layout-align", "stretch");
+        scene.set_attr(left_pane, "layout-w", "280");
+        scene.set_attr(left_pane, "layout-shrink", "0");
+        scene.create_node(left_scroll, NodeKind::Scroll);
+        scene.set_attr(left_scroll, "layout-w", "100%");
+        scene.set_attr(left_scroll, "layout-grow", "1");
+        scene.set_attr(left_scroll, "layout-min-h", "0");
+        scene.create_node(left_tall, NodeKind::Box);
+        scene.set_attr(left_tall, "layout-h", "1800");
+        scene.set_children(left_scroll, &[left_tall]);
+        scene.set_children(left_pane, &[left_scroll]);
+
+        scene.create_node(right_pane, NodeKind::Box);
+        scene.set_attr(right_pane, "layout-dir", "column");
+        scene.set_attr(right_pane, "layout-align", "stretch");
+        scene.set_attr(right_pane, "layout-grow", "1");
+        scene.set_attr(right_pane, "layout-min-w", "0");
+        scene.create_node(right_scroll, NodeKind::Scroll);
+        scene.set_attr(right_scroll, "layout-w", "100%");
+        scene.set_attr(right_scroll, "layout-grow", "1");
+        scene.set_attr(right_scroll, "layout-min-h", "0");
+        scene.create_node(right_tall, NodeKind::Box);
+        scene.set_attr(right_tall, "layout-h", "2200");
+        scene.set_children(right_scroll, &[right_tall]);
+        scene.set_children(right_pane, &[right_scroll]);
+
+        scene.set_children(split, &[left_pane, right_pane]);
+
+        scene.create_node(step_footer, NodeKind::Box);
+        scene.set_attr(step_footer, "layout-dir", "row");
+        scene.set_attr(step_footer, "layout-fill-w", "true");
+        scene.set_attr(step_footer, "layout-h", "36");
+        scene.set_attr(step_footer, "layout-shrink", "0");
+
+        scene.set_children(step_vstack, &[split, step_footer]);
+        scene.set_children(tabs, &[tab_strip, step_vstack]);
+        scene.set_children(workspace, &[tabs]);
+        scene.set_children(outer_flex, &[workspace]);
+
+        scene.create_node(status_strip, NodeKind::Box);
+        scene.set_attr(status_strip, "layout-dir", "row");
+        scene.set_attr(status_strip, "layout-fill-w", "true");
+        scene.set_attr(status_strip, "layout-h", "28");
+        scene.set_attr(status_strip, "layout-shrink", "0");
+
+        scene.set_children(page, &[header, outer_flex, status_strip]);
+        scene.set_children(root, &[page]);
+        scene.set_root(Some(root));
+
+        scene.layout(1120.0, 700.0, 1.0);
+
+        assert_eq!(scene.node(root).unwrap().content_h, 700.0);
+        assert_eq!(scene.node(page).unwrap().abs_rect.height(), 700.0);
+        assert_eq!(scene.node(header).unwrap().abs_rect.width(), 1088.0);
+        let footer_rect = scene.node(step_footer).unwrap().abs_rect;
+        let status_rect = scene.node(status_strip).unwrap().abs_rect;
+        assert!(
+            status_rect.y1 <= 700.0,
+            "status bar clipped: {status_rect:?}"
+        );
+        assert!(
+            footer_rect.y1 <= status_rect.y0,
+            "footer overlapped status bar: footer={footer_rect:?} status={status_rect:?}"
+        );
+        assert!(scene.node(left_scroll).unwrap().abs_rect.height() > 200.0);
+        assert_eq!(scene.node(left_scroll).unwrap().content_h, 1800.0);
+        assert!(scene.node(right_scroll).unwrap().abs_rect.height() > 200.0);
+        assert_eq!(scene.node(right_scroll).unwrap().content_h, 2200.0);
     }
 }

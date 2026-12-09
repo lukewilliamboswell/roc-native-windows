@@ -4,8 +4,9 @@
 //! - Status bar bottom inset layout/present and window shader backdrop
 //!   invalidation.
 //! - Node bitmap attachment for both `prim-image` (`image`/`asset-image`/
-//!   `shader-view`) and `prim-box` shader backdrops (via a synthetic absolute
-//!   `NodeKind::Image` child behind real content).
+//!   `shader-view`) and `prim-box` shader backdrops (attached directly to the
+//!   box so rendering fills the full border-box clipped to `radius`, never
+//!   offset by box padding).
 //! - Client-space drop-target hit-testing & `drop-active` highlight state.
 //! - Focus, Tab/Shift+Tab, blur, and `SCENE_HOSTS` overlay lookup helpers.
 
@@ -28,15 +29,6 @@ use super::{
     default_attr_value, find_theme_carrier_child, has_non_empty, is_semantic_attr, notify_root,
     overlay, resolve_attr_value, system_facts,
 };
-
-/// Synthetic `NodeId` tag bit (bit 59) for `prim-box` shader backdrop
-/// `NodeKind::Image` children, distinct from text runs (bit 63), `choice.rs`
-/// (bit 62), `collections.rs` (bit 61), and `split_pane.rs` (bit 60).
-const SYNTH_SHADER_BG_TAG: u64 = 1 << 59;
-
-const fn shader_bg_synth_id(owner: NodeId) -> NodeId {
-    NodeId(SYNTH_SHADER_BG_TAG | (owner.0 & 0x00FF_FFFF_FFFF_FFFF))
-}
 
 /// Convert top-down premultiplied BGRA8 (`crate::raster::Pixels.bgra`) into
 /// top-down premultiplied RGBA8 for `host_scene::Scene::set_image_premul_rgba`.
@@ -502,10 +494,10 @@ impl SceneHost {
         })
     }
 
-    /// Attach a premultiplied RGBA8 bitmap to either a `prim-image` node
-    /// directly OR a `prim-box` shader card (via an absolute synthetic
-    /// `NodeKind::Image` child inserted behind its real children). Does not
-    /// present immediately so callers can batch multiple uploads into one frame.
+    /// Attach a premultiplied RGBA8 bitmap directly to a `prim-image` node or
+    /// a `prim-box` shader card (painted across the full border-box clipped to
+    /// `radius`, never shifted by box padding). Does not present immediately so
+    /// callers can batch multiple uploads into one frame.
     pub(crate) fn set_node_image_premul_rgba(
         &mut self,
         id: NodeId,
@@ -518,86 +510,31 @@ impl SceneHost {
         };
         match kind {
             NodeKind::Image => self.scene.set_image_premul_rgba(id, width, height, pixels),
-            NodeKind::Box => {
-                let bg_id = self.ensure_box_shader_bg_node(id);
-                self.scene
-                    .set_image_premul_rgba(bg_id, width, height, pixels)
-            }
+            NodeKind::Box => self
+                .scene
+                .set_bg_image_premul_rgba(id, width, height, pixels),
             _ => false,
         }
     }
 
-    /// If `id` is a `prim-box` with an already-created synthetic shader
-    /// backdrop image child, re-attach it as child 0 (after `sync_wire_tree`
-    /// overwrites `id`'s children list) and synchronize its corner radius.
-    pub(crate) fn ensure_box_shader_bg_attached(&mut self, id: NodeId) {
-        let bg_id = shader_bg_synth_id(id);
-        if self.scene.node(bg_id).is_none() {
-            return;
-        }
-        let Some(node) = self.scene.node(id) else {
-            self.scene.remove_node(bg_id);
-            return;
-        };
-        if node.kind != NodeKind::Box {
-            self.scene.remove_node(bg_id);
-            return;
-        }
-        let radius = node.effective_radius();
-        let existing_children = node.children.clone();
-        self.scene.set_attr(bg_id, "radius", &format!("{radius}"));
-        if existing_children.first().copied() != Some(bg_id) {
-            let mut next = Vec::with_capacity(existing_children.len() + 1);
-            next.push(bg_id);
-            next.extend(existing_children.into_iter().filter(|&c| c != bg_id));
-            self.scene.set_children(id, &next);
-        }
-    }
+    /// Retained for callers in `view/sync.rs`: `prim-box` shader backdrops are
+    /// now stored directly on the box node itself, so child-list updates never
+    /// detach them and no synthetic image child is needed.
+    pub(crate) fn ensure_box_shader_bg_attached(&mut self, _id: NodeId) {}
 
-    fn ensure_box_shader_bg_node(&mut self, owner: NodeId) -> NodeId {
-        let bg_id = shader_bg_synth_id(owner);
-        if self.scene.node(bg_id).is_none() {
-            self.scene.create_node(bg_id, NodeKind::Image);
-            self.scene.set_attr(bg_id, "layout-pos", "absolute");
-            self.scene.set_attr(bg_id, "layout-inset", "0");
-            self.scene.set_attr(bg_id, "layout-w", "100%");
-            self.scene.set_attr(bg_id, "layout-h", "100%");
-            self.scene.set_attr(bg_id, "image-fit", "fill");
-            self.scene.set_attr(bg_id, "pick", "none");
-        }
-        self.ensure_box_shader_bg_attached(owner);
-        bg_id
-    }
-
-    /// Remove any retained bitmap attached to `id` (or its synthetic shader
-    /// backdrop child if `id` is a `prim-box`).
+    /// Remove any retained bitmap attached to `id` (`prim-image` or `prim-box`).
     pub(crate) fn clear_node_image(&mut self, id: NodeId) {
-        let bg_id = shader_bg_synth_id(id);
-        if let Some(node) = self.scene.node(id) {
-            if node.kind == NodeKind::Image {
-                self.scene.clear_image(id);
-            } else if node.children.contains(&bg_id) {
-                let remaining: Vec<NodeId> = node
-                    .children
-                    .iter()
-                    .copied()
-                    .filter(|&c| c != bg_id)
-                    .collect();
-                self.scene.set_children(id, &remaining);
-            }
-        }
-        if self.scene.node(bg_id).is_some() {
-            self.scene.remove_node(bg_id);
-        }
+        self.scene.clear_image(id);
+        self.scene.clear_bg_image(id);
     }
 
-    /// Return the natural bitmap dimensions `(w, h)` for a `prim-image` node
-    /// or a `prim-box` shader backdrop's synthetic image child.
+    /// Return the natural bitmap dimensions `(w, h)` for a `prim-image` or
+    /// `prim-box` shader backdrop node.
     #[cfg(test)]
     pub(crate) fn node_image_natural_size(&self, id: NodeId) -> Option<(u32, u32)> {
         self.scene
             .image_natural_size(id)
-            .or_else(|| self.scene.image_natural_size(shader_bg_synth_id(id)))
+            .or_else(|| self.scene.bg_image_natural_size(id))
     }
 
     /// Hit-test `client_pt` (physical pixels in client coordinates) against

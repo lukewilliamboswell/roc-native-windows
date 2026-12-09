@@ -359,7 +359,7 @@ FluentLayout := [].{
 	## Give a child a weighted share of leftover space with zero-hole static layout attributes.
 	hosted_flex : U32, Elem(ctx) -> Elem(ctx)
 	hosted_flex = |weight, child| Primitive.static_box(
-		{ layout: Primitive.Layout.{ dir: Column, align: Stretch, grow: weight.max(1).to_f32() } },
+		{ layout: Primitive.Layout.{ dir: Column, align: Stretch, fill_w: Bool.True, grow: weight.max(1).to_f32(), min_w: Px(0.0), min_h: Px(0.0) } },
 		[child],
 	)
 
@@ -520,7 +520,7 @@ FluentLayout := [].{
 	hosted_image : HostedImageProps(ctx) -> Elem(ctx)
 	hosted_image = |props| {
 		fit = image_fit_prim(props.fit)
-		layout = Primitive.Layout.{ w: Px(props.width.to_f32()), h: Px(props.height.to_f32()) }
+		layout = Primitive.Layout.{ w: Px(props.width.to_f32()), h: Px(props.height.to_f32()), shrink: 0.0 }
 		a11y = graphic_static_a11y(props.description)
 		extra_attrs = [
 			Engine.attr("spec-kind", "image"),
@@ -538,7 +538,7 @@ FluentLayout := [].{
 	hosted_asset_image : Signal(ctx, Str), HostedAssetImageProps(ctx) -> Elem(ctx)
 	hosted_asset_image = |path, props| Primitive.static_image({
 		fit: image_fit_prim(props.fit),
-		layout: Primitive.Layout.{ w: Px(props.width.to_f32()), h: Px(props.height.to_f32()) },
+		layout: Primitive.Layout.{ w: Px(props.width.to_f32()), h: Px(props.height.to_f32()), shrink: 0.0 },
 		a11y: graphic_static_a11y(props.description),
 		extra_attrs: [
 			Engine.attr("spec-kind", "asset-image"),
@@ -590,8 +590,8 @@ FluentLayout := [].{
 	hosted_file_drop_target : FileDropTargetProps(ctx), Elem(ctx) -> Elem(ctx)
 	hosted_file_drop_target = |props, content| {
 		layout = match props.style {
-			DropZone => Primitive.Layout.{ dir: Column, gap: 6.0, pad: Primitive.edges_all(12.0), align: Stretch, w: Pct(100.0) }
-			Borderless => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0) }
+			DropZone => Primitive.Layout.{ dir: Column, gap: 6.0, pad: Primitive.edges_all(12.0), align: Stretch, w: Pct(100.0), min_w: Px(0.0), min_h: Px(0.0) }
+			Borderless => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), min_w: Px(0.0), min_h: Px(0.0) }
 		}
 		paint = match props.style {
 			DropZone => Primitive.Paint.{
@@ -729,6 +729,7 @@ FluentLayout := [].{
 		gap: props.spacing.to_f32(),
 		pad: FluentLayout.padding_dips(props.padding),
 		align: props.align,
+		fill_w: Bool.True,
 		justify: match props.justify {
 			Start => Start
 			Center => Center
@@ -746,6 +747,7 @@ FluentLayout := [].{
 		row_gap: props.spacing_y.to_f32(),
 		pad: FluentLayout.padding_dips(props.padding),
 		align: Start,
+		fill_w: Bool.True,
 		wrap: Bool.True,
 	}
 
@@ -760,6 +762,7 @@ FluentLayout := [].{
 		row_gap: props.row_gap.to_f32(),
 		pad: FluentLayout.padding_dips(props.padding),
 		align: Stretch,
+		fill_w: Bool.True,
 	}
 
 	## Map panel sizing and padding onto a `prim-box` column layout.
@@ -775,13 +778,13 @@ FluentLayout := [].{
 		}
 		with_width = match props.width {
 			Natural => base
-			Fixed(dip) => { ..base, w: Px(dip.to_f32()) }
+			Fixed(dip) => { ..base, w: Px(dip.to_f32()), shrink: 0.0 }
 			Fill => { ..base, w: Pct(100.0) }
 		}
 		match props.height {
 			Natural => with_width
 			Fixed(dip) => { ..with_width, h: Px(dip.to_f32()) }
-			Fill => { ..with_width, grow: 1.0 }
+			Fill => { ..with_width, grow: 1.0, min_h: Px(props.min_height.to_f32()) }
 		}
 	}
 
@@ -1399,6 +1402,7 @@ split_container_layout = |orientation, height| {
 	base = Primitive.Layout.{
 		dir: if (orientation == Horizontal) Row else Column,
 		align: Stretch,
+		fill_w: Bool.True,
 		min_w: Px(0.0),
 		min_h: Px(0.0),
 	}
@@ -2105,7 +2109,7 @@ expect {
 	twelve == Axes({ x: 12, y: 12 })
 		and twelve != Uniform(8)
 		and FluentLayout.padding_edges(Edges({ top: 1, right: 2, bottom: 3, left: 4 })) == { top: 1, right: 2, bottom: 3, left: 4 }
-		and stack == Primitive.Layout.{ dir: Row, gap: 4.0, pad: Primitive.edges_xy(8.0, 2.0), align: Center, justify: Between }
+		and stack == Primitive.Layout.{ dir: Row, gap: 4.0, pad: Primitive.edges_xy(8.0, 2.0), align: Center, fill_w: Bool.True, justify: Between }
 		and (panel.w, panel.h, panel.min_w, panel.max_w, panel.pad) == (Pct(100.0), Px(120.0), Px(200.0), Auto, Primitive.edges_all(16.0))
 		and (natural.w, natural.h, natural.grow, natural.pad) == (Auto, Auto, 0.0, Primitive.edges_all(12.0))
 		and (scroll.grow, scroll.w, scroll.min_h, scroll.max_h) == (1.0, Pct(100.0), Px(0.0), Auto)
@@ -2241,11 +2245,11 @@ expect {
 			),
 		),
 	)
-	grid_fixed == Primitive.Layout.{ grid_columns: FixedColumns(3), col_gap: 16.0, row_gap: 8.0, pad: Primitive.edges_xy(12.0, 6.0), align: Stretch }
+	grid_fixed == Primitive.Layout.{ grid_columns: FixedColumns(3), col_gap: 16.0, row_gap: 8.0, pad: Primitive.edges_xy(12.0, 6.0), align: Stretch, fill_w: Bool.True }
 		and grid_clamped.grid_columns == FixedColumns(1)
-		and grid_auto == Primitive.Layout.{ grid_columns: AutoFill(140.0), col_gap: 10.0, row_gap: 14.0, align: Stretch }
+		and grid_auto == Primitive.Layout.{ grid_columns: AutoFill(140.0), col_gap: 10.0, row_gap: 14.0, align: Stretch, fill_w: Bool.True }
 		and grid_auto_clamped.grid_columns == AutoFill(1.0)
-		and wrap == Primitive.Layout.{ dir: Row, col_gap: 14.0, row_gap: 6.0, pad: Primitive.edges_all(4.0), align: Start, wrap: Bool.True }
+		and wrap == Primitive.Layout.{ dir: Row, col_gap: 14.0, row_gap: 6.0, pad: Primitive.edges_all(4.0), align: Start, fill_w: Bool.True, wrap: Bool.True }
 		and wrap.gap == 0.0
 		and proportional.tabular == Bool.False
 		and tabular.tabular == Bool.True
@@ -2354,7 +2358,12 @@ expect {
 	expected_flex = mount_bytes(
 		|| Engine.element(
 			"prim-box",
-			[Engine.attr("layout-grow", "3")],
+			[
+				Engine.attr("layout-fill-w", "true"),
+				Engine.attr("layout-grow", "3"),
+				Engine.attr("layout-min-w", "0"),
+				Engine.attr("layout-min-h", "0"),
+			],
 			[Engine.element("prim-box", [Engine.attr("layout-grow", "1")], [])],
 		),
 	)

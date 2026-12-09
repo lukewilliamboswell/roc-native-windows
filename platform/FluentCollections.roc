@@ -383,9 +383,13 @@ FluentCollections := [].{
 			},
 		)
 		role = if (props.columns.len() > 1) Table else ListBox
+		layout = match props.height {
+			Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) }
+			AutoRows | Fixed(_) => Primitive.Layout.{ dir: Column, w: Pct(100.0), min_w: Px(0.0) }
+		}
 		Primitive.static_box(
 			{
-				layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				layout,
 				a11y: Primitive.A11y.{ role: Role(role) },
 				extra_attrs: hosted_collection_a11y_attrs(props.label, props.enabled)
 					.concat(list_view_root_attrs(props))
@@ -415,10 +419,14 @@ FluentCollections := [].{
 	## directly under the root while `TreeViewWidget` derives its live palette
 	## directly from the window's `SceneTokens` table (zero `roc-system-facts`).
 	hosted_tree_view : TreeViewProps(ctx), Elem(ctx) -> Elem(ctx)
-	hosted_tree_view = |props, nodes|
+	hosted_tree_view = |props, nodes| {
+		layout = match props.height {
+			Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) }
+			AutoRows | Fixed(_) => Primitive.Layout.{ dir: Column, w: Pct(100.0), min_w: Px(0.0) }
+		}
 		Primitive.static_box(
 			{
-				layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				layout,
 				a11y: Primitive.A11y.{ role: Role(Tree) },
 				extra_attrs: hosted_collection_a11y_attrs(props.label, props.enabled)
 					.concat(tree_view_root_attrs(props))
@@ -426,6 +434,7 @@ FluentCollections := [].{
 			},
 			[nodes],
 		)
+	}
 
 	# --- Pure helpers (exported for unit testing) ---
 
