@@ -5,6 +5,7 @@ ReadingStyle := {
 	appearance : Win.Ui.AppearanceProps ?? {
 		accent: CustomAccent({ red: 122, green: 31, blue: 43 }),
 		caption: AccentCaption,
+		corners: Rounded,
 		palette: CustomPalette({
 			light: {
 				window: { red: 251, green: 246, blue: 236 },
@@ -18,15 +19,16 @@ ReadingStyle := {
 			},
 		}),
 	},
-	page : Win.Ui.StackProps ?? { spacing: 12, padding: 16 },
-	heading : Win.Ui.StackProps ?? { spacing: 12 },
-	entry : Win.Ui.StackProps ?? { spacing: 12, stack_below: 300 },
+	page : Win.Ui.StackProps ?? { spacing: 12, padding: 16, align: Stretch },
+	heading : Win.Ui.StackProps ?? { spacing: 12, align: Center },
+	entry : Win.Ui.StackProps ?? { spacing: 12, stack_below: 300, align: End },
 	page_title : Win.Ui.TextProps ?? {
-		style: Display,
+		style: Title,
 		tone: AccentText,
 		font: PackagedFont({ asset: Win.asset("title-font"), family: "Crimson Text", face: Bold }),
 	},
-	entry_panel : Win.Ui.PanelProps ?? { surface: AccentTint, border: Outline, width: Fill, padding: 12 },
-	browse_panel : Win.Ui.PanelProps ?? { surface: Inset, border: Outline, width: Fill, padding: 12 },
-	browse : Win.Ui.StackProps ?? { spacing: 8 },
+	entry_panel : Win.Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 14, radius: 8 },
+	browse_panel : Win.Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 14, radius: 8 },
+	list_panel : Win.Ui.PanelProps ?? { surface: Elevated, border: Subtle, width: Fill, padding: 12, radius: 8 },
+	browse : Win.Ui.StackProps ?? { spacing: 10, align: Stretch },
 }

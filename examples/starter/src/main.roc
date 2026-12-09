@@ -46,6 +46,48 @@ view = || {
 			Selected(key) => state.items.find_first(|item| item.title == key).map_err(|_| NoTitle)
 		},
 	)
+	badge_label = items.map(
+		|list| {
+			unread = ReadingList.remaining(list)
+			if list.is_empty() {
+				"0 titles"
+			} else if unread == 0 {
+				"All ${list.len().to_str()} read"
+			} else {
+				"${unread.to_str()} unread"
+			}
+		},
+	)
+	badge_tone = items.map(
+		|list|
+			if list.is_empty() {
+				Secondary
+			} else if ReadingList.remaining(list) == 0 {
+				Positive
+			} else {
+				Accent
+			},
+	)
+	toggle_label = active.map(
+		|result| match result {
+			Ok(item) if item.read => "Mark unread"
+			_ => "Mark read"
+		},
+	)
+	toggle_tooltip = active.map(
+		|result| match result {
+			Ok(item) if item.read => "Mark the selected title as unread"
+			_ => "Mark the selected title as read"
+		},
+	)
+	toggle_selected = |result, _| match result {
+		Ok(item) => [change(Toggle(item.title))]
+		Err(_) => []
+	}
+	remove_selected = |result, _| match result {
+		Ok(item) => [change(Remove(item.title)), cells.selected.set(NoSelection)]
+		Err(_) => []
+	}
 	content = Win.Ui.vstack(
 		design.page,
 		[
@@ -54,6 +96,8 @@ view = || {
 				[
 					Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Decorative, width: 40, height: 40 }),
 					Win.Ui.text_with("Reading list", design.page_title),
+					Win.Ui.spacer(),
+					Win.Ui.badge(badge_label, { tone: badge_tone }),
 				],
 			),
 			Win.Ui.panel(
@@ -61,8 +105,29 @@ view = || {
 				Win.Ui.hstack(
 					design.entry,
 					[
-						Win.Ui.text_field(draft, { label: "Title", placeholder: "Add something to read", on_input: Engine.handle(|text| [cells.draft.set(text)]) }),
-						Win.Ui.button("Add", { enabled: draft.map(|text| !text.trim().is_empty()), on_press: Engine.handle_by(draft, |title, _| [change(Add(title)), cells.selected.set(Selected(title.trim())), cells.draft.set("")]) }),
+						Win.Ui.flex(
+							1,
+							Win.Ui.text_field(
+								draft,
+								{
+									label: "Title",
+									placeholder: "Add something to read",
+									tooltip: "Enter a book or article title",
+									on_input: Engine.handle(|text| [cells.draft.set(text)]),
+								},
+							),
+						),
+						Win.Ui.button(
+							"Add",
+							{
+								emphasis: Accent,
+								enter_action: WindowDefault,
+								icon: Engine.const(IconGlyph(Add)),
+								tooltip: "Add this title to your reading list",
+								enabled: draft.map(|text| !text.trim().is_empty()),
+								on_press: Engine.handle_by(draft, |title, _| [change(Add(title)), cells.selected.set(Selected(title.trim())), cells.draft.set("")]),
+							},
+						),
 					],
 				),
 			),
@@ -87,42 +152,24 @@ view = || {
 							{ label: "Reading list actions" },
 							[
 								Win.Ui.toolbar_button(
-									active.map(
-										|result| match result {
-											Ok(item) if item.read => "Mark unread"
-											_ => "Mark read"
-										},
-									),
+									toggle_label,
 									{
 										key: "mark",
-										icon: active.map(
-											|result| match result {
-												Ok(item) if !item.read => IconAsset(Win.asset("app-icon"))
-												_ => NoIcon
-											},
-										),
+										icon: Engine.const(IconGlyph(Check)),
+										tooltip: toggle_tooltip,
 										enabled: active.map(Try.is_ok),
-										on_press: Engine.handle_by(
-											active,
-											|result, _| match result {
-												Ok(item) => [change(Toggle(item.title))]
-												Err(_) => []
-											},
-										),
+										on_press: Engine.handle_by(active, toggle_selected),
 									},
 								),
+								Win.Ui.toolbar_separator(),
 								Win.Ui.toolbar_button(
 									"Remove",
 									{
 										key: "remove",
+										icon: Engine.const(IconGlyph(Delete)),
+										tooltip: "Remove the selected title from the reading list",
 										enabled: active.map(Try.is_ok),
-										on_press: Engine.handle_by(
-											active,
-											|result, _| match result {
-												Ok(item) => [change(Remove(item.title)), cells.selected.set(NoSelection)]
-												Err(_) => []
-											},
-										),
+										on_press: Engine.handle_by(active, remove_selected),
 									},
 								),
 							],
@@ -130,34 +177,64 @@ view = || {
 					],
 				),
 			),
-			Win.Ui.list_view(
-				{
-					label: "Titles",
-					visible_rows: 6,
-					columns: [{ key: "title", heading: "Title" }, { key: "status", heading: "Status" }],
-					selected,
-					on_select: Engine.handle(|selection| [cells.selected.set(selection)]),
-					on_activate: Handle(Engine.handle(|key| [change(Toggle(key))])),
-					on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
-					sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
-				},
-				[
-					Engine.each(
-						rows,
-						|item| item.title,
-						|row| {
-							item = row.item()
-							title = item.map(|entry| entry.title)
-							Win.Ui.list_row(
-								{ key: title },
-								[
-									Win.Ui.list_cell(title, { column: "title" }),
-									Win.Ui.list_cell(item.map(|entry| if (entry.read) "Read" else "Unread"), { column: "status" }),
-								],
-							)
+			Win.Ui.panel(
+				design.list_panel,
+				Win.Ui.context_menu(
+					[
+						MenuAction({
+							key: "toggle-read",
+							label: toggle_label,
+							enabled: active.map(Try.is_ok),
+							on_select: Engine.handle_by(active, toggle_selected),
+						}),
+						MenuSeparator,
+						MenuAction({
+							key: "remove-title",
+							label: "Remove",
+							enabled: active.map(Try.is_ok),
+							on_select: Engine.handle_by(active, remove_selected),
+						}),
+					],
+					Win.Ui.list_view(
+						{
+							label: "Titles",
+							visible_rows: 6,
+							columns: [
+								{ key: "title", heading: "Title", width: Fill },
+								{ key: "status", heading: "Status", width: Fixed(108) },
+							],
+							selected,
+							on_select: Engine.handle(|selection| [cells.selected.set(selection)]),
+							on_activate: Handle(Engine.handle(|key| [change(Toggle(key))])),
+							on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
+							sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
 						},
+						[
+							Engine.each(
+								rows,
+								|item| item.title,
+								|row| {
+									item = row.item()
+									title = item.map(|entry| entry.title)
+									Win.Ui.list_row(
+										{ key: title },
+										[
+											Win.Ui.list_cell(title, { column: "title" }),
+											Win.Ui.list_cell(
+												item.map(|entry| if (entry.read) "Read" else "Unread"),
+												{
+													column: "status",
+													tone: item.map(|entry| if (entry.read) Positive else Warning),
+													presentation: Engine.const(Pill),
+												},
+											),
+										],
+									)
+								},
+							),
+						],
 					),
-				],
+				),
 			),
 		],
 	)
