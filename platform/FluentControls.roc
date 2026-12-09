@@ -2973,7 +2973,7 @@ FluentControls := [].{
 				clamped = rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
 				Ok(apply_thumb_value(base, thumb, clamped, domain))
 			}
-			Click | Expand | Collapse => Err(Ignored)
+			Click | Expand | Collapse | MarkClick(_) | MarkFocus(_) => Err(Ignored)
 		}
 	}
 
@@ -3159,7 +3159,7 @@ FluentControls := [].{
 				rounded = val.round_to_i64_try() ?? base
 				Ok(rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
 			}
-			Click | Expand | Collapse => Err(Ignored)
+			Click | Expand | Collapse | MarkClick(_) | MarkFocus(_) => Err(Ignored)
 		}
 	}
 

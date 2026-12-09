@@ -765,7 +765,7 @@ FluentLayout := [].{
 			Increment => { ..value, offset: value.offset + step }
 			Decrement => { ..value, offset: value.offset - step }
 			SetValue(dip) => { ..value, ratio: 0.0, offset: dip }
-			Click | Expand | Collapse => return Err(Ignored)
+			Click | Expand | Collapse | MarkClick(_) | MarkFocus(_) => return Err(Ignored)
 		}
 		Ok(FluentLayout.clamp_split_value(target, min_first, min_second))
 	}

@@ -1,5 +1,6 @@
 import engine.EngineHost
 import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
+import FileInternal
 import Geometry
 import ServiceWire
 import SystemFacts
@@ -108,9 +109,27 @@ Primitive := [].{
 		cursor : Cursor ?? Default,
 		transitions : List(Transition) ?? [],
 		transform : Transform2D ?? Transform2D.{ tx: 0.0, ty: 0.0, rotate_deg: 0.0, sx: 1.0, sy: 1.0, origin_x_pct: 50.0, origin_y_pct: 50.0 },
+
+		## A gradient replaces `fill` while it is set (`fill` attribute).
+		gradient : [NoGradient, Gradient(Gradient)] ?? NoGradient,
 	}.{
 		is_eq : _
 	}
+
+	## One colour stop of a [Gradient]; `offset` runs from `0` to `1`.
+	GradientStop : { color : Rgba, offset : F32 }
+
+	## A gradient fill. Positions are fractions of the painted bounds (a
+	## box's border box, or each mark's bounds on a layer): `0,0` is the
+	## top-left corner and `1,1` the bottom-right. `Linear` runs through the
+	## bounds' centre at `angle_deg` (`0` left to right, `90` top to bottom)
+	## and spans the bounds along that line. `Radial` centres at (`cx`, `cy`)
+	## with radius `r` as a fraction of the larger side. Stops paint in list
+	## order.
+	Gradient : [
+		Linear({ angle_deg : F32, stops : List(GradientStop) }),
+		Radial({ cx : F32, cy : F32, r : F32, stops : List(GradientStop) }),
+	]
 
 	## Horizontal text alignment (`text-align`).
 	TextAlign : [Start, Center, End]
@@ -303,8 +322,19 @@ Primitive := [].{
 		is_eq : _
 	}
 
-	## Decoded `a11y-action` payload (`click` | `increment` | `decrement` | `expand` | `collapse` | `set-value:<f64>`).
-	A11yActionEvent : [Click, Increment, Decrement, SetValue(F64), Expand, Collapse]
+	## Decoded `a11y-action` payload (`click` | `increment` | `decrement` |
+	## `expand` | `collapse` | `set-value:<f64>`, or on a canvas
+	## `mark:<layer>:<mark_id>:click` | `mark:<layer>:<mark_id>:focus`).
+	A11yActionEvent : [
+		Click,
+		Increment,
+		Decrement,
+		SetValue(F64),
+		Expand,
+		Collapse,
+		MarkClick({ layer : Str, mark_id : U32 }),
+		MarkFocus({ layer : Str, mark_id : U32 }),
+	]
 
 	## Decoded `scroll` payload (`x,y,view_w,view_h,content_w,content_h`).
 	ScrollEvent := {
@@ -331,7 +361,7 @@ Primitive := [].{
 	KeyDecodeError : [InvalidFormat(Str), EmptyKey, UnknownModifier(Str)]
 
 	## Decoding error for `a11y-action` payloads.
-	A11yActionDecodeError : [UnknownAction(Str), InvalidSetValue(FloatError)]
+	A11yActionDecodeError : [UnknownAction(Str), InvalidSetValue(FloatError), InvalidMarkId(Str)]
 
 	## Numeric field within a [ScrollEvent] wire payload.
 	ScrollField : [X, Y, ViewW, ViewH, ContentW, ContentH]
@@ -540,6 +570,63 @@ Primitive := [].{
 		rest = Viewport.{ tx: 0.0, ty: 0.0, scale: 1.0 }
 	}
 
+	## Where pointer-drag pan may take the view (`bounds:*`).
+	PanBounds : [Unbounded, ClampToWorld]
+
+	## What the mouse wheel does over a canvas (`wheel:*`).
+	WheelMode : [WheelScrollsPage, WheelZooms, CtrlWheelZooms]
+
+	## Gestures that move the live viewport (`canvas-interaction`). With
+	## neither `pan` nor `zoom` the canvas ignores gestures. `zoom` bounds
+	## `scale` (`0 < min <= max`); `inertia` lets pans coast after release.
+	Interaction := {
+		pan : [NoPan, Pan(PanBounds)] ?? NoPan,
+		zoom : [NoZoom, Zoom({ min : F32, max : F32 })] ?? NoZoom,
+		wheel : WheelMode ?? CtrlWheelZooms,
+		inertia : Bool ?? Bool.False,
+	}.{
+		is_eq : _
+	}
+
+	## How a committed `canvas-viewport` change reaches the screen: at once,
+	## or animated by the host (`viewport:<ms>:<ease>` transition; scale
+	## eases in log space and reduced motion snaps).
+	ViewportMotion : [Instant, Animate({ duration_ms : U32, ease : Ease })]
+
+	## Whether the host may cache world layers as pixels (`canvas-cache`).
+	CanvasCache : [AutoCache, NoCache]
+
+	## Colours of the ring drawn around a focused mark (`canvas-focus-ring`
+	## `outer;inner`); `HostFocusRing` keeps the host's own.
+	FocusRingColors : [HostFocusRing, FocusRing({ outer : Rgba, inner : Rgba })]
+
+	## Stage of a viewport gesture.
+	ViewportPhase : [Begin, Update, End, Cancel]
+
+	## Input that moved the viewport.
+	ViewportSource : [Pointer, Wheel, Touchpad, Touch, Keyboard, App]
+
+	## Decoded `viewport-change` payload
+	## (`phase,tx,ty,scale,source,momentum`): the host's live preview. The
+	## app commits it by setting `canvas-viewport`.
+	ViewportChange := {
+		phase : ViewportPhase,
+		viewport : Viewport,
+		source : ViewportSource,
+		momentum : Bool,
+	}.{
+		is_eq : _
+	}
+
+	## Decoding error for `viewport-change` payloads.
+	ViewportDecodeError : [
+		WrongFieldCount(U64),
+		InvalidPhase(Str),
+		InvalidNumber(FloatError),
+		InvalidSource(Str),
+		InvalidMomentum(Str),
+	]
+
 	## Pointer device behind a mark event.
 	PointerKind : [Mouse, Pen, Touch]
 
@@ -596,12 +683,15 @@ Primitive := [].{
 	## because the host reads a lone value without a separator as a constant.
 	Channel(ctx, a) : [Same(Signal(ctx, a)), PerMark(Signal(ctx, List(a)))]
 
-	## Geometry for a `Shapes` layer, always sent through buffer slot 0.
-	GeometrySource : [NoGeometry, InlineGeometry(Geometry), AssetGeometry(Str)]
+	## Geometry for a `Shapes` layer or the symbol of a `Symbols` layer,
+	## always sent through buffer slot 0. `AssetGeometry` names a packaged
+	## file; `FileGeometry` reads RGEO v1 bytes from a file the user gave.
+	GeometrySource : [NoGeometry, InlineGeometry(Geometry), AssetGeometry(Str), FileGeometry(Engine.File)]
 
 	## Contents of one `prim-layer` buffer slot (service kind `121`).
-	## `PackagedAsset` names a file under `<exe_dir>/assets/`.
-	BufferData : [ClearSlot, InlineBytes(List(U8)), PackagedAsset(Str)]
+	## `PackagedAsset` names a file under `<exe_dir>/assets/`; `FileBytes`
+	## reads a file (or slice) the user gave.
+	BufferData : [ClearSlot, InlineBytes(List(U8)), PackagedAsset(Str), FileBytes(Engine.File)]
 
 	## Which side of the wire carries a per-mark column.
 	Transport : [ViaAttr, ViaSlot]
@@ -612,12 +702,54 @@ Primitive := [].{
 
 	## The marks a layer draws and their geometric columns. `Rects` draws one
 	## rectangle per `x` entry; `Lines` draws one polyline per `runs` entry
-	## (cumulative end vertex offsets into `x` and `y`).
+	## (cumulative end vertex offsets into `x` and `y`); `Symbols` stamps one
+	## symbol per `x` entry; `Labels` places one text per `x` entry.
 	LayerKind(ctx) : [
 		Shapes(Signal(ctx, GeometrySource)),
 		Rects({ x : Signal(ctx, List(F32)), y : Channel(ctx, F32), w : Channel(ctx, F32), h : Channel(ctx, F32) }),
 		Lines({ x : Signal(ctx, List(F32)), y : Signal(ctx, List(F32)), runs : Signal(ctx, List(U32)) }),
+		Symbols(SymbolMarks(ctx)),
+		Labels(LabelMarks(ctx)),
 	]
+
+	## Units of a symbol's `size` (`layer-size-space`): DIPs on screen, or
+	## world units that grow with zoom.
+	SizeSpace : [Screen, World]
+
+	## A `Symbols` layer: the single-feature `symbol` geometry, centred on
+	## each (`x`, `y`), scaled so its unit box spans `size` and rotated by
+	## `rotation` radians.
+	SymbolMarks(ctx) := {
+		symbol : Signal(ctx, GeometrySource),
+		x : Signal(ctx, List(F32)),
+		y : Signal(ctx, List(F32)),
+		size : Channel(ctx, F32),
+		rotation : Channel(ctx, F32) ?? Same(Engine.const(0.0)),
+		size_space : SizeSpace ?? Screen,
+	}
+
+	## Which point of a label's box sits on its anchor point
+	## (`layer-label-anchor`); `Bottom` puts the text above the point.
+	LabelAnchor : [Center, Top, Bottom, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight]
+
+	## Collision priority of labels (`layer-priority`): where labels
+	## overlap, the higher value is drawn and the others are hidden; equal
+	## values keep the earlier mark.
+	LabelPriority(ctx) : [NaturalPriority, Priority(Signal(ctx, List(F32)))]
+
+	## A `Labels` layer: one `text` per (`x`, `y`) world point, laid out in
+	## DIPs, moved by (`offset_x`, `offset_y`) DIPs and coloured by the
+	## layer's `fill`. Its text doubles as the marks' accessible labels.
+	LabelMarks(ctx) := {
+		x : Signal(ctx, List(F32)),
+		y : Signal(ctx, List(F32)),
+		text : Signal(ctx, List(Str)),
+		font_size : Channel(ctx, F32) ?? Same(Engine.const(12.0)),
+		priority : LabelPriority(ctx) ?? NaturalPriority,
+		anchor : LabelAnchor ?? Center,
+		offset_x : F32 ?? 0.0,
+		offset_y : F32 ?? 0.0,
+	}
 
 	## Host-side hover preview colours (`layer-hover-fill`, `layer-hover-stroke`).
 	HoverStyle := {
@@ -650,6 +782,9 @@ Primitive := [].{
 		key : Str,
 		kind : LayerKind(ctx),
 		fill : Channel(ctx, MarkColor) ?? Same(Engine.const(NoColor)),
+
+		## A gradient replaces `fill` for every mark while it is set.
+		fill_gradient : Signal(ctx, [NoGradient, Gradient(Gradient)]) ?? Engine.const(NoGradient),
 		stroke : Channel(ctx, MarkColor) ?? Same(Engine.const(NoColor)),
 		opacity : Channel(ctx, F32) ?? Same(Engine.const(1.0)),
 		stroke_width : F32 ?? 1.0,
@@ -660,7 +795,7 @@ Primitive := [].{
 		dash_offset : F32 ?? 0.0,
 		fill_rule : FillRule ?? NonZero,
 
-		## Corner radius of `Rects` marks, in world units.
+		## Corner radius of `Rects` marks, in DIPs.
 		rect_radius : F32 ?? 0.0,
 		hover : Signal(ctx, HoverStyle) ?? Engine.const(HoverStyle.{}),
 		pick : PickMode ?? NotPickable,
@@ -669,6 +804,10 @@ Primitive := [].{
 		ids : MarkIds(ctx) ?? DefaultIds,
 		a11y : LayerA11y(ctx) ?? Unlabelled,
 		space : LayerSpace ?? WorldSpace,
+
+		## Keep the layer's colours under High Contrast, where colour
+		## encodes data (`layer-hc-preserve-color`).
+		preserve_color_in_high_contrast : Bool ?? Bool.False,
 		on_buffer_error : [NoHandler, Handle(HandlerOf(ctx, Try(BufferErrorEvent, BufferErrorDecodeError)))] ?? NoHandler,
 	}
 
@@ -677,15 +816,30 @@ Primitive := [].{
 		world : Signal(ctx, Geometry.WorldRect),
 		fit : CanvasFit ?? Contain,
 		y_axis : CanvasYAxis ?? YDown,
+
+		## The committed viewport. Gestures preview a viewport on the host and
+		## report it through `on_viewport`; the app commits by setting this.
 		viewport : Signal(ctx, Viewport) ?? Engine.const(Viewport.rest),
+		viewport_motion : ViewportMotion ?? Instant,
+		interaction : Interaction ?? Interaction.{},
+		cache : CanvasCache ?? AutoCache,
+
+		## Most marks of a labelled layer exposed to assistive technology at
+		## once (`canvas-a11y-threshold`, at most 2000).
+		a11y_threshold : U32 ?? 500,
+		focus_ring : Signal(ctx, FocusRingColors) ?? Engine.const(HostFocusRing),
 		layout : Signal(ctx, Layout) ?? Engine.const({}),
 		paint : Signal(ctx, Paint) ?? Engine.const({}),
 		a11y : Signal(ctx, A11y) ?? Engine.const({}),
 		input : Input(ctx) ?? {},
 
-		## Receives `mark-enter`, `mark-leave`, `mark-press`, `mark-click`
-		## and `mark-context`.
+		## Receives `mark-enter`, `mark-leave`, `mark-press`, `mark-click`,
+		## `mark-context` and `mark-focus`.
 		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
+
+		## Receives `viewport-change`.
+		on_viewport : [NoHandler, Handle(HandlerOf(ctx, Try(ViewportChange, ViewportDecodeError)))] ?? NoHandler,
+		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
 	## Emit a `prim-canvas` world-space drawing surface whose children are
@@ -694,6 +848,11 @@ Primitive := [].{
 	canvas = |props, layers| {
 		fit_attr = if (props.fit == Contain) [] else [Engine.attr("canvas-fit", Primitive.encode_canvas_fit(props.fit))]
 		y_attr = if (props.y_axis == YUp) [Engine.attr("canvas-y", "up")] else []
+		interaction_word = Primitive.encode_interaction(props.interaction)
+		policy_attrs =
+			attr_when(interaction_word != "none", "canvas-interaction", interaction_word)
+				.concat(attr_when(props.cache == NoCache, "canvas-cache", "off"))
+				.concat(attr_when(props.a11y_threshold != 500, "canvas-a11y-threshold", props.a11y_threshold.min(2000).to_str()))
 		mark_listeners = match props.on_mark {
 			NoHandler => []
 			Handle(handler) => [
@@ -702,38 +861,97 @@ Primitive := [].{
 				Engine.on("mark-press", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Press, p))),
 				Engine.on("mark-click", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Click, p))),
 				Engine.on("mark-context", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Context, p))),
+				Engine.on("mark-focus", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Focus, p))),
 			]
+		}
+		viewport_listener = match props.on_viewport {
+			NoHandler => []
+			Handle(handler) => [Engine.on("viewport-change", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_viewport_change(p)))]
+		}
+		paint = match props.viewport_motion {
+			Instant => props.paint
+			Animate({ duration_ms, ease }) => props.paint.map(|p| { ..p, transitions: p.transitions.append(Transition.{ prop: "viewport", duration_ms, ease }) })
 		}
 		attrs =
 			[
 				Engine.attr_presence("canvas-world", props.world.map(|w| if (w == default_world) Absent else Present(Primitive.encode_world_rect(w)))),
 				Engine.attr_presence("canvas-viewport", props.viewport.map(|v| if (v == Viewport.rest) Absent else Present(Primitive.encode_viewport(v)))),
+				Engine.attr_presence("canvas-focus-ring", props.focus_ring.map(Primitive.encode_focus_ring)),
 			]
 				.concat(fit_attr)
 				.concat(y_attr)
+				.concat(policy_attrs)
 				.concat(layout_attrs(props.layout))
-				.concat(paint_attrs(props.paint))
+				.concat(paint_attrs(paint))
 				.concat(a11y_attrs(props.a11y))
 				.concat(input_attrs(props.input))
 				.concat(mark_listeners)
+				.concat(viewport_listener)
+				.concat(props.extra_attrs)
 		Engine.element("prim-canvas", attrs, layers)
 	}
 
-	## Emit a `prim-layer` drawing N marks of one kind from columnar data.
-	## Large columns and geometry travel as binary buffer slots bound through
-	## `with_buffer_binding`.
-	layer : LayerProps(ctx) -> Elem(ctx)
-	layer = |props| {
-		columns = layer_columns(props)
-		hover = props.hover
-		on_buffer_error = props.on_buffer_error
+	## A `prim-layer` described in one context and mountable in a nested
+	## one: lift it with `lift_layer` and mount it with `mount_layer`.
+	LayerSpec(ctx) := {
+		wires : List(ColumnWire(ctx)),
+		statics : List((Engine.AttrName, Str)),
+		hover : Signal(ctx, HoverStyle),
+		a11y : A11y,
+		on_buffer_error : [NoHandler, Handle(HandlerOf(ctx, Try(BufferErrorEvent, BufferErrorDecodeError)))],
+	}
+
+	## How one layer column reaches the host: a constant attribute, a
+	## per-mark column on either side, or a slot-only resource.
+	ColumnWire(ctx) : [
+		AttrOnly(Engine.AttrName, Signal(ctx, [Absent, Present(Str)])),
+		AttrOrSlot(Engine.AttrName, U16, Signal(ctx, ColumnPlan)),
+		SlotOnly(U16, Signal(ctx, BufferData)),
+	]
+
+	## Describe a layer's attributes, columns and listener.
+	layer_spec : LayerProps(ctx) -> LayerSpec(ctx)
+	layer_spec = |props| {
 		a11y = match props.a11y {
 			Unlabelled => A11y.{}
 			Labelled({ name, role_description, .. }) => A11y.{ role: Role(GraphicsObject), name, role_description }
 		}
+		{
+			wires: layer_columns(props),
+			statics: layer_static_pairs(props),
+			hover: props.hover,
+			a11y,
+			on_buffer_error: props.on_buffer_error,
+		}
+	}
+
+	## Use a layer described in the enclosing context inside a `state` or
+	## `derive` body nested in it.
+	lift_layer : LayerSpec(ctx) -> LayerSpec(Engine.In(ctx, s))
+	lift_layer = |spec| {
+		wires: spec.wires.map(lift_wire),
+		statics: spec.statics,
+		hover: spec.hover.lift(),
+		a11y: spec.a11y,
+		on_buffer_error: match spec.on_buffer_error {
+			NoHandler => NoHandler
+			Handle(handler) => Handle(handler.lift())
+		},
+	}
+
+	## Emit the `prim-layer` a [LayerSpec] describes. Large columns and
+	## geometry travel as binary buffer slots bound through
+	## `with_buffer_binding`.
+	mount_layer : LayerSpec(ctx) -> Elem(ctx)
+	mount_layer = |spec| {
+		statics = spec.statics
+		a11y = spec.a11y
+		wires = spec.wires
+		hover = spec.hover
+		on_buffer_error = spec.on_buffer_error
 		Primitive.with_buffer_binding(
 			|bind, binding| {
-				parts = columns.map(|wire| column_parts(binding, lift_wire(wire)))
+				parts = wires.map(|wire| column_parts(binding, lift_wire(wire)))
 				hover_l = hover.lift()
 				error_listener = match on_buffer_error {
 					NoHandler => []
@@ -745,7 +963,7 @@ Primitive := [].{
 						Engine.attr_presence("layer-hover-fill", hover_l.map(|h| optional_color(h.fill))),
 						Engine.attr_presence("layer-hover-stroke", hover_l.map(|h| optional_color(h.stroke))),
 					]
-						.concat(layer_static_attrs(props))
+						.concat(statics.map(|(name, value)| Engine.attr(name, value)))
 						.concat(a11y_attrs(Engine.const(a11y)))
 						.concat(parts.fold([], |acc, part| acc.concat(part.attrs)))
 						.concat(error_listener)
@@ -753,6 +971,10 @@ Primitive := [].{
 			},
 		)
 	}
+
+	## Emit a `prim-layer` drawing N marks of one kind from columnar data.
+	layer : LayerProps(ctx) -> Elem(ctx)
+	layer = |props| Primitive.mount_layer(Primitive.layer_spec(props))
 
 	## Bind an element to buffer slots (service kind `121`). `build` receives
 	## the `roc-buffer-bind` listener to put on the element and the element's
@@ -788,18 +1010,26 @@ Primitive := [].{
 	buffer_command = |binding, slot, data| EngineHost.service_command({
 		kind: bind_buffer_kind,
 		payload: Primitive.buffer_payload(binding, slot, data),
-		handles: [],
+		handles: match data {
+			FileBytes(file) => [FileInternal.blob_handle(file)]
+			_ => []
+		},
 	})
 
 	## `u64 binding, u16 slot, u32 revision, u8 encoding` then the encoding's
-	## operands: `0` clear, `1` inline (`u32 len` + bytes), `3` packaged asset
-	## (`u32 len` + UTF-8 name). The revision is always `0`.
+	## operands: `0` clear, `1` inline (`u32 len` + bytes), `2` file
+	## (`u64 start, u64 len` of the command's one file handle), `3` packaged
+	## asset (`u32 len` + UTF-8 name). The revision is always `0`.
 	buffer_payload : U64, U16, BufferData -> List(U8)
 	buffer_payload = |binding, slot, data| {
 		header = ServiceWire.put_u32(put_u16(ServiceWire.put_u64([], binding), slot), 0)
 		match data {
 			ClearSlot => header.append(0)
 			InlineBytes(bytes) => ServiceWire.put_u32(header.append(1), bytes.len().to_u32_wrap()).concat(bytes)
+			FileBytes(file) => {
+				{ start, len, .. } = FileInternal.file_ref(file)
+				ServiceWire.put_u64(ServiceWire.put_u64(header.append(2), start), len)
+			}
 			PackagedAsset(name) => ServiceWire.put_str(header.append(3), name)
 		}
 	}
@@ -854,6 +1084,7 @@ Primitive := [].{
 		NoGeometry => ClearSlot
 		InlineGeometry(geometry) => InlineBytes(Geometry.to_bytes(geometry))
 		AssetGeometry(name) => PackagedAsset(name)
+		FileGeometry(file) => FileBytes(file)
 	}
 
 	# --- Pure wire encoders (exported for testing & introspection) ---
@@ -1128,6 +1359,69 @@ Primitive := [].{
 		ScreenSpace => "screen"
 	}
 
+	## `none`, or `;`-separated `pan`, `bounds:clamp|unbounded`,
+	## `zoom:<min>..<max>`, `wheel:scroll|zoom|ctrl-zoom` and `inertia`.
+	encode_interaction : Interaction -> Str
+	encode_interaction = |policy| {
+		pan = match policy.pan {
+			NoPan => []
+			Pan(ClampToWorld) => ["pan", "bounds:clamp"]
+			Pan(Unbounded) => ["pan", "bounds:unbounded"]
+		}
+		zoom = match policy.zoom {
+			NoZoom => []
+			Zoom({ min, max }) => ["zoom:${min.to_str()}..${max.to_str()}"]
+		}
+		if pan.is_empty() and zoom.is_empty() {
+			return "none"
+		}
+		wheel = match policy.wheel {
+			WheelScrollsPage => "wheel:scroll"
+			WheelZooms => "wheel:zoom"
+			CtrlWheelZooms => "wheel:ctrl-zoom"
+		}
+		inertia = if (policy.inertia) ["inertia"] else []
+		Str.join_with(pan.concat(zoom).append(wheel).concat(inertia), ";")
+	}
+
+	## `#RRGGBBAA;#RRGGBBAA` (outer then inner), or absent for the host's.
+	encode_focus_ring : FocusRingColors -> [Absent, Present(Str)]
+	encode_focus_ring = |ring| match ring {
+		HostFocusRing => Absent
+		FocusRing({ outer, inner }) => Present("${SystemFacts.format_rgba(outer)};${SystemFacts.format_rgba(inner)}")
+	}
+
+	## `linear(<angle_deg>,<#RRGGBBAA>@<offset>,...)` or
+	## `radial(<cx>,<cy>,<r>,<#RRGGBBAA>@<offset>,...)`, offsets clamped to
+	## `0..1`.
+	encode_gradient : Gradient -> Str
+	encode_gradient = |gradient| {
+		stops = |list| list.map(|stop| "${SystemFacts.format_rgba(stop.color)}@${clamp_unit(stop.offset).to_str()}")
+		match gradient {
+			Linear({ angle_deg, stops: list }) => "linear(${Str.join_with([angle_deg.to_str()].concat(stops(list)), ",")})"
+			Radial({ cx, cy, r, stops: list }) => "radial(${Str.join_with([cx.to_str(), cy.to_str(), r.to_str()].concat(stops(list)), ",")})"
+		}
+	}
+
+	encode_size_space : SizeSpace -> Str
+	encode_size_space = |space| match space {
+		Screen => "screen"
+		World => "world"
+	}
+
+	encode_label_anchor : LabelAnchor -> Str
+	encode_label_anchor = |anchor| match anchor {
+		Center => "center"
+		Top => "top"
+		Bottom => "bottom"
+		Left => "left"
+		Right => "right"
+		TopLeft => "top-left"
+		TopRight => "top-right"
+		BottomLeft => "bottom-left"
+		BottomRight => "bottom-right"
+	}
+
 	## Pack a colour as `0xRRGGBBAA`.
 	pack_rgba : Rgba -> U32
 	pack_rgba = |c| c.r.to_u32().shl_wrap(24).bitwise_or(c.g.to_u32().shl_wrap(16)).bitwise_or(c.b.to_u32().shl_wrap(8)).bitwise_or(c.a.to_u32())
@@ -1243,7 +1537,9 @@ Primitive := [].{
 		Ok(KeyEvent.{ key, mods })
 	}
 
-	## Decode `click` | `increment` | `decrement` | `expand` | `collapse` | `set-value:<f64>` into an [A11yActionEvent].
+	## Decode `click` | `increment` | `decrement` | `expand` | `collapse` |
+	## `set-value:<f64>` | `mark:<layer>:<mark_id>:<click|focus>` into an
+	## [A11yActionEvent]. A layer key may itself contain `:`.
 	decode_a11y_action : Str -> Try(A11yActionEvent, A11yActionDecodeError)
 	decode_a11y_action = |payload|
 		if payload == "click" {
@@ -1260,6 +1556,8 @@ Primitive := [].{
 			raw = payload.drop_prefix("set-value:")
 			val = parse_finite_f64(raw) ? |err| InvalidSetValue(err)
 			Ok(SetValue(val))
+		} else if payload.starts_with("mark:") {
+			decode_mark_action(payload)
 		} else {
 			Err(UnknownAction(payload))
 		}
@@ -1339,6 +1637,55 @@ Primitive := [].{
 		_ => Err(InvalidFormat(payload))
 	}
 
+	## Decode a `viewport-change` payload
+	## (`<phase>,<tx>,<ty>,<scale>,<source>,<momentum>`).
+	decode_viewport_change : Str -> Try(ViewportChange, ViewportDecodeError)
+	decode_viewport_change = |payload| {
+		parts = payload.split_on(",")
+		match parts {
+			[phase_s, tx_s, ty_s, scale_s, source_s, momentum_s] => {
+				phase = if phase_s == "begin" {
+					Begin
+				} else if phase_s == "update" {
+					Update
+				} else if phase_s == "end" {
+					End
+				} else if phase_s == "cancel" {
+					Cancel
+				} else {
+					return Err(InvalidPhase(phase_s))
+				}
+				tx = parse_f32(tx_s) ? |err| InvalidNumber(err)
+				ty = parse_f32(ty_s) ? |err| InvalidNumber(err)
+				scale = parse_f32(scale_s) ? |err| InvalidNumber(err)
+				source = if source_s == "pointer" {
+					Pointer
+				} else if source_s == "wheel" {
+					Wheel
+				} else if source_s == "touchpad" {
+					Touchpad
+				} else if source_s == "touch" {
+					Touch
+				} else if source_s == "keyboard" {
+					Keyboard
+				} else if source_s == "app" {
+					App
+				} else {
+					return Err(InvalidSource(source_s))
+				}
+				momentum = if momentum_s == "true" {
+					Bool.True
+				} else if momentum_s == "false" {
+					Bool.False
+				} else {
+					return Err(InvalidMomentum(momentum_s))
+				}
+				Ok(ViewportChange.{ phase, viewport: Viewport.{ tx, ty, scale }, source, momentum })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
 }
 
 bool_word : Bool -> Str
@@ -1353,6 +1700,44 @@ parse_finite_f64 = |text| {
 	}
 	Ok(value)
 }
+
+## A finite float that fits in `F32`.
+parse_f32 : Str -> Try(F32, Primitive.FloatError)
+parse_f32 = |text| {
+	value = parse_finite_f64(text)?
+	if value < -3.4e38 or value > 3.4e38 {
+		return Err(NonFinite(text))
+	}
+	Ok(value.to_f32_wrap())
+}
+
+## `mark:<layer>:<mark_id>:<click|focus>`; the layer key is everything
+## between the prefix and the last two fields.
+decode_mark_action : Str -> Try(Primitive.A11yActionEvent, Primitive.A11yActionDecodeError)
+decode_mark_action = |payload| {
+	fields = payload.drop_prefix("mark:").split_on(":")
+	count = fields.len()
+	if count < 3 {
+		return Err(UnknownAction(payload))
+	}
+	layer = Str.join_with(fields.take_first(count - 2), ":")
+	id_s = fields.get(count - 2) ?? ""
+	verb = fields.get(count - 1) ?? ""
+	if layer.is_empty() {
+		return Err(UnknownAction(payload))
+	}
+	mark_id = U32.from_str(id_s) ? |_| InvalidMarkId(id_s)
+	if verb == "click" {
+		Ok(MarkClick({ layer, mark_id }))
+	} else if verb == "focus" {
+		Ok(MarkFocus({ layer, mark_id }))
+	} else {
+		Err(UnknownAction(payload))
+	}
+}
+
+clamp_unit : F32 -> F32
+clamp_unit = |value| if (value > 1.0) 1.0 else if (value >= 0.0) value else 0.0
 
 parse_key_mods : Str -> Try(Primitive.KeyMods, [UnknownModifier(Str)])
 parse_key_mods = |raw| {
@@ -1432,9 +1817,10 @@ paint_attrs = |sig| [
 	Engine.attr_presence(
 		"fill",
 		sig.map(
-			|p| match p.fill {
-				NoFill => Absent
-				Color(c) => Present(SystemFacts.format_rgba(c))
+			|p| match (p.gradient, p.fill) {
+				(Gradient(gradient), _) => Present(Primitive.encode_gradient(gradient))
+				(NoGradient, NoFill) => Absent
+				(NoGradient, Color(c)) => Present(SystemFacts.format_rgba(c))
 			},
 		),
 	),
@@ -1712,22 +2098,14 @@ plan_column = |count, attr_ok, text, bytes| {
 	}
 }
 
-## How one layer column reaches the host: a constant attribute, a per-mark
-## column on either side, or a slot-only resource.
-ColumnWire(ctx) : [
-	AttrOnly(Engine.AttrName, Signal(ctx, [Absent, Present(Str)])),
-	AttrOrSlot(Engine.AttrName, U16, Signal(ctx, Primitive.ColumnPlan)),
-	SlotOnly(U16, Signal(ctx, Primitive.BufferData)),
-]
-
-lift_wire : ColumnWire(ctx) -> ColumnWire(Engine.In(ctx, s))
+lift_wire : Primitive.ColumnWire(ctx) -> Primitive.ColumnWire(Engine.In(ctx, s))
 lift_wire = |wire| match wire {
 	AttrOnly(name, value) => AttrOnly(name, value.lift())
 	AttrOrSlot(name, slot, plan) => AttrOrSlot(name, slot, plan.lift())
 	SlotOnly(slot, data) => SlotOnly(slot, data.lift())
 }
 
-column_parts : Signal(ctx, U64), ColumnWire(ctx) -> { attrs : List(Attr(ctx)), slots : List(Elem(ctx)) }
+column_parts : Signal(ctx, U64), Primitive.ColumnWire(ctx) -> { attrs : List(Attr(ctx)), slots : List(Elem(ctx)) }
 column_parts = |binding, wire| match wire {
 	AttrOnly(name, value) => { attrs: [Engine.attr_presence(name, value)], slots: [] }
 	AttrOrSlot(name, slot, plan) => { attrs: [Engine.attr_presence(name, plan.map(|p| p.attr))], slots: Primitive.buffer_slot(binding, slot, plan.map(|p| p.slot)) }
@@ -1735,7 +2113,7 @@ column_parts = |binding, wire| match wire {
 }
 
 ## A float channel; a constant equal to `omit` is left to the host default.
-f32_channel : Engine.AttrName, U16, Primitive.Channel(ctx, F32), [Always, OmitAt(F32)] -> ColumnWire(ctx)
+f32_channel : Engine.AttrName, U16, Primitive.Channel(ctx, F32), [Always, OmitAt(F32)] -> Primitive.ColumnWire(ctx)
 f32_channel = |name, slot, channel, omit| match channel {
 	Same(value) =>
 		AttrOnly(
@@ -1750,23 +2128,54 @@ f32_channel = |name, slot, channel, omit| match channel {
 	PerMark(values) => AttrOrSlot(name, slot, values.map(Primitive.f32_column_plan))
 }
 
-color_channel : Engine.AttrName, U16, Primitive.Channel(ctx, Primitive.MarkColor) -> ColumnWire(ctx)
+color_channel : Engine.AttrName, U16, Primitive.Channel(ctx, Primitive.MarkColor) -> Primitive.ColumnWire(ctx)
 color_channel = |name, slot, channel| match channel {
-	Same(value) =>
-		AttrOnly(
-			name,
-			value.map(
-				|c| match c {
-					NoColor => Absent
-					Color(rgba) => Present(SystemFacts.format_rgba(rgba))
-				},
-			),
-		)
+	Same(value) => AttrOnly(name, value.map(color_attr))
 	PerMark(values) => AttrOrSlot(name, slot, values.map(Primitive.color_column_plan))
 }
 
+color_attr : Primitive.MarkColor -> [Absent, Present(Str)]
+color_attr = |color| match color {
+	NoColor => Absent
+	Color(rgba) => Present(SystemFacts.format_rgba(rgba))
+}
+
+## `layer-fill` / slot 1; a set gradient takes the attribute and clears the slot.
+fill_wire : Primitive.Channel(ctx, Primitive.MarkColor), Signal(ctx, [NoGradient, Gradient(Primitive.Gradient)]) -> Primitive.ColumnWire(ctx)
+fill_wire = |channel, gradient| match channel {
+	Same(value) =>
+		AttrOnly(
+			"layer-fill",
+			{ value, gradient }.Engine.Signal.map(
+				|{ value: color, gradient: current }| match current {
+					Gradient(g) => Present(Primitive.encode_gradient(g))
+					NoGradient => color_attr(color)
+				},
+			),
+		)
+	PerMark(values) =>
+		AttrOrSlot(
+			"layer-fill",
+			1,
+			{ values, gradient }.Engine.Signal.map(
+				|{ values: colors, gradient: current }| match current {
+					Gradient(g) => { attr: Present(Primitive.encode_gradient(g)), slot: ClearSlot }
+					NoGradient => Primitive.color_column_plan(colors)
+				},
+			),
+		)
+}
+
+## A per-mark float column that only travels as an attribute (`a` is a
+## constant, `a,b,...` one value per mark).
+f32_attr_channel : Engine.AttrName, Primitive.Channel(ctx, F32), F32 -> Primitive.ColumnWire(ctx)
+f32_attr_channel = |name, channel, default| match channel {
+	Same(value) => AttrOnly(name, value.map(|v| if (v == default) Absent else Present(v.to_str())))
+	PerMark(values) => AttrOnly(name, values.map(|list| if (list.is_empty()) Absent else Present(Primitive.encode_f32_list(list))))
+}
+
 ## Every column of a layer with its attribute name and slot id.
-layer_columns : Primitive.LayerProps(ctx) -> List(ColumnWire(ctx))
+layer_columns : Primitive.LayerProps(ctx) -> List(Primitive.ColumnWire(ctx))
 layer_columns = |props| {
 	geometric = match props.kind {
 		Shapes(source) => [SlotOnly(0, source.map(Primitive.geometry_data))]
@@ -1781,18 +2190,39 @@ layer_columns = |props| {
 			AttrOrSlot("layer-y", 4, y.map(Primitive.f32_column_plan)),
 			AttrOrSlot("layer-runs", 7, runs.map(Primitive.u32_column_plan)),
 		]
+		Symbols(marks) => [
+			SlotOnly(0, marks.symbol.map(Primitive.geometry_data)),
+			AttrOrSlot("layer-x", 3, marks.x.map(Primitive.f32_column_plan)),
+			AttrOrSlot("layer-y", 4, marks.y.map(Primitive.f32_column_plan)),
+			f32_channel("layer-size", 8, marks.size, Always),
+			f32_channel("layer-rotation", 9, marks.rotation, OmitAt(0.0)),
+		]
+		Labels(marks) => {
+			priority = match marks.priority {
+				NaturalPriority => []
+				Priority(values) => [AttrOnly("layer-priority", values.map(|list| if (list.is_empty()) Absent else Present(Primitive.encode_f32_list(list))))]
+			}
+			[
+				AttrOrSlot("layer-x", 3, marks.x.map(Primitive.f32_column_plan)),
+				AttrOrSlot("layer-y", 4, marks.y.map(Primitive.f32_column_plan)),
+				AttrOrSlot("layer-text", 14, marks.text.map(Primitive.label_column_plan)),
+				f32_attr_channel("layer-font-size", marks.font_size, 12.0),
+			].concat(priority)
+		}
 	}
 	ids = match props.ids {
 		DefaultIds => []
 		Ids(values) => [AttrOrSlot("layer-ids", 13, values.map(Primitive.u32_column_plan))]
 	}
-	labels = match props.a11y {
-		Unlabelled => []
-		Labelled({ labels: values, .. }) => [AttrOrSlot("layer-a11y-labels", 14, values.map(Primitive.label_column_plan))]
+	# A `Labels` layer's text is slot 14, which also serves as its labels.
+	labels = match (props.kind, props.a11y) {
+		(Labels(_), _) => []
+		(_, Unlabelled) => []
+		(_, Labelled({ labels: values, .. })) => [AttrOrSlot("layer-a11y-labels", 14, values.map(Primitive.label_column_plan))]
 	}
 	geometric
 		.concat([
-			color_channel("layer-fill", 1, props.fill),
+			fill_wire(props.fill, props.fill_gradient),
 			color_channel("layer-stroke", 2, props.stroke),
 			f32_channel("layer-opacity", 10, props.opacity, OmitAt(1.0)),
 			AttrOrSlot("layer-visible", 11, props.visible.map(Primitive.visibility_plan)),
@@ -1802,27 +2232,39 @@ layer_columns = |props| {
 		.concat(labels)
 }
 
+pair_when : Bool, Engine.AttrName, Str -> List((Engine.AttrName, Str))
+pair_when = |cond, name, value| if (cond) [(name, value)] else []
+
 attr_when : Bool, Engine.AttrName, Str -> List(Attr(ctx))
 attr_when = |cond, name, value| if (cond) [Engine.attr(name, value)] else []
 
 ## Constant `prim-layer` attributes, omitted at their host defaults.
-layer_static_attrs : Primitive.LayerProps(ctx) -> List(Attr(c))
-layer_static_attrs = |props| {
-	kind_word = match props.kind {
-		Shapes(_) => "shapes"
-		Rects(_) => "rects"
-		Lines(_) => "lines"
+layer_static_pairs : Primitive.LayerProps(ctx) -> List((Engine.AttrName, Str))
+layer_static_pairs = |props| {
+	kind_pairs = match props.kind {
+		Shapes(_) => [("layer-kind", "shapes")]
+		Rects(_) => [("layer-kind", "rects")]
+		Lines(_) => [("layer-kind", "lines")]
+		Symbols(marks) =>
+			[("layer-kind", "symbols")]
+				.concat(pair_when(marks.size_space != Screen, "layer-size-space", Primitive.encode_size_space(marks.size_space)))
+		Labels(marks) =>
+			[("layer-kind", "labels")]
+				.concat(pair_when(marks.anchor != Center, "layer-label-anchor", Primitive.encode_label_anchor(marks.anchor)))
+				.concat(pair_when(marks.offset_x != 0.0 or marks.offset_y != 0.0, "layer-label-offset", "${marks.offset_x.to_str()},${marks.offset_y.to_str()}"))
 	}
-	[Engine.attr("layer-key", props.key), Engine.attr("layer-kind", kind_word)]
-		.concat(attr_when(props.stroke_width != 1.0, "layer-stroke-width", props.stroke_width.to_str()))
-		.concat(attr_when(props.stroke_scaling != Screen, "layer-stroke-scaling", Primitive.encode_stroke_scaling(props.stroke_scaling)))
-		.concat(attr_when(props.join != Miter, "layer-stroke-join", Primitive.encode_stroke_join(props.join)))
-		.concat(attr_when(props.cap != Butt, "layer-stroke-cap", Primitive.encode_stroke_cap(props.cap)))
-		.concat(attr_when(!props.dash.is_empty(), "layer-stroke-dash", Primitive.encode_dash(props.dash, props.dash_offset)))
-		.concat(attr_when(props.fill_rule != NonZero, "layer-fill-rule", Primitive.encode_fill_rule(props.fill_rule)))
-		.concat(attr_when(props.rect_radius > 0.0, "layer-rect-radius", props.rect_radius.to_str()))
-		.concat(attr_when(props.space != WorldSpace, "layer-space", Primitive.encode_layer_space(props.space)))
-		.concat(attr_when(props.pick != NotPickable, "layer-pick", Primitive.encode_pick(props.pick)))
+	[("layer-key", props.key)]
+		.concat(kind_pairs)
+		.concat(pair_when(props.stroke_width != 1.0, "layer-stroke-width", props.stroke_width.to_str()))
+		.concat(pair_when(props.stroke_scaling != Screen, "layer-stroke-scaling", Primitive.encode_stroke_scaling(props.stroke_scaling)))
+		.concat(pair_when(props.join != Miter, "layer-stroke-join", Primitive.encode_stroke_join(props.join)))
+		.concat(pair_when(props.cap != Butt, "layer-stroke-cap", Primitive.encode_stroke_cap(props.cap)))
+		.concat(pair_when(!props.dash.is_empty(), "layer-stroke-dash", Primitive.encode_dash(props.dash, props.dash_offset)))
+		.concat(pair_when(props.fill_rule != NonZero, "layer-fill-rule", Primitive.encode_fill_rule(props.fill_rule)))
+		.concat(pair_when(props.rect_radius > 0.0, "layer-rect-radius", props.rect_radius.to_str()))
+		.concat(pair_when(props.space != WorldSpace, "layer-space", Primitive.encode_layer_space(props.space)))
+		.concat(pair_when(props.pick != NotPickable, "layer-pick", Primitive.encode_pick(props.pick)))
+		.concat(pair_when(props.preserve_color_in_high_contrast, "layer-hc-preserve-color", "true"))
 }
 
 ## Layout attribute encoders match the shared host-scene wire contract.
@@ -2280,6 +2722,145 @@ expect {
 								cap: Round,
 								dash: [4.0, 2.0],
 								ids: Ids(Engine.const([7])),
+								space: ScreenSpace,
+							}),
+						],
+					)
+				},
+			),
+		),
+	)
+	bytes > 0
+}
+
+## `canvas-interaction` lists pan, bounds, zoom range, wheel mode and inertia as host-scene's `Interaction::parse` reads them, and `none` without pan or zoom.
+expect {
+	full = Primitive.Interaction.{ pan: Pan(ClampToWorld), zoom: Zoom({ min: 1.0, max: 64.0 }), inertia: Bool.True }
+	zoom_only = Primitive.Interaction.{ zoom: Zoom({ min: 0.5, max: 8.0 }), wheel: WheelZooms }
+	pan_only = Primitive.Interaction.{ pan: Pan(Unbounded), wheel: WheelScrollsPage }
+	Primitive.encode_interaction(Primitive.Interaction.{}) == "none"
+		and Primitive.encode_interaction(Primitive.Interaction.{ inertia: Bool.True }) == "none"
+		and Primitive.encode_interaction(full) == "pan;bounds:clamp;zoom:1..64;wheel:ctrl-zoom;inertia"
+		and Primitive.encode_interaction(zoom_only) == "zoom:0.5..8;wheel:zoom"
+		and Primitive.encode_interaction(pan_only) == "pan;bounds:unbounded;wheel:scroll"
+}
+
+## Focus ring colours, gradients, symbol size space and label anchors spell their wire words.
+expect {
+	ring = Primitive.encode_focus_ring(FocusRing({ outer: SystemFacts.rgb(0, 0, 0), inner: SystemFacts.rgb(255, 255, 255) }))
+	linear = Primitive.encode_gradient(
+		Linear({
+			angle_deg: 90.0,
+			stops: [{ color: SystemFacts.rgb(255, 0, 0), offset: 0.0 }, { color: SystemFacts.rgba(0, 0, 255, 128), offset: 1.5 }],
+		}),
+	)
+	radial = Primitive.encode_gradient(Radial({ cx: 0.5, cy: 0.25, r: 0.75, stops: [{ color: SystemFacts.rgb(1, 2, 3), offset: -1.0 }] }))
+	anchors = [Center, Top, Bottom, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight].map(Primitive.encode_label_anchor)
+	Primitive.encode_focus_ring(HostFocusRing) == Absent
+		and ring == Present("#000000FF;#FFFFFFFF")
+		and linear == "linear(90,#FF0000FF@0,#0000FF80@1)"
+		and radial == "radial(0.5,0.25,0.75,#010203FF@0)"
+		and [Screen, World].map(Primitive.encode_size_space) == ["screen", "world"]
+		and anchors == ["center", "top", "bottom", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right"]
+}
+
+## `viewport-change` decodes every phase and source and reports each malformed field.
+expect {
+	begin = Primitive.decode_viewport_change("begin,4,-2.5,2,pointer,false")
+	phases = ["begin", "update", "end", "cancel"].map(|p| Primitive.decode_viewport_change("${p},0,0,1,app,false").map_ok(|c| c.phase))
+	sources = ["pointer", "wheel", "touchpad", "touch", "keyboard", "app"].map(|s| Primitive.decode_viewport_change("update,0,0,1,${s},true").map_ok(|c| c.source))
+	begin == Ok(Primitive.ViewportChange.{ phase: Begin, viewport: Primitive.Viewport.{ tx: 4.0, ty: -2.5, scale: 2.0 }, source: Pointer, momentum: Bool.False })
+		and phases == [Ok(Begin), Ok(Update), Ok(End), Ok(Cancel)]
+		and sources == [Ok(Pointer), Ok(Wheel), Ok(Touchpad), Ok(Touch), Ok(Keyboard), Ok(App)]
+		and Primitive.decode_viewport_change("end,0,0,1,touchpad,true").map_ok(|c| c.momentum) == Ok(Bool.True)
+		and Primitive.decode_viewport_change("a,b") == Err(WrongFieldCount(2))
+		and Primitive.decode_viewport_change("go,0,0,1,app,false") == Err(InvalidPhase("go"))
+		and Primitive.decode_viewport_change("end,x,0,1,app,false") == Err(InvalidNumber(InvalidFloat("x")))
+		and Primitive.decode_viewport_change("end,0,0,1e39,app,false") == Err(InvalidNumber(NonFinite("1e39")))
+		and Primitive.decode_viewport_change("end,0,0,1,pen,false") == Err(InvalidSource("pen"))
+		and Primitive.decode_viewport_change("end,0,0,1,app,yes") == Err(InvalidMomentum("yes"))
+}
+
+## Mark UIA actions decode `mark:<layer>:<id>:click|focus`, keeping `:` inside the layer key, and `mark-focus` decodes as a mark event.
+expect {
+	Primitive.decode_a11y_action("mark:regions:42:click") == Ok(MarkClick({ layer: "regions", mark_id: 42 }))
+		and Primitive.decode_a11y_action("mark:a:b:7:focus") == Ok(MarkFocus({ layer: "a:b", mark_id: 7 }))
+		and Primitive.decode_a11y_action("mark:l:x:click") == Err(InvalidMarkId("x"))
+		and Primitive.decode_a11y_action("mark:l:-1:click") == Err(InvalidMarkId("-1"))
+		and Primitive.decode_a11y_action("mark::7:click") == Err(UnknownAction("mark::7:click"))
+		and Primitive.decode_a11y_action("mark:l:7:hover") == Err(UnknownAction("mark:l:7:hover"))
+		and Primitive.decode_a11y_action("mark:7:click") == Err(UnknownAction("mark:7:click"))
+		and Primitive.decode_mark(Focus, "bars|3|0|0|1|2|0||mouse").map_ok(|e| (e.kind, e.id)) == Ok((Focus, 3))
+}
+
+## Symbols and labels layers send their kind, size space, anchor and offset, and high-contrast colour keeping, as constant attributes.
+expect {
+	symbols = layer_static_pairs({
+		key: "sites",
+		kind: Symbols({ symbol: Engine.const(InlineGeometry(Geometry.unit_circle)), x: Engine.const([1.0]), y: Engine.const([2.0]), size: Same(Engine.const(6.0)), size_space: World }),
+		preserve_color_in_high_contrast: Bool.True,
+	})
+	labels = layer_static_pairs({
+		key: "ticks",
+		kind: Labels({ x: Engine.const([0.0]), y: Engine.const([0.0]), text: Engine.const(["0"]), anchor: TopLeft, offset_x: 2.0, offset_y: -4.0 }),
+	})
+	plain = layer_static_pairs({ key: "dots", kind: Symbols({ symbol: Engine.const(NoGeometry), x: Engine.const([]), y: Engine.const([]), size: Same(Engine.const(4.0)) }) })
+	symbols.map(|(_, value)| value) == ["sites", "symbols", "world", "true"]
+		and labels.map(|(_, value)| value) == ["ticks", "labels", "top-left", "2,-4"]
+		and plain.len() == 2
+}
+
+## A canvas with interaction, animated viewport, cache and threshold policy, a focus ring, a gradient and symbols and labels layers composes and mounts.
+expect {
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				"",
+				|local| {
+					on_mark = local.set_value(|s, _| s)
+					on_viewport = local.set_value(|s, _| s)
+					Primitive.canvas(
+						{
+							world: Engine.const(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 100.0, h: 50.0 }),
+							y_axis: YUp,
+							viewport_motion: Animate({ duration_ms: 200, ease: EaseOut }),
+							interaction: { pan: Pan(ClampToWorld), zoom: Zoom({ min: 1.0, max: 16.0 }), inertia: Bool.True },
+							cache: NoCache,
+							a11y_threshold: 1000,
+							focus_ring: Engine.const(FocusRing({ outer: SystemFacts.rgb(0, 0, 0), inner: SystemFacts.rgb(255, 255, 255) })),
+							a11y: Engine.const({ role: Role(GraphicsDocument), name: "Scatter" }),
+							input: { focusable: Engine.const(Bool.True) },
+							paint: Engine.const({ gradient: Gradient(Linear({ angle_deg: 0.0, stops: [{ color: SystemFacts.rgb(255, 255, 255), offset: 0.0 }, { color: SystemFacts.rgb(0, 0, 0), offset: 1.0 }] })) }),
+							on_mark: Handle(on_mark),
+							on_viewport: Handle(on_viewport),
+						},
+						[
+							Primitive.layer({
+								key: "sites",
+								kind: Symbols({
+									symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
+									x: Engine.const([10.0, 20.0, 30.0]),
+									y: Engine.const([5.0, 25.0, 45.0]),
+									size: PerMark(Engine.const([4.0, 8.0, 12.0])),
+									rotation: Same(Engine.const(0.5)),
+								}),
+								fill_gradient: Engine.const(Gradient(Radial({ cx: 0.5, cy: 0.5, r: 0.5, stops: [{ color: SystemFacts.rgb(0, 114, 178), offset: 1.0 }] }))),
+								pick: PickFill,
+								preserve_color_in_high_contrast: Bool.True,
+								a11y: Labelled({ name: "Sites", role_description: "site", labels: Engine.const(["A", "B", "C"]) }),
+							}),
+							Primitive.layer({
+								key: "names",
+								kind: Labels({
+									x: Engine.const([10.0, 20.0]),
+									y: Engine.const([5.0, 25.0]),
+									text: Engine.const(["Alpha", "Beta"]),
+									font_size: PerMark(Engine.const([12.0, 14.0])),
+									priority: Priority(Engine.const([1.0, 2.0])),
+									anchor: Bottom,
+									offset_y: -6.0,
+								}),
+								fill: Same(Engine.const(Color(SystemFacts.rgb(32, 32, 32)))),
 								space: ScreenSpace,
 							}),
 						],
