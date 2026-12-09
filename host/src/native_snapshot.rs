@@ -320,10 +320,7 @@ impl NativeSnapshot {
             });
             // An edit's text is the tree's only while the tree controls it
             // and the user is not typing a draft into it.
-            // A civil date or time field also keeps an uncommitted draft.
-            let editing = node.attr("value").is_none()
-                || hwnd == focus
-                || surface.kind(key).civil().is_some();
+            let editing = node.attr("value").is_none() || hwnd == focus;
             let text = (class != "Edit" || !editing).then(|| window_text(hwnd));
             // SAFETY: Every message below only reads the control's state.
             let state = match class.as_str() {
@@ -436,8 +433,8 @@ mod tests {
             c.element(3, CONTENT, 0, "ui-vstack")
                 .element(10, 3, 0, "ui-text")
                 .text(11, 10, 0, "Heading")
-                .element(20, 3, 0, "ui-date-picker")
-                .attr(20, "value", Some("2026-01-15"))
+                .element(20, 3, 0, "ui-file-button")
+                .text(21, 20, 0, "Open")
                 .element(40, 3, 0, "ui-tree-view")
                 .attr(40, "label", Some("Files"))
                 .element(41, 40, 0, "ui-tree-node")
@@ -462,7 +459,7 @@ mod tests {
             "expected font mismatch on ui-text: {font_diff:?}"
         );
 
-        // Date-picker enabled state change must be detected.
+        // Button enabled state change must be detected.
         let before_field = take(&a);
         a.apply(|c| {
             c.attr(20, "enabled", Some("false"));
@@ -471,8 +468,8 @@ mod tests {
         assert!(
             field_diff
                 .iter()
-                .any(|line| line.contains("ui-date-picker")),
-            "expected date-picker mismatch: {field_diff:?}"
+                .any(|line| line.contains("ui-file-button")),
+            "expected button mismatch: {field_diff:?}"
         );
 
         // TreeView expansion change must be detected.

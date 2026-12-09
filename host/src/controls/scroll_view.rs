@@ -8,7 +8,7 @@
 use crate::Result;
 use crate::layout::{ScrollAxis, scale};
 use crate::native;
-use crate::win32::{APPLY_PENDING_EDIT, last_error};
+use crate::win32::last_error;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::{null, null_mut};
@@ -473,7 +473,7 @@ unsafe extern "system" fn scroll_view_proc(
                     return SendMessageW(root, message, wparam, lparam);
                 }
             }
-            WM_COMMAND | APPLY_PENDING_EDIT => {
+            WM_COMMAND => {
                 let root = GetAncestor(hwnd, GA_ROOT);
                 if !root.is_null() && root != hwnd {
                     return SendMessageW(root, message, wparam, lparam);

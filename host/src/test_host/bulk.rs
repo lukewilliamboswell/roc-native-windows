@@ -575,11 +575,10 @@ fn tab_content(c: &mut Commands, tab: u32) {
         c.element(id, page, 0, "ui-hstack")
             .element(id + 1, id, 0, "ui-text")
             .text(id + 2, id + 1, 0, &format!("Setting {tab}.{row}"))
-            .element(id + 3, id, 0, "ui-date-picker")
-            .attr(id + 3, "label", Some(&format!("Value {row}")))
-            .attr(id + 3, "value", Some("2026-01-15"))
-            .element(id + 4, id, 0, "ui-time-picker")
-            .attr(id + 4, "value", Some("09:30"))
+            .element(id + 3, id, 0, "ui-menu-button")
+            .attr(id + 3, "title", Some(&format!("Value {row}")))
+            .element(id + 4, id, 0, "ui-folder-button")
+            .text(id + 7, id + 4, 0, "Pick")
             .element(id + 5, id, 0, "ui-file-button")
             .text(id + 6, id + 5, 0, &format!("Apply {row}"));
     }
@@ -717,11 +716,12 @@ fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
                 c.element(id, page, 0, "ui-hstack")
                     .element(id + 1, id, 0, "ui-text")
                     .text(id + 2, id + 1, 0, &format!("Field {row}"))
-                    .element(id + 3, id, 0, "ui-date-picker")
-                    .attr(id + 3, "label", Some(&format!("Input {row}")))
-                    .attr(id + 3, "value", Some("2026-01-15"))
+                    .element(id + 3, id, 0, "ui-menu-button")
+                    .attr(id + 3, "title", Some(&format!("Input {row}")))
                     .element(id + 4, id, 0, "ui-file-button")
-                    .text(id + 5, id + 4, 0, &format!("Go {row}"));
+                    .text(id + 5, id + 4, 0, &format!("Go {row}"))
+                    .element(id + 6, id, 0, "ui-folder-button")
+                    .text(id + 7, id + 6, 0, "Dir");
             }
             c.element(HEAVY_GRID, page, 0, "ui-data-grid")
                 .attr(HEAVY_GRID, "label", Some("Data"))

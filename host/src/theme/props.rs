@@ -735,7 +735,6 @@ pub(crate) fn drop_target_active(hwnd: HWND) -> bool {
 #[derive(Default)]
 struct FieldState {
     colors: Option<FieldColors>,
-    invalid: bool,
     hovered: bool,
     tracking_leave: bool,
     hovered_item: Option<isize>,
@@ -779,7 +778,7 @@ pub(crate) fn set_field_colors(hwnd: HWND, colors: Option<FieldColors>) {
                     && old.rtl == next.rtl
         );
         entry.colors = colors;
-        if entry.colors.is_none() && !entry.invalid {
+        if entry.colors.is_none() {
             states.remove(&(hwnd as usize));
         }
         (true, had_previous, accent_only)
@@ -801,38 +800,6 @@ pub(crate) fn set_field_colors(hwnd: HWND, colors: Option<FieldColors>) {
     }
 }
 
-/// Record whether an edit field currently has invalid validation feedback.
-pub(crate) fn set_field_invalid(hwnd: HWND, invalid: bool) {
-    if hwnd.is_null() {
-        return;
-    }
-    let changed = FIELD_STATES.with(|states| {
-        let mut states = states.borrow_mut();
-        if !invalid {
-            let Some(entry) = states.get_mut(&(hwnd as usize)) else {
-                return false;
-            };
-            if !entry.invalid {
-                return false;
-            }
-            entry.invalid = false;
-            if entry.colors.is_none() {
-                states.remove(&(hwnd as usize));
-            }
-            return true;
-        }
-        let entry = states.entry(hwnd as usize).or_default();
-        if entry.invalid {
-            return false;
-        }
-        entry.invalid = true;
-        true
-    });
-    if changed {
-        crate::native::redraw(hwnd, RDW_FRAME | RDW_INVALIDATE);
-    }
-}
-
 pub(super) fn field_colors(hwnd: HWND) -> Option<FieldColors> {
     if hwnd.is_null() {
         return None;
@@ -842,15 +809,6 @@ pub(super) fn field_colors(hwnd: HWND) -> Option<FieldColors> {
 
 pub(super) fn has_fluent_field(hwnd: HWND) -> bool {
     field_colors(hwnd).is_some()
-}
-
-pub(super) fn field_invalid(hwnd: HWND) -> bool {
-    FIELD_STATES.with(|states| {
-        states
-            .borrow()
-            .get(&(hwnd as usize))
-            .is_some_and(|state| state.invalid)
-    })
 }
 
 pub(super) fn field_hovered(hwnd: HWND) -> bool {

@@ -4,8 +4,8 @@ mod layout_bridge;
 mod spec;
 mod sync;
 
-pub(crate) use focus::{DefaultButtonTarget, canonical_lines, composing};
-use focus::{edit_subclass, sort_by_preorder};
+use focus::sort_by_preorder;
+pub(crate) use focus::{DefaultButtonTarget, canonical_lines};
 #[cfg(test)]
 use layout_bridge::Hdc;
 pub(crate) use layout_bridge::{far_origin, forget_far, position};
@@ -17,9 +17,6 @@ pub(crate) use spec::{
 use crate::Result;
 use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
 use crate::backdrop::{Backdrop, Material};
-use crate::civil::calendar::native::Origin as CalendarOrigin;
-use crate::civil::edit::{CivilEdit, Commit as CivilCommit};
-use crate::civil::{Kind as CivilKind, Value as CivilValue};
 use crate::controls::collection::Delta;
 use crate::controls::command_icon::ButtonIcon;
 use crate::controls::grid::{self, MountedGrid};
@@ -35,8 +32,8 @@ use crate::display_preferences::DisplayPreferences;
 #[cfg(test)]
 use crate::layout::Placement;
 use crate::layout::{
-    Align, Cached, Change, Civil, Detail, Edges, Font, GridColumns, HeightSpec, Item, Justify,
-    Layout, Leaf, Measure, Memo, Natural, ScrollAxis, SizeSpec, Source, TextCache, TextId, scale,
+    Align, Cached, Change, Detail, Edges, Font, GridColumns, HeightSpec, Item, Justify, Layout,
+    Leaf, Measure, Memo, Natural, ScrollAxis, SizeSpec, Source, TextCache, TextId, scale,
 };
 use crate::native;
 use crate::raster::Pixels;
@@ -48,9 +45,7 @@ use crate::style::{
 use crate::surface_input::native as surface_input;
 use crate::theme::{self, Brushes, ControlTheme};
 use crate::typeface::{FontRegistry, PackagedFont, Typeface};
-use crate::win32::{
-    APPLY_PENDING_EDIT, child, escape_mnemonic, set_text, text_width, wide, window_text,
-};
+use crate::win32::{child, escape_mnemonic, set_text, text_width, wide, window_text};
 use crate::window_chrome::{WindowDeclaration, native::StatusBar};
 use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree, enabled_flag};
 use crate::work::{self, Op};
@@ -60,21 +55,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
-    CCM_SETUNICODEFORMAT, EM_SETSEL, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR,
-    LVM_SETTEXTCOLOR, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
-    TVM_GETITEMHEIGHT, TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP,
-    TVS_FULLROWSELECT, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
-    WC_TREEVIEWW,
+    CCM_SETUNICODEFORMAT, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TVM_GETITEMHEIGHT,
+    TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP, TVS_FULLROWSELECT,
+    TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
 };
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
@@ -91,8 +84,6 @@ pub(crate) enum Control {
     Image,
     ShaderView,
     ListView,
-    DatePicker,
-    TimePicker,
     DataGrid,
     TreeView,
     /// Embedded `prim-*` composable UI scene subtree (`SceneHost` on a child HWND).
@@ -119,8 +110,6 @@ impl Control {
             "ui-asset-image" | "ui-image" => Self::Image,
             "ui-shader-view" => Self::ShaderView,
             "ui-list-view" => Self::ListView,
-            "ui-date-picker" => Self::DatePicker,
-            "ui-time-picker" => Self::TimePicker,
             "ui-data-grid" => Self::DataGrid,
             "ui-tree-view" => Self::TreeView,
             "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit"
@@ -162,7 +151,6 @@ impl Control {
 
     fn theme(self) -> ControlTheme {
         match self {
-            Self::DatePicker | Self::TimePicker => ControlTheme::Field,
             // The explorer class also darkens the scroll view's scrollbar.
             Self::ScrollView
             | Self::MenuButton
@@ -177,26 +165,11 @@ impl Control {
 
     /// Controls filled like an input field rather than their container.
     fn is_field(self) -> bool {
-        self.is_edit() || matches!(self, Self::ListView | Self::DataGrid | Self::TreeView)
-    }
-
-    fn is_edit(self) -> bool {
-        matches!(self, Self::DatePicker | Self::TimePicker)
-    }
-
-    pub(crate) fn civil(self) -> Option<CivilKind> {
-        match self {
-            Self::DatePicker => Some(CivilKind::Date),
-            Self::TimePicker => Some(CivilKind::Time),
-            _ => None,
-        }
+        matches!(self, Self::ListView | Self::DataGrid | Self::TreeView)
     }
 
     fn separate_label(self) -> bool {
-        matches!(
-            self,
-            Self::ListView | Self::DataGrid | Self::TreeView | Self::DatePicker | Self::TimePicker
-        )
+        matches!(self, Self::ListView | Self::DataGrid | Self::TreeView)
     }
 
     fn class(self) -> (u32, PCWSTR, u32) {
@@ -207,11 +180,6 @@ impl Control {
                 (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
             }
             Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
-            Self::DatePicker | Self::TimePicker => (
-                WS_EX_CLIENTEDGE,
-                w!("EDIT"),
-                WS_TABSTOP | ES_AUTOHSCROLL as u32,
-            ),
             Self::Image | Self::ShaderView => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
             Self::ListView | Self::DataGrid => (
                 WS_EX_CLIENTEDGE,
@@ -238,7 +206,6 @@ struct View {
     label: HWND,
     native_name: Option<NativeName>,
     semantics: Option<ElementProvider>,
-    civil_edit: Option<CivilEdit>,
     kind: Control,
     props: Props,
     styled: Option<StyledWindow>,
@@ -289,7 +256,6 @@ struct Props {
     command_icon: String,
     ellipsize: bool,
     tabular: bool,
-    civil: Option<CivilValue>,
 }
 
 /// App-wide packaged font handles resolved for the seven UI text roles.
@@ -442,13 +408,6 @@ impl View {
             unsafe { SendMessageW(handle, CCM_SETUNICODEFORMAT, 1, 0) };
             set_tree_row_height(handle, font);
         }
-        if kind.is_edit() {
-            // SAFETY: The new HWND belongs to this thread, with a static callback.
-            if unsafe { SetWindowSubclass(handle, Some(edit_subclass), 1, 0) } == 0 {
-                unsafe { DestroyWindow(handle) };
-                return Err("could not track input method composition".into());
-            }
-        }
         if kind == Control::MenuButton {
             theme::set_menu_chevron(handle, true);
         }
@@ -474,13 +433,12 @@ impl View {
             // SAFETY: The failed control mount belongs to this thread.
             unsafe { DestroyWindow(handle) };
         })?;
-        let mut view = Self {
+        let view = Self {
             handle,
             parent: window,
             label: null_mut(),
             native_name: None,
             semantics: None,
-            civil_edit: None,
             kind,
             styled: None,
             label_style: None,
@@ -514,9 +472,6 @@ impl View {
         if kind.is_field() || kind == Control::FileDropTarget {
             theme::attach_painter(handle);
         }
-        if let Some(mode) = kind.civil() {
-            view.civil_edit = Some(CivilEdit::new(window, handle, font, mode)?);
-        }
         Ok(view)
     }
 
@@ -532,16 +487,6 @@ impl View {
                 SetParent(self.label, parent);
                 theme::ground::reparented(self.label, parent);
             }
-            if let Some(editor) = &self.civil_edit {
-                if let Some(chooser) = editor.chooser {
-                    SetParent(chooser, parent);
-                    theme::ground::reparented(chooser, parent);
-                }
-                if !editor.note.is_null() {
-                    SetParent(editor.note, parent);
-                    theme::ground::reparented(editor.note, parent);
-                }
-            }
         }
         self.parent = parent;
     }
@@ -550,7 +495,6 @@ impl View {
     /// control's own windows for one `native::hide`, which erases nothing
     /// inside the sync.
     fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
-        let civil = self.civil_edit.as_ref();
         hidden.extend(
             [
                 self.handle,
@@ -559,10 +503,6 @@ impl View {
                     .as_ref()
                     .and_then(|grid| grid.status())
                     .unwrap_or(null_mut()),
-                civil
-                    .and_then(|editor| editor.chooser)
-                    .unwrap_or(null_mut()),
-                civil.map_or(null_mut(), |editor| editor.note),
             ]
             .into_iter()
             .filter(|hwnd| !hwnd.is_null()),
@@ -574,9 +514,6 @@ impl View {
     }
 
     fn font(&self, font: HFONT) {
-        if let Some(civil) = &self.civil_edit {
-            civil.font(font);
-        }
         native::set_font(self.handle, font, false);
         if self.kind == Control::TreeView {
             set_tree_row_height(self.handle, font);
@@ -638,14 +575,8 @@ impl View {
         Ok(())
     }
 
-    fn update(
-        &mut self,
-        window: HWND,
-        font: HFONT,
-        desired: Props,
-        native_dirty: bool,
-    ) -> Result<()> {
-        if self.civil_edit.is_none() && self.props.caption != desired.caption {
+    fn update(&mut self, window: HWND, font: HFONT, desired: Props) -> Result<()> {
+        if self.props.caption != desired.caption {
             if self.kind.is_button_class() {
                 set_text(self.handle, &escape_mnemonic(&desired.caption));
             } else {
@@ -691,46 +622,20 @@ impl View {
             }
             if self.props.enabled != desired.enabled {
                 native::enable(self.handle, desired.enabled);
-                if let Some(chooser) = self.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-                    native::enable(chooser, desired.enabled);
-                }
             }
         }
-        if !native_dirty && let (Some(editor), Some(value)) = (&mut self.civil_edit, desired.civil)
-        {
-            editor.set_value(self.handle, value);
-            theme::set_field_invalid(self.handle, editor.invalid());
-        }
         if let Some(annotation) = &mut self.native_name {
-            annotation.relate(
-                self.label,
-                self.civil_edit.as_ref().map(|editor| editor.note),
-            );
+            annotation.relate(self.label, None);
         }
         self.props = desired;
         Ok(())
-    }
-
-    fn read_edit(&self) -> String {
-        window_text(self.handle)
-    }
-
-    fn write_edit(&self, value: &str) {
-        if self.read_edit() == value {
-            return;
-        }
-        set_text(self.handle, value);
     }
 }
 
 impl Drop for View {
     fn drop(&mut self) {
-        if let Some(chooser) = self.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-            theme::clear_props(chooser);
-        }
         drop(self.semantics.take());
         drop(self.native_name.take());
-        drop(self.civil_edit.take());
         drop(self.picture.take());
         drop(self.shader.take());
         drop(self.scene.take());
@@ -1312,9 +1217,6 @@ impl Surface {
                 if let Some(semantics) = &mut view.semantics {
                     semantics.announce();
                 }
-                if let Some(editor) = &mut view.civil_edit {
-                    editor.announce_help();
-                }
                 if let Some(shader) = &mut view.shader {
                     shader.poll(window);
                 }
@@ -1420,73 +1322,6 @@ impl Surface {
             view.tree.restore_branch(view.handle, branch)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn calendar_origin(
-        &self,
-        button: HWND,
-    ) -> Option<(CalendarOrigin, &str, CivilValue)> {
-        let field = self.key(button)?;
-        let view = self.views.get(&field)?;
-        let editor = view.civil_edit.as_ref()?;
-        if editor.chooser != Some(button) || !view.props.enabled {
-            return None;
-        }
-        Some((
-            CalendarOrigin {
-                owner: self.window,
-                field,
-                edit: view.handle,
-                button,
-            },
-            &view.props.label,
-            editor.value(),
-        ))
-    }
-
-    pub(crate) fn propose_calendar_date(&self, origin: CalendarOrigin, value: CivilValue) -> bool {
-        let Some((current, _, _)) = self.calendar_origin(origin.button) else {
-            return false;
-        };
-        if current.field != origin.field || current.edit != origin.edit {
-            return false;
-        }
-        self.views[&origin.field].write_edit(&value.to_string());
-        true
-    }
-
-    pub(crate) fn civil_commit(&mut self, handle: HWND) -> Option<(Key, CivilCommit)> {
-        let key = self.key(handle)?;
-        let view = self.views.get_mut(&key)?;
-        if !view.props.enabled || view.handle != handle {
-            return None;
-        }
-        let editor = view.civil_edit.as_mut()?;
-        let commit = editor.commit(handle);
-        theme::set_field_invalid(handle, editor.invalid());
-        // The field's help can change outside a sync.
-        self.prints.remove(&key);
-        Some((key, commit))
-    }
-
-    pub(crate) fn civil_cancel(&mut self, handle: HWND) -> bool {
-        let Some(key) = self.key(handle) else {
-            return false;
-        };
-        let cancelled = self
-            .views
-            .get_mut(&key)
-            .filter(|view| view.handle == handle)
-            .and_then(|view| view.civil_edit.as_mut())
-            .is_some_and(|editor| {
-                let cancelled = editor.cancel(handle);
-                theme::set_field_invalid(handle, editor.invalid());
-                cancelled
-            });
-        if cancelled {
-            self.prints.remove(&key);
-        }
-        cancelled
     }
 
     #[cfg(test)]
@@ -1599,7 +1434,6 @@ impl Surface {
         };
         let handle = view.handle;
         let kind = view.kind;
-        let is_edit = kind.is_edit();
         match op {
             1 | 3 | 5 if active && !focus_changed => {
                 if kind == Control::Scene {
@@ -1630,9 +1464,6 @@ impl Surface {
                     // SAFETY: The target has a live Tab stop on this active surface.
                     unsafe {
                         SetFocus(target);
-                        if op == 3 && is_edit && !native_dirty {
-                            SendMessageW(target, EM_SETSEL, 0, -1);
-                        }
                     }
                     self.reveal_focus(tree, true)?;
                 }
@@ -1642,24 +1473,22 @@ impl Surface {
                 unsafe { SetFocus(self.window) };
             }
             4 if !native_dirty => {
-                if kind == Control::Scene {
-                    if let Some(edit_key) = spec_scene_text_edit(tree, key) {
-                        let desired = tree
-                            .node(edit_key)
-                            .attr("value")
-                            .or_else(|| tree.node(edit_key).attr("edit-value"))
-                            .unwrap_or("");
-                        if let Some(scene) = &view.scene {
-                            let mut h = scene.borrow_mut();
-                            if let Some(events) =
-                                h.set_text_edit_value(host_scene::NodeId(edit_key as u64), desired)
-                            {
-                                self.pending_a11y.push(events);
-                            }
+                if kind == Control::Scene
+                    && let Some(edit_key) = spec_scene_text_edit(tree, key)
+                {
+                    let desired = tree
+                        .node(edit_key)
+                        .attr("value")
+                        .or_else(|| tree.node(edit_key).attr("edit-value"))
+                        .unwrap_or("");
+                    if let Some(scene) = &view.scene {
+                        let mut h = scene.borrow_mut();
+                        if let Some(events) =
+                            h.set_text_edit_value(host_scene::NodeId(edit_key as u64), desired)
+                        {
+                            self.pending_a11y.push(events);
                         }
                     }
-                } else if is_edit && let Some(editor) = &mut view.civil_edit {
-                    editor.apply_value(handle);
                 }
             }
             _ => {}
@@ -1780,11 +1609,6 @@ impl Surface {
         theme::refresh_policy();
         self.palette = Palette::new(&self.appearance, self.window);
         self.repaint = true;
-        for view in self.views.values_mut() {
-            if let Some(editor) = &mut view.civil_edit {
-                editor.refresh_locale(view.handle);
-            }
-        }
         self.restyle(tree)?;
         self.sync_ground()?;
         self.dpi_changed(tree)

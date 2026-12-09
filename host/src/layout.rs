@@ -289,8 +289,6 @@ pub(crate) enum Natural {
     },
     /// A dropdown menu button with trailing chevron.
     MenuButton,
-    /// Edits and civil pickers fill the width.
-    Field,
     /// Embedded composable UI scene (`prim-*`), with optional width/height fill or fixed DIP override.
     Scene {
         width: Option<i32>,
@@ -3280,7 +3278,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                 single_line(m),
                 true,
             ),
-            Natural::Field => (max_width, single_line(m), false),
             Natural::Scene {
                 width,
                 height,

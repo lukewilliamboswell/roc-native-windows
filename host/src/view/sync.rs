@@ -181,14 +181,6 @@ impl Surface {
             if !view.label.is_null() {
                 theme::ground::set_outer_bg(view.label, outer_background, true);
             }
-            if let Some(editor) = &view.civil_edit {
-                if let Some(chooser) = editor.chooser {
-                    theme::ground::set_outer_bg(chooser, outer_background, true);
-                }
-                if !editor.note.is_null() {
-                    theme::ground::set_outer_bg(editor.note, outer_background, true);
-                }
-            }
             if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status()) {
                 theme::ground::set_outer_bg(status, outer_background, false);
             }
@@ -232,9 +224,6 @@ impl Surface {
                 } else {
                     view.label_style = Some(StyledWindow::new(view.label, label)?);
                 }
-            }
-            if let Some(editor) = &mut view.civil_edit {
-                editor.style(self.palette.text(background, "primary", "start", false))?;
             }
             if let Some(picture) = &mut view.picture {
                 picture.set_background(background);
@@ -284,16 +273,6 @@ impl Surface {
                     (!palette.high_contrast()).then(|| palette.header(fill)),
                     palette.rtl(),
                 );
-            }
-            Control::DatePicker | Control::TimePicker => {
-                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
-                let invalid = view.civil_edit.as_ref().is_some_and(CivilEdit::invalid);
-                theme::set_field_invalid(view.handle, invalid);
-                if let Some(chooser) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-                    let button = palette.button(background, ButtonEmphasis::Standard, false);
-                    let disabled = palette.disabled_button(background);
-                    theme::set_button(chooser, button, disabled, palette.rtl());
-                }
             }
             Control::TreeView => {
                 theme::set_selection(view.handle, palette.selection(fill));
@@ -644,7 +623,7 @@ impl Surface {
                     }
                     continue;
                 };
-                if !existed || matches!(view.kind, Control::DatePicker | Control::TimePicker) {
+                if !existed {
                     may_have_new_hwnds = true;
                 }
                 if view.kind == Control::Image {
@@ -864,9 +843,6 @@ impl Surface {
             } else {
                 self.tooltips.remove(view.handle);
                 self.handles.remove(&(view.handle as usize));
-                if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-                    self.handles.remove(&(button as usize));
-                }
                 self.poll_views.remove(key);
                 self.grid_views.remove(key);
                 self.default_buttons.remove(key);
@@ -883,9 +859,6 @@ impl Surface {
             if let Some(view) = self.views.remove(&key) {
                 self.tooltips.remove(view.handle);
                 self.handles.remove(&(view.handle as usize));
-                if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-                    self.handles.remove(&(button as usize));
-                }
                 self.poll_views.remove(&key);
                 self.grid_views.remove(&key);
                 self.default_buttons.remove(&key);
@@ -1110,11 +1083,7 @@ impl Surface {
                         view.font_role = FontRole::read(node.attr("text-style").unwrap_or(""));
                     }
                     self.handles.insert(view.handle as usize, key);
-                    if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser)
-                    {
-                        self.handles.insert(button as usize, key);
-                    }
-                    if view.civil_edit.is_some() || view.shader.is_some() {
+                    if view.shader.is_some() {
                         self.poll_views.insert(key);
                     }
                     if view.grid.is_some() {
@@ -1182,10 +1151,6 @@ impl Surface {
                     self.font,
                     Props {
                         caption,
-                        civil: kind
-                            .civil()
-                            .map(|mode| CivilValue::parse(mode, node.attr("value").unwrap_or("")))
-                            .transpose()?,
                         label: node.attr("label").unwrap_or("").into(),
                         hide_label: node.attr("label-visibility") == Some("accessible-only"),
                         enabled: node.attr("enabled").is_none_or(enabled_flag),
@@ -1194,7 +1159,6 @@ impl Surface {
                         ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
                         tabular: node.attr("text-numerals") == Some("tabular"),
                     },
-                    is_dirty,
                 )?;
                 self.tooltips
                     .set(view.handle, node.attr("tooltip").unwrap_or(""));
@@ -1390,7 +1354,6 @@ pub(super) fn apply_colors(
 ) {
     let (fill, text, dark) = colors;
     let field = view.kind.is_field();
-    let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
     view.chrome = (chrome, background);
     theme::set_colors(
         view.handle,
@@ -1402,18 +1365,6 @@ pub(super) fn apply_colors(
         high_contrast,
         rtl,
     );
-    if let Some(chooser) = chooser {
-        theme::set_colors(
-            chooser,
-            chrome,
-            background,
-            text,
-            dark,
-            false,
-            high_contrast,
-            rtl,
-        );
-    }
     // The grid's status line answers WM_CTLCOLORSTATIC from the window
     // chrome. Restyle it here too: an appearance change may not arrange,
     // and the next sweep deletes the brush it held.
@@ -1439,9 +1390,6 @@ pub(super) fn apply_colors(
     // Light is the native default, so a light first style changes no theme.
     if themed.unwrap_or(false) != dark {
         theme::control(view.handle, view.kind.theme(), dark);
-        if let Some(chooser) = chooser {
-            theme::control(chooser, ControlTheme::Explorer, dark);
-        }
         if matches!(view.kind, Control::ListView | Control::DataGrid) {
             // SAFETY: The report view is live on this thread.
             theme::header(

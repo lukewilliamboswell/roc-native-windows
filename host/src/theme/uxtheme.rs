@@ -260,8 +260,6 @@ pub(crate) enum ControlTheme {
     /// Buttons, checkboxes, radios, text areas, owner-drawn list boxes,
     /// list and tree views.
     Explorer,
-    /// Edits and combo boxes.
-    Field,
     /// Controls with no dark theme class; colors only.
     None,
 }
@@ -272,7 +270,6 @@ pub(crate) fn control(hwnd: HWND, theme: ControlTheme, dark: bool) {
         (ControlTheme::None, _) => return,
         (_, false) => None,
         (ControlTheme::Explorer, true) => Some(w!("DarkMode_Explorer")),
-        (ControlTheme::Field, true) => Some(w!("DarkMode_CFD")),
     };
     allow_dark(hwnd, dark);
     set_window_theme(hwnd, name);

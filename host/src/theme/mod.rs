@@ -50,8 +50,8 @@ pub(crate) use paint::{attach_header, attach_painter, ctl_color, custom_draw, er
 pub(crate) use props::reset_class_cache;
 pub(crate) use props::{
     DropTargetConfig, clear_props, set_button, set_button_glyph, set_colors, set_drop_target,
-    set_drop_target_active, set_field_colors, set_field_invalid, set_header, set_list_colors,
-    set_list_styles, set_list_tabular, set_menu_chevron, set_selection, set_tree_glyphs,
+    set_drop_target_active, set_field_colors, set_header, set_list_colors, set_list_styles,
+    set_list_tabular, set_menu_chevron, set_selection, set_tree_glyphs,
 };
 pub(crate) use uxtheme::{ControlTheme, control, frame, header, refresh_policy, system_dark};
 
@@ -469,56 +469,6 @@ mod tests {
             DeleteDC(memory);
             ReleaseDC(null_mut(), screen);
             (pixels, work)
-        }
-    }
-
-    #[test]
-    fn fluent_civil_edit_invalid_feedback_and_rounded_frame() {
-        use crate::test_host::{CONTENT, TestHost};
-
-        for appearance in [
-            "light;0,120,215;system;system",
-            "dark;0,120,215;system;system",
-        ] {
-            let host = TestHost::mount(appearance, |c| {
-                c.element(3, CONTENT, 0, "ui-vstack")
-                    .element(10, 3, 0, "ui-date-picker")
-                    .attr(10, "label", Some("Date"))
-                    .attr(10, "value", Some("2026-01-15"));
-            });
-            let edit = host.handle(10);
-            let fc = props::field_colors(edit).expect("fluent edit colors");
-            assert!(!props::field_invalid(edit));
-
-            set_field_invalid(edit, true);
-            assert!(props::field_invalid(edit));
-            let (_, _, invalid_pixels, work) = capture_window_frame(edit);
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(
-                invalid_pixels.contains(&fc.critical),
-                "expected critical border/bar pixels for {appearance}"
-            );
-
-            set_field_invalid(edit, false);
-            assert!(!props::field_invalid(edit));
-            let (_, _, rest_pixels, work) = capture_window_frame(edit);
-            work.at_most(&[
-                (crate::work::Op::CreateBrush, 0),
-                (crate::work::Op::DeleteObject, 0),
-            ]);
-            assert!(!rest_pixels.contains(&fc.critical));
-            assert!(rest_pixels.contains(&fc.bottom_border));
-
-            // Hover updates field hover state cleanly.
-            // SAFETY: Live edit control on this thread.
-            unsafe { SendMessageW(edit, WM_MOUSEMOVE, 0, 0) };
-            assert!(props::field_hovered(edit));
-            // SAFETY: Live edit control on this thread.
-            unsafe { SendMessageW(edit, WM_MOUSELEAVE, 0, 0) };
-            assert!(!props::field_hovered(edit));
         }
     }
 

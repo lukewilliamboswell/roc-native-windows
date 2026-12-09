@@ -913,32 +913,6 @@ mod native {
             Ok(())
         }
 
-        pub(crate) fn retiring_calendars(
-            &mut self,
-            tree: &Tree,
-            open: impl Iterator<Item = (Key, Key)>,
-        ) -> Result<Vec<Key>> {
-            // The sync that follows in the same batch reuses this plan (wire-6).
-            self.plans.refresh(tree, self.managed)?;
-            let plan = self.plans.plan().expect("a refreshed plan");
-            let blocked: BTreeSet<_> = plan
-                .declarations
-                .iter()
-                .filter_map(|wanted| wanted.owner)
-                .collect();
-            Ok(open
-                .filter_map(|(owner, field)| {
-                    let mounted = plan.scopes.get(&field) == Some(&owner);
-                    let enabled = mounted
-                        && tree
-                            .node(field)
-                            .attr("enabled")
-                            .is_none_or(crate::wire::enabled_flag);
-                    (!enabled || blocked.contains(&owner)).then_some(owner)
-                })
-                .collect())
-        }
-
         /// Sync every window with the whole tree: the reference for
         /// `sync_changed`, and what a fresh mount does.
         pub(crate) fn sync(&mut self, tree: &Tree) -> Result<()> {
@@ -1188,12 +1162,6 @@ mod native {
                 }
             }
             Ok(())
-        }
-
-        pub(crate) fn refresh_automation_interaction(&self) {
-            for entry in self.mounted.values() {
-                entry.surface.refresh_automation_interaction();
-            }
         }
 
         fn title_for<'a>(&'a self, wanted: &'a Declaration) -> &'a str {

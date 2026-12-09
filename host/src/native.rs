@@ -1334,9 +1334,8 @@ mod tests {
     fn a_paint_sent_outside_the_message_loop_counts_once() {
         use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
         let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-date-picker")
-                .attr(3, "label", Some("Date"))
-                .attr(3, "value", Some("2026-01-15"));
+            c.element(3, CONTENT, 0, "ui-tree-view")
+                .attr(3, "label", Some("Files"));
         });
         host.show();
         let hwnd = host.handle(3);

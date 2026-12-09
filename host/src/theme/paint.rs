@@ -2464,7 +2464,6 @@ unsafe fn paint_edit_frame(hwnd: HWND, dc: HDC, fc: FieldColors, colors: Colors)
         let accent_stroke = dip(2).max(2) as f32;
         let enabled = IsWindowEnabled(hwnd) != 0;
         let focused = enabled && GetFocus() == hwnd;
-        let invalid = field_invalid(hwnd);
         let hovered = enabled && field_hovered(hwnd);
 
         let inner_fill = if !enabled && colors.dark {
@@ -2472,9 +2471,7 @@ unsafe fn paint_edit_frame(hwnd: HWND, dc: HDC, fc: FieldColors, colors: Colors)
         } else {
             fc.fill
         };
-        let (border, bottom) = if invalid {
-            (fc.critical, Some((accent_stroke, fc.critical)))
-        } else if !enabled {
+        let (border, bottom) = if !enabled {
             (mix(fc.outer, fc.text, 16), None)
         } else if focused {
             (fc.border, Some((accent_stroke, fc.accent)))

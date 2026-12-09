@@ -1275,9 +1275,7 @@ impl App {
                     .active()?
                     .spec_handle(key)
                     .ok_or("locator is not a native control")?;
-                if !self.commit_civil(focused)? {
-                    self.enter(focused, None)?;
-                }
+                self.enter(focused, None)?;
                 Ok(())
             }
             ("expect-disabled", [value]) => expect(
@@ -1303,16 +1301,10 @@ impl App {
                     let target = crate::view::spec_scene_text_edit(&self.tree, key).unwrap_or(key);
                     return self.deliver_control_event(target, "key-down", "Escape|".to_owned());
                 }
-                let handle = self
-                    .surface
-                    .active()?
-                    .spec_handle(key)
-                    .ok_or("locator is not a native control")?;
-                self.cancel_civil(handle)?;
-                Ok(())
+                Err("press-escape requires a date, time, or text control".into())
             }
             ("expect-invalid", [wanted]) => expect(
-                self.surface.active()?.spec_civil_invalid(key)?,
+                self.surface.active()?.spec_civil_invalid(&self.tree, key)?,
                 number(wanted)?,
             ),
             ("set-date" | "set-time" | "expect-date" | "expect-time", [value]) => {
@@ -1321,15 +1313,30 @@ impl App {
                 } else {
                     CivilKind::Time
                 };
-                let change = step.command.starts_with("set-");
-                let (handle, actual) =
+                let expected_kind = match mode {
+                    CivilKind::Date => "date-picker",
+                    CivilKind::Time => "time-picker",
+                };
+                let node = self.tree.node(key);
+                if !matches!(&node.kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+                    || node.attr("spec-kind") != Some(expected_kind)
+                {
+                    return Err("locator needs a civil field of the requested type".into());
+                }
+                if step.command.starts_with("set-") {
+                    if self.surface.active()?.spec_disabled(&self.tree, key)? {
+                        return Err("control is disabled".into());
+                    }
+                    let canonical = CivilValue::parse(mode, value)?.to_string();
+                    let edit_key = crate::view::spec_scene_text_edit(&self.tree, key)
+                        .ok_or("locator needs a civil field of the requested type")?;
                     self.surface
-                        .active_mut()?
-                        .spec_civil(key, mode, change.then_some(*value))?;
-                if change {
-                    self.commit_civil(handle)?;
-                    Ok(())
+                        .active()?
+                        .set_scene_text_edit(&self.tree, key, edit_key, &canonical);
+                    self.deliver_control_event(edit_key, "input", canonical)?;
+                    self.deliver_control_event(edit_key, "key-down", "Enter|".to_owned())
                 } else {
+                    let actual = CivilValue::parse(mode, node.attr("spec-value").unwrap_or(""))?;
                     expect(actual, CivilValue::parse(mode, value)?)
                 }
             }
@@ -1363,7 +1370,7 @@ impl App {
                 if self.surface.active()?.spec_disabled(&self.tree, key)? {
                     return Err("control is disabled".into());
                 }
-                let (handle, notification) = match (step.command, args) {
+                match (step.command, args) {
                     ("click", []) => {
                         if matches!(
                             &self.tree.node(key).kind,
@@ -1376,7 +1383,7 @@ impl App {
                             }
                             return self.invoke_scene_click(target);
                         }
-                        return Err("click requires a push button".into());
+                        Err("click requires a push button".into())
                     }
                     ("fill", [value]) => {
                         if matches!(
@@ -1404,13 +1411,13 @@ impl App {
                                 .set_scene_text_edit(&self.tree, key, edit_key, &next);
                             return self.deliver_control_event(edit_key, "input", next);
                         }
-                        (self.surface.active()?.spec_input(key, value)?, EN_CHANGE)
+                        Err("fill requires a text, date, or time field".into())
                     }
                     ("select", [value]) => match self.tree.node(key).attr("spec-kind") {
                         Some("tabs") => {
                             let target =
                                 crate::view::spec_tabs_choice_target(&self.tree, key, value)?;
-                            return self.deliver_control_event(target, "click", String::new());
+                            self.deliver_control_event(target, "click", String::new())
                         }
                         Some("radio-group")
                             if matches!(
@@ -1420,7 +1427,7 @@ impl App {
                         {
                             let target =
                                 crate::view::spec_radio_choice_target(&self.tree, key, value)?;
-                            return self.deliver_control_event(target, "click", String::new());
+                            self.deliver_control_event(target, "click", String::new())
                         }
                         Some("list-box" | "combo-box")
                             if matches!(
@@ -1435,9 +1442,9 @@ impl App {
                             {
                                 return Err(format!("no option has key {value:?}"));
                             }
-                            return self.deliver_control_event(key, "select", (*value).to_owned());
+                            self.deliver_control_event(key, "select", (*value).to_owned())
                         }
-                        _ => return Err("select requires a choice control".into()),
+                        _ => Err("select requires a choice control".into()),
                     },
                     ("toggle", []) => {
                         if matches!(
@@ -1457,11 +1464,10 @@ impl App {
                             }
                             return self.deliver_control_event(target, "click", String::new());
                         }
-                        return Err("toggle requires a checkbox".into());
+                        Err("toggle requires a checkbox".into())
                     }
-                    _ => return Err("invalid control arguments".into()),
-                };
-                self.command(handle, notification as u16)
+                    _ => Err("invalid control arguments".into()),
+                }
             }
             ("expect-sort", [expected]) => {
                 let observed = match self.surface.active()?.report_sort(key)? {
@@ -1857,7 +1863,7 @@ impl App {
                             && node.attr("spec-kind") == Some("tabs"))
                         || (crate::scene::is_primitive_tag(tag)
                             && matches!(
-                                kind,
+                                expected,
                                 "progress-bar"
                                     | "progress-ring"
                                     | "range-slider"
@@ -1879,8 +1885,10 @@ impl App {
                                     | "list-box"
                                     | "combo-box"
                                     | "tabs"
+                                    | "date-picker"
+                                    | "time-picker"
                             )
-                            && node.attr("spec-kind") == Some(kind)))
+                            && node.attr("spec-kind") == Some(expected)))
                         && (label.is_empty()
                             || self.surface.current().is_some_and(|s| {
                                 s.spec_label_matches(&self.tree, key, kind, label)
