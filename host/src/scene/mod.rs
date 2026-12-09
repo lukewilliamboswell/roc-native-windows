@@ -13,6 +13,7 @@ pub(crate) mod manipulation;
 pub(crate) mod popup;
 pub(crate) mod split_pane;
 pub(crate) mod system_facts;
+pub(crate) mod tokens;
 
 pub(crate) mod collections;
 #[cfg(test)]
@@ -88,6 +89,7 @@ use self::icu::IcuWordBreaker;
 use self::split_pane::{
     SplitOrientation, SplitPanePalette, SplitPaneWidget, SplitTarget, is_synth_split_node,
 };
+use self::tokens::SceneTokens;
 
 /// Maximum packaged `.ttf`/`.otf` font file size loaded into `Scene` (16 MiB,
 /// matching `host/src/typeface.rs`).
@@ -267,19 +269,24 @@ enum CollectionWidget {
 }
 
 impl CollectionWidget {
-    fn new(owner_wire_key: WireKey, kind: CollectionKind, owner_node: &crate::wire::Node) -> Self {
+    fn new(
+        owner_wire_key: WireKey,
+        kind: CollectionKind,
+        owner_node: &crate::wire::Node,
+        tokens: &SceneTokens,
+    ) -> Self {
         match kind {
             CollectionKind::ListView => Self::ListView(ListViewWidget::new(
                 owner_wire_key,
-                ListViewPalette::from_wire(owner_node, None),
+                ListViewPalette::from_wire_with_tokens(owner_node, None, tokens).0,
             )),
             CollectionKind::TreeView => Self::TreeView(TreeViewWidget::new(
                 owner_wire_key,
-                TreeViewPalette::from_wire(owner_node, None),
+                TreeViewPalette::from_wire_with_tokens(owner_node, None, tokens).0,
             )),
             CollectionKind::DataGrid => Self::DataGrid(DataGridWidget::new(
                 owner_wire_key,
-                DataGridPalette::from_wire(owner_node, None),
+                DataGridPalette::from_wire_with_tokens(owner_node, None, tokens).0,
             )),
         }
     }
@@ -313,11 +320,25 @@ impl CollectionWidget {
         tree: &WireTree,
         scene: &mut Scene,
         targets: &mut HashMap<NodeId, CollectionTarget>,
+        tokens: &SceneTokens,
     ) -> Result<()> {
         match self {
-            Self::ListView(w) => w.sync_from_wire(tree, scene, targets),
-            Self::TreeView(w) => w.sync_from_wire(tree, scene, targets),
-            Self::DataGrid(w) => w.sync_from_wire(tree, scene, targets),
+            Self::ListView(w) => w.sync_from_wire_with_tokens(tree, scene, targets, tokens),
+            Self::TreeView(w) => w.sync_from_wire_with_tokens(tree, scene, targets, tokens),
+            Self::DataGrid(w) => w.sync_from_wire_with_tokens(tree, scene, targets, tokens),
+        }
+    }
+
+    fn apply_host_tokens(
+        &mut self,
+        tokens: &SceneTokens,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        match self {
+            Self::ListView(w) => w.apply_host_tokens(tokens, scene, targets),
+            Self::TreeView(w) => w.apply_host_tokens(tokens, scene, targets),
+            Self::DataGrid(w) => w.apply_host_tokens(tokens, scene, targets),
         }
     }
 
@@ -424,6 +445,11 @@ pub(crate) struct SceneHost {
     loaded_font_assets: HashSet<String>,
     synced_nodes: HashMap<NodeId, NodeKind>,
     synced_attrs: HashMap<NodeId, BTreeMap<String, String>>,
+    /// Compact host-owned Fluent 2 semantic token table derived once per appearance change.
+    tokens: SceneTokens,
+    /// Nodes currently carrying `@token`, `text-style`, or `text-tone` attributes
+    /// for O(tokenized-nodes) live appearance re-resolution with zero Roc turns.
+    tokenized_nodes: HashSet<NodeId>,
     choices: HashMap<NodeId, ChoiceWidget>,
     choice_targets: HashMap<NodeId, ChoiceTarget>,
     collections: HashMap<NodeId, CollectionWidget>,
@@ -484,6 +510,8 @@ impl SceneHost {
             loaded_font_assets: HashSet::new(),
             synced_nodes: HashMap::new(),
             synced_attrs: HashMap::new(),
+            tokens: SceneTokens::default_light(),
+            tokenized_nodes: HashSet::new(),
             choices: HashMap::new(),
             choice_targets: HashMap::new(),
             collections: HashMap::new(),
@@ -510,6 +538,106 @@ impl SceneHost {
     #[cfg(test)]
     pub(crate) fn scene_mut(&mut self) -> &mut Scene {
         &mut self.scene
+    }
+
+    /// Borrow the active Fluent 2 semantic token table owned by this `SceneHost`.
+    #[allow(dead_code)]
+    pub(crate) fn tokens(&self) -> &SceneTokens {
+        &self.tokens
+    }
+
+    /// Update this `SceneHost`'s Fluent 2 semantic token table from a live
+    /// `SystemFacts` snapshot and re-resolve all live tokenized nodes and
+    /// host-themed widgets in O(nodes-with-tokens) with **zero Roc turns**.
+    #[allow(dead_code)]
+    pub(crate) fn set_system_facts(&mut self, facts: &system_facts::SystemFacts) {
+        self.set_tokens(SceneTokens::from_system_facts(facts));
+    }
+
+    /// Update this `SceneHost`'s appearance (dark mode, accent RGB, UI font
+    /// family, High Contrast palette) and re-resolve all live tokenized nodes
+    /// and host-themed widgets with **zero Roc turns**.
+    #[allow(dead_code)]
+    pub(crate) fn set_appearance(
+        &mut self,
+        dark: bool,
+        accent: [u8; 3],
+        font_family: Option<&str>,
+        high_contrast: Option<system_facts::ContrastPalette>,
+    ) {
+        let next = SceneTokens::derive(
+            dark,
+            system_facts::Rgba::rgb(accent[0], accent[1], accent[2]),
+            self.tokens.reduced_motion,
+            font_family,
+            high_contrast,
+        );
+        self.set_tokens(next);
+    }
+
+    /// Replace the active `SceneTokens` table and re-resolve every tracked
+    /// `@token`, `text-style`, `text-tone`, and host-themed projected widget
+    /// in place without touching Roc.
+    pub(crate) fn set_tokens(&mut self, tokens: SceneTokens) {
+        if self.tokens == tokens {
+            return;
+        }
+        self.tokens = tokens;
+        self.measure_cache = None;
+        self.scene.set_reduced_motion(self.tokens.reduced_motion);
+        self.scene
+            .set_forced_colors(self.tokens.contrast_palette.map(|p| p.forced_colors()));
+
+        let tokenized: Vec<NodeId> = self.tokenized_nodes.iter().copied().collect();
+        for id in tokenized {
+            let Some(attrs) = self.synced_attrs.get(&id) else {
+                continue;
+            };
+            for (k, v) in attrs {
+                if is_color_attr(k) && v.starts_with('@') {
+                    let resolved = resolve_attr_value(&self.tokens, k, v);
+                    self.scene.set_attr(id, k, &resolved);
+                }
+            }
+            apply_text_shortcuts(&mut self.scene, &self.tokens, id, attrs);
+        }
+
+        let open_popup_owner = self.open_combo_popup.as_ref().map(|p| p.owner_node);
+        let mut refresh_popup_owner = None;
+        {
+            let SceneHost {
+                choices,
+                choice_targets,
+                collections,
+                collection_targets,
+                split_panes,
+                scene,
+                tokens,
+                ..
+            } = self;
+            for (&owner, widget) in choices.iter_mut() {
+                if widget.apply_host_tokens(tokens, scene, choice_targets)
+                    && open_popup_owner == Some(owner)
+                {
+                    refresh_popup_owner = Some(owner);
+                }
+            }
+            for widget in collections.values_mut() {
+                let _ = widget.apply_host_tokens(tokens, scene, collection_targets);
+            }
+            for widget in split_panes.values_mut() {
+                let _ = widget.apply_host_tokens(tokens, scene);
+            }
+        }
+        if let Some(owner) = refresh_popup_owner {
+            let scale = self.scale();
+            let hwnd = self.hwnd;
+            if let (Some(popup), Some(widget)) =
+                (self.open_combo_popup.as_mut(), self.choices.get(&owner))
+            {
+                popup.refresh(hwnd, &self.scene, scale, widget);
+            }
+        }
     }
 
     /// Update the accessible window title.
@@ -671,10 +799,14 @@ impl SceneHost {
         let now_ms = self.now_ms();
         self.scene.set_now_ms(now_ms);
         // Canvas inertia and animated viewport jumps follow the OS setting.
-        self.scene.set_reduced_motion(!client_area_animation());
+        self.scene
+            .set_reduced_motion(self.tokens.reduced_motion || !client_area_animation());
         // Canvas layers take the system colours under High Contrast.
         self.scene.set_forced_colors(
-            system_facts::ContrastPalette::read_live().map(|p| p.forced_colors()),
+            self.tokens
+                .contrast_palette
+                .or_else(system_facts::ContrastPalette::read_live)
+                .map(|p| p.forced_colors()),
         );
 
         let mut live_ids = HashSet::new();
@@ -715,6 +847,7 @@ impl SceneHost {
             self.scene.remove_node(id);
             self.synced_nodes.remove(&id);
             self.synced_attrs.remove(&id);
+            self.tokenized_nodes.remove(&id);
         }
 
         let root_id = NodeId(root_key as u64);
@@ -827,12 +960,26 @@ impl SceneHost {
                         self.close_combo_popup(false);
                     }
                     mismatched.remove_from_scene(&mut self.scene, &mut self.choice_targets);
-                    ChoiceWidget::new(key, choice_kind, ChoicePalette::from_wire(node, None))
+                    ChoiceWidget::new(
+                        key,
+                        choice_kind,
+                        ChoicePalette::from_wire_with_tokens(node, None, choice_kind, &self.tokens)
+                            .0,
+                    )
                 }
-                None => ChoiceWidget::new(key, choice_kind, ChoicePalette::from_wire(node, None)),
+                None => ChoiceWidget::new(
+                    key,
+                    choice_kind,
+                    ChoicePalette::from_wire_with_tokens(node, None, choice_kind, &self.tokens).0,
+                ),
             };
 
-            let sync_res = widget.sync_from_wire(tree, &mut self.scene, &mut self.choice_targets);
+            let sync_res = widget.sync_from_wire_with_tokens(
+                tree,
+                &mut self.scene,
+                &mut self.choice_targets,
+                &self.tokens,
+            );
             if sync_res.is_ok() {
                 self.ensure_fonts_for_text(&widget.visible_label);
                 self.ensure_fonts_for_text(widget.selected_label());
@@ -889,13 +1036,17 @@ impl SceneHost {
                 }
                 Some(mut mismatched) => {
                     mismatched.remove_from_scene(&mut self.scene, &mut self.collection_targets);
-                    CollectionWidget::new(key, coll_kind, node)
+                    CollectionWidget::new(key, coll_kind, node, &self.tokens)
                 }
-                None => CollectionWidget::new(key, coll_kind, node),
+                None => CollectionWidget::new(key, coll_kind, node, &self.tokens),
             };
 
-            let sync_res =
-                widget.sync_from_wire(tree, &mut self.scene, &mut self.collection_targets);
+            let sync_res = widget.sync_from_wire(
+                tree,
+                &mut self.scene,
+                &mut self.collection_targets,
+                &self.tokens,
+            );
             if sync_res.is_ok() {
                 self.ensure_fonts_for_collection(&widget);
             }
@@ -957,14 +1108,18 @@ impl SceneHost {
                     existing.owner_wire_key = key;
                     existing
                 }
-                None => SplitPaneWidget::new(key, SplitPanePalette::from_wire(node, None)),
+                None => SplitPaneWidget::new(
+                    key,
+                    SplitPanePalette::from_wire_with_tokens(node, None, &self.tokens).0,
+                ),
             };
-            widget.sync_from_wire(
+            widget.sync_from_wire_with_tokens(
                 tree,
                 primary,
                 secondary,
                 &mut self.scene,
                 &mut self.split_targets,
+                &self.tokens,
             );
             self.ensure_fonts_for_text(&widget.a11y_name);
             self.split_panes.insert(id, widget);
@@ -1019,7 +1174,12 @@ impl SceneHost {
         }
 
         let mut next_attrs = BTreeMap::new();
+        let mut shortcuts_dirty = false;
+        let mut has_semantic = false;
         for (k, v) in &effective_attrs {
+            if is_semantic_attr(k, v) {
+                has_semantic = true;
+            }
             if k == "font-asset" && !v.is_empty() && prev_attrs.get(k) != Some(v) {
                 self.ensure_font_asset(v);
             }
@@ -1034,6 +1194,13 @@ impl SceneHost {
             ) {
                 self.ensure_fonts_for_text(v);
             }
+            if k == "text-style" || k == "text-tone" {
+                if prev_attrs.get(k) != Some(v) {
+                    shortcuts_dirty = true;
+                }
+                next_attrs.insert(k.clone(), v.clone());
+                continue;
+            }
             let controlled_drift = kind == NodeKind::TextEdit
                 && matches!(k.as_str(), "value" | "edit-value")
                 && !self
@@ -1046,14 +1213,56 @@ impl SceneHost {
                     .and_then(|n| n.text_edit.as_ref())
                     .is_some_and(|e| e.committed_text() != *v);
             if prev_attrs.get(k) != Some(v) || controlled_drift {
-                self.scene.set_attr(id, k, v);
+                let resolved = resolve_attr_value(&self.tokens, k, v);
+                self.scene.set_attr(id, k, &resolved);
+                if matches!(
+                    k.as_str(),
+                    "font-family" | "font-size" | "font-weight" | "text-line-height" | "color"
+                ) && v.is_empty()
+                {
+                    shortcuts_dirty = true;
+                }
             }
             next_attrs.insert(k.clone(), v.clone());
         }
         for old_k in prev_attrs.keys() {
             if !next_attrs.contains_key(old_k) {
+                if old_k == "text-style" {
+                    for &field in &[
+                        "font-family",
+                        "font-size",
+                        "font-weight",
+                        "text-line-height",
+                    ] {
+                        if !has_non_empty(&next_attrs, field) {
+                            self.scene.set_attr(id, field, default_attr_value(field));
+                        }
+                    }
+                    continue;
+                }
+                if old_k == "text-tone" {
+                    if !has_non_empty(&next_attrs, "color") {
+                        self.scene
+                            .set_attr(id, "color", default_attr_value("color"));
+                    }
+                    continue;
+                }
                 self.scene.set_attr(id, old_k, default_attr_value(old_k));
+                if matches!(
+                    old_k.as_str(),
+                    "font-family" | "font-size" | "font-weight" | "text-line-height" | "color"
+                ) {
+                    shortcuts_dirty = true;
+                }
             }
+        }
+        if shortcuts_dirty {
+            apply_text_shortcuts(&mut self.scene, &self.tokens, id, &next_attrs);
+        }
+        if has_semantic {
+            self.tokenized_nodes.insert(id);
+        } else {
+            self.tokenized_nodes.remove(&id);
         }
         self.synced_attrs.insert(id, next_attrs);
 
@@ -1131,26 +1340,43 @@ impl SceneHost {
         if self.scene.node(text_id).is_none() {
             self.scene.create_node(text_id, NodeKind::Text);
         }
-        let (fill, border, fg) = if dark {
-            ("#2C2C2CFF", "#00000033", "#FFFFFFFF")
+        let tooltip_tokens = if self.tokens.high_contrast || self.tokens.dark == dark {
+            self.tokens.clone()
         } else {
-            ("#F9F9F9FF", "#00000014", "#000000E4")
+            SceneTokens::derive(
+                dark,
+                self.tokens.accent_input,
+                self.tokens.reduced_motion,
+                Some(&self.tokens.ui_font),
+                None,
+            )
         };
+        let fill = tooltip_tokens
+            .resolve_color("@tooltip.fill")
+            .unwrap_or_else(|| "#F9F9F9FF".to_owned());
+        let border = tooltip_tokens
+            .resolve_color("@tooltip.border")
+            .unwrap_or_else(|| "#0000000F".to_owned());
+        let fg = tooltip_tokens
+            .resolve_color("@tooltip.text")
+            .unwrap_or_else(|| "#000000E4".to_owned());
+        let caption_family = tooltip_tokens
+            .resolve_text_style("caption")
+            .map_or("Segoe UI Variable Small", |p| p.font_family);
         self.scene.set_attr(box_id, "layout-dir", "column");
-        self.scene.set_attr(box_id, "layout-pad", "6 9 8 9");
+        self.scene.set_attr(box_id, "layout-pad", "6,9,8,9");
         self.scene.set_attr(box_id, "layout-max-w", "320");
-        self.scene.set_attr(box_id, "paint-fill", fill);
-        self.scene.set_attr(box_id, "paint-border", border);
-        self.scene.set_attr(box_id, "paint-border-w", "1");
-        self.scene.set_attr(box_id, "paint-radius", "4");
+        self.scene.set_attr(box_id, "fill", &fill);
+        self.scene.set_attr(box_id, "border-color", &border);
+        self.scene.set_attr(box_id, "border-width", "1");
+        self.scene.set_attr(box_id, "radius", "4");
         self.scene.set_attr(box_id, "a11y-role", "tooltip");
         self.scene.set_attr(box_id, "a11y-name", text);
 
-        self.scene
-            .set_attr(text_id, "text-family", "Segoe UI Variable Text");
-        self.scene.set_attr(text_id, "text-size", "12");
-        self.scene.set_attr(text_id, "text-weight", "400");
-        self.scene.set_attr(text_id, "text-color", fg);
+        self.scene.set_attr(text_id, "font-family", caption_family);
+        self.scene.set_attr(text_id, "font-size", "12");
+        self.scene.set_attr(text_id, "font-weight", "400");
+        self.scene.set_attr(text_id, "color", &fg);
         self.scene.set_attr(text_id, "text-wrap", "wrap");
         self.ensure_fonts_for_text(text);
         self.scene.set_text(text_id, text);
@@ -4443,6 +4669,87 @@ fn apply_cursor(cursor: CursorKind) {
     }
 }
 
+fn is_color_attr(key: &str) -> bool {
+    matches!(
+        key,
+        "fill"
+            | "border-color"
+            | "color"
+            | "stroke-color"
+            | "hover-fill"
+            | "pressed-fill"
+            | "disabled-fill"
+            | "focus-fill"
+            | "hover-border-color"
+            | "pressed-border-color"
+            | "disabled-border-color"
+            | "focus-border-color"
+            | "hover-color"
+            | "pressed-color"
+            | "disabled-color"
+            | "focus-color"
+            | "selection-color"
+            | "caret-color"
+            | "placeholder-color"
+            | "text-edit-selection"
+            | "text-edit-caret"
+            | "text-edit-placeholder-color"
+    )
+}
+
+fn is_semantic_attr(key: &str, value: &str) -> bool {
+    key == "text-style" || key == "text-tone" || (is_color_attr(key) && value.starts_with('@'))
+}
+
+fn has_non_empty(attrs: &BTreeMap<String, String>, key: &str) -> bool {
+    attrs.get(key).is_some_and(|v| !v.trim().is_empty())
+}
+
+fn resolve_attr_value<'a>(
+    tokens: &SceneTokens,
+    key: &str,
+    value: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if is_color_attr(key) && value.starts_with('@') {
+        std::borrow::Cow::Owned(tokens.resolve_color(value).unwrap_or_default())
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+fn apply_text_shortcuts(
+    scene: &mut Scene,
+    tokens: &SceneTokens,
+    id: NodeId,
+    attrs: &BTreeMap<String, String>,
+) {
+    if let Some(style_name) = attrs.get("text-style")
+        && let Some(preset) = tokens.resolve_text_style(style_name)
+    {
+        if !has_non_empty(attrs, "font-family") {
+            scene.set_attr(id, "font-family", preset.font_family);
+        }
+        if !has_non_empty(attrs, "font-size") {
+            scene.set_attr(id, "font-size", &preset.font_size.to_string());
+        }
+        if !has_non_empty(attrs, "font-weight") {
+            scene.set_attr(id, "font-weight", &preset.font_weight.to_string());
+        }
+        if !has_non_empty(attrs, "text-line-height") {
+            match preset.line_height {
+                Some(lh) => scene.set_attr(id, "text-line-height", &lh.to_string()),
+                None => scene.set_attr(id, "text-line-height", ""),
+            }
+        }
+    }
+    if let Some(tone_name) = attrs.get("text-tone")
+        && !has_non_empty(attrs, "color")
+        && let Some(hex) = tokens.resolve_text_tone(tone_name)
+    {
+        scene.set_attr(id, "color", &hex);
+    }
+}
+
 fn default_attr_value(key: &str) -> &'static str {
     match key {
         "layout-dir" => "column",
@@ -4608,4 +4915,375 @@ unsafe extern "system" fn child_scene_proc(
     }
     // SAFETY: Standard fallback for unhandled Win32 messages.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod token_engine_tests {
+    use std::ptr::null_mut;
+
+    use host_scene::{NodeId, PointerButton, parse_color};
+
+    use crate::wire::Tree;
+    use crate::wire_builder::Commands;
+
+    use super::system_facts::{ContrastPalette, Rgba};
+    use super::tokens::DEFAULT_WINUI_ACCENT;
+    use super::{CollectionWidget, SceneHost};
+
+    fn aquatic_hc() -> ContrastPalette {
+        ContrastPalette {
+            window: Rgba::rgb(0x20, 0x20, 0x20),
+            window_text: Rgba::rgb(0xFF, 0xFF, 0xFF),
+            highlight: Rgba::rgb(0x8E, 0xE3, 0xF0),
+            highlight_text: Rgba::rgb(0x26, 0x3B, 0x50),
+            button: Rgba::rgb(0x20, 0x20, 0x20),
+            button_text: Rgba::rgb(0xFF, 0xFF, 0xFF),
+            hotlight: Rgba::rgb(0x75, 0xE9, 0xFC),
+            gray_text: Rgba::rgb(0xA6, 0xA6, 0xA6),
+        }
+    }
+
+    #[test]
+    fn scene_host_resolves_semantic_tokens_text_shortcuts_and_live_appearance_with_zero_roc_turns()
+    {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.attr(1, "layout-dir", Some("column"));
+        cmd.attr(1, "layout-w", Some("300"));
+        cmd.attr(1, "layout-h", Some("200"));
+        cmd.attr(1, "fill", Some("@bg.solid"));
+
+        // Interactive tokenized button
+        cmd.element(2, 1, 0, "prim-box");
+        cmd.attr(2, "layout-w", Some("120"));
+        cmd.attr(2, "layout-h", Some("32"));
+        cmd.attr(2, "capture-pointer", Some("on-press"));
+        cmd.attr(2, "fill", Some("@control.default"));
+        cmd.attr(2, "hover-fill", Some("@control.secondary"));
+        cmd.attr(2, "pressed-fill", Some("@control.tertiary"));
+        cmd.attr(2, "disabled-fill", Some("@control.disabled"));
+        cmd.attr(2, "border-color", Some("@stroke.control.default"));
+        cmd.attr(2, "focus-border-color", Some("@stroke.focus.outer"));
+
+        // Semantic text-style + text-tone label inside button
+        cmd.element(3, 2, 0, "prim-text");
+        cmd.attr(3, "text-style", Some("body-strong"));
+        cmd.attr(3, "text-tone", Some("primary"));
+        cmd.attr(3, "pressed-color", Some("@text.secondary"));
+        cmd.attr(3, "disabled-color", Some("@text.disabled"));
+        cmd.text(4, 3, 0, "Save");
+
+        // Text-edit with semantic token colors
+        cmd.element(5, 1, 0, "prim-text-edit");
+        cmd.attr(5, "layout-w", Some("200"));
+        cmd.attr(5, "layout-h", Some("32"));
+        cmd.attr(5, "fill", Some("@field.rest.fill"));
+        cmd.attr(5, "focus-fill", Some("@field.focused.fill"));
+        cmd.attr(5, "text-edit-selection", Some("@field.selection"));
+        cmd.attr(5, "text-edit-caret", Some("@field.caret"));
+        cmd.attr(5, "text-edit-placeholder-color", Some("@field.placeholder"));
+
+        // Explicit color override beats text-tone, explicit font-size beats text-style
+        cmd.element(6, 1, 0, "prim-text");
+        cmd.attr(6, "text-style", Some("title"));
+        cmd.attr(6, "text-tone", Some("secondary"));
+        cmd.attr(6, "color", Some("#123456FF"));
+        cmd.attr(6, "font-size", Some("22"));
+        cmd.text(7, 6, 0, "Custom");
+
+        // Non-tokenized box (must not be tracked in tokenized_nodes)
+        cmd.element(8, 1, 0, "prim-box");
+        cmd.attr(8, "fill", Some("#AABBCCFF"));
+
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let btn_id = NodeId(tree.key(2).unwrap() as u64);
+        let label_id = NodeId(tree.key(3).unwrap() as u64);
+        let edit_id = NodeId(tree.key(5).unwrap() as u64);
+        let custom_id = NodeId(tree.key(6).unwrap() as u64);
+        let static_id = NodeId(tree.key(8).unwrap() as u64);
+        let root_id = NodeId(root_key as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "Token Engine Test");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.scene_mut().layout(300.0, 200.0, 1.0);
+
+        // Only nodes with `@token` / `text-style` / `text-tone` are tracked.
+        assert!(host.tokenized_nodes.contains(&root_id));
+        assert!(host.tokenized_nodes.contains(&btn_id));
+        assert!(host.tokenized_nodes.contains(&label_id));
+        assert!(host.tokenized_nodes.contains(&edit_id));
+        assert!(host.tokenized_nodes.contains(&custom_id));
+        assert!(!host.tokenized_nodes.contains(&static_id));
+
+        // Light mode assertions
+        assert_eq!(
+            host.scene().node(root_id).unwrap().paint_props.fill,
+            parse_color("#F3F3F3FF")
+        );
+        assert_eq!(
+            host.scene().node(btn_id).unwrap().effective_fill(),
+            parse_color("#FFFFFFB3")
+        );
+        let label = host.scene().node(label_id).unwrap();
+        assert_eq!(label.text_props.font_family, "Segoe UI Variable Text");
+        assert_eq!(label.text_props.font_size, 14.0);
+        assert_eq!(label.text_props.font_weight, 600);
+        assert_eq!(label.text_props.line_height, Some(20.0));
+        assert_eq!(
+            label.effective_text_color(),
+            parse_color("#000000E4").unwrap()
+        );
+
+        // Explicit color + font-size overrides win over text-tone / text-style.
+        let custom = host.scene().node(custom_id).unwrap();
+        assert_eq!(custom.text_props.font_family, "Segoe UI Variable Display");
+        assert_eq!(custom.text_props.font_size, 22.0);
+        assert_eq!(custom.text_props.font_weight, 600);
+        assert_eq!(custom.text_props.color, parse_color("#123456FF").unwrap());
+
+        // Text-edit semantic tokens resolved cleanly.
+        let edit = host.scene().node(edit_id).unwrap();
+        assert_eq!(
+            edit.text_edit_props.selection_color,
+            parse_color("#0078D4FF").unwrap()
+        );
+        assert_eq!(
+            edit.text_edit_props.caret_color,
+            parse_color("#000000E4").unwrap()
+        );
+        assert_eq!(
+            edit.text_edit_props.placeholder_color,
+            parse_color("#0000009E").unwrap()
+        );
+
+        // Hover & press update visuals natively with ZERO wire sync!
+        host.scene_mut()
+            .pointer_move(20.0, 10.0, PointerButton::None);
+        assert_eq!(
+            host.scene().node(btn_id).unwrap().effective_fill(),
+            parse_color("#F9F9F980")
+        );
+        host.scene_mut()
+            .pointer_down(20.0, 10.0, PointerButton::Primary);
+        assert_eq!(
+            host.scene().node(btn_id).unwrap().effective_fill(),
+            parse_color("#F9F9F94D")
+        );
+        assert_eq!(
+            host.scene().node(label_id).unwrap().effective_text_color(),
+            parse_color("#0000009E").unwrap()
+        );
+        host.scene_mut()
+            .pointer_up(20.0, 10.0, PointerButton::Primary);
+        host.scene_mut().pointer_leave();
+
+        // Live appearance switch to Dark + custom font with ZERO wire sync / ZERO Roc turns!
+        host.set_appearance(
+            true,
+            [
+                DEFAULT_WINUI_ACCENT.r,
+                DEFAULT_WINUI_ACCENT.g,
+                DEFAULT_WINUI_ACCENT.b,
+            ],
+            Some("Inter"),
+            None,
+        );
+        assert_eq!(
+            host.scene().node(root_id).unwrap().paint_props.fill,
+            parse_color("#202020FF")
+        );
+        assert_eq!(
+            host.scene().node(btn_id).unwrap().effective_fill(),
+            parse_color("#FFFFFF0F")
+        );
+        let label_dark = host.scene().node(label_id).unwrap();
+        assert_eq!(label_dark.text_props.font_family, "Inter");
+        assert_eq!(
+            label_dark.effective_text_color(),
+            parse_color("#FFFFFFFF").unwrap()
+        );
+        assert_eq!(
+            host.scene().node(edit_id).unwrap().paint_props.focus_fill,
+            parse_color("#1E1E1EB3")
+        );
+        // Untokenized node stays unchanged.
+        assert_eq!(
+            host.scene().node(static_id).unwrap().paint_props.fill,
+            parse_color("#AABBCCFF")
+        );
+
+        // Live switch to High Contrast with ZERO wire sync!
+        let hc = aquatic_hc();
+        host.set_appearance(true, [0, 0x78, 0xD4], None, Some(hc));
+        assert_eq!(
+            host.scene().node(root_id).unwrap().paint_props.fill,
+            parse_color("#202020FF")
+        );
+        assert_eq!(
+            host.scene().node(btn_id).unwrap().paint_props.hover_fill,
+            parse_color("#263B50FF")
+        );
+        assert_eq!(
+            host.scene()
+                .node(label_id)
+                .unwrap()
+                .text_props
+                .disabled_color,
+            parse_color("#A6A6A6FF")
+        );
+    }
+
+    #[test]
+    fn host_widgets_derive_default_palettes_from_scene_tokens_and_update_live() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.attr(1, "layout-dir", Some("column"));
+        cmd.attr(1, "layout-w", Some("600"));
+        cmd.attr(1, "layout-h", Some("600"));
+
+        // 1. ListView with NO collection-theme carrier
+        cmd.element(2, 1, 0, "prim-box");
+        cmd.attr(2, "spec-kind", Some("list-view"));
+        cmd.attr(2, "lv-columns", Some("name,fill,80,start,default,Name"));
+        cmd.element(3, 2, 0, "ui-list-row");
+        cmd.attr(3, "key", Some("r1"));
+        cmd.element(4, 3, 0, "ui-list-cell");
+        cmd.text(5, 4, 0, "Alpha");
+
+        // 2. TreeView with NO collection-theme carrier
+        cmd.element(6, 1, 0, "prim-box");
+        cmd.attr(6, "spec-kind", Some("tree-view"));
+        cmd.element(7, 6, 0, "ui-tree-node");
+        cmd.attr(7, "key", Some("n1"));
+        cmd.attr(7, "label", Some("Root"));
+
+        // 3. DataGrid with NO grid-theme carrier
+        cmd.element(8, 1, 0, "prim-box");
+        cmd.attr(8, "spec-kind", Some("data-grid"));
+        cmd.attr(
+            8,
+            "dg-columns",
+            Some("col1\u{001F}120\u{001F}start\u{001F}false"),
+        );
+        cmd.element(9, 8, 0, "ui-grid-row");
+        cmd.attr(9, "key", Some("g1"));
+        cmd.element(10, 9, 0, "ui-grid-cell");
+        cmd.attr(10, "value", Some("42"));
+
+        // 4. ComboBox with NO choice-theme carrier
+        cmd.element(11, 1, 0, "prim-box");
+        cmd.attr(11, "spec-kind", Some("combo-box"));
+        cmd.attr(11, "selected", Some("a"));
+        cmd.element(12, 11, 0, "ui-choice");
+        cmd.attr(12, "key", Some("a"));
+        cmd.attr(12, "label", Some("Option A"));
+
+        // 5. SplitPane with NO split-theme carrier
+        cmd.element(13, 1, 0, "prim-box");
+        cmd.attr(13, "spec-kind", Some("split-pane"));
+        cmd.element(14, 13, 0, "prim-box");
+        cmd.element(15, 13, 0, "prim-box");
+
+        // 6. ListView WITH explicit collection-theme carrier (must stay honored!)
+        cmd.element(16, 1, 0, "prim-box");
+        cmd.attr(16, "spec-kind", Some("list-view"));
+        cmd.attr(16, "lv-columns", Some("name,fill,80,start,default,Name"));
+        cmd.element(17, 16, 0, "prim-box");
+        cmd.attr(17, "spec-kind", Some("collection-theme"));
+        cmd.attr(17, "lv-bg", Some("#112233FF"));
+
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let lv_id = NodeId(tree.key(2).unwrap() as u64);
+        let tv_id = NodeId(tree.key(6).unwrap() as u64);
+        let dg_id = NodeId(tree.key(8).unwrap() as u64);
+        let cb_id = NodeId(tree.key(11).unwrap() as u64);
+        let sp_id = NodeId(tree.key(13).unwrap() as u64);
+        let lv_explicit_id = NodeId(tree.key(16).unwrap() as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "Widget Token Palette Test");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+
+        // Initially Light defaults
+        if let Some(CollectionWidget::ListView(lv)) = host.collections.get(&lv_id) {
+            assert!(lv.uses_host_tokens);
+            assert_eq!(lv.palette.bg, "#FFFFFFB3");
+            assert_eq!(lv.palette.pill, "#005FB8FF");
+        } else {
+            panic!("expected ListView");
+        }
+        if let Some(CollectionWidget::ListView(lv)) = host.collections.get(&lv_explicit_id) {
+            assert!(!lv.uses_host_tokens);
+            assert_eq!(lv.palette.bg, "#112233FF");
+        } else {
+            panic!("expected explicit ListView");
+        }
+
+        // Switch SceneHost to Dark mode live (0 Roc turns!)
+        host.set_appearance(true, [0x00, 0x78, 0xD4], None, None);
+
+        if let Some(CollectionWidget::ListView(lv)) = host.collections.get(&lv_id) {
+            assert_eq!(lv.palette.bg, "#FFFFFF0D");
+            assert_eq!(lv.palette.pill, "#60CDFFFF");
+        } else {
+            panic!("expected ListView");
+        }
+        if let Some(CollectionWidget::TreeView(tv)) = host.collections.get(&tv_id) {
+            assert_eq!(tv.palette.pill, "#60CDFFFF");
+            assert_eq!(tv.palette.text, "#FFFFFFFF");
+        } else {
+            panic!("expected TreeView");
+        }
+        if let Some(CollectionWidget::DataGrid(dg)) = host.collections.get(&dg_id) {
+            assert_eq!(dg.palette.editor_bg, "#1E1E1EB3");
+            assert_eq!(dg.palette.cell_focus_border, "#60CDFFFF");
+        } else {
+            panic!("expected DataGrid");
+        }
+        let cb = host.choices.get(&cb_id).expect("expected ComboBox");
+        assert_eq!(cb.palette.fill, "#FFFFFF0F");
+        assert_eq!(cb.palette.popup_fill, "#2C2C2CFF");
+        assert_eq!(cb.palette.accent_pill, "#60CDFFFF");
+
+        let sp = host.split_panes.get(&sp_id).expect("expected SplitPane");
+        assert_eq!(sp.palette.hover, "#FFFFFF0B");
+        assert_eq!(sp.palette.grip, "#FFFFFF8B");
+
+        // Explicit theme carrier ListView remains untouched!
+        if let Some(CollectionWidget::ListView(lv)) = host.collections.get(&lv_explicit_id) {
+            assert_eq!(lv.palette.bg, "#112233FF");
+        }
+    }
+
+    #[test]
+    fn overlay_bridge_inherits_dark_default_when_no_theme_carrier_present() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.attr(1, "overlay-kind", Some("menu"));
+        cmd.attr(1, "overlay-open", Some("true"));
+        cmd.apply(&mut tree).unwrap();
+
+        let key = tree.key(1).unwrap();
+        let light_spec = super::overlay::bridge::parse_overlay_spec_with_default(&tree, key, false)
+            .expect("light spec");
+        assert!(!light_spec.dark);
+
+        let dark_spec = super::overlay::bridge::parse_overlay_spec_with_default(&tree, key, true)
+            .expect("dark spec");
+        assert!(dark_spec.dark);
+
+        // Explicit `overlay-dark="false"` still wins over default_dark = true.
+        let mut override_cmd = Commands::new();
+        override_cmd.attr(1, "overlay-dark", Some("false"));
+        override_cmd.apply(&mut tree).unwrap();
+        let overridden = super::overlay::bridge::parse_overlay_spec_with_default(&tree, key, true)
+            .expect("overridden spec");
+        assert!(!overridden.dark);
+    }
 }

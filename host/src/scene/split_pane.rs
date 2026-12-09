@@ -16,6 +16,8 @@ use host_scene::{Key as SceneKey, Modifiers, NodeId, NodeKind, PointerButton, Sc
 
 use crate::wire::{Key as WireKey, Kind as WireKind, Node as WireNode, Tree as WireTree};
 
+use super::tokens::SceneTokens;
+
 /// High-bit tag (bit 60, distinct from `host-a11y`'s bit 63 `TEXT_RUN_TAG`,
 /// `choice.rs`'s bit 62 `SYNTH_CHOICE_TAG`, and `collections.rs`'s bit 61
 /// `SYNTH_COLLECTION_TAG`) reserving deterministic `NodeId`s for projected
@@ -189,25 +191,53 @@ impl Default for SplitPanePalette {
 impl SplitPanePalette {
     /// Resolve palette attributes from `theme_node` (if present), falling back to
     /// `owner_node` and Fluent 2 light defaults.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub(crate) fn from_wire(owner_node: &WireNode, theme_node: Option<&WireNode>) -> Self {
-        let defaults = Self::default();
-        let pick = |name: &str, fallback: &str| -> String {
+        Self::from_wire_with_tokens(owner_node, theme_node, &SceneTokens::default_light()).0
+    }
+
+    /// Resolve palette attributes from `theme_node` and `owner_node`, falling
+    /// back to `tokens.split_pane_palette()`. Returns `(palette, has_explicit_theme)`.
+    #[must_use]
+    pub(crate) fn from_wire_with_tokens(
+        owner_node: &WireNode,
+        theme_node: Option<&WireNode>,
+        tokens: &SceneTokens,
+    ) -> (Self, bool) {
+        let defaults = tokens.split_pane_palette();
+        let mut explicit = theme_node.is_some();
+        let resolve = |raw: &str| -> String {
+            if raw.starts_with('@')
+                && let Some(hex) = tokens.resolve_color(raw)
+            {
+                return hex;
+            }
+            raw.to_owned()
+        };
+        let mut pick = |name: &str, fallback: &str| -> String {
             if let Some(v) = theme_node
                 .and_then(|t| t.attr(name))
                 .filter(|s| !s.is_empty())
             {
-                return v.to_owned();
+                explicit = true;
+                return resolve(v);
             }
             if let Some(v) = owner_node.attr(name).filter(|s| !s.is_empty()) {
-                return v.to_owned();
+                explicit = true;
+                return resolve(v);
             }
             fallback.to_owned()
         };
 
-        let reduced_motion = pick("split-reduced-motion", "false") == "true";
+        let rm_default = if defaults.reduced_motion {
+            "true"
+        } else {
+            "false"
+        };
+        let reduced_motion = pick("split-reduced-motion", rm_default) == "true";
 
-        Self {
+        let palette = Self {
             rest: pick("split-rest", &defaults.rest),
             hover: pick("split-hover", &defaults.hover),
             pressed: pick("split-pressed", &defaults.pressed),
@@ -217,7 +247,8 @@ impl SplitPanePalette {
             focus_outer: pick("split-focus-outer", &defaults.focus_outer),
             focus_inner: pick("split-focus-inner", &defaults.focus_inner),
             reduced_motion,
-        }
+        };
+        (palette, explicit)
     }
 }
 
@@ -236,6 +267,7 @@ pub(crate) struct SplitPaneWidget {
     pub(crate) disabled: bool,
     pub(crate) a11y_name: String,
     pub(crate) palette: SplitPanePalette,
+    pub(crate) uses_host_tokens: bool,
     pub(crate) hovered: bool,
     pub(crate) focused: bool,
     drag: DragState,
@@ -263,6 +295,7 @@ impl SplitPaneWidget {
             disabled: false,
             a11y_name: DEFAULT_A11Y_NAME.to_owned(),
             palette,
+            uses_host_tokens: true,
             hovered: false,
             focused: false,
             drag: DragState::Idle,
@@ -356,6 +389,7 @@ impl SplitPaneWidget {
 
     /// Reconcile wire attributes, optional `spec-kind="split-theme"` child, and
     /// the two real wire child pane `NodeId`s into `scene` and `targets`.
+    #[allow(dead_code)]
     pub(crate) fn sync_from_wire(
         &mut self,
         tree: &WireTree,
@@ -364,9 +398,32 @@ impl SplitPaneWidget {
         scene: &mut Scene,
         targets: &mut HashMap<NodeId, SplitTarget>,
     ) {
+        self.sync_from_wire_with_tokens(
+            tree,
+            primary,
+            secondary,
+            scene,
+            targets,
+            &SceneTokens::default_light(),
+        );
+    }
+
+    /// Reconcile wire attributes using `tokens` whenever no explicit
+    /// `split-theme` carrier or `split-*` overrides are present.
+    pub(crate) fn sync_from_wire_with_tokens(
+        &mut self,
+        tree: &WireTree,
+        primary: Option<NodeId>,
+        secondary: Option<NodeId>,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, SplitTarget>,
+        tokens: &SceneTokens,
+    ) {
         let owner_node = tree.node(self.owner_wire_key);
         let theme_node = find_split_theme_node(tree, self.owner_wire_key, primary, secondary);
-        let palette = SplitPanePalette::from_wire(owner_node, theme_node);
+        let (palette, explicit_theme) =
+            SplitPanePalette::from_wire_with_tokens(owner_node, theme_node, tokens);
+        self.uses_host_tokens = !explicit_theme;
 
         let orientation = SplitOrientation::parse(owner_node.attr("split-orientation"));
         let height = SplitHeight::parse(owner_node.attr("split-height"));
@@ -417,6 +474,21 @@ impl SplitPaneWidget {
 
         self.project_scene(scene, targets);
         self.initialized = true;
+    }
+
+    /// Re-apply host `SceneTokens` onto this `SplitPaneWidget` when no explicit
+    /// wire theme overrides are active.
+    pub(crate) fn apply_host_tokens(&mut self, tokens: &SceneTokens, scene: &mut Scene) -> bool {
+        if !self.uses_host_tokens {
+            return false;
+        }
+        let next = tokens.split_pane_palette();
+        if self.palette == next {
+            return false;
+        }
+        self.palette = next;
+        self.refresh_bar_visual(scene);
+        true
     }
 
     /// Record the container's measured main-axis extent in DIPs and clamp

@@ -196,6 +196,31 @@ impl LayoutProps {
     }
 }
 
+/// Whether a node inherits interactive state (`disabled`, `pressed`, `hovered`,
+/// `focused`) from its parent (`state-inherit` wire attribute).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StateInherit {
+    /// `NodeKind::Text` nodes with state color overrides automatically inherit
+    /// interactive state from an interactive/directly-targeted parent; other
+    /// nodes use their own state only.
+    #[default]
+    Auto,
+    /// Always inherit interactive state from the parent node (OR'd with own state).
+    Parent,
+    /// Never inherit interactive state from the parent node.
+    None,
+}
+
+/// Parse `state-inherit` (`parent` | `none` | `auto` / empty).
+#[must_use]
+pub fn parse_state_inherit(value: &str) -> StateInherit {
+    match value.trim() {
+        "parent" => StateInherit::Parent,
+        "none" => StateInherit::None,
+        _ => StateInherit::Auto,
+    }
+}
+
 /// Visual paint properties (`prim-box`, `prim-shape`, and containers).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintProps {
@@ -204,6 +229,18 @@ pub struct PaintProps {
     /// border box; `fill` is `None` while it is set.
     pub fill_gradient: Option<GradientSpec>,
     pub border_color: Option<Color>,
+    /// Interactive state fill overrides (`disabled > pressed > hovered > focused > fill`).
+    pub hover_fill: Option<Color>,
+    pub pressed_fill: Option<Color>,
+    pub disabled_fill: Option<Color>,
+    pub focus_fill: Option<Color>,
+    /// Interactive state border-color overrides (`disabled > pressed > hovered > focused > border-color`).
+    pub hover_border_color: Option<Color>,
+    pub pressed_border_color: Option<Color>,
+    pub disabled_border_color: Option<Color>,
+    pub focus_border_color: Option<Color>,
+    /// Parent interactive state inheritance policy (`state-inherit`).
+    pub state_inherit: StateInherit,
     pub border_width: EdgeWidths,
     pub radius: f32,
     pub opacity: f32,
@@ -220,12 +257,36 @@ pub struct PaintProps {
     pub transform: Transform2D,
 }
 
+impl PaintProps {
+    /// Returns `true` if any interactive state fill or border override is configured.
+    #[must_use]
+    pub const fn has_state_overrides(&self) -> bool {
+        self.hover_fill.is_some()
+            || self.pressed_fill.is_some()
+            || self.disabled_fill.is_some()
+            || self.focus_fill.is_some()
+            || self.hover_border_color.is_some()
+            || self.pressed_border_color.is_some()
+            || self.disabled_border_color.is_some()
+            || self.focus_border_color.is_some()
+    }
+}
+
 impl Default for PaintProps {
     fn default() -> Self {
         Self {
             fill: None,
             fill_gradient: None,
             border_color: None,
+            hover_fill: None,
+            pressed_fill: None,
+            disabled_fill: None,
+            focus_fill: None,
+            hover_border_color: None,
+            pressed_border_color: None,
+            disabled_border_color: None,
+            focus_border_color: None,
+            state_inherit: StateInherit::Auto,
             border_width: EdgeWidths::default(),
             radius: 0.0,
             opacity: 1.0,
@@ -246,6 +307,11 @@ pub struct TextProps {
     pub font_size: f32,
     pub font_weight: u16,
     pub color: Color,
+    /// Interactive state text color overrides (`disabled > pressed > hovered > focused > color`).
+    pub hover_color: Option<Color>,
+    pub pressed_color: Option<Color>,
+    pub disabled_color: Option<Color>,
+    pub focus_color: Option<Color>,
     pub align: TextAlign,
     pub wrap: TextWrap,
     /// Explicit absolute line height in DIPs (`text-line-height`), or `None`
@@ -257,6 +323,17 @@ pub struct TextProps {
     pub tabular: bool,
 }
 
+impl TextProps {
+    /// Returns `true` if any interactive state text color override is configured.
+    #[must_use]
+    pub const fn has_state_overrides(&self) -> bool {
+        self.hover_color.is_some()
+            || self.pressed_color.is_some()
+            || self.disabled_color.is_some()
+            || self.focus_color.is_some()
+    }
+}
+
 impl Default for TextProps {
     fn default() -> Self {
         Self {
@@ -264,6 +341,10 @@ impl Default for TextProps {
             font_size: 14.0,
             font_weight: 400,
             color: Color::from_rgba8(255, 255, 255, 255),
+            hover_color: None,
+            pressed_color: None,
+            disabled_color: None,
+            focus_color: None,
             align: TextAlign::Start,
             wrap: TextWrap::Wrap,
             line_height: None,
