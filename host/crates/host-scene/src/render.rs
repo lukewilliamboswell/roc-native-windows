@@ -7,7 +7,7 @@
 use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, RoundedRectRadii, Shape, Stroke};
 use parley::{Layout, PositionedLayoutItem};
 use peniko::{Color, Fill, Gradient};
-use vello_cpu::{Glyph, Pixmap, RasterizerSettings, RenderContext, Resources};
+use vello_cpu::{Glyph, PaintType, Pixmap, RasterizerSettings, RenderContext, Resources};
 
 use crate::attrs::TextProps;
 use crate::canvas::{LayerPaint, paint_layer};
@@ -591,7 +591,7 @@ fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine
         paint_shadow(ctx, rect, radius, *layer, transform);
     }
 
-    if let Some(fill) = node.effective_fill() {
+    if let Some(fill) = fill_paint(node, rect) {
         ctx.set_transform(transform);
         ctx.set_paint(fill);
         if radius <= 0.0 {
@@ -661,9 +661,18 @@ fn paint_box_chrome(ctx: &mut RenderContext, node: &SceneNode, transform: Affine
     }
 }
 
+/// The node's fill over `bounds`: its gradient, else its (transitioning)
+/// colour.
+fn fill_paint(node: &SceneNode, bounds: Rect) -> Option<PaintType> {
+    if let Some(gradient) = node.paint_props.fill_gradient.as_ref() {
+        return Some(gradient.to_gradient(bounds, 1.0).into());
+    }
+    node.effective_fill().map(PaintType::from)
+}
+
 fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine, dpi: f64) {
     let rect = node.abs_rect;
-    let fill = node.effective_fill();
+    let fill = fill_paint(node, rect);
     let stroke_color = node.shape_props.stroke_color;
     let stroke_width = node.shape_props.stroke_width;
 
@@ -723,6 +732,9 @@ fn paint_shape(ctx: &mut RenderContext, node: &SceneNode, transform: Affine, dpi
                 let props = &node.shape_props;
                 let path_transform = transform * Affine::translate((rect.x0, rect.y0));
                 ctx.set_transform(path_transform);
+                // The path is drawn relative to the node origin, so its
+                // gradient spans the border box moved to the origin.
+                let fill = fill_paint(node, Rect::from_origin_size(Point::ZERO, rect.size()));
                 if let Some(c) = fill {
                     ctx.set_paint(c);
                     if props.fill_rule == FillRule::EvenOdd {

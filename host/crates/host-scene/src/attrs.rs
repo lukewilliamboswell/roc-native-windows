@@ -1,5 +1,6 @@
 //! Wire attribute parsing and per-primitive property structs.
 
+use kurbo::{Point, Rect};
 use peniko::Color;
 use taffy::style::{
     AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
@@ -168,6 +169,9 @@ impl LayoutProps {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintProps {
     pub fill: Option<Color>,
+    /// Gradient fill (`fill` given as `linear(...)` / `radial(...)`) over the
+    /// border box; `fill` is `None` while it is set.
+    pub fill_gradient: Option<GradientSpec>,
     pub border_color: Option<Color>,
     pub border_width: EdgeWidths,
     pub radius: f32,
@@ -189,6 +193,7 @@ impl Default for PaintProps {
     fn default() -> Self {
         Self {
             fill: None,
+            fill_gradient: None,
             border_color: None,
             border_width: EdgeWidths::default(),
             radius: 0.0,
@@ -363,6 +368,113 @@ pub fn parse_color(value: &str) -> Option<Color> {
         }
         _ => None,
     }
+}
+
+/// Where a gradient runs, in fractions of the painted bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientKind {
+    /// Through the bounds' centre at `angle_deg` (`0` left to right, `90` top
+    /// to bottom), spanning the bounds along that line (CSS
+    /// `linear-gradient` length, so the corners reach the first and last
+    /// stops).
+    Linear { angle_deg: f32 },
+    /// Centred at (`cx`, `cy`) (fractions of the width and height) with
+    /// radius `r` (a fraction of the larger side).
+    Radial { cx: f32, cy: f32, r: f32 },
+}
+
+/// A gradient fill (`linear(...)` / `radial(...)`) laid over the painted
+/// bounds: a node's border box or each layer mark's bounds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientSpec {
+    pub kind: GradientKind,
+    /// `(offset, colour)` stops, offsets in `0..=1` and non-decreasing.
+    pub stops: Vec<(f32, Color)>,
+}
+
+impl GradientSpec {
+    /// The `peniko` gradient over `bounds`, every stop's alpha multiplied by
+    /// `alpha`.
+    #[must_use]
+    pub fn to_gradient(&self, bounds: Rect, alpha: f32) -> peniko::Gradient {
+        let (w, h) = (bounds.width(), bounds.height());
+        let gradient = match self.kind {
+            GradientKind::Linear { angle_deg } => {
+                let (sin, cos) = f64::from(angle_deg).to_radians().sin_cos();
+                let half = (w * cos).abs().mul_add(0.5, (h * sin).abs() * 0.5);
+                let c = bounds.center();
+                let d = kurbo::Vec2::new(cos * half, sin * half);
+                peniko::Gradient::new_linear(c - d, c + d)
+            }
+            GradientKind::Radial { cx, cy, r } => {
+                let centre = Point::new(
+                    f64::from(cx).mul_add(w, bounds.x0),
+                    f64::from(cy).mul_add(h, bounds.y0),
+                );
+                let radius = (f64::from(r) * w.max(h)).max(f64::EPSILON) as f32;
+                peniko::Gradient::new_radial(centre, radius)
+            }
+        };
+        let stops: Vec<(f32, Color)> = self
+            .stops
+            .iter()
+            .map(|&(o, c)| (o, c.multiply_alpha(alpha)))
+            .collect();
+        gradient.with_stops(stops.as_slice())
+    }
+}
+
+/// Whether `value` is gradient syntax (`linear(` / `radial(`), valid or not.
+#[must_use]
+pub fn is_gradient_syntax(value: &str) -> bool {
+    let v = value.trim_start();
+    v.starts_with("linear(") || v.starts_with("radial(")
+}
+
+/// Parse `linear(<angle_deg>,<#RRGGBBAA>@<stop>,...)` or
+/// `radial(<cx>,<cy>,<r>,<#RRGGBBAA>@<stop>,...)`. Offsets are clamped to
+/// `0..=1` and to at least the previous stop; at least one stop is needed.
+#[must_use]
+pub fn parse_gradient(value: &str) -> Option<GradientSpec> {
+    let v = value.trim();
+    let (name, rest) = v.split_once('(')?;
+    let body = rest.strip_suffix(')')?;
+    let mut parts = body.split(',').map(str::trim);
+    let mut number = || -> Option<f32> {
+        parts
+            .next()
+            .and_then(|p| p.parse::<f32>().ok())
+            .filter(|f| f.is_finite())
+    };
+    let kind = match name.trim() {
+        "linear" => GradientKind::Linear {
+            angle_deg: number()?,
+        },
+        "radial" => {
+            let (cx, cy, r) = (number()?, number()?, number()?);
+            if r < 0.0 {
+                return None;
+            }
+            GradientKind::Radial { cx, cy, r }
+        }
+        _ => return None,
+    };
+    let skip = match kind {
+        GradientKind::Linear { .. } => 1,
+        GradientKind::Radial { .. } => 3,
+    };
+    let mut stops: Vec<(f32, Color)> = Vec::new();
+    for part in body.split(',').map(str::trim).skip(skip) {
+        let (color, offset) = part.split_once('@')?;
+        let offset = offset
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())?;
+        let floor = stops.last().map_or(0.0, |s| s.0);
+        stops.push((offset.clamp(0.0, 1.0).max(floor), parse_color(color)?));
+    }
+    (!stops.is_empty()).then_some(GradientSpec { kind, stops })
 }
 
 /// Parse a boolean wire attribute (`true` | `false`).

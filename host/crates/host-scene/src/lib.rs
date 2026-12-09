@@ -16,10 +16,11 @@ pub mod types;
 pub mod viewport;
 
 pub use attrs::{
-    DEFAULT_FONT_FAMILY, InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps,
-    TextEditProps, TextProps, parse_color, parse_elevation_border, parse_fill_rule, parse_pick,
-    parse_shadows, parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling,
-    parse_transform, resolve_font_stack,
+    DEFAULT_FONT_FAMILY, GradientKind, GradientSpec, InputProps, LayoutProps, PaintProps,
+    ScrollProps, ShapeProps, TextEditProps, TextProps, parse_color, parse_elevation_border,
+    parse_fill_rule, parse_gradient, parse_pick, parse_shadows, parse_stroke_cap,
+    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
+    resolve_font_stack,
 };
 pub use buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, prepare_layer_buffer};
 pub use canvas::{

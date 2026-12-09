@@ -12,11 +12,11 @@ use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, ParamCurveNearest, Point, Rect, Shape, Stroke};
 use peniko::{Color, Fill};
-use vello_cpu::RenderContext;
+use vello_cpu::{PaintType, RenderContext};
 
 use crate::attrs::{
-    parse_color, parse_fill_rule, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
-    parse_stroke_scaling,
+    GradientSpec, is_gradient_syntax, parse_color, parse_fill_rule, parse_gradient,
+    parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling,
 };
 use crate::buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, slot};
 use crate::geometry::PreparedGeometry;
@@ -371,6 +371,9 @@ pub struct LayerProps {
     pub order: Option<Arc<[u32]>>,
     pub visible: Visibility,
     pub labels: Option<Arc<[String]>>,
+    /// Gradient laid over each mark's bounds (`layer-fill` given as
+    /// `linear(...)` / `radial(...)`); `fill` is then constant.
+    pub fill_gradient: Option<Arc<GradientSpec>>,
     pub stroke_width: f64,
     pub stroke_scaling: StrokeScaling,
     pub stroke_join: StrokeJoin,
@@ -425,7 +428,24 @@ impl LayerProps {
                     _ => None,
                 }
             ),
-            "layer-fill" => set!(fill, parse_color_column(v)),
+            "layer-fill" if is_gradient_syntax(v) => {
+                let gradient = parse_gradient(v).map(Arc::new);
+                // A gradient fills every mark; the colour only marks them
+                // filled (picking, `visible-painted`).
+                let fill = if gradient.is_some() {
+                    Column::Same(u32::MAX)
+                } else {
+                    Column::Unset
+                };
+                let a = set!(fill_gradient, gradient);
+                let b = set!(fill, fill);
+                a || b
+            }
+            "layer-fill" => {
+                let a = set!(fill_gradient, None);
+                let b = set!(fill, parse_color_column(v));
+                a || b
+            }
             "layer-stroke" => set!(stroke, parse_color_column(v)),
             // `x` gives the mark (or vertex) count, so one number is a
             // one-element list; `y` may be one constant (a shared baseline).
@@ -708,6 +728,11 @@ impl LayerProps {
             Some(PreparedBuffer::Strings(s)) => Some(Arc::clone(s)),
             _ => self.labels.clone(),
         };
+        // A fill slot overrides the attribute, gradient included.
+        let fill_gradient = match self.slot(slot::FILL) {
+            Some(PreparedBuffer::Colors(_)) => None,
+            _ => self.fill_gradient.clone(),
+        };
         ResolvedLayer {
             kind: self.kind,
             count: if drawable { count } else { 0 },
@@ -724,6 +749,7 @@ impl LayerProps {
             order,
             visible,
             labels,
+            fill_gradient,
             mismatched,
         }
     }
@@ -786,6 +812,7 @@ pub struct ResolvedLayer {
     pub order: Option<Arc<[u32]>>,
     pub visible: Visibility,
     pub labels: Option<Arc<[String]>>,
+    pub fill_gradient: Option<Arc<GradientSpec>>,
     /// Slots refused because their length disagrees with `count`.
     pub mismatched: Vec<u16>,
 }
@@ -958,6 +985,26 @@ pub struct LayerPaint<'a> {
     pub hovered: Option<usize>,
 }
 
+/// Fill of mark `i` at `opacity`: the hover colour, else the layer gradient
+/// over `bounds` (in the path's units), else its colour.
+fn mark_fill(
+    layer: &LayerPaint<'_>,
+    i: usize,
+    opacity: f32,
+    bounds: impl FnOnce() -> Rect,
+) -> Option<PaintType> {
+    if layer.hovered == Some(i)
+        && let Some(h) = layer.props.hover_fill
+    {
+        return Some(unpack_color(h).multiply_alpha(opacity).into());
+    }
+    let color = ResolvedLayer::color(&layer.resolved.fill, i)?;
+    Some(match layer.resolved.fill_gradient.as_deref() {
+        Some(g) => g.to_gradient(bounds(), opacity).into(),
+        None => color.multiply_alpha(opacity).into(),
+    })
+}
+
 /// Paint one layer. `canvas_to_device` maps the canvas's layout space (DIPs)
 /// to device pixels; `cull_dip` is the visible part of the content box in
 /// that space; `dpi` scales screen-sized strokes.
@@ -1028,28 +1075,22 @@ pub fn paint_layer(
         } else {
             to_device
         };
-        let hovered = layer.hovered == Some(i);
-        let fill = hovered
-            .then_some(props.hover_fill)
-            .flatten()
-            .map(unpack_color)
-            .or_else(|| ResolvedLayer::color(&resolved.fill, i));
-        let stroke = hovered
-            .then_some(props.hover_stroke)
-            .flatten()
-            .map(unpack_color)
-            .or_else(|| ResolvedLayer::color(&resolved.stroke, i));
         let opacity = resolved.opacity.get(i).map_or(1.0, |o| o.clamp(0.0, 1.0));
         if opacity <= 0.0 {
             continue;
         }
-        let fill = fill.map(|c| c.multiply_alpha(opacity));
-        let stroke = stroke.map(|c| c.multiply_alpha(opacity));
-        if let Some(c) = fill
-            && resolved.kind != Some(LayerKind::Lines)
+        let hovered = layer.hovered == Some(i);
+        let stroke = hovered
+            .then_some(props.hover_stroke)
+            .flatten()
+            .map(unpack_color)
+            .or_else(|| ResolvedLayer::color(&resolved.stroke, i))
+            .map(|c| c.multiply_alpha(opacity));
+        if resolved.kind != Some(LayerKind::Lines)
+            && let Some(fill) = mark_fill(layer, i, opacity, || path.bounding_box())
         {
             ctx.set_transform(path_to_device);
-            ctx.set_paint(c);
+            ctx.set_paint(fill);
             if props.fill_rule == FillRule::EvenOdd {
                 ctx.set_fill_rule(Fill::EvenOdd);
             }

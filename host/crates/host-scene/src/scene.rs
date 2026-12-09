@@ -16,7 +16,7 @@ use taffy::prelude::{AvailableSpace, Size, TaffyTree};
 use crate::attrs::{
     InputProps, LayoutProps, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
     apply_a11y_attr, parse_align, parse_bool, parse_color, parse_dimension, parse_edges,
-    parse_elevation_border, parse_f32, parse_fill_rule, parse_inset, parse_justify,
+    parse_elevation_border, parse_f32, parse_fill_rule, parse_gradient, parse_inset, parse_justify,
     parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars, parse_signed_edges,
     parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
     parse_transitions, resolve_font_stack,
@@ -1073,11 +1073,25 @@ impl Scene {
 
             // --- Paint attrs ---
             "fill" => {
-                let next = parse_color(value);
+                // A gradient replaces the colour; fill transitions stay
+                // colour-only, so a gradient change never animates.
+                let gradient = parse_gradient(value);
+                let next = if gradient.is_some() {
+                    None
+                } else {
+                    parse_color(value)
+                };
+                let was_gradient = node.paint_props.fill_gradient.is_some();
+                if node.paint_props.fill_gradient != gradient {
+                    node.paint_props.fill_gradient = gradient;
+                    visual_changed = true;
+                }
                 if node.paint_props.fill != next {
                     let prev = node.effective_fill().unwrap_or(Color::TRANSPARENT);
                     node.paint_props.fill = next;
-                    if let Some(target) = next {
+                    if let Some(target) = next
+                        && !was_gradient
+                    {
                         node.transitions.start_or_retarget(
                             TransitionProp::Fill,
                             AnimValue::Color(prev),
@@ -4117,7 +4131,8 @@ fn point_hits_node(node: &SceneNode, pt: Point, inside_box: bool) -> bool {
         PickMode::Stroke => hits_stroke(),
         PickMode::Auto | PickMode::VisiblePainted => match path {
             Some(_) => {
-                let filled = node.effective_fill().is_some();
+                let filled =
+                    node.effective_fill().is_some() || node.paint_props.fill_gradient.is_some();
                 let stroked =
                     node.shape_props.stroke_color.is_some() && node.shape_props.stroke_width > 0.0;
                 (filled && hits_fill()) || (stroked && hits_stroke())
