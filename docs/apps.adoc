@@ -782,7 +782,6 @@ says `keep: Latest` keeps only the newest unread update instead: its job
 never waits, and a page that falls behind skips to the newest. A stream
 has no timeout unless its props give one.
 
-[#packaged-assets]
 [#run-programs]
 == Run other programs
 
@@ -819,7 +818,7 @@ Start a command from a program, then add arguments and settings:
   or a name that the platform looks for in the folders on the `PATH` the
   app started with. It tries the name as written, then with `.exe` added.
 * `Win.Cmd.asset(name)` runs a program packaged with the app, by its name
-  in `assets.json` (<<declare-packaged-assets>>).
+  in `assets.json` (<<packaged-assets>>).
 * `args(list)` adds arguments, and `arg_asset(name)` adds the real path of
   a packaged file. Each argument reaches the program exactly as written.
   The platform quotes it, and no shell reads it.
@@ -1064,7 +1063,7 @@ is checked first, so a denied endpoint still answers `NotPermitted`.
 server, as the TCP example's `tests/dev/` specs were recorded. See "Simulate connections and processes" in the spec runner
 guide.
 
-[#declare-packaged-assets]
+[#packaged-assets]
 == Declare packaged assets
 
 Keep packaged files under `assets/`. Put an optional `assets.json` next
