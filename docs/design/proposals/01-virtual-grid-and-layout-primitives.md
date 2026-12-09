@@ -1219,7 +1219,19 @@ Because `roc-native-windows` is pre-1.0, this proposal **replaces and refines th
 | `Ui.rows_by` | Updated to take a `VirtualViewport` / window directly for collections (or replaced by `Engine.table_view_counted` helpers where appropriate); short choice lists (`combo_box`, `list_box`) use their own lightweight option list. | No silent `every_row` footgun on large tables. |
 | `Win.Features.grid` | **Deleted** once `DataGrid` is 100% pure Roc (zero host grid feature remains to grant). | Remove `roc_windows_register_grid` and update `examples/` + `docs/allocations.adoc`. |
 
-### 5.2 Phased, Commit-Sized Implementation Plan
+### 5.2 Examples Suite Upgrades (Zero New Example Apps)
+
+In keeping with the **Examples Suite Stewardship Policy**, this proposal adds **zero new directories under `examples/`**. Instead, every new capability in Proposal 01 is demonstrated and spec-tested inside the existing realistic showcase apps (plus `examples/bench`):
+
+| Existing Example | Concrete Upgrades Grounded in Current App Code | Behavior Specs (`examples/*/tests/specs/`) |
+|---|---|---|
+| **`examples/workers`** (`src/main.roc`, `src/Stock.roc`) | Remove `Win.Features.grid` from `native = Win.Features.use(...)`. Upgrade the `"Stock counts"` `Ui.data_grid` (`cells.counts`, `Stock.Item`: `name`, `expected`, `counted`, `feedback`) from manual 3-row `cells.second_page` paging to pure-Roc virtualized `Ui.data_grid`: add `CustomCell` inline variance status/progress badge pills alongside editable `Counted` cells (`TextEditor(row.set_value(Stock.recount))`), column resize grippers, drag-to-reorder headers, left-pinned `"Product"` column (`PinLeft` via `layout-sticky`), multi-column header sorting (`Product`, `Expected`, `Counted`), a bottom sticky totals summary row (`layout-sticky: bottom`) displaying live summed `Expected` / `Counted` / net variance, `MultiRow` checkbox selection backed by `Engine.keyed_table` for reconciling/exporting selected rows, and RFC 4180 CSV export (`Ui.format_csv`) inside `export_counts`. | Keep `demo.scm`, `edits.scm`, `export.scm`, `paste.scm`, `result.scm`, `row-identity.scm` green; add `grid-pin-sort.scm` and `grid-multiselect-summary.scm`. |
+| **`examples/files`** (`src/main.roc`, `logic/Inspector.roc`) | Upgrade the `"Group by file type"` mode (`cells.grouped`, currently toggling between `Ui.list_box` and single-column `Ui.tree_view` `"Picked files"` over `group_nodes`) to a multi-column pure-Roc `Ui.tree_grid` with sticky headers and four columns: `Name` (`Fill`), `Type` (`Fixed(96)`), `Size` (`Fixed(104)`, `End`, `Tabular`), and `Status` (`Fixed(116)` semantic pill), with expandable file-type groups driven by `cells.expanded`. | Keep `grouped-queue.scm`, `file-queue.scm`, `folder-queue.scm`, `drop-files.scm`, `inspect.scm`, `demo.scm` green; add `tree-grid-columns.scm`. |
+| **`examples/todos`** (`src/main.roc`, `src/TaskList.roc`) | Back task priority ordering with `Engine.OrderedTable` and add in-scene drag-and-drop task reordering (`Advanced.draggable` + `Advanced.drop_zone` on `todo_row` inside `design.task_list`'s vertical `scroll_view`) with keyboard reorder parity (`Alt+Up` / `Alt+Down`). | Keep `demo.scm`, `due-date.scm`, `due-today.scm`, `complete-all.scm`, `notes.scm`, `calendar-bounds.scm`, `civil-entry.scm` green; add `drag-reorder.scm`. |
+| **`examples/fluent`** (`src/main.roc`, `src/GalleryData.roc`) | Upgrade `collections_page` (`"Collections & Data"`): upgrade `"Editable DataGrid"` (`"Component quality metrics"`, `cells.metrics`, `GalleryData.MetricRow`) with `CustomCell` inline coverage progress bars + `Pill` health badges, `PinLeft` on `"Component"`, column resize/reorder, and a sticky totals footer; upgrade `"Sortable ListView"` (`"Control catalog"`, `GalleryData.catalog_rows`) to pure-Roc virtualized `Ui.list_view`; upgrade `"Project explorer"` (`GalleryData.project_tree`) to showcase multi-column `Ui.tree_grid`; and make `"Pinned palettes"` drag-reorderable in-scene. | Refresh `gallery.scm`, `gallery-light.scm`, `gallery-dark.scm`, `gallery-themes.scm`; add `collections-dnd-pinning.scm`. |
+| **`examples/bench`** (`src/Bench.roc`, `src/main.roc`) | Remove `Win.Features.grid` from `native`. Add `VirtualGrid100k` (`"virtual-grid-100k"`) and `StickyGridScroll` (`"sticky-grid-scroll"`) variants to `Bench.Scenario` mounting 100,000 rows × 10 columns (2 pinned left, 1 progress bar, 1 checkbox) to enforce the Section 4.3 zero-turn sub-row scroll, window-shift, thumb-scrub, and handle-ceiling Observatory budgets. | Keep `grid.scm`, `list.scm`, `tree.scm`, `tree-table.scm` green; add `virtual-grid-100k.scm` and `sticky-grid-scroll.scm`. |
+
+### 5.3 Phased, Commit-Sized Implementation Plan
 
 Each phase is a self-contained, reviewable PR/commit series with explicit file scope and exit criteria (zero open questions):
 
@@ -1261,23 +1273,24 @@ Each phase is a self-contained, reviewable PR/commit series with explicit file s
   - `platform/Win.roc`, `platform/main.roc` (expose `Advanced`)
 - **Exit Criteria:** `roc check` and all Roc `expect` tests pass for track encoding, payload decoding (including every error tag), and `VirtualViewport` transitions.
 
-#### Phase 5: Pure-Roc Enterprise `DataGrid`, `ListView`, and `TreeGrid`
+#### Phase 5: Pure-Roc Enterprise `DataGrid`, `ListView`, and `TreeGrid` + Examples Suite Upgrades
 - **Files:**
   - `platform/FluentDataGrid.roc` (`GridController`, `virtual_data_grid`, `TextCell`/`CustomCell`, typed `ColumnEditor`s, resize gripper, column drag-reorder, `PinLeft`/`PinRight` sticky offsets, multi-column sort, header filter popovers, grouping + sticky summary totals, `keyed_table` checkbox multi-select, RFC 4180 `format_csv`)
   - `platform/FluentCollections.roc` (pure-Roc virtualized `virtual_list_view` and `tree_grid` / `tree_view`)
   - `platform/Ui.roc` (export `virtual_data_grid`, `virtual_list_view`, `tree_grid`, `GridController`, `GridColumnDef`, `CellRenderer`, `ColumnEditor`, `format_csv`)
   - `host/src/spec/` (add `scroll-to-index`, `expect-window`, `drag-drop` spec steps)
-- **Exit Criteria:** New enterprise grid example/spec suite exercises 100,000 rows, custom sparkline/progress/checkbox/button cells, all typed editors, column resize/reorder/pinning, multi-sort, header filters, grouping + sticky totals, multi-select, TSV paste, and CSV export.
+  - Examples Suite Upgrades (Section 5.2): `examples/workers/`, `examples/files/`, `examples/todos/`, `examples/fluent/`, `examples/bench/` and their new `.scm` specs (`grid-pin-sort.scm`, `grid-multiselect-summary.scm`, `tree-grid-columns.scm`, `drag-reorder.scm`, `collections-dnd-pinning.scm`, `virtual-grid-100k.scm`, `sticky-grid-scroll.scm`)
+- **Exit Criteria:** All upgraded showcase examples and specs exercise custom cells, typed inline editors, column resize/reorder/pinning, multi-sort, sticky totals, checkbox multi-select, TSV paste, CSV export, multi-column `TreeGrid`, in-scene drag-reorder, and 100,000-row virtual scrolling cleanly with zero new directories in `examples/`.
 
 #### Phase 6: Migrate Legacy `Ui.data_grid`, `Ui.list_view`, and `Ui.tree_view` onto Pure Roc
 - **Files:**
   - `platform/Ui.roc`, `platform/FluentDataGrid.roc`, `platform/FluentCollections.roc` (switch `hosted_data_grid`, `hosted_list_view`, `hosted_tree_view`, `list_row`, `list_cell`, `grid_row`, `grid_cell`, `tree_node` to emit pure-Roc `prim-*` compositions directly; remove `spec-kind="list-view" | "tree-view" | "data-grid"` host interception hooks)
   - `host/src/spec/` (ensure legacy spec locators `(list-view ...)`, `(data-grid ...)`, `(tree-view ...)` resolve cleanly via pure-Roc `a11y-role` + `spec-kind` attributes on the new pure-Roc DOM)
-- **Exit Criteria:** 100% of existing example apps and behavior specs (Starter, Todos, Files, Workers, Appearance, Fluent gallery) pass without modification; differential sync (`ROC_WINDOWS_FULL_SYNC=1` vs incremental) passes cleanly.
+- **Exit Criteria:** 100% of existing and upgraded example apps and behavior specs (`starter`, `todos`, `files`, `workers`, `appearance`, `fluent`, `bench`) pass cleanly; differential sync (`ROC_WINDOWS_FULL_SYNC=1` vs incremental) passes cleanly.
 
 #### Phase 7: Retire `host/src/scene/collections.rs` & Enforce Performance Budgets
 - **Files:**
   - **Remove:** `host/src/scene/collections.rs` (6,671 LOC), `host/src/scene/collections_tests.rs`
-  - **Clean up:** `host/src/scene/mod.rs`, `host/src/scene/surface_bridge.rs` (remove `self.collections` and unlock `apply_fast_sync_changes` for grid cell edits!), `host/src/scene/tokens.rs` (remove legacy `ListViewPalette` / `TreeViewPalette` / `DataGridPalette` structs), `host/src/grants.rs` / `platform/Features.roc` (delete `Win.Features.grid` / `roc_windows_register_grid` cleanly and update examples)
+  - **Clean up:** `host/src/scene/mod.rs`, `host/src/scene/surface_bridge.rs` (remove `self.collections` and unlock `apply_fast_sync_changes` for grid cell edits!), `host/src/scene/tokens.rs` (remove legacy `ListViewPalette` / `TreeViewPalette` / `DataGridPalette` structs), `host/src/grants.rs` / `platform/Features.roc` (delete `Win.Features.grid` / `roc_windows_register_grid` cleanly and remove it from `examples/workers/src/main.roc` and `examples/bench/src/main.roc`)
   - **Docs:** update `docs/architecture.adoc`, `docs/ui.adoc`, `docs/spec-runner.adoc`, `docs/allocations.adoc`
-- **Exit Criteria:** `blueprint run check` green; all Quint models pass; all specs pass; 100,000-row Observatory benchmark capture meets every latency, zero-turn scroll, allocation, and handle budget in Section 4.3; binary size reduced (measured via `--profile size`).
+- **Exit Criteria:** `blueprint run check` green; all Quint models pass; all specs pass; `examples/bench` `virtual-grid-100k.scm` and `sticky-grid-scroll.scm` Observatory benchmark captures meet every latency, zero-turn scroll, allocation, and handle budget in Section 4.3; binary size reduced (measured via `--profile size`).

@@ -533,6 +533,18 @@ Execute on **Windows 11 24H2+ (x64 & ARM64)** across **Narrator**, **NVDA 2024+*
 - [ ] **5. Display & High Contrast Matrix**
   - Repeat `starter` + `fluent` at **150% DPI**, **150% Windows Text Size**, and **High Contrast Aquatic**, verifying UIA bounding rectangles align accurately with rendered controls (checked visually via Accessibility Insights highlight box!).
 
+### 5.4 Examples Suite Upgrades & Fixture Discipline (Zero New Example Apps)
+
+In keeping with the **Examples Suite Stewardship Policy**, this proposal adds **zero new directories under `examples/`**:
+
+- **Live UIA Probe Coverage Across Existing Examples:** `tests/accessibility/run.ps1` and `tests/accessibility/Probe.cs` exercise all 9 existing showcase examples (`counter`, `starter`, `todos`, `files`, `http`, `workers`, `appearance`, `fluent`, `graphics`) alongside the 2 internal test fixtures (`tests/accessibility/progress/` and `tests/accessibility/virtual-grid/` — 11 targets total). The 100k-row `virtual-grid` stress harness remains strictly an internal fixture under `tests/accessibility/virtual-grid/` so `examples/` stays focused on realistic user applications.
+- **Targeted Accessibility Upgrades Applied Directly to Existing Showcase Examples:**
+  - **`examples/todos`** (`src/main.roc`): wire `Assertive` `Ui.announce` / `a11y-announce` on date/form validation errors (`"Enter a valid date."`, invalid draft feedback) so repeated invalid submissions re-announce immediately in Narrator, NVDA, and JAWS.
+  - **`examples/workers`** (`src/main.roc`): wire `Assertive` `Ui.status_text` / `Ui.announce` for failed recount and paste errors (`cells.status`) alongside `DataGrid` header/cell `TableItem` navigation and `F2` inline editor `a11y-name`/`a11y-invalid`.
+  - **`examples/fluent`** (`src/main.roc`): wire `Ui.announce` (`Polite` for theme/toast notifications on `status_overlays_page`, `Assertive` for critical validation alerts), `UIA_ControllerForPropertyId` on `MenuButton` / `DatePicker` / `TimePicker`, and focus restoration on `ContentDialog` and `MenuButton` dismiss.
+  - **`examples/files`** (`src/main.roc`): expose `TreeGrid` row depth and expand/collapse patterns on the grouped `"Picked files"` queue and read-only `UIA_IsReadOnlyAttributeId` on the `"Contents"` preview.
+  - **`examples/http`** (`src/main.roc`): ensure request failures (`cells.error_banner` `InfoBar`) announce `Assertive` while completion summaries (`cells.status`) announce `Polite` once without stealing keyboard focus from the `"URL"` field.
+
 ---
 
 ## 6. Phased Implementation Breakdown
@@ -610,6 +622,8 @@ Each phase is independently testable, lands cleanly without breaking existing te
 - `platform/{FluentControls.roc, FluentLayout.roc, FluentOverlays.roc, FluentPickers.roc, Ui.roc}`:
   - Wire `on_a11y_action` (`Expand`/`Collapse`) on `menu_button`, `submenu`, `date_picker`, `time_picker`.
   - Add `Assertive` announcement level to `Ui.status_text` and emit `a11y-announce` on `Toast`, `InfoBar`, and form validation errors.
+- `examples/{todos,workers,fluent,files,http}/src/main.roc`:
+  - Apply the targeted `Ui.announce` / `Assertive` status & focus-continuity upgrades in Section 5.4 directly to the existing showcase examples (zero new directories in `examples/`).
 - **Tests:** Extend `host/src/scene/collections_tests.rs`, `host/src/scene/overlay_tests.rs`, `host/src/scene/tests.rs`, and live COM tests for overlay open/close focus restoration and `TreeGrid` expand/collapse.
 
 ### Phase 5: Probe & CI Gate Upgrade (`tests/accessibility/` & `.github/workflows/ci.yml`)
@@ -619,9 +633,9 @@ Each phase is independently testable, lands cleanly without breaking existing te
   - Harden `FindMainWindow` against Windows 11 overlays and assert `FrameworkId == "AccessKit"`.
   - Split every example into Tier 1 (`Headless`) and Tier 2 (`Full`) checks.
   - Add probes for `fluent`, `graphics`, and `virtual-grid` (100k rows).
-- `tests/accessibility/virtual-grid/` (minimal Roc fixture mounting a 100k-row `Ui.data_grid`).
+- `tests/accessibility/virtual-grid/` (internal minimal Roc fixture mounting a 100k-row `Ui.data_grid`, strictly under `tests/accessibility/` — zero bloat in `examples/`).
 - `tests/accessibility/run.ps1`:
-  - Add `-Mode Auto|Headless|Full`, expand default examples to all 10 + `virtual-grid`, and run desktop overlay cleanup on both x64 and ARM64 when `-Mode Full`.
+  - Add `-Mode Auto|Headless|Full`, expand default targets to all 9 showcase examples + internal `progress` and `virtual-grid` fixtures, and run desktop overlay cleanup on both x64 and ARM64 when `-Mode Full`.
 - `.github/workflows/ci.yml`:
   - Promote Tier 1 (`tests/accessibility/run.ps1 -Mode Headless`) to an always-on PR CI gate on Windows.
   - Keep Tier 2 (`-Mode Full -FreshStarter`) on interactive ARM64/x64 validation and release pipelines.

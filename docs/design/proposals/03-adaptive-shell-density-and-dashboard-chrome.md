@@ -6,7 +6,7 @@
 - **Primary Modules:**
   - Host Rust: `host/src/media_query.rs`, `host/src/wire.rs`, `host/src/effects.rs`, `host/src/style.rs`, `host/src/scene/tokens.rs`, `host/src/scene/mod.rs`, `host/src/scene/overlay.rs`, `host/src/scene/overlay_bridge.rs`, `host/src/window/mod.rs`, `host/crates/host-a11y/src/tree.rs`
   - Platform Roc: `platform/Dashboard.roc`, `platform/Ui.roc`, `platform/Primitive.roc`, `platform/FluentControls.roc`, `platform/FluentOverlays.roc`, `platform/FluentLayout.roc`, `platform/Win.roc`, `platform/main.roc`
-  - Showcase Example: `examples/dashboard/`
+  - Upgraded Showcase Examples: `examples/fluent/`, `examples/starter/`, `examples/http/`
 
 ---
 
@@ -1441,39 +1441,45 @@ Most required roles already exist in `host/crates/host-a11y/src/tree.rs:807-856`
 2. **Roc `expect` Tests:**
    - `platform/Dashboard.roc`: `breakpoint_from_flags`, `ToastQueue` state machine (push/cap/FIFO promotion/pause/resume/tick/dismiss), `fuzzy_score` ranking, `page_window` ellipsis math, `trim_separators`, `initials`, `GaugeThreshold` selection.
    - `platform/Ui.roc`: 8-segment `appearance_word`, `DialogProps` defaults, `TabsProps` `Document` construction, `StatusBarProps` interactive panes.
-3. **Deterministic Headless `spec_run` Golden Screenshots:**
-   - `dashboard-expanded-light-standard.png` (`1280 × 800`, Light, `Standard` density, Windows 11 Default theme)
-   - `dashboard-expanded-dark-compact.png` (`1280 × 800`, Dark, `Compact` density, Iris theme — verifies tighter 24 DIP controls, 28 DIP rows, 13 DIP body)
-   - `dashboard-medium-rail.png` (`800 × 700` via `ResizeWindow`, Light, `Standard` — verifies automatic `Compact` 48 DIP icon rail + `CommandBar` overflow `...`)
-   - `dashboard-compact-minimal.png` (`520 × 700` via `ResizeWindow`, Dark — verifies `Minimal` hamburger + 2-column `StatStrip`)
-   - `dashboard-overlays-palette-toast.png` (`1280 × 800`, `CommandPalette` open via `Ctrl+K` + `ToastStack` visible bottom-right + `Drawer` slide-over inspector)
-   - `dashboard-high-contrast.png` (`1280 × 800`, Aquatic High Contrast — verifies 2 DIP borders & forced-color legibility)
+3. **Deterministic Headless `spec_run` Golden Screenshots (`examples/fluent`, `examples/starter`, `examples/http`):**
+   - `fluent-expanded-light-standard.png` (`1280 × 800`, Light, `Standard` density, Windows 11 Default theme — `Dashboard.navigation_view` expanded + `CommandBar` + interactive Fluent `StatusBar`)
+   - `fluent-expanded-dark-compact.png` (`1280 × 800`, Dark, `Compact` density, Iris theme — verifies tighter 24 DIP controls, 28 DIP rows, 13 DIP body across `examples/fluent`)
+   - `fluent-medium-rail.png` (`800 × 700` via `ResizeWindow`, Light, `Standard` — verifies automatic `Compact` 48 DIP icon rail + `CommandBar` overflow `...`)
+   - `fluent-compact-minimal.png` (`520 × 700` via `ResizeWindow`, Dark — verifies `Minimal` hamburger + 2-column `StatStrip`)
+   - `fluent-overlays-palette-toast.png` (`1280 × 800`, `CommandPalette` open via `Ctrl+K` + `ToastStack` visible bottom-right + `Drawer` token inspector)
+   - `fluent-high-contrast.png` (`1280 × 800`, Aquatic High Contrast — verifies 2 DIP borders & forced-color legibility)
+   - `starter-commandbar-toast-empty.png` & `http-skeleton-empty.png` (verifying `Dashboard.command_bar`, `toast_stack`, `empty_state`, and `skeleton` in `examples/starter` and `examples/http`)
 
-### 4.6 `examples/dashboard` Showcase Blueprint
+### 4.6 Examples Suite Upgrades (Zero New Example Apps)
 
-Create `examples/dashboard/` ("Operations & Telemetry Console") showcasing every primitive and widget in a realistic executive workspace:
+In keeping with the **Examples Suite Stewardship Policy**, this proposal adds **zero new directories under `examples/`**. Instead, every adaptive shell, density, passive toast, modernized dialog, `Document` tab, interactive `StatusBar`, and `Dashboard` widget is demonstrated inside existing realistic showcase apps:
+
+| Existing Example | Concrete Upgrades Grounded in Current App Code | Behavior & Visual Specs (`examples/*/tests/specs/`) |
+|---|---|---|
+| **`examples/fluent`** (`src/main.roc`, `src/GalleryData.roc`, `src/FluentStyle.roc`) | Replace the hand-rolled `top_bar()` + `Ui.split_pane` + `sidebar()` shell with real `Dashboard.navigation_view` over the 7 `GalleryData.categories` (`tokens`, `basic-input`, `text-pickers`, `collections`, `layout`, `status-overlays`, `graphics`), driven by `Engine.media_changes` responsive breakpoints (`Expanded` 240 DIP pane → `Medium` 48 DIP icon rail → `Compact` minimal overlay drawer). Add a live `Compact` / `Standard` / `Comfortable` density switcher in the header (extending `GalleryData.AppearanceChoice` & syncing `cells.density` to window `Appearance.density` with 0-Roc-turn token re-resolution). Add `Dashboard.command_bar` (with dynamic `...` overflow + `split_button` / `toggle_button`), `Dashboard.breadcrumb_bar`, `Ctrl+K` `Dashboard.command_palette` (fuzzy-searching all 7 categories, 6 themes, modes, backdrops, and density presets), slide-over `Dashboard.drawer` theme inspector (with `Dashboard.property_grid` and `Dashboard.avatar`/`persona` + `PresenceBadge`), and passive `Dashboard.toast_stack` (`ToastQueue`, e.g., `"Applied Iris theme — Undo"`). Upgrade `layout_page` to replace the hand-rolled `metric_tile` helper with `Dashboard.kpi_card`, `Dashboard.stat_strip`, `Dashboard.gauge`, `Dashboard.segmented_control`, `Dashboard.chip_group`, `Dashboard.pagination_bar`, and `Document`-style closable `Ui.tabs` (dirty dot + `+` button). Upgrade `status_overlays_page` with `Dashboard.skeleton` (driven by `"Animate"`), `Dashboard.empty_state`, `Dashboard.rich_tooltip`, `Dashboard.teaching_tip`, and upgraded `content_dialog()` on modernized `Ui.dialog` (`DialogSize`, sticky header/footer, scroll body, `dismiss_on_outside`). Replace legacy Win32 `STATUSCLASSNAMEW` `StatusBar` with the interactive single-surface Fluent `StatusBar` (clickable Theme / Mode / Density / Backdrop panes + status dot). | Refresh `gallery.scm`, `gallery-light.scm`, `gallery-dark.scm`, `gallery-themes.scm` goldens; add `gallery-responsive-compact.scm` and `gallery-overlays.scm` covering Light/Dark, `Compact` density, `Medium` rail (`800×700`), `Compact` minimal (`520×700`), `CommandPalette`+`Toast`+`Drawer`, and Aquatic High Contrast. |
+| **`examples/starter`** (`src/main.roc`, `logic/ReadingList.roc`) | Upgrade the `"Reading list actions"` `Ui.toolbar` inside `design.browse_panel` to `Dashboard.command_bar` (graceful `...` overflow on narrow windows), add `Dashboard.toast_stack` for undoable passive feedback (`"Marked read — Undo"`, `"Removed title — Undo"`), and render `Dashboard.empty_state` inside `design.list_panel` when `rows` matches 0 items (with a `"Clear filter"` action when `cells.filter` is `"unread"` or `"read"`). **D11 note:** adds zero `Win.Features.*` grants (`native` stays `[Win.Features.image_codecs]`) so `scripts/build.roc` `starter.exe` PE dead-stripping checks remain intact. | Keep `reading-list.scm`, `status-narrow.scm`, `demo.scm` green; add `toast-empty-state.scm`. |
+| **`examples/http`** (`src/main.roc`) | Inside `design.response_panel`, replace the blank collapsed `Win.Ui.vstack({}, [])` with `Dashboard.skeleton` shimmer lines while `request.phase != Idle` (active fetch) and `Dashboard.empty_state` before the first request (with a quick `"Fetch example.com"` action button). | Keep `simulated.scm`, `response-preview.scm`, `cancel.scm`, `origin-denied.scm`, `demo.scm` green; add `skeleton-empty-state.scm`. |
+
+Upgraded `examples/fluent` adaptive shell layout:
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ File  Edit  View  Help          [Operations Console]     [Ctrl+K Search...]  │ ← MenuBar + Palette Trigger
-├──────────────────────────────────────────────────────────────────────────────┤
-│ Ops › Production › US-East-1    [+ Deploy ▾] [⟳] [Live ●] [⋯] [Compact|Std] │ ← Breadcrumb + CommandBar + Split/Toggle + Density
+│ Fluent 2 Gallery › Layout      [+ New ▾] [⟳] [Compact|Std|Comf] [Ctrl+K ...] │ ← Breadcrumb + CommandBar + Density + Palette
 ├────────────┬──────────────────────────────────────────────────┬──────────────┤
-│ [☰]        │ [● Overview ×] [Clusters ×] [Alerts (3) ×] [+]   │ Inspector  × │ ← Document Tabs + Inline/Overlay Drawer
-│ ▌Overview  ├──────────────────────────────────────────────────┤              │
-│  Clusters  │ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────┐ │ Cluster-04   │ ← PropertyGrid (copyable)
-│  Deploy    │ │ Uptime   │ │ P99 Lat. │ │ Throughput│ │ CPU  │ │ Region: us-e1│
-│  Alerts 3  │ │ 99.98%   │ │ 14.2 ms  │ │ 42.8k/s  │ │ (78%)│ │ Nodes: 24    │
-│  ────────  │ │ ↗ +0.02% │ │ ↘ -12%   │ │ ↗ +8.4%  │ │Gauge │ │ Owner:       │
-│  Settings  │ └──────────┘ └──────────┘ └──────────┘ └──────┘ │ [AL] Ada L.  │ ← Persona + PresenceBadge
-│  [AL] Ada  │ [Env: Prod ×] [Status: Healthy ✓] [Clear all]    │  ● Available │
-│            │ ┌──────────────────────────────────────────────┐ │              │
-│            │ │ DataGrid (filtered, density-scaled rows)     │ │              │
-│            │ └──────────────────────────────────────────────┘ │ ┌──────────┐ │
-│            │ Showing 1–25 of 142   [25 ▾]   [‹ 1 2 3 … 6 ›]  │ │ ✓ Deployed │ ← Passive ToastStack
-│            │                                                  │ │   [Undo] × │   (PickMode::NotPickable layer)
+│ [☰]        │ [● Overview ×] [Specs ×] [Tokens ×] [+]          │ Inspector  × │ ← Document Tabs + Slide-Over Drawer
+│ ▌Tokens    ├──────────────────────────────────────────────────┤              │
+│  Input     │ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────┐ │ Theme: Iris  │ ← PropertyGrid (copyable tokens)
+│  Text      │ │ Contrast │ │ Frame    │ │ Controls │ │Score │ │ Accent:#635B │
+│  Data      │ │ 7.4:1 AA │ │ 60 FPS   │ │ 42 ready │ │ (94%)│ │ Backdrop:Mic │
+│  Layout    │ │ ↗ Pass   │ │ ↘ 4.1 ms │ │ ↗ +14    │ │Gauge │ │ Reviewer:    │
+│  Overlays  │ └──────────┘ └──────────┘ └──────────┘ └──────┘ │ [AL] Ada L.  │ ← Persona + PresenceBadge
+│  Graphics  │ [Light ×] [Rounded ✓] [Mica ✓] [Clear all]       │  ● Available │
+│  ────────  │ ┌──────────────────────────────────────────────┐ │              │
+│  [AL] Theme│ │ Category Cards (density-scaled Fluent UI)    │ │ ┌──────────┐ │
+│            │ └──────────────────────────────────────────────┘ │ │ ✓ Applied  │ ← Passive ToastStack
+│            │ Showing 1–6 of 42     [6 ▾]    [‹ 1 2 3 … 7 ›]  │ │   [Undo] × │   (PickMode::NotPickable layer)
 ├────────────┴──────────────────────────────────────────────────┴──────────────┤
-│ ● Connected · 14ms │ Theme: Iris ▾ │ Density: Standard ▾ │ Syncing ████░░   │ ← Interactive Fluent StatusBar
+│ ● Ready · Layout │ Theme: Iris ▾ │ Mode: Dark ▾ │ Density: Compact ▾ │ Mica  │ ← Interactive Fluent StatusBar
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -1490,4 +1496,4 @@ Each phase maps to an isolated, mergeable worktree slice with clear ownership an
 | **Phase 3** | Passive Toast Layer, Modernized `Ui.dialog`, Window Accelerators & New UIA Roles | `platform/Ui.roc`, `platform/FluentOverlays.roc`, `platform/Primitive.roc`, `host/src/scene/overlay.rs`, `host/src/scene/overlay_bridge.rs`, `host/src/scene/mod.rs`, `host/crates/host-scene/src/types.rs`, `host/crates/host-a11y/src/tree.rs` | Phase 2 | `Ui.window` mounts `PickMode::NotPickable` toast top layer; `Ui.dialog` delegates to upgraded `FluentOverlays.hosted_dialog` (`DialogSize`, sticky header/footer, scroll body, `dismiss_on_outside`, `initial_focus`, focus trap); `"window-key-down"` bubbling & `F6` landmark cycling; 4 new `A11yRole`s |
 | **Phase 4** | `Ui.tabs` (`Document` Mode) & Interactive Fluent `StatusBar` | `platform/Ui.roc`, `platform/FluentControls.roc`, `host/src/view/mod.rs`, `host/src/window/spec_run.rs` | Phase 2, Phase 3 | Closable `Document` tabs with dirty dot, `+` button, overflow picker, middle-click & `Ctrl+F4`; single-surface interactive Fluent `StatusBar` with clickable panes, status dots, inline progress, and preserved `status_texts()` spec introspection |
 | **Phase 5** | Pure-Roc `Dashboard` Module (`platform/Dashboard.roc`) | `platform/Dashboard.roc` *(new)*, `platform/Win.roc`, `platform/main.roc` | Phases 1–4 | Complete typed APIs for all App Shell (`navigation_view`, `breadcrumb_bar`, `command_bar`, `split_button`, `toggle_button`, `menu_bar`, `command_palette`), Surfaces (`drawer`, `toast_stack`/`ToastQueue`, `skeleton`, `empty_state`), and Executive Widgets (`kpi_card`, `stat_strip`, `metric_tile`, `gauge`, `segmented_control`, `chip`/`chip_group`, `pagination_bar`, `property_grid`, `avatar`/`persona`, `rich_tooltip`, `teaching_tip`) + comprehensive `expect` suite |
-| **Phase 6** | `examples/dashboard` Showcase & Deterministic Visual Verification | `examples/dashboard/` *(new)*, build script registration, headless `spec_run` golden tests | Phase 5 | Full executive dashboard example building & passing all 6 golden screenshot specs (`Light`, `Dark`, `Compact` density, `Medium` rail, `Compact` minimal, `CommandPalette`+`Toast`+`Drawer`, `High Contrast`) + 6-theme WCAG AA contrast audit |
+| **Phase 6** | Examples Suite Upgrades & Deterministic Visual Verification | `examples/fluent/`, `examples/starter/`, `examples/http/`, headless `spec_run` golden `.scm` tests | Phase 5 | Upgraded `examples/fluent` (`Dashboard.navigation_view`, live density switcher, `command_bar`, `Ctrl+K` `command_palette`, `drawer`, `toast_stack`, KPI/gauge/skeleton/empty-state, `Document` tabs, modernized `Ui.dialog`, interactive `StatusBar`), `examples/starter` (`command_bar`, `toast_stack`, `empty_state`, zero extra D11 grants), and `examples/http` (`skeleton`, `empty_state`) passing all golden screenshot specs (`Light`, `Dark`, `Compact` density, `Medium` rail, `Compact` minimal, `CommandPalette`+`Toast`+`Drawer`, `High Contrast`) + 6-theme WCAG AA contrast audit with zero new example directories |

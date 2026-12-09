@@ -1409,17 +1409,22 @@ In spec runs (`host/src/spec/regional.rs`), `LocaleInfo` returns deterministic f
    - `host-a11y`: `SpinButton`, `Alert`, `required`, `active_descendant`, and `controls` (`ControllerFor`) emission and minimal diffing in `A11yTree`.
    - `models/scene_input.qnt`: Extend Quint model to verify `max-length` and `selection-range` preserve the IME composition invariant.
 3. **Layer 3 — Win32 Spec Runner & Accessibility Probe (`blueprint run test-native` & `blueprint run test-accessibility`):**
-   - New showcase/spec app `examples/forms/` exercising every control in a realistic Invoice & Order Entry workspace (including Light, Dark, and High Contrast visual captures).
-   - Spec scenarios (`tests/specs/forms_*.spec`):
-     - Submit empty form → verify all 4 field errors appear simultaneously and focus lands on first invalid `ref`.
-     - Type `"100 * 1.15"` in `NumberBox` + press Enter → verify `"$115.00"` formatted commit; press `ArrowUp` / `PageUp` → verify clamping.
-     - Search async `AutoSuggestBox` with rapid keystrokes → verify debounced fixture fires once, stale query cancelled, ArrowDown + Enter selects option.
-     - `TagPicker` paste `"ops; finance, legal"` → verify 3 chips created; Backspace twice → verify last chip removed.
-     - `DatePicker` click header twice → pick `1975` → `Jul` → `14` (4 clicks total!); `DateRangePicker` click `Quarter to date` preset & hover-select custom range.
-     - `RangeSliderF64` drag → verify `on_change` fires during drag and `on_change_committed` fires exactly once on release.
-     - `MaskedTextField` type `"5551234567"` → verify `"(555) 123-4567"`, Backspace across `"-"` → verify digit deleted.
-     - `Wizard` blocked Next → fix field → Next → Finish; `Ctrl+Z` / `Ctrl+Y` undoes and redoes across fields and clears `guard_leave`.
+   - Upgrade existing showcase apps (`examples/todos`, `examples/workers`, `examples/fluent` — Section 12.5) with zero new directories in `examples/`, including Light, Dark, and High Contrast visual captures.
+   - Behavior spec scenarios (`examples/{todos,workers,fluent}/tests/specs/*.scm`):
+     - `examples/todos`: submit empty/invalid task draft → verify accumulated `Forms.Check` errors appear simultaneously and focus lands on first invalid `ref`; pick `1975` → `Jul` → `14` on `DatePicker` in 4 clicks via `CalendarZoom`; filter tasks via `DateRangePicker` preset & custom range hover preview; verify `Ctrl+Z` / `Ctrl+Y` (`UndoStack`) undoes/redoes task edits and clears dirty guard.
+     - `examples/workers`: type `"100 * 1.15"` in `NumberBox` + press Enter → verify formatted commit; press `ArrowUp` / `PageUp` → verify clamping; filter Stock Counts with `AutoSuggestBox` / `TagPicker` (paste `"Short; Surplus"` → 2 chips; Backspace twice → last chip removed) and `RangeSliderI64` (`on_change_committed` fires once on release).
+     - `examples/fluent`: exercise `FormField` (top & horizontal labels, 5-tone `Feedback`), `NumberBox`, async debounced `AutoSuggestBox` (verify rapid keystrokes cancel stale query and ArrowDown+Enter selects), `TagPicker`, `DateRangePicker`, `MaskedTextField` (type `"5551234567"` → `"(555) 123-4567"`, Backspace across `"-"` deletes digit), `RangeSliderF64` (`on_change_committed`), and `Wizard` (blocked Next → fix field → Next → Finish).
    - External UIA probe verifies `Spinner` (`RangeValue`), `ComboBox` (`ExpandCollapse` + `ControllerFor`), `Alert`, `IsRequiredForForm`, and `ActiveDescendant`.
+
+### 12.5 Examples Suite Upgrades (Zero New Example Apps)
+
+In keeping with the **Examples Suite Stewardship Policy**, this proposal adds **zero new directories under `examples/`**. Every enterprise `Forms` control and validation/history primitive is integrated into existing realistic showcase apps:
+
+| Existing Example | Concrete Upgrades Grounded in Current App Code | Behavior Specs (`examples/*/tests/specs/`) |
+|---|---|---|
+| **`examples/todos`** (`src/main.roc`, `src/TaskList.roc`) | Wrap task creation (`"New to-do"`, `"New due date"`, `"New due time"` inside `design.entry_panel`) in `Forms.form_field` validated via `Forms.Check` record-builder accumulation (non-empty trimmed title, valid civil date, `and_then` cross-field check that due time requires due date, automatic focus jump to first invalid `ref`). Add `Forms.date_range_picker` (with quick presets: `Today`, `Next 7 days`, `This month`, `Overdue`) in `design.filter_panel` alongside `search_box` to filter `visible_todos` by due-date window. Upgrade `"New due date"` and per-row `"Due date for ..."` `Ui.date_field` popups with `CalendarZoom` month/year quick-jump and `Today`/`Clear` footer actions. Wire `Forms.UndoStack` + `Forms.undo_accelerators` (`Ctrl+Z` / `Ctrl+Y`) across add, toggle, notes edit, due-date edit, and remove. | Keep `demo.scm`, `due-date.scm`, `due-today.scm`, `complete-all.scm`, `notes.scm`, `calendar-bounds.scm`, `civil-entry.scm` green; add `form-validation.scm`, `date-range-filter.scm`, and `undo-redo.scm`. |
+| **`examples/workers`** (`src/main.roc`, `src/Stock.roc`) | Upgrade Stock Counts editing & filtering (`cells.counts`, `Stock.Item`): use `Forms.number_box` (`Tabular` numerals, `Inline`/`Compact` steppers, locale grouping via `System.locale_info`, expression commit) for inline `Counted` editing and quick-adjust entry; add `Forms.auto_suggest_box` and `Forms.tag_picker` in `design.commands` to filter by product name (`"Paper"`, `"Labels"`, `"Folders"`, `"Notebooks"`) and variance status tags (`"Matched"`, `"Short"`, `"Surplus"`); and add `Forms.range_slider_i64` (with `on_change_committed` commit-on-release) to filter items by expected/variance quantity range. | Keep `demo.scm`, `edits.scm`, `export.scm`, `paste.scm`, `result.scm`, `row-identity.scm` green; add `number-box-filters.scm`. |
+| **`examples/fluent`** (`src/main.roc`, `src/GalleryData.roc`) | Upgrade `basic_input_page` (`"Basic Input"`) and `text_pickers_page` (`"Text & Pickers"`) to showcase the complete `Forms` suite across Light, Dark, High Contrast, and all 6 `GalleryData.themes`: `Forms.form_field` (top & horizontal label placement, required indicator, all 5 `Feedback` tones: `Clear`, `Info`, `Positive`, `Warning`, `Invalid`), `Forms.number_box` (integer, currency, expression evaluation), upgraded `Forms.range_slider_i64` / `range_slider_f64` (live thumb tooltips, tick marks, commit-on-release, paired `NumberBox` inputs), `Forms.auto_suggest_box`, `Forms.searchable_combo_box`, `Forms.tag_picker`, `Forms.date_range_picker` (with presets & hover preview), upgraded `date_field` (month/year quick-jump + Today/Clear) & `time_field` (optional seconds), `Forms.masked_text_field` (phone/SKU/postal presets), and a 3-step `Forms.wizard` card with per-step `Check` gating and `UndoStack`. | Refresh `gallery.scm`, `gallery-light.scm`, `gallery-dark.scm`, `gallery-themes.scm` goldens; add `forms-controls.scm`. |
 
 ---
 
@@ -1432,7 +1437,7 @@ flowchart LR
     P3["Phase 3<br/>NumberBox &<br/>TextField/Mask"]
     P4["Phase 4<br/>AutoSuggest, Combo<br/>& TagPicker"]
     P5["Phase 5<br/>Pickers Upgrade &<br/>DateRangePicker"]
-    P6["Phase 6<br/>RangeSlider, Wizard,<br/>UndoStack & Showcase"]
+    P6["Phase 6<br/>RangeSlider, Wizard,<br/>UndoStack & Examples"]
 
     P1 --> P3
     P1 --> P4
@@ -1482,9 +1487,9 @@ flowchart LR
   - `platform/Forms.roc` (re-export APIs)
 - **Exit Criteria:** Pure `expect` tests cover leap years, 1753/9999 boundaries, quarter/month/year presets, blackout rejections, and `CivilTime` seconds; Win32 specs confirm 4-click 1975 navigation and range hover preview.
 
-### Phase 6: `RangeSlider` Upgrades, `Wizard` / `Stepper`, `UndoStack` & Showcase App (~2–3 days)
+### Phase 6: `RangeSlider` Upgrades, `Wizard` / `Stepper`, `UndoStack` & Examples Suite Upgrades (~2–3 days)
 - **Files:**
   - `platform/FluentControls.roc` & `platform/Forms.roc` (`range_slider_f64`, `range_slider_i64`, `slider_f64`, `slider_i64`, `on_change_committed`, Escape drag cancel, live thumb value tooltips, `prim-shape` tick marks, paired `NumberBox` inputs)
   - `platform/FormsHistory.roc` (`UndoStack(s)` with coalescing & `saved_revision`, `undo_accelerators`, `wizard` / `stepper` with per-step validation gating)
-  - `examples/forms/` + `tests/specs/forms_*.spec` (comprehensive enterprise showcase app, Win32 behavior specs, UIA accessibility probe verification)
-- **Exit Criteria:** `blueprint run check`, `blueprint run test-native -- --target x64mingw`, and `blueprint run test-accessibility` all pass with zero warnings and verified High Contrast / Narrator output.
+  - Examples Suite Upgrades (Section 12.5): `examples/todos/`, `examples/workers/`, `examples/fluent/` and their `.scm` specs (`form-validation.scm`, `date-range-filter.scm`, `undo-redo.scm`, `number-box-filters.scm`, `forms-controls.scm`) plus UIA accessibility probe verification
+- **Exit Criteria:** `blueprint run check`, `blueprint run test-native -- --target x64mingw`, and `blueprint run test-accessibility` all pass with zero warnings, zero new directories in `examples/`, and verified High Contrast / Narrator output.
