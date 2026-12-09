@@ -963,9 +963,6 @@ split_pane_view = |props, first, second, strip| {
 		{
 			layout: Engine.const(split_container_layout(orientation, props.height)),
 			paint: Engine.const(Primitive.Paint.{ clip: Bool.True }),
-			# TODO(follow-up: host-scene `size` events for prim-box): the native
-			# scene host does not dispatch `Engine.on_size` yet, so the extent stays
-			# `Unmeasured` there and only layout minimums clamp unanchored positions.
 			extra_attrs: [
 				Engine.attr("spec-kind", "split-pane"),
 				Engine.attr("split-orientation", if (orientation == Horizontal) "horizontal" else "vertical"),
