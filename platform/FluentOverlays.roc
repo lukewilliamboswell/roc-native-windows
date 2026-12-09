@@ -122,12 +122,21 @@ FluentOverlays := [].{
 		on_dismiss : HandlerOf(ctx, {}),
 		label : Signal(ctx, Str) ?? Engine.const(""),
 		placement : Placement ?? BottomStart,
+		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
 	## Props for `FluentOverlays.menu_button`. `reference` names the button for
 	## focus return and prefixes its menu's focus references.
 	MenuButtonProps(ctx) := {
 		reference : Str,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		emphasis : FluentControls.ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## Props for `FluentOverlays.hosted_uncontrolled_menu_button`, matching
+	## `Ui.MenuButtonProps` (no caller-supplied `reference` or `open` signal).
+	UncontrolledMenuButtonProps(ctx) := {
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		emphasis : FluentControls.ButtonEmphasis ?? Standard,
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
@@ -219,7 +228,8 @@ FluentOverlays := [].{
 					.concat([
 						Engine.attr("spec-kind", "menu"),
 						Engine.on("overlay-dismiss", dismiss),
-					]),
+					])
+					.concat(props.extra_attrs),
 			},
 			[
 				Engine.when(
@@ -253,6 +263,21 @@ FluentOverlays := [].{
 			facts.map(FluentOverlays.derive),
 			Handle(on_facts),
 		),
+	)
+
+	## Self-hosted uncontrolled `menu_button` for `Ui.menu_button`: manages its
+	## own `open : Bool` state internally via `Engine.state` and follows live
+	## `roc-system-facts` updates without requiring a caller `reference`.
+	hosted_uncontrolled_menu_button : Signal(ctx, Str), UncontrolledMenuButtonProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
+	hosted_uncontrolled_menu_button = |title, props, items| FluentOverlays.hosted_menu_button(
+		title,
+		{
+			reference: "",
+			enabled: props.enabled,
+			emphasis: props.emphasis,
+			tooltip: props.tooltip,
+		},
+		items,
 	)
 
 	## Pure-Roc Fluent 2 context menu (`menu.md` §1 Context menu placement):
@@ -298,6 +323,48 @@ FluentOverlays := [].{
 					tokens,
 				),
 			],
+		)
+	}
+
+	## Self-hosted uncontrolled context menu for `Ui.context_menu`. Keeps
+	## `content : Elem(ctx)` directly in `ctx` while managing open state and
+	## live `roc-system-facts` tokens inside its child menu surface
+	## (`overlay-placement="cursor"`), opening on `overlay-open-request` or
+	## `context-menu` and closing on `overlay-dismiss` or item selection.
+	hosted_uncontrolled_context_menu : List(MenuItem(ctx)), Elem(ctx) -> Elem(ctx)
+	hosted_uncontrolled_context_menu = |items, content| {
+		menu_carrier = Engine.state(
+			{ open: Bool.False, facts: SystemFacts.default_light },
+			|local| {
+				state = local.signal()
+				open = state.map(|s| s.open)
+				tokens = state.map(|s| FluentOverlays.derive(s.facts))
+				on_open = local.set_value(|s, _| { ..s, open: Bool.True })
+				on_dismiss = local.set_value(|s, _| { ..s, open: Bool.False })
+				on_facts = local.set_value(|s, payload| { ..s, facts: SystemFacts.decode(payload) ?? s.facts })
+				FluentOverlays.menu_surface(
+					{
+						reference: "",
+						open,
+						on_dismiss,
+						placement: Cursor,
+						extra_attrs: [
+							Engine.on("overlay-open-request", on_open),
+							Engine.on("context-menu", on_open),
+							Engine.on("roc-system-facts", on_facts),
+						],
+					},
+					lift_items(items),
+					tokens,
+				)
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column }),
+				extra_attrs: [Engine.attr("spec-kind", "context-menu")],
+			},
+			[content, menu_carrier],
 		)
 	}
 
@@ -399,88 +466,19 @@ FluentOverlays := [].{
 	## optional `text.secondary` subtitle, and a separated 24 DIP command area on
 	## `background.solid.base` with 8 DIP between buttons.
 	dialog : DialogProps(ctx), Elem(ctx), Signal(ctx, OverlayTokens) -> Elem(ctx)
-	dialog = |props, content, tokens| {
-		close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
-		has_footer = match props.footer {
-			NoFooter => Bool.False
-			Footer(_) => Bool.True
-		}
-		has_subtitle = props.subtitle.map(|text| !text.is_empty())
-		title_elem = Primitive.text(
-			props.title,
-			{ style: tokens.map(|t| text_paint(t.base.typography.subtitle, t.dialog.title, Wrap)) },
-		)
-		subtitle_elem = Engine.when(
-			has_subtitle,
-			|| Primitive.text(
-				props.subtitle,
-				{ style: tokens.map(|t| text_paint(t.base.typography.body, t.dialog.subtitle, Wrap)) },
-			),
-			|| empty_elem(),
-		)
-		header = Primitive.box(
-			{ layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 4.0 }) },
-			[title_elem, subtitle_elem],
-		)
-		content_area = Primitive.box(
-			{
-				layout: Engine.const(
-					Primitive.Layout.{
-						dir: Column,
-						gap: 12.0,
-						pad: Primitive.edges_all(24.0),
-						grow: 1.0,
-					},
-				),
-				paint: tokens.map(
-					|t| Primitive.Paint.{
-						fill: Color(t.dialog.content_fill),
-						border_color: if (has_footer) Color(t.dialog.separator) else NoBorder,
-						border_width: PerEdge(Primitive.Edges.{ bottom: if (has_footer) 1.0 else 0.0 }),
-					},
-				),
-			},
-			[header, content],
-		)
-		areas = match props.footer {
-			NoFooter => [content_area]
-			Footer(footer) => [
-				content_area,
-				Primitive.box(
-					{
-						layout: Engine.const(
-							Primitive.Layout.{
-								dir: Row,
-								gap: 8.0,
-								pad: Primitive.edges_all(24.0),
-								align: Center,
-								justify: End,
-							},
-						),
-						extra_attrs: [Engine.attr("spec-kind", "dialog-footer")],
-					},
-					[footer],
-				),
-			]
-		}
-		Primitive.box(
-			{
-				layout: props.open.map(|open| overlay_layout(open, Center, dialog_open_layout)),
-				paint: { open: props.open, tokens }.Engine.Signal.map(
-					|{ open, tokens: t }| surface_paint(open, t.dialog.fill, t.dialog.border, t.dialog.border_width, 8.0, Bool.True),
-				),
-				a11y: props.title.map(|name| Primitive.A11y.{ role: Role(Dialog), name }),
-				extra_attrs: overlay_root_attrs(Dialog, props.open, Center, tokens)
-					.concat([
-						Engine.attr("spec-kind", "dialog"),
-						Engine.attr("a11y-modal", "true"),
-						Engine.attr_s("overlay-smoke", tokens.map(|t| FluentTokens.format_rgba(t.dialog.smoke))),
-						Engine.on("overlay-dismiss", close),
-					]),
-			},
-			[Engine.when(props.open, || Primitive.box({ layout: Engine.const(Primitive.Layout.{ dir: Column, grow: 1.0 }) }, areas), || empty_elem())],
-		)
-	}
+	dialog = |props, content, tokens| dialog_view(props, content, tokens, [])
+
+	## Self-hosted Fluent 2 ContentDialog for `Ui.dialog`. Keeps `content` and
+	## optional `footer` directly in `ctx` with static light defaults on the root
+	## `prim-box` while carrying live `roc-system-facts` tokens on a zero-sized
+	## `spec-kind="overlay-theme"` child.
+	hosted_dialog : DialogProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_dialog = |props, content| dialog_view(
+		props,
+		content,
+		Engine.const(FluentOverlays.default_light),
+		[overlay_theme_carrier(Dialog)],
+	)
 
 	# --- Pure helpers (exported for unit testing) ---
 
@@ -1471,7 +1469,10 @@ menu_button_view = |title, props, items, tokens, on_system_facts| Engine.state(
 			},
 		)
 		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
-		on_click = local.set_value(|s, _| { ..s, open: !s.open, pressed: Bool.False })
+		on_click = local.set_value_by(
+			enabled_l,
+			|s, enabled, _| if (enabled) { ..s, open: !s.open, pressed: Bool.False } else { ..s, pressed: Bool.False },
+		)
 		on_key = local.set_value_by(
 			enabled_l,
 			|s, enabled, ev| match ev {
@@ -1617,6 +1618,134 @@ menu_button_view = |title, props, items, tokens, on_system_facts| Engine.state(
 		)
 	},
 )
+
+## Zero-sized `spec-kind="overlay-theme"` carrier subscribing to live
+## `roc-system-facts` updates when an overlay's root `prim-box` must stay in
+## the caller's context `ctx` (e.g. because it hosts an `Elem(ctx)` child).
+overlay_theme_carrier : FluentOverlays.OverlayKind -> Elem(ctx)
+overlay_theme_carrier = |kind| FluentControls.with_system_facts(
+	|facts, facts_attr| {
+		tokens = facts.map(FluentOverlays.derive)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ pos: Absolute, w: Px(0.0), h: Px(0.0) }),
+				extra_attrs: [
+					Engine.attr("spec-kind", "overlay-theme"),
+					facts_attr,
+					Engine.attr_s("overlay-dark", tokens.map(|t| bool_word(t.dark))),
+					Engine.attr_s("overlay-high-contrast", tokens.map(|t| bool_word(t.high_contrast))),
+					Engine.attr_s("overlay-backdrop", tokens.map(|t| FluentOverlays.encode_backdrop(FluentOverlays.backdrop_for(kind, t)))),
+					Engine.attr_s("overlay-smoke", tokens.map(|t| FluentTokens.format_rgba(t.dialog.smoke))),
+					Engine.attr_s("dialog-fill", tokens.map(|t| FluentTokens.format_rgba(t.dialog.fill))),
+					Engine.attr_s("dialog-border", tokens.map(|t| FluentTokens.format_rgba(t.dialog.border))),
+					Engine.attr_s("dialog-content-fill", tokens.map(|t| FluentTokens.format_rgba(t.dialog.content_fill))),
+					Engine.attr_s("dialog-separator", tokens.map(|t| FluentTokens.format_rgba(t.dialog.separator))),
+					Engine.attr_s("dialog-title-color", tokens.map(|t| FluentTokens.format_rgba(t.dialog.title))),
+					Engine.attr_s("dialog-subtitle-color", tokens.map(|t| FluentTokens.format_rgba(t.dialog.subtitle))),
+					Engine.attr_presence(
+						"paint-shadow",
+						tokens.map(
+							|t| match FluentOverlays.shadow_preset(kind, t) {
+								Shadow(name) => Present(name)
+								NoShadow => Absent
+							},
+						),
+					),
+				],
+			},
+			[],
+		)
+	},
+)
+
+dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx), Signal(ctx, FluentOverlays.OverlayTokens), List(Elem(ctx)) -> Elem(ctx)
+dialog_view = |props, content, tokens, theme_carriers| {
+	close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
+	has_footer = match props.footer {
+		NoFooter => Bool.False
+		Footer(_) => Bool.True
+	}
+	has_subtitle = props.subtitle.map(|text| !text.is_empty())
+	title_elem = Primitive.text(
+		props.title,
+		{ style: tokens.map(|t| text_paint(t.base.typography.subtitle, t.dialog.title, Wrap)) },
+	)
+	subtitle_elem = Engine.when(
+		has_subtitle,
+		|| Primitive.text(
+			props.subtitle,
+			{ style: tokens.map(|t| text_paint(t.base.typography.body, t.dialog.subtitle, Wrap)) },
+		),
+		|| empty_elem(),
+	)
+	header = Primitive.box(
+		{ layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 4.0 }) },
+		[title_elem, subtitle_elem],
+	)
+	content_area = Primitive.box(
+		{
+			layout: Engine.const(
+				Primitive.Layout.{
+					dir: Column,
+					gap: 12.0,
+					pad: Primitive.edges_all(24.0),
+					grow: 1.0,
+				},
+			),
+			paint: tokens.map(
+				|t| Primitive.Paint.{
+					fill: Color(t.dialog.content_fill),
+					border_color: if (has_footer) Color(t.dialog.separator) else NoBorder,
+					border_width: PerEdge(Primitive.Edges.{ bottom: if (has_footer) 1.0 else 0.0 }),
+				},
+			),
+		},
+		[header, content],
+	)
+	areas = match props.footer {
+		NoFooter => [content_area]
+		Footer(footer) => [
+			content_area,
+			Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Row,
+							gap: 8.0,
+							pad: Primitive.edges_all(24.0),
+							align: Center,
+							justify: End,
+						},
+					),
+					extra_attrs: [Engine.attr("spec-kind", "dialog-footer")],
+				},
+				[footer],
+			),
+		]
+	}
+	body = Engine.when(
+		props.open,
+		|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ dir: Column, grow: 1.0 }) }, areas),
+		|| empty_elem(),
+	)
+	Primitive.box(
+		{
+			layout: props.open.map(|open| overlay_layout(open, Center, dialog_open_layout)),
+			paint: { open: props.open, tokens }.Engine.Signal.map(
+				|{ open, tokens: t }| surface_paint(open, t.dialog.fill, t.dialog.border, t.dialog.border_width, 8.0, Bool.True),
+			),
+			a11y: props.title.map(|name| Primitive.A11y.{ role: Role(Dialog), name }),
+			extra_attrs: overlay_root_attrs(Dialog, props.open, Center, tokens)
+				.concat([
+					Engine.attr("spec-kind", "dialog"),
+					Engine.attr("a11y-modal", "true"),
+					Engine.attr_s("overlay-smoke", tokens.map(|t| FluentTokens.format_rgba(t.dialog.smoke))),
+					Engine.on("overlay-dismiss", close),
+				]),
+		},
+		theme_carriers.append(body),
+	)
+}
 
 ## Overlay wire encoders, backdrops, light dismiss and shadow presets match the overlay host contract.
 expect {
@@ -1979,6 +2108,80 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+## Uncontrolled self-hosted Wave 4A wrappers (`hosted_uncontrolled_menu_button`,
+## `hosted_uncontrolled_context_menu`, and `hosted_dialog`) compile in any `ctx`,
+## keep `Elem(ctx)` children without lifting, and mount cleanly via Engine.mounts.
+expect {
+	menu_btn_bytes = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				{ grid: Bool.False, count: 0.U32 },
+				|local| {
+					on_unit = local.set_value(|s, _| { ..s, count: s.count + 1 })
+					on_grid = local.set_value(|s, grid| { ..s, grid })
+					items = sample_items(on_unit, on_grid, local.signal().map(|s| s.grid))
+					FluentOverlays.hosted_uncontrolled_menu_button(
+						Engine.const("Actions"),
+						{ emphasis: Accent, tooltip: Engine.const("Open actions") },
+						items,
+					)
+				},
+			),
+		),
+	)
+	ctx_menu_bytes = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				{ grid: Bool.False, count: 0.U32 },
+				|local| {
+					on_unit = local.set_value(|s, _| { ..s, count: s.count + 1 })
+					on_grid = local.set_value(|s, grid| { ..s, grid })
+					items = sample_items(on_unit, on_grid, local.signal().map(|s| s.grid))
+					FluentOverlays.hosted_uncontrolled_context_menu(
+						items,
+						Primitive.text(local.signal().map(|s| "Clicks: ${s.count.to_str()}"), {}),
+					)
+				},
+			),
+		),
+	)
+	dialog_bytes = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				{ open: Bool.True, closed_count: 0.U32 },
+				|local| {
+					open = local.signal().map(|s| s.open)
+					on_close = local.set_value(|s, _| { open: Bool.False, closed_count: s.closed_count + 1 })
+					Primitive.box(
+						{ layout: Engine.const(Primitive.Layout.{ dir: Column }) },
+						[
+							FluentOverlays.hosted_dialog(
+								{
+									title: Engine.const("Confirm action"),
+									subtitle: Engine.const("Are you sure?"),
+									open,
+									on_close_request: on_close,
+									footer: Footer(Primitive.text(Engine.const("OK"), {})),
+								},
+								Primitive.text(local.signal().map(|s| "Closed: ${s.closed_count.to_str()}"), {}),
+							),
+							FluentOverlays.hosted_dialog(
+								{
+									title: Engine.const("Simple dialog"),
+									open: Engine.const(Bool.False),
+									on_close_request: on_close,
+								},
+								Primitive.text(Engine.const("No footer"), {}),
+							),
+						],
+					)
+				},
+			),
+		),
+	)
+	menu_btn_bytes > 0 and ctx_menu_bytes > 0 and dialog_bytes > 0
 }
 
 aquatic_palette : SystemFacts.ContrastPalette

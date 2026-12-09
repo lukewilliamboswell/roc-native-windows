@@ -1512,3 +1512,804 @@ fn unified_scene_popup_shares_overlay_class_and_non_activating_discipline() {
         DestroyWindow(owner);
     }
 }
+
+// =============================================================================
+// OverlayBridge (`scene::overlay::bridge`) unit, live DComp, and live UIA tests
+// =============================================================================
+
+#[test]
+fn bridge_parses_all_overlay_wire_attributes_and_theme_carrier() {
+    use super::overlay::bridge::{
+        DEFAULT_TOOLTIP_DELAY_MS, DEFAULT_TOOLTIP_RESHOW_MS, WireOverlayBackdrop,
+        WireTooltipTrigger, context_menu_open_event, dismiss_reason_word, is_overlay_node,
+        parse_overlay_backdrop, parse_overlay_kind, parse_overlay_placement, parse_overlay_spec,
+        parse_rgba_hex,
+    };
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+
+    // 1. Standalone enum parsers.
+    assert_eq!(parse_overlay_kind(Some("menu")), Some(OverlayKind::Menu));
+    assert_eq!(
+        parse_overlay_kind(Some("flyout")),
+        Some(OverlayKind::Flyout)
+    );
+    assert_eq!(
+        parse_overlay_kind(Some("tooltip")),
+        Some(OverlayKind::Tooltip)
+    );
+    assert_eq!(
+        parse_overlay_kind(Some("dialog")),
+        Some(OverlayKind::Dialog)
+    );
+    assert_eq!(parse_overlay_kind(Some("unknown")), None);
+    assert_eq!(parse_overlay_kind(None), None);
+
+    assert_eq!(
+        parse_overlay_placement(Some("bottom-start"), OverlayKind::Menu),
+        OverlayPlacement::BottomStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("bottom"), OverlayKind::Flyout),
+        OverlayPlacement::Bottom
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("top"), OverlayKind::Tooltip),
+        OverlayPlacement::Top
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("right-start"), OverlayKind::Menu),
+        OverlayPlacement::RightStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("cursor"), OverlayKind::Menu),
+        OverlayPlacement::Cursor
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("center"), OverlayKind::Dialog),
+        OverlayPlacement::CenterInOwner
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("auto"), OverlayKind::Menu),
+        OverlayPlacement::BottomStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("auto"), OverlayKind::Flyout),
+        OverlayPlacement::Top
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("auto"), OverlayKind::Tooltip),
+        OverlayPlacement::Top
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("auto"), OverlayKind::Dialog),
+        OverlayPlacement::CenterInOwner
+    );
+
+    let win11 = BackdropEnvironment {
+        system_backdrops: true,
+        high_contrast: false,
+        transparency: true,
+    };
+    let hc = BackdropEnvironment {
+        high_contrast: true,
+        ..win11
+    };
+    assert_eq!(
+        parse_overlay_backdrop(Some("acrylic"), OverlayKind::Menu),
+        WireOverlayBackdrop::Acrylic
+    );
+    assert_eq!(
+        parse_overlay_backdrop(Some("solid"), OverlayKind::Menu),
+        WireOverlayBackdrop::Solid
+    );
+    assert_eq!(
+        parse_overlay_backdrop(Some("smoke"), OverlayKind::Dialog),
+        WireOverlayBackdrop::Smoke
+    );
+    assert_eq!(
+        WireOverlayBackdrop::Acrylic.resolve(OverlayKind::Menu, win11),
+        OverlayBackdrop::SystemTransient
+    );
+    assert_eq!(
+        WireOverlayBackdrop::Acrylic.resolve(OverlayKind::Menu, hc),
+        OverlayBackdrop::Opaque
+    );
+    assert_eq!(
+        WireOverlayBackdrop::Solid.resolve(OverlayKind::Flyout, win11),
+        OverlayBackdrop::Opaque
+    );
+    assert_eq!(
+        WireOverlayBackdrop::Smoke.resolve(OverlayKind::Dialog, win11),
+        OverlayBackdrop::Opaque
+    );
+
+    assert_eq!(parse_rgba_hex(Some("#0000004D")), Some([0, 0, 0, 0x4D]));
+    assert_eq!(
+        parse_rgba_hex(Some("#202020CC")),
+        Some([0x20, 0x20, 0x20, 0xCC])
+    );
+    assert_eq!(
+        parse_rgba_hex(Some("#112233")),
+        Some([0x11, 0x22, 0x33, 0xFF])
+    );
+    assert_eq!(parse_rgba_hex(Some("invalid")), None);
+    assert_eq!(parse_rgba_hex(None), None);
+
+    assert_eq!(dismiss_reason_word(DismissReason::Escape), "escape");
+    assert_eq!(
+        dismiss_reason_word(DismissReason::OutsideClick),
+        "outside-click"
+    );
+    assert_eq!(
+        dismiss_reason_word(DismissReason::Deactivated),
+        "deactivated"
+    );
+    assert_eq!(dismiss_reason_word(DismissReason::KeyPress), "key-press");
+    assert_eq!(dismiss_reason_word(DismissReason::Replaced), "replaced");
+    assert_eq!(
+        dismiss_reason_word(DismissReason::ParentDismissed),
+        "parent-dismissed"
+    );
+    assert_eq!(
+        dismiss_reason_word(DismissReason::DpiChanged),
+        "dpi-changed"
+    );
+    assert_eq!(dismiss_reason_word(DismissReason::CloseRequest), "close");
+    assert_eq!(
+        dismiss_reason_word(DismissReason::Programmatic),
+        "programmatic"
+    );
+
+    // 2. Wire tree parsing across all four overlay kinds + overlay-theme carrier + context menu helper.
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    // Menu (dark via paint-shadow)
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "overlay-kind", Some("menu"))
+        .attr(1, "overlay-open", Some("true"))
+        .attr(1, "overlay-placement", Some("bottom-start"))
+        .attr(1, "overlay-backdrop", Some("acrylic"))
+        .attr(1, "overlay-dismiss-on-outside", Some("true"))
+        .attr(1, "overlay-modal", Some("false"))
+        .attr(1, "paint-shadow", Some("flyout-dark"))
+        .attr(1, "a11y-name", Some("File Menu"));
+
+    // Flyout (fallback title via `title` attr, explicit non-dismiss)
+    c.element(2, 0, 0, "prim-box")
+        .attr(2, "overlay-kind", Some("flyout"))
+        .attr(2, "overlay-open", Some("false"))
+        .attr(2, "overlay-placement", Some("auto"))
+        .attr(2, "overlay-backdrop", Some("solid"))
+        .attr(2, "overlay-dismiss-on-outside", Some("false"))
+        .attr(2, "title", Some("Inspector"));
+
+    // Tooltip (controlled, custom delays)
+    c.element(3, 0, 0, "prim-box")
+        .attr(3, "overlay-kind", Some("tooltip"))
+        .attr(3, "overlay-open", Some("true"))
+        .attr(3, "overlay-placement", Some("top"))
+        .attr(3, "tooltip-trigger", Some("controlled"))
+        .attr(3, "tooltip-delay-ms", Some("500"))
+        .attr(3, "tooltip-reshow-ms", Some("250"))
+        .attr(3, "tooltip-hide-ms", Some("83"))
+        .attr(3, "a11y-name", Some("Save (Ctrl+S)"));
+
+    // Dialog with zero-sized `spec-kind="overlay-theme"` child overriding light defaults to dark HC
+    c.element(4, 0, 0, "prim-box")
+        .attr(4, "overlay-kind", Some("dialog"))
+        .attr(4, "overlay-open", Some("true"))
+        .attr(4, "overlay-placement", Some("center"))
+        .attr(4, "overlay-backdrop", Some("smoke"))
+        .attr(4, "overlay-dismiss-on-outside", Some("false"))
+        .attr(4, "overlay-modal", Some("true"))
+        .attr(4, "overlay-smoke", Some("#0000004D"))
+        .attr(4, "a11y-name", Some("Delete file?"))
+        .element(5, 4, 0, "prim-box")
+        .attr(5, "spec-kind", Some("overlay-theme"))
+        .attr(5, "overlay-dark", Some("true"))
+        .attr(5, "overlay-backdrop", Some("solid"))
+        .attr(5, "overlay-smoke", Some("#202020CC"));
+
+    // Context menu wrapper (`spec-kind="context-menu"`) with content child and cursor menu
+    c.element(10, 0, 0, "prim-box")
+        .attr(10, "spec-kind", Some("context-menu"))
+        .element(11, 10, 0, "prim-box")
+        .element(12, 11, 0, "prim-text")
+        .element(13, 10, 0, "prim-box")
+        .attr(13, "overlay-kind", Some("menu"))
+        .attr(13, "overlay-open", Some("false"))
+        .attr(13, "overlay-placement", Some("cursor"));
+
+    c.apply(&mut tree).expect("apply wire tree");
+
+    let k1 = tree.key(1).unwrap();
+    let k2 = tree.key(2).unwrap();
+    let k3 = tree.key(3).unwrap();
+    let k4 = tree.key(4).unwrap();
+    let k11 = tree.key(11).unwrap();
+    let k12 = tree.key(12).unwrap();
+    let k13 = tree.key(13).unwrap();
+
+    assert!(is_overlay_node(&tree, k1));
+    assert!(!is_overlay_node(&tree, k11));
+
+    let menu = parse_overlay_spec(&tree, k1).expect("menu spec");
+    assert_eq!(menu.kind, OverlayKind::Menu);
+    assert!(menu.open);
+    assert_eq!(menu.placement, OverlayPlacement::BottomStart);
+    assert_eq!(menu.backdrop, WireOverlayBackdrop::Acrylic);
+    assert!(menu.dismiss_on_outside);
+    assert!(!menu.modal);
+    assert!(menu.dark);
+    assert_eq!(menu.title, "File Menu");
+    assert_eq!(menu.tooltip_trigger, WireTooltipTrigger::Automatic);
+    assert_eq!(menu.tooltip_delay_ms, DEFAULT_TOOLTIP_DELAY_MS);
+    assert_eq!(menu.tooltip_reshow_ms, DEFAULT_TOOLTIP_RESHOW_MS);
+
+    let flyout = parse_overlay_spec(&tree, k2).expect("flyout spec");
+    assert_eq!(flyout.kind, OverlayKind::Flyout);
+    assert!(!flyout.open);
+    assert_eq!(flyout.placement, OverlayPlacement::Top);
+    assert_eq!(flyout.backdrop, WireOverlayBackdrop::Solid);
+    assert!(!flyout.dismiss_on_outside);
+    assert!(!flyout.modal);
+    assert_eq!(flyout.title, "Inspector");
+
+    let tip = parse_overlay_spec(&tree, k3).expect("tooltip spec");
+    assert_eq!(tip.kind, OverlayKind::Tooltip);
+    assert!(tip.open);
+    assert_eq!(tip.placement, OverlayPlacement::Top);
+    assert!(!tip.dismiss_on_outside);
+    assert_eq!(tip.tooltip_trigger, WireTooltipTrigger::Controlled);
+    assert_eq!(tip.tooltip_delay_ms, 500);
+    assert_eq!(tip.tooltip_reshow_ms, 250);
+    assert_eq!(tip.tooltip_hide_ms, 83);
+    assert_eq!(tip.title, "Save (Ctrl+S)");
+
+    let dialog = parse_overlay_spec(&tree, k4).expect("dialog spec");
+    assert_eq!(dialog.kind, OverlayKind::Dialog);
+    assert!(dialog.open);
+    assert_eq!(dialog.placement, OverlayPlacement::CenterInOwner);
+    assert_eq!(dialog.backdrop, WireOverlayBackdrop::Solid);
+    assert!(!dialog.dismiss_on_outside);
+    assert!(dialog.modal);
+    assert!(dialog.dark);
+    assert_eq!(dialog.smoke, Some([0x20, 0x20, 0x20, 0xCC]));
+    assert_eq!(dialog.title, "Delete file?");
+
+    // Right-clicking deeply inside `spec-kind="context-menu"` resolves to the cursor menu child.
+    let ev = context_menu_open_event(&tree, k12).expect("context menu open event");
+    assert_eq!(
+        ev,
+        SceneWireEvent {
+            node: k13,
+            event: "overlay-open-request",
+            payload: String::new(),
+        }
+    );
+    assert!(context_menu_open_event(&tree, k1).is_none());
+}
+
+#[test]
+fn bridge_sync_opens_reuses_nests_submenus_and_closes_cleanly() {
+    use super::overlay::bridge::OverlayBridge;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+
+    let owner = create_owner(w!("OverlayBridge Nesting Test"));
+    let owner_rect = window_rect(owner);
+    let mut bridge = OverlayBridge::new(owner);
+    bridge.set_allow_dcomp(false);
+
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    // Root menu (id 1) with an item (id 2) hosting a nested submenu (id 3)
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "overlay-kind", Some("menu"))
+        .attr(1, "overlay-open", Some("false"))
+        .attr(1, "overlay-placement", Some("bottom-start"))
+        .attr(1, "a11y-name", Some("Root Menu"))
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-w", Some("180"))
+        .attr(1, "fill", Some("#F9F9F9FF"))
+        .element(2, 1, 0, "prim-box")
+        .attr(2, "layout-h", Some("32"))
+        .element(3, 2, 0, "prim-box")
+        .attr(3, "overlay-kind", Some("menu"))
+        .attr(3, "overlay-open", Some("false"))
+        .attr(3, "overlay-placement", Some("right-start"))
+        .attr(3, "a11y-name", Some("Export Submenu"))
+        .attr(3, "layout-dir", Some("column"))
+        .attr(3, "layout-w", Some("160"))
+        .attr(3, "fill", Some("#F9F9F9FF"))
+        .element(4, 3, 0, "prim-box")
+        .attr(4, "layout-h", Some("32"));
+    c.apply(&mut tree).expect("apply initial tree");
+
+    let root_key = tree.key(1).unwrap();
+    let sub_key = tree.key(3).unwrap();
+    let button_anchor = RECT {
+        left: owner_rect.left + 20,
+        top: owner_rect.top + 40,
+        right: owner_rect.left + 140,
+        bottom: owner_rect.top + 72,
+    };
+
+    // Initially closed.
+    bridge
+        .sync_from_wire(&tree, &[root_key, sub_key], |_| Some(button_anchor), 1.0)
+        .expect("sync closed");
+    assert_eq!(bridge.open_count(), 0);
+    assert!(!bridge.is_open(root_key));
+
+    // Open root menu.
+    let mut c = Commands::new();
+    c.attr(1, "overlay-open", Some("true"));
+    c.apply(&mut tree).expect("open root");
+    bridge
+        .sync_from_wire(&tree, &[root_key, sub_key], |_| Some(button_anchor), 1.0)
+        .expect("sync open root");
+    assert_eq!(bridge.open_count(), 1);
+    assert!(bridge.is_open(root_key));
+    let root_hwnd = bridge.active_overlay_hwnd(root_key).expect("root hwnd");
+    let root_id = bridge.active_overlay_id(root_key).expect("root id");
+    assert!(bridge.active_overlay_host(root_key).is_some());
+    assert!(bridge.active_overlay_host_mut(root_key).is_some());
+
+    // Updating content while open reuses the exact same HWND.
+    let mut c = Commands::new();
+    c.attr(1, "a11y-name", Some("Updated Root Menu"));
+    c.apply(&mut tree).expect("update root");
+    bridge
+        .sync_from_wire(&tree, &[root_key, sub_key], |_| Some(button_anchor), 1.0)
+        .expect("resync root");
+    assert_eq!(bridge.active_overlay_hwnd(root_key), Some(root_hwnd));
+    assert_eq!(
+        bridge
+            .active_overlay_spec(root_key)
+            .map(|s| s.title.as_str()),
+        Some("Updated Root Menu")
+    );
+
+    // Open nested submenu: parent-child stacking is established in OverlayStack.
+    let mut c = Commands::new();
+    c.attr(3, "overlay-open", Some("true"));
+    c.apply(&mut tree).expect("open submenu");
+    // Pass `sub_key` BEFORE `root_key` to verify topological parent-before-child sorting.
+    bridge
+        .sync_from_wire(
+            &tree,
+            &[sub_key, root_key],
+            |k| (k == root_key).then_some(button_anchor),
+            1.0,
+        )
+        .expect("sync submenu");
+    assert_eq!(bridge.open_count(), 2);
+    assert!(bridge.is_open(sub_key));
+    let sub_id = bridge.active_overlay_id(sub_key).expect("sub id");
+    assert_eq!(
+        bridge.stack().entry_parent(sub_id),
+        Some(root_id),
+        "nested submenu must stack as child of root menu"
+    );
+
+    // Pressing Escape dismisses ONLY the submenu first and produces `overlay-dismiss`.
+    assert!(bridge.handle_owner_message(WM_KEYDOWN, VK_ESCAPE as WPARAM, 0));
+    assert!(!bridge.is_open(sub_key));
+    assert!(bridge.is_open(root_key));
+    assert_eq!(bridge.open_count(), 1);
+    let events = bridge.drain_events();
+    assert_eq!(
+        events,
+        vec![SceneWireEvent {
+            node: sub_key,
+            event: "overlay-dismiss",
+            payload: "escape".to_owned(),
+        }]
+    );
+
+    // Reopen submenu, then flip root `overlay-open` to `"false"` -> both close with NO spurious dismiss events.
+    bridge
+        .sync_from_wire(
+            &tree,
+            &[root_key, sub_key],
+            |k| (k == root_key).then_some(button_anchor),
+            1.0,
+        )
+        .expect("reopen submenu");
+    assert_eq!(bridge.open_count(), 2);
+    let mut c = Commands::new();
+    c.attr(1, "overlay-open", Some("false"))
+        .attr(3, "overlay-open", Some("false"));
+    c.apply(&mut tree).expect("close both");
+    bridge
+        .sync_from_wire(&tree, &[root_key, sub_key], |_| Some(button_anchor), 1.0)
+        .expect("sync closed both");
+    assert_eq!(bridge.open_count(), 0);
+    assert!(
+        bridge.drain_events().is_empty(),
+        "programmatic close from wire must not emit overlay-dismiss"
+    );
+
+    // Reopen root, then remove it from `WireTree` -> closes cleanly.
+    let mut c = Commands::new();
+    c.attr(1, "overlay-open", Some("true"));
+    c.apply(&mut tree).expect("reopen root");
+    bridge
+        .sync_from_wire(&tree, &[root_key], |_| Some(button_anchor), 1.0)
+        .expect("sync reopen");
+    assert_eq!(bridge.open_count(), 1);
+    let mut c = Commands::new();
+    c.remove(1);
+    c.apply(&mut tree).expect("remove root");
+    bridge
+        .sync_from_wire(&tree, &[], |_| Some(button_anchor), 1.0)
+        .expect("sync after remove");
+    assert_eq!(bridge.open_count(), 0);
+
+    // `dismiss_all` clears everything cleanly.
+    bridge.dismiss_all();
+    assert_eq!(bridge.open_count(), 0);
+
+    drop(bridge);
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn bridge_live_dcomp_menu_renders_clicks_items_and_dismisses() {
+    use super::overlay::bridge::{OVERLAY_TOOLTIP_TIMER_ID, OverlayBridge};
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOVE, WM_TIMER,
+    };
+
+    let owner = create_owner(w!("OverlayBridge Live DComp Menu"));
+    let owner_rect = window_rect(owner);
+    let mut bridge = OverlayBridge::new(owner);
+
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "overlay-kind", Some("menu"))
+        .attr(1, "overlay-open", Some("true"))
+        .attr(1, "overlay-placement", Some("bottom-start"))
+        .attr(1, "overlay-backdrop", Some("acrylic"))
+        .attr(1, "overlay-dismiss-on-outside", Some("true"))
+        .attr(1, "a11y-name", Some("Actions"))
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-w", Some("180"))
+        .attr(1, "fill", Some("#223344FF"))
+        .element(2, 1, 0, "prim-box")
+        .attr(2, "layout-w", Some("100%"))
+        .attr(2, "layout-h", Some("36"))
+        .attr(2, "fill", Some("#223344FF"))
+        .attr(2, "a11y-role", Some("menu-item"))
+        .attr(2, "a11y-name", Some("New File"))
+        .element(3, 1, 0, "prim-box")
+        .attr(3, "layout-w", Some("100%"))
+        .attr(3, "layout-h", Some("36"))
+        .attr(3, "fill", Some("#223344FF"))
+        .attr(3, "a11y-role", Some("menu-item"))
+        .attr(3, "a11y-name", Some("Save"));
+    c.apply(&mut tree).expect("apply menu wire tree");
+
+    let menu_key = tree.key(1).unwrap();
+    let item1_key = tree.key(2).unwrap();
+    let anchor_btn = RECT {
+        left: owner_rect.left + 30,
+        top: owner_rect.top + 50,
+        right: owner_rect.left + 150,
+        bottom: owner_rect.top + 82,
+    };
+
+    bridge
+        .sync_from_wire(&tree, &[menu_key], |_| Some(anchor_btn), 1.0)
+        .expect("open live menu");
+    assert!(bridge.is_open(menu_key));
+    let menu_hwnd = bridge.active_overlay_hwnd(menu_key).expect("menu hwnd");
+    assert!(is_overlay_window(menu_hwnd));
+
+    // Verify offscreen `vello_cpu` capture renders the menu's `#223344FF` pixels.
+    let (w, h, bgra) = try_capture_hwnd(menu_hwnd)
+        .expect("overlay registered as SceneHost")
+        .expect("vello_cpu capture");
+    assert!(w >= 96 && h >= 72, "measured menu size {w}x{h}");
+    let sample = ((16usize) * (w as usize) + 16) * 4;
+    assert_eq!(&bgra[sample..sample + 4], &[0x44, 0x33, 0x22, 0xFF]);
+
+    // Clicking item 1 on the live overlay window produces its `SceneWireEvent`.
+    let pos = ((18u32) << 16) | 20u32;
+    // SAFETY: Synchronous pointer messages to our own overlay window on this UI thread.
+    unsafe {
+        SendMessageW(menu_hwnd, WM_LBUTTONDOWN, 1, pos as LPARAM);
+        SendMessageW(menu_hwnd, WM_LBUTTONUP, 0, pos as LPARAM);
+    }
+    let click_events = bridge.drain_events();
+    assert!(
+        click_events
+            .iter()
+            .any(|ev| ev.node == item1_key && ev.event == "click"),
+        "expected click on item1 ({item1_key}), got {click_events:?}"
+    );
+
+    // Pressing Escape dismisses the menu and produces `overlay-dismiss` ("escape").
+    assert!(bridge.handle_owner_message(WM_KEYDOWN, VK_ESCAPE as WPARAM, 0));
+    assert!(!bridge.is_open(menu_key));
+    let escape_events = bridge.drain_events();
+    assert_eq!(
+        escape_events,
+        vec![SceneWireEvent {
+            node: menu_key,
+            event: "overlay-dismiss",
+            payload: "escape".to_owned(),
+        }]
+    );
+
+    // Reopen menu and test outside click via `handle_owner_message`.
+    bridge
+        .sync_from_wire(&tree, &[menu_key], |_| Some(anchor_btn), 1.0)
+        .expect("reopen menu");
+    assert!(bridge.is_open(menu_key));
+
+    // Outside click near owner's bottom-right (well away from menu and anchor) dismisses & consumes.
+    let far_client_lparam = (((380u32) << 16) | 520u32) as LPARAM;
+    assert!(bridge.handle_owner_message(WM_LBUTTONDOWN, 1, far_client_lparam));
+    assert!(!bridge.is_open(menu_key));
+    let outside_events = bridge.drain_events();
+    assert_eq!(
+        outside_events,
+        vec![SceneWireEvent {
+            node: menu_key,
+            event: "overlay-dismiss",
+            payload: "outside-click".to_owned(),
+        }]
+    );
+
+    // Reopen and verify owner `WM_MOVE` dismisses light-dismiss menu cleanly.
+    bridge
+        .sync_from_wire(&tree, &[menu_key], |_| Some(anchor_btn), 1.0)
+        .expect("reopen menu for move");
+    assert!(!bridge.handle_owner_message(WM_MOVE, 0, 0));
+    assert!(!bridge.is_open(menu_key));
+    let move_events = bridge.drain_events();
+    assert_eq!(
+        move_events,
+        vec![SceneWireEvent {
+            node: menu_key,
+            event: "overlay-dismiss",
+            payload: "deactivated".to_owned(),
+        }]
+    );
+
+    // Tooltip timer message is claimed cleanly by `handle_owner_message`.
+    assert!(bridge.handle_owner_message(WM_TIMER, OVERLAY_TOOLTIP_TIMER_ID, 0));
+
+    drop(bridge);
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn bridge_live_modal_dialog_disables_owner_and_handles_close_and_drop() {
+    use super::overlay::bridge::OverlayBridge;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+
+    let owner = create_owner(w!("OverlayBridge Modal Dialog Test"));
+    assert!(owner_enabled(owner));
+
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "overlay-kind", Some("dialog"))
+        .attr(1, "overlay-open", Some("true"))
+        .attr(1, "overlay-placement", Some("center"))
+        .attr(1, "overlay-backdrop", Some("smoke"))
+        .attr(1, "overlay-dismiss-on-outside", Some("false"))
+        .attr(1, "overlay-modal", Some("true"))
+        .attr(1, "overlay-smoke", Some("#0000004D"))
+        .attr(1, "a11y-name", Some("Confirm Delete"))
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-w", Some("360"))
+        .attr(1, "layout-h", Some("200"))
+        .attr(1, "fill", Some("#F3F3F3FF"))
+        .element(2, 1, 0, "prim-box")
+        .attr(2, "spec-kind", Some("overlay-theme"))
+        .attr(2, "overlay-dark", Some("false"))
+        .attr(2, "overlay-smoke", Some("#0000004D"));
+    c.apply(&mut tree).expect("apply dialog tree");
+    let dialog_key = tree.key(1).unwrap();
+
+    // 1. Open dialog -> owner disabled; WM_CLOSE -> `overlay-dismiss` ("close") + owner re-enabled.
+    let mut bridge = OverlayBridge::new(owner);
+    bridge.set_allow_dcomp(false);
+    bridge
+        .sync_from_wire(&tree, &[dialog_key], |_| None, 1.0)
+        .expect("open dialog");
+    assert!(bridge.is_open(dialog_key));
+    assert!(
+        !owner_enabled(owner),
+        "owner HWND must be disabled while modal dialog is open"
+    );
+    let dialog_hwnd = bridge.active_overlay_hwnd(dialog_key).expect("dialog hwnd");
+    // SAFETY: Synchronous WM_CLOSE to our own live dialog window.
+    unsafe {
+        SendMessageW(dialog_hwnd, WM_CLOSE, 0, 0);
+    }
+    assert!(
+        owner_enabled(owner),
+        "owner HWND must be re-enabled after WM_CLOSE"
+    );
+    let close_events = bridge.drain_events();
+    assert_eq!(
+        close_events,
+        vec![SceneWireEvent {
+            node: dialog_key,
+            event: "overlay-dismiss",
+            payload: "close".to_owned(),
+        }]
+    );
+    assert_eq!(bridge.open_count(), 0);
+
+    // 2. Reopen dialog -> flip `overlay-open` to `"false"` -> owner re-enabled, no spurious dismiss.
+    bridge
+        .sync_from_wire(&tree, &[dialog_key], |_| None, 1.0)
+        .expect("reopen dialog");
+    assert!(!owner_enabled(owner));
+    let mut c = Commands::new();
+    c.attr(1, "overlay-open", Some("false"));
+    c.apply(&mut tree).expect("flip dialog closed");
+    bridge
+        .sync_from_wire(&tree, &[dialog_key], |_| None, 1.0)
+        .expect("sync closed dialog");
+    assert!(
+        owner_enabled(owner),
+        "owner HWND must be re-enabled when overlay-open flips to false"
+    );
+    assert_eq!(bridge.open_count(), 0);
+    assert!(bridge.drain_events().is_empty());
+
+    // 3. Reopen dialog -> drop bridge -> owner re-enabled on Drop.
+    let mut c = Commands::new();
+    c.attr(1, "overlay-open", Some("true"));
+    c.apply(&mut tree).expect("flip dialog open");
+    bridge
+        .sync_from_wire(&tree, &[dialog_key], |_| None, 1.0)
+        .expect("reopen dialog before drop");
+    assert!(!owner_enabled(owner));
+    drop(bridge);
+    assert!(
+        owner_enabled(owner),
+        "owner HWND must be re-enabled when OverlayBridge drops"
+    );
+
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
+    }
+}
+
+#[test]
+fn bridge_live_uia_menu_item_invoke() {
+    use super::overlay::bridge::OverlayBridge;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+    use windows::Win32::UI::Accessibility::UIA_MenuItemControlTypeId;
+
+    let log: Arc<Mutex<Vec<SceneWireEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let (ready_tx, ready_rx) = mpsc::channel::<(usize, usize, usize)>();
+
+    let ui_log = Arc::clone(&log);
+    let ui_thread = std::thread::spawn(move || {
+        QUIT_ON_DESTROY.with(|quit| quit.set(true));
+        let owner = create_owner(w!("OverlayBridge UIA Live Test"));
+        let owner_rect = window_rect(owner);
+        let mut bridge = OverlayBridge::new(owner);
+        bridge.set_allow_dcomp(false);
+
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "overlay-kind", Some("menu"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("bottom-start"))
+            .attr(1, "a11y-role", Some("menu"))
+            .attr(1, "a11y-name", Some("Export Menu"))
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-w", Some("200"))
+            .attr(1, "fill", Some("#F9F9F9FF"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "layout-w", Some("100%"))
+            .attr(2, "layout-h", Some("32"))
+            .attr(2, "a11y-role", Some("menu-item"))
+            .attr(2, "a11y-name", Some("Export PDF"))
+            .attr(2, "a11y-actions", Some("click,focus"))
+            .attr(2, "focusable", Some("true"));
+        c.apply(&mut tree).expect("apply UIA menu tree");
+
+        let menu_key = tree.key(1).unwrap();
+        let item_key = tree.key(2).unwrap();
+        let anchor = RECT {
+            left: owner_rect.left + 40,
+            top: owner_rect.top + 60,
+            right: owner_rect.left + 160,
+            bottom: owner_rect.top + 92,
+        };
+        bridge
+            .sync_from_wire(&tree, &[menu_key], |_| Some(anchor), 1.0)
+            .expect("sync UIA menu");
+        let menu_hwnd = bridge.active_overlay_hwnd(menu_key).expect("menu hwnd");
+
+        ready_tx
+            .send((owner as usize, menu_hwnd as usize, item_key))
+            .expect("send UIA handles");
+
+        let mut msg = MSG::default();
+        // SAFETY: Standard message loop on this UI thread.
+        unsafe {
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                let drained = bridge.drain_events();
+                if !drained.is_empty()
+                    && let Ok(mut guard) = ui_log.lock()
+                {
+                    guard.extend(drained);
+                }
+            }
+        }
+        drop(bridge);
+    });
+
+    let (owner_raw, menu_raw, item_key) = ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("UI thread ready");
+    let owner = owner_raw as HWND;
+    let menu_hwnd = menu_raw as HWND;
+
+    let _apartment = crate::win32::com::Apartment::mta().expect("MTA COM apartment");
+    // SAFETY: Standard UIA client calls against our own test windows.
+    let result = std::panic::catch_unwind(|| unsafe {
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).expect("CUIAutomation");
+        let root = uia
+            .ElementFromHandle(WinRsHwnd(menu_hwnd))
+            .expect("ElementFromHandle(overlay)");
+
+        let item = find_by_name(&uia, &root, "Export PDF");
+        let control_type = item
+            .GetCurrentPropertyValue(UIA_ControlTypePropertyId)
+            .expect("ControlType");
+        assert_eq!(
+            i32::try_from(&control_type).expect("ControlType i32"),
+            UIA_MenuItemControlTypeId.0
+        );
+        let invoke: IUIAutomationInvokePattern = item
+            .GetCurrentPatternAs(UIA_InvokePatternId)
+            .expect("InvokePattern");
+        invoke.Invoke().expect("Invoke()");
+        assert!(
+            wait_for(&log, |event| event.node == item_key
+                && event.event == "click"),
+            "Invoke() on OverlayBridge menu item must drain as SceneWireEvent, got {:?}",
+            log.lock().ok()
+        );
+    });
+
+    // SAFETY: Ask the UI thread to close its owner window and exit.
+    unsafe {
+        PostMessageW(owner, WM_CLOSE, 0, 0);
+    }
+    let _ = ui_thread.join();
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
