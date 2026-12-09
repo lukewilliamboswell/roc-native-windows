@@ -97,15 +97,31 @@ fn apply(
     if changes.iter().all(|batch| batch.is_empty()) {
         return;
     }
-    let Ok(mut host) = host.try_borrow_mut() else {
-        return;
-    };
-    for ((key, slot), buffer) in changes.iter().copied().flatten() {
-        if let Some(Err(code)) = host.attach_layer_buffer(*key, *slot, buffer.clone()) {
-            refused.insert((*key, *slot), code);
+    let (a11y_events, announcements) = {
+        let Ok(mut host) = host.try_borrow_mut() else {
+            return;
+        };
+        let mut attached_any = false;
+        for ((key, slot), buffer) in changes.iter().copied().flatten() {
+            match host.attach_layer_buffer(*key, *slot, buffer.clone()) {
+                Some(Ok(())) => attached_any = true,
+                Some(Err(code)) => {
+                    refused.insert((*key, *slot), code);
+                }
+                None => {}
+            }
         }
+        let _ = host.present_if_dirty();
+        if attached_any {
+            (host.sync_a11y(), host.take_pending_announcements())
+        } else {
+            (None, Vec::new())
+        }
+    };
+    if let Some(events) = a11y_events {
+        events.raise();
     }
-    let _ = host.present_if_dirty();
+    super::a11y::A11yShell::raise_pending_announcements(announcements);
 }
 
 /// Attach (`Some`) or clear (`None`) each slot in `updates` on the hosts

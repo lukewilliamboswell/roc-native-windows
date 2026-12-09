@@ -163,6 +163,19 @@ fn labelled_by_target<'a>(node: &NodeRef<'a>, state: &'a TreeState) -> Option<No
         .find(|target| filter(target) == FilterResult::Include)
 }
 
+fn described_by_targets<'a>(node: &NodeRef<'a>, state: &'a TreeState) -> Vec<NodeRef<'a>> {
+    let explicit = node.data().described_by();
+    if explicit.is_empty() {
+        return Vec::new();
+    }
+    let (_, tree_id) = node.locate();
+    explicit
+        .iter()
+        .filter_map(|desc_id| state.node_by_tree_local_id(*desc_id, tree_id))
+        .filter(|target| filter(target) == FilterResult::Include)
+        .collect()
+}
+
 const RUNTIME_ID_SIZE: usize = 5;
 
 fn runtime_id_from_node_id(id: FullNodeId) -> [i32; RUNTIME_ID_SIZE] {
@@ -749,6 +762,11 @@ impl NodeWrapper<'_> {
     }
 
     fn is_read_only(&self) -> bool {
+        if matches!(self.node.role(), Role::Cell | Role::GridCell) {
+            return self.node.data().is_read_only()
+                || self.node.is_disabled()
+                || !self.node.supports_action(Action::SetValue, &filter);
+        }
         self.node.is_read_only()
     }
 
@@ -845,7 +863,9 @@ impl NodeWrapper<'_> {
 
     fn size_of_set(&self) -> Option<i32> {
         self.node
-            .size_of_set_from_container(&filter)
+            .data()
+            .size_of_set()
+            .or_else(|| self.node.size_of_set_from_container(&filter))
             .and_then(|s| s.try_into().ok())
     }
 
@@ -1373,6 +1393,17 @@ impl IRawElementProviderSimple_Impl for PlatformNode_Impl {
                             }
                         }
                     }
+                    UIA_DescribedByPropertyId => {
+                        let described: Vec<IUnknown> = described_by_targets(&node, state)
+                            .into_iter()
+                            .map(|target| context.get_or_create_platform_node(target.id()))
+                            .map(|result| result.into_interface::<IRawElementProviderSimple>())
+                            .filter_map(|target| target.cast::<IUnknown>().ok())
+                            .collect();
+                        if !described.is_empty() {
+                            result = described.into();
+                        }
+                    }
                     UIA_ControllerForPropertyId => {
                         let controlled: Vec<IUnknown> = node
                             .controls()
@@ -1605,6 +1636,30 @@ macro_rules! properties {
                         UIA_LabeledByPropertyId,
                         Variant::empty(),
                         new_variant,
+                    );
+                }
+
+                let old_described_by: Vec<FullNodeId> =
+                    described_by_targets(old.node, old.node.tree_state)
+                        .into_iter()
+                        .map(|n| n.id())
+                        .collect();
+                let new_described_by_nodes = described_by_targets(self.node, self.node.tree_state);
+                let new_described_by: Vec<FullNodeId> =
+                    new_described_by_nodes.iter().map(|n| n.id()).collect();
+                if old_described_by != new_described_by {
+                    let described: Vec<IUnknown> = new_described_by_nodes
+                        .into_iter()
+                        .map(|target| context.get_or_create_platform_node(target.id()))
+                        .map(|result| result.into_interface::<IRawElementProviderSimple>())
+                        .filter_map(|target| target.cast::<IUnknown>().ok())
+                        .collect();
+                    enqueue_property_change(
+                        queue,
+                        element,
+                        UIA_DescribedByPropertyId,
+                        Variant::empty(),
+                        described.into(),
                     );
                 }
             }

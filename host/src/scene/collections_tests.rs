@@ -1252,6 +1252,7 @@ fn find_uia_by_name(
 
 #[test]
 fn live_uia_tree_expand_collapse_selection_and_grid_value_patterns() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     let events_log: Arc<Mutex<Vec<SceneWireEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let (ready_tx, ready_rx) = mpsc::channel::<usize>();
 

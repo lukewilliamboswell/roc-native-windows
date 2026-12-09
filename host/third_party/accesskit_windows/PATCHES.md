@@ -10,13 +10,18 @@ this vendored patch can be removed cleanly.
 
 ## Upstreamable Patches (PRs 1–5)
 
-### PR 1: Expose `UIA_LabeledByPropertyId` (`src/node.rs`)
+### PR 1: Expose `UIA_LabeledByPropertyId` and `UIA_DescribedByPropertyId` (`src/node.rs`)
 - Resolves explicit `Node::labelled_by()` targets in `GetPropertyValue(UIA_LabeledByPropertyId)`
   to the first live, non-filtered (`FilterResult::Include`) `PlatformNode` as
   `VARIANT(VT_UNKNOWN -> IRawElementProviderSimple)`, returning `VT_EMPTY` when
   empty or pointing only to hidden/removed nodes.
 - Enqueues `UIA_LabeledByPropertyId` property change events when the resolved
   label target changes.
+- Resolves explicit `Node::described_by()` targets in
+  `GetPropertyValue(UIA_DescribedByPropertyId)` to a `VT_ARRAY | VT_UNKNOWN` of
+  live, non-filtered `PlatformNode` providers (returning `VT_EMPTY` when empty)
+  and enqueues `UIA_DescribedByPropertyId` property change events when the
+  resolved target list changes.
 
 ### PR 2: Map Header & HeaderItem Control Types + Sort Status (`src/node.rs`)
 - Maps `Role::ColumnHeader` and `Role::RowHeader` to `UIA_HeaderItemControlTypeId` (`50035`)
@@ -42,6 +47,14 @@ this vendored patch can be removed cleanly.
   `Role::{Cell, GridCell, ColumnHeader, RowHeader}`:
   - `Row`, `Column`, `RowSpan`, `ColumnSpan`, `ContainingGrid`.
   - `GetColumnHeaderItems` and `GetRowHeaderItems`.
+- Honors editable `Role::{Cell, GridCell}` in `NodeWrapper::is_read_only()`
+  (`data().is_read_only() || is_disabled() || !supports_action(Action::SetValue)`),
+  so writable grid cells expose `ValuePattern.IsReadOnly == false` while
+  read-only cells remain `true`.
+- Honors explicit `Node::size_of_set()` before falling back to
+  `size_of_set_from_container()` in `NodeWrapper::size_of_set()` so non-list
+  collections (such as `Role::GraphicsSymbol` marks under `Role::GraphicsObject`)
+  expose their explicit `UIA_SizeOfSetPropertyId`.
 
 ### PR 4: Complete Selection & SelectionItem Patterns (`src/node.rs`, `src/adapter.rs`)
 - Enables `ISelectionProvider` on `Role::Table` in addition to existing

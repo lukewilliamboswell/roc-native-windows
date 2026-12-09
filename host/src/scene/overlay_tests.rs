@@ -1275,6 +1275,7 @@ fn wait_for(log: &Arc<Mutex<Vec<SceneWireEvent>>>, pred: impl Fn(&SceneWireEvent
 
 #[test]
 fn live_uia_overlay_button_invoke_and_status() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     let log: Arc<Mutex<Vec<SceneWireEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let (ready_tx, ready_rx) = mpsc::channel::<(usize, usize)>();
 
@@ -2199,6 +2200,7 @@ fn bridge_live_modal_dialog_disables_owner_and_handles_close_and_drop() {
 
 #[test]
 fn bridge_live_uia_menu_item_invoke() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::overlay::bridge::OverlayBridge;
     use crate::wire::Tree as WireTree;
     use crate::wire_builder::Commands;
@@ -2316,6 +2318,7 @@ fn bridge_live_uia_menu_item_invoke() {
 
 #[test]
 fn bridge_live_uia_focus_bookmark_controller_for_and_lifecycle_events() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     use super::SceneHandle;
     use super::a11y::{A11yShell, handle_wm_getobject_for_hwnd, is_placeholder};
     use super::overlay::bridge::OverlayBridge;

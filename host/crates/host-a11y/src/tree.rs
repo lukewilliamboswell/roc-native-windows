@@ -690,6 +690,18 @@ impl A11yTree {
                     active_text_edits,
                 );
             }
+            if kind != NodeKind::Scroll
+                && matches!(
+                    role,
+                    Role::Grid | Role::Table | Role::TreeGrid | Role::List | Role::Tree
+                )
+                && !sidecar.scroll_metrics.contains_key(&ak_id)
+                && let Some(child_metrics) = exposed
+                    .iter()
+                    .find_map(|&cid| sidecar.scroll_metrics.get(&scene_to_a11y_id(cid)).copied())
+            {
+                sidecar.scroll_metrics.insert(ak_id, child_metrics);
+            }
             // Virtualized tree views lay out rows as flat siblings tagged with
             // `a11y-level` (`1`, `2`, ...). Reconstruct the parent-child
             // `Role::TreeItem` hierarchy so screen readers and UIA clients can

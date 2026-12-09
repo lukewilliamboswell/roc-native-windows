@@ -6,9 +6,10 @@
 #![allow(non_upper_case_globals)]
 
 use accesskit::{
-    Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Node, NodeId, Role,
+    Action, ActionData, ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Role,
     SortDirection, Toggled, TreeId, TreeInfo, TreeUpdate,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use windows as Windows;
@@ -1136,4 +1137,176 @@ fn adapter_new_with_hook_and_provider_for_node() {
 
     assert!(adapter.provider_for_node(MISSING).is_none());
     let _ = Duration::from_millis(0);
+}
+
+#[test]
+fn described_by_cell_writable_size_of_set_and_single_live_region_event() -> Result<()> {
+    const ROOT: NodeId = NodeId(0);
+    const INPUT: NodeId = NodeId(10);
+    const ERR: NodeId = NodeId(11);
+    const GRID: NodeId = NodeId(20);
+    const ROW: NodeId = NodeId(21);
+    const CELL_EDIT: NodeId = NodeId(22);
+    const CELL_RO: NodeId = NodeId(23);
+    const LAYER: NodeId = NodeId(30);
+    const MARK: NodeId = NodeId(31);
+    const STATUS: NodeId = NodeId(40);
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![INPUT, ERR, GRID, LAYER, STATUS]);
+
+    let mut input = Node::new(Role::TextInput);
+    input.set_label("Date");
+    input.set_described_by(vec![ERR]);
+
+    let mut err = Node::new(Role::Status);
+    err.set_label("Invalid date");
+
+    let mut grid = Node::new(Role::Grid);
+    grid.set_label("Stock");
+    grid.set_row_count(1);
+    grid.set_column_count(2);
+    grid.set_children(vec![ROW]);
+
+    let mut row = Node::new(Role::Row);
+    row.set_row_index(0);
+    row.set_children(vec![CELL_EDIT, CELL_RO]);
+
+    let mut cell_edit = Node::new(Role::Cell);
+    cell_edit.set_label("Counted, Row 1");
+    cell_edit.set_value("4");
+    cell_edit.set_row_index(0);
+    cell_edit.set_column_index(0);
+    cell_edit.add_action(Action::SetValue);
+
+    let mut cell_ro = Node::new(Role::Cell);
+    cell_ro.set_label("Expected, Row 1");
+    cell_ro.set_value("4");
+    cell_ro.set_read_only();
+    cell_ro.set_row_index(0);
+    cell_ro.set_column_index(1);
+
+    let mut layer = Node::new(Role::GraphicsObject);
+    layer.set_label("Stages");
+    layer.set_children(vec![MARK]);
+
+    let mut mark = Node::new(Role::GraphicsSymbol);
+    mark.set_label("Source");
+    mark.set_position_in_set(1);
+    mark.set_size_of_set(12);
+
+    let mut status = Node::new(Role::Status);
+    status.set_live(Live::Polite);
+    status.set_label("Fetching...");
+    status.set_value("Fetching...");
+
+    let initial = TreeUpdate {
+        nodes: vec![
+            (ROOT, root),
+            (INPUT, input),
+            (ERR, err),
+            (GRID, grid),
+            (ROW, row),
+            (CELL_EDIT, cell_edit),
+            (CELL_RO, cell_ro),
+            (LAYER, layer),
+            (MARK, mark),
+            (STATUS, status),
+        ],
+        tree: Some(TreeInfo::new(ROOT)),
+        tree_id: TreeId::ROOT,
+        focus: INPUT,
+    };
+
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    scope(
+        "DescribedBy/Cell/SizeOfSet/LiveRegion test",
+        OneShotActivation(Some(initial)),
+        RecordingActionHandler { actions },
+        |s: &Scope| {
+            let root_el = unsafe { s.uia.ElementFromHandle(s.window.0) }?;
+
+            // 1. UIA_DescribedByPropertyId resolves to ERR.
+            let input_el = find_by_name(&s.uia, &root_el, "Date")?;
+            let described = unsafe { input_el.CurrentDescribedBy() }?;
+            assert_eq!(unsafe { described.Length() }?, 1);
+            let desc0 = unsafe { described.GetElement(0) }?;
+            assert_eq!(unsafe { desc0.CurrentName() }?.to_string(), "Invalid date");
+
+            // 2. Role::Cell writable vs read-only ValuePattern.IsReadOnly.
+            let edit_el = find_by_name(&s.uia, &root_el, "Counted, Row 1")?;
+            let edit_val: IUIAutomationValuePattern =
+                unsafe { edit_el.GetCurrentPatternAs(UIA_ValuePatternId) }?;
+            assert!(!unsafe { edit_val.CurrentIsReadOnly() }?.as_bool());
+
+            let ro_el = find_by_name(&s.uia, &root_el, "Expected, Row 1")?;
+            let ro_val: IUIAutomationValuePattern =
+                unsafe { ro_el.GetCurrentPatternAs(UIA_ValuePatternId) }?;
+            assert!(unsafe { ro_val.CurrentIsReadOnly() }?.as_bool());
+
+            // 3. Role::GraphicsSymbol SizeOfSet == 12.
+            let mark_el = find_by_name(&s.uia, &root_el, "Source")?;
+            let size_var = unsafe { mark_el.GetCurrentPropertyValue(UIA_SizeOfSetPropertyId) }?;
+            assert_eq!(i32::try_from(&size_var).unwrap(), 12);
+
+            // 4. LiveRegionChanged event count on single status update (desktop scope, matching ATs).
+            let count = Arc::new(AtomicUsize::new(0));
+            #[implement(IUIAutomationEventHandler)]
+            struct LiveCounter(Arc<AtomicUsize>, i32);
+            impl IUIAutomationEventHandler_Impl for LiveCounter_Impl {
+                fn HandleAutomationEvent(
+                    &self,
+                    sender: windows_core::Ref<'_, IUIAutomationElement>,
+                    _eventid: UIA_EVENT_ID,
+                ) -> Result<()> {
+                    let pid = sender
+                        .as_ref()
+                        .and_then(|el| unsafe { el.CurrentProcessId() }.ok())
+                        .unwrap_or(0);
+                    if pid == self.1 {
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                }
+            }
+            let pid = std::process::id() as i32;
+            let handler: IUIAutomationEventHandler = LiveCounter(Arc::clone(&count), pid).into();
+            let desktop = unsafe { s.uia.GetRootElement() }?;
+            unsafe {
+                s.uia.AddAutomationEventHandler(
+                    UIA_LiveRegionChangedEventId,
+                    &desktop,
+                    TreeScope_Subtree,
+                    None,
+                    &handler,
+                )?;
+            }
+
+            let mut next_status = Node::new(Role::Status);
+            next_status.set_live(Live::Polite);
+            next_status.set_label("HTTP 200");
+            next_status.set_value("HTTP 200");
+            s.update_tree(TreeUpdate {
+                nodes: vec![(STATUS, next_status)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: INPUT,
+            });
+
+            std::thread::sleep(Duration::from_millis(200));
+            unsafe {
+                s.uia.RemoveAutomationEventHandler(
+                    UIA_LiveRegionChangedEventId,
+                    &desktop,
+                    &handler,
+                )?;
+            }
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                1,
+                "single Role::Status live-region update must raise exactly 1 LiveRegionChanged event"
+            );
+            Ok(())
+        },
+    )
 }

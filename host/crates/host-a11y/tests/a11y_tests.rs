@@ -1986,3 +1986,62 @@ fn word_breaker_blink_independent_selection_and_multiline_newlines() {
     assert_eq!(first_run.word_starts(), &[0, 2, 4]);
     assert_eq!(first_run.next_on_line(), None);
 }
+
+#[test]
+fn collection_containers_propagate_child_scroll_metrics_to_sidecar() {
+    let mut scene = Scene::new();
+    let root = add_node(&mut scene, 1, &[("layout-w", "400"), ("layout-h", "300")]);
+
+    let grid = add_node(
+        &mut scene,
+        10,
+        &[
+            ("a11y-role", "grid"),
+            ("a11y-name", "Inventory"),
+            ("layout-w", "360"),
+            ("layout-h", "120"),
+        ],
+    );
+    let scroll = NodeId(11);
+    scene.create_node(scroll, NodeKind::Scroll);
+    scene.set_attr(scroll, "layout-w", "360");
+    scene.set_attr(scroll, "layout-h", "120");
+    scene.set_attr(scroll, "scroll-axis", "y");
+
+    let row = add_node(
+        &mut scene,
+        12,
+        &[
+            ("a11y-role", "row"),
+            ("a11y-name", "Row 1"),
+            ("layout-w", "360"),
+            ("layout-h", "600"),
+        ],
+    );
+
+    scene.set_children(scroll, &[row]);
+    scene.set_children(grid, &[scroll]);
+    scene.set_children(root, &[grid]);
+    scene.set_root(Some(root));
+    scene.layout(400.0, 300.0, 1.0);
+    scene.scroll_to(scroll, 0.0, 240.0);
+
+    let mut tree = A11yTree::new();
+    let (_, sidecar) =
+        tree.build_initial_update_with_sidecar(&mut scene, "GridScroll", &DefaultWordBreaker);
+
+    let scroll_metrics = sidecar
+        .scroll_metrics
+        .get(&scene_to_a11y_id(scroll))
+        .expect("child scroll metrics present");
+    let grid_metrics = sidecar
+        .scroll_metrics
+        .get(&scene_to_a11y_id(grid))
+        .expect("enclosing Grid container must inherit child ScrollA11yMetrics");
+
+    assert_eq!(grid_metrics, scroll_metrics);
+    assert!(grid_metrics.vertically_scrollable());
+    assert!(!grid_metrics.horizontally_scrollable());
+    assert!((grid_metrics.vertical_view_size() - 20.0).abs() < 0.01);
+    assert!((grid_metrics.vertical_scroll_percent().unwrap() - 50.0).abs() < 0.01);
+}

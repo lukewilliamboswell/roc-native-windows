@@ -215,9 +215,17 @@ impl A11yShellInner {
             let Some(node) = scene.node(node_id) else {
                 continue;
             };
-            if node.kind != NodeKind::Scroll {
+            let scroll_node = if node.kind == NodeKind::Scroll {
+                Some(node)
+            } else {
+                node.children
+                    .iter()
+                    .copied()
+                    .find_map(|cid| scene.node(cid).filter(|c| c.kind == NodeKind::Scroll))
+            };
+            let Some(node) = scroll_node else {
                 continue;
-            }
+            };
             let view_w = node.abs_rect.width().max(0.0) as f32;
             let view_h = node.abs_rect.height().max(0.0) as f32;
             let (allow_x, allow_y) = match node.scroll_props.axis {
@@ -834,6 +842,14 @@ pub(super) fn count_virtual_marks(update: &TreeUpdate) {
     }
 }
 
+/// Serialize live Win32/UIA tests in `host::scene` so concurrent test windows
+/// never steal foreground activation and light-dismiss each other's popups.
+#[cfg(test)]
+pub(crate) fn lock_live_uia_test() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1231,6 +1247,7 @@ mod tests {
 
     #[test]
     fn live_uia_single_surface_window_scroll_and_reentrant_borrow() {
+        let _uia_guard = super::lock_live_uia_test();
         let wire_log: Arc<Mutex<Vec<SceneWireEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let (ready_tx, ready_rx) = mpsc::channel::<usize>();
         let (elem_fetched_tx, elem_fetched_rx) = mpsc::channel::<()>();
@@ -1480,6 +1497,7 @@ mod tests {
 
     #[test]
     fn live_uia_labeled_by_headers_grid_table_selection_and_readonly_text() {
+        let _uia_guard = super::lock_live_uia_test();
         let on_actions = Box::new(
             |scene: &mut Scene, _shell: &mut A11yShell, events: Vec<SceneEvent>| {
                 for ev in events {
@@ -1849,6 +1867,7 @@ mod tests {
 
     #[test]
     fn live_uia5_notification_events_repeated_and_unmounted_toast_fallback() {
+        let _uia_guard = super::lock_live_uia_test();
         let harness = LiveShellHarness::spawn(
             "Notification Test",
             |s, _shell, _hwnd| {
@@ -2029,6 +2048,7 @@ mod tests {
 
     #[test]
     fn live_uia_virtualized_100k_grid_item_container_realize_and_scroll() {
+        let _uia_guard = super::lock_live_uia_test();
         const TOTAL_ROWS: usize = 100_000;
         const VISIBLE_ROWS: usize = 20;
         const SCROLL_ID: NodeId = NodeId(2);
@@ -2348,6 +2368,7 @@ mod tests {
 
     #[test]
     fn live_uia_controller_for_force_reannounce_focus_and_realize_reentrancy_guard() {
+        let _uia_guard = super::lock_live_uia_test();
         // 1. RealizeBroker UI-thread re-entrancy guard must never block or deadlock.
         // SAFETY: `GetCurrentThreadId` has no preconditions.
         let this_tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };

@@ -5928,6 +5928,7 @@ mod token_engine_tests {
 
     #[test]
     fn live_uia_combobox_expand_collapse_and_treegrid_toggle_actions() {
+        let _uia_guard = super::a11y::lock_live_uia_test();
         use std::ffi::c_void;
         use std::ptr::{null, null_mut};
         use std::sync::{Arc, Mutex, mpsc};
@@ -6295,6 +6296,7 @@ mod token_engine_tests {
 
     #[test]
     fn live_uia_scene_host_100k_datagrid_realize_preserves_runtime_id() {
+        let _uia_guard = super::a11y::lock_live_uia_test();
         use std::ffi::c_void;
         use std::ptr::{null, null_mut};
         use std::sync::mpsc;

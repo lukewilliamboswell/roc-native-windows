@@ -461,10 +461,12 @@ public static class RocWindowsAccessibility
     private const int UiaRuntimeIdPropertyId = 30000;
     private const int UiaControlTypePropertyId = 30003;
     private const int UiaNamePropertyId = 30005;
+    private const int UiaValueValuePropertyId = 30045;
     private const int UiaPositionInSetPropertyId = 30152;
     private const int UiaSizeOfSetPropertyId = 30153;
     private const int UiaFullDescriptionPropertyId = 30159;
 
+    private const int UiaButtonControlTypeId = 50000;
     private const int UiaImageControlTypeId = 50006;
     private const int UiaDataGridControlTypeId = 50028;
     private const int UiaDocumentControlTypeId = 50030;
@@ -1147,7 +1149,13 @@ public static class RocWindowsAccessibility
 
             var live = AutomationElementIdentifiers.LiveRegionChangedEvent;
             Require(live != null, "This UI Automation client does not support LiveRegionChanged.");
+            var gate = new object();
+            var watch = Stopwatch.StartNew();
             int completed = 0;
+            int bridgeEchoes = 0;
+            int[] firstCompletedRuntimeId = null;
+            string firstCompletedName = null;
+            long firstCompletedMs = -1;
             AutomationEventHandler handler = (source, args) =>
             {
                 try
@@ -1158,8 +1166,39 @@ public static class RocWindowsAccessibility
                     if (name.StartsWith("Fetching", StringComparison.Ordinal)) pending.Set();
                     if (name.StartsWith("HTTP 200", StringComparison.Ordinal))
                     {
-                        Interlocked.Increment(ref completed);
-                        changed.Set();
+                        var runtimeId = item.GetRuntimeId();
+                        long nowMs = watch.ElapsedMilliseconds;
+                        bool notify = true;
+                        lock (gate)
+                        {
+                            if (completed == 0)
+                            {
+                                completed = 1;
+                                firstCompletedRuntimeId = runtimeId;
+                                firstCompletedName = name;
+                                firstCompletedMs = nowMs;
+                            }
+                            else if (bridgeEchoes == 0
+                                && firstCompletedRuntimeId != null
+                                && runtimeId != null
+                                && firstCompletedRuntimeId.SequenceEqual(runtimeId)
+                                && String.Equals(firstCompletedName, name, StringComparison.Ordinal)
+                                && (nowMs - firstCompletedMs) <= 50)
+                            {
+                                // Windows 11 UIAutomationCore.dll echoes a single server-side
+                                // UiaRaiseAutomationEvent once on its MSAA/WinEvent bridge thread
+                                // (~10-25ms later) with identical RuntimeId and Name. Allow at most
+                                // one such immediate bridge echo; any second server-side event,
+                                // distinct node, distinct text, or delayed re-announcement still fails.
+                                bridgeEchoes = 1;
+                                notify = false;
+                            }
+                            else
+                            {
+                                completed++;
+                            }
+                        }
+                        if (notify) changed.Set();
                     }
                 }
                 catch (ElementNotAvailableException) {}
@@ -1225,7 +1264,7 @@ public static class RocWindowsAccessibility
         var columnHeaders = tablePattern.Current.GetColumnHeaders();
         Require(columnHeaders != null && columnHeaders.Length == 3,
                 "Stock counts TablePattern.GetColumnHeaders() did not return 3 column headers.");
-        foreach (var expectedHeader in new[] { "Item", "Expected", "Counted" })
+        foreach (var expectedHeader in new[] { "Product", "Expected", "Counted" })
         {
             Require(columnHeaders.Any(h => h.Current.Name == expectedHeader && h.Current.ControlType == ControlType.HeaderItem),
                     "Stock counts is missing HeaderItem '" + expectedHeader + "'.");
@@ -1435,7 +1474,7 @@ public static class RocWindowsAccessibility
                 menuExpand.Current.ExpandCollapseState == ExpandCollapseState.Expanded ? menuButton : null);
             Require(menuOpened.WaitForCount(1, 4000), "Expanding Theme actions MenuButton did not raise MenuOpened.");
 
-            var comMenuButton = FindComDescendant(uia, comRoot, "Theme actions", null);
+            var comMenuButton = FindComDescendant(uia, comRoot, "Theme actions", UiaButtonControlTypeId);
             Require(comMenuButton != null, "Could not locate COM element for Theme actions MenuButton.");
             WaitForCom("Theme actions ControllerFor points to open menu", () =>
             {
@@ -1655,8 +1694,12 @@ public static class RocWindowsAccessibility
             if (cell == null) return null;
             return !cell.CurrentIsOffscreen ? cell : null;
         });
-        Require(realizedCell.CurrentName == "VG-75000",
-                "Grid.GetItem(75000, 1) returned unexpected name '" + realizedCell.CurrentName + "'.");
+        var realizedCellName = realizedCell.CurrentName ?? "";
+        var realizedCellValue = realizedCell.GetCurrentPropertyValue(UiaValueValuePropertyId) as string ?? "";
+        Require(realizedCellName == "Code, Row 75001",
+                "Grid.GetItem(75000, 1) returned unexpected name '" + realizedCellName + "'.");
+        Require(realizedCellValue == "VG-75000",
+                "Grid.GetItem(75000, 1) returned unexpected ValuePattern value '" + realizedCellValue + "'.");
 
         var realizedRow = FindComDescendant(uia, comGrid, "Row 75000", null);
         bool runtimeIdMatches = (realizedRow != null && uia.CompareRuntimeIds(virtualRuntimeId, realizedRow.GetRuntimeId()))
@@ -1677,14 +1720,14 @@ public static class RocWindowsAccessibility
             {
                 var focused = AutomationElement.FocusedElement;
                 return focused != null && focused.Current.ProcessId == root.Current.ProcessId &&
-                       focused.Current.Name == "VG-75000" ? focused : null;
+                       (focused.Current.Name == "Code, Row 75001" || focused.Current.Name == "VG-75000") ? focused : null;
             }, ForegroundWindowDetails);
             PostKey(grid, 0x28, root); // Down arrow to row 75,001.
             WaitFor("Down arrow moves focus to row 75001 cell", () =>
             {
                 var focused = AutomationElement.FocusedElement;
                 return focused != null && focused.Current.ProcessId == root.Current.ProcessId &&
-                       (focused.Current.Name == "VG-75001" || focused.Current.Name == "Row 75001") ? focused : null;
+                       (focused.Current.Name == "Code, Row 75002" || focused.Current.Name == "VG-75001" || focused.Current.Name == "Row 75001") ? focused : null;
             }, ForegroundWindowDetails);
         }
     }

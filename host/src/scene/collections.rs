@@ -4458,6 +4458,9 @@ pub(crate) struct DataGridWidget {
     snapshot_generation: u64,
     synth_nodes: Vec<NodeId>,
     last_window: ViewportWindow,
+    cell_feedback_announce: HashMap<GridCoord, (u64, String)>,
+    next_feedback_announce_seq: u64,
+    pending_feedback_commit: Option<GridCoord>,
 }
 
 impl DataGridWidget {
@@ -4494,6 +4497,9 @@ impl DataGridWidget {
             snapshot_generation: 0,
             synth_nodes: Vec::new(),
             last_window: ViewportWindow::compute(0, COLLECTION_ROW_HEIGHT_DIP, 0.0, 0.0, 0),
+            cell_feedback_announce: HashMap::new(),
+            next_feedback_announce_seq: 0,
+            pending_feedback_commit: None,
         }
     }
 
@@ -4885,6 +4891,7 @@ impl DataGridWidget {
         self.density = RowDensity::parse(node.attr("row-density"));
         self.columns = columns;
         self.rows = rows;
+        self.reconcile_cell_feedback_announcements();
         self.palette = palette;
         self.revision = self.revision.wrapping_add(1);
 
@@ -4937,6 +4944,38 @@ impl DataGridWidget {
         self.palette = next;
         self.rebuild_scene(scene, targets);
         true
+    }
+
+    /// Track cell validation feedback transitions so every rejected edit emits
+    /// a fresh monotonic `a11y-announce` (`UiaRaiseNotificationEvent`).
+    fn reconcile_cell_feedback_announcements(&mut self) {
+        let mut live_coords = HashSet::new();
+        for row in &self.rows {
+            for (col_idx, cell) in row.cells.iter().enumerate() {
+                let coord = GridCoord::new(&row.key, col_idx);
+                if cell.feedback.is_empty() {
+                    self.cell_feedback_announce.remove(&coord);
+                } else {
+                    live_coords.insert(coord.clone());
+                    let re_committed = self.pending_feedback_commit.as_ref() == Some(&coord);
+                    let changed = self
+                        .cell_feedback_announce
+                        .get(&coord)
+                        .is_none_or(|(_, prev)| prev != &cell.feedback);
+                    if changed || re_committed {
+                        self.next_feedback_announce_seq =
+                            self.next_feedback_announce_seq.saturating_add(1);
+                        self.cell_feedback_announce.insert(
+                            coord,
+                            (self.next_feedback_announce_seq, cell.feedback.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        self.pending_feedback_commit = None;
+        self.cell_feedback_announce
+            .retain(|coord, _| live_coords.contains(coord));
     }
 
     /// Reconcile `selection` and `editor` against the current `rows`, `columns`,
@@ -5486,6 +5525,7 @@ impl DataGridWidget {
             )
         };
         let edited_coord = coord.clone();
+        self.pending_feedback_commit = Some(edited_coord.clone());
         self.editor = GridEditorState::Closed;
         self.revision = self.revision.wrapping_add(1);
         self.rebuild_scene(scene, targets);
@@ -6575,6 +6615,16 @@ impl DataGridWidget {
                     if is_invalid { "true" } else { "false" },
                 );
                 scene.set_attr(cell_id, "a11y-description", &cell.feedback);
+                let cell_coord = GridCoord::new(&row.key, col_idx);
+                if let Some((seq, text)) = self.cell_feedback_announce.get(&cell_coord)
+                    && !text.is_empty()
+                {
+                    let announce =
+                        format!("{seq}|assertive|action-aborted|roc.grid.validation|{text}");
+                    scene.set_attr(cell_id, "a11y-announce", &announce);
+                } else {
+                    scene.set_attr(cell_id, "a11y-announce", "");
+                }
                 scene.set_attr(cell_id, "a11y-value-text", &cell.value);
                 scene.set_attr(
                     cell_id,

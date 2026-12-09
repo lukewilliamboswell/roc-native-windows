@@ -609,6 +609,7 @@ fn wait_for_event(
 
 #[test]
 fn live_uia_status_button_slider_and_cjk_text_input() {
+    let _uia_guard = super::a11y::lock_live_uia_test();
     let events_log: Arc<Mutex<Vec<SceneWireEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let sel_reply: Arc<Mutex<Option<(usize, usize)>>> = Arc::new(Mutex::new(None));
     let (ready_tx, ready_rx) = mpsc::channel::<usize>();
