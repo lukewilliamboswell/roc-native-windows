@@ -190,6 +190,17 @@ pub enum LayoutDir {
     Stack,
 }
 
+/// CSS Grid column track specification (`layout-grid-columns` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum GridColumns {
+    #[default]
+    None,
+    /// `fixed:<N>` (`N >= 1`): `N` equal `1fr` columns.
+    Fixed(u16),
+    /// `auto-fill:<min_w>` (`min_w > 0.0`): responsive `repeat(auto-fill, minmax(<min_w>px, 1fr))`.
+    AutoFill(f32),
+}
+
 /// Horizontal alignment for `prim-text` (`text-align` wire attr).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextAlign {
