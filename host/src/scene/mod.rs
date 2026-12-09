@@ -15,6 +15,7 @@ pub(crate) mod split_pane;
 pub(crate) mod surface_bridge;
 pub(crate) mod system_facts;
 pub(crate) mod tokens;
+pub(crate) mod uia_ext;
 
 pub(crate) mod collections;
 #[cfg(test)]
