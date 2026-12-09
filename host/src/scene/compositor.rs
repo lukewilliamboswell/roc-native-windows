@@ -2,6 +2,7 @@
 //! loading (zero static `d3d11.dll`/`dxgi.dll`/`dcomp.dll` imports, preserving
 //! D11 feature gating) and GDI `SetDIBitsToDevice` software fallback.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
@@ -104,8 +105,77 @@ fn load_comp_dlls() -> Option<&'static CompDlls> {
         .as_ref()
 }
 
+/// Per-UI-thread D3D11 + DXGI + DirectComposition device bundle shared across
+/// all `DirectCompSurface` instances on the same thread. Sharing a single
+/// device pair avoids allocating ~5-8 MiB of driver heap per `Control::Scene`
+/// HWND and follows DirectComposition's recommended one-device-per-thread model.
+#[derive(Clone)]
+struct SharedDCompDevice {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    factory: IDXGIFactory2,
+    dcomp: IDCompositionDevice,
+}
+
+thread_local! {
+    static SHARED_DCOMP: RefCell<Option<SharedDCompDevice>> = const { RefCell::new(None) };
+}
+
+fn create_shared_dcomp() -> Option<SharedDCompDevice> {
+    let dlls = load_comp_dlls()?;
+    let (device, context) = create_d3d11_device(dlls, D3D_DRIVER_TYPE_HARDWARE)
+        .or_else(|| create_d3d11_device(dlls, D3D_DRIVER_TYPE_WARP))?;
+
+    let dxgi_device: IDXGIDevice = device.cast().ok()?;
+    // SAFETY: COM calls on valid thread-owned DXGI/DirectComposition interfaces.
+    unsafe {
+        let adapter = dxgi_device.GetAdapter().ok()?;
+        let factory: IDXGIFactory2 = adapter.GetParent().ok()?;
+
+        let mut dcomp_raw: *mut c_void = null_mut();
+        let hr = (dlls.dcomp_create_device)(
+            dxgi_device.as_raw(),
+            &IDCompositionDevice::IID,
+            &mut dcomp_raw,
+        );
+        if hr.is_err() || dcomp_raw.is_null() {
+            return None;
+        }
+        let dcomp = IDCompositionDevice::from_raw(dcomp_raw);
+        Some(SharedDCompDevice {
+            device,
+            context,
+            factory,
+            dcomp,
+        })
+    }
+}
+
+fn acquire_shared_dcomp() -> Option<SharedDCompDevice> {
+    SHARED_DCOMP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(existing) = slot.as_ref() {
+            // SAFETY: COM call on thread-owned D3D11 device; `S_OK` means live.
+            let alive = unsafe { existing.device.GetDeviceRemovedReason().is_ok() };
+            if alive {
+                return Some(existing.clone());
+            }
+            *slot = None;
+        }
+        let created = create_shared_dcomp()?;
+        *slot = Some(created.clone());
+        Some(created)
+    })
+}
+
+fn reset_shared_dcomp() {
+    SHARED_DCOMP.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
 struct DirectCompSurface {
-    _device: ID3D11Device,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -122,19 +192,12 @@ struct DirectCompSurface {
 
 impl DirectCompSurface {
     fn create(hwnd: HWND, width: u32, height: u32) -> Option<Self> {
-        let dlls = load_comp_dlls()?;
+        let shared = acquire_shared_dcomp()?;
         let w = width.max(1);
         let h = height.max(1);
 
-        let (device, context) = create_d3d11_device(dlls, D3D_DRIVER_TYPE_HARDWARE)
-            .or_else(|| create_d3d11_device(dlls, D3D_DRIVER_TYPE_WARP))?;
-
-        let dxgi_device: IDXGIDevice = device.cast().ok()?;
         // SAFETY: COM calls on valid thread-owned DXGI/DirectComposition interfaces.
         unsafe {
-            let adapter = dxgi_device.GetAdapter().ok()?;
-            let factory: IDXGIFactory2 = adapter.GetParent().ok()?;
-
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
                 Height: h,
@@ -151,30 +214,24 @@ impl DirectCompSurface {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
-            let swap_chain = factory
-                .CreateSwapChainForComposition(&device, &desc, None)
+            let swap_chain = shared
+                .factory
+                .CreateSwapChainForComposition(&shared.device, &desc, None)
                 .ok()?;
 
-            let mut dcomp_raw: *mut c_void = null_mut();
-            let hr = (dlls.dcomp_create_device)(
-                dxgi_device.as_raw(),
-                &IDCompositionDevice::IID,
-                &mut dcomp_raw,
-            );
-            if hr.is_err() || dcomp_raw.is_null() {
-                return None;
-            }
-            let dcomp = IDCompositionDevice::from_raw(dcomp_raw);
-            let target = dcomp.CreateTargetForHwnd(WinRsHwnd(hwnd), true).ok()?;
-            let visual = dcomp.CreateVisual().ok()?;
+            let target = shared
+                .dcomp
+                .CreateTargetForHwnd(WinRsHwnd(hwnd), true)
+                .ok()?;
+            let visual = shared.dcomp.CreateVisual().ok()?;
             visual.SetContent(&swap_chain).ok()?;
             target.SetRoot(&visual).ok()?;
-            dcomp.Commit().ok()?;
+            shared.dcomp.Commit().ok()?;
 
             Some(Self {
-                _device: device,
-                context,
-                dcomp,
+                device: shared.device,
+                context: shared.context,
+                dcomp: shared.dcomp,
                 _target: target,
                 _visual: visual,
                 swap_chain,
@@ -184,6 +241,11 @@ impl DirectCompSurface {
                 needs_full: true,
             })
         }
+    }
+
+    fn is_device_lost(&self) -> bool {
+        // SAFETY: COM call on thread-owned D3D11 device.
+        unsafe { self.device.GetDeviceRemovedReason().is_err() }
     }
 
     /// Upload the changed parts of `pixels` (a `w * h` BGRA frame) and
@@ -384,9 +446,12 @@ impl Compositor {
         if let Some(bytes) = uploaded {
             work::add(Op::SceneUpload, bytes);
         } else if !hwnd.is_null() {
-            // If DirectComposition lost device or failed, drop it and blit via GDI.
-            if self.dcomp.is_some() {
-                self.dcomp = None;
+            // If DirectComposition lost device or failed, drop it (clearing the
+            // shared thread-local device if removed) and blit via GDI.
+            if let Some(surface) = self.dcomp.take()
+                && surface.is_device_lost()
+            {
+                reset_shared_dcomp();
             }
             // SAFETY: `hwnd` is a live window on this UI thread.
             let hdc = unsafe { GetDC(hwnd) };
