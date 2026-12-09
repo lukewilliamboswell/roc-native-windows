@@ -794,13 +794,13 @@ pub(crate) mod os {
         }
     }
 
+    #[cfg(windows)]
     impl Drop for ThreadHandle {
         fn drop(&mut self) {
-            #[cfg(windows)]
             // SAFETY: The handle is open and closed once.
             unsafe {
-                CloseHandle(self.raw)
-            };
+                CloseHandle(self.raw);
+            }
         }
     }
 }

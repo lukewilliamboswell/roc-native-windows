@@ -247,7 +247,7 @@ public static class RocWindowsAccessibility
         Invoke(Find(root, "Add", ControlType.Button));
         var report = Find(root, "Titles", ControlType.List, ControlType.DataGrid, ControlType.Table);
         Find(report, "Status", ControlType.HeaderItem, ControlType.DataItem);
-        var row = Find(report, "Accessibility proof", ControlType.DataItem, ControlType.ListItem);
+        var row = Find(report, "Accessibility proof", ControlType.ListItem, ControlType.DataItem);
         var selection = Pattern<SelectionItemPattern>(row, SelectionItemPattern.Pattern);
         selection.Select();
         WaitFor("Reading List row selected", () => selection.Current.IsSelected ? row : null);
