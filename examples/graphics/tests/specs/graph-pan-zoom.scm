@@ -1,0 +1,15 @@
+(test "the wheel pans the graph, a pinch zooms it and a drag pans it back"
+  (setup (window-size 1000 760))
+  (steps
+    (select (tabs "Views") "graph")
+    (expect-visible (text "Graph: Zoom 1.00x, pan 0, 0"))
+    (wheel (test-id "graph") 500 500 0 48)
+    (expect-visible (text "Graph: Zoom 1.00x, pan 0, -48"))
+    (await-work)
+    (expect-canvas-pixel (test-id "graph") 60 102 "#B57D00" 2)
+    (pinch (test-id "graph") 500 500 2.0)
+    (expect-visible (text "Graph: Zoom 2.00x, pan -360, -246"))
+    (await-work)
+    (expect-canvas-pixel (test-id "graph") 360 54 "#009A70" 2)
+    (drag (test-id "graph") 100 900 200 900 5)
+    (expect-visible (text "Graph: Zoom 2.00x, pan -288, -246"))))
