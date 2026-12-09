@@ -477,9 +477,27 @@ impl App {
             self.publish_buffers(buffers, &BTreeSet::new())?;
         }
         let (images, resized) = self.rasters.poll()?;
-        // Arrived rasters share the tick's one flush with its turns.
+        // Arrived rasters share the tick's one flush with its turns, except
+        // top-level SceneHost surfaces when no tree sync is pending, which
+        // upload decoded bitmaps directly into SceneHost.
         if self.publish_rasters(images) {
-            self.unsynced = true;
+            if self.unsynced {
+                // Upcoming flush will apply all pending rasters together.
+            } else {
+                let mut needs_flush = false;
+                for surface in self.surface.surfaces_mut() {
+                    if surface.rasters_pending() {
+                        if surface.has_scene_host() {
+                            surface.sync_rasters(&self.tree)?;
+                        } else {
+                            needs_flush = true;
+                        }
+                    }
+                }
+                if needs_flush {
+                    self.unsynced = true;
+                }
+            }
         }
         for update in resized {
             if let Some(owner) = self.surface.for_key(&self.tree, update.key)
@@ -854,7 +872,31 @@ impl App {
     }
 
     fn spec_surfaces(&self) -> Vec<SpecSurface> {
-        self.surface.all()
+        let mut surfaces = self.surface.all();
+        let mut extra_dialogs = Vec::new();
+        for surface in &mut surfaces {
+            if surface.is_dialog {
+                continue;
+            }
+            if let Some(view) = self.surface.at(surface.id) {
+                for (dialog_key, overlay_hwnd, title, modal) in view.overlay_dialogs(&self.tree) {
+                    if modal {
+                        surface.blocked = true;
+                    }
+                    extra_dialogs.push(SpecSurface {
+                        id: dialog_key,
+                        handle: overlay_hwnd,
+                        root: dialog_key,
+                        title,
+                        is_dialog: true,
+                        blocked: false,
+                        owner: Some(surface.id),
+                    });
+                }
+            }
+        }
+        surfaces.extend(extra_dialogs);
+        surfaces
     }
 
     fn select_surface(&mut self, id: Key) -> Result<()> {
@@ -2061,16 +2103,15 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 return Ok((owner, false, true));
             }
         }
-        // Composited `prim-*` scenes handle Tab, Enter, Space, arrows, and IME
-        // directly in `SceneHost` rather than through Win32 `IsDialogMessageW`.
-        if app
+        // Composited `prim-*` scenes handle Tab, Space, arrows, and IME
+        // directly in `SceneHost` rather than through Win32 `IsDialogMessageW`,
+        // while preserving window-level Alt+F4 fullscreen close, dialog Escape,
+        // and Enter default-button activation (when focus does not consume Enter).
+        let is_scene = app
             .surface
             .at(id)
             .is_some_and(crate::view::Surface::has_scene_host)
-            || crate::scene::lookup_host(message.hwnd).is_some()
-        {
-            return Ok((owner, true, false));
-        }
+            || crate::scene::lookup_host(message.hwnd).is_some();
         if message.message == WM_SYSKEYDOWN
             && message.wParam as u16 == VK_F4
             && message.lParam & (1 << 29) != 0
@@ -2080,6 +2121,34 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 app.request_close(id)?;
             }
             return Ok((owner, false, true));
+        }
+        if is_scene {
+            if message.message == WM_KEYDOWN {
+                let key = message.wParam as u16;
+                let plain = modifiers() == 0;
+                // SAFETY: Query focus on this UI thread before native handlers run.
+                let focus = unsafe { GetFocus() };
+                if plain
+                    && matches!(key, VK_RETURN | VK_ESCAPE)
+                    && (app
+                        .surface
+                        .at(id)
+                        .is_some_and(|s| s.editor_composing(focus))
+                        || modal::has_open_popup(focus))
+                {
+                    return Ok((owner, true, false));
+                }
+                if key == VK_ESCAPE && app.surface.is_dialog(id) && plain {
+                    if message.lParam & (1 << 30) == 0 {
+                        app.request_close(id)?;
+                    }
+                    return Ok((owner, false, true));
+                }
+                if key == VK_RETURN && plain && app.enter(focus, Some(message))? {
+                    return Ok((owner, false, true));
+                }
+            }
+            return Ok((owner, true, false));
         }
         if app.surface_key(message)? {
             return Ok((owner, false, true));
@@ -2538,7 +2607,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                         }
                         WM_SIZE => {
                             if let Some(surface) = app.surface.at_mut(id) {
-                                surface.arrange(&app.tree)?;
+                                surface.resize(&app.tree)?;
                                 surface.reveal_focus(&app.tree, true)?;
                             }
                         }
@@ -2910,12 +2979,38 @@ pub(crate) fn ole_drag_over(window: HWND, client_pt: POINT) -> (Option<HWND>, bo
         };
         if let Some(target) = surface.drop_target(&app.tree, client_pt) {
             let accepts = app.tree.event(target, "drop").is_some();
+            if surface.has_scene_host() {
+                surface.set_scene_drop_active(accepts.then_some(target));
+                return (None, accepts);
+            }
             let hwnd = accepts.then(|| surface.spec_handle(target)).flatten();
             return (hwnd, accepts);
+        }
+        if surface.has_scene_host() {
+            surface.set_scene_drop_active(None);
         }
         let accepts = app.tree.event(id, "drop").is_some();
         (None, accepts)
     })
+}
+
+/// Clear any active scene drop-target highlight when an OLE drag leaves
+/// `window`, finishes dropping, or revokes its drop target.
+pub(crate) fn ole_drag_leave(window: HWND) {
+    APP.with(|state| {
+        let Ok(state) = state.try_borrow() else {
+            return;
+        };
+        let Some(app) = state.as_ref() else {
+            return;
+        };
+        if let Some(id) = app.surface.for_handle(window)
+            && let Some(surface) = app.surface.at(id)
+            && surface.has_scene_host()
+        {
+            surface.set_scene_drop_active(None);
+        }
+    });
 }
 
 /// Deliver paths dropped via OLE `IDropTarget::Drop` through the same pipeline
@@ -6052,5 +6147,308 @@ mod turn_tests {
         );
         let kept = crate::scene::buffers::layer_geometry(layer).unwrap();
         assert!(std::sync::Arc::ptr_eq(&geometry, &kept));
+    }
+
+    #[test]
+    fn single_surface_spec_runner_supports_overlay_dialog_drop_files_and_focus_steps() {
+        use crate::spec::plan::Step;
+        use crate::wire_builder::Commands;
+
+        crate::effects::register_files_for_tests();
+        let _ole = crate::win32::com::Apartment::ole().expect("OleInitialize");
+        register_test_class();
+        let window = create_window("single-surface-spec").unwrap();
+        // SAFETY: Give the test window concrete bounds on this UI thread.
+        unsafe {
+            MoveWindow(window.0, 0, 0, 640, 480, 0);
+        }
+        let pump = create_pump().unwrap();
+        let (send, incoming) = channel();
+        let mut app = App {
+            executor: TurnExecutor::default(),
+            tree: Tree::new(),
+            surface: SurfaceRegistry::new(
+                window,
+                "Single Surface".into(),
+                true,
+                DisplayPreferences {
+                    text_scale: 1.0,
+                    animations: false,
+                },
+            ),
+            pump,
+            close_requests: VecDeque::new(),
+            dialogs: VecDeque::new(),
+            dialog_active: false,
+            modal_depth: 0,
+            input: InputState::default(),
+            held_input: HeldInputQueue::default(),
+            quit_posted: false,
+            effects: Effects::new(send, Declarations::default()).unwrap(),
+            rasters: RasterBridge::default(),
+            buffers: BufferBridge::default(),
+            delivered_system_facts: HashMap::new(),
+            incoming,
+            private: VecDeque::new(),
+            pending_events: VecDeque::new(),
+            opportunity: None,
+            pump_state: PumpState::Idle,
+            in_flight: None,
+            batch: BatchState::default(),
+            dirty: DirtyGuard::default(),
+            driven: true,
+            display_settings: DisplaySettings::new(),
+            unsynced: false,
+            pump_armed: true,
+            idle_ticks: 0,
+            sentry: None,
+            probes: recording::SyncProbes::default(),
+            script: None,
+        };
+        let spec_dir = std::env::temp_dir().join("roc-single-surface-spec-test");
+        app.effects
+            .configure_spec(SpecOptions {
+                storage: spec_dir.join("storage"),
+                output: spec_dir.join("output"),
+                local: Vec::new(),
+                session: Vec::new(),
+                initial_time: 0,
+                live_time: false,
+                live_http: false,
+                live_entropy: false,
+                regional: crate::spec::regional::Regional::default(),
+                machine_id: None,
+                worker_limit: 4,
+            })
+            .unwrap();
+
+        let received = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u32, String)>::new()));
+        app.script = Some(Box::new({
+            let received = received.clone();
+            move |event| {
+                let mut cmds = Commands::new();
+                match event {
+                    Event::Turn {
+                        handler, payload, ..
+                    } => {
+                        let text = String::from_utf8_lossy(payload).into_owned();
+                        received.borrow_mut().push((*handler, text.clone()));
+                        if *handler == 202 {
+                            cmds.attr(521, "edit-value", Some(&text));
+                        } else if *handler == 203 {
+                            cmds.attr(500, "overlay-open", Some("false"));
+                        }
+                    }
+                    Event::Files {
+                        handler, handles, ..
+                    } => {
+                        received
+                            .borrow_mut()
+                            .push((*handler, format!("files:{}", handles.len())));
+                    }
+                }
+                let mut out = vec![0];
+                out.extend_from_slice(cmds.bytes());
+                out
+            }
+        }));
+
+        let apply_cmds = |app: &mut App, cmds: Commands| {
+            let mut batch = vec![0];
+            batch.extend_from_slice(cmds.bytes());
+            app.apply(&batch)
+        };
+        let step = |command: &'static str, args: Vec<&'static str>| Step {
+            line: 1,
+            column: 1,
+            command,
+            args,
+        };
+
+        // Mount `ui-window` -> `ui-window-content` -> `prim-box` (single top-level SceneHost).
+        let mut mount = Commands::new();
+        mount
+            .element(1, 0, 0, "ui-window")
+            .attr(1, "window-title", Some("text:Main"))
+            .element(2, 1, 0, "ui-window-content")
+            .element(3, 2, 0, "prim-box")
+            .attr(3, "layout-dir", Some("column"))
+            .attr(3, "layout-w", Some("100%"))
+            .attr(3, "layout-h", Some("100%"))
+            // Focusable button 1
+            .element(10, 3, 0, "prim-box")
+            .attr(10, "spec-kind", Some("button"))
+            .attr(10, "a11y-role", Some("button"))
+            .attr(10, "a11y-name", Some("First"))
+            .attr(10, "focusable", Some("true"))
+            .attr(10, "layout-w", Some("100"))
+            .attr(10, "layout-h", Some("32"))
+            .listen(10, 101, "click")
+            // Focusable button 2
+            .element(20, 3, 0, "prim-box")
+            .attr(20, "spec-kind", Some("button"))
+            .attr(20, "a11y-role", Some("button"))
+            .attr(20, "a11y-name", Some("Second"))
+            .attr(20, "focusable", Some("true"))
+            .attr(20, "layout-w", Some("100"))
+            .attr(20, "layout-h", Some("32"))
+            .listen(20, 102, "click")
+            // Scene file drop target
+            .element(30, 3, 0, "prim-box")
+            .attr(30, "spec-kind", Some("file-drop-target"))
+            .attr(30, "a11y-name", Some("Drop Zone"))
+            .attr(30, "layout-w", Some("200"))
+            .attr(30, "layout-h", Some("80"))
+            .listen(30, 103, "drop")
+            // Scene split-pane, scroll-view, image, shader-view locators
+            .element(40, 3, 0, "prim-box")
+            .attr(40, "spec-kind", Some("split-pane"))
+            .attr(40, "a11y-name", Some("Main Split"))
+            .attr(40, "layout-w", Some("200"))
+            .attr(40, "layout-h", Some("40"))
+            .element(41, 40, 0, "prim-box")
+            .element(42, 40, 0, "prim-box")
+            .element(50, 3, 0, "prim-scroll")
+            .attr(50, "spec-kind", Some("scroll-view"))
+            .attr(50, "a11y-name", Some("Feed"))
+            .attr(50, "layout-w", Some("200"))
+            .attr(50, "layout-h", Some("40"))
+            .element(60, 3, 0, "prim-image")
+            .attr(60, "spec-kind", Some("image"))
+            .attr(60, "a11y-name", Some("Hero"))
+            .attr(60, "layout-w", Some("32"))
+            .attr(60, "layout-h", Some("32"))
+            // OverlayBridge `FluentOverlays.hosted_dialog` (`spec-kind="dialog"`, `overlay-kind="dialog"`)
+            .element(500, 3, 0, "prim-box")
+            .attr(500, "overlay-kind", Some("dialog"))
+            .attr(500, "overlay-open", Some("true"))
+            .attr(500, "overlay-placement", Some("center"))
+            .attr(500, "overlay-modal", Some("true"))
+            .attr(500, "spec-kind", Some("dialog"))
+            .attr(500, "a11y-name", Some("Confirm Delete"))
+            .attr(500, "layout-w", Some("300"))
+            .attr(500, "layout-h", Some("160"))
+            .listen(500, 203, "overlay-dismiss")
+            .element(510, 500, 0, "prim-box")
+            .attr(510, "spec-kind", Some("button"))
+            .attr(510, "a11y-role", Some("button"))
+            .attr(510, "a11y-name", Some("Delete"))
+            .attr(510, "focusable", Some("true"))
+            .listen(510, 201, "click")
+            .element(520, 500, 0, "prim-box")
+            .attr(520, "spec-kind", Some("text-field"))
+            .attr(520, "a11y-name", Some("Reason"))
+            .element(521, 520, 0, "prim-text-edit")
+            .attr(521, "edit-value", Some(""))
+            .listen(521, 202, "input");
+        apply_cmds(&mut app, mount).unwrap();
+
+        // Top-level surface is backed by `SceneHost` with 0 child control HWNDs.
+        let main_surface = app.surface.active().unwrap();
+        assert!(main_surface.has_scene_host());
+
+        // 1. OverlayBridge dialog is discoverable via `(expect-dialog ...)`, `(expect-visible (dialog ...))`,
+        //    and `(within (dialog ...) ...)`.
+        app.spec_step(&step("expect-dialog", vec!["Confirm Delete"]))
+            .unwrap();
+        app.spec_step(&step(
+            "expect-visible",
+            vec!["1", "dialog", "Confirm Delete"],
+        ))
+        .unwrap();
+        // Modal overlay dialog blocks main window actions.
+        app.spec_step(&step(
+            "expect-disabled",
+            vec!["1", "window", "Main", "true"],
+        ))
+        .unwrap();
+
+        // Click button & fill text-field inside the OverlayBridge dialog.
+        app.spec_step(&step(
+            "click",
+            vec!["2", "dialog", "Confirm Delete", "button", "Delete"],
+        ))
+        .unwrap();
+        assert_eq!(*received.borrow(), vec![(201, String::new())]);
+        received.borrow_mut().clear();
+
+        app.spec_step(&step(
+            "fill",
+            vec![
+                "2",
+                "dialog",
+                "Confirm Delete",
+                "text-field",
+                "Reason",
+                "obsolete",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(*received.borrow(), vec![(202, "obsolete".to_owned())]);
+        app.spec_step(&step(
+            "expect-text",
+            vec![
+                "2",
+                "dialog",
+                "Confirm Delete",
+                "text-field",
+                "Reason",
+                "obsolete",
+            ],
+        ))
+        .unwrap();
+        received.borrow_mut().clear();
+
+        // 2. Dismiss the OverlayBridge dialog via `(dismiss (dialog "Confirm Delete"))`.
+        app.spec_step(&step("dismiss", vec!["1", "dialog", "Confirm Delete"]))
+            .unwrap();
+        assert_eq!(*received.borrow(), vec![(203, "close".to_owned())]);
+        app.spec_step(&step(
+            "expect-absent",
+            vec!["1", "dialog", "Confirm Delete"],
+        ))
+        .unwrap();
+        received.borrow_mut().clear();
+
+        // 3. Single-surface locators (`split-pane`, `scroll-view`, `image`, `file-drop-target`).
+        app.spec_step(&step(
+            "expect-visible",
+            vec!["1", "split-pane", "Main Split"],
+        ))
+        .unwrap();
+        app.spec_step(&step("expect-visible", vec!["1", "scroll-view", "Feed"]))
+            .unwrap();
+        app.spec_step(&step("expect-visible", vec!["1", "image", "Hero"]))
+            .unwrap();
+        app.spec_step(&step(
+            "expect-visible",
+            vec!["1", "file-drop-target", "Drop Zone"],
+        ))
+        .unwrap();
+
+        // 4. Focus, Tab, and Shift+Tab work cleanly on the single top-level SceneHost.
+        app.spec_step(&step("focus", vec!["1", "button", "First"]))
+            .unwrap();
+        app.spec_step(&step("expect-focus", vec!["1", "button", "First"]))
+            .unwrap();
+        app.spec_step(&step("tab", vec![])).unwrap();
+        app.spec_step(&step("expect-focus", vec!["1", "button", "Second"]))
+            .unwrap();
+        app.spec_step(&step("shift-tab", vec![])).unwrap();
+        app.spec_step(&step("expect-focus", vec!["1", "button", "First"]))
+            .unwrap();
+
+        // 5. `(drop-files (file-drop-target "Drop Zone") ...)` resolves the scene
+        //    drop target and delivers the dropped path to handler 103.
+        app.spec_step(&step(
+            "drop-files",
+            vec!["1", "file-drop-target", "Drop Zone", "Cargo.toml"],
+        ))
+        .unwrap();
+        assert!(
+            received.borrow().iter().any(|(h, _)| *h == 103),
+            "expected drop handler 103 to fire, got {:?}",
+            *received.borrow()
+        );
     }
 }

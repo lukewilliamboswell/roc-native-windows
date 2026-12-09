@@ -190,12 +190,9 @@ impl Surface {
                 }
                 Some("tree-view") => {
                     let scene = self
-                        .scene_host_for_key(tree, key)
+                        .scene_host_rc_for_key(tree, key)
                         .ok_or("tree-view is not mounted in a scene")?;
-                    let host = scene
-                        .inner()
-                        .try_borrow()
-                        .map_err(|_| "the scene is busy")?;
+                    let host = scene.try_borrow().map_err(|_| "the scene is busy")?;
                     return host
                         .collection_tree_selected(host_scene::NodeId(key as u64))
                         .map(str::to_owned);
@@ -212,14 +209,26 @@ impl Surface {
             let mut client = RECT::default();
             GetClientRect(self.window, &mut client);
             let bounds = if let Some(key) = target {
-                let view = self
-                    .views
-                    .get(&key)
-                    .filter(|view| view.kind == Control::FileDropTarget)
-                    .ok_or("drop-files requires a file drop target")?;
-                let mut frame = RECT::default();
-                GetWindowRect(view.handle, &mut frame);
-                MapWindowPoints(null_mut(), self.window, (&mut frame as *mut RECT).cast(), 2);
+                let frame = if let Some(host) = &self.scene_host {
+                    if !tree.contains(key)
+                        || tree.node(key).attr("spec-kind") != Some("file-drop-target")
+                    {
+                        return Err("drop-files requires a file drop target".into());
+                    }
+                    let host = host.inner().try_borrow().map_err(|_| "the scene is busy")?;
+                    host.node_client_rect(host_scene::NodeId(key as u64))
+                        .ok_or("drop area is outside the viewport")?
+                } else {
+                    let view = self
+                        .views
+                        .get(&key)
+                        .filter(|view| view.kind == Control::FileDropTarget)
+                        .ok_or("drop-files requires a file drop target")?;
+                    let mut frame = RECT::default();
+                    GetWindowRect(view.handle, &mut frame);
+                    MapWindowPoints(null_mut(), self.window, (&mut frame as *mut RECT).cast(), 2);
+                    frame
+                };
                 RECT {
                     left: frame.left.max(client.left),
                     top: frame.top.max(client.top),
@@ -319,7 +328,11 @@ impl Surface {
         }
         if is_scene_node(tree, key) {
             let node = tree.node(key);
-            if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
+            if let Some(name) = node
+                .attr("a11y-name")
+                .filter(|n| !n.is_empty())
+                .or_else(|| node.attr("label").filter(|n| !n.is_empty()))
+            {
                 if name == label || name.strip_suffix(" (busy)") == Some(label) {
                     return true;
                 }
@@ -335,6 +348,7 @@ impl Surface {
                             | "folder-button"
                             | "text"
                             | "status-text"
+                            | "file-drop-target"
                     ) | None
                 ) {
                     return false;
@@ -370,7 +384,11 @@ impl Surface {
         }
         if is_scene_node(tree, key) {
             let node = tree.node(key);
-            if let Some(name) = node.attr("a11y-name").filter(|n| !n.is_empty()) {
+            if let Some(name) = node
+                .attr("a11y-name")
+                .filter(|n| !n.is_empty())
+                .or_else(|| node.attr("label").filter(|n| !n.is_empty()))
+            {
                 let label = if matches!(kind, "progress-bar" | "progress-ring") {
                     name.strip_suffix(" (busy)").unwrap_or(name)
                 } else {
@@ -431,22 +449,37 @@ impl Surface {
             .ok_or_else(|| "checkbox has no checked state".into())
     }
 
-    fn scene_host_for_key(&self, tree: &Tree, key: Key) -> Option<&crate::scene::SceneHandle> {
+    fn scene_host_rc_for_key(
+        &self,
+        tree: &Tree,
+        key: Key,
+    ) -> Option<std::rc::Rc<RefCell<crate::scene::SceneHost>>> {
         let mut cursor = Some(key);
         while let Some(cur) = cursor {
             if let Some(scene) = self.views.get(&cur).and_then(|v| v.scene.as_ref()) {
-                return Some(scene);
+                return Some(scene.inner().clone());
             }
             cursor = tree.parent(cur);
         }
-        self.scene_host.as_ref()
+        let target = host_scene::NodeId(key as u64);
+        if let Some(host) = &self.scene_host
+            && host
+                .inner()
+                .try_borrow()
+                .is_ok_and(|h| h.contains_node(target))
+        {
+            return Some(host.inner().clone());
+        }
+        crate::scene::surface_bridge::find_host_containing_node(target)
+            .or_else(|| self.scene_host.as_ref().map(|h| h.inner().clone()))
     }
 
-    /// Update a live `prim-text-edit` inside a mounted `Control::Scene` or top-level
-    /// `SceneHost` when the spec runner fills a `search-box`, `text-field`, or `text-area`.
+    /// Update a live `prim-text-edit` inside a mounted `Control::Scene`, top-level
+    /// `SceneHost`, or open `OverlayBridge` dialog when the spec runner fills a
+    /// `search-box`, `text-field`, or `text-area`.
     pub(crate) fn set_scene_text_edit(&self, tree: &Tree, key: Key, edit_key: Key, text: &str) {
-        if let Some(scene) = self.scene_host_for_key(tree, key)
-            && let Ok(mut host) = scene.inner().try_borrow_mut()
+        if let Some(scene) = self.scene_host_rc_for_key(tree, key)
+            && let Ok(mut host) = scene.try_borrow_mut()
         {
             let _ = host.set_text_edit_value(host_scene::NodeId(edit_key as u64), text);
         }
@@ -454,8 +487,8 @@ impl Surface {
 
     fn read_scene_text_edit(&self, tree: &Tree, root_key: Key, edit_key: Key) -> String {
         let target = host_scene::NodeId(edit_key as u64);
-        if let Some(scene) = self.scene_host_for_key(tree, root_key)
-            && let Ok(host) = scene.inner().try_borrow()
+        if let Some(scene) = self.scene_host_rc_for_key(tree, root_key)
+            && let Ok(host) = scene.try_borrow()
             && let Some(text) = host.text_edit_value(target)
         {
             return text;

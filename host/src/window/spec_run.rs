@@ -827,8 +827,29 @@ impl App {
                     return Err("close-window needs a window and dismiss needs a dialog".into());
                 }
                 self.prepare_surface(&surface, true)?;
-                self.request_close(surface.id)
+                if self.surface.at(surface.id).is_some() {
+                    self.request_close(surface.id)
+                } else if self.tree.event(surface.id, "overlay-dismiss").is_some() {
+                    self.deliver_control_event(surface.id, "overlay-dismiss", "close".to_owned())
+                } else {
+                    self.deliver_control_event(surface.id, "close-request", String::new())
+                }
             }
+            ("expect-dialog", [title]) => {
+                let locator = Locator {
+                    dialog: Some(*title),
+                    ..Locator::default()
+                };
+                self.one_surface(&locator).map(|_| ())
+            }
+            ("expect-dialog", _) => {
+                let (locator, args) = Locator::read(&step.args)?;
+                if !args.is_empty() || locator.dialog.is_none() || !locator.controls.is_empty() {
+                    return Err("expect-dialog needs a dialog title or locator".into());
+                }
+                self.one_surface(&locator).map(|_| ())
+            }
+            ("tab" | "shift-tab", []) => self.spec_tab(step.command == "shift-tab"),
             ("folder", []) => Ok(()),
             ("folder", [name]) => self.spec_folder(name),
             ("clipboard-busy", []) => {
@@ -989,7 +1010,8 @@ impl App {
                 | "expect-text" | "expect-checked" | "expect-disabled" | "select"
                 | "expect-selection" | "set-date" | "expect-date" | "set-time" | "expect-time"
                 | "press-escape" | "expect-invalid" | "expect-progress" | "expand" | "collapse"
-                | "expect-expanded" | "drop-files" | "files-at" | "folder-at",
+                | "expect-expanded" | "drop-files" | "files-at" | "folder-at" | "focus"
+                | "expect-focus",
                 _,
             ) => self.control_step(step),
             (
@@ -1227,6 +1249,8 @@ impl App {
                 expect_pixel("canvas", pixel, hex, tolerance)
             }
             ("expect-visible", []) => Ok(()),
+            ("focus", []) => self.spec_focus(&surface, key),
+            ("expect-focus", []) => self.spec_expect_focus(&surface, key),
             ("drop-files", files) => self.spec_drop(Some(key), files),
             ("files-at", files) => self.spec_files_on(key, files),
             ("folder-at", []) => self.spec_folder_on(key, None),
@@ -1253,7 +1277,7 @@ impl App {
                                 .surface
                                 .active()?
                                 .spec_handle(key)
-                                .unwrap_or(std::ptr::null_mut());
+                                .unwrap_or(surface.handle);
                             self.enter(focused, None)?;
                             return Ok(());
                         }
@@ -1615,6 +1639,85 @@ impl App {
         self.deliver_scene_events(events)
     }
 
+    fn spec_tab(&mut self, shift: bool) -> Result<()> {
+        let surfaces = self.spec_surfaces();
+        // Prefer an open dialog surface when present, otherwise the selected/default window.
+        let target_handle = surfaces
+            .iter()
+            .rev()
+            .find(|s| s.is_dialog)
+            .or_else(|| surfaces.iter().find(|s| s.id == self.surface.selected()))
+            .or_else(|| surfaces.first())
+            .map(|s| s.handle)
+            .ok_or("no live window for tab navigation")?;
+        if let Some(host) = crate::scene::lookup_host(target_handle) {
+            let (events, a11y) = {
+                let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+                host.spec_tab(shift)
+            };
+            if let Some(a11y) = a11y {
+                a11y.raise();
+            }
+            return self.deliver_scene_events(events);
+        }
+        // Legacy HWND tab navigation fallback.
+        // SAFETY: Query and advance native dialog tab stop on this UI thread.
+        unsafe {
+            let current = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+            let next = GetNextDlgTabItem(target_handle, current, i32::from(shift));
+            if !next.is_null() {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(next);
+            }
+        }
+        Ok(())
+    }
+
+    fn spec_focus(&mut self, surface: &SpecSurface, key: Key) -> Result<()> {
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
+            return Err("control is disabled".into());
+        }
+        if matches!(&self.tree.node(key).kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+        {
+            let host = self.spec_scene_host(surface, key)?;
+            let (events, a11y) = {
+                let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+                host.spec_focus_node(host_scene::NodeId(key as u64))?
+            };
+            if let Some(a11y) = a11y {
+                a11y.raise();
+            }
+            return self.deliver_scene_events(events);
+        }
+        let handle = self
+            .surface
+            .active()?
+            .spec_handle(key)
+            .ok_or("locator is not a native control")?;
+        // SAFETY: Live control HWND on this UI thread.
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(handle) };
+        Ok(())
+    }
+
+    fn spec_expect_focus(&self, surface: &SpecSurface, key: Key) -> Result<()> {
+        if matches!(&self.tree.node(key).kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+        {
+            let host = self.spec_scene_host(surface, key)?;
+            let focused = host
+                .try_borrow()
+                .map_err(|_| "the scene is busy")?
+                .node_has_focus(host_scene::NodeId(key as u64));
+            return expect(focused, true);
+        }
+        let handle = self
+            .surface
+            .active()?
+            .spec_handle(key)
+            .ok_or("locator is not a native control")?;
+        // SAFETY: Query thread focus on this UI thread.
+        let current = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        expect(current == handle, true)
+    }
+
     fn grid_step(
         &mut self,
         surface: &SpecSurface,
@@ -1768,7 +1871,12 @@ impl App {
                 surface.title
             ));
         }
-        self.select_surface(surface.id)
+        let backing = if self.surface.at(surface.id).is_some() {
+            surface.id
+        } else {
+            surface.owner.ok_or("dialog has no owning window")?
+        };
+        self.select_surface(backing)
     }
 
     fn spec_picker(&mut self, kind: &str) -> Result<Key> {
@@ -1858,8 +1966,17 @@ impl App {
                     ..locator.clone()
                 };
                 let mut seen = Vec::new();
-                for (surface, key) in self.controls(&wild)?.into_iter().take(12) {
-                    self.select_surface(surface)?;
+                for (surface_id, key) in self.controls(&wild)?.into_iter().take(12) {
+                    let backing = if self.surface.at(surface_id).is_some() {
+                        surface_id
+                    } else {
+                        self.spec_surfaces()
+                            .into_iter()
+                            .find(|s| s.id == surface_id)
+                            .and_then(|s| s.owner)
+                            .unwrap_or(surface_id)
+                    };
+                    self.select_surface(backing)?;
                     seen.extend(
                         self.surface
                             .current()
@@ -1882,7 +1999,12 @@ impl App {
     fn controls(&mut self, locator: &Locator<'_>) -> Result<Vec<(Key, Key)>> {
         let mut result = Vec::new();
         for surface in self.located_surfaces(locator)? {
-            self.select_surface(surface.id)?;
+            let backing = if self.surface.at(surface.id).is_some() {
+                surface.id
+            } else {
+                surface.owner.unwrap_or(surface.id)
+            };
+            self.select_surface(backing)?;
             for key in self.controls_in(surface.root, &locator.controls)? {
                 result.push((surface.id, key));
             }
@@ -1903,7 +2025,12 @@ impl App {
             while let Some(key) = walk.pop() {
                 let node = self.tree.node(key);
                 if key != root
-                    && matches!(&node.kind, Kind::Element(tag) if matches!(tag.as_str(), "ui-window" | "ui-windows" | "ui-dialog"))
+                    && (matches!(&node.kind, Kind::Element(tag) if matches!(tag.as_str(), "ui-window" | "ui-windows" | "ui-dialog"))
+                        || crate::scene::overlay::bridge::parse_overlay_spec(&self.tree, key)
+                            .is_some_and(|spec| {
+                                spec.kind == crate::scene::overlay::OverlayKind::Dialog
+                                    || !spec.open
+                            }))
                 {
                     continue;
                 }
@@ -1920,6 +2047,9 @@ impl App {
                     };
                     matches!(&node.kind, Kind::Element(tag) if tag.strip_prefix("ui-") == Some(expected)
                         || (kind == "image" && tag == "ui-image")
+                        || (kind == "image"
+                            && crate::scene::is_primitive_tag(tag)
+                            && matches!(node.attr("spec-kind"), Some("image" | "asset-image")))
                         || (kind == "text"
                             && crate::scene::is_primitive_tag(tag)
                             && (matches!(
@@ -1947,6 +2077,11 @@ impl App {
                                     | "button"
                                     | "file-button"
                                     | "folder-button"
+                                    | "file-drop-target"
+                                    | "split-pane"
+                                    | "scroll-view"
+                                    | "shader-view"
+                                    | "panel"
                                     | "text"
                                     | "status-text"
                                     | "text-field"

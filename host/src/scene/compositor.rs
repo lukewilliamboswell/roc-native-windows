@@ -385,6 +385,8 @@ pub(crate) struct Compositor {
     dcomp_attempted: bool,
     use_dcomp: bool,
     last_hwnd: HWND,
+    bottom_inset_px: u32,
+    force_full_upload: bool,
     blit_scratch: Vec<u8>,
 }
 
@@ -401,7 +403,44 @@ impl Compositor {
             dcomp_attempted: false,
             use_dcomp: allow_dcomp,
             last_hwnd: null_mut(),
+            bottom_inset_px: 0,
+            force_full_upload: false,
             blit_scratch: Vec::new(),
+        }
+    }
+
+    /// Record the owning HWND so offscreen captures (`capture_bgra`) can
+    /// resolve baked window shader backdrops even before the first `present`.
+    pub(crate) fn set_hwnd(&mut self, hwnd: HWND) {
+        if !hwnd.is_null() {
+            self.last_hwnd = hwnd;
+        }
+    }
+
+    /// Reserve `inset_px` physical pixels at the bottom of the client area
+    /// (for a native `StatusBar`) so the composited surface never overlaps it.
+    pub(crate) fn set_bottom_inset_px(&mut self, inset_px: u32) {
+        if self.bottom_inset_px != inset_px {
+            self.bottom_inset_px = inset_px;
+            self.force_full_upload = true;
+            if let Some(surface) = &mut self.dcomp {
+                surface.needs_full = true;
+            }
+        }
+    }
+
+    /// Currently reserved bottom inset in physical pixels.
+    pub(crate) fn bottom_inset_px(&self) -> u32 {
+        self.bottom_inset_px
+    }
+
+    /// Mark the window backdrop as changed (for example when a shader backdrop
+    /// finishes baking or material changes) so the next present uploads a full
+    /// composited frame even if scene node damage is empty.
+    pub(crate) fn invalidate_backdrop(&mut self) {
+        self.force_full_upload = true;
+        if let Some(surface) = &mut self.dcomp {
+            surface.needs_full = true;
         }
     }
 
@@ -437,16 +476,17 @@ impl Compositor {
         if !hwnd.is_null() {
             self.last_hwnd = hwnd;
         }
-        if width_px == 0 || height_px == 0 {
+        let eff_height_px = height_px.saturating_sub(self.bottom_inset_px);
+        if width_px == 0 || eff_height_px == 0 {
             return Ok(());
         }
         let scale = scale.max(0.25);
         let logical_w = (width_px as f32) / scale;
-        let logical_h = (height_px as f32) / scale;
+        let logical_h = (eff_height_px as f32) / scale;
         scene.layout(logical_w, logical_h, scale);
 
         let w = width_px.min(u32::from(u16::MAX)) as u16;
-        let h = height_px.min(u32::from(u16::MAX)) as u16;
+        let h = eff_height_px.min(u32::from(u16::MAX)) as u16;
         let damage = self.render_damage(scene, w, h);
 
         if self.use_dcomp && !self.dcomp_attempted && !hwnd.is_null() {
@@ -458,11 +498,33 @@ impl Compositor {
             scene.clear_damage();
             return Ok(());
         };
+        if self.force_full_upload
+            && let Some(surface) = &mut self.dcomp
+        {
+            surface.needs_full = true;
+        }
         let uploaded = {
             let _span = work::span(Span::SceneUpload);
-            self.dcomp
-                .as_mut()
-                .and_then(|surface| surface.present(fw, fh, pixels, &damage))
+            if let Some(surface) = self.dcomp.as_mut() {
+                // Keep Mica/Acrylic transparent (`DXGI_ALPHA_MODE_PREMULTIPLIED`
+                // over DWM). Only composite when `Material::Shader` has baked
+                // window pixels ready in `theme::ground`.
+                let upload_pixels = if let Some(shader_bg) = window_shader_backdrop(hwnd, fw, fh)
+                    && composite_premul_over_backdrop(
+                        fw,
+                        fh,
+                        pixels,
+                        &shader_bg,
+                        &mut self.blit_scratch,
+                    ) {
+                    self.blit_scratch.as_slice()
+                } else {
+                    pixels
+                };
+                surface.present(fw, fh, upload_pixels, &damage)
+            } else {
+                None
+            }
         };
 
         if let Some(bytes) = uploaded {
@@ -485,6 +547,7 @@ impl Compositor {
             }
         }
 
+        self.force_full_upload = false;
         scene.clear_damage();
         Ok(())
     }
@@ -510,20 +573,22 @@ impl Compositor {
         height_px: u32,
         scale: f32,
     ) {
-        if hdc.is_null() || width_px == 0 || height_px == 0 {
+        let eff_height_px = height_px.saturating_sub(self.bottom_inset_px);
+        if hdc.is_null() || width_px == 0 || eff_height_px == 0 {
             return;
         }
         let hwnd = self.resolve_hwnd(hdc);
         let scale = scale.max(0.25);
         let logical_w = (width_px as f32) / scale;
-        let logical_h = (height_px as f32) / scale;
+        let logical_h = (eff_height_px as f32) / scale;
         scene.layout(logical_w, logical_h, scale);
         let w = width_px.min(u32::from(u16::MAX)) as u16;
-        let h = height_px.min(u32::from(u16::MAX)) as u16;
+        let h = eff_height_px.min(u32::from(u16::MAX)) as u16;
         self.render_damage(scene, w, h);
         if let Some((fw, fh, pixels)) = self.renderer.bgra_frame() {
             blit_premul_to_dc(hdc, hwnd, fw, fh, pixels, &mut self.blit_scratch);
         }
+        self.force_full_upload = false;
         scene.clear_damage();
     }
 
@@ -537,11 +602,16 @@ impl Compositor {
         height_px: u32,
         scale: f32,
     ) {
+        let eff_height_px = height_px.saturating_sub(self.bottom_inset_px);
+        if eff_height_px == 0 {
+            return;
+        }
         if !scene.damage().is_dirty()
+            && !self.force_full_upload
             && self
                 .renderer
                 .bgra_frame()
-                .is_some_and(|(fw, fh, _)| fw == width_px && fh == height_px)
+                .is_some_and(|(fw, fh, _)| fw == width_px && fh == eff_height_px)
         {
             let hwnd = self.resolve_hwnd(hdc);
             if let Some((fw, fh, pixels)) = self.renderer.bgra_frame() {
@@ -566,18 +636,34 @@ impl Compositor {
             .ok()
             .filter(|&v| v > 0)
             .ok_or("invalid capture width")?;
-        let h = u16::try_from(height_px)
+        let total_h = u16::try_from(height_px)
             .ok()
             .filter(|&v| v > 0)
             .ok_or("invalid capture height")?;
+        let eff_h = height_px
+            .saturating_sub(self.bottom_inset_px)
+            .max(1)
+            .min(height_px) as u16;
         let scale = scale.max(0.25);
-        scene.layout(f32::from(w) / scale, f32::from(h) / scale, scale);
-        let mut frame = self.renderer.render_bgra_premul(scene, w, h);
+        scene.layout(f32::from(w) / scale, f32::from(eff_h) / scale, scale);
+        let mut frame = self.renderer.render_bgra_premul(scene, w, eff_h);
 
-        // Composite premultiplied BGRA over the window's fallback backdrop tone
-        // when capturing an opaque PNG/GIF frame so transparent Mica/Acrylic
-        // areas read as the deterministic Fluent fallback color.
-        if let Some([bg_b, bg_g, bg_r]) = opaque_backdrop {
+        // When `Material::Shader` is active and baked pixels exist for this
+        // window, composite the premultiplied scene over the baked shader
+        // backdrop. Otherwise fall back to the deterministic opaque Fluent tone
+        // so Mica/Acrylic areas capture cleanly.
+        if let Some(shader_bg) = window_shader_backdrop(self.last_hwnd, frame.width, frame.height)
+            && composite_premul_over_backdrop(
+                frame.width,
+                frame.height,
+                &frame.pixels,
+                &shader_bg,
+                &mut self.blit_scratch,
+            )
+        {
+            frame.pixels.clear();
+            frame.pixels.extend_from_slice(&self.blit_scratch);
+        } else if let Some([bg_b, bg_g, bg_r]) = opaque_backdrop {
             for px in frame.pixels.as_chunks_mut::<4>().0 {
                 let a = u16::from(px[3]);
                 let inv_a = 255 - a;
@@ -588,7 +674,17 @@ impl Compositor {
             }
         }
 
-        Ok((frame.width, frame.height, frame.pixels))
+        if eff_h < total_h {
+            let pad_rows = usize::from(total_h - eff_h);
+            let pad_px = pad_rows * usize::from(w);
+            let [bg_b, bg_g, bg_r] = opaque_backdrop.unwrap_or([0, 0, 0]);
+            frame.pixels.reserve(pad_px * 4);
+            for _ in 0..pad_px {
+                frame.pixels.extend_from_slice(&[bg_b, bg_g, bg_r, 255]);
+            }
+        }
+
+        Ok((u32::from(w), u32::from(total_h), frame.pixels))
     }
 
     /// Deterministic offscreen `vello_cpu` premultiplied RGBA8 capture.
@@ -612,6 +708,26 @@ impl Compositor {
         scene.layout(f32::from(w) / scale, f32::from(h) / scale, scale);
         Ok(self.renderer.render_rgba(scene, w, h))
     }
+}
+
+/// Return the baked window shader backdrop for `hwnd` when `Material::Shader`
+/// is active and baked pixels exist in `theme::ground`. Returns `None` for
+/// Mica, MicaAlt, Acrylic, Solid, or before the first shader bake completes.
+fn window_shader_backdrop(hwnd: HWND, width: u32, height: u32) -> Option<ChildBackdrop> {
+    if hwnd.is_null() || width == 0 || height == 0 {
+        return None;
+    }
+    let (material, key) = crate::theme::ground::current(hwnd)?;
+    if material != crate::backdrop::Material::Shader {
+        return None;
+    }
+    let rect = windows_sys::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: i32::try_from(width).ok()?,
+        bottom: i32::try_from(height).ok()?,
+    };
+    crate::theme::ground::backdrop_under(hwnd, rect, key).map(ChildBackdrop::Baked)
 }
 
 /// Composite premultiplied BGRA8 `premul_bgra` over `backdrop` using Porter-Duff
@@ -802,5 +918,84 @@ mod tests {
         assert!(!composite_premul_over_backdrop(
             3, 1, &fg, &short_bg, &mut dst
         ));
+    }
+
+    #[test]
+    fn compositor_composites_baked_window_shader_preserves_mica_and_reserves_bottom_inset() {
+        use crate::backdrop::Material;
+        use crate::raster::Pixels;
+        use crate::theme::ground;
+        use host_scene::{NodeId, NodeKind};
+
+        crate::window::register_test_class();
+        let window = crate::window::create_window("comp-shader").unwrap();
+        // SAFETY: Resize test HWND to a known non-empty client area on this thread.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::MoveWindow(window.0, 0, 0, 120, 120, 0);
+        }
+
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        let child = NodeId(2);
+        scene.create_node(root, NodeKind::Box);
+        scene.set_attr(root, "layout-w", "100%");
+        scene.set_attr(root, "layout-h", "100%");
+        scene.create_node(child, NodeKind::Box);
+        scene.set_attr(child, "layout-w", "8");
+        scene.set_attr(child, "layout-h", "8");
+        scene.set_attr(child, "fill", "#10A030FF");
+        scene.set_children(root, &[child]);
+        scene.set_root(Some(root));
+
+        let mut comp = Compositor::new(true);
+        comp.set_hwnd(window.0);
+
+        // 1. Activate Material::Shader with baked BGRA [0x20, 0x60, 0xD0, 0xFF].
+        let key = 0x00F3_F3F3;
+        ground::apply(window.0, Some((Material::Shader, key)));
+        let baked = Pixels {
+            width: 32,
+            height: 32,
+            bgra: [0x20u8, 0x60, 0xD0, 0xFF].repeat(32 * 32),
+        };
+        ground::set_image(window.0, Some(&baked));
+
+        comp.present(window.0, &mut scene, 32, 32, 1.0).unwrap();
+        let (w, h, cap) = comp
+            .capture_bgra(&mut scene, 32, 32, 1.0, Some([0xF3, 0xF3, 0xF3]))
+            .unwrap();
+        assert_eq!((w, h), (32, 32));
+        // Inside the green child box (2, 2): green pixel (#10A030 -> BGRA [0x30, 0xA0, 0x10, 0xFF]).
+        let inside = (2 * 32 + 2) * 4;
+        assert_eq!(&cap[inside..inside + 4], &[0x30, 0xA0, 0x10, 0xFF]);
+        // Outside the child box (20, 20): baked window shader color, NOT solid fallback.
+        let outside = (20 * 32 + 20) * 4;
+        assert_eq!(&cap[outside..outside + 4], &[0x20, 0x60, 0xD0, 0xFF]);
+
+        // 2. Switch to Mica: window_shader_backdrop is None (keeping DComp transparent
+        //    over DWM Mica), while capture_bgra uses deterministic opaque_backdrop.
+        ground::apply(window.0, Some((Material::Mica, key)));
+        assert!(window_shader_backdrop(window.0, 32, 32).is_none());
+        let (_, _, mica_cap) = comp
+            .capture_bgra(&mut scene, 32, 32, 1.0, Some([0xAA, 0xBB, 0xCC]))
+            .unwrap();
+        assert_eq!(&mica_cap[outside..outside + 4], &[0xAA, 0xBB, 0xCC, 0xFF]);
+
+        // 3. Bottom status bar inset reserves the bottom 8 rows cleanly.
+        comp.set_bottom_inset_px(8);
+        assert_eq!(comp.bottom_inset_px(), 8);
+        let (iw, ih, inset_cap) = comp
+            .capture_bgra(&mut scene, 32, 32, 1.0, Some([0x11, 0x22, 0x33]))
+            .unwrap();
+        assert_eq!((iw, ih), (32, 32));
+        let root_rect = scene.node(root).unwrap().abs_rect;
+        assert!((root_rect.height() - 24.0).abs() < 0.5, "{root_rect:?}");
+        let bottom_row = (30 * 32 + 4) * 4;
+        assert_eq!(
+            &inset_cap[bottom_row..bottom_row + 4],
+            &[0x11, 0x22, 0x33, 0xFF]
+        );
+
+        ground::forget(window.0);
     }
 }

@@ -55,6 +55,12 @@ impl Surface {
         })?;
         self.framed = Some(dark);
         self.brushes.sweep();
+        if let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            host.set_backdrop_colorref(background);
+            host.invalidate_backdrop_no_present();
+        }
         if repaint && !redrawn {
             native::redraw(
                 self.window,
@@ -259,62 +265,532 @@ impl Surface {
     /// first sync, when its content root changes, in the spec verify
     /// mode's fresh twins, in the differential tests, and for every batch
     /// under `ROC_WINDOWS_FULL_SYNC=1`.
-    fn content_is_primitive(&self, tree: &Tree) -> bool {
-        tree.contains(self.content)
-            && matches!(
-                &tree.node(self.content).kind,
-                Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
-            )
-            && (tree.node(self.content).attr("spec-kind") != Some("context-menu")
-                || subtree_is_pure_primitive(tree, self.content))
+    /// If `self.content` is (or wraps via `""` / `"ui-window-content"` /
+    /// `"ui-dialog-content"`) a single pure-primitive `prim-*` root, return
+    /// that primitive element's `Key` so the window mounts directly on top-level
+    /// `Surface.scene_host` (`allow_dcomp = true`) with zero child HWNDs.
+    fn primitive_scene_root(&self, tree: &Tree) -> Option<Key> {
+        let mut cur = self.content;
+        loop {
+            if !tree.contains(cur) {
+                return None;
+            }
+            let node = tree.node(cur);
+            let Kind::Element(tag) = &node.kind else {
+                return None;
+            };
+            if crate::scene::is_primitive_tag(tag) {
+                return subtree_is_pure_primitive(tree, cur).then_some(cur);
+            }
+            if matches!(tag.as_str(), "" | "ui-window-content" | "ui-dialog-content") {
+                let mut elems =
+                    node.children.iter().copied().filter(|&c| {
+                        tree.contains(c) && matches!(tree.node(c).kind, Kind::Element(_))
+                    });
+                let only = elems.next()?;
+                if elems.next().is_some() {
+                    return None;
+                }
+                cur = only;
+                continue;
+            }
+            return None;
+        }
     }
 
     fn sync_top_level_scene(
         &mut self,
         tree: &Tree,
         wrapper: WindowDeclaration<'_>,
+        scene_root: Key,
         appearance: Appearance,
-    ) -> Result<()> {
+        changes: Option<&Changes>,
+    ) -> Result<bool> {
         self.content = wrapper.content;
-        self.set_appearance(appearance)?;
+        let root_changed = self.scene_root != Some(scene_root);
+        self.scene_root = Some(scene_root);
+        let (restyle, _font_relayout) = self.set_appearance(appearance)?;
+        let backdrop_changed = self.backdrop != wrapper.backdrop;
         self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
-        self.sync_status(wrapper.status)?;
+        let status_change = self.sync_status(wrapper.status)?;
+
         if !self.views.is_empty() {
             let doomed: Vec<Key> = self.views.keys().copied().collect();
             self.hide_doomed(&doomed);
             self.prune(|_| false);
         }
-        self.brushes.begin();
-        let background = self.palette.background();
-        let brush = self.brushes.get(background);
-        let dark = self.palette.dark();
-        theme::frame(self.window, &self.palette, brush, self.framed);
-        self.framed = Some(dark);
-        self.brushes.sweep();
-        self.sync_ground()?;
 
-        if self.scene_host.is_none() {
-            let title = window_text(self.window);
-            self.scene_host = Some(crate::scene::SceneHandle::new(self.window, true, title));
+        let background = self.palette.background();
+        let dark = self.palette.dark();
+        if restyle || self.framed.is_none() {
+            self.brushes.begin();
+            let brush = self.brushes.get(background);
+            theme::frame(self.window, &self.palette, brush, self.framed);
+            self.overlays.set_dark(dark);
+            self.framed = Some(dark);
+            self.brushes.sweep();
         }
+        if status_change == StatusChange::Presence || restyle {
+            self.style_status();
+        }
+        let bar_height = if status_change != StatusChange::None || !self.mounted {
+            self.arrange_status_height()?
+        } else {
+            self.status_height_px
+        };
+        let inset_changed = bar_height != self.status_height_px;
+        self.status_height_px = bar_height;
+
+        if !self.mounted || restyle || backdrop_changed || status_change == StatusChange::Presence {
+            self.sync_ground()?;
+        }
+
+        let fresh_host = self.scene_host.is_none();
+        if fresh_host {
+            // Single-surface scenes handle scrolling via `prim-scroll`; clear
+            // any legacy top-level `WS_VSCROLL` range so no stray Win32
+            // scrollbar paints over DirectComposition.
+            let empty = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                ..SCROLLINFO::default()
+            };
+            native::set_scroll_info(self.window, SB_VERT, &empty, false);
+            let title = window_text(self.window);
+            let handle = crate::scene::SceneHandle::new(self.window, true, title);
+            {
+                let mut host = handle.borrow_mut();
+                host.bind_compositor_hwnd();
+                host.set_assets_dir(self.assets.clone());
+            }
+            self.scene_host = Some(handle);
+        }
+
+        let full_walk = fresh_host || root_changed || changes.is_none();
         if let Some(host) = &self.scene_host {
             let mut host = host.borrow_mut();
             host.set_dpi(self.dpi);
             host.set_backdrop_colorref(background);
-            if let Some(events) = host.sync_wire_tree(tree, self.content)? {
+            host.set_bottom_inset_px(bar_height);
+            if restyle || backdrop_changed {
+                host.invalidate_backdrop_no_present();
+            }
+            let a11y_events = match changes {
+                Some(changes) if !fresh_host && !root_changed => {
+                    host.sync_wire_changes(tree, scene_root, changes)?
+                }
+                _ => {
+                    let ev = host.sync_wire_tree(tree, scene_root)?;
+                    if bar_height > 0 {
+                        host.layout_to_client_with_inset();
+                    }
+                    ev
+                }
+            };
+            if let Some(events) = a11y_events {
                 self.pending_a11y.push(events);
             }
-            host.present()?;
         }
-        self.default_buttons.clear();
-        collect_window_defaults(tree, self.content, &mut self.default_buttons);
+
+        let had_drop_targets = !self.scene_drop_targets.is_empty();
+        let (touched_images, touched_shaders) = if full_walk {
+            self.rebuild_scene_registries(tree, scene_root);
+            (
+                self.scene_images.iter().copied().collect::<BTreeSet<_>>(),
+                self.scene_shader_keys
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>(),
+            )
+        } else {
+            self.update_scene_registries_incremental(tree, scene_root, changes.unwrap())
+        };
+        let drop_targets_changed = had_drop_targets != !self.scene_drop_targets.is_empty();
         self.check_default_button()?;
-        self.overlay_keys.clear();
-        collect_overlay_keys(tree, self.content, &mut self.overlay_keys);
+
+        let mut dirty_images = touched_images;
+        let mut dirty_shaders = touched_shaders;
+        if restyle {
+            dirty_shaders.extend(self.scene_shader_keys.iter().copied());
+        }
+        let pending_rasters = std::mem::take(&mut self.raster_changes);
+        for key in pending_rasters {
+            if !tree.contains(key) {
+                continue;
+            }
+            for at in std::iter::once(key).chain(tree.parent(key)) {
+                if self.scene_images.contains(&at) {
+                    dirty_images.insert(at);
+                }
+                if self.scene_shader_keys.contains(&at) {
+                    dirty_shaders.insert(at);
+                }
+            }
+        }
+
+        self.sync_scene_media(
+            tree,
+            &dirty_images,
+            &dirty_shaders,
+            full_walk || inset_changed || changes.is_some_and(|c| !c.structure.is_empty()),
+        )?;
+
+        if let Some(active_drop) = self.active_scene_drop.get() {
+            if !self.scene_drop_targets.contains(&active_drop) {
+                self.set_scene_drop_active(None);
+            } else if let Some(host) = &self.scene_host {
+                let (border, tint) = if dark {
+                    ("#60CDFFFF", "#60CDFF1F")
+                } else {
+                    ("#0067C0FF", "#0067C014")
+                };
+                host.borrow_mut()
+                    .set_drop_target_active(active_drop, true, border, tint);
+            }
+        }
+
+        if let Some(host) = &self.scene_host {
+            let mut host = host.borrow_mut();
+            if fresh_host
+                || root_changed
+                || restyle
+                || backdrop_changed
+                || inset_changed
+                || status_change == StatusChange::Presence
+            {
+                host.present_with_inset()?;
+            } else {
+                host.present_with_inset_if_dirty()?;
+            }
+        }
+
         self.sync_overlays(tree)?;
         self.mounted = true;
+        Ok(fresh_host || root_changed || drop_targets_changed)
+    }
+
+    fn rebuild_scene_registries(&mut self, tree: &Tree, scene_root: Key) {
+        self.default_buttons.clear();
+        self.overlay_keys.clear();
+        self.scene_drop_targets.clear();
+        self.scene_images.clear();
+        self.scene_shader_keys.clear();
+        self.overlays.clear_attr_tooltips();
+        collect_scene_registries(
+            tree,
+            scene_root,
+            &mut self.default_buttons,
+            &mut self.overlay_keys,
+            &mut self.scene_drop_targets,
+            &mut self.scene_images,
+            &mut self.scene_shader_keys,
+            &mut self.overlays,
+        );
+    }
+
+    fn update_scene_registries_incremental(
+        &mut self,
+        tree: &Tree,
+        scene_root: Key,
+        changes: &Changes,
+    ) -> (BTreeSet<Key>, BTreeSet<Key>) {
+        let mut dirty_images = BTreeSet::new();
+        let mut dirty_shaders = BTreeSet::new();
+        if !changes.removed.is_empty() {
+            for &key in &changes.removed {
+                self.default_buttons.remove(&key);
+                self.overlay_keys.remove(&key);
+                self.scene_drop_targets.remove(&key);
+                self.scene_images.remove(&key);
+                self.scene_assets.remove(&key);
+                self.scene_rasters.remove(&key);
+                self.scene_shader_keys.remove(&key);
+                self.scene_shaders.remove(&key);
+                self.raster_inputs.remove(&key);
+                self.overlays.remove_attr_tooltip(key);
+            }
+        }
+        for &key in changes
+            .changed
+            .iter()
+            .chain(changes.structure.iter())
+            .chain(changes.moved.iter())
+        {
+            if !tree.contains(key) {
+                continue;
+            }
+            let node = tree.node(key);
+            let Kind::Element(tag) = &node.kind else {
+                continue;
+            };
+            if tag == "ui-dialog" || !belongs_to_content(tree, key, scene_root) {
+                continue;
+            }
+            if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
+                self.overlay_keys.insert(key);
+                continue;
+            }
+            self.overlay_keys.remove(&key);
+            if has_overlay_ancestor(tree, key, scene_root) {
+                continue;
+            }
+            if node.attr("window-default").is_some_and(enabled_flag) {
+                self.default_buttons.insert(key);
+            } else {
+                self.default_buttons.remove(&key);
+            }
+            if let Some(tip) = node.attr("tooltip") {
+                self.overlays.set_attr_tooltip(key, tip);
+            } else {
+                self.overlays.remove_attr_tooltip(key);
+            }
+            if crate::scene::is_primitive_tag(tag)
+                && node.attr("spec-kind") == Some("file-drop-target")
+            {
+                self.scene_drop_targets.insert(key);
+            } else {
+                self.scene_drop_targets.remove(&key);
+            }
+            if is_scene_shader_node(tag, node) {
+                self.scene_shader_keys.insert(key);
+                dirty_shaders.insert(key);
+            } else {
+                self.scene_shader_keys.remove(&key);
+            }
+            if is_scene_image_node(tag, node) {
+                self.scene_images.insert(key);
+                dirty_images.insert(key);
+            } else {
+                self.scene_images.remove(&key);
+            }
+            // A raster child (`ui-image-raster` / `ui-shader-raster`) changing
+            // touches its parent image or shader-view.
+            if let Some(parent) = tree.parent(key) {
+                if self.scene_images.contains(&parent) {
+                    dirty_images.insert(parent);
+                }
+                if self.scene_shader_keys.contains(&parent) {
+                    dirty_shaders.insert(parent);
+                }
+            }
+        }
+        (dirty_images, dirty_shaders)
+    }
+
+    pub(super) fn apply_pending_scene_rasters(&mut self, tree: &Tree) -> Result<bool> {
+        let mut dirty_images = BTreeSet::new();
+        let mut dirty_shaders = BTreeSet::new();
+        for key in std::mem::take(&mut self.raster_changes) {
+            if !tree.contains(key) {
+                continue;
+            }
+            for at in std::iter::once(key).chain(tree.parent(key)) {
+                if self.scene_images.contains(&at) {
+                    dirty_images.insert(at);
+                }
+                if self.scene_shader_keys.contains(&at) {
+                    dirty_shaders.insert(at);
+                }
+            }
+        }
+        if dirty_images.is_empty() && dirty_shaders.is_empty() {
+            return Ok(false);
+        }
+        self.sync_scene_media(tree, &dirty_images, &dirty_shaders, false)?;
+        Ok(true)
+    }
+
+    pub(super) fn refresh_scene_shaders(&mut self, tree: &Tree, all: bool) -> Result<()> {
+        if self.scene_shader_keys.is_empty() {
+            return Ok(());
+        }
+        let dirty: BTreeSet<Key> = if all {
+            self.scene_shader_keys.iter().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.sync_scene_media(tree, &BTreeSet::new(), &dirty, all)
+    }
+
+    fn sync_scene_media(
+        &mut self,
+        tree: &Tree,
+        dirty_images: &BTreeSet<Key>,
+        dirty_shaders: &BTreeSet<Key>,
+        resync_structure: bool,
+    ) -> Result<()> {
+        // Drop stale shader/image state and detach removed synthetic backdrop nodes.
+        let removed_shaders: Vec<Key> = self
+            .scene_shaders
+            .keys()
+            .copied()
+            .filter(|k| !self.scene_shader_keys.contains(k))
+            .collect();
+        if !removed_shaders.is_empty()
+            && let Some(host) = &self.scene_host
+        {
+            let mut host = host.borrow_mut();
+            for key in &removed_shaders {
+                host.clear_node_image(host_scene::NodeId(*key as u64));
+            }
+        }
+        for key in removed_shaders {
+            self.scene_shaders.remove(&key);
+        }
+        self.scene_assets
+            .retain(|k, _| self.scene_images.contains(k));
+        self.scene_rasters
+            .retain(|k, _| self.scene_images.contains(k));
+
+        // 1. Sync `prim-image` (`spec-kind="image"` and `spec-kind="asset-image"`).
+        for &key in dirty_images {
+            if !tree.contains(key) || !self.scene_images.contains(&key) {
+                continue;
+            }
+            let node = tree.node(key);
+            let is_asset =
+                node.attr("spec-kind") == Some("asset-image") || node.attr("asset").is_some();
+            if is_asset && self.raster(key).is_none() {
+                let name = node.attr("asset").unwrap_or("");
+                let needs_decode = self
+                    .scene_assets
+                    .get(&key)
+                    .is_none_or(|(cached_name, _)| cached_name != name);
+                if needs_decode {
+                    let decoded = if name.is_empty() {
+                        None
+                    } else {
+                        decode_scene_asset(&self.assets, name).ok()
+                    };
+                    self.scene_assets
+                        .insert(key, (name.to_owned(), decoded.clone()));
+                    if let Some(host) = &self.scene_host {
+                        let mut host = host.borrow_mut();
+                        let id = host_scene::NodeId(key as u64);
+                        if let Some(pixels) = decoded {
+                            let rgba = crate::scene::surface_bridge::bgra_to_rgba(&pixels.bgra);
+                            host.set_node_image_premul_rgba(id, pixels.width, pixels.height, rgba);
+                        } else {
+                            host.clear_node_image(id);
+                        }
+                    }
+                }
+            } else {
+                let pixels = self.scene_image_raster(tree, key);
+                let changed = match (self.scene_rasters.get(&key), &pixels) {
+                    (None, Some(_)) => true,
+                    (None, None) => false,
+                    (Some(None), None) => false,
+                    (Some(Some(old)), Some(next)) => !Arc::ptr_eq(old, next),
+                    _ => true,
+                };
+                if changed {
+                    self.scene_rasters.insert(key, pixels.clone());
+                    if let Some(host) = &self.scene_host {
+                        let mut host = host.borrow_mut();
+                        let id = host_scene::NodeId(key as u64);
+                        if let Some(pixels) = pixels {
+                            let rgba = crate::scene::surface_bridge::bgra_to_rgba(&pixels.bgra);
+                            host.set_node_image_premul_rgba(id, pixels.width, pixels.height, rgba);
+                        } else {
+                            host.clear_node_image(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Re-attach synthetic backdrop image children on `prim-box` shader
+        //    cards after `sync_wire_tree` rebuilds their children lists, and
+        //    schedule bakes for dirty or resized shader nodes.
+        if self.scene_shader_keys.is_empty() {
+            return Ok(());
+        }
+        let high_contrast = self.palette.high_contrast();
+        let dark = self.palette.dark();
+        let scale = self.dpi as f32 / 96.0;
+        let keys_to_check: Vec<Key> = if resync_structure {
+            self.scene_shader_keys.iter().copied().collect()
+        } else {
+            dirty_shaders.iter().copied().collect()
+        };
+        for key in keys_to_check {
+            if !tree.contains(key) || !self.scene_shader_keys.contains(&key) {
+                continue;
+            }
+            let node = tree.node(key);
+            let is_box = matches!(&node.kind, Kind::Element(tag) if tag == "prim-box");
+            if is_box && high_contrast {
+                if self.scene_shaders.remove(&key).is_some()
+                    && let Some(host) = &self.scene_host
+                {
+                    host.borrow_mut()
+                        .clear_node_image(host_scene::NodeId(key as u64));
+                }
+                continue;
+            }
+            let inputs = if let Some(raw_backdrop) = node.attr("backdrop")
+                && raw_backdrop.starts_with("shader")
+            {
+                let parsed = Backdrop::parse(raw_backdrop)?;
+                if parsed.material != Material::Shader {
+                    continue;
+                }
+                ShaderInputs::backdrop(
+                    &self.assets,
+                    &parsed.shader,
+                    &parsed.parameters,
+                    dark,
+                    scale,
+                )
+            } else {
+                ShaderInputs::read(&self.assets, tree, key, |child| self.raster(child))
+            };
+            let size = self.scene_host.as_ref().and_then(|h| {
+                h.borrow_mut()
+                    .node_pixel_size(host_scene::NodeId(key as u64))
+            });
+            let entry = match self.scene_shaders.entry(key) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(SceneShader {
+                    bake: shader::backdrop()?,
+                    status: "pending",
+                    last_frame: None,
+                    last_inputs: None,
+                    last_size: None,
+                }),
+            };
+            if entry.last_inputs.as_ref() != Some(&inputs) {
+                entry.bake.set_inputs(inputs.clone());
+                entry.last_inputs = Some(inputs);
+                entry.status = "pending";
+            }
+            if let Some((w, h)) = size
+                && entry.last_size != Some((w, h))
+            {
+                entry.bake.set_size(w, h);
+                entry.last_size = Some((w, h));
+            }
+            if is_box
+                && resync_structure
+                && let Some(host) = &self.scene_host
+            {
+                host.borrow_mut()
+                    .ensure_box_shader_bg_attached(host_scene::NodeId(key as u64));
+            }
+        }
         Ok(())
+    }
+
+    fn scene_image_raster(&self, tree: &Tree, key: Key) -> Option<Arc<Pixels>> {
+        if let Some(px) = self.raster(key) {
+            return Some(px);
+        }
+        tree.node(key)
+            .children
+            .iter()
+            .find_map(|&child| self.raster(child))
     }
 
     pub(crate) fn sync_guarded(
@@ -327,10 +803,11 @@ impl Surface {
         native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<()> {
         self.content = wrapper.content;
-        if self.content_is_primitive(tree) {
-            return self.sync_top_level_scene(tree, wrapper, appearance);
+        if let Some(scene_root) = self.primitive_scene_root(tree) {
+            self.sync_top_level_scene(tree, wrapper, scene_root, appearance, None)?;
+            return Ok(());
         }
-        self.scene_host = None;
+        self.clear_scene_state();
         let owns = |key: &Key| scopes.get(key) == Some(&owner);
         let focus = self.snapshot_focus();
         self.set_appearance(appearance)?;
@@ -411,9 +888,8 @@ impl Surface {
             self.sync_guarded(tree, wrapper, scopes, owner, appearance, native_dirty)?;
             return Ok(true);
         }
-        if self.content_is_primitive(tree) {
-            self.sync_top_level_scene(tree, wrapper, appearance)?;
-            return Ok(false);
+        if let Some(scene_root) = self.primitive_scene_root(tree) {
+            return self.sync_top_level_scene(tree, wrapper, scene_root, appearance, Some(changes));
         }
         if self.scene_host.is_some() {
             self.sync_guarded(tree, wrapper, scopes, owner, appearance, native_dirty)?;
@@ -685,20 +1161,28 @@ impl Surface {
         })
     }
 
-    /// Show new status texts in place. The bar keeps its height, so the
-    /// content keeps its layout.
-    pub(super) fn arrange_status(&mut self) -> Result<()> {
+    /// Show new status texts in place and return the reserved status bar height
+    /// in physical pixels (`0` when no status bar is mounted).
+    pub(super) fn arrange_status_height(&mut self) -> Result<u32> {
         if let Some(status) = &mut self.status {
             let mut client = RECT::default();
             // SAFETY: The client rectangle and app HWND are live.
             unsafe { GetClientRect(self.window, &mut client) };
-            status.arrange(
+            let height = status.arrange(
                 client.right,
                 client.bottom,
                 self.dpi,
                 self.preferences.text_scale,
             )?;
+            return Ok(height.max(0) as u32);
         }
+        Ok(0)
+    }
+
+    /// Show new status texts in place. The bar keeps its height, so the
+    /// content keeps its layout.
+    pub(super) fn arrange_status(&mut self) -> Result<()> {
+        let _ = self.arrange_status_height()?;
         Ok(())
     }
 
@@ -1107,6 +1591,171 @@ impl Surface {
     }
 }
 
+fn is_scene_image_node(tag: &str, node: &Node) -> bool {
+    tag == "prim-image"
+        && node.attr("spec-kind") != Some("shader-view")
+        && (matches!(node.attr("spec-kind"), Some("image" | "asset-image"))
+            || node.attr("asset").is_some()
+            || node.listens(crate::wire::RASTER_BIND_EVENT)
+            || !node.children.is_empty())
+}
+
+fn is_scene_shader_node(tag: &str, node: &Node) -> bool {
+    if tag == "prim-box" {
+        return node
+            .attr("backdrop")
+            .is_some_and(|raw| raw.starts_with("shader"));
+    }
+    if tag == "prim-image" {
+        return node.attr("spec-kind") == Some("shader-view")
+            || node.attr("shader").is_some_and(|s| !s.is_empty())
+            || node
+                .attr("backdrop")
+                .is_some_and(|raw| raw.starts_with("shader"));
+    }
+    false
+}
+
+/// Single-pass collection of all top-level scene registries (default buttons,
+/// overlays, drop targets, images, shader cards/views, and plain tooltips).
+#[allow(clippy::too_many_arguments)]
+fn collect_scene_registries(
+    tree: &Tree,
+    key: Key,
+    default_buttons: &mut BTreeSet<Key>,
+    overlay_keys: &mut BTreeSet<Key>,
+    drop_targets: &mut BTreeSet<Key>,
+    images: &mut BTreeSet<Key>,
+    shaders: &mut BTreeSet<Key>,
+    overlays: &mut OverlayBridge,
+) {
+    if !tree.contains(key) {
+        return;
+    }
+    let node = tree.node(key);
+    let Kind::Element(tag) = &node.kind else {
+        return;
+    };
+    if tag == "ui-dialog" {
+        return;
+    }
+    if node.attr("window-default").is_some_and(enabled_flag) {
+        default_buttons.insert(key);
+    }
+    if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
+        overlay_keys.insert(key);
+        // Still collect nested overlay keys (e.g. menus inside dialogs).
+        for &child in &node.children {
+            collect_overlay_keys(tree, child, overlay_keys);
+        }
+        return;
+    }
+    if let Some(tip) = node.attr("tooltip").filter(|t| !t.is_empty()) {
+        overlays.set_attr_tooltip(key, tip);
+    }
+    if crate::scene::is_primitive_tag(tag) {
+        if node.attr("spec-kind") == Some("file-drop-target") {
+            drop_targets.insert(key);
+        }
+        if is_scene_shader_node(tag, node) {
+            shaders.insert(key);
+        } else if is_scene_image_node(tag, node) {
+            images.insert(key);
+        }
+    }
+    for &child in &node.children {
+        collect_scene_registries(
+            tree,
+            child,
+            default_buttons,
+            overlay_keys,
+            drop_targets,
+            images,
+            shaders,
+            overlays,
+        );
+    }
+}
+
+/// Decode a packaged image asset (PNG, JPEG, BMP via `crate::raster::decode_asset`,
+/// plus ICO and GIF via WIC) strictly under `root` through `asset_catalog`.
+fn decode_scene_asset(root: &Path, name: &str) -> Result<Arc<Pixels>> {
+    let resolved = crate::asset_catalog::resolve(name)?;
+    let ext = Path::new(resolved)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("ico") || ext.eq_ignore_ascii_case("gif") {
+        return decode_wic_extra_asset(root, resolved, ext.eq_ignore_ascii_case("ico"));
+    }
+    crate::raster::decode_asset(root, name)
+}
+
+fn decode_wic_extra_asset(root: &Path, resolved_name: &str, is_ico: bool) -> Result<Arc<Pixels>> {
+    use std::io::Read;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+
+    let file = crate::rooted::read_asset(root, resolved_name)?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if size > crate::raster::MAX_ENCODED_BYTES as u64 {
+        return Err("encoded image exceeds 32 MiB".into());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take((crate::raster::MAX_ENCODED_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let _com = crate::win32::com::Apartment::mta().map_err(|e| e.to_string())?;
+    // SAFETY: WIC uses this MTA apartment and `bytes` outlives the WIC stream.
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| e.to_string())?;
+        let decoder_class = if is_ico {
+            &CLSID_WICIcoDecoder
+        } else {
+            &CLSID_WICGifDecoder
+        };
+        let stream = factory.CreateStream().map_err(|e| e.to_string())?;
+        stream
+            .InitializeFromMemory(&bytes)
+            .map_err(|e| e.to_string())?;
+        let decoder: IWICBitmapDecoder =
+            CoCreateInstance(decoder_class, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| e.to_string())?;
+        decoder
+            .Initialize(&stream, WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| e.to_string())?;
+        let frame = decoder.GetFrame(0).map_err(|e| e.to_string())?;
+        let (mut width, mut height) = (0, 0);
+        frame
+            .GetSize(&mut width, &mut height)
+            .map_err(|e| e.to_string())?;
+        let byte_len = crate::raster::byte_count(width, height)
+            .ok_or("image pixel dimensions exceed the supported bounds")?;
+        let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut bgra = vec![0u8; byte_len];
+        converter
+            .CopyPixels(std::ptr::null(), width * 4, &mut bgra)
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(Pixels {
+            width,
+            height,
+            bgra,
+        }))
+    }
+}
+
 /// Collect all `overlay-kind` wire nodes under `key` (excluding `ui-dialog`
 /// subtrees, which own their own top-level `Surface`).
 fn collect_overlay_keys(tree: &Tree, key: Key, out: &mut BTreeSet<Key>) {
@@ -1159,7 +1808,23 @@ pub(super) fn is_transparent_context_menu(tree: &Tree, key: Key) -> bool {
         || !subtree_is_pure_primitive(tree, key)
 }
 
-/// True when every non-overlay element under `key` is a `prim-*` (or empty fragment) node.
+/// True when `key` has an `overlay-kind` ancestor strictly below `content`.
+fn has_overlay_ancestor(tree: &Tree, mut key: Key, content: Key) -> bool {
+    while key != content {
+        let Some(parent) = tree.parent(key) else {
+            return false;
+        };
+        if crate::scene::overlay::bridge::is_overlay_node(tree, parent) {
+            return true;
+        }
+        key = parent;
+    }
+    false
+}
+
+/// True when every non-overlay element under `key` is a `prim-*` node, empty
+/// fragment, separate-surface `ui-dialog`, or data-only child projected by
+/// `SceneHost` / `RasterBridge` / `ShaderInputs` (zero legacy Win32 child HWNDs).
 fn subtree_is_pure_primitive(tree: &Tree, key: Key) -> bool {
     if !tree.contains(key) {
         return true;
@@ -1168,7 +1833,24 @@ fn subtree_is_pure_primitive(tree: &Tree, key: Key) -> bool {
     let Kind::Element(tag) = &node.kind else {
         return true;
     };
-    if !tag.is_empty() && !crate::scene::is_primitive_tag(tag) {
+    if tag == "ui-dialog" {
+        return true;
+    }
+    let is_scene_data_tag = matches!(
+        tag.as_str(),
+        "" | "ui-choice"
+            | "ui-list-column"
+            | "ui-list-group"
+            | "ui-list-row"
+            | "ui-list-cell"
+            | "ui-tree-item"
+            | "ui-grid-column"
+            | "ui-grid-row"
+            | "ui-grid-cell"
+            | "ui-image-raster"
+            | "ui-shader-raster"
+    );
+    if !is_scene_data_tag && !crate::scene::is_primitive_tag(tag) {
         return false;
     }
     for &child in &node.children {

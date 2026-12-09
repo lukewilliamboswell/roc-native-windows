@@ -168,6 +168,13 @@ impl Surface {
     }
 
     pub(super) fn focus_key(&self, mut handle: HWND) -> Option<Key> {
+        if handle == self.window
+            && let Some(host) = &self.scene_host
+            && let Ok(h) = host.inner().try_borrow()
+            && let Some(key) = h.focused_wire_key()
+        {
+            return Some(key);
+        }
         while !handle.is_null() && handle != self.window {
             if let Some(&key) = self.handles.get(&(handle as usize)) {
                 return Some(key);
@@ -259,6 +266,9 @@ impl Surface {
     }
 
     pub(crate) fn reveal_focus(&mut self, tree: &Tree, force: bool) -> Result<()> {
+        if self.scene_host.is_some() {
+            return Ok(());
+        }
         if !self.active() {
             self.last_focus = null_mut();
             return Ok(());
