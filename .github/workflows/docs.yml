@@ -27,6 +27,7 @@ jobs:
         with:
           cache: 'true'
           cache-workload: docs
+          sha256-x86_64-linux: 803a164d15070b9ef6e02a7a3fad6d9ceed1497bd7c52fe00d12e64483244e54
       - id: renderer
         uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@ca31a848926b19ec2aed867c481ef691b55aaeb8
         with:

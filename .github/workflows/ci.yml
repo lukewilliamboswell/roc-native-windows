@@ -41,6 +41,7 @@ jobs:
         with:
           cache: 'true'
           cache-workload: windows-platform
+          sha256-x86_64-linux: 803a164d15070b9ef6e02a7a3fad6d9ceed1497bd7c52fe00d12e64483244e54
       - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
         with:
           version: nightly
@@ -73,6 +74,7 @@ jobs:
         with:
           cache: 'true'
           cache-workload: windows-platform
+          sha256-aarch64-darwin: 9e77d5bd2582e395221dab7486a2219fd91aa2ca5cfcc8b4e1503d13ce2b2197
       - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
         with:
           version: nightly
@@ -99,6 +101,7 @@ jobs:
         with:
           cache: 'true'
           cache-workload: windows-platform
+          sha256-x86_64-linux: 803a164d15070b9ef6e02a7a3fad6d9ceed1497bd7c52fe00d12e64483244e54
       - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
         with:
           version: nightly
@@ -130,6 +133,7 @@ jobs:
         with:
           cache: 'true'
           cache-workload: windows-platform
+          sha256-x86_64-windows: f059628577e1b36e6698d84c5b3dd2a1cf588a3f6c1acf6a85c443048fa8daad
       - name: Ensure unzip is available for setup-roc
         shell: bash
         run: |

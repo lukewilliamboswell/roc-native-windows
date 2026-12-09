@@ -63,6 +63,8 @@ jobs:
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
           echo "RELEASE_BASE_URL=https://github.com/$GITHUB_REPOSITORY/releases/download/$version" >> "$GITHUB_ENV"
       - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+        with:
+          sha256-aarch64-darwin: 9e77d5bd2582e395221dab7486a2219fd91aa2ca5cfcc8b4e1503d13ce2b2197
       - id: renderer
         uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@ca31a848926b19ec2aed867c481ef691b55aaeb8
         with:

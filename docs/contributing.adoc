@@ -7,7 +7,7 @@ Use this path to work on Win32 behaviour and test the app examples. To
 write your own app, start at xref:apps.adoc#get-started[Create and package a starter app].
 
 Install the x64 Windows builds of
-https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.13.0[Blueprint 0.13.0]
+https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.14.1[Blueprint 0.14.1]
 and https://github.com/roc-lang/nightlies/releases[Roc]. Put
 `blueprint.exe` and `roc.exe` on your PowerShell path. Use a platform bundle
 built from this checkout. In a scratch directory, run `roc unbundle` on
@@ -1167,7 +1167,7 @@ roc ../../scripts/serve.roc -- tests/fixtures --port 48393
 [#build-the-platform]
 == Cross-build the platform from source
 
-For the maintainer build on Apple Silicon macOS, install Blueprint 0.13.0,
+For the maintainer build on Apple Silicon macOS, install Blueprint 0.14.1,
 Roc as `roc`, Zig 0.17.1, and Rustup.
 `Blueprint.roc` names the tooling compiler and `Blueprint.lock` carries
 the fetched digests. `rust-toolchain.toml` selects the Rust version and
