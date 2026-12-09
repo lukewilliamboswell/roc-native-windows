@@ -936,13 +936,22 @@ impl SceneTokens {
         let pal = derive_accent_palette(accent_opaque);
         let is_default_accent = accent_opaque == DEFAULT_WINUI_ACCENT;
 
+        let accent_ref_bg = if dark {
+            // Representative elevated/tinted dark card surface (covers #202020, #282828,
+            // #323A33 Forest Dark, and #33323D Iris Dark) so accent controls and nav
+            // selection pills always clear WCAG 1.4.11 (>= 3.0:1) on cards as well as ground.
+            Rgba::rgb(0x38, 0x3A, 0x38)
+        } else {
+            window
+        };
+
         let accent_default = if is_default_accent {
             if dark { pal.light2 } else { pal.dark1 }
         } else {
             readable(
                 if dark { pal.light2 } else { pal.dark1 },
                 text_primary_opaque,
-                window,
+                accent_ref_bg,
                 3.0,
             )
         };
@@ -961,7 +970,7 @@ impl SceneTokens {
             readable(
                 if dark { pal.light3 } else { pal.dark2 },
                 text_primary_opaque,
-                window,
+                accent_ref_bg,
                 4.5,
             )
         };
@@ -971,7 +980,7 @@ impl SceneTokens {
             readable(
                 if dark { pal.light3 } else { pal.dark3 },
                 text_primary_opaque,
-                window,
+                accent_ref_bg,
                 4.5,
             )
         };
@@ -981,16 +990,12 @@ impl SceneTokens {
             readable(
                 if dark { pal.light2 } else { pal.dark1 },
                 text_primary_opaque,
-                window,
+                accent_ref_bg,
                 4.5,
             )
         };
 
-        let text_on_accent = if is_default_accent {
-            if dark { BLACK } else { WHITE }
-        } else {
-            ink(accent_default)
-        };
+        let text_on_accent = ink(accent_default);
         let text_on_accent_secondary = if text_on_accent == WHITE {
             rgba(0xFF, 0xFF, 0xFF, 0xB3)
         } else {
@@ -1024,7 +1029,7 @@ impl SceneTokens {
             readable(
                 if dark { pal.light2 } else { pal.accent },
                 text_primary_opaque,
-                window,
+                accent_ref_bg,
                 3.0,
             )
         };
@@ -1049,11 +1054,11 @@ impl SceneTokens {
             Rgba::rgb(0xFF, 0xF4, 0xCE)
         };
 
-        let crit_text_primary = if dark { BLACK } else { WHITE };
-        let crit_text_secondary = if dark {
-            rgba(0x00, 0x00, 0x00, 0x80)
-        } else {
+        let crit_text_primary = ink(system_critical);
+        let crit_text_secondary = if crit_text_primary == WHITE {
             rgba(0xFF, 0xFF, 0xFF, 0xB3)
+        } else {
+            rgba(0x00, 0x00, 0x00, 0x80)
         };
 
         let make_info = |fill: Rgba, icon_bg: Rgba| InfoBarColors {
@@ -1212,7 +1217,11 @@ impl SceneTokens {
             slider_thumb_inner: accent_default,
             slider_thumb_inner_hover: accent_secondary,
             slider_thumb_inner_pressed: accent_tertiary,
-            slider_thumb_border: stroke_control_secondary,
+            slider_thumb_border: if dark {
+                rgba(0xFF, 0xFF, 0xFF, 0x1F)
+            } else {
+                stroke_control_secondary
+            },
             slider_disabled_track: control_strong_disabled,
             slider_disabled_fill: accent_disabled,
 
@@ -1646,7 +1655,7 @@ impl SceneTokens {
             pressed_fill: pressed_fill.format_hex(),
             disabled_fill: self.control_disabled.format_hex(),
             border: self.stroke_control_default.format_hex(),
-            bottom_border: self.stroke_control_strong.format_hex(),
+            bottom_border: self.stroke_control_default.format_hex(),
             focus_border: self.stroke_focus_outer.format_hex(),
             text: self.text_primary.format_hex(),
             chevron: self.text_secondary.format_hex(),
@@ -1703,10 +1712,16 @@ impl SceneTokens {
             };
         }
 
+        let header_bg = if self.dark {
+            Rgba::rgb(0x2D, 0x2D, 0x2D)
+        } else {
+            TRANSPARENT_WHITE
+        };
+
         ListViewPalette {
             bg: self.card_default.format_hex(),
             border: self.stroke_divider.format_hex(),
-            header_bg: TRANSPARENT_WHITE.format_hex(),
+            header_bg: header_bg.format_hex(),
             header_text: self.text_secondary.format_hex(),
             header_sortable_bg: TRANSPARENT_WHITE.format_hex(),
             header_sortable_text: self.text_secondary.format_hex(),
@@ -1775,8 +1790,14 @@ impl SceneTokens {
             };
         }
 
+        let bg = if self.dark {
+            Rgba::rgb(0x28, 0x28, 0x28)
+        } else {
+            TRANSPARENT_WHITE
+        };
+
         TreeViewPalette {
-            bg: TRANSPARENT_WHITE.format_hex(),
+            bg: bg.format_hex(),
             border: TRANSPARENT_WHITE.format_hex(),
             hover_border: TRANSPARENT_WHITE.format_hex(),
             pressed_border: TRANSPARENT_WHITE.format_hex(),
@@ -1840,10 +1861,21 @@ impl SceneTokens {
             };
         }
 
+        let bg = if self.dark {
+            Rgba::rgb(0x28, 0x28, 0x28)
+        } else {
+            TRANSPARENT_WHITE
+        };
+        let header_bg = if self.dark {
+            Rgba::rgb(0x2D, 0x2D, 0x2D)
+        } else {
+            TRANSPARENT_WHITE
+        };
+
         DataGridPalette {
-            bg: TRANSPARENT_WHITE.format_hex(),
+            bg: bg.format_hex(),
             border: self.stroke_divider.format_hex(),
-            header_bg: TRANSPARENT_WHITE.format_hex(),
+            header_bg: header_bg.format_hex(),
             header_text: self.text_secondary.format_hex(),
             header_hover: self.subtle_secondary.format_hex(),
             header_hover_text: self.text_secondary.format_hex(),
@@ -2245,18 +2277,102 @@ mod tests {
     }
 
     #[test]
-    fn dark_custom_accent_preserves_rich_hue_and_white_ink() {
-        // Matches commit b1729ff expectation in `FluentTokens.roc` lines 2769-2829.
+    fn dark_custom_accent_clears_wcag_on_cards_and_buttons() {
         let iris = Rgba::rgb(0x5B, 0x4A, 0xE0);
-        let pal = derive_accent_palette(iris);
         let dark = SceneTokens::derive(true, iris, false, None, None);
 
-        assert_eq!(dark.accent_default, pal.light2);
-        assert!(luminance(dark.accent_default) < 0.18);
-        assert_eq!(dark.text_on_accent, WHITE);
         assert!(contrast_on(dark.text_on_accent, dark.accent_default) >= 4.5);
         assert!(contrast_on(dark.accent_default, dark.bg_solid) >= 3.0);
+        assert!(contrast_on(dark.accent_default, Rgba::rgb(0x32, 0x3A, 0x33)) >= 3.0);
+        assert!(contrast_on(dark.accent_default, Rgba::rgb(0x33, 0x32, 0x3D)) >= 3.0);
         assert!(contrast_on(dark.text_accent, dark.bg_solid) >= 4.5);
+        assert!(contrast_on(dark.text_accent, Rgba::rgb(0x33, 0x32, 0x3D)) >= 4.5);
+    }
+
+    #[test]
+    fn custom_themes_meet_wcag_aa_buttons_toggles_and_dark_nav_indicators() {
+        let themes = [
+            ("Amber", Rgba::rgb(0xCA, 0x50, 0x10)),
+            ("Rose", Rgba::rgb(0xC2, 0x39, 0xB3)),
+            ("Forest", Rgba::rgb(0x10, 0x7C, 0x10)),
+            ("Iris", Rgba::rgb(0x63, 0x5B, 0xFF)),
+        ];
+        let dark_cards = [
+            ("neutral", Rgba::rgb(0x28, 0x28, 0x28)),
+            ("forest-card", Rgba::rgb(0x32, 0x3A, 0x33)),
+            ("iris-card", Rgba::rgb(0x33, 0x32, 0x3D)),
+        ];
+
+        for (name, accent) in themes {
+            for dark in [false, true] {
+                let t = SceneTokens::derive(dark, accent, false, None, None);
+                let ground = if dark {
+                    Rgba::rgb(0x2B, 0x2B, 0x2B)
+                } else {
+                    Rgba::rgb(0xFB, 0xFB, 0xFB)
+                };
+
+                // Standard button: WinUI 3 Dark uses ControlFillColorDefault (#FFFFFF0F) &
+                // ControlFillColorDisabled (#FFFFFF0B) regardless of custom accent.
+                if dark {
+                    assert_eq!(
+                        t.resolve_color("@control.default").as_deref(),
+                        Some("#FFFFFF0F"),
+                        "{name} dark control.default"
+                    );
+                    assert_eq!(
+                        t.resolve_color("@control.disabled").as_deref(),
+                        Some("#FFFFFF0B"),
+                        "{name} dark control.disabled"
+                    );
+                    assert_eq!(
+                        t.resolve_color("@slider.thumb.border").as_deref(),
+                        Some("#FFFFFF1F"),
+                        "{name} dark slider thumb outer border"
+                    );
+                }
+                let std_fill = blend_over(t.control_default, ground);
+                let std_cr = contrast_on(t.text_primary, std_fill);
+                assert!(
+                    std_cr >= 4.5,
+                    "{name} (dark={dark}) Standard button contrast {std_cr:.2} < 4.5"
+                );
+
+                // Accent button & Toggle ON track: WCAG AA >= 4.5:1.
+                let accent_cr = contrast_on(t.text_on_accent, t.accent_default);
+                assert!(
+                    accent_cr >= 4.5,
+                    "{name} (dark={dark}) Accent button contrast {accent_cr:.2} < 4.5"
+                );
+                assert_eq!(
+                    t.toggle_on_fill, t.accent_default,
+                    "{name} (dark={dark}) Toggle ON fill must match accent.default"
+                );
+                let toggle_cr = contrast_on(t.toggle_on_knob, t.toggle_on_fill);
+                assert!(
+                    toggle_cr >= 4.5,
+                    "{name} (dark={dark}) Toggle ON contrast {toggle_cr:.2} < 4.5"
+                );
+
+                // Critical button: WCAG AA >= 4.5:1.
+                let crit_cr = contrast_on(t.critical_text, t.critical_default);
+                assert!(
+                    crit_cr >= 4.5,
+                    "{name} (dark={dark}) Critical button contrast {crit_cr:.2} < 4.5"
+                );
+
+                // Dark nav selection indicator: WCAG 1.4.11 >= 3.0:1 on neutral & tinted cards.
+                if dark {
+                    for (card_name, card_bg) in dark_cards {
+                        let nav_cr = contrast_ratio(t.accent_default, card_bg);
+                        assert!(
+                            nav_cr >= 3.0,
+                            "{name} dark nav indicator on {card_name} contrast {nav_cr:.2} < 3.0"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2424,20 +2540,32 @@ mod tests {
 
         assert_eq!(light.list_view_palette().bg, "#FFFFFFB3");
         assert_eq!(dark.list_view_palette().bg, "#FFFFFF0D");
+        assert_eq!(dark.list_view_palette().header_bg, "#2D2D2DFF");
         assert_eq!(dark.list_view_palette().pill, "#60CDFFFF");
         assert!(hc.list_view_palette().high_contrast);
         assert_eq!(hc.list_view_palette().row_selected, "#8EE3F0FF");
 
         assert_eq!(light.tree_view_palette().pill, "#005FB8FF");
+        assert_eq!(dark.tree_view_palette().bg, "#282828FF");
         assert_eq!(dark.tree_view_palette().pill, "#60CDFFFF");
         assert_eq!(hc.tree_view_palette().selected_border, "#8EE3F0FF");
 
         assert_eq!(light.data_grid_palette().editor_bg, "#FFFFFFFF");
+        assert_eq!(dark.data_grid_palette().bg, "#282828FF");
+        assert_eq!(dark.data_grid_palette().header_bg, "#2D2D2DFF");
         assert_eq!(dark.data_grid_palette().editor_bg, "#1E1E1EB3");
         assert_eq!(hc.data_grid_palette().gridline, "#A6A6A6FF");
 
         assert_eq!(light.choice_palette(ChoiceKind::ComboBox).fill, "#FFFFFFB3");
+        assert_eq!(
+            light.choice_palette(ChoiceKind::ComboBox).bottom_border,
+            "#0000000F"
+        );
         assert_eq!(dark.choice_palette(ChoiceKind::ComboBox).fill, "#FFFFFF0F");
+        assert_eq!(
+            dark.choice_palette(ChoiceKind::ComboBox).bottom_border,
+            "#FFFFFF12"
+        );
         assert_eq!(dark.choice_palette(ChoiceKind::ListBox).fill, "#FFFFFF0D");
         assert_eq!(
             dark.choice_palette(ChoiceKind::ComboBox).popup_fill,

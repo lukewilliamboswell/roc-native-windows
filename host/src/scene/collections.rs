@@ -1543,7 +1543,11 @@ impl ListViewWidget {
             owner
         };
 
-        let container_bg = effective_card_bg(&self.palette.bg, dark, hc, "#FFFFFFFF");
+        let container_bg = if self.uses_host_tokens && dark && !hc {
+            "#282828FF".to_owned()
+        } else {
+            effective_card_bg(&self.palette.bg, dark, hc, "#FFFFFFFF")
+        };
         let container_border = effective_card_border(&self.palette.border, dark, hc);
         scene.set_attr(container_id, "fill", &container_bg);
         scene.set_attr(container_id, "border-color", &container_border);
@@ -1574,16 +1578,20 @@ impl ListViewWidget {
         }
         let scroll_x = scene.node(scroll_id).map_or(0.0, |n| n.scroll_x);
         let total_cols_w = total_list_columns_width(&self.columns);
-        let has_hscroll = !self.columns.is_empty() && view_w > 1.0 && total_cols_w > view_w + 1.0;
+        let left_gutter = 6.0;
+        let has_hscroll =
+            !self.columns.is_empty() && view_w > 1.0 && total_cols_w + left_gutter > view_w + 1.0;
         let has_vscroll =
             window.total_height_dip > self.viewport_height + 0.5 && self.viewport_height > 0.0;
         let vscroll_gutter = if has_vscroll { 8.0 } else { 0.0 };
         let row_track_w = if has_hscroll {
-            format!("{:.0}", total_cols_w + vscroll_gutter)
+            format!("{:.0}", total_cols_w + left_gutter + vscroll_gutter)
         } else {
             "100%".to_owned()
         };
-        let row_pad = if has_vscroll { "0,8,0,0" } else { "0" };
+        // Reserve 6 DIP left gutter on rows & headers (plus 6 DIP cell padding = 12 DIP
+        // total) so the 3px selection pill at x=2..5 never touches column-0 text.
+        let row_pad = if has_vscroll { "0,8,0,6" } else { "0,0,0,6" };
 
         let mut root_children = Vec::with_capacity(4);
 
@@ -1630,7 +1638,15 @@ impl ListViewWidget {
                 scene.set_attr(cell_id, "layout-dir", "row");
                 scene.set_attr(cell_id, "layout-align", "center");
                 scene.set_attr(cell_id, "layout-justify", align_str);
-                scene.set_attr(cell_id, "layout-pad", "0,6,0,6");
+                scene.set_attr(
+                    cell_id,
+                    "layout-pad",
+                    if is_last && has_vscroll {
+                        "0,12,0,6"
+                    } else {
+                        "0,6,0,6"
+                    },
+                );
                 scene.set_attr(cell_id, "layout-gap", "4");
                 scene.set_attr(
                     cell_id,
@@ -1814,7 +1830,7 @@ impl ListViewWidget {
                     scene.set_attr(
                         row_id,
                         "layout-pad",
-                        if has_vscroll { "0,14,0,6" } else { "0,6,0,6" },
+                        if has_vscroll { "0,20,0,12" } else { "0,6,0,12" },
                     );
                     scene.set_attr(row_id, "fill", &self.palette.group_header_bg);
                     scene.set_attr(row_id, "border-color", &self.palette.divider);
@@ -1937,7 +1953,9 @@ impl ListViewWidget {
                         &self.palette.text
                     };
 
+                    let cell_count = row.cells.len();
                     for (col_idx, cell) in row.cells.iter().enumerate() {
+                        let is_last_cell = col_idx + 1 == cell_count;
                         let cell_box_id = collection_synth_id(
                             self.owner_wire_key,
                             base + 2 + (col_idx as u64) * 2,
@@ -1981,8 +1999,20 @@ impl ListViewWidget {
                             cell_box_id,
                             "layout-pad",
                             match styled.wrapper {
-                                CellWrapperKind::Heat(_) => "2,3,2,3",
-                                CellWrapperKind::None | CellWrapperKind::Pill(_) => "0,6,0,6",
+                                CellWrapperKind::Heat(_) => {
+                                    if is_last_cell && has_vscroll {
+                                        "2,12,2,3"
+                                    } else {
+                                        "2,3,2,3"
+                                    }
+                                }
+                                CellWrapperKind::None | CellWrapperKind::Pill(_) => {
+                                    if is_last_cell && has_vscroll {
+                                        "0,12,0,6"
+                                    } else {
+                                        "0,6,0,6"
+                                    }
+                                }
                             },
                         );
                         if multi_col {
@@ -2069,7 +2099,7 @@ impl ListViewWidget {
                 self.owner_wire_key,
                 HorizontalScrollbarSpec {
                     viewport_width_dip: view_w,
-                    total_width_dip: total_cols_w + vscroll_gutter,
+                    total_width_dip: total_cols_w + left_gutter + vscroll_gutter,
                     scroll_x_dip: scroll_x,
                     has_vscroll,
                     thumb_color: &thumb_color,
@@ -5187,7 +5217,11 @@ impl DataGridWidget {
             owner
         };
 
-        let container_bg = effective_card_bg(&self.palette.bg, dark, hc, "#FFFFFFFF");
+        let container_bg = if self.uses_host_tokens && dark && !hc {
+            "#282828FF".to_owned()
+        } else {
+            effective_card_bg(&self.palette.bg, dark, hc, "#FFFFFFFF")
+        };
         let container_border = effective_card_border(&self.palette.border, dark, hc);
         scene.set_attr(container_id, "fill", &container_bg);
         scene.set_attr(container_id, "border-color", &container_border);
@@ -5214,16 +5248,20 @@ impl DataGridWidget {
         }
         let scroll_x = scene.node(scroll_id).map_or(0.0, |n| n.scroll_x);
         let total_cols_w = total_grid_columns_width(&self.columns);
-        let has_hscroll = !self.columns.is_empty() && view_w > 1.0 && total_cols_w > view_w + 1.0;
+        let left_gutter = 6.0;
+        let has_hscroll =
+            !self.columns.is_empty() && view_w > 1.0 && total_cols_w + left_gutter > view_w + 1.0;
         let has_vscroll =
             window.total_height_dip > self.viewport_height + 0.5 && self.viewport_height > 0.0;
         let vscroll_gutter = if has_vscroll { 8.0 } else { 0.0 };
         let row_track_w = if has_hscroll {
-            format!("{:.0}", total_cols_w + vscroll_gutter)
+            format!("{:.0}", total_cols_w + left_gutter + vscroll_gutter)
         } else {
             "100%".to_owned()
         };
-        let row_pad = if has_vscroll { "0,8,0,0" } else { "0" };
+        // Reserve 6 DIP left gutter on rows & headers (plus 6 DIP cell padding = 12 DIP
+        // total) so the 3px selection pill at x=2..5 never touches column-0 text.
+        let row_pad = if has_vscroll { "0,8,0,6" } else { "0,0,0,6" };
 
         let mut root_children = Vec::with_capacity(4);
 
@@ -5270,7 +5308,15 @@ impl DataGridWidget {
                 scene.set_attr(cell_id, "layout-dir", "row");
                 scene.set_attr(cell_id, "layout-align", "center");
                 scene.set_attr(cell_id, "layout-justify", align_str);
-                scene.set_attr(cell_id, "layout-pad", "0,6,0,6");
+                scene.set_attr(
+                    cell_id,
+                    "layout-pad",
+                    if is_last && has_vscroll {
+                        "0,12,0,6"
+                    } else {
+                        "0,6,0,6"
+                    },
+                );
                 scene.set_attr(cell_id, "layout-gap", "4");
                 scene.set_attr(
                     cell_id,
@@ -5721,7 +5767,7 @@ impl DataGridWidget {
                 self.owner_wire_key,
                 HorizontalScrollbarSpec {
                     viewport_width_dip: view_w,
-                    total_width_dip: total_cols_w + vscroll_gutter,
+                    total_width_dip: total_cols_w + left_gutter + vscroll_gutter,
                     scroll_x_dip: scroll_x,
                     has_vscroll,
                     thumb_color: &thumb_color,
@@ -6071,7 +6117,7 @@ fn resolve_cell_style(
         .map(|(r, g, b, _)| (r, g, b))
         .unwrap_or((0x00, 0x5F, 0xB8));
     let surface_rgb = if ctx.dark {
-        (0x20, 0x22, 0x2A)
+        (0x28, 0x28, 0x28)
     } else {
         (0xFF, 0xFF, 0xFF)
     };
@@ -6154,7 +6200,7 @@ fn resolve_cell_style(
                 }
                 CellTone::Secondary | CellTone::Primary => {
                     if ctx.dark {
-                        ("#32343DFF".to_owned(), "#D0D2DCFF".to_owned())
+                        ("#333333FF".to_owned(), "#D4D4D4FF".to_owned())
                     } else {
                         ("#ECECEFFF".to_owned(), "#52525BFF".to_owned())
                     }
@@ -6169,7 +6215,7 @@ fn resolve_cell_style(
         }
         CellPresentation::Heat(level) => {
             let idx = (level.clamp(1, 6) - 1) as usize;
-            const LIGHT_ALPHAS: [f32; 6] = [0.12, 0.22, 0.34, 0.48, 0.64, 0.82];
+            const LIGHT_ALPHAS: [f32; 6] = [0.12, 0.22, 0.34, 0.48, 0.64, 0.94];
             const DARK_ALPHAS: [f32; 6] = [0.14, 0.24, 0.36, 0.48, 0.64, 0.80];
             let alpha = if ctx.dark {
                 DARK_ALPHAS[idx]
@@ -6178,11 +6224,7 @@ fn resolve_cell_style(
             };
             let (r, g, b) = blend_rgb(accent_rgb, surface_rgb, alpha);
             let fill = format_hex_rgba(r, g, b, 255);
-            let text_color = if relative_luma(r, g, b) < 140 {
-                "#FFFFFFFF".to_owned()
-            } else {
-                "#18181BFF".to_owned()
-            };
+            let text_color = heat_ink_for_fill(r, g, b);
             ResolvedCellStyle {
                 text_color,
                 font_weight: if level >= 5 { "600" } else { "400" },
@@ -6470,6 +6512,160 @@ fn reconcile_synth_nodes(
     *prev_synth = next_synth;
 }
 
+/// Pick high-contrast foreground ink (`#FFFFFFFF`, `#18181BFF`, or `#000000FF`)
+/// for a `Heat1..Heat6` cell fill using exact WCAG 2.1 relative luminance so
+/// every heat level guarantees `>= 4.5:1` AA contrast on every accent color.
+fn heat_ink_for_fill(r: u8, g: u8, b: u8) -> String {
+    use super::system_facts::Rgba;
+    let fill = Rgba::rgb(r, g, b);
+    let white = Rgba::rgb(0xFF, 0xFF, 0xFF);
+    let near_black = Rgba::rgb(0x18, 0x18, 0x1B);
+    let white_cr = super::tokens::contrast_ratio(white, fill);
+    let near_black_cr = super::tokens::contrast_ratio(near_black, fill);
+    if white_cr >= near_black_cr {
+        if white_cr >= 4.5 {
+            "#FFFFFFFF".to_owned()
+        } else {
+            "#000000FF".to_owned()
+        }
+    } else if near_black_cr >= 4.5 {
+        "#18181BFF".to_owned()
+    } else {
+        "#000000FF".to_owned()
+    }
+}
+
 fn tsv_safe(value: &str) -> String {
     value.replace("\r\n", " ").replace(['\r', '\n', '\t'], " ")
+}
+
+#[cfg(test)]
+mod polish_tests {
+    use super::*;
+    use crate::scene::system_facts::Rgba;
+    use crate::scene::tokens::contrast_ratio;
+    use crate::wire_builder::Commands;
+
+    #[test]
+    fn list_view_clears_selection_pill_and_scrollbar_thumb() {
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "spec-kind", Some("list-view"))
+            .attr(
+                1,
+                "lv-columns",
+                Some("name,fill,80,start,proportional,Control;ver,48,40,end,tabular,Ver"),
+            )
+            .attr(1, "visible-rows", Some("3"))
+            .attr(1, "spec-selected", Some("r0"));
+        for i in 0..8u32 {
+            let rid = 20 + i * 5;
+            c.element(rid, 1, 0, "ui-list-row")
+                .attr(rid, "list-key", Some(&format!("r{i}")))
+                .element(rid + 1, rid, 0, "ui-list-cell")
+                .attr(rid + 1, "list-key", Some("name"))
+                .text(rid + 2, rid + 1, 0, "Button")
+                .element(rid + 3, rid, 0, "ui-list-cell")
+                .attr(rid + 3, "list-key", Some("ver"))
+                .text(rid + 4, rid + 3, 0, "2.4");
+        }
+        c.apply(&mut tree).unwrap();
+
+        let owner = tree.key(1).unwrap();
+        let mut scene = Scene::new();
+        scene.create_node(NodeId(owner as u64), NodeKind::Box);
+        scene.set_root(Some(NodeId(owner as u64)));
+        scene.set_attr(NodeId(owner as u64), "layout-w", "360");
+        scene.layout(360.0, 200.0, 1.0);
+
+        let mut targets = HashMap::new();
+        let tokens = SceneTokens::default_light();
+        let mut lv = ListViewWidget::new(owner, tokens.list_view_palette());
+        lv.sync_from_wire_with_tokens(&tree, &mut scene, &mut targets, &tokens)
+            .expect("sync list-view");
+        scene.layout(360.0, 200.0, 1.0);
+
+        let row0 = scene
+            .node(collection_synth_id(owner, SLOT_ROW_BASE))
+            .unwrap();
+        let pill = scene
+            .node(collection_synth_id(owner, SLOT_ROW_BASE + 1))
+            .unwrap();
+        let first_text = scene
+            .node(collection_synth_id(owner, SLOT_ROW_BASE + 3))
+            .unwrap();
+        let last_text = scene
+            .node(collection_synth_id(owner, SLOT_ROW_BASE + 5))
+            .unwrap();
+        let vthumb = scene
+            .node(collection_synth_id(owner, SLOT_VSCROLL_THUMB))
+            .expect("vertical scrollbar thumb present");
+
+        // Column 0 text clears the 3px left selection pill with >= 10 DIP total left offset
+        // and >= 6 DIP air gap past the pill's right edge.
+        let left_offset = first_text.abs_rect.x0 - row0.abs_rect.x0;
+        let pill_gap = first_text.abs_rect.x0 - pill.abs_rect.x1;
+        assert!(
+            left_offset >= 10.0,
+            "column 0 text left offset {left_offset:.1} < 10.0 DIP"
+        );
+        assert!(
+            pill_gap >= 6.0,
+            "column 0 text collided with selection pill: gap={pill_gap:.1} DIP"
+        );
+
+        // Trailing cell text clears the vertical scrollbar thumb by >= 11 DIP.
+        let thumb_gap = vthumb.abs_rect.x0 - last_text.abs_rect.x1;
+        assert!(
+            thumb_gap >= 11.0,
+            "trailing cell text too close to vertical scrollbar thumb: gap={thumb_gap:.1} DIP"
+        );
+    }
+
+    #[test]
+    fn heat_cells_guarantee_wcag_aa_contrast_across_all_levels_and_themes() {
+        let accents = [
+            ("Default", Rgba::rgb(0x00, 0x78, 0xD4)),
+            ("Iris", Rgba::rgb(0x63, 0x5B, 0xFF)),
+            ("Forest", Rgba::rgb(0x10, 0x7C, 0x10)),
+            ("Amber", Rgba::rgb(0xCA, 0x50, 0x10)),
+            ("Rose", Rgba::rgb(0xC2, 0x39, 0xB3)),
+        ];
+
+        for (name, accent) in accents {
+            for dark in [false, true] {
+                let tokens = SceneTokens::derive(dark, accent, false, None, None);
+                let dg_pal = tokens.data_grid_palette();
+                for level in 1..=6u8 {
+                    let styled = resolve_cell_style(
+                        CellTone::Primary,
+                        CellPresentation::Heat(level),
+                        true,
+                        &CellPaletteContext {
+                            dark,
+                            high_contrast: false,
+                            disabled: false,
+                            accent: &dg_pal.cell_focus_border,
+                            text: &dg_pal.text,
+                            secondary_text: &dg_pal.header_text,
+                            disabled_text: &dg_pal.disabled_text,
+                        },
+                    );
+                    let CellWrapperKind::Heat(fill_hex) = styled.wrapper else {
+                        panic!("expected Heat wrapper for level {level}");
+                    };
+                    let (fr, fg, fb, _) = parse_hex_rgba(&fill_hex).expect("valid heat fill");
+                    let (tr, tg, tb, _) =
+                        parse_hex_rgba(&styled.text_color).expect("valid heat text color");
+                    let cr = contrast_ratio(Rgba::rgb(tr, tg, tb), Rgba::rgb(fr, fg, fb));
+                    assert!(
+                        cr >= 4.5,
+                        "{name} (dark={dark}) Heat{level} contrast {cr:.2} < 4.5 (fg={} on bg={fill_hex})",
+                        styled.text_color
+                    );
+                }
+            }
+        }
+    }
 }

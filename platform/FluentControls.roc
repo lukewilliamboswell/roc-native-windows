@@ -662,7 +662,7 @@ FluentControls := [].{
 		{
 			layout: {
 				dir: Row,
-				pad: Primitive.Edges.{ top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 },
+				pad: Primitive.Edges.{ top: 2.0, right: 7.0, bottom: 2.0, left: 7.0 },
 				align: Center,
 				justify: Center,
 				shrink: 0.0,
@@ -1579,8 +1579,6 @@ FluentControls := [].{
 					h: Px(3.0),
 				},
 				paint: {
-					border_token: "@progress.border",
-					border_width: Uniform(1.0),
 					radius: 1.5,
 					clip: Bool.True,
 				},
@@ -1667,18 +1665,20 @@ FluentControls := [].{
 	hosted_progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx) -> Elem(ctx)
 	hosted_progress_ring = |state, props| {
 		size = props.size.max(16).to_f32()
+		stroke_w = (size * 0.09375).max(3.0)
+		ring_radius = (size - stroke_w) / 2.0
 		ring_path = state.map(
 			|p| match FluentControls.progress_fraction(p) {
 				Hidden => Absent
-				Fraction(fraction) => optional_str(progress_ring_path(size, size * 0.4425, fraction))
-				Indeterminate => Present(progress_ring_path(size, size * 0.4375, 0.25))
+				Fraction(fraction) => optional_str(progress_ring_path(size, ring_radius, fraction))
+				Indeterminate => Present(progress_ring_path(size, ring_radius, 0.25))
 			},
 		)
 		ring_stroke_width = state.map(
 			|p| match FluentControls.progress_fraction(p) {
 				Hidden => Absent
-				Fraction(_) => Present((size * 0.083125).to_str())
-				Indeterminate => Present((size * 0.09375).to_str())
+				Fraction(_) => Present(stroke_w.to_str())
+				Indeterminate => Present(stroke_w.to_str())
 			},
 		)
 		ring_opacity = state.map(|p| if (FluentControls.progress_fraction(p) == Hidden) Present("0") else Absent)
@@ -2815,7 +2815,6 @@ FluentControls := [].{
 					disabled_border: "@stroke.control.strong.disabled",
 					border_width: Uniform(1.0),
 					radius: 10.0,
-					transitions: [{ prop: "fill", duration_ms: FluentTokens.control_faster_ms, ease: Linear }],
 				},
 				extra_attrs: [Engine.attr("state-inherit", "parent")],
 			},
@@ -2856,7 +2855,6 @@ FluentControls := [].{
 					disabled_border: "@accent.disabled",
 					border_width: Uniform(1.0),
 					radius: 10.0,
-					transitions: [{ prop: "fill", duration_ms: FluentTokens.control_faster_ms, ease: Linear }],
 				},
 				extra_attrs: [Engine.attr("state-inherit", "parent")],
 			},
@@ -5586,21 +5584,25 @@ ring_spin_ms = 1600
 ## 0.4425 S and stroke 0.083125 S; indeterminate radius 0.4375 S and stroke
 ## 0.09375 S, a quarter arc spinning unless motion is reduced.
 progress_ring_paint : FluentControls.Progress, F32, FluentTokens.Rgba, Bool -> Primitive.ShapePaint
-progress_ring_paint = |progress, size, color, reduced_motion| match FluentControls.progress_fraction(progress) {
-	Hidden => Primitive.ShapePaint.{ kind: Path(""), opacity: 0.0 }
-	Fraction(fraction) => Primitive.ShapePaint.{
-		kind: Path(progress_ring_path(size, size * 0.4425, fraction)),
-		stroke_color: Color(color),
-		stroke_width: size * 0.083125,
-		stroke_cap: Round,
-	}
-	Indeterminate => Primitive.ShapePaint.{
-		kind: Path(progress_ring_path(size, size * 0.4375, 0.25)),
-		stroke_color: Color(color),
-		stroke_width: size * 0.09375,
-		stroke_cap: Round,
-		transform: Primitive.Transform2D.{ rotate_deg: if (reduced_motion) 0.0 else 720.0 },
-		transitions: motion_transitions(reduced_motion, [{ prop: "transform", duration_ms: ring_spin_ms, ease: Linear, repeat: Loop }]),
+progress_ring_paint = |progress, size, color, reduced_motion| {
+	stroke_w = (size * 0.09375).max(3.0)
+	ring_radius = (size - stroke_w) / 2.0
+	match FluentControls.progress_fraction(progress) {
+		Hidden => Primitive.ShapePaint.{ kind: Path(""), opacity: 0.0 }
+		Fraction(fraction) => Primitive.ShapePaint.{
+			kind: Path(progress_ring_path(size, ring_radius, fraction)),
+			stroke_color: Color(color),
+			stroke_width: stroke_w,
+			stroke_cap: Round,
+		}
+		Indeterminate => Primitive.ShapePaint.{
+			kind: Path(progress_ring_path(size, ring_radius, 0.25)),
+			stroke_color: Color(color),
+			stroke_width: stroke_w,
+			stroke_cap: Round,
+			transform: Primitive.Transform2D.{ rotate_deg: if (reduced_motion) 0.0 else 720.0 },
+			transitions: motion_transitions(reduced_motion, [{ prop: "transform", duration_ms: ring_spin_ms, ease: Linear, repeat: Loop }]),
+		}
 	}
 }
 
@@ -6629,11 +6631,13 @@ host_default_placeholder_color_rgba = SystemFacts.rgba(0xFF, 0xFF, 0xFF, 138)
 empty_static_box : () -> Elem(ctx)
 empty_static_box = || Primitive.static_box({ layout: { w: Px(0.0), h: Px(0.0) } }, [])
 
+# Hosted `@token` controls re-resolve fills directly on Light/Dark/accent theme
+# changes; skipping `fill` transitions prevents stale cross-theme fill/text mismatches.
 brush_fill_transitions : List(Primitive.Transition)
-brush_fill_transitions = [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]
+brush_fill_transitions = []
 
 faster_fill_transitions : List(Primitive.Transition)
-faster_fill_transitions = [{ prop: "fill", duration_ms: FluentTokens.control_faster_ms, ease: EaseOut }]
+faster_fill_transitions = []
 
 optional_str : Str -> [Absent, Present(Str)]
 optional_str = |s| if (s.is_empty()) Absent else Present(s)

@@ -62,7 +62,7 @@ store = Engine.store(
 		passphrase: Engine.cell("fluent"),
 		notes_draft: Engine.cell("Fluent 2 brings rounded geometry, layered Mica surfaces,\nand crisp Segoe Fluent Icons across every control."),
 		quick_search: Engine.cell(""),
-		quick_submitted: Engine.cell("Press Enter or click Search to run a command."),
+		quick_submitted: Engine.cell("Press Enter to run a command."),
 		release_date: Engine.cell(initial_date),
 		deploy_time: Engine.cell(initial_time),
 		copy_feedback: Engine.cell(""),
@@ -420,7 +420,7 @@ tokens_page = || {
 								],
 							),
 							Win.Ui.wrap(
-								design.wrap_row,
+								design.badge_wrap,
 								[
 									Win.Ui.badge("Primary", { tone: Engine.const(Primary) }),
 									Win.Ui.badge("Secondary", { tone: Engine.const(Secondary) }),
@@ -720,7 +720,7 @@ text_pickers_page = || {
 						"Standard input, masked password with inline error feedback, and disabled field.",
 						[
 							Win.Ui.vstack(
-								design.group,
+								design.field_stack,
 								[
 									Win.Ui.text_field(
 										cells.display_name.signal(),
@@ -1042,7 +1042,7 @@ layout_page = || {
 				[
 					card(
 						"Tabs — Underline & Segmented",
-						"Both Fluent tab variants with icons and live count badges.",
+						"Underline and segmented Fluent tabs with icons and badges.",
 						[
 							Win.Ui.tabs(
 								{
@@ -1109,7 +1109,7 @@ layout_page = || {
 					),
 					card(
 						"Toolbar & Expander",
-						"Command toolbar with separator, icons, tooltips, and collapsible settings accordion.",
+						"Command toolbar with separator and collapsible settings accordion.",
 						[
 							Win.Ui.toolbar(
 								{ label: "Document commands" },
@@ -1146,7 +1146,7 @@ layout_page = || {
 				[
 					card(
 						"Nested SplitPane & FileDropTarget",
-						"Resizable two-pane inset container paired with a native Explorer drop zone.",
+						"Resizable two-pane container with a native Explorer drop zone.",
 						[
 							Win.Ui.split_pane(
 								{
@@ -1154,7 +1154,7 @@ layout_page = || {
 									initial_primary: 148,
 									min_primary: 100,
 									min_secondary: 130,
-									height: Fixed(58),
+									height: Fixed(52),
 								},
 								Win.Ui.panel(
 									design.split_pane_card,
@@ -1306,7 +1306,7 @@ status_overlays_page = || {
 						"All 6 semantic badge tones alongside determinate and indeterminate bars and rings.",
 						[
 							Win.Ui.wrap(
-								design.wrap_row,
+								design.badge_wrap,
 								[
 									Win.Ui.badge("Primary", { tone: Engine.const(Primary) }),
 									Win.Ui.badge("Secondary", { tone: Engine.const(Secondary) }),
@@ -1332,13 +1332,25 @@ status_overlays_page = || {
 								],
 							),
 							Win.Ui.hstack(
-								design.row,
+								design.ring_row,
 								[
-									Win.Ui.progress_ring(progress.map(|p| Determinate({ completed: p, total: 100 })), { label: "Determinate ring", size: 28 }),
-									Win.Ui.progress_ring(spinning.map(|on| if (on) Indeterminate else Determinate({ completed: 100, total: 100 })), { label: "Indeterminate ring", size: 28 }),
-									Win.Ui.toggle_switch("Animate", { checked: spinning, on_change: Engine.handle(|v| [cells.progress_spinning.set(v)]) }),
+									Win.Ui.hstack(
+										design.ring_item,
+										[
+											Win.Ui.progress_ring(progress.map(|p| Determinate({ completed: p, total: 100 })), { label: "Determinate ring", size: 28 }),
+											Win.Ui.text_with(progress.map(|p| "Determinate (${p.to_str()}%)"), design.caption),
+										],
+									),
+									Win.Ui.hstack(
+										design.ring_item,
+										[
+											Win.Ui.progress_ring(spinning.map(|on| if (on) Indeterminate else Determinate({ completed: 100, total: 100 })), { label: "Indeterminate ring", size: 28 }),
+											Win.Ui.text_with("Indeterminate", design.caption),
+										],
+									),
 								],
 							),
+							Win.Ui.toggle_switch("Animate", { checked: spinning, on_change: Engine.handle(|v| [cells.progress_spinning.set(v)]) }),
 						],
 					),
 					card(
@@ -1412,19 +1424,19 @@ content_dialog = || {
 					[
 						Win.Ui.spacer(),
 						Win.Ui.button(
-							"Cancel",
-							{
-								emphasis: Subtle,
-								on_press: Engine.handle(|_| [cells.dialog_open.set(Bool.False), cells.overlay_status.set("ContentDialog cancelled.")]),
-							},
-						),
-						Win.Ui.button(
 							"Apply preset",
 							{
 								emphasis: Accent,
 								enter_action: WindowDefault,
 								icon: Engine.const(IconGlyph(Check)),
 								on_press: Engine.handle(|_| [cells.dialog_open.set(Bool.False), cells.overlay_status.set("Applied Fluent 2 preset from ContentDialog.")]),
+							},
+						),
+						Win.Ui.button(
+							"Cancel",
+							{
+								emphasis: Standard,
+								on_press: Engine.handle(|_| [cells.dialog_open.set(Bool.False), cells.overlay_status.set("ContentDialog cancelled.")]),
 							},
 						),
 					],
