@@ -2214,6 +2214,10 @@ fn list_view_and_data_grid_clip_ellipsize_and_align_columns_pixel_for_pixel() {
 
         assert!(hdr_cell.paint_props.clip, "header col {col_idx} must clip");
         assert!(body_cell.paint_props.clip, "body col {col_idx} must clip");
+        assert_eq!(hdr_cell.layout_props.pad.left, 6.0);
+        assert_eq!(hdr_cell.layout_props.pad.right, 6.0);
+        assert_eq!(body_cell.layout_props.pad.left, 6.0);
+        assert_eq!(body_cell.layout_props.pad.right, 6.0);
         assert_eq!(hdr_text.text_props.wrap, TextWrap::Ellipsis);
         assert_eq!(body_text.text_props.wrap, TextWrap::Ellipsis);
         assert_eq!(hdr_text.text_props.align, *expected_align);
@@ -2268,8 +2272,8 @@ fn list_view_and_data_grid_clip_ellipsize_and_align_columns_pixel_for_pixel() {
         charge_cell.abs_rect.x0
     );
     assert!(
-        (charge_cell.abs_rect.x1 - charge_text.abs_rect.x1) <= 12.5,
-        "end col text should flush to right padding, got gap={}",
+        (charge_cell.abs_rect.x1 - charge_text.abs_rect.x1) <= 8.5,
+        "end col text should flush to 6 DIP right padding, got gap={}",
         charge_cell.abs_rect.x1 - charge_text.abs_rect.x1
     );
 
@@ -2345,6 +2349,10 @@ fn list_view_and_data_grid_clip_ellipsize_and_align_columns_pixel_for_pixel() {
 
         assert!(hdr_cell.paint_props.clip);
         assert!(body_cell.paint_props.clip);
+        assert_eq!(hdr_cell.layout_props.pad.left, 6.0);
+        assert_eq!(hdr_cell.layout_props.pad.right, 6.0);
+        assert_eq!(body_cell.layout_props.pad.left, 6.0);
+        assert_eq!(body_cell.layout_props.pad.right, 6.0);
         assert_eq!(hdr_text.text_props.wrap, TextWrap::Ellipsis);
         assert_eq!(body_text.text_props.wrap, TextWrap::Ellipsis);
         assert_eq!(hdr_text.text_props.align, *expected_align);
@@ -2648,6 +2656,16 @@ fn tree_view_parses_command_icon_glyphs_ellipsizes_labels_and_paints_card_surfac
     );
 
     // Long filename label clips and ellipsizes cleanly inside the 200 DIP row.
+    let home_row = scene.node(collection_synth_id(owner, 4096)).unwrap();
+    let home_pill = scene.node(collection_synth_id(owner, 4096 + 1)).unwrap();
+    assert!(
+        (home_pill.abs_rect.x0 - home_row.abs_rect.x0 - 4.0).abs() < 0.5,
+        "selection pill must be inset 4 DIP from row left edge, got {}",
+        home_pill.abs_rect.x0 - home_row.abs_rect.x0
+    );
+    assert_eq!(home_row.layout_props.gap, 4.0);
+    assert_eq!(home_row.layout_props.pad.right, 6.0);
+
     let warn_row = scene.node(collection_synth_id(owner, 4096 + 128)).unwrap();
     let warn_label = scene
         .node(collection_synth_id(owner, 4096 + 128 + 4))
@@ -2805,5 +2823,62 @@ fn collections_project_vertical_and_horizontal_scrollbar_thumbs_only_on_overflow
             .node(collection_synth_id(tv_owner, vthumb_slot))
             .is_none(),
         "tree-view vertical scrollbar must vanish when all rows fit"
+    );
+
+    // 4. Vertical scrollbar reserves an 8 DIP right gutter on header & rows so right-edge
+    //    cells/pills never collide with the scrollbar thumb while keeping header/body aligned.
+    let mut gutter_tree = WireTree::new();
+    let mut gtc = Commands::new();
+    gtc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("list-view"))
+        .attr(
+            1,
+            "lv-columns",
+            Some("name,fill,80,start,proportional,Name;issues,90,60,end,proportional,Issues"),
+        )
+        .attr(1, "visible-rows", Some("3"));
+    for i in 0..10u32 {
+        let rid = 20 + i * 5;
+        gtc.element(rid, 1, 0, "ui-list-row")
+            .attr(rid, "list-key", Some(&format!("r{i}")))
+            .element(rid + 1, rid, 0, "ui-list-cell")
+            .attr(rid + 1, "list-key", Some("name"))
+            .text(rid + 2, rid + 1, 0, &format!("Row {i}"))
+            .element(rid + 3, rid, 0, "ui-list-cell")
+            .attr(rid + 3, "list-key", Some("issues"))
+            .attr(rid + 3, "cell-tone", Some("warning"))
+            .attr(rid + 3, "cell-presentation", Some("pill"))
+            .text(rid + 4, rid + 3, 0, "2 issues");
+    }
+    gtc.apply(&mut gutter_tree).unwrap();
+    let g_owner = gutter_tree.key(1).unwrap();
+    let mut g_scene = make_scene_with_owner(g_owner);
+    g_scene.layout(360.0, 200.0, 1.0);
+    let mut g_targets = HashMap::new();
+    let mut g_lv = ListViewWidget::new(
+        g_owner,
+        ListViewPalette::from_wire(gutter_tree.node(g_owner), None),
+    );
+    g_lv.sync_from_wire(&gutter_tree, &mut g_scene, &mut g_targets)
+        .unwrap();
+    g_scene.layout(360.0, 200.0, 1.0);
+
+    let g_header = g_scene.node(collection_synth_id(g_owner, 1)).unwrap();
+    let g_row0 = g_scene.node(collection_synth_id(g_owner, 4096)).unwrap();
+    assert_eq!(g_header.layout_props.pad.right, 8.0);
+    assert_eq!(g_row0.layout_props.pad.right, 8.0);
+    let g_hdr_last = g_scene.node(collection_synth_id(g_owner, 64 + 4)).unwrap();
+    let g_body_last = g_scene
+        .node(collection_synth_id(g_owner, 4096 + 2 + 2))
+        .unwrap();
+    let g_vthumb = g_scene
+        .node(collection_synth_id(g_owner, vthumb_slot))
+        .expect("vthumb present");
+    assert!((g_hdr_last.abs_rect.x1 - g_body_last.abs_rect.x1).abs() < 0.5);
+    assert!(
+        g_body_last.abs_rect.x1 <= g_vthumb.abs_rect.x0 + 0.5,
+        "rightmost cell must clear vertical scrollbar thumb: cell.x1={} thumb.x0={}",
+        g_body_last.abs_rect.x1,
+        g_vthumb.abs_rect.x0
     );
 }

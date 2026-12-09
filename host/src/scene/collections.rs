@@ -1467,11 +1467,13 @@ impl ListViewWidget {
         let has_hscroll = !self.columns.is_empty() && view_w > 1.0 && total_cols_w > view_w + 1.0;
         let has_vscroll =
             window.total_height_dip > self.viewport_height + 0.5 && self.viewport_height > 0.0;
+        let vscroll_gutter = if has_vscroll { 8.0 } else { 0.0 };
         let row_track_w = if has_hscroll {
-            format!("{total_cols_w:.0}")
+            format!("{:.0}", total_cols_w + vscroll_gutter)
         } else {
             "100%".to_owned()
         };
+        let row_pad = if has_vscroll { "0,8,0,0" } else { "0" };
 
         let mut root_children = Vec::with_capacity(4);
 
@@ -1484,7 +1486,7 @@ impl ListViewWidget {
             scene.set_attr(header_id, "layout-w", &row_track_w);
             scene.set_attr(header_id, "layout-h", &format!("{LIST_HEADER_HEIGHT_DIP}"));
             scene.set_attr(header_id, "layout-shrink", "0");
-            scene.set_attr(header_id, "layout-pad", "0");
+            scene.set_attr(header_id, "layout-pad", row_pad);
             scene.set_attr(
                 header_id,
                 "layout-margin",
@@ -1518,7 +1520,7 @@ impl ListViewWidget {
                 scene.set_attr(cell_id, "layout-dir", "row");
                 scene.set_attr(cell_id, "layout-align", "center");
                 scene.set_attr(cell_id, "layout-justify", align_str);
-                scene.set_attr(cell_id, "layout-pad", "0,10,0,10");
+                scene.set_attr(cell_id, "layout-pad", "0,6,0,6");
                 scene.set_attr(cell_id, "layout-gap", "4");
                 scene.set_attr(
                     cell_id,
@@ -1697,7 +1699,11 @@ impl ListViewWidget {
                     scene.set_attr(row_id, "layout-shrink", "0");
                     scene.set_attr(row_id, "layout-min-w", "0");
                     scene.set_attr(row_id, "clip", "true");
-                    scene.set_attr(row_id, "layout-pad", "0,10,0,10");
+                    scene.set_attr(
+                        row_id,
+                        "layout-pad",
+                        if has_vscroll { "0,14,0,6" } else { "0,6,0,6" },
+                    );
                     scene.set_attr(row_id, "fill", &self.palette.group_header_bg);
                     scene.set_attr(row_id, "border-color", &self.palette.divider);
                     scene.set_attr(row_id, "border-width", "0,0,1,0");
@@ -1733,7 +1739,7 @@ impl ListViewWidget {
                     scene.set_attr(row_id, "layout-w", &row_track_w);
                     scene.set_attr(row_id, "layout-h", &format!("{row_h}"));
                     scene.set_attr(row_id, "layout-shrink", "0");
-                    scene.set_attr(row_id, "layout-pad", "0");
+                    scene.set_attr(row_id, "layout-pad", row_pad);
                     scene.set_attr(row_id, "radius", if multi_col { "0" } else { "4" });
                     scene.set_attr(row_id, "border-color", &self.palette.divider);
                     scene.set_attr(row_id, "border-width", "0,0,1,0");
@@ -1864,7 +1870,7 @@ impl ListViewWidget {
                             "layout-pad",
                             match styled.wrapper {
                                 CellWrapperKind::Heat(_) => "2,3,2,3",
-                                CellWrapperKind::None | CellWrapperKind::Pill(_) => "0,10,0,10",
+                                CellWrapperKind::None | CellWrapperKind::Pill(_) => "0,6,0,6",
                             },
                         );
                         if multi_col {
@@ -1950,7 +1956,7 @@ impl ListViewWidget {
                 scene,
                 self.owner_wire_key,
                 view_w,
-                total_cols_w,
+                total_cols_w + vscroll_gutter,
                 scroll_x,
                 has_vscroll,
                 &thumb_color,
@@ -3003,8 +3009,11 @@ impl TreeViewWidget {
             next_synth.push(top_id);
         }
 
+        let has_vscroll =
+            window.total_height_dip > self.viewport_height + 0.5 && self.viewport_height > 0.0;
+        let right_pad = if has_vscroll { 14 } else { 6 };
         let pill_top = ((COLLECTION_ROW_HEIGHT_DIP - 16.0) * 0.5).max(0.0);
-        let pill_inset = format!("{pill_top:.1},,,2");
+        let pill_inset = format!("{pill_top:.1},,,4");
 
         for vis_idx in window.visible_range() {
             let row = &self.visible_rows[vis_idx];
@@ -3029,8 +3038,8 @@ impl TreeViewWidget {
             scene.set_attr(row_id, "layout-shrink", "0");
             scene.set_attr(row_id, "layout-min-w", "0");
             scene.set_attr(row_id, "clip", "true");
-            scene.set_attr(row_id, "layout-pad", &format!("0,8,0,{left_pad}"));
-            scene.set_attr(row_id, "layout-gap", "6");
+            scene.set_attr(row_id, "layout-pad", &format!("0,{right_pad},0,{left_pad}"));
+            scene.set_attr(row_id, "layout-gap", "4");
             scene.set_attr(row_id, "radius", "4");
             scene.set_attr(
                 row_id,
@@ -3260,7 +3269,7 @@ impl TreeViewWidget {
         scene.set_children(scroll_id, &scroll_children);
         let mut container_children = Vec::with_capacity(2);
         container_children.push(scroll_id);
-        if window.total_height_dip > self.viewport_height + 0.5 && self.viewport_height > 0.0 {
+        if has_vscroll {
             let thumb_color = scrollbar_thumb_color(dark, hc, &self.palette.text);
             let vthumb_id = project_vertical_scrollbar(
                 scene,
@@ -4875,11 +4884,13 @@ impl DataGridWidget {
         let has_hscroll = !self.columns.is_empty() && view_w > 1.0 && total_cols_w > view_w + 1.0;
         let has_vscroll =
             window.total_height_dip > self.viewport_height + 0.5 && self.viewport_height > 0.0;
+        let vscroll_gutter = if has_vscroll { 8.0 } else { 0.0 };
         let row_track_w = if has_hscroll {
-            format!("{total_cols_w:.0}")
+            format!("{:.0}", total_cols_w + vscroll_gutter)
         } else {
             "100%".to_owned()
         };
+        let row_pad = if has_vscroll { "0,8,0,0" } else { "0" };
 
         let mut root_children = Vec::with_capacity(4);
 
@@ -4892,7 +4903,7 @@ impl DataGridWidget {
             scene.set_attr(header_id, "layout-w", &row_track_w);
             scene.set_attr(header_id, "layout-h", &format!("{GRID_HEADER_HEIGHT_DIP}"));
             scene.set_attr(header_id, "layout-shrink", "0");
-            scene.set_attr(header_id, "layout-pad", "0");
+            scene.set_attr(header_id, "layout-pad", row_pad);
             scene.set_attr(
                 header_id,
                 "layout-margin",
@@ -4926,7 +4937,7 @@ impl DataGridWidget {
                 scene.set_attr(cell_id, "layout-dir", "row");
                 scene.set_attr(cell_id, "layout-align", "center");
                 scene.set_attr(cell_id, "layout-justify", align_str);
-                scene.set_attr(cell_id, "layout-pad", "0,10,0,10");
+                scene.set_attr(cell_id, "layout-pad", "0,6,0,6");
                 scene.set_attr(cell_id, "layout-gap", "4");
                 scene.set_attr(
                     cell_id,
@@ -5104,7 +5115,7 @@ impl DataGridWidget {
             scene.set_attr(row_id, "layout-w", &row_track_w);
             scene.set_attr(row_id, "layout-h", &format!("{row_h}"));
             scene.set_attr(row_id, "layout-shrink", "0");
-            scene.set_attr(row_id, "layout-pad", "0");
+            scene.set_attr(row_id, "layout-pad", row_pad);
             let base_row_fill = if row_hovered {
                 &self.palette.row_hover
             } else if row_idx % 2 == 1 {
@@ -5201,7 +5212,7 @@ impl DataGridWidget {
                     } else if matches!(styled.wrapper, CellWrapperKind::Heat(_)) {
                         "2,3,2,3"
                     } else {
-                        "0,10,0,10"
+                        "0,6,0,6"
                     },
                 );
                 scene.set_attr(
@@ -5374,7 +5385,7 @@ impl DataGridWidget {
                 scene,
                 self.owner_wire_key,
                 view_w,
-                total_cols_w,
+                total_cols_w + vscroll_gutter,
                 scroll_x,
                 has_vscroll,
                 &thumb_color,
