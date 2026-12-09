@@ -61,12 +61,18 @@ const SLOT_BOTTOM_SPACER: u64 = 4;
 const SLOT_INLINE_EDITOR: u64 = 5;
 const SLOT_LABEL: u64 = 6;
 const SLOT_FRAME: u64 = 7;
+const SLOT_VSCROLL_THUMB: u64 = 8;
+const SLOT_HSCROLL_THUMB: u64 = 9;
 const SLOT_HEADER_CELL_BASE: u64 = 64;
 const SLOT_HEADER_CELL_STRIDE: u64 = 4;
 const SLOT_ROW_BASE: u64 = 4096;
 /// Nodes reserved per materialized row: row box + pill/chevron/icon/label or up
 /// to 60 columns * 2 nodes (`cell box` + `cell text`).
 const SLOT_ROW_STRIDE: u64 = 128;
+/// High synthetic slot range for per-cell pill/heat wrapper boxes (`1 << 28`),
+/// disjoint from `SLOT_ROW_BASE + row * SLOT_ROW_STRIDE` for millions of rows.
+const SLOT_CELL_PILL_BASE: u64 = 1 << 28;
+const SLOT_CELL_PILL_ROW_STRIDE: u64 = 128;
 
 /// Construct a deterministic synthetic `NodeId` for a projected collection subnode.
 #[must_use]
@@ -253,6 +259,57 @@ impl ColumnAlign {
             Self::Start => "start",
             Self::Center => "center",
             Self::End => "end",
+        }
+    }
+}
+
+/// Semantic tone emitted on `ui-list-cell` and `ui-grid-cell` (`cell-tone`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CellTone {
+    #[default]
+    Primary,
+    Secondary,
+    Accent,
+    Positive,
+    Warning,
+    Critical,
+}
+
+impl CellTone {
+    #[must_use]
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("secondary") => Self::Secondary,
+            Some("accent") => Self::Accent,
+            Some("positive") => Self::Positive,
+            Some("warning") => Self::Warning,
+            Some("critical") => Self::Critical,
+            _ => Self::Primary,
+        }
+    }
+}
+
+/// Presentation style emitted on `ui-list-cell` and `ui-grid-cell` (`cell-presentation`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CellPresentation {
+    #[default]
+    Plain,
+    Pill,
+    Heat(u8),
+}
+
+impl CellPresentation {
+    #[must_use]
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("pill") => Self::Pill,
+            Some("heat-1") => Self::Heat(1),
+            Some("heat-2") => Self::Heat(2),
+            Some("heat-3") => Self::Heat(3),
+            Some("heat-4") => Self::Heat(4),
+            Some("heat-5") => Self::Heat(5),
+            Some("heat-6") => Self::Heat(6),
+            _ => Self::Plain,
         }
     }
 }
@@ -564,8 +621,8 @@ pub(crate) struct ListColumn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ListCell {
     pub(crate) text: String,
-    pub(crate) tone: String,
-    pub(crate) presentation: String,
+    pub(crate) tone: CellTone,
+    pub(crate) presentation: CellPresentation,
 }
 
 /// One validated data row in a `ListView`.
@@ -782,8 +839,8 @@ fn collect_wire_list_items(
                     .unwrap_or_else(|| wire_node_text(tree, entry_key));
                 vec![ListCell {
                     text,
-                    tone: "primary".to_owned(),
-                    presentation: "plain".to_owned(),
+                    tone: CellTone::Primary,
+                    presentation: CellPresentation::Plain,
                 }]
             } else {
                 cell_nodes
@@ -796,11 +853,8 @@ fn collect_wire_list_items(
                             .unwrap_or_else(|| wire_node_text(tree, cid));
                         ListCell {
                             text,
-                            tone: cn.attr("cell-tone").unwrap_or("primary").to_owned(),
-                            presentation: cn
-                                .attr("cell-presentation")
-                                .unwrap_or("plain")
-                                .to_owned(),
+                            tone: CellTone::parse(cn.attr("cell-tone")),
+                            presentation: CellPresentation::parse(cn.attr("cell-presentation")),
                         }
                     })
                     .collect()
@@ -814,8 +868,8 @@ fn collect_wire_list_items(
                     .unwrap_or_else(|| wire_node_text(tree, entry_key));
                 ordered[0] = Some(ListCell {
                     text,
-                    tone: "primary".to_owned(),
-                    presentation: "plain".to_owned(),
+                    tone: CellTone::Primary,
+                    presentation: CellPresentation::Plain,
                 });
             } else {
                 for (pos, cid) in cell_nodes.into_iter().enumerate() {
@@ -833,11 +887,8 @@ fn collect_wire_list_items(
                             .unwrap_or_else(|| wire_node_text(tree, cid));
                         ordered[col_idx] = Some(ListCell {
                             text,
-                            tone: cn.attr("cell-tone").unwrap_or("primary").to_owned(),
-                            presentation: cn
-                                .attr("cell-presentation")
-                                .unwrap_or("plain")
-                                .to_owned(),
+                            tone: CellTone::parse(cn.attr("cell-tone")),
+                            presentation: CellPresentation::parse(cn.attr("cell-presentation")),
                         });
                     }
                 }
@@ -847,8 +898,8 @@ fn collect_wire_list_items(
                 .map(|c| {
                     c.unwrap_or_else(|| ListCell {
                         text: String::new(),
-                        tone: "primary".to_owned(),
-                        presentation: "plain".to_owned(),
+                        tone: CellTone::Primary,
+                        presentation: CellPresentation::Plain,
                     })
                 })
                 .collect()
@@ -882,6 +933,7 @@ pub(crate) struct ListViewWidget {
     pub(crate) palette: ListViewPalette,
     pub(crate) scroll_y: f32,
     pub(crate) viewport_height: f32,
+    pub(crate) viewport_width: f32,
     pub(crate) overscan: usize,
     pub(crate) hovered_row: Option<usize>,
     pub(crate) hovered_header: Option<usize>,
@@ -909,6 +961,7 @@ impl ListViewWidget {
             palette,
             scroll_y: 0.0,
             viewport_height: 8.0 * COLLECTION_ROW_HEIGHT_DIP,
+            viewport_width: 0.0,
             overscan: DEFAULT_OVERSCAN_ROWS,
             hovered_row: None,
             hovered_header: None,
@@ -1008,6 +1061,12 @@ impl ListViewWidget {
                 LIST_HEADER_HEIGHT_DIP
             };
             self.viewport_height = ((dip as f32) - header_h).max(self.density.row_height_dip());
+        } else if let Some(laid_h) = scene
+            .node(self.scroll_node_id())
+            .map(|n| n.abs_rect.height() as f32)
+            .filter(|&h| h >= self.density.row_height_dip())
+        {
+            self.viewport_height = laid_h;
         }
 
         // Reconcile selection & focus: never leave dangling keys (`invNoDanglingSelection`).
@@ -1328,6 +1387,9 @@ impl ListViewWidget {
         let multi_col = self.columns.len() > 1;
         let total_data_rows = self.data_row_count();
         let has_label = !self.visible_label.is_empty();
+        let dark = is_dark_palette(&self.palette.text, &self.palette.bg);
+        let hc = self.palette.high_contrast;
+        let scroll_id = self.scroll_node_id();
 
         let root_h = match self.height_mode {
             CollectionHeightMode::Fill => "100%".to_owned(),
@@ -1335,7 +1397,7 @@ impl ListViewWidget {
             CollectionHeightMode::AutoRows => "auto".to_owned(),
         };
 
-        let mut next_synth = Vec::with_capacity(18 + window.materialized_count() * 8);
+        let mut next_synth = Vec::with_capacity(20 + window.materialized_count() * 10);
         let container_id = if has_label {
             scene.set_attr(owner, "layout-dir", "column");
             scene.set_attr(owner, "layout-w", "100%");
@@ -1371,8 +1433,10 @@ impl ListViewWidget {
             owner
         };
 
-        scene.set_attr(container_id, "fill", &self.palette.bg);
-        scene.set_attr(container_id, "border-color", &self.palette.border);
+        let container_bg = effective_card_bg(&self.palette.bg, dark, hc, "#FFFFFFFF");
+        let container_border = effective_card_border(&self.palette.border, dark, hc);
+        scene.set_attr(container_id, "fill", &container_bg);
+        scene.set_attr(container_id, "border-color", &container_border);
         scene.set_attr(container_id, "border-width", "1");
         scene.set_attr(container_id, "radius", "4");
         scene.set_attr(container_id, "clip", "true");
@@ -1394,7 +1458,22 @@ impl ListViewWidget {
             &self.columns.len().max(1).to_string(),
         );
 
-        let mut root_children = Vec::with_capacity(2);
+        let view_w = resolve_viewport_width(scene, scroll_id, container_id, self.viewport_width);
+        if view_w > 1.0 {
+            self.viewport_width = view_w;
+        }
+        let scroll_x = scene.node(scroll_id).map_or(0.0, |n| n.scroll_x);
+        let total_cols_w = total_list_columns_width(&self.columns);
+        let has_hscroll = !self.columns.is_empty() && view_w > 1.0 && total_cols_w > view_w + 1.0;
+        let has_vscroll =
+            window.total_height_dip > self.viewport_height + 0.5 && self.viewport_height > 0.0;
+        let row_track_w = if has_hscroll {
+            format!("{total_cols_w:.0}")
+        } else {
+            "100%".to_owned()
+        };
+
+        let mut root_children = Vec::with_capacity(4);
 
         // 1. Column header bar (when columns are declared).
         if !self.columns.is_empty() {
@@ -1402,10 +1481,22 @@ impl ListViewWidget {
             ensure_node(scene, header_id, NodeKind::Box);
             scene.set_attr(header_id, "layout-dir", "row");
             scene.set_attr(header_id, "layout-align", "stretch");
-            scene.set_attr(header_id, "layout-w", "100%");
+            scene.set_attr(header_id, "layout-w", &row_track_w);
             scene.set_attr(header_id, "layout-h", &format!("{LIST_HEADER_HEIGHT_DIP}"));
             scene.set_attr(header_id, "layout-shrink", "0");
-            scene.set_attr(header_id, "fill", &self.palette.header_bg);
+            scene.set_attr(header_id, "layout-pad", "0");
+            scene.set_attr(
+                header_id,
+                "layout-margin",
+                if has_hscroll && scroll_x > 0.5 {
+                    format!("0,0,0,-{scroll_x:.1}")
+                } else {
+                    "0".to_owned()
+                }
+                .as_str(),
+            );
+            let header_bg = effective_header_bg(&self.palette.header_bg, dark, hc);
+            scene.set_attr(header_id, "fill", &header_bg);
             scene.set_attr(header_id, "border-color", &self.palette.header_border);
             scene.set_attr(header_id, "border-width", "0,0,1,0");
             scene.set_attr(header_id, "a11y-role", "generic");
@@ -1420,20 +1511,15 @@ impl ListViewWidget {
 
                 let hovered = self.hovered_header == Some(col_idx) && !self.disabled;
                 let is_last = col_idx + 1 == col_count;
+                let align_str = col.align.as_text_align();
 
                 ensure_node(scene, cell_id, NodeKind::Box);
                 apply_column_width_attrs(scene, cell_id, col.width, col.min_width);
                 scene.set_attr(cell_id, "layout-dir", "row");
                 scene.set_attr(cell_id, "layout-align", "center");
-                scene.set_attr(
-                    cell_id,
-                    "layout-pad",
-                    if col_idx == 0 {
-                        "0,12,0,16"
-                    } else {
-                        "0,12,0,12"
-                    },
-                );
+                scene.set_attr(cell_id, "layout-justify", align_str);
+                scene.set_attr(cell_id, "layout-pad", "0,10,0,10");
+                scene.set_attr(cell_id, "layout-gap", "4");
                 scene.set_attr(
                     cell_id,
                     "fill",
@@ -1475,10 +1561,14 @@ impl ListViewWidget {
                 );
 
                 ensure_node(scene, text_id, NodeKind::Text);
-                scene.set_attr(text_id, "layout-grow", "1");
+                scene.set_attr(text_id, "layout-w", "auto");
+                scene.set_attr(text_id, "layout-grow", "0");
                 scene.set_attr(text_id, "layout-shrink", "1");
+                scene.set_attr(text_id, "layout-min-w", "0");
+                scene.set_attr(text_id, "layout-max-w", "100%");
                 scene.set_attr(text_id, "font-family", &self.palette.font_family);
-                scene.set_attr(text_id, "font-size", "14");
+                scene.set_attr(text_id, "font-size", "13");
+                scene.set_attr(text_id, "font-weight", "600");
                 scene.set_attr(
                     text_id,
                     "color",
@@ -1490,37 +1580,43 @@ impl ListViewWidget {
                         &self.palette.header_text
                     },
                 );
-                scene.set_attr(text_id, "text-align", col.align.as_text_align());
+                scene.set_attr(text_id, "text-align", align_str);
                 scene.set_attr(text_id, "text-wrap", "ellipsis");
                 scene.set_text(text_id, &col.heading);
 
                 let glyph = self.sort.chevron_glyph_for(&col.key);
-                ensure_node(scene, glyph_id, NodeKind::Text);
-                scene.set_attr(
-                    glyph_id,
-                    "layout-w",
-                    if glyph.is_empty() { "0" } else { "16" },
-                );
-                scene.set_attr(glyph_id, "layout-h", "16");
-                scene.set_attr(glyph_id, "layout-shrink", "0");
-                scene.set_attr(glyph_id, "font-family", "Segoe Fluent Icons");
-                scene.set_attr(glyph_id, "font-size", "12");
-                scene.set_attr(
-                    glyph_id,
-                    "color",
-                    if self.disabled {
-                        &self.palette.disabled_text
-                    } else {
-                        &self.palette.sort_glyph
-                    },
-                );
-                scene.set_attr(glyph_id, "text-align", "center");
-                scene.set_attr(glyph_id, "text-wrap", "nowrap");
-                scene.set_text(glyph_id, glyph);
+                if glyph.is_empty() {
+                    scene.set_children(cell_id, &[text_id]);
+                    next_synth.extend([cell_id, text_id]);
+                } else {
+                    ensure_node(scene, glyph_id, NodeKind::Text);
+                    scene.set_attr(glyph_id, "layout-w", "14");
+                    scene.set_attr(glyph_id, "layout-h", "16");
+                    scene.set_attr(glyph_id, "layout-shrink", "0");
+                    scene.set_attr(glyph_id, "font-family", "Segoe Fluent Icons");
+                    scene.set_attr(glyph_id, "font-size", "12");
+                    scene.set_attr(
+                        glyph_id,
+                        "color",
+                        if self.disabled {
+                            &self.palette.disabled_text
+                        } else {
+                            &self.palette.sort_glyph
+                        },
+                    );
+                    scene.set_attr(glyph_id, "text-align", "center");
+                    scene.set_attr(glyph_id, "text-wrap", "nowrap");
+                    scene.set_attr(glyph_id, "a11y-hidden", "true");
+                    scene.set_text(glyph_id, glyph);
 
-                scene.set_children(cell_id, &[text_id, glyph_id]);
+                    if col.align == ColumnAlign::End {
+                        scene.set_children(cell_id, &[glyph_id, text_id]);
+                    } else {
+                        scene.set_children(cell_id, &[text_id, glyph_id]);
+                    }
+                    next_synth.extend([cell_id, text_id, glyph_id]);
+                }
                 header_cells.push(cell_id);
-                next_synth.extend([cell_id, text_id, glyph_id]);
                 targets.insert(
                     cell_id,
                     CollectionTarget::ListHeader {
@@ -1535,9 +1631,12 @@ impl ListViewWidget {
         }
 
         // 2. Virtualized scroll viewport.
-        let scroll_id = self.scroll_node_id();
         ensure_node(scene, scroll_id, NodeKind::Scroll);
-        scene.set_attr(scroll_id, "scroll-axis", "y");
+        scene.set_attr(
+            scroll_id,
+            "scroll-axis",
+            if has_hscroll { "both" } else { "y" },
+        );
         scene.set_attr(scroll_id, "layout-dir", "column");
         scene.set_attr(scroll_id, "layout-w", "100%");
         match self.height_mode {
@@ -1566,7 +1665,7 @@ impl ListViewWidget {
         if window.top_spacer_dip > 0.0 {
             let top_id = collection_synth_id(self.owner_wire_key, SLOT_TOP_SPACER);
             ensure_node(scene, top_id, NodeKind::Box);
-            scene.set_attr(top_id, "layout-w", "100%");
+            scene.set_attr(top_id, "layout-w", &row_track_w);
             scene.set_attr(top_id, "layout-h", &format!("{}", window.top_spacer_dip));
             scene.set_attr(top_id, "layout-shrink", "0");
             scene.set_attr(top_id, "a11y-role", "generic");
@@ -1581,6 +1680,9 @@ impl ListViewWidget {
             .filter(|i| matches!(i, ListItem::Row(_)))
             .count();
 
+        let pill_top = ((row_h - 16.0) * 0.5).max(0.0);
+        let pill_inset = format!("{pill_top:.1},,,2");
+
         for item_idx in window.visible_range() {
             let base = SLOT_ROW_BASE + (item_idx as u64) * SLOT_ROW_STRIDE;
             let row_id = collection_synth_id(self.owner_wire_key, base);
@@ -1590,10 +1692,12 @@ impl ListViewWidget {
                     ensure_node(scene, row_id, NodeKind::Box);
                     scene.set_attr(row_id, "layout-dir", "row");
                     scene.set_attr(row_id, "layout-align", "center");
-                    scene.set_attr(row_id, "layout-w", "100%");
+                    scene.set_attr(row_id, "layout-w", &row_track_w);
                     scene.set_attr(row_id, "layout-h", &format!("{row_h}"));
                     scene.set_attr(row_id, "layout-shrink", "0");
-                    scene.set_attr(row_id, "layout-pad", "0,12,0,16");
+                    scene.set_attr(row_id, "layout-min-w", "0");
+                    scene.set_attr(row_id, "clip", "true");
+                    scene.set_attr(row_id, "layout-pad", "0,10,0,10");
                     scene.set_attr(row_id, "fill", &self.palette.group_header_bg);
                     scene.set_attr(row_id, "border-color", &self.palette.divider);
                     scene.set_attr(row_id, "border-width", "0,0,1,0");
@@ -1601,6 +1705,9 @@ impl ListViewWidget {
                     scene.set_attr(row_id, "a11y-name", label);
 
                     ensure_node(scene, text_id, NodeKind::Text);
+                    scene.set_attr(text_id, "layout-grow", "1");
+                    scene.set_attr(text_id, "layout-shrink", "1");
+                    scene.set_attr(text_id, "layout-min-w", "0");
                     scene.set_attr(text_id, "font-family", &self.palette.font_family);
                     scene.set_attr(text_id, "font-size", "14");
                     scene.set_attr(text_id, "font-weight", "600");
@@ -1622,27 +1729,29 @@ impl ListViewWidget {
 
                     ensure_node(scene, row_id, NodeKind::Box);
                     scene.set_attr(row_id, "layout-dir", "row");
-                    scene.set_attr(row_id, "layout-align", "center");
-                    scene.set_attr(row_id, "layout-w", "100%");
+                    scene.set_attr(row_id, "layout-align", "stretch");
+                    scene.set_attr(row_id, "layout-w", &row_track_w);
                     scene.set_attr(row_id, "layout-h", &format!("{row_h}"));
                     scene.set_attr(row_id, "layout-shrink", "0");
-                    scene.set_attr(row_id, "layout-pad", "0,8,0,4");
-                    scene.set_attr(row_id, "radius", "4");
+                    scene.set_attr(row_id, "layout-pad", "0");
+                    scene.set_attr(row_id, "radius", if multi_col { "0" } else { "4" });
+                    scene.set_attr(row_id, "border-color", &self.palette.divider);
+                    scene.set_attr(row_id, "border-width", "0,0,1,0");
                     scene.set_attr(
                         row_id,
                         "cursor",
                         if row_disabled { "default" } else { "pointer" },
                     );
                     let row_fill = if selected && hovered {
-                        &self.palette.row_selected_hover
+                        effective_selected_fill(&self.palette.row_selected_hover, dark, hc)
                     } else if selected {
-                        &self.palette.row_selected
+                        effective_selected_fill(&self.palette.row_selected, dark, hc)
                     } else if hovered {
-                        &self.palette.row_hover
+                        self.palette.row_hover.clone()
                     } else {
-                        &self.palette.row_bg
+                        self.palette.row_bg.clone()
                     };
-                    scene.set_attr(row_id, "fill", row_fill);
+                    scene.set_attr(row_id, "fill", &row_fill);
                     scene.set_attr(
                         row_id,
                         "a11y-role",
@@ -1673,13 +1782,17 @@ impl ListViewWidget {
                         if row_disabled { "" } else { "click" },
                     );
 
-                    // 3px left accent pill on selected row.
+                    // 3px left accent pill overlaid on selected row (zero flow offset so
+                    // column boundaries stay pixel-aligned with the header bar).
                     let pill_id = collection_synth_id(self.owner_wire_key, base + 1);
                     ensure_node(scene, pill_id, NodeKind::Box);
+                    scene.set_attr(pill_id, "layout-pos", "absolute");
+                    scene.set_attr(pill_id, "layout-inset", &pill_inset);
                     scene.set_attr(pill_id, "layout-w", "3");
                     scene.set_attr(pill_id, "layout-h", "16");
-                    scene.set_attr(pill_id, "layout-shrink", "0");
                     scene.set_attr(pill_id, "radius", "1.5");
+                    scene.set_attr(pill_id, "pick", "none");
+                    scene.set_attr(pill_id, "a11y-hidden", "true");
                     scene.set_attr(
                         pill_id,
                         "fill",
@@ -1694,8 +1807,7 @@ impl ListViewWidget {
                     scene.set_attr(pill_id, "a11y-role", "generic");
 
                     let mut row_children = Vec::with_capacity(1 + row.cells.len());
-                    row_children.push(pill_id);
-                    next_synth.extend([row_id, pill_id]);
+                    next_synth.push(row_id);
 
                     let text_color = if row_disabled {
                         &self.palette.disabled_text
@@ -1716,17 +1828,45 @@ impl ListViewWidget {
                             self.owner_wire_key,
                             base + 3 + (col_idx as u64) * 2,
                         );
+                        let col_opt = self.columns.get(col_idx);
+                        let align_str = col_opt.map_or("start", |c| c.align.as_text_align());
+                        let tabular = col_opt.is_some_and(|c| c.tabular);
+                        let styled = resolve_cell_style(
+                            cell.tone,
+                            cell.presentation,
+                            !cell.text.is_empty(),
+                            &CellPaletteContext {
+                                dark,
+                                high_contrast: hc,
+                                disabled: row_disabled,
+                                accent: &self.palette.pill,
+                                text: text_color,
+                                secondary_text: &self.palette.secondary_text,
+                                disabled_text: &self.palette.disabled_text,
+                            },
+                        );
 
                         ensure_node(scene, cell_box_id, NodeKind::Box);
-                        if let Some(col) = self.columns.get(col_idx) {
+                        if let Some(col) = col_opt {
                             apply_column_width_attrs(scene, cell_box_id, col.width, col.min_width);
                         } else {
                             scene.set_attr(cell_box_id, "layout-grow", "1");
-                            scene.set_attr(cell_box_id, "layout-w", "auto");
+                            scene.set_attr(cell_box_id, "layout-shrink", "1");
+                            scene.set_attr(cell_box_id, "layout-w", "0");
+                            scene.set_attr(cell_box_id, "layout-min-w", "0");
+                            scene.set_attr(cell_box_id, "clip", "true");
                         }
                         scene.set_attr(cell_box_id, "layout-dir", "row");
                         scene.set_attr(cell_box_id, "layout-align", "center");
-                        scene.set_attr(cell_box_id, "layout-pad", "0,12,0,9");
+                        scene.set_attr(cell_box_id, "layout-justify", align_str);
+                        scene.set_attr(
+                            cell_box_id,
+                            "layout-pad",
+                            match styled.wrapper {
+                                CellWrapperKind::Heat(_) => "2,3,2,3",
+                                CellWrapperKind::None | CellWrapperKind::Pill(_) => "0,10,0,10",
+                            },
+                        );
                         if multi_col {
                             scene.set_attr(cell_box_id, "a11y-role", "cell");
                             scene.set_attr(cell_box_id, "a11y-name", &cell.text);
@@ -1736,28 +1876,28 @@ impl ListViewWidget {
                             scene.set_attr(cell_box_id, "a11y-role", "generic");
                         }
 
-                        ensure_node(scene, cell_text_id, NodeKind::Text);
-                        scene.set_attr(cell_text_id, "layout-grow", "1");
-                        scene.set_attr(cell_text_id, "font-family", &self.palette.font_family);
-                        scene.set_attr(cell_text_id, "font-size", "14");
-                        let ink = if !row_disabled && cell.tone == "secondary" {
-                            &self.palette.secondary_text
-                        } else {
-                            text_color
-                        };
-                        scene.set_attr(cell_text_id, "color", ink);
-                        let align = self
-                            .columns
-                            .get(col_idx)
-                            .map_or("start", |c| c.align.as_text_align());
-                        scene.set_attr(cell_text_id, "text-align", align);
-                        scene.set_attr(cell_text_id, "text-wrap", "ellipsis");
-                        scene.set_text(cell_text_id, &cell.text);
-
-                        scene.set_children(cell_box_id, &[cell_text_id]);
+                        project_styled_cell_content(
+                            scene,
+                            &StyledCellSpec {
+                                owner_wire_key: self.owner_wire_key,
+                                row_slot_index: item_idx,
+                                col_index: col_idx,
+                                cell_box_id,
+                                cell_text_id,
+                                text: &cell.text,
+                                font_family: &self.palette.font_family,
+                                align_str,
+                                tabular,
+                            },
+                            &styled,
+                            &mut next_synth,
+                        );
                         row_children.push(cell_box_id);
-                        next_synth.extend([cell_box_id, cell_text_id]);
                     }
+
+                    // Place the absolute selection pill last so it paints crisp over the row edge.
+                    row_children.push(pill_id);
+                    next_synth.push(pill_id);
 
                     scene.set_children(row_id, &row_children);
                     scroll_children.push(row_id);
@@ -1775,7 +1915,7 @@ impl ListViewWidget {
         if window.bottom_spacer_dip > 0.0 {
             let bot_id = collection_synth_id(self.owner_wire_key, SLOT_BOTTOM_SPACER);
             ensure_node(scene, bot_id, NodeKind::Box);
-            scene.set_attr(bot_id, "layout-w", "100%");
+            scene.set_attr(bot_id, "layout-w", &row_track_w);
             scene.set_attr(bot_id, "layout-h", &format!("{}", window.bottom_spacer_dip));
             scene.set_attr(bot_id, "layout-shrink", "0");
             scene.set_attr(bot_id, "a11y-role", "generic");
@@ -1785,6 +1925,40 @@ impl ListViewWidget {
 
         scene.set_children(scroll_id, &scroll_children);
         root_children.push(scroll_id);
+
+        let thumb_color = scrollbar_thumb_color(dark, hc, &self.palette.text);
+        if has_vscroll {
+            let header_offset = if self.columns.is_empty() {
+                0.0
+            } else {
+                LIST_HEADER_HEIGHT_DIP
+            };
+            let vthumb_id = project_vertical_scrollbar(
+                scene,
+                self.owner_wire_key,
+                header_offset,
+                self.viewport_height,
+                window.total_height_dip,
+                window.clamped_scroll_y,
+                &thumb_color,
+            );
+            root_children.push(vthumb_id);
+            next_synth.push(vthumb_id);
+        }
+        if has_hscroll {
+            let hthumb_id = project_horizontal_scrollbar(
+                scene,
+                self.owner_wire_key,
+                view_w,
+                total_cols_w,
+                scroll_x,
+                has_vscroll,
+                &thumb_color,
+            );
+            root_children.push(hthumb_id);
+            next_synth.push(hthumb_id);
+        }
+
         scene.set_children(container_id, &root_children);
         if has_label {
             let label_id = collection_synth_id(self.owner_wire_key, SLOT_LABEL);
@@ -1897,6 +2071,14 @@ pub(crate) struct TreeNodeEntry {
     pub(crate) enabled: bool,
 }
 
+impl TreeNodeEntry {
+    /// Decoded Segoe Fluent Icons glyph when `icon` / `command-icon` encodes `"glyph:<hex>"`.
+    #[must_use]
+    pub(crate) fn icon_glyph(&self) -> Option<char> {
+        parse_icon_glyph(&self.icon)
+    }
+}
+
 /// One visible (expanded-path) pre-order tree row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VisibleTreeRow {
@@ -1908,6 +2090,7 @@ pub(crate) struct VisibleTreeRow {
     pub(crate) is_expanded: bool,
     pub(crate) enabled: bool,
     pub(crate) icon: String,
+    pub(crate) icon_glyph: Option<char>,
     pub(crate) position: u32,
     pub(crate) set_size: u32,
 }
@@ -2010,6 +2193,7 @@ pub(crate) fn flatten_visible_tree(entries: &[TreeNodeEntry]) -> Result<Vec<Visi
             is_expanded,
             enabled: frame.entry.enabled,
             icon: frame.entry.icon.clone(),
+            icon_glyph: frame.entry.icon_glyph(),
             position: frame.position,
             set_size: frame.set_size,
         });
@@ -2062,8 +2246,9 @@ fn collect_wire_tree_nodes(
                 };
                 let expanded = child.attr("expanded") == Some("true");
                 let icon = child
-                    .attr("icon")
-                    .or_else(|| child.attr("command-icon"))
+                    .attr("command-icon")
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| child.attr("icon").filter(|s| !s.is_empty()))
                     .unwrap_or("")
                     .to_owned();
                 let enabled = child.attr("enabled") != Some("false")
@@ -2241,6 +2426,12 @@ impl TreeViewWidget {
             self.viewport_height = (self.visible_rows_pref as f32) * COLLECTION_ROW_HEIGHT_DIP;
         } else if let CollectionHeightMode::Fixed(dip) = self.height_mode {
             self.viewport_height = (dip as f32).max(COLLECTION_ROW_HEIGHT_DIP);
+        } else if let Some(laid_h) = scene
+            .node(self.scroll_node_id())
+            .map(|n| n.abs_rect.height() as f32)
+            .filter(|&h| h >= COLLECTION_ROW_HEIGHT_DIP)
+        {
+            self.viewport_height = laid_h;
         }
 
         // Reconcile visible selection: explicit `spec-selected` / `selected` wins,
@@ -2755,8 +2946,12 @@ impl TreeViewWidget {
             owner
         };
 
-        scene.set_attr(container_id, "fill", &self.palette.bg);
-        scene.set_attr(container_id, "border-color", &self.palette.border);
+        let dark = is_dark_palette(&self.palette.text, &self.palette.bg);
+        let hc = self.palette.high_contrast;
+        let container_bg = effective_card_bg(&self.palette.bg, dark, hc, "#FAF9FCFF");
+        let container_border = effective_card_border(&self.palette.border, dark, hc);
+        scene.set_attr(container_id, "fill", &container_bg);
+        scene.set_attr(container_id, "border-color", &container_border);
         scene.set_attr(container_id, "border-width", "1");
         scene.set_attr(container_id, "radius", "4");
         scene.set_attr(container_id, "clip", "true");
@@ -2808,6 +3003,9 @@ impl TreeViewWidget {
             next_synth.push(top_id);
         }
 
+        let pill_top = ((COLLECTION_ROW_HEIGHT_DIP - 16.0) * 0.5).max(0.0);
+        let pill_inset = format!("{pill_top:.1},,,2");
+
         for vis_idx in window.visible_range() {
             let row = &self.visible_rows[vis_idx];
             let base = SLOT_ROW_BASE + (vis_idx as u64) * SLOT_ROW_STRIDE;
@@ -2816,11 +3014,12 @@ impl TreeViewWidget {
             let chev_box_id = collection_synth_id(self.owner_wire_key, base + 2);
             let chev_text_id = collection_synth_id(self.owner_wire_key, base + 3);
             let label_id = collection_synth_id(self.owner_wire_key, base + 4);
+            let icon_id = collection_synth_id(self.owner_wire_key, base + 5);
 
             let row_disabled = self.disabled || !row.enabled;
             let selected = !self.selected_key.is_empty() && row.key == self.selected_key;
             let hovered = self.hovered_row == Some(vis_idx) && !row_disabled;
-            let left_pad = 4.0 + (row.depth as f32) * TREE_INDENT_DIP;
+            let left_pad = 10.0 + (row.depth as f32) * TREE_INDENT_DIP;
 
             ensure_node(scene, row_id, NodeKind::Box);
             scene.set_attr(row_id, "layout-dir", "row");
@@ -2828,8 +3027,10 @@ impl TreeViewWidget {
             scene.set_attr(row_id, "layout-w", "100%");
             scene.set_attr(row_id, "layout-h", &format!("{COLLECTION_ROW_HEIGHT_DIP}"));
             scene.set_attr(row_id, "layout-shrink", "0");
+            scene.set_attr(row_id, "layout-min-w", "0");
+            scene.set_attr(row_id, "clip", "true");
             scene.set_attr(row_id, "layout-pad", &format!("0,8,0,{left_pad}"));
-            scene.set_attr(row_id, "layout-gap", "8");
+            scene.set_attr(row_id, "layout-gap", "6");
             scene.set_attr(row_id, "radius", "4");
             scene.set_attr(
                 row_id,
@@ -2838,18 +3039,18 @@ impl TreeViewWidget {
             );
 
             let fill = if row_disabled {
-                &self.palette.item_disabled
+                self.palette.item_disabled.clone()
             } else if selected && hovered {
-                &self.palette.item_selected_hover
+                effective_selected_fill(&self.palette.item_selected_hover, dark, hc)
             } else if selected {
-                &self.palette.item_selected
+                effective_selected_fill(&self.palette.item_selected, dark, hc)
             } else if hovered {
-                &self.palette.item_hover
+                self.palette.item_hover.clone()
             } else {
-                ""
+                String::new()
             };
-            scene.set_attr(row_id, "fill", fill);
-            if self.palette.high_contrast {
+            scene.set_attr(row_id, "fill", &fill);
+            if hc {
                 let border = if row_disabled && selected {
                     &self.palette.selected_disabled_border
                 } else if row_disabled {
@@ -2907,12 +3108,15 @@ impl TreeViewWidget {
                 if row_disabled { "" } else { "click" },
             );
 
-            // 3px accent pill.
+            // 3px accent pill anchored at the left edge of the selected row.
             ensure_node(scene, pill_id, NodeKind::Box);
+            scene.set_attr(pill_id, "layout-pos", "absolute");
+            scene.set_attr(pill_id, "layout-inset", &pill_inset);
             scene.set_attr(pill_id, "layout-w", "3");
             scene.set_attr(pill_id, "layout-h", "16");
-            scene.set_attr(pill_id, "layout-shrink", "0");
             scene.set_attr(pill_id, "radius", "1.5");
+            scene.set_attr(pill_id, "pick", "none");
+            scene.set_attr(pill_id, "a11y-hidden", "true");
             scene.set_attr(
                 pill_id,
                 "fill",
@@ -2961,11 +3165,6 @@ impl TreeViewWidget {
             scene.set_text(chev_text_id, row.chevron_glyph());
             scene.set_children(chev_box_id, &[chev_text_id]);
 
-            // Item label text.
-            ensure_node(scene, label_id, NodeKind::Text);
-            scene.set_attr(label_id, "layout-grow", "1");
-            scene.set_attr(label_id, "font-family", &self.palette.font_family);
-            scene.set_attr(label_id, "font-size", "14");
             let text_color = if row_disabled {
                 &self.palette.disabled_text
             } else if selected && hovered {
@@ -2977,13 +3176,58 @@ impl TreeViewWidget {
             } else {
                 &self.palette.text
             };
+
+            // Item label text (clips & ellipsizes long filenames cleanly).
+            ensure_node(scene, label_id, NodeKind::Text);
+            scene.set_attr(label_id, "layout-grow", "1");
+            scene.set_attr(label_id, "layout-shrink", "1");
+            scene.set_attr(label_id, "layout-min-w", "0");
+            scene.set_attr(label_id, "clip", "true");
+            scene.set_attr(label_id, "font-family", &self.palette.font_family);
+            scene.set_attr(label_id, "font-size", "14");
             scene.set_attr(label_id, "color", text_color);
             scene.set_attr(label_id, "text-wrap", "ellipsis");
             scene.set_text(label_id, &row.label);
 
-            scene.set_children(row_id, &[pill_id, chev_box_id, label_id]);
+            if let Some(ch) = row.icon_glyph {
+                ensure_node(scene, icon_id, NodeKind::Text);
+                scene.set_attr(icon_id, "layout-w", "18");
+                scene.set_attr(icon_id, "layout-h", "18");
+                scene.set_attr(icon_id, "layout-pad", "2,0,0,2");
+                scene.set_attr(icon_id, "layout-shrink", "0");
+                scene.set_attr(icon_id, "font-family", "Segoe Fluent Icons");
+                scene.set_attr(icon_id, "font-size", "14");
+                let icon_color = tree_icon_color(
+                    ch,
+                    row_disabled,
+                    dark,
+                    hc,
+                    text_color,
+                    &self.palette.disabled_text,
+                );
+                scene.set_attr(icon_id, "color", &icon_color);
+                scene.set_attr(icon_id, "text-align", "center");
+                scene.set_attr(icon_id, "text-wrap", "nowrap");
+                scene.set_attr(icon_id, "a11y-hidden", "true");
+                scene.set_attr(icon_id, "a11y-role", "generic");
+                let mut glyph_buf = [0u8; 4];
+                scene.set_text(icon_id, ch.encode_utf8(&mut glyph_buf));
+
+                scene.set_children(row_id, &[chev_box_id, icon_id, label_id, pill_id]);
+                next_synth.extend([
+                    row_id,
+                    pill_id,
+                    chev_box_id,
+                    chev_text_id,
+                    icon_id,
+                    label_id,
+                ]);
+            } else {
+                scene.set_children(row_id, &[chev_box_id, label_id, pill_id]);
+                next_synth.extend([row_id, pill_id, chev_box_id, chev_text_id, label_id]);
+            }
+
             scroll_children.push(row_id);
-            next_synth.extend([row_id, pill_id, chev_box_id, chev_text_id, label_id]);
             targets.insert(
                 row_id,
                 CollectionTarget::TreeRow {
@@ -3014,7 +3258,23 @@ impl TreeViewWidget {
         }
 
         scene.set_children(scroll_id, &scroll_children);
-        scene.set_children(container_id, &[scroll_id]);
+        let mut container_children = Vec::with_capacity(2);
+        container_children.push(scroll_id);
+        if window.total_height_dip > self.viewport_height + 0.5 && self.viewport_height > 0.0 {
+            let thumb_color = scrollbar_thumb_color(dark, hc, &self.palette.text);
+            let vthumb_id = project_vertical_scrollbar(
+                scene,
+                self.owner_wire_key,
+                0.0,
+                self.viewport_height,
+                window.total_height_dip,
+                window.clamped_scroll_y,
+                &thumb_color,
+            );
+            container_children.push(vthumb_id);
+            next_synth.push(vthumb_id);
+        }
+        scene.set_children(container_id, &container_children);
         if has_label {
             let label_id = collection_synth_id(self.owner_wire_key, SLOT_LABEL);
             ensure_collection_label(
@@ -3114,12 +3374,15 @@ pub(crate) struct GridColumn {
     pub(crate) sortable: bool,
 }
 
-/// One mounted cell's committed value, editability, validation feedback, and wire key.
+/// One mounted cell's committed value, editability, validation feedback, tone,
+/// presentation, and wire key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GridCell {
     pub(crate) value: String,
     pub(crate) editable: bool,
     pub(crate) feedback: String,
+    pub(crate) tone: CellTone,
+    pub(crate) presentation: CellPresentation,
     pub(crate) wire_key: WireKey,
     pub(crate) listens_grid_commit: bool,
 }
@@ -3473,10 +3736,14 @@ fn collect_wire_grid_data(
                     _ => listens_grid_commit && cnode.attr("a11y-read-only") != Some("true"),
                 };
                 let feedback = cnode.attr("feedback").unwrap_or("").to_owned();
+                let tone = CellTone::parse(cnode.attr("cell-tone"));
+                let presentation = CellPresentation::parse(cnode.attr("cell-presentation"));
                 ordered[col_idx] = Some(GridCell {
                     value,
                     editable,
                     feedback,
+                    tone,
+                    presentation,
                     wire_key: cid,
                     listens_grid_commit,
                 });
@@ -3490,6 +3757,8 @@ fn collect_wire_grid_data(
                     value: String::new(),
                     editable: false,
                     feedback: String::new(),
+                    tone: CellTone::Primary,
+                    presentation: CellPresentation::Plain,
                     wire_key: 0,
                     listens_grid_commit: false,
                 })
@@ -3525,6 +3794,7 @@ pub(crate) struct DataGridWidget {
     pub(crate) revision: u64,
     pub(crate) scroll_y: f32,
     pub(crate) viewport_height: f32,
+    pub(crate) viewport_width: f32,
     pub(crate) overscan: usize,
     pub(crate) hovered_header: Option<usize>,
     pub(crate) hovered_row: Option<usize>,
@@ -3554,6 +3824,7 @@ impl DataGridWidget {
             revision: 0,
             scroll_y: 0.0,
             viewport_height: 8.0 * COLLECTION_ROW_HEIGHT_DIP,
+            viewport_width: 0.0,
             overscan: DEFAULT_OVERSCAN_ROWS,
             hovered_header: None,
             hovered_row: None,
@@ -3713,6 +3984,12 @@ impl DataGridWidget {
                 GRID_HEADER_HEIGHT_DIP
             };
             self.viewport_height = ((dip as f32) - header_h).max(self.density.row_height_dip());
+        } else if let Some(laid_h) = scene
+            .node(self.scroll_node_id())
+            .map(|n| n.abs_rect.height() as f32)
+            .filter(|&h| h >= self.density.row_height_dip())
+        {
+            self.viewport_height = laid_h;
         }
 
         self.reconcile_state();
@@ -4522,6 +4799,9 @@ impl DataGridWidget {
             GridSelection::NoCell => None,
         };
         let has_label = !self.visible_label.is_empty();
+        let dark = is_dark_palette(&self.palette.text, &self.palette.bg);
+        let hc = self.palette.high_contrast;
+        let scroll_id = self.scroll_node_id();
         let root_h = match self.height_mode {
             CollectionHeightMode::Fill => "100%".to_owned(),
             CollectionHeightMode::Fixed(dip) => format!("{dip}"),
@@ -4529,7 +4809,7 @@ impl DataGridWidget {
         };
 
         let mut next_synth =
-            Vec::with_capacity(18 + window.materialized_count() * (2 + self.columns.len() * 2));
+            Vec::with_capacity(20 + window.materialized_count() * (2 + self.columns.len() * 3));
         let container_id = if has_label {
             scene.set_attr(owner, "layout-dir", "column");
             scene.set_attr(owner, "layout-w", "100%");
@@ -4565,8 +4845,10 @@ impl DataGridWidget {
             owner
         };
 
-        scene.set_attr(container_id, "fill", &self.palette.bg);
-        scene.set_attr(container_id, "border-color", &self.palette.border);
+        let container_bg = effective_card_bg(&self.palette.bg, dark, hc, "#FFFFFFFF");
+        let container_border = effective_card_border(&self.palette.border, dark, hc);
+        scene.set_attr(container_id, "fill", &container_bg);
+        scene.set_attr(container_id, "border-color", &container_border);
         scene.set_attr(container_id, "border-width", "1");
         scene.set_attr(container_id, "radius", "4");
         scene.set_attr(container_id, "clip", "true");
@@ -4584,7 +4866,22 @@ impl DataGridWidget {
             &self.columns.len().to_string(),
         );
 
-        let mut root_children = Vec::with_capacity(2);
+        let view_w = resolve_viewport_width(scene, scroll_id, container_id, self.viewport_width);
+        if view_w > 1.0 {
+            self.viewport_width = view_w;
+        }
+        let scroll_x = scene.node(scroll_id).map_or(0.0, |n| n.scroll_x);
+        let total_cols_w = total_grid_columns_width(&self.columns);
+        let has_hscroll = !self.columns.is_empty() && view_w > 1.0 && total_cols_w > view_w + 1.0;
+        let has_vscroll =
+            window.total_height_dip > self.viewport_height + 0.5 && self.viewport_height > 0.0;
+        let row_track_w = if has_hscroll {
+            format!("{total_cols_w:.0}")
+        } else {
+            "100%".to_owned()
+        };
+
+        let mut root_children = Vec::with_capacity(4);
 
         // 1. Column header bar.
         if !self.columns.is_empty() {
@@ -4592,10 +4889,22 @@ impl DataGridWidget {
             ensure_node(scene, header_id, NodeKind::Box);
             scene.set_attr(header_id, "layout-dir", "row");
             scene.set_attr(header_id, "layout-align", "stretch");
-            scene.set_attr(header_id, "layout-w", "100%");
+            scene.set_attr(header_id, "layout-w", &row_track_w);
             scene.set_attr(header_id, "layout-h", &format!("{GRID_HEADER_HEIGHT_DIP}"));
             scene.set_attr(header_id, "layout-shrink", "0");
-            scene.set_attr(header_id, "fill", &self.palette.header_bg);
+            scene.set_attr(header_id, "layout-pad", "0");
+            scene.set_attr(
+                header_id,
+                "layout-margin",
+                if has_hscroll && scroll_x > 0.5 {
+                    format!("0,0,0,-{scroll_x:.1}")
+                } else {
+                    "0".to_owned()
+                }
+                .as_str(),
+            );
+            let header_bg = effective_header_bg(&self.palette.header_bg, dark, hc);
+            scene.set_attr(header_id, "fill", &header_bg);
             scene.set_attr(header_id, "border-color", &self.palette.gridline);
             scene.set_attr(header_id, "border-width", "0,0,1,0");
             scene.set_attr(header_id, "a11y-role", "generic");
@@ -4610,12 +4919,14 @@ impl DataGridWidget {
                 let hovered =
                     col.sortable && self.hovered_header == Some(col_idx) && !self.disabled;
                 let is_last = col_idx + 1 == col_count;
+                let align_str = col.align.as_text_align();
 
                 ensure_node(scene, cell_id, NodeKind::Box);
                 apply_column_width_attrs(scene, cell_id, col.width, MIN_COLUMN_WIDTH_DIP);
                 scene.set_attr(cell_id, "layout-dir", "row");
                 scene.set_attr(cell_id, "layout-align", "center");
-                scene.set_attr(cell_id, "layout-pad", "5,12,7,12");
+                scene.set_attr(cell_id, "layout-justify", align_str);
+                scene.set_attr(cell_id, "layout-pad", "0,10,0,10");
                 scene.set_attr(cell_id, "layout-gap", "4");
                 scene.set_attr(
                     cell_id,
@@ -4666,10 +4977,14 @@ impl DataGridWidget {
                 );
 
                 ensure_node(scene, text_id, NodeKind::Text);
-                scene.set_attr(text_id, "layout-grow", "1");
+                scene.set_attr(text_id, "layout-w", "auto");
+                scene.set_attr(text_id, "layout-grow", "0");
                 scene.set_attr(text_id, "layout-shrink", "1");
+                scene.set_attr(text_id, "layout-min-w", "0");
+                scene.set_attr(text_id, "layout-max-w", "100%");
                 scene.set_attr(text_id, "font-family", &self.palette.font_family);
-                scene.set_attr(text_id, "font-size", "14");
+                scene.set_attr(text_id, "font-size", "13");
+                scene.set_attr(text_id, "font-weight", "600");
                 scene.set_attr(
                     text_id,
                     "color",
@@ -4681,37 +4996,43 @@ impl DataGridWidget {
                         &self.palette.header_text
                     },
                 );
-                scene.set_attr(text_id, "text-align", col.align.as_text_align());
+                scene.set_attr(text_id, "text-align", align_str);
                 scene.set_attr(text_id, "text-wrap", "ellipsis");
                 scene.set_text(text_id, &col.heading);
 
                 let glyph = self.sort.chevron_glyph_for(&col.key);
-                ensure_node(scene, glyph_id, NodeKind::Text);
-                scene.set_attr(
-                    glyph_id,
-                    "layout-w",
-                    if glyph.is_empty() { "0" } else { "16" },
-                );
-                scene.set_attr(glyph_id, "layout-h", "16");
-                scene.set_attr(glyph_id, "layout-shrink", "0");
-                scene.set_attr(glyph_id, "font-family", "Segoe Fluent Icons");
-                scene.set_attr(glyph_id, "font-size", "12");
-                scene.set_attr(
-                    glyph_id,
-                    "color",
-                    if self.disabled {
-                        &self.palette.disabled_text
-                    } else {
-                        &self.palette.text
-                    },
-                );
-                scene.set_attr(glyph_id, "text-align", "center");
-                scene.set_attr(glyph_id, "text-wrap", "nowrap");
-                scene.set_text(glyph_id, glyph);
+                if glyph.is_empty() {
+                    scene.set_children(cell_id, &[text_id]);
+                    next_synth.extend([cell_id, text_id]);
+                } else {
+                    ensure_node(scene, glyph_id, NodeKind::Text);
+                    scene.set_attr(glyph_id, "layout-w", "14");
+                    scene.set_attr(glyph_id, "layout-h", "16");
+                    scene.set_attr(glyph_id, "layout-shrink", "0");
+                    scene.set_attr(glyph_id, "font-family", "Segoe Fluent Icons");
+                    scene.set_attr(glyph_id, "font-size", "12");
+                    scene.set_attr(
+                        glyph_id,
+                        "color",
+                        if self.disabled {
+                            &self.palette.disabled_text
+                        } else {
+                            &self.palette.text
+                        },
+                    );
+                    scene.set_attr(glyph_id, "text-align", "center");
+                    scene.set_attr(glyph_id, "text-wrap", "nowrap");
+                    scene.set_attr(glyph_id, "a11y-hidden", "true");
+                    scene.set_text(glyph_id, glyph);
 
-                scene.set_children(cell_id, &[text_id, glyph_id]);
+                    if col.align == ColumnAlign::End {
+                        scene.set_children(cell_id, &[glyph_id, text_id]);
+                    } else {
+                        scene.set_children(cell_id, &[text_id, glyph_id]);
+                    }
+                    next_synth.extend([cell_id, text_id, glyph_id]);
+                }
                 header_cells.push(cell_id);
-                next_synth.extend([cell_id, text_id, glyph_id]);
                 targets.insert(
                     cell_id,
                     CollectionTarget::GridHeader {
@@ -4726,9 +5047,12 @@ impl DataGridWidget {
         }
 
         // 2. Virtualized scroll viewport.
-        let scroll_id = self.scroll_node_id();
         ensure_node(scene, scroll_id, NodeKind::Scroll);
-        scene.set_attr(scroll_id, "scroll-axis", "y");
+        scene.set_attr(
+            scroll_id,
+            "scroll-axis",
+            if has_hscroll { "both" } else { "y" },
+        );
         scene.set_attr(scroll_id, "layout-dir", "column");
         scene.set_attr(scroll_id, "layout-w", "100%");
         match self.height_mode {
@@ -4757,7 +5081,7 @@ impl DataGridWidget {
         if window.top_spacer_dip > 0.0 {
             let top_id = collection_synth_id(self.owner_wire_key, SLOT_TOP_SPACER);
             ensure_node(scene, top_id, NodeKind::Box);
-            scene.set_attr(top_id, "layout-w", "100%");
+            scene.set_attr(top_id, "layout-w", &row_track_w);
             scene.set_attr(top_id, "layout-h", &format!("{}", window.top_spacer_dip));
             scene.set_attr(top_id, "layout-shrink", "0");
             scene.set_attr(top_id, "a11y-role", "generic");
@@ -4777,9 +5101,10 @@ impl DataGridWidget {
             ensure_node(scene, row_id, NodeKind::Box);
             scene.set_attr(row_id, "layout-dir", "row");
             scene.set_attr(row_id, "layout-align", "stretch");
-            scene.set_attr(row_id, "layout-w", "100%");
+            scene.set_attr(row_id, "layout-w", &row_track_w);
             scene.set_attr(row_id, "layout-h", &format!("{row_h}"));
             scene.set_attr(row_id, "layout-shrink", "0");
+            scene.set_attr(row_id, "layout-pad", "0");
             let base_row_fill = if row_hovered {
                 &self.palette.row_hover
             } else if row_idx % 2 == 1 {
@@ -4820,23 +5145,63 @@ impl DataGridWidget {
                     GridEditorState::Closed => false,
                 };
                 let is_last = col_idx + 1 == total_cols;
+                let col_opt = self.columns.get(col_idx);
+                let align_str = col_opt.map_or("start", |c| c.align.as_text_align());
+                let base_ink = if self.disabled {
+                    &self.palette.disabled_text
+                } else if is_invalid {
+                    &self.palette.invalid_text
+                } else if in_selection {
+                    &self.palette.cell_selected_text
+                } else {
+                    &self.palette.text
+                };
+                let styled = if is_invalid {
+                    ResolvedCellStyle {
+                        text_color: self.palette.invalid_text.clone(),
+                        font_weight: "400",
+                        font_size: "14",
+                        wrapper: CellWrapperKind::None,
+                    }
+                } else {
+                    resolve_cell_style(
+                        cell.tone,
+                        cell.presentation,
+                        !cell.value.is_empty(),
+                        &CellPaletteContext {
+                            dark,
+                            high_contrast: hc,
+                            disabled: self.disabled,
+                            accent: &self.palette.cell_focus_border,
+                            text: base_ink,
+                            secondary_text: &self.palette.header_text,
+                            disabled_text: &self.palette.disabled_text,
+                        },
+                    )
+                };
 
                 ensure_node(scene, cell_id, NodeKind::Box);
-                if let Some(col) = self.columns.get(col_idx) {
+                if let Some(col) = col_opt {
                     apply_column_width_attrs(scene, cell_id, col.width, MIN_COLUMN_WIDTH_DIP);
                 } else {
                     scene.set_attr(cell_id, "layout-grow", "1");
-                    scene.set_attr(cell_id, "layout-w", "auto");
+                    scene.set_attr(cell_id, "layout-shrink", "1");
+                    scene.set_attr(cell_id, "layout-w", "0");
+                    scene.set_attr(cell_id, "layout-min-w", "0");
+                    scene.set_attr(cell_id, "clip", "true");
                 }
                 scene.set_attr(cell_id, "layout-dir", "row");
                 scene.set_attr(cell_id, "layout-align", "center");
+                scene.set_attr(cell_id, "layout-justify", align_str);
                 scene.set_attr(
                     cell_id,
                     "layout-pad",
                     if is_editing_here {
                         "2,4,2,4"
+                    } else if matches!(styled.wrapper, CellWrapperKind::Heat(_)) {
+                        "2,3,2,3"
                     } else {
-                        "0,12,0,12"
+                        "0,10,0,10"
                     },
                 );
                 scene.set_attr(
@@ -4846,13 +5211,13 @@ impl DataGridWidget {
                 );
 
                 let cell_fill = if is_invalid {
-                    &self.palette.invalid_bg
+                    self.palette.invalid_bg.clone()
                 } else if in_selection {
-                    &self.palette.cell_selected_bg
+                    effective_selected_fill(&self.palette.cell_selected_bg, dark, hc)
                 } else {
-                    ""
+                    String::new()
                 };
-                scene.set_attr(cell_id, "fill", cell_fill);
+                scene.set_attr(cell_id, "fill", &cell_fill);
 
                 if is_invalid {
                     scene.set_attr(cell_id, "border-color", &self.palette.invalid_border);
@@ -4867,7 +5232,7 @@ impl DataGridWidget {
                     scene.set_attr(cell_id, "border-width", "0");
                 }
 
-                let col_heading = self.columns.get(col_idx).map_or("", |c| c.heading.as_str());
+                let col_heading = col_opt.map_or("", |c| c.heading.as_str());
                 let cell_a11y_name = if col_heading.is_empty() {
                     format!("Row {}, Column {}", row_idx + 1, col_idx + 1)
                 } else {
@@ -4917,6 +5282,7 @@ impl DataGridWidget {
                     let editor_id = self.inline_editor_node_id();
                     ensure_node(scene, editor_id, NodeKind::TextEdit);
                     scene.set_attr(editor_id, "layout-grow", "1");
+                    scene.set_attr(editor_id, "layout-min-w", "0");
                     scene.set_attr(
                         editor_id,
                         "layout-h",
@@ -4937,29 +5303,22 @@ impl DataGridWidget {
                     next_synth.extend([cell_id, editor_id]);
                     targets.insert(editor_id, CollectionTarget::GridEditor { owner });
                 } else {
-                    ensure_node(scene, text_id, NodeKind::Text);
-                    scene.set_attr(text_id, "layout-grow", "1");
-                    scene.set_attr(text_id, "font-family", &self.palette.font_family);
-                    scene.set_attr(text_id, "font-size", "14");
-                    let ink = if self.disabled {
-                        &self.palette.disabled_text
-                    } else if is_invalid {
-                        &self.palette.invalid_text
-                    } else if in_selection {
-                        &self.palette.cell_selected_text
-                    } else {
-                        &self.palette.text
-                    };
-                    scene.set_attr(text_id, "color", ink);
-                    let align = self
-                        .columns
-                        .get(col_idx)
-                        .map_or("start", |c| c.align.as_text_align());
-                    scene.set_attr(text_id, "text-align", align);
-                    scene.set_attr(text_id, "text-wrap", "ellipsis");
-                    scene.set_text(text_id, &cell.value);
-                    scene.set_children(cell_id, &[text_id]);
-                    next_synth.extend([cell_id, text_id]);
+                    project_styled_cell_content(
+                        scene,
+                        &StyledCellSpec {
+                            owner_wire_key: self.owner_wire_key,
+                            row_slot_index: row_idx,
+                            col_index: col_idx,
+                            cell_box_id: cell_id,
+                            cell_text_id: text_id,
+                            text: &cell.value,
+                            font_family: &self.palette.font_family,
+                            align_str,
+                            tabular: col_opt.is_some_and(|c| c.align == ColumnAlign::End),
+                        },
+                        &styled,
+                        &mut next_synth,
+                    );
                 }
 
                 row_children.push(cell_id);
@@ -4980,7 +5339,7 @@ impl DataGridWidget {
         if window.bottom_spacer_dip > 0.0 {
             let bot_id = collection_synth_id(self.owner_wire_key, SLOT_BOTTOM_SPACER);
             ensure_node(scene, bot_id, NodeKind::Box);
-            scene.set_attr(bot_id, "layout-w", "100%");
+            scene.set_attr(bot_id, "layout-w", &row_track_w);
             scene.set_attr(bot_id, "layout-h", &format!("{}", window.bottom_spacer_dip));
             scene.set_attr(bot_id, "layout-shrink", "0");
             scene.set_attr(bot_id, "a11y-role", "generic");
@@ -4990,6 +5349,40 @@ impl DataGridWidget {
 
         scene.set_children(scroll_id, &scroll_children);
         root_children.push(scroll_id);
+
+        let thumb_color = scrollbar_thumb_color(dark, hc, &self.palette.text);
+        if has_vscroll {
+            let header_offset = if self.columns.is_empty() {
+                0.0
+            } else {
+                GRID_HEADER_HEIGHT_DIP
+            };
+            let vthumb_id = project_vertical_scrollbar(
+                scene,
+                self.owner_wire_key,
+                header_offset,
+                self.viewport_height,
+                window.total_height_dip,
+                window.clamped_scroll_y,
+                &thumb_color,
+            );
+            root_children.push(vthumb_id);
+            next_synth.push(vthumb_id);
+        }
+        if has_hscroll {
+            let hthumb_id = project_horizontal_scrollbar(
+                scene,
+                self.owner_wire_key,
+                view_w,
+                total_cols_w,
+                scroll_x,
+                has_vscroll,
+                &thumb_color,
+            );
+            root_children.push(hthumb_id);
+            next_synth.push(hthumb_id);
+        }
+
         scene.set_children(container_id, &root_children);
         if has_label {
             let label_id = collection_synth_id(self.owner_wire_key, SLOT_LABEL);
@@ -5074,34 +5467,609 @@ fn wire_node_text(tree: &WireTree, node_key: WireKey) -> String {
 
 fn apply_column_width_attrs(scene: &mut Scene, id: NodeId, width: ColumnWidth, min_width: u32) {
     let min_dip = min_width.max(MIN_COLUMN_WIDTH_DIP);
+    scene.set_attr(id, "clip", "true");
+    scene.set_attr(id, "layout-min-w", "0");
     match width {
         ColumnWidth::Auto => {
             let w = DEFAULT_COLUMN_WIDTH_DIP.max(min_dip);
             scene.set_attr(id, "layout-w", &format!("{w}"));
-            scene.set_attr(id, "layout-min-w", &format!("{w}"));
             scene.set_attr(id, "layout-grow", "0");
             scene.set_attr(id, "layout-shrink", "0");
         }
         ColumnWidth::Fixed(dip) => {
             let w = dip.max(min_dip);
             scene.set_attr(id, "layout-w", &format!("{w}"));
-            scene.set_attr(id, "layout-min-w", &format!("{w}"));
             scene.set_attr(id, "layout-grow", "0");
             scene.set_attr(id, "layout-shrink", "0");
         }
         ColumnWidth::Fill => {
             scene.set_attr(id, "layout-w", &format!("{min_dip}"));
-            scene.set_attr(id, "layout-min-w", &format!("{min_dip}"));
             scene.set_attr(id, "layout-grow", "1");
-            scene.set_attr(id, "layout-shrink", "0");
+            scene.set_attr(id, "layout-shrink", "1");
         }
         ColumnWidth::Weighted(weight) => {
             scene.set_attr(id, "layout-w", &format!("{min_dip}"));
-            scene.set_attr(id, "layout-min-w", &format!("{min_dip}"));
             scene.set_attr(id, "layout-grow", &format!("{}", weight.max(1)));
-            scene.set_attr(id, "layout-shrink", "0");
+            scene.set_attr(id, "layout-shrink", "1");
         }
     }
+}
+
+struct CellPaletteContext<'a> {
+    dark: bool,
+    high_contrast: bool,
+    disabled: bool,
+    accent: &'a str,
+    text: &'a str,
+    secondary_text: &'a str,
+    disabled_text: &'a str,
+}
+
+enum CellWrapperKind {
+    None,
+    Pill(String),
+    Heat(String),
+}
+
+struct ResolvedCellStyle {
+    text_color: String,
+    font_weight: &'static str,
+    font_size: &'static str,
+    wrapper: CellWrapperKind,
+}
+
+struct StyledCellSpec<'a> {
+    owner_wire_key: WireKey,
+    row_slot_index: usize,
+    col_index: usize,
+    cell_box_id: NodeId,
+    cell_text_id: NodeId,
+    text: &'a str,
+    font_family: &'a str,
+    align_str: &'a str,
+    tabular: bool,
+}
+
+fn parse_hex_rgba(hex: &str) -> Option<(u8, u8, u8, u8)> {
+    let s = hex.trim().strip_prefix('#')?;
+    match s.len() {
+        6 => Some((
+            u8::from_str_radix(&s[0..2], 16).ok()?,
+            u8::from_str_radix(&s[2..4], 16).ok()?,
+            u8::from_str_radix(&s[4..6], 16).ok()?,
+            255,
+        )),
+        8 => Some((
+            u8::from_str_radix(&s[0..2], 16).ok()?,
+            u8::from_str_radix(&s[2..4], 16).ok()?,
+            u8::from_str_radix(&s[4..6], 16).ok()?,
+            u8::from_str_radix(&s[6..8], 16).ok()?,
+        )),
+        _ => None,
+    }
+}
+
+fn format_hex_rgba(r: u8, g: u8, b: u8, a: u8) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+}
+
+fn relative_luma(r: u8, g: u8, b: u8) -> u8 {
+    (((u32::from(r) * 77) + (u32::from(g) * 150) + (u32::from(b) * 29)) >> 8) as u8
+}
+
+fn blend_rgb(fg: (u8, u8, u8), bg: (u8, u8, u8), alpha: f32) -> (u8, u8, u8) {
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let mix = |f: u8, b: u8| -> u8 {
+        (f32::from(f) * a + f32::from(b) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+}
+
+fn is_dark_palette(text_hex: &str, bg_hex: &str) -> bool {
+    if let Some((r, g, b, a)) = parse_hex_rgba(text_hex)
+        && a > 0
+    {
+        return relative_luma(r, g, b) > 128;
+    }
+    if let Some((r, g, b, a)) = parse_hex_rgba(bg_hex)
+        && a >= 128
+    {
+        return relative_luma(r, g, b) < 128;
+    }
+    false
+}
+
+fn accent_ink_rgb(accent: (u8, u8, u8), dark: bool) -> (u8, u8, u8) {
+    let luma = relative_luma(accent.0, accent.1, accent.2);
+    if dark {
+        if luma < 165 {
+            blend_rgb((255, 255, 255), accent, 0.38)
+        } else {
+            accent
+        }
+    } else if luma > 135 {
+        blend_rgb((0, 0, 0), accent, 0.25)
+    } else {
+        accent
+    }
+}
+
+fn effective_card_bg(
+    raw_bg: &str,
+    dark: bool,
+    high_contrast: bool,
+    light_fallback: &str,
+) -> String {
+    if high_contrast {
+        return raw_bg.to_owned();
+    }
+    match parse_hex_rgba(raw_bg) {
+        Some((0, 0, 0, _)) => {
+            if dark {
+                "#20222AFF".to_owned()
+            } else {
+                light_fallback.to_owned()
+            }
+        }
+        Some((_, _, _, a)) if a >= 0x18 => raw_bg.to_owned(),
+        _ => {
+            if dark {
+                "#20222AFF".to_owned()
+            } else {
+                light_fallback.to_owned()
+            }
+        }
+    }
+}
+
+fn effective_card_border(raw_border: &str, dark: bool, high_contrast: bool) -> String {
+    if high_contrast {
+        return raw_border.to_owned();
+    }
+    match parse_hex_rgba(raw_border) {
+        Some((_, _, _, a)) if a > 0 => raw_border.to_owned(),
+        _ => {
+            if dark {
+                "#FFFFFF18".to_owned()
+            } else {
+                "#00000014".to_owned()
+            }
+        }
+    }
+}
+
+fn effective_header_bg(raw_header_bg: &str, dark: bool, high_contrast: bool) -> String {
+    if high_contrast {
+        return raw_header_bg.to_owned();
+    }
+    match parse_hex_rgba(raw_header_bg) {
+        Some((_, _, _, a)) if a >= 0x10 => raw_header_bg.to_owned(),
+        _ => {
+            if dark {
+                "#262832FF".to_owned()
+            } else {
+                "#F6F6F9FF".to_owned()
+            }
+        }
+    }
+}
+
+fn effective_selected_fill(raw_selected: &str, dark: bool, high_contrast: bool) -> String {
+    if high_contrast {
+        return raw_selected.to_owned();
+    }
+    match parse_hex_rgba(raw_selected) {
+        Some((_, _, _, a)) if a >= 0x0C => raw_selected.to_owned(),
+        _ => {
+            if dark {
+                "#FFFFFF14".to_owned()
+            } else {
+                "#0000000E".to_owned()
+            }
+        }
+    }
+}
+
+fn scrollbar_thumb_color(dark: bool, high_contrast: bool, text_hex: &str) -> String {
+    if high_contrast {
+        text_hex.to_owned()
+    } else if dark {
+        "#FFFFFF59".to_owned()
+    } else {
+        "#0000004D".to_owned()
+    }
+}
+
+fn resolve_cell_style(
+    tone: CellTone,
+    presentation: CellPresentation,
+    has_text: bool,
+    ctx: &CellPaletteContext<'_>,
+) -> ResolvedCellStyle {
+    if ctx.disabled {
+        return ResolvedCellStyle {
+            text_color: ctx.disabled_text.to_owned(),
+            font_weight: "400",
+            font_size: "14",
+            wrapper: CellWrapperKind::None,
+        };
+    }
+    if ctx.high_contrast {
+        return ResolvedCellStyle {
+            text_color: ctx.text.to_owned(),
+            font_weight: "400",
+            font_size: "14",
+            wrapper: CellWrapperKind::None,
+        };
+    }
+
+    let accent_rgb = parse_hex_rgba(ctx.accent)
+        .map(|(r, g, b, _)| (r, g, b))
+        .unwrap_or((0x00, 0x5F, 0xB8));
+    let surface_rgb = if ctx.dark {
+        (0x20, 0x22, 0x2A)
+    } else {
+        (0xFF, 0xFF, 0xFF)
+    };
+
+    match presentation {
+        CellPresentation::Plain => {
+            let text_color = match tone {
+                CellTone::Primary => ctx.text.to_owned(),
+                CellTone::Secondary => ctx.secondary_text.to_owned(),
+                CellTone::Accent => {
+                    let (r, g, b) = accent_ink_rgb(accent_rgb, ctx.dark);
+                    format_hex_rgba(r, g, b, 255)
+                }
+                CellTone::Positive => {
+                    if ctx.dark {
+                        "#6CCB5FFF".to_owned()
+                    } else {
+                        "#0F7B0FFF".to_owned()
+                    }
+                }
+                CellTone::Warning => {
+                    if ctx.dark {
+                        "#FCE100FF".to_owned()
+                    } else {
+                        "#9D5D00FF".to_owned()
+                    }
+                }
+                CellTone::Critical => {
+                    if ctx.dark {
+                        "#FF99A4FF".to_owned()
+                    } else {
+                        "#C42B1CFF".to_owned()
+                    }
+                }
+            };
+            ResolvedCellStyle {
+                text_color,
+                font_weight: "400",
+                font_size: "14",
+                wrapper: CellWrapperKind::None,
+            }
+        }
+        CellPresentation::Pill if !has_text => ResolvedCellStyle {
+            text_color: ctx.text.to_owned(),
+            font_weight: "400",
+            font_size: "14",
+            wrapper: CellWrapperKind::None,
+        },
+        CellPresentation::Pill => {
+            let (fill, text_color) = match tone {
+                CellTone::Accent => {
+                    let alpha = if ctx.dark { 0.24 } else { 0.14 };
+                    let (fr, fg, fb) = blend_rgb(accent_rgb, surface_rgb, alpha);
+                    let (tr, tg, tb) = accent_ink_rgb(accent_rgb, ctx.dark);
+                    (
+                        format_hex_rgba(fr, fg, fb, 255),
+                        format_hex_rgba(tr, tg, tb, 255),
+                    )
+                }
+                CellTone::Positive => {
+                    if ctx.dark {
+                        ("#1F3A22FF".to_owned(), "#6CCB5FFF".to_owned())
+                    } else {
+                        ("#DFF6DDFF".to_owned(), "#0F7B0FFF".to_owned())
+                    }
+                }
+                CellTone::Warning => {
+                    if ctx.dark {
+                        ("#433519FF".to_owned(), "#FCE100FF".to_owned())
+                    } else {
+                        ("#FFF4CEFF".to_owned(), "#8A4F00FF".to_owned())
+                    }
+                }
+                CellTone::Critical => {
+                    if ctx.dark {
+                        ("#442726FF".to_owned(), "#FF99A4FF".to_owned())
+                    } else {
+                        ("#FDE7E9FF".to_owned(), "#C42B1CFF".to_owned())
+                    }
+                }
+                CellTone::Secondary | CellTone::Primary => {
+                    if ctx.dark {
+                        ("#32343DFF".to_owned(), "#D0D2DCFF".to_owned())
+                    } else {
+                        ("#ECECEFFF".to_owned(), "#52525BFF".to_owned())
+                    }
+                }
+            };
+            ResolvedCellStyle {
+                text_color,
+                font_weight: "600",
+                font_size: "12",
+                wrapper: CellWrapperKind::Pill(fill),
+            }
+        }
+        CellPresentation::Heat(level) => {
+            let idx = (level.clamp(1, 6) - 1) as usize;
+            const LIGHT_ALPHAS: [f32; 6] = [0.12, 0.22, 0.34, 0.48, 0.64, 0.82];
+            const DARK_ALPHAS: [f32; 6] = [0.14, 0.24, 0.36, 0.48, 0.64, 0.80];
+            let alpha = if ctx.dark {
+                DARK_ALPHAS[idx]
+            } else {
+                LIGHT_ALPHAS[idx]
+            };
+            let (r, g, b) = blend_rgb(accent_rgb, surface_rgb, alpha);
+            let fill = format_hex_rgba(r, g, b, 255);
+            let text_color = if relative_luma(r, g, b) < 140 {
+                "#FFFFFFFF".to_owned()
+            } else {
+                "#18181BFF".to_owned()
+            };
+            ResolvedCellStyle {
+                text_color,
+                font_weight: if level >= 5 { "600" } else { "400" },
+                font_size: "13",
+                wrapper: CellWrapperKind::Heat(fill),
+            }
+        }
+    }
+}
+
+fn project_styled_cell_content(
+    scene: &mut Scene,
+    spec: &StyledCellSpec<'_>,
+    styled: &ResolvedCellStyle,
+    next_synth: &mut Vec<NodeId>,
+) {
+    ensure_node(scene, spec.cell_text_id, NodeKind::Text);
+    scene.set_attr(spec.cell_text_id, "layout-w", "auto");
+    scene.set_attr(spec.cell_text_id, "layout-grow", "0");
+    scene.set_attr(spec.cell_text_id, "layout-shrink", "1");
+    scene.set_attr(spec.cell_text_id, "layout-min-w", "0");
+    scene.set_attr(spec.cell_text_id, "layout-max-w", "100%");
+    scene.set_attr(spec.cell_text_id, "font-family", spec.font_family);
+    scene.set_attr(spec.cell_text_id, "font-size", styled.font_size);
+    scene.set_attr(spec.cell_text_id, "font-weight", styled.font_weight);
+    scene.set_attr(spec.cell_text_id, "color", &styled.text_color);
+    scene.set_attr(spec.cell_text_id, "text-align", spec.align_str);
+    scene.set_attr(spec.cell_text_id, "text-wrap", "ellipsis");
+    scene.set_attr(
+        spec.cell_text_id,
+        "text-tabular",
+        if spec.tabular { "true" } else { "false" },
+    );
+    scene.set_text(spec.cell_text_id, spec.text);
+
+    match &styled.wrapper {
+        CellWrapperKind::None => {
+            scene.set_children(spec.cell_box_id, &[spec.cell_text_id]);
+            next_synth.extend([spec.cell_box_id, spec.cell_text_id]);
+        }
+        CellWrapperKind::Pill(fill) => {
+            let pill_slot = SLOT_CELL_PILL_BASE
+                + (spec.row_slot_index as u64) * SLOT_CELL_PILL_ROW_STRIDE
+                + (spec.col_index as u64);
+            let pill_box_id = collection_synth_id(spec.owner_wire_key, pill_slot);
+            ensure_node(scene, pill_box_id, NodeKind::Box);
+            scene.set_attr(pill_box_id, "layout-dir", "row");
+            scene.set_attr(pill_box_id, "layout-align", "center");
+            scene.set_attr(pill_box_id, "layout-justify", spec.align_str);
+            scene.set_attr(pill_box_id, "layout-w", "auto");
+            scene.set_attr(pill_box_id, "layout-h", "auto");
+            scene.set_attr(pill_box_id, "layout-grow", "0");
+            scene.set_attr(pill_box_id, "layout-shrink", "1");
+            scene.set_attr(pill_box_id, "layout-min-w", "0");
+            scene.set_attr(pill_box_id, "layout-max-w", "100%");
+            scene.set_attr(pill_box_id, "layout-pad", "2,6,2,6");
+            scene.set_attr(pill_box_id, "radius", "4");
+            scene.set_attr(pill_box_id, "clip", "true");
+            scene.set_attr(pill_box_id, "fill", fill);
+            scene.set_attr(pill_box_id, "a11y-role", "generic");
+            scene.set_children(pill_box_id, &[spec.cell_text_id]);
+            scene.set_children(spec.cell_box_id, &[pill_box_id]);
+            next_synth.extend([spec.cell_box_id, pill_box_id, spec.cell_text_id]);
+        }
+        CellWrapperKind::Heat(fill) => {
+            let heat_slot = SLOT_CELL_PILL_BASE
+                + (spec.row_slot_index as u64) * SLOT_CELL_PILL_ROW_STRIDE
+                + (spec.col_index as u64);
+            let heat_box_id = collection_synth_id(spec.owner_wire_key, heat_slot);
+            ensure_node(scene, heat_box_id, NodeKind::Box);
+            scene.set_attr(heat_box_id, "layout-dir", "row");
+            scene.set_attr(heat_box_id, "layout-align", "center");
+            scene.set_attr(heat_box_id, "layout-justify", spec.align_str);
+            scene.set_attr(heat_box_id, "layout-w", "100%");
+            scene.set_attr(heat_box_id, "layout-h", "100%");
+            scene.set_attr(heat_box_id, "layout-grow", "1");
+            scene.set_attr(heat_box_id, "layout-shrink", "1");
+            scene.set_attr(heat_box_id, "layout-min-w", "0");
+            scene.set_attr(heat_box_id, "layout-max-w", "100%");
+            scene.set_attr(heat_box_id, "layout-pad", "0,6,0,6");
+            scene.set_attr(heat_box_id, "radius", "3");
+            scene.set_attr(heat_box_id, "clip", "true");
+            scene.set_attr(heat_box_id, "fill", fill);
+            scene.set_attr(heat_box_id, "a11y-role", "generic");
+            scene.set_children(heat_box_id, &[spec.cell_text_id]);
+            scene.set_children(spec.cell_box_id, &[heat_box_id]);
+            next_synth.extend([spec.cell_box_id, heat_box_id, spec.cell_text_id]);
+        }
+    }
+}
+
+fn parse_icon_glyph(raw: &str) -> Option<char> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("glyph:")
+        .or_else(|| trimmed.strip_prefix("GLYPH:"))?
+        .trim();
+    if hex.is_empty() || hex.len() > 8 {
+        return None;
+    }
+    let code = u32::from_str_radix(hex, 16).ok()?;
+    if code < 0x20 {
+        return None;
+    }
+    char::from_u32(code)
+}
+
+fn tree_icon_color(
+    ch: char,
+    disabled: bool,
+    dark: bool,
+    high_contrast: bool,
+    text_color: &str,
+    disabled_text: &str,
+) -> String {
+    if disabled {
+        return disabled_text.to_owned();
+    }
+    if high_contrast {
+        return text_color.to_owned();
+    }
+    match ch {
+        '\u{E7BA}' => {
+            if dark {
+                "#FCE100FF".to_owned()
+            } else {
+                "#9D5D00FF".to_owned()
+            }
+        }
+        '\u{E783}' => {
+            if dark {
+                "#FF99A4FF".to_owned()
+            } else {
+                "#C42B1CFF".to_owned()
+            }
+        }
+        _ => text_color.to_owned(),
+    }
+}
+
+fn total_list_columns_width(columns: &[ListColumn]) -> f32 {
+    columns
+        .iter()
+        .map(|col| {
+            let min_dip = col.min_width.max(MIN_COLUMN_WIDTH_DIP);
+            match col.width {
+                ColumnWidth::Auto => DEFAULT_COLUMN_WIDTH_DIP.max(min_dip) as f32,
+                ColumnWidth::Fixed(dip) => dip.max(min_dip) as f32,
+                ColumnWidth::Fill | ColumnWidth::Weighted(_) => min_dip as f32,
+            }
+        })
+        .sum()
+}
+
+fn total_grid_columns_width(columns: &[GridColumn]) -> f32 {
+    columns
+        .iter()
+        .map(|col| match col.width {
+            ColumnWidth::Auto => DEFAULT_COLUMN_WIDTH_DIP.max(MIN_COLUMN_WIDTH_DIP) as f32,
+            ColumnWidth::Fixed(dip) => dip.max(MIN_COLUMN_WIDTH_DIP) as f32,
+            ColumnWidth::Fill | ColumnWidth::Weighted(_) => MIN_COLUMN_WIDTH_DIP as f32,
+        })
+        .sum()
+}
+
+fn resolve_viewport_width(
+    scene: &Scene,
+    scroll_id: NodeId,
+    container_id: NodeId,
+    stored_w: f32,
+) -> f32 {
+    scene
+        .node(scroll_id)
+        .map(|n| n.abs_rect.width() as f32)
+        .filter(|&w| w > 1.0)
+        .or_else(|| {
+            scene
+                .node(container_id)
+                .map(|n| n.abs_rect.width() as f32)
+                .filter(|&w| w > 1.0)
+        })
+        .or_else(|| (stored_w > 1.0).then_some(stored_w))
+        .or_else(|| {
+            let (vw, _) = scene.viewport();
+            (vw > 1.0).then_some(vw)
+        })
+        .unwrap_or(0.0)
+}
+
+fn project_vertical_scrollbar(
+    scene: &mut Scene,
+    owner_wire_key: WireKey,
+    header_offset_dip: f32,
+    viewport_height_dip: f32,
+    total_height_dip: f32,
+    scroll_y_dip: f32,
+    thumb_color: &str,
+) -> NodeId {
+    let thumb_id = collection_synth_id(owner_wire_key, SLOT_VSCROLL_THUMB);
+    let track_h = (viewport_height_dip - 8.0).max(16.0);
+    let visible_ratio = (viewport_height_dip / total_height_dip).clamp(0.0, 1.0);
+    let thumb_h = (track_h * visible_ratio).clamp(24.0_f32.min(track_h), track_h);
+    let max_scroll = (total_height_dip - viewport_height_dip).max(1.0);
+    let scroll_frac = (scroll_y_dip / max_scroll).clamp(0.0, 1.0);
+    let thumb_top = header_offset_dip + 4.0 + scroll_frac * (track_h - thumb_h).max(0.0);
+
+    ensure_node(scene, thumb_id, NodeKind::Box);
+    scene.set_attr(thumb_id, "layout-pos", "absolute");
+    scene.set_attr(thumb_id, "layout-inset", &format!("{thumb_top:.1},4,,"));
+    scene.set_attr(thumb_id, "layout-w", "4");
+    scene.set_attr(thumb_id, "layout-h", &format!("{thumb_h:.1}"));
+    scene.set_attr(thumb_id, "radius", "2");
+    scene.set_attr(thumb_id, "fill", thumb_color);
+    scene.set_attr(thumb_id, "pick", "none");
+    scene.set_attr(thumb_id, "a11y-hidden", "true");
+    scene.set_attr(thumb_id, "a11y-role", "generic");
+    thumb_id
+}
+
+fn project_horizontal_scrollbar(
+    scene: &mut Scene,
+    owner_wire_key: WireKey,
+    viewport_width_dip: f32,
+    total_width_dip: f32,
+    scroll_x_dip: f32,
+    has_vscroll: bool,
+    thumb_color: &str,
+) -> NodeId {
+    let thumb_id = collection_synth_id(owner_wire_key, SLOT_HSCROLL_THUMB);
+    let right_reserve = if has_vscroll { 12.0 } else { 4.0 };
+    let track_w = (viewport_width_dip - 4.0 - right_reserve).max(24.0);
+    let visible_ratio = (viewport_width_dip / total_width_dip).clamp(0.0, 1.0);
+    let thumb_w = (track_w * visible_ratio).clamp(24.0_f32.min(track_w), track_w);
+    let max_scroll = (total_width_dip - viewport_width_dip).max(1.0);
+    let scroll_frac = (scroll_x_dip / max_scroll).clamp(0.0, 1.0);
+    let thumb_left = 4.0 + scroll_frac * (track_w - thumb_w).max(0.0);
+
+    ensure_node(scene, thumb_id, NodeKind::Box);
+    scene.set_attr(thumb_id, "layout-pos", "absolute");
+    scene.set_attr(thumb_id, "layout-inset", &format!(",,4,{thumb_left:.1}"));
+    scene.set_attr(thumb_id, "layout-w", &format!("{thumb_w:.1}"));
+    scene.set_attr(thumb_id, "layout-h", "4");
+    scene.set_attr(thumb_id, "radius", "2");
+    scene.set_attr(thumb_id, "fill", thumb_color);
+    scene.set_attr(thumb_id, "pick", "none");
+    scene.set_attr(thumb_id, "a11y-hidden", "true");
+    scene.set_attr(thumb_id, "a11y-role", "generic");
+    thumb_id
 }
 
 fn reconcile_synth_nodes(
