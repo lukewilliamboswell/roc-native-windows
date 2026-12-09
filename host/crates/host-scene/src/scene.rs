@@ -2657,9 +2657,14 @@ impl Scene {
             return false;
         };
         let mut out = Vec::new();
+        let was_moving = state.gesture.is_moving();
         let moved = f(state, &policy, motion, &frame, now, &mut out);
+        let settled = was_moving && !state.gesture.is_moving();
         if moved {
             node.transform_rev += 1;
+        }
+        // Coming to rest repaints too: cached rasters go crisp again.
+        if moved || settled {
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
         }

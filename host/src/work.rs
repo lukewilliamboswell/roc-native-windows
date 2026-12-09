@@ -102,6 +102,8 @@ ops! {
     SceneUpload = "scene-upload",
     BufferPrepare = "buffer-prepare",
     GeometryPrepare = "geometry-prepare",
+    LayerCacheHit = "layer-cache-hit",
+    LayerCacheMiss = "layer-cache-miss",
 }
 
 const N: usize = Op::ALL.len();
@@ -668,6 +670,8 @@ pub(crate) mod sentry {
                 | Op::SceneUpload
                 | Op::BufferPrepare
                 | Op::GeometryPrepare
+                | Op::LayerCacheHit
+                | Op::LayerCacheMiss
                 | Op::Paint
                 | Op::Erase
                 | Op::NcPaint

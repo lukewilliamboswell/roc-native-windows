@@ -288,6 +288,7 @@ fn flip_uploads_cover_this_and_the_previous_frames_changes() {
         full: false,
         dirty: vec![rect(0, 0, 10, 10)],
         rasterized_px: 100,
+        ..DamageRender::default()
     };
     // The back buffer also misses the previous frame's change.
     let rects =

@@ -7,6 +7,7 @@ pub mod attrs;
 pub mod buffer;
 pub mod canvas;
 pub mod geometry;
+pub mod layer_cache;
 pub mod render;
 pub mod scene;
 pub mod spatial;
@@ -28,6 +29,9 @@ pub use canvas::{
     LayerSpace, MarkSpace, ResolvedLayer, SizeSpace, Viewport, Visibility, YAxis, place_labels,
 };
 pub use geometry::{GeometryError, PreparedFeature, PreparedGeometry, PreparedLod};
+pub use layer_cache::{
+    CacheComposite, LAYER_CACHE_MAX_PX, LayerCacheDecision, LayerCacheKey, LayerCacheStats,
+};
 pub use render::{
     DamageRender, FULL_FRAME_DAMAGE_RATIO, PixelRect, RenderedFrame, SceneRenderer,
     flip_upload_rects,

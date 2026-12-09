@@ -271,6 +271,16 @@ impl GestureState {
     pub const fn is_live(&self) -> bool {
         matches!(self, Self::Active { .. } | Self::Coasting { .. })
     }
+
+    /// Whether the preview is in motion: a live gesture or an animation.
+    /// Raster caches composite approximately only while it is.
+    #[must_use]
+    pub const fn is_moving(&self) -> bool {
+        matches!(
+            self,
+            Self::Active { .. } | Self::Coasting { .. } | Self::Animating { .. }
+        )
+    }
 }
 
 /// Smooth jump settings (`transition` with `viewport`), and whether motion is

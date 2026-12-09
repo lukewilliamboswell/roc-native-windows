@@ -1447,6 +1447,8 @@ pub struct LayerPaint<'a> {
     pub props: &'a LayerProps,
     pub resolved: &'a ResolvedLayer,
     pub hovered: Option<usize>,
+    /// Paint only this mark (the hover overlay over a cached raster).
+    pub only: Option<usize>,
 }
 
 /// Where a layer paints.
@@ -1535,7 +1537,7 @@ fn mark_fill(
     })
 }
 
-/// Paint one layer.
+/// Paint one layer (or, with `layer.only`, one of its marks).
 pub fn paint_layer(
     ctx: &mut RenderContext,
     resources: &mut Resources,
@@ -1554,8 +1556,12 @@ pub fn paint_layer(
     }
     let to_device = target.canvas_to_device * space.to_layout;
     let cull_layer = space.from_layout.transform_rect_bbox(target.cull_dip);
-    let candidates: Vec<usize> = match (&resolved.geometry, resolved.kind) {
-        (Some(g), Some(LayerKind::Shapes))
+    let candidates: Vec<usize> = match (layer.only, &resolved.geometry, resolved.kind) {
+        (Some(i), _, _) => (i < resolved.count && resolved.is_visible(i))
+            .then_some(i)
+            .into_iter()
+            .collect(),
+        (None, Some(g), Some(LayerKind::Shapes))
             if resolved.order.is_none() && resolved.count > LINEAR_SCAN_MARKS =>
         {
             let mut hits = Vec::new();
@@ -1648,7 +1654,14 @@ fn paint_labels(
         return;
     };
     let placed = resolved.label_placement(space);
-    for i in resolved.draw_order() {
+    let order: Vec<usize> = match layer.only {
+        Some(i) => (i < resolved.count && resolved.is_visible(i))
+            .then_some(i)
+            .into_iter()
+            .collect(),
+        None => resolved.draw_order(),
+    };
+    for i in order {
         if !placed.get(i).copied().unwrap_or(false) {
             continue;
         }

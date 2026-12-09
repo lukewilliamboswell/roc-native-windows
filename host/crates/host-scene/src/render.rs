@@ -10,7 +10,8 @@ use peniko::{Fill, Gradient};
 use vello_cpu::{Glyph, PaintType, Pixmap, RasterizerSettings, RenderContext, Resources};
 
 use crate::attrs::TextProps;
-use crate::canvas::{LayerPaint, LayerTarget, paint_layer};
+use crate::canvas::{CanvasTransform, LayerPaint, LayerSpace, LayerTarget, paint_layer};
+use crate::layer_cache::{CachePlan, LayerCacheDecision, LayerCacheStats, LayerCaches};
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
 use crate::types::{
     ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, FillRule, NodeId,
@@ -76,6 +77,12 @@ pub struct DamageRender {
     pub dirty: Vec<PixelRect>,
     /// Pixels rasterized to produce this frame.
     pub rasterized_px: u64,
+    /// Canvases whose cached world-layer raster was composited this frame
+    /// (`Op::LayerCacheHit`).
+    pub layer_cache_hits: u64,
+    /// Canvases whose world layers were (re-)rasterized into their cache
+    /// this frame (`Op::LayerCacheMiss`).
+    pub layer_cache_misses: u64,
 }
 
 /// Reusable `vello_cpu` rasterizer holding cached glyph/paint resources and
@@ -92,6 +99,8 @@ pub struct SceneRenderer {
     retained: bool,
     /// Reused scratch target for damage tiles.
     tile: Pixmap,
+    /// World-layer raster caches of `prim-canvas` nodes.
+    caches: LayerCaches,
 }
 
 impl SceneRenderer {
@@ -109,7 +118,30 @@ impl SceneRenderer {
             bgra: Vec::new(),
             retained: false,
             tile: Pixmap::new(1, 1),
+            caches: LayerCaches::new(),
         }
+    }
+
+    /// World-layer cache hits and misses since this renderer was created.
+    #[must_use]
+    pub const fn layer_cache_stats(&self) -> LayerCacheStats {
+        self.caches.total()
+    }
+
+    /// The last world-layer cache decision for `canvas`, if it is cached.
+    #[must_use]
+    pub fn layer_cache_decision(&self, canvas: NodeId) -> Option<LayerCacheDecision> {
+        self.caches.decision(canvas)
+    }
+
+    /// Start a frame: drop caches of canvases that are gone or uncached.
+    fn begin_frame(&mut self, scene: &Scene) {
+        self.caches.begin_frame(self.width, self.height, |id| {
+            scene
+                .nodes
+                .get(&id)
+                .is_some_and(|n| n.kind == NodeKind::Canvas && n.canvas_props.cache)
+        });
     }
 
     fn ensure_size(&mut self, width: u16, height: u16) {
@@ -162,6 +194,7 @@ impl SceneRenderer {
         self.ensure_size(width_px, height_px);
         // One-shot renders replace the pixels without updating the mirror.
         self.retained = false;
+        self.begin_frame(scene);
         self.encode(scene, None);
         self.ctx.render(&mut self.pixmap, &mut self.resources);
     }
@@ -180,6 +213,7 @@ impl SceneRenderer {
                 root_id,
                 root_transform,
                 cull,
+                &mut self.caches,
             );
         }
         self.ctx.flush();
@@ -199,6 +233,7 @@ impl SceneRenderer {
         height_px: u16,
     ) -> DamageRender {
         self.ensure_size(width_px, height_px);
+        self.begin_frame(scene);
         let (w, h) = (u32::from(self.width), u32::from(self.height));
         let tiles = if self.retained && !scene.damage().is_full() {
             damage_tiles(scene, w, h)
@@ -212,10 +247,13 @@ impl SceneRenderer {
             swizzle_rgba_to_bgra(self.pixmap.data_as_u8_slice(), &mut self.bgra);
             self.retained = true;
             let all = PixelRect { x: 0, y: 0, w, h };
+            let cache = self.caches.this_frame();
             return DamageRender {
                 full: true,
                 dirty: vec![all],
                 rasterized_px: all.area(),
+                layer_cache_hits: cache.hits,
+                layer_cache_misses: cache.misses,
             };
         };
         let mut rasterized_px = 0;
@@ -223,10 +261,13 @@ impl SceneRenderer {
             self.render_tile(scene, *tile);
             rasterized_px += tile.area();
         }
+        let cache = self.caches.this_frame();
         DamageRender {
             full: false,
             dirty: tiles,
             rasterized_px,
+            layer_cache_hits: cache.hits,
+            layer_cache_misses: cache.misses,
         }
     }
 
@@ -367,6 +408,7 @@ fn paint_subtree(
     node_id: NodeId,
     parent_transform: Affine,
     cull: Option<Rect>,
+    caches: &mut LayerCaches,
 ) {
     let Some((opacity, local_affine, rect, radius, clip, kind, children, bounds)) =
         scene.nodes.get(&node_id).map(|n| {
@@ -417,10 +459,10 @@ fn paint_subtree(
     }
 
     if kind == NodeKind::Canvas {
-        paint_canvas_layers(ctx, resources, scene, node_id, node_transform, cull);
+        paint_canvas_layers(ctx, resources, scene, node_id, node_transform, cull, caches);
     } else if kind != NodeKind::Text && kind != NodeKind::TextEdit {
         for cid in children {
-            paint_subtree(ctx, resources, scene, cid, node_transform, cull);
+            paint_subtree(ctx, resources, scene, cid, node_transform, cull, caches);
         }
     }
 
@@ -432,46 +474,27 @@ fn paint_subtree(
     }
 }
 
-/// Paint the layers of canvas `canvas_id` clipped to its content box.
-/// `transform` maps the canvas's layout space (DIPs) to device pixels.
-fn paint_canvas_layers(
+/// Which marks a pass over a canvas's layers paints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerPass {
+    /// Every mark, the hovered one in its hover style.
+    Full,
+    /// Every mark in its own style (the cached raster).
+    Plain,
+    /// Only hovered marks with a hover style (over the cached raster).
+    HoverOnly,
+}
+
+/// Paint `layers` of a canvas, each inside its own opacity.
+fn paint_layer_list(
     ctx: &mut RenderContext,
     resources: &mut Resources,
     scene: &mut Scene,
-    canvas_id: NodeId,
-    transform: Affine,
-    cull: Option<Rect>,
+    layers: &[NodeId],
+    target: &LayerTarget<'_>,
+    pass: LayerPass,
 ) {
-    let dpi = f64::from(scene.scale());
-    let Some(canvas) = scene.nodes.get(&canvas_id) else {
-        return;
-    };
-    let content = canvas.content_rect();
-    let radius = canvas.effective_radius();
-    let canvas_transform = canvas.canvas_transform();
-    let layers = canvas.children.clone();
-    // The part of the content box this pass can touch, in layout space.
-    let world_affine = canvas.world_affine();
-    let cull_dip = match cull {
-        Some(c) if world_affine.determinant().abs() > 1e-12 => world_affine
-            .inverse()
-            .transform_rect_bbox(c)
-            .intersect(content),
-        _ => content,
-    };
-    if cull_dip.width() <= 0.0 || cull_dip.height() <= 0.0 {
-        return;
-    }
-    ctx.set_transform(transform);
-    ctx.push_clip_layer(&rounded_rect_path(content, radius));
-    let target = LayerTarget {
-        transform: &canvas_transform,
-        content,
-        canvas_to_device: transform,
-        cull_dip,
-        dpi,
-    };
-    for layer in layers {
+    for &layer in layers {
         let Some(resolved) = scene.resolved_layer(layer) else {
             continue;
         };
@@ -484,6 +507,17 @@ fn paint_canvas_layers(
         let Some(props) = node.layer_props.as_deref() else {
             continue;
         };
+        let (hovered, only) = match pass {
+            LayerPass::Full => (hovered, None),
+            LayerPass::Plain => (None, None),
+            LayerPass::HoverOnly => {
+                let styled = props.hover_fill.is_some() || props.hover_stroke.is_some();
+                match hovered.filter(|_| styled) {
+                    Some(i) => (Some(i), Some(i)),
+                    None => continue,
+                }
+            }
+        };
         let opacity = node.effective_opacity();
         if opacity <= 0.0 {
             continue;
@@ -495,12 +529,119 @@ fn paint_canvas_layers(
             props,
             resolved: &resolved,
             hovered,
+            only,
         };
-        paint_layer(ctx, resources, &paint, &target);
+        paint_layer(ctx, resources, &paint, target);
         if opacity < 1.0 {
             ctx.pop_layer();
         }
     }
+}
+
+/// Combined content revision of a canvas's world layers: which layers, in
+/// which order, at which content revision and opacity.
+fn world_content_rev(scene: &Scene, layers: &[NodeId]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    for id in layers {
+        id.hash(&mut h);
+        if let Some(n) = scene.nodes.get(id) {
+            n.content_rev.hash(&mut h);
+            n.effective_opacity().to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Paint the layers of canvas `canvas_id` clipped to its content box:
+/// world layers (through the canvas's raster cache when `canvas-cache` is
+/// `auto`), then screen layers above them, then the focused-mark ring.
+/// `transform` maps the canvas's layout space (DIPs) to device pixels.
+fn paint_canvas_layers(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    canvas_id: NodeId,
+    transform: Affine,
+    cull: Option<Rect>,
+    caches: &mut LayerCaches,
+) {
+    let dpi = f64::from(scene.scale());
+    let Some(canvas) = scene.nodes.get(&canvas_id) else {
+        return;
+    };
+    let content = canvas.content_rect();
+    let radius = canvas.effective_radius();
+    let canvas_transform = canvas.canvas_transform();
+    let use_cache = canvas.canvas_props.cache;
+    let live = canvas
+        .viewport_state()
+        .is_some_and(|v| v.gesture.is_moving());
+    let scale = canvas.live_viewport().scale;
+    // The part of the content box this pass can touch, in layout space.
+    let world_affine = canvas.world_affine();
+    let to_layout = (world_affine.determinant().abs() > 1e-12).then(|| world_affine.inverse());
+    let cull_dip = match (cull, to_layout) {
+        (Some(c), Some(inv)) => inv.transform_rect_bbox(c).intersect(content),
+        _ => content,
+    };
+    if cull_dip.width() <= 0.0 || cull_dip.height() <= 0.0 {
+        return;
+    }
+    let (world, screen): (Vec<NodeId>, Vec<NodeId>) =
+        canvas.children.iter().copied().partition(|id| {
+            scene
+                .nodes
+                .get(id)
+                .and_then(|n| n.layer_props.as_deref())
+                .is_none_or(|p| p.space == LayerSpace::World)
+        });
+    ctx.set_transform(transform);
+    ctx.push_clip_layer(&rounded_rect_path(content, radius));
+    let target = LayerTarget {
+        transform: &canvas_transform,
+        content,
+        canvas_to_device: transform,
+        cull_dip,
+        dpi,
+    };
+    let composite = if use_cache && !world.is_empty() {
+        let plan = CachePlan {
+            content_rev: world_content_rev(scene, &world),
+            scale,
+            dpi: scene.scale(),
+            live,
+            canvas_to_device: transform,
+            transform: canvas_transform,
+            content,
+        };
+        // The raster covers the whole visible content, not just this tile.
+        let mut raster =
+            |c: &mut RenderContext, r: &mut Resources, ct: &CanvasTransform, c2d: Affine| {
+                let full = LayerTarget {
+                    transform: ct,
+                    content,
+                    canvas_to_device: c2d,
+                    cull_dip: content,
+                    dpi,
+                };
+                paint_layer_list(c, r, scene, &world, &full, LayerPass::Plain);
+            };
+        caches.prepare(canvas_id, &plan, &mut raster)
+    } else {
+        caches.forget(canvas_id);
+        None
+    };
+    match composite {
+        Some(composite) => {
+            ctx.set_transform(composite.transform);
+            ctx.set_paint(composite.image);
+            ctx.fill_rect(&composite.rect);
+            paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::HoverOnly);
+        }
+        None => paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::Full),
+    }
+    paint_layer_list(ctx, resources, scene, &screen, &target, LayerPass::Full);
     // The focused mark's 2-DIP outline: outer colour outside, inner inside.
     let ring = scene
         .focused_mark()
@@ -513,12 +654,7 @@ fn paint_canvas_layers(
         .and_then(|(layer, id)| scene.mark_dip_bounds(layer, id));
     if let (Some(bounds), Some(canvas)) = (ring, scene.nodes.get(&canvas_id)) {
         let (outer, inner) = canvas.canvas_props.focus_ring;
-        let world_affine = canvas.world_affine();
-        let local = if world_affine.determinant().abs() > 1e-12 {
-            world_affine.inverse().transform_rect_bbox(bounds)
-        } else {
-            bounds
-        };
+        let local = to_layout.map_or(bounds, |inv| inv.transform_rect_bbox(bounds));
         ctx.set_transform(transform);
         ctx.set_stroke(Stroke::new(2.0));
         ctx.set_paint(outer);

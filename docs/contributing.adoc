@@ -334,6 +334,7 @@ Some counters measure host work beyond Win32 calls:
 |`scene-upload` |bytes of scene pixels uploaded to the swap chain or blitted by the GDI fallback
 |`buffer-prepare` |`prim-layer` buffers the buffer worker read and decoded; a buffer shared with identical bytes does not count
 |`geometry-prepare` |the `buffer-prepare` decodes that were slot 0 `RGEO` geometry
+|`layer-cache-hit`, `layer-cache-miss` |frames that composited a canvas's cached world layers, and frames that had to rasterize them again; each canvas counts at most once a frame
 |===
 
 Native tests that need an app use `window::turn_tests`. They build an

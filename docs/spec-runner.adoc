@@ -618,7 +618,9 @@ they returned, and `raster-queued`, `raster-dropped` and
 `raster-backlog` for image jobs and queue pressure, and `scene-raster`
 and `scene-upload` for the pixels the primitive scene rasterized and the
 bytes it uploaded. Use `buffer-prepare` and `geometry-prepare` for the
-`prim-layer` buffers and the geometry the buffer worker decoded. Use
+`prim-layer` buffers and the geometry the buffer worker decoded, and
+`layer-cache-hit` and `layer-cache-miss` for canvas frames that reused
+or redrew their cached world layers. Use
 `invalidate-rect` for partial invalidations, and the `list-*`,
 `choice-*`, `tree-*`, `uia-*` and `collection-scan` counters for list
 views, data grids, option lists, tab strips and tree views. The

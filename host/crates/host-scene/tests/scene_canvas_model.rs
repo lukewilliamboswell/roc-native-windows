@@ -5,10 +5,9 @@
 //! real `Scene` under the model's action name; after each step the emitted
 //! `mark-*` events must equal the model's, and `invBufferRevisionsMonotonic`,
 //! `invHoverPairing`, `invPickConsistency` and `invMarkFocusValid` must hold.
-//! The viewport actions drive `ViewportState` (module `viewport` below).
-//!
-//! The model's layer-cache actions describe later work and are not mirrored
-//! here.
+//! The viewport actions drive `ViewportState` (module `viewport` below),
+//! and the world-layer raster cache actions `paint` and `resize` drive a
+//! `SceneRenderer` (module `cache` below) against `invCacheValidity`.
 //!
 //! Concrete layout: a 400x100 DIP canvas shows world `0..4 x 0..1`, so model
 //! position `p` is DIP `(100 p + 50, 50)`. Marks 1 and 2 belong to layer 1
@@ -718,6 +717,213 @@ mod viewport {
                 prop_assert!(s.preview.scale >= 0.5 - 1e-9 && s.preview.scale <= 2.0 + 1e-9);
                 if clamp {
                     prop_assert!(same_viewport(s.preview, clamp_viewport(s.preview, &policy, &f)));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// World-layer raster cache (model section 4d): `paint` and `resize` drive a
+// `SceneRenderer`, with restyles and pan / zoom gestures changing the
+// content and the live viewport. After each paint `invCacheValidity` must
+// hold: a composited cache matches the current content, size, DPI and 2x
+// bucket, at exactly the current mapping unless a gesture is live, and is
+// never newer than the content. At rest the frame must also equal an
+// uncached paint of the same state.
+// ---------------------------------------------------------------------------
+
+mod cache {
+    use std::collections::HashMap;
+
+    use host_scene::{
+        CacheComposite, GestureSource, NodeId, NodeKind, Scene, SceneRenderer, ViewportGesture,
+        ViewportPhase,
+    };
+    use kurbo::{Point, Vec2};
+    use proptest::prelude::*;
+
+    const CANVAS: NodeId = NodeId(1);
+    const BARS: NodeId = NodeId(2);
+    const OVERLAY: NodeId = NodeId(3);
+
+    #[derive(Clone, Debug)]
+    enum Action {
+        Paint,
+        Resize(u8, u8),
+        Restyle(u8),
+        Pan(i8, i8),
+        Zoom(i8),
+        End,
+    }
+
+    fn action() -> impl Strategy<Value = Action> {
+        prop_oneof![
+            4 => Just(Action::Paint),
+            1 => (0u8..3, 0u8..3).prop_map(|(s, d)| Action::Resize(s, d)),
+            2 => (0u8..4).prop_map(Action::Restyle),
+            3 => (-6i8..=6, -6i8..=6).prop_map(|(x, y)| Action::Pan(x, y)),
+            2 => (-3i8..=3).prop_map(Action::Zoom),
+            2 => Just(Action::End),
+        ]
+    }
+
+    const SIZES: [f32; 3] = [100.0, 130.0, 160.0];
+    const DPIS: [f32; 3] = [1.0, 1.25, 2.0];
+    const FILLS: [&str; 4] = ["#FF000080", "#00FF00C0", "#0000FFFF", "#F0F0F040"];
+
+    fn scene(cache: bool, size: f32, dpi: f32, fill: &str) -> Scene {
+        let mut scene = Scene::new();
+        scene.create_node(CANVAS, NodeKind::Canvas);
+        let side = size.to_string();
+        for (k, v) in [
+            ("layout-w", side.as_str()),
+            ("layout-h", "80"),
+            ("fill", "#FFFFFFFF"),
+            ("canvas-world", "0,0,10,10"),
+            ("canvas-fit", "fill"),
+            ("canvas-interaction", "pan;zoom:0.25..16"),
+            ("canvas-cache", if cache { "auto" } else { "off" }),
+        ] {
+            scene.set_attr(CANVAS, k, v);
+        }
+        scene.create_node(BARS, NodeKind::Layer);
+        for (k, v) in [
+            ("layer-kind", "rects"),
+            ("layer-x", "1,4,7"),
+            ("layer-y", "1,3,2"),
+            ("layer-w", "2"),
+            ("layer-h", "6,4,7"),
+            ("layer-fill", fill),
+            ("layer-stroke", "#000000FF"),
+        ] {
+            scene.set_attr(BARS, k, v);
+        }
+        scene.create_node(OVERLAY, NodeKind::Layer);
+        for (k, v) in [
+            ("layer-kind", "rects"),
+            ("layer-space", "screen"),
+            ("layer-x", "5"),
+            ("layer-y", "0"),
+            ("layer-w", "1"),
+            ("layer-h", "80"),
+            ("layer-fill", "#00000080"),
+        ] {
+            scene.set_attr(OVERLAY, k, v);
+        }
+        scene.set_children(CANVAS, &[BARS, OVERLAY]);
+        scene.set_root(Some(CANVAS));
+        scene.layout(size, 80.0, dpi);
+        scene
+    }
+
+    fn gesture(scene: &mut Scene, phase: ViewportPhase, delta: Vec2, scale_factor: f64) {
+        scene.viewport_gesture(
+            CANVAS,
+            ViewportGesture::Continuous {
+                phase,
+                anchor: Point::new(40.0, 40.0),
+                delta,
+                scale_factor,
+                source: GestureSource::Touch,
+                momentum: false,
+            },
+        );
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        #[test]
+        fn layer_cache_matches_the_model(actions in proptest::collection::vec(action(), 1..30)) {
+            let (mut size, mut dpi, mut fill) = (SIZES[0], DPIS[0], FILLS[0]);
+            let mut s = scene(true, size, dpi, fill);
+            let mut r = SceneRenderer::new(1, 1);
+            // The model's `contentRev`, and the revision each content hash
+            // was first seen at.
+            let mut content_rev = 0u32;
+            let mut rev_of: HashMap<u64, u32> = HashMap::new();
+            let mut live = false;
+            let mut overlay_x = 0u32;
+            for action in &actions {
+                match *action {
+                    Action::Paint => {
+                        // Damage the canvas through its screen layer only.
+                        overlay_x = (overlay_x + 7) % 60;
+                        s.set_attr(OVERLAY, "layer-x", &overlay_x.to_string());
+                        let (w, h) = ((size * dpi).ceil() as u16, (80.0 * dpi).ceil() as u16);
+                        let before = r.layer_cache_stats();
+                        r.render_damage_bgra(&mut s, w, h);
+                        s.clear_damage();
+                        let after = r.layer_cache_stats();
+                        let d = r.layer_cache_decision(CANVAS).expect("canvas cached");
+                        prop_assert_eq!(after.hits + after.misses, before.hits + before.misses + 1);
+                        prop_assert_eq!(d.hit, after.hits == before.hits + 1);
+                        prop_assert_eq!(d.live, live);
+                        rev_of.entry(d.current.content_rev).or_insert(content_rev);
+                        // invCacheValidity
+                        if d.hit {
+                            let k = d.cached.expect("a hit had a cache");
+                            prop_assert_eq!(k.content_rev, d.current.content_rev);
+                            prop_assert_eq!((k.width_px, k.height_px), (d.current.width_px, d.current.height_px));
+                            prop_assert_eq!(k.dpi_bits, d.current.dpi_bits);
+                            prop_assert_eq!(k.scale_bucket, d.current.scale_bucket);
+                            if !live {
+                                prop_assert_eq!(d.composite, Some(CacheComposite::Exact));
+                            }
+                        }
+                        if let Some(k) = d.cached {
+                            let cached_rev = rev_of.get(&k.content_rev).copied();
+                            prop_assert!(cached_rev.is_some_and(|c| c <= content_rev));
+                        }
+                        // At rest the frame is exactly an uncached paint.
+                        if !live {
+                            let (_, _, bgra) = r.bgra_frame().expect("retained");
+                            let mut plain = scene(false, size, dpi, fill);
+                            plain.set_attr(OVERLAY, "layer-x", &overlay_x.to_string());
+                            let v = s.node(CANVAS).expect("canvas").live_viewport();
+                            plain.set_attr(CANVAS, "canvas-viewport", &format!("{},{},{}", v.tx, v.ty, v.scale));
+                            prop_assert!(bgra == plain.render_bgra_premul(w, h).pixels.as_slice());
+                        }
+                    }
+                    Action::Resize(si, di) => {
+                        size = SIZES[usize::from(si)];
+                        dpi = DPIS[usize::from(di)];
+                        s.set_attr(CANVAS, "layout-w", &size.to_string());
+                        s.layout(size, 80.0, dpi);
+                    }
+                    Action::Restyle(f) => {
+                        let next = FILLS[usize::from(f)];
+                        if next != fill {
+                            fill = next;
+                            content_rev += 1;
+                            s.set_attr(BARS, "layer-fill", fill);
+                        }
+                    }
+                    Action::Pan(x, y) => {
+                        let phase = if live { ViewportPhase::Update } else { ViewportPhase::Begin };
+                        gesture(&mut s, phase, Vec2::new(f64::from(x) * 1.5, f64::from(y)), 1.0);
+                        if !live {
+                            gesture(&mut s, ViewportPhase::Update, Vec2::new(f64::from(x), 0.0), 1.0);
+                        }
+                        live = true;
+                    }
+                    Action::Zoom(z) => {
+                        if !live {
+                            gesture(&mut s, ViewportPhase::Begin, Vec2::ZERO, 1.0);
+                        }
+                        gesture(&mut s, ViewportPhase::Update, Vec2::ZERO, 2f64.powf(f64::from(z) / 3.0));
+                        live = true;
+                    }
+                    Action::End => {
+                        if live {
+                            gesture(&mut s, ViewportPhase::End, Vec2::ZERO, 1.0);
+                            // A wire sync without a commit, twice, reconciles.
+                            s.sync_completed();
+                            s.sync_completed();
+                        }
+                        live = false;
+                    }
                 }
             }
         }

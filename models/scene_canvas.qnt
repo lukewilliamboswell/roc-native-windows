@@ -12,9 +12,11 @@
  * world-layer raster cache, and keyboard / UIA mark focus.
  *
  * The buffer, visibility, hover, pick and mark-focus actions describe
- * `Scene`, and the viewport actions `ViewportState` (`viewport.rs`), as
- * built; the property test mirrors them. The cache actions specify the
- * world-layer raster cache ahead of its implementation.
+ * `Scene`, the viewport actions `ViewportState` (`viewport.rs`) and the
+ * cache actions `SceneRenderer`'s world-layer cache (`layer_cache.rs`), as
+ * built; the property test mirrors them. The renderer is stricter than
+ * `cacheUsable` at rest: it reuses pixels only for the exact mapping it
+ * rasterized, so the model's at-rest hits are an upper bound.
  *
  * Abstractions:
  * - Only the horizontal pan `tx` is modelled; `ty` is symmetric.
@@ -138,11 +140,11 @@ module scene_canvas {
     | MarkClick(int)
     | MarkFocus(int)
 
-  /// `LayerCache` key: `(content_rev, scale, width_px x height_px, dpi_bits)`;
+  /// `LayerCacheKey`: `(content_rev, scale_bucket, width_px x height_px, dpi_bits)`;
   /// `level` is the exact raster scale, its `scaleBucket` the 2x bucket.
   type CacheKey = { contentRev: int, level: int, size: int, dpi: int }
 
-  /// `Canvas::layer_cache`.
+  /// The renderer's cached entry for one canvas (`LayerCaches`).
   type CacheState =
     | NoCache
     | Cached(CacheKey)
@@ -251,7 +253,7 @@ module scene_canvas {
   /// Canvas size class and DPI class (`Scene::layout`).
   var surface: { size: int, dpi: int }
 
-  /// The cached world-layer `Pixmap` key (`Canvas::layer_cache`).
+  /// The cached world-layer `Pixmap` key (`LayerCacheKey`).
   var cache: CacheState
 
   /// `Op::LayerCacheHit` / `Op::LayerCacheMiss` counters.
