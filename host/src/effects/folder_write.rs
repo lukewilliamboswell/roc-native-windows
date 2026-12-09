@@ -35,6 +35,9 @@ pub(super) enum WriteError {
     TooLarge = 5,
     Unreadable = 6,
     Unavailable = 7,
+    /// The host could not run the write: its work queue was full or the
+    /// write ended without an answer.
+    Refused = 8,
 }
 
 pub(super) fn error(tag: u16, code: WriteError) -> Vec<u8> {
@@ -1097,7 +1100,7 @@ mod tests {
     #[test]
     fn effects_dispatch_round_trips_all_six_folder_write_kinds() {
         use crate::Event;
-        use crate::effects::{Effects, roc_windows_register_files};
+        use crate::effects::{Effects, register_files_for_tests};
         use crate::wire::Declarations;
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
@@ -1114,6 +1117,19 @@ mod tests {
             panic!("timed out waiting for effect answer");
         }
 
+        /// What arrived instead of the expected event: its kind, handler
+        /// and raw service answer (tag at bytes 2..4, error code last).
+        fn describe(event: &Event) -> String {
+            match event {
+                Event::Turn {
+                    handler, payload, ..
+                } => format!("Turn for handler {handler}: {payload:?}"),
+                Event::Files {
+                    handler, record, ..
+                } => format!("Files for handler {handler}: {record:?}"),
+            }
+        }
+
         fn parse_answer(bytes: &[u8]) -> (u16, u32, &[u8]) {
             assert_eq!(bytes[0], 32);
             assert_eq!(bytes[1], 1);
@@ -1124,7 +1140,7 @@ mod tests {
             (tag, handle_count, &bytes[12..])
         }
 
-        roc_windows_register_files();
+        register_files_for_tests();
         let scratch = Scratch::new("dispatch");
         let (_, root_tokens) = files::folder_selection(Some(scratch.0.clone()));
         let root_token = root_tokens[0];
@@ -1139,14 +1155,18 @@ mod tests {
         effects
             .start(1, 53, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
+        let event = next_event(&mut effects, &rx);
         let Event::Files {
             handler,
             record,
             handles,
             ..
-        } = next_event(&mut effects, &rx)
+        } = event
         else {
-            panic!("expected Files event for create_dir");
+            panic!(
+                "expected Files event for create_dir, got {}",
+                describe(&event)
+            );
         };
         assert_eq!(handler, 1);
         let (tag, count, body) = parse_answer(&record);
@@ -1169,11 +1189,15 @@ mod tests {
         effects
             .start(2, 54, 0, &[subdir_token], &mut Reader::new(&req))
             .unwrap();
+        let event = next_event(&mut effects, &rx);
         let Event::Files {
             record, handles, ..
-        } = next_event(&mut effects, &rx)
+        } = event
         else {
-            panic!("expected Files event for write_bytes");
+            panic!(
+                "expected Files event for write_bytes, got {}",
+                describe(&event)
+            );
         };
         let (tag, count, body) = parse_answer(&record);
         assert_eq!((tag, count, handles.len()), (65, 1, 1));
@@ -1194,11 +1218,15 @@ mod tests {
         effects
             .start(3, 55, 0, &[root_token, file_token], &mut Reader::new(&req))
             .unwrap();
+        let event = next_event(&mut effects, &rx);
         let Event::Files {
             record, handles, ..
-        } = next_event(&mut effects, &rx)
+        } = event
         else {
-            panic!("expected Files event for write_file");
+            panic!(
+                "expected Files event for write_file, got {}",
+                describe(&event)
+            );
         };
         let (tag, count, body) = parse_answer(&record);
         assert_eq!((tag, count, handles.len()), (67, 1, 1));
@@ -1224,11 +1252,15 @@ mod tests {
         effects
             .start(4, 56, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
+        let event = next_event(&mut effects, &rx);
         let Event::Files {
             record, handles, ..
-        } = next_event(&mut effects, &rx)
+        } = event
         else {
-            panic!("expected Files event for copy_file");
+            panic!(
+                "expected Files event for copy_file, got {}",
+                describe(&event)
+            );
         };
         let (tag, count, _) = parse_answer(&record);
         assert_eq!((tag, count, handles.len()), (69, 1, 1));
@@ -1244,11 +1276,15 @@ mod tests {
         effects
             .start(5, 57, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
+        let event = next_event(&mut effects, &rx);
         let Event::Files {
             record, handles, ..
-        } = next_event(&mut effects, &rx)
+        } = event
         else {
-            panic!("expected Files event for rename_file");
+            panic!(
+                "expected Files event for rename_file, got {}",
+                describe(&event)
+            );
         };
         let (tag, count, _) = parse_answer(&record);
         assert_eq!((tag, count, handles.len()), (71, 1, 1));
@@ -1262,16 +1298,24 @@ mod tests {
         effects
             .start(6, 58, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
-        let Event::Turn { payload, .. } = next_event(&mut effects, &rx) else {
-            panic!("expected Turn event for delete_file");
+        let event = next_event(&mut effects, &rx);
+        let Event::Turn { payload, .. } = event else {
+            panic!(
+                "expected Turn event for delete_file, got {}",
+                describe(&event)
+            );
         };
         assert_eq!(parse_answer(&payload), (73, 0, &[][..]));
 
         effects
             .start(7, 58, 0, &[root_token], &mut Reader::new(&req))
             .unwrap();
-        let Event::Turn { payload, .. } = next_event(&mut effects, &rx) else {
-            panic!("expected Turn event for missing delete_file");
+        let event = next_event(&mut effects, &rx);
+        let Event::Turn { payload, .. } = event else {
+            panic!(
+                "expected Turn event for missing delete_file, got {}",
+                describe(&event)
+            );
         };
         assert_eq!(parse_answer(&payload), (74, 0, &[1u8][..]));
 
@@ -1303,12 +1347,9 @@ mod tests {
         delete_req.extend_from_slice(&0u64.to_le_bytes());
         crate::wire::put_str(&mut delete_req, "keep.txt");
 
-        // Saturate remaining handle slots only across synchronous Request::read calls.
-        let (create_res, write_res, delete_res) = {
-            let mut reservations = Vec::new();
-            while let Some(slot) = files::reserve_handle() {
-                reservations.push(slot);
-            }
+        // Reach the ceiling on this thread only: filling the shared table
+        // would refuse handles to every test running alongside this one.
+        let (create_res, write_res, delete_res) = files::at_handle_ceiling(|| {
             let create_res = Request::read(53, &[root_token], &mut Reader::new(&create_req))
                 .unwrap()
                 .err();
@@ -1319,7 +1360,7 @@ mod tests {
                 .unwrap()
                 .is_ok();
             (create_res, write_res, delete_res)
-        };
+        });
 
         assert_eq!(create_res, Some(WriteError::Unavailable));
         assert_eq!(write_res, Some(WriteError::Unavailable));

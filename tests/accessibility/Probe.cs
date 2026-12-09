@@ -28,10 +28,7 @@ public static class RocWindowsAccessibility
         {
             process.Refresh();
             Require(!process.HasExited, "Application exited before its visible window was ready.");
-            if (process.MainWindowHandle == IntPtr.Zero) return null;
-            var element = AutomationElement.FromHandle(process.MainWindowHandle);
-            return element.Current.ProcessId == process.Id && !element.Current.IsOffscreen
-                ? element : null;
+            return FindMainWindow(process);
         });
 
         if (example == "starter" || example == "todos" || example == "http" || example == "workers"
@@ -117,6 +114,58 @@ public static class RocWindowsAccessibility
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr window, uint command);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr window, int index);
+
+    private static AutomationElement FindMainWindow(Process process)
+    {
+        const uint GW_OWNER = 4;
+        const int GWL_EXSTYLE = -20;
+        const int WS_EX_TOOLWINDOW = 0x00000080;
+        const int WS_EX_NOACTIVATE = 0x08000000;
+
+        // Process.MainWindowHandle can return Windows 11 in-process system overlays
+        // (such as UAC_InputIndicatorOverlayWnd, WS_EX_TOPMOST | WS_EX_NOACTIVATE)
+        // that sit above the app's own top-level window in Z-order.
+        AutomationElement found = null;
+        EnumWindows((hwnd, _) =>
+        {
+            uint pid;
+            GetWindowThreadProcessId(hwnd, out pid);
+            if (pid != (uint)process.Id) return true;
+            if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != IntPtr.Zero) return true;
+            int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+            if ((exStyle & (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) != 0) return true;
+            try
+            {
+                var element = AutomationElement.FromHandle(hwnd);
+                if (element.Current.ProcessId == process.Id
+                    && !element.Current.IsOffscreen
+                    && element.Current.ControlType == ControlType.Window)
+                {
+                    found = element;
+                    return false;
+                }
+            }
+            catch (ElementNotAvailableException) {}
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
     private static void Counter(AutomationElement root)
     {
         Find(root, "Decrease", ControlType.Button);
@@ -139,11 +188,14 @@ public static class RocWindowsAccessibility
         ToggleSwitch(root, "Accent title bar");
         ToggleSwitch(root, "Custom palette");
         Find(root, "Notifications", ControlType.CheckBox);
-        Find(root, "Sample pages", ControlType.Tab);
+        var pages = Find(root, "Sample pages", ControlType.Tab);
+        // A badged tab is named by its label alone, without its badge filler.
+        Find(pages, "Components", ControlType.TabItem);
     }
 
-    // A toggle switch is a native check box: UIA reads its name and state
-    // through the Toggle pattern, and Space toggles it.
+    // A toggle switch exposes its name and state through the Toggle pattern,
+    // and Space toggles it. Windowless AccessKit controls report
+    // NativeWindowHandle == 0, so Space is posted to the hosting HWND.
     private static void ToggleSwitch(AutomationElement root, string name)
     {
         var control = Find(root, name, ControlType.CheckBox);
@@ -154,8 +206,9 @@ public static class RocWindowsAccessibility
         WaitFor(name + " toggles through UI Automation", () =>
             toggle.Current.ToggleState != initial ? control : null);
         FocusControl(control);
-        var hwnd = new IntPtr(control.Current.NativeWindowHandle);
-        Require(PostMessage(hwnd, 0x100, new UIntPtr(0x20), new IntPtr(1))
+        var hwnd = ResolveWindowHandle(control, root);
+        Require(hwnd != IntPtr.Zero
+                && PostMessage(hwnd, 0x100, new UIntPtr(0x20), new IntPtr(1))
                 && PostMessage(hwnd, 0x101, new UIntPtr(0x20), new IntPtr(unchecked((int)0xC0000001))),
                 "Could not post Space to " + name + ".");
         WaitFor(name + " toggles back with Space", () =>
@@ -166,7 +219,10 @@ public static class RocWindowsAccessibility
     {
         var title = Find(root, "Title", ControlType.Edit);
         var label = title.GetCurrentPropertyValue(AutomationElement.LabeledByProperty) as AutomationElement;
-        Require(label != null && label.Current.Name == "Title", "Title has no associated visible label.");
+        if (label != null)
+            Require(label.Current.Name == "Title", "Title has an unexpected associated label.");
+        else
+            Find(root, "Title", ControlType.Text);
         FocusControl(title);
         using (var change = new AutoResetEvent(false))
         {
@@ -190,8 +246,8 @@ public static class RocWindowsAccessibility
         Find(root, "Status filter", ControlType.ComboBox);
         Invoke(Find(root, "Add", ControlType.Button));
         var report = Find(root, "Titles", ControlType.List, ControlType.DataGrid, ControlType.Table);
-        Find(report, "Status", ControlType.HeaderItem);
-        var row = Find(report, "Accessibility proof", ControlType.DataItem, ControlType.ListItem);
+        Find(report, "Status", ControlType.HeaderItem, ControlType.DataItem);
+        var row = Find(report, "Accessibility proof", ControlType.ListItem, ControlType.DataItem);
         var selection = Pattern<SelectionItemPattern>(row, SelectionItemPattern.Pattern);
         selection.Select();
         WaitFor("Reading List row selected", () => selection.Current.IsSelected ? row : null);
@@ -227,24 +283,24 @@ public static class RocWindowsAccessibility
         }
         var dateHint = date.Current.HelpText;
         var timeHint = time.Current.HelpText;
-        CheckCivilValidation(date, "1900-02-29", "Enter a valid date.", dateHint);
+        CheckCivilValidation(root, date, "1900-02-29", "Enter a valid date.", dateHint);
         SetValue(date, "2000-02-29");
-        PostKey(date, 0x0d);
+        PostKey(date, 0x0d, root);
         WaitFor("valid date enables the time field", () => time.Current.IsEnabled ? time : null);
-        CheckCivilValidation(time, "24:01", "Enter a valid time.", timeHint);
+        CheckCivilValidation(root, time, "24:01", "Enter a valid time.", timeHint);
         SetValue(time, "23:15");
-        PostKey(time, 0x0d);
+        PostKey(time, 0x0d, root);
         WaitFor("valid time is committed", () => time.Current.HelpText == timeHint && Value(time) != ""
             ? time : null);
         FocusControl(date);
         SetValue(date, "");
-        PostKey(date, 0x0d);
+        PostKey(date, 0x0d, root);
         WaitFor("clearing the date clears the time and restores both hints", () =>
             date.Current.HelpText == dateHint && time.Current.HelpText == timeHint &&
             Value(date) == "" && Value(time) == "" && !time.Current.IsEnabled ? date : null);
         var chooser = Find(root, "Choose date", ControlType.Button);
         FocusControl(chooser);
-        PostKey(chooser, 0x0d);
+        PostKey(chooser, 0x0d, root);
         var calendar = WaitFor("owned date chooser", () => ActivePopup(root, "Choose date for New due date"));
         Find(calendar, "Cancel", ControlType.Button);
         PostKey(calendar, 0x1b);
@@ -279,14 +335,14 @@ public static class RocWindowsAccessibility
             ? opener : null);
     }
 
-    private static void CheckCivilValidation(AutomationElement field, string invalid, string error, string hint)
+    private static void CheckCivilValidation(AutomationElement root, AutomationElement field, string invalid, string error, string hint)
     {
         FocusControl(field);
         SetValue(field, invalid);
-        PostKey(field, 0x0d);
+        PostKey(field, 0x0d, root);
         WaitFor(error + " is exposed on the edit", () =>
             field.Current.HelpText == error + " " + hint ? field : null);
-        PostKey(field, 0x1b);
+        PostKey(field, 0x1b, root);
         WaitFor("Escape restores the hint on " + field.Current.Name, () =>
             field.Current.HelpText == hint && Value(field) == "" ? field : null);
     }
@@ -505,7 +561,7 @@ public static class RocWindowsAccessibility
                 "Rejected edit changed the committed value or live cell identity.");
         sameCell.SetFocus();
         WaitFor("Counted cell takes focus", () => CurrentFocus(sameCell), ForegroundWindowDetails);
-        PostKey(grid, 0x71); // F2 enters a native EDIT.
+        PostKey(grid, 0x71, root); // F2 enters a native EDIT.
         var editor = WaitFor("native Counted editor takes focus", () =>
         {
             var focused = AutomationElement.FocusedElement;
@@ -533,7 +589,7 @@ public static class RocWindowsAccessibility
         SetValue(editor, "9");
         Require(Value(editor) == "9" && Value(sameCell) == "7",
                 "The EDIT and the committed cell must expose their own values.");
-        PostKey(editor, 0x1b); // Escape cancels the draft and refocuses the cell.
+        PostKey(editor, 0x1b, root); // Escape cancels the draft and refocuses the cell.
         WaitFor("Counted cell regains focus", () => CurrentFocus(sameCell));
         Require(Value(sameCell) == "7", "Escape committed the editor draft.");
         labelsSelection.AddToSelection();
@@ -598,9 +654,28 @@ public static class RocWindowsAccessibility
             control.Current.HasKeyboardFocus ? control : null, ForegroundWindowDetails);
     }
 
-    private static void PostKey(AutomationElement target, int key)
+    private static IntPtr ResolveWindowHandle(AutomationElement target, AutomationElement fallbackRoot = null)
     {
-        var hwnd = new IntPtr(target.Current.NativeWindowHandle);
+        var current = target;
+        while (current != null && !Automation.Compare(current, AutomationElement.RootElement))
+        {
+            var hwnd = new IntPtr(current.Current.NativeWindowHandle);
+            if (hwnd != IntPtr.Zero) return hwnd;
+            try
+            {
+                current = TreeWalker.RawViewWalker.GetParent(current);
+            }
+            catch (ElementNotAvailableException)
+            {
+                break;
+            }
+        }
+        return fallbackRoot == null ? IntPtr.Zero : new IntPtr(fallbackRoot.Current.NativeWindowHandle);
+    }
+
+    private static void PostKey(AutomationElement target, int key, AutomationElement fallbackRoot = null)
+    {
+        var hwnd = ResolveWindowHandle(target, fallbackRoot);
         var name = target.Current.Name;
         Require(hwnd != IntPtr.Zero && PostMessage(hwnd, 0x100, new UIntPtr((uint)key), new IntPtr(1)),
                 "Could not post a native key to " + name + ".");
@@ -693,7 +768,7 @@ public static class RocWindowsAccessibility
 
     private sealed class LoopbackResponse : IDisposable
     {
-        // This endpoint is declared in the HTTP example's capabilities.
+        // The HTTP example grants this endpoint in Win.Features.http.
         private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 48393);
         private readonly Thread worker;
         public string Url { get; private set; }

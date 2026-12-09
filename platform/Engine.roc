@@ -8,7 +8,7 @@ import ServiceWire
 import WorkerRuntime
 import engine.Engine as SharedEngine
 
-## The Windows platform Engine API forwards to the roc-signals 0.8.0 engine package.
+## The Windows platform Engine API forwards to the roc-signals 0.9.0 engine package.
 
 Engine := [].{
 
@@ -554,17 +554,24 @@ Engine := [].{
 	)
 
 	## Request current boot facts and declared storage/media values after
-	## construction. The normal in-flight bound applies; admission beyond it
-	## answers `Err(Refused)`.
-	environment : {} -> Ask(Boot, [Refused])
+	## construction. The normal in-flight bound applies; admission beyond it,
+	## or a host that cannot run the sampler, answers `Err(Refused)`. A sampler
+	## past its deadline answers `Err(TimedOut)`, and `Err(Unavailable(fact))`
+	## names the fact Windows could not supply: `Clock`, `Seed`, or `TimeZone`
+	## (no offsets cover the sample instant).
+	environment : {} -> Ask(Boot, EnvironmentError)
 	environment = Environment.snapshot
 
 	## Sample the wall clock once after the delay; `timer(0)` is a legal sample.
-	timer : U32 -> Ask(I64, [Refused])
+	## `Unavailable` means Windows reported a wall clock outside signed Unix
+	## milliseconds.
+	timer : U32 -> Ask(I64, [Refused, Unavailable])
 	timer = HostEffects.timer
 
 	## Sample the wall clock on each interval tick until its site is disposed.
-	interval : U32 -> Ask(I64, [Refused])
+	## A tick whose wall clock cannot be read delivers `Unavailable`, and the
+	## interval keeps running.
+	interval : U32 -> Ask(I64, [Refused, Unavailable])
 	interval = HostEffects.interval
 
 	## Queue a follow-up in this turn, answered with an empty value.
@@ -840,9 +847,9 @@ Engine := [].{
 	## - `Unreadable`: the user's file changed or went away since it was given;
 	## - `TooLarge`: it is more than the operation accepts: a page read past
 	##   its `max_bytes` or the page's `maxFileBytes` mount option, a digest of
-	##   a range past `maxFileBytes`, a URL for a 17th range of one file, or,
-	##   in a task's job, an `append!` that would take what the job has
-	##   appended past the `maxOutputBytes` mount option;
+	##   a range past `maxFileBytes`, or a URL for a 17th range of one file
+	##   (a builder's bound is `Files.BuildError`'s `TooLarge`, which says
+	##   how far it would go);
 	## - `InvalidUtf8`: text was asked for and the bytes are not UTF-8;
 	## - `Unavailable`: the browser cannot perform the operation (a digest
 	##   without WebCrypto, which a page served over plain HTTP from another
@@ -862,9 +869,15 @@ Engine := [].{
 	## and `ExpectFailed`, the fault classes of an instance; `ResourceLimit`
 	## also when the page has no room for the files of an answer), the
 	## browser has no workers or a job running on the page's thread reached a
-	## worker-only effect (`Unavailable`), or the worker itself failed
-	## (`Executor`). The diagnostic goes to the page's console, never into the
-	## result.
+	## worker-only effect (`Unavailable`), the worker itself failed
+	## (`Executor`), a handle the request carried was not the page's to send
+	## (`HandleUnavailable`: it was sent already, closed, or carried twice; a
+	## handle of a kind that moves goes with the request that carries it), or
+	## the request gave a handle of a kind that moves to a preparation, whose
+	## state outlives it (`ExclusiveInPreparation`). `Interrupted` is a job
+	## the host stopped for memory after it had called a waiting effect: it
+	## may have acted on the outside world, so it is not run again. The
+	## diagnostic goes to the page's console, never into the result.
 	WorkFault : WorkerRuntime.WorkFault
 
 	## Why an HTTP request did not produce a successful response, as `http_body`
@@ -876,7 +889,8 @@ Engine := [].{
 
 	## A file a task's job is writing: make one with `Files.build!`, append
 	## to it with `append!` and `append_file!`, and `finish!` it into a
-	## [File]. It lives only in the job that opened it.
+	## [File]. It lives only in the job that opened it, and holds at most
+	## 64 MiB; `Files.BuildError` lists what its operations answer.
 	Builder : FileInternal.Builder
 
 	## What an effect site does with a result: what it writes, given the value
@@ -1085,6 +1099,9 @@ Engine := [].{
 	## request.
 	Boot : HostBoot.Facts
 
+	## Why `environment` produced no snapshot.
+	EnvironmentError : Environment.Error
+
 	## The user's UTC offsets over an inclusive millisecond span, as boot
 	## measured them (`boot.zone`).
 	Zone : HostBoot.Zone
@@ -1116,6 +1133,11 @@ Engine := [].{
 	## The boot value of a declared storage key, or `Missing` if it has none.
 	boot_storage : Boot, Str -> Try(Str, [Missing])
 	boot_storage = HostBoot.boot_storage
+
+	## The boot value of a declared environment variable, or `Missing` if it was
+	## unset (or undeclared). Distinguishes an empty string `Ok("")` from `Err(Missing)`.
+	boot_env : Boot, Str -> Try(Str, [Missing])
+	boot_env = HostBoot.boot_env
 
 	## A declared media query's first-paint value, or Undeclared for a query
 	## absent from ProgramProps.media. Test that error in the app's pure logic.
@@ -1340,6 +1362,7 @@ Engine := [].{
 	## the boot data and runs one turn per UI event or effect result.
 	## `with_workers` adds the worker tasks its requests may name:
 	## `Engine.program(view).with_workers([count.registration()])`.
+	## `with_worker_budget` overrides the pool-wide worker memory budget.
 	Program(st) : ProgramCore.Program(st)
 
 	## Check the default first page while the app compiles. Bind this call as
@@ -1390,17 +1413,19 @@ Engine := [].{
 	program : (() -> Elem(Root)) -> Program({})
 	program = ProgramCore.program
 
-	## Declare values the app reads at boot. Every field has a default, so
-	## callers name only what differs. Worker tasks use `with_workers` on the
-	## resulting program. `zone_days` asks for that many days of zone offsets on
-	## each side of mount (default 366, at most 7305); zero asks only for the
-	## offset at mount.
+	## Declare values the app reads at boot (`storage_keys`, `session_keys`,
+	## `env_vars`, `media`, `zone_days`, `max_inflight`). Every field has a
+	## default, so callers name only what differs. Worker tasks use `with_workers`
+	## on the resulting program. `zone_days` asks for that many days of zone
+	## offsets on each side of mount (default 366, at most 7305); zero asks only
+	## for the offset at mount.
 	ProgramProps : HostBoot.ProgramProps
 
 	## The [Program] for an app that reads boot data: the host reads
-	## `storage_keys` from local storage before mount, and `view` receives them in
-	## the [Boot] with the URL and connectivity. `max_inflight` bounds the awaited
-	## requests in flight at once.
+	## `storage_keys` from local storage, `session_keys` from session storage and
+	## `env_vars` from the process environment before mount, and `view` receives
+	## them in the [Boot] with the URL and connectivity. `max_inflight` bounds the
+	## awaited requests in flight at once.
 	program_boot : ProgramProps, (Boot -> Elem(Root)) -> Program({})
 	program_boot = ProgramCore.program_boot
 

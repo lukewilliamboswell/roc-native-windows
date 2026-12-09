@@ -4,31 +4,44 @@ Stock := [].{
 	Item : { name : Str, expected : U64, counted : U64, feedback : Win.Ui.Feedback }
 	Count : { expected : U64, counted : U64 }
 	Summary : { matched : U64, short : U64, surplus : U64 }
+	CountError : [OutOfRange]
+	PasteError : [WrongColumn, RowOutOfRange, MissingCell, BadCount(CountError)]
+
+	format_count_error : CountError -> Str
+	format_count_error = |OutOfRange| "Enter a whole number from 0 to 1,000,000."
+
+	format_paste_error : PasteError -> Str
+	format_paste_error = |err| match err {
+		WrongColumn => "Only the Counted column can be pasted."
+		RowOutOfRange => "The pasted rows no longer fit the mounted page."
+		MissingCell => "Each line needs one count."
+		BadCount(count_err) => Stock.format_count_error(count_err)
+	}
 
 	new : Str, U64 -> Item
 	new = |name, expected| { name, expected, counted: expected, feedback: Clear }
 
-	parse_count : Str -> Try(U64, Str)
+	parse_count : Str -> Try(U64, CountError)
 	parse_count = |draft| match U64.from_str(draft.trim()) {
 		Ok(counted) if counted <= 1_000_000 => Ok(counted)
-		_ => Err("Enter a whole number from 0 to 1,000,000.")
+		_ => Err(OutOfRange)
 	}
 
 	recount : Item, Win.Ui.CellEdit -> Item
 	recount = |item, { draft }| match parse_count(draft) {
 		Ok(counted) => { ..item, counted, feedback: Clear }
-		Err(message) => { ..item, feedback: Invalid(message) }
+		Err(err) => { ..item, feedback: Invalid(Stock.format_count_error(err)) }
 	}
 
-	paste : List({ key : U64, row : Item }), Win.Ui.GridPaste -> Try(List({ key : U64, row : Item }), Str)
+	paste : List({ key : U64, row : Item }), Win.Ui.GridPaste -> Try(List({ key : U64, row : Item }), PasteError)
 	paste = |visible, batch| {
-		if (batch.columns != ["counted"]) return Err("Only the Counted column can be pasted.")
+		if (batch.columns != ["counted"]) return Err(WrongColumn)
 		var $changes = []
 		var $index = batch.first_row - 1
 		for line in batch.rows {
-			held = visible.get($index) ? |_| "The pasted rows no longer fit the mounted page."
-			draft = line.get(0) ? |_| "Each line needs one count."
-			counted = parse_count(draft)?
+			held = visible.get($index) ? |_| RowOutOfRange
+			draft = line.get(0) ? |_| MissingCell
+			counted = parse_count(draft) ? |err| BadCount(err)
 			$changes = $changes.append({ key: held.key, row: { ..held.row, counted, feedback: Clear } })
 			$index = $index + 1
 		}
@@ -37,6 +50,24 @@ Stock := [].{
 
 	count : Item -> Count
 	count = |item| { expected: item.expected, counted: item.counted }
+
+	variance_tone : Item -> Win.Ui.SemanticTone
+	variance_tone = |item|
+		if item.counted == item.expected {
+			Positive
+		} else if item.counted < item.expected {
+			Warning
+		} else {
+			Critical
+		}
+
+	variance_presentation : Item -> Win.Ui.CellPresentation
+	variance_presentation = |item|
+		if item.counted == item.expected {
+			Plain
+		} else {
+			Pill
+		}
 
 	reconcile : List(Count) -> Summary
 	reconcile = |snapshot|
@@ -60,3 +91,8 @@ expect match Stock.recount(Stock.new("Paper", 4), { draft: "1000001" }).feedback
 	_ => Bool.False
 }
 expect Stock.reconcile([{ expected: 4, counted: 7 }, { expected: 8, counted: 2 }, { expected: 3, counted: 3 }]) == { matched: 1, short: 6, surplus: 3 }
+expect Stock.variance_tone(Stock.new("Paper", 4)) == Positive
+expect Stock.variance_tone({ ..Stock.new("Paper", 4), counted: 2 }) == Warning
+expect Stock.variance_tone({ ..Stock.new("Paper", 4), counted: 7 }) == Critical
+expect Stock.variance_presentation(Stock.new("Paper", 4)) == Plain
+expect Stock.variance_presentation({ ..Stock.new("Paper", 4), counted: 7 }) == Pill

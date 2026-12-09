@@ -1,0 +1,19 @@
+[package]
+name = "host-handles"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Typed host-owned handle slots for the Windows host: a pure core with no Win32"
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+# `loom` checks the lock-free protocols. It runs only with `--cfg loom`
+# (docs/contributing.adoc, "Host crates"). The heap takes its atomics
+# through `src/sync.rs`, so under that flag the library itself uses loom;
+# no build without the flag links it.
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,8 +1,11 @@
-use super::{Result, folders::Folder, pickers, put_string};
+use super::{Result, folders::Folder, handles, pickers, put_string};
 use crate::rooted::identity;
 use crate::wire::{Reader, service_answer};
-use std::collections::HashMap;
-use std::ffi::{OsString, c_void};
+
+use host_handles::slot::{Destroy, KindSpec, Owner, Sharing};
+use host_handles::table::{KindOps, KindTable, Refused};
+use host_handles::token::{Kind, Token};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStringExt;
@@ -10,7 +13,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE,
@@ -19,7 +22,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 pub(super) const MAX_FILE_BYTES: u64 = 256 << 20;
-pub(super) const MAX_HANDLES: usize = 512;
+/// Files open at once, process-wide: live plus retired, so a burst of
+/// drops the reaper has yet to finish still counts.
+pub(super) const MAX_HANDLES: usize = 4096;
+/// Files one job attempt or request may hold at once.
+pub(super) const MAX_JOB_FILES: u32 = 256;
+/// The file kind, matching `FileInternal.handle_kind`.
+pub(crate) const KIND: Kind = Kind(1);
 
 #[derive(Clone)]
 pub(super) struct Entry {
@@ -172,10 +181,11 @@ impl Entry {
     }
 
     pub(super) fn temporary(name: &str, mime: &str, bytes: &[u8]) -> io::Result<Self> {
+        static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(1);
         let path = std::env::temp_dir().join(format!(
             "roc-windows-{}-{}.tmp",
             std::process::id(),
-            next_token()
+            NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
         ));
         let mut file = OpenOptions::new()
             .read(true)
@@ -208,14 +218,38 @@ impl Entry {
     }
 
     pub(super) fn read_range(&self, start: u64, len: u64) -> io::Result<Vec<u8>> {
+        self.check_range(start, len)?;
+        let mut data = vec![0; len as usize];
+        self.read_range_into(start, &mut data)?;
+        Ok(data)
+    }
+
+    /// Whether `start..start + len` lies in the file and under the read
+    /// limit, so a caller can check before allocating `len` bytes.
+    pub(super) fn check_range(&self, start: u64, len: u64) -> io::Result<()> {
         if len > MAX_FILE_BYTES || !start.checked_add(len).is_some_and(|end| end <= self.size) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "file range is outside the supported bounds",
             ));
         }
+        Ok(())
+    }
+
+    /// Fill `out` from `start`. A Roc worker reads straight into the list
+    /// it hands back, so a read costs one buffer of its size rather than a
+    /// growing `Vec` plus a copy of it.
+    pub(super) fn read_range_into(&self, start: u64, out: &mut [u8]) -> io::Result<()> {
+        self.check_range(start, out.len() as u64)?;
         let mut file = self.lock_file()?;
-        read_range(&mut file, start, len)
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(out).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(error.kind(), "file changed while being read")
+            } else {
+                error
+            }
+        })
     }
 
     pub(super) fn lock_file(&self) -> io::Result<std::sync::MutexGuard<'_, File>> {
@@ -245,6 +279,13 @@ impl Entry {
     pub(super) fn mime(&self) -> &str {
         &self.mime
     }
+
+    /// Watches the OS file this entry shares, which closes when the last
+    /// clone holding it drops.
+    #[cfg(test)]
+    pub(super) fn file_watch(&self) -> Option<std::sync::Weak<Mutex<File>>> {
+        self.file.as_ref().map(Arc::downgrade)
+    }
 }
 
 fn read_range(file: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {
@@ -260,72 +301,105 @@ fn read_range(file: &mut File, start: u64, len: u64) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-struct Handles {
-    files: HashMap<u64, Entry>,
-    boxes: HashMap<usize, u64>,
-    released: Vec<u64>,
-    reserved: usize,
+/// What a file slot holds.
+pub(super) enum FileRes {
+    /// A file: the page's, or one a job was handed.
+    File(Entry),
+    /// A job's own handle. Its builder, or the file it finished, lives in
+    /// the job's table, whose memory is charged to the job; the slot gives
+    /// the handle its token, box, caps and retirement.
+    Job,
 }
 
-static HANDLES: std::sync::LazyLock<Mutex<Handles>> = std::sync::LazyLock::new(|| {
-    Mutex::new(Handles {
-        files: HashMap::new(),
-        boxes: HashMap::new(),
-        released: Vec::new(),
-        reserved: 0,
-    })
-});
-static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
-static LIVE_BOXES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A file's destructor drops its entry: the last reference closes the
+/// file (and deletes a temporary one). Runs on the reaper thread.
+impl Destroy for FileRes {
+    fn destroy(self: Box<Self>) {}
+}
 
+/// The file kind's slots in the handle heap.
+static TABLE: LazyLock<Arc<KindTable<FileRes>>> = LazyLock::new(|| {
+    let table = Arc::new(KindTable::new(
+        KindSpec {
+            kind: KIND,
+            global_cap: MAX_HANDLES as u32,
+            per_owner_cap: MAX_JOB_FILES,
+            sharing: Sharing::Shared,
+            resource_byte_cap: 0,
+        },
+        handles::memory(),
+    ));
+    handles::heap().register(table.clone());
+    table
+});
+
+/// Slots promised to folder writes (`reserve_handle`) and not yet minted.
+/// Page mints take this lock, so a promised slot is never taken by another.
+static RESERVED: Mutex<usize> = Mutex::new(0);
+
+/// Tokens that name no slot, for tests.
+#[cfg(test)]
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
 pub(super) fn next_token() -> u64 {
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     // Bits 16..24 carry handle kind 1 (Blob), matching FileInternal.handle_kind.
     ((id & !0xffff) << 8) | (1 << 16) | (id & 0xffff)
 }
 
-pub(crate) fn register_handle_box(base: *mut c_void, token: u64) {
-    let mut handles = HANDLES.lock().unwrap();
-    if handles.boxes.insert(base as usize, token).is_none() {
-        LIVE_BOXES.fetch_add(1, Ordering::Release);
-    }
-}
-
-pub(crate) fn released_box(base: *mut c_void) {
-    if LIVE_BOXES.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let mut handles = HANDLES.lock().unwrap();
-    if let Some(token) = handles.boxes.remove(&(base as usize)) {
-        LIVE_BOXES.fetch_sub(1, Ordering::AcqRel);
-        if handles.files.contains_key(&token) {
-            handles.released.push(token);
-        }
-    }
-}
-
-pub(super) fn collect_released() {
-    let mut handles = HANDLES.lock().unwrap();
-    for token in std::mem::take(&mut handles.released) {
-        handles.files.remove(&token);
-    }
-}
-
+/// Retire page files that never reached Roc (an answer that was not
+/// delivered), or that a test is done with.
 pub(super) fn discard_entries(tokens: Vec<u64>) {
-    let mut handles = HANDLES.lock().unwrap();
     for token in tokens {
-        handles.files.remove(&token);
+        handles::heap().retire_owned(Token(token).slot_ref(), Owner::Page);
     }
+}
+
+fn page_only(owner: Owner) -> bool {
+    owner == Owner::Page
 }
 
 pub(super) fn resolve(token: u64) -> Result<Entry> {
-    HANDLES
-        .lock()
-        .unwrap()
-        .files
-        .get(&token)
-        .cloned()
+    TABLE
+        .with(Token(token), &page_only, |resource| match resource {
+            FileRes::File(entry) => Some(entry.clone()),
+            FileRes::Job => None,
+        })
+        .ok()
+        .flatten()
         .ok_or_else(|| format!("unknown file handle {token}"))
+}
+
+/// Mint a job's own handle for `owner`, an attempt. At a cap,
+/// `Err(pending)`: whether retired slots on their way to the reaper will
+/// make room for it, so the job may wait (H7). Coordinates with `RESERVED`
+/// so workers cannot steal slots promised to page mints or folder writes.
+pub(super) fn mint_job(owner: Owner) -> std::result::Result<Token, bool> {
+    mint_job_in(&TABLE, &RESERVED, handle_limit(), owner)
+}
+
+fn mint_job_in(
+    table: &KindTable<FileRes>,
+    reserved_lock: &Mutex<usize>,
+    limit: usize,
+    owner: Owner,
+) -> std::result::Result<Token, bool> {
+    let reserved = reserved_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let counts = table.counts();
+    if (counts.resources as usize).saturating_add(*reserved) >= limit {
+        return Err(counts.retired > 0);
+    }
+    table
+        .mint(owner, FileRes::Job)
+        .map_err(|Refused::AtCap { pending, .. }| pending)
+}
+
+/// Whether `owner` may take `adding` more file handles now.
+pub(super) fn has_room(owner: Owner, adding: usize) -> bool {
+    let reserved = reserved();
+    adding <= room(*reserved)
+        && u32::try_from(adding).is_ok_and(|adding| TABLE.has_room(owner, adding))
 }
 
 pub(super) struct Selection {
@@ -333,9 +407,48 @@ pub(super) struct Selection {
     pub(super) entries: Vec<Entry>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the handle table look full to this thread only, so a test of
+    /// the ceiling need not fill the table every parallel test shares.
+    static CEILING_REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How many handles the table holds, as seen by this thread.
+fn handle_limit() -> usize {
+    #[cfg(test)]
+    if CEILING_REACHED.get() {
+        return 0;
+    }
+    MAX_HANDLES
+}
+
+/// Run `f` as if the handle table were full, on this thread only.
+#[cfg(test)]
+pub(super) fn at_handle_ceiling<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CEILING_REACHED.set(false);
+        }
+    }
+    CEILING_REACHED.set(true);
+    let _reset = Reset;
+    f()
+}
+
+fn reserved() -> std::sync::MutexGuard<'static, usize> {
+    RESERVED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Room for page files, with `reserved` slots promised.
+fn room(reserved: usize) -> usize {
+    let open = TABLE.counts().resources as usize;
+    handle_limit().saturating_sub(open + reserved)
+}
+
 pub(super) fn remaining_handles() -> usize {
-    let table = HANDLES.lock().unwrap();
-    MAX_HANDLES.saturating_sub(table.files.len() + table.reserved)
+    room(*reserved())
 }
 
 /// RAII reservation of one handle-table slot so mutating folder operations
@@ -345,32 +458,37 @@ pub(super) struct HandleReservation {
 }
 
 pub(super) fn reserve_handle() -> Option<HandleReservation> {
-    let mut table = HANDLES.lock().unwrap();
-    if table.files.len() + table.reserved >= MAX_HANDLES {
+    let mut reserved = reserved();
+    if room(*reserved) == 0 {
         return None;
     }
-    table.reserved += 1;
+    *reserved += 1;
     Some(HandleReservation { active: true })
 }
 
 impl HandleReservation {
-    pub(super) fn mint(mut self, entry: Entry, record: &mut Vec<u8>) -> u64 {
-        let mut table = HANDLES.lock().unwrap();
-        debug_assert!(self.active && table.reserved > 0);
+    pub(super) fn mint(mut self, entry: Entry, record: &mut Vec<u8>) -> Option<u64> {
+        let mut reserved = reserved();
+        debug_assert!(self.active && *reserved > 0);
         self.active = false;
-        table.reserved -= 1;
-        let token = next_token();
+        *reserved -= 1;
+        let start_len = record.len();
         entry.encode(record);
-        table.files.insert(token, entry);
-        token
+        match mint_page(entry) {
+            Some(token) => Some(token),
+            None => {
+                record.truncate(start_len);
+                None
+            }
+        }
     }
 }
 
 impl Drop for HandleReservation {
     fn drop(&mut self) {
         if self.active {
-            let mut table = HANDLES.lock().unwrap();
-            table.reserved = table.reserved.saturating_sub(1);
+            let mut reserved = reserved();
+            *reserved = reserved.saturating_sub(1);
             self.active = false;
         }
     }
@@ -399,19 +517,47 @@ pub(super) fn selection_record(selection: Selection) -> Option<(Vec<u8>, Vec<u64
     Some((record, handles))
 }
 
-pub(super) fn mint_entries(entries: Vec<Entry>, record: &mut Vec<u8>) -> Option<Vec<u64>> {
-    let mut table = HANDLES.lock().unwrap();
-    if entries.len() > MAX_HANDLES.saturating_sub(table.files.len() + table.reserved) {
+/// Mint `entry` as a page file, returning `None` if the table is at its cap.
+fn mint_page_in(table: &KindTable<FileRes>, entry: Entry) -> Option<u64> {
+    table
+        .mint(Owner::Page, FileRes::File(entry))
+        .ok()
+        .map(|token| token.0)
+}
+
+fn mint_page(entry: Entry) -> Option<u64> {
+    mint_page_in(&TABLE, entry)
+}
+
+fn mint_entries_in(
+    table: &KindTable<FileRes>,
+    reserved_lock: &Mutex<usize>,
+    limit: usize,
+    entries: Vec<Entry>,
+    record: &mut Vec<u8>,
+) -> Option<Vec<u64>> {
+    let reserved = reserved_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let open = table.counts().resources as usize;
+    if entries.len() > limit.saturating_sub(open + *reserved) {
         return None;
     }
+    let start_len = record.len();
     let mut handles = Vec::with_capacity(entries.len());
     for entry in entries {
-        let token = next_token();
         entry.encode(record);
-        table.files.insert(token, entry);
+        let Some(token) = mint_page_in(table, entry) else {
+            record.truncate(start_len);
+            drop(reserved);
+            discard_entries(handles);
+            return None;
+        };
         handles.push(token);
     }
     Some(handles)
+}
+
+pub(super) fn mint_entries(entries: Vec<Entry>, record: &mut Vec<u8>) -> Option<Vec<u64>> {
+    mint_entries_in(&TABLE, &RESERVED, handle_limit(), entries, record)
 }
 
 pub(super) fn folder_selection(path: Option<PathBuf>) -> (Vec<u8>, Vec<u64>) {
@@ -440,6 +586,19 @@ pub(super) struct FileTask {
     operation: Operation,
 }
 
+// Codes in a file task's error answer (13).
+pub(super) const FILE_UNREADABLE: u8 = 1;
+pub(super) const FILE_TOO_LARGE: u8 = 2;
+/// Windows could not supply the result, or the files feature is absent.
+pub(super) const FILE_UNAVAILABLE: u8 = 3;
+/// The host could not run the task: its work queue was full or the task
+/// ended without an answer.
+pub(super) const FILE_REFUSED: u8 = 4;
+
+pub(super) fn task_error(code: u8) -> Vec<u8> {
+    service_answer(true, 13, 0, &[code])
+}
+
 impl FileTask {
     pub(super) fn read(kind: u16, handles: &[u64], reader: &mut Reader<'_>) -> Result<Self> {
         if handles.len() != 1 {
@@ -466,25 +625,25 @@ impl FileTask {
     pub(super) fn run(self, stop: &AtomicBool) -> Vec<u8> {
         if let Operation::Url = self.operation {
             // A file URL would give the pathname rather than the opened object.
-            return service_answer(true, 13, 0, &[3]);
+            return task_error(FILE_UNAVAILABLE);
         }
         let limit = match self.operation {
             Operation::Read(_, limit) => limit,
             _ => MAX_FILE_BYTES,
         };
         if self.len > limit.min(MAX_FILE_BYTES) {
-            return service_answer(true, 13, 0, &[2]);
+            return task_error(FILE_TOO_LARGE);
         }
         if stop.load(Ordering::Relaxed) {
-            return service_answer(true, 13, 0, &[3]);
+            return task_error(FILE_UNAVAILABLE);
         }
         let Ok(data) = self.entry.read_range(self.start, self.len) else {
-            return service_answer(true, 13, 0, &[1]);
+            return task_error(FILE_UNREADABLE);
         };
         match self.operation {
             Operation::Read(tag, _) => service_answer(true, u16::from(tag), 0, &data),
             Operation::Digest => crate::win32::crypto::sha256(&data).map_or_else(
-                || service_answer(true, 13, 0, &[3]),
+                || task_error(FILE_UNAVAILABLE),
                 |digest| service_answer(true, 18, 0, &digest),
             ),
             Operation::Url => unreachable!(),
@@ -701,7 +860,7 @@ mod tests {
         };
         assert_eq!(
             url.run(&AtomicBool::new(false)),
-            service_answer(true, 13, 0, &[3])
+            task_error(FILE_UNAVAILABLE)
         );
         write_range(entry, 1, 3, || open_fixture_export(&exported)).unwrap();
         assert_eq!(std::fs::read(exported).unwrap(), b"irs");
@@ -745,24 +904,24 @@ mod tests {
     }
 
     #[test]
-    fn handle_box_tracking_reclaims_entries_and_updates_live_count() {
+    fn a_dropped_page_file_box_is_destroyed_once_the_batch_is_published() {
         let directory = TestDirectory::new();
         let file = directory.0.join("tracked.txt");
         std::fs::write(&file, b"payload").unwrap();
 
         let (_, tokens) = selection(vec![file]).unwrap();
         let token = tokens[0];
-        let mut sentinel = 0usize;
-        let ptr = (&mut sentinel as *mut usize).cast::<c_void>();
-
-        let before = LIVE_BOXES.load(Ordering::Acquire);
-        register_handle_box(ptr, token);
-        assert!(LIVE_BOXES.load(Ordering::Acquire) > before);
+        let payload = handles::slot_box(Token(token));
+        let base = payload
+            .cast::<u8>()
+            .wrapping_sub(8)
+            .cast::<std::ffi::c_void>();
+        assert!(handles::is_slot(base));
+        // SAFETY: Roc frees a box at refcount zero through `roc_dealloc`.
+        unsafe { crate::roc_platform_abi::roc_dealloc(base, 8) };
+        // The batch rule: still usable until the batch is published.
         assert!(resolve(token).is_ok());
-
-        released_box(ptr);
-        assert!(LIVE_BOXES.load(Ordering::Acquire) <= before + 1);
-        collect_released();
+        handles::publish_page();
         assert!(resolve(token).is_err());
     }
 
@@ -771,5 +930,48 @@ mod tests {
         let directory = TestDirectory::new();
         assert!(Entry::new(directory.0.clone()).is_err());
         assert!(Entry::open_picked(&directory.0).is_err());
+    }
+
+    #[test]
+    fn mint_page_and_mint_job_coordinate_without_panicking_at_cap() {
+        use host_handles::memory::NoMemory;
+        use host_handles::slot::{AttemptKey, RequestKey};
+
+        let table = Arc::new(KindTable::new(
+            KindSpec {
+                kind: Kind(251),
+                global_cap: 3,
+                per_owner_cap: 3,
+                sharing: Sharing::Shared,
+                resource_byte_cap: 0,
+            },
+            Arc::new(NoMemory),
+        ));
+        let reserved = Arc::new(Mutex::new(0usize));
+        let entry = Entry::temporary("a.txt", "text/plain", b"hi").unwrap();
+        let owner = Owner::Attempt(AttemptKey {
+            request: RequestKey(1),
+            generation: 1,
+        });
+
+        // Reserve 1 slot out of 3: workers can only take 2, never the reserved slot.
+        *reserved.lock().unwrap() = 1;
+        assert!(mint_job_in(&table, &reserved, 3, owner).is_ok());
+        assert!(mint_job_in(&table, &reserved, 3, owner).is_ok());
+        assert_eq!(mint_job_in(&table, &reserved, 3, owner), Err(false));
+
+        // Releasing the reservation lets the page take its promised slot cleanly.
+        *reserved.lock().unwrap() = 0;
+        let mut record = Vec::new();
+        let minted = mint_entries_in(&table, &reserved, 3, vec![entry.clone()], &mut record);
+        assert_eq!(minted.as_ref().map(Vec::len), Some(1));
+        assert!(!record.is_empty());
+
+        // Even if `limit` exceeds the table's actual `global_cap`, hitting
+        // `Refused::AtCap` returns `None` and rolls back `record` instead of panicking.
+        let mut rolled_back = b"prefix".to_vec();
+        let refused = mint_entries_in(&table, &reserved, 10, vec![entry], &mut rolled_back);
+        assert!(refused.is_none());
+        assert_eq!(rolled_back, b"prefix");
     }
 }

@@ -30,13 +30,13 @@ BuildProfile : [Shipping(Optimization), Development, ScenarioRunner(Optimization
 
 reload_exit = 82
 
-BuildOptions : { target : Str, optimization : Optimization }
+BuildOptions : { config : Str, target : Str, optimization : Optimization }
 
-PackageOptions : { target : Str, optimization : Optimization, format : PackageFormat, id : Str, version : Str, publisher : Str }
+PackageOptions : { config : Str, target : Str, optimization : Optimization, format : PackageFormat, id : Str, version : Str, publisher : Str }
 
 MsiMetadata : { id : Str, version : Str, publisher : Str }
 
-AppMetadata : { installer : MsiMetadata, icon : Try(Str, [Missing]), display_name : Try(Str, [Missing]), origins : List(Str) }
+AppMetadata : { installer : MsiMetadata, icon : Try(Str, [Missing]), display_name : Try(Str, [Missing]) }
 
 app_manifest = "windows.json"
 
@@ -44,11 +44,19 @@ asset_manifest = "assets.json"
 
 AssetCatalog : Dict(Str, Str)
 
-TestOptions : { check : Bool, failure_screenshot : Bool, optimization : Optimization, skip_expects : Bool, stage_native : Bool, target : Str }
+TestOptions : { check : Bool, config : Str, failure_screenshot : Bool, observe : Bool, optimization : Optimization, skip_expects : Bool, specs : Str, stage_native : Bool, target : Str }
+
+## `observe` is "" to leave recording alone, "1" for the default capture
+## path, or a capture path.
+DevOptions : { config : Str, observe : Str, target : Str }
 
 RecordFormat : [Gif, Png]
 
-Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(Str), Test(TestOptions), Record(Str, RecordFormat, Str), Fuzz(Bool), Package(PackageOptions)]
+RecordOptions : { path : Str, format : RecordFormat, config : Str, target : Str }
+
+RecordFixturesOptions : { path : Str, config : Str, target : Str, allow_host : Str }
+
+Command : [Help, Init(Str, Str, Bool), Build(BuildOptions), Dev(DevOptions), Test(TestOptions), Record(RecordOptions), RecordFixtures(RecordFixturesOptions), Fuzz(Bool), Package(PackageOptions)]
 
 ScaffoldFile : { path : Str, bytes : List(U8) }
 
@@ -70,7 +78,8 @@ release_scaffold = []
 main! : List(OsStr.OsStr) => Try({}, [Exit(I32)])
 main! = |raw_args| {
 	# Also accept invocation through Roc's argument separator.
-	args = if (raw_args.first() == Ok(OsStr.from_str("--"))) raw_args.drop_first(1) else raw_args
+	given = if (raw_args.first() == Ok(OsStr.from_str("--"))) raw_args.drop_first(1) else raw_args
+	args = if (given.first() == Ok(OsStr.from_str("dev"))) given.map(|arg| if (arg == OsStr.from_str("--observe")) OsStr.from_str(observe_default) else arg) else given
 	command = match Cli.parse_or_display_message(parser, args, OsStr.to_raw) {
 		Ok(found) => found
 		Err(Help(message)) | Err(Version(message)) => {
@@ -99,9 +108,10 @@ parser =
 				SubCmd.optional([
 					init_command,
 					build_command("build", "Build a Windows EXE and copy assets/.", |options| Build(options)),
-					SubCmd.finish(target_option, { name: "dev", description: "Launch a Roc dev build on Windows. Press Ctrl+R in the app to rebuild and relaunch.", mapper: |target| Dev(target) }),
+					dev_command,
 					test_command,
 					record_command,
+					record_fixtures_command,
 					fuzz_command,
 					package_command,
 					SubCmd.empty({ name: "help", description: "Show this help.", value: Help }),
@@ -139,6 +149,14 @@ description =
 	\\Set ROC_WINDOWS_PLATFORM_BUNDLE to a platform bundle URL and
 	\\ROC_WINDOWS_PLATFORM_SOURCE to the platform/main.roc it replaces to build
 	\\against a prebuilt bundle. Set ROC_WINDOWS_STRICT=1 to fail on warnings.
+	\\
+	\\Add --observe to dev or test to record the app's performance to a
+	\\SQLite capture. docs/observatory.adoc has the queries that read it.
+	\\
+	\\An app with build variants keeps one folder per variant in config/.
+	\\Build, dev, test, record, record-fixtures and package copy one to
+	\\config/selected/ before Roc runs: release, or dev for a dev session,
+	\\unless --config names another. Package refuses dev and dev-* variants.
 
 init_command : SubCmd.SubcommandParserConfig(Command)
 init_command =
@@ -162,16 +180,41 @@ init_command =
 
 build_command : Str, Str, (BuildOptions -> Command) -> SubCmd.SubcommandParserConfig(Command)
 build_command = |name, summary, mapper|
-	SubCmd.finish({ target: target_option, optimization: shipping_profile_option }.Cli, { name, description: summary, mapper })
+	SubCmd.finish({ config: config_option(shipping_config_help), target: target_option, optimization: shipping_profile_option }.Cli, { name, description: summary, mapper })
+
+## Weaver options either take a value or never do, so dev reads a bare
+## `--observe` as `--observe=1`, which ROC_HOST_OBSERVE reads as the
+## default path.
+observe_default = "--observe=1"
+
+dev_command : SubCmd.SubcommandParserConfig(Command)
+dev_command =
+	SubCmd.finish(
+		{
+			config: config_option("Build variant: a folder under config/ to copy to config/selected/ before every build, including each Ctrl+R rebuild. Defaults to dev when config/dev/ exists, otherwise release. Ignored by apps without config/."),
+			observe: Opt.maybe({
+				short: "",
+				long: "observe",
+				type: "path",
+				help: "Record the app's performance to an observatory capture: --observe for the default path under %LOCALAPPDATA%, or --observe=PATH. See docs/observatory.adoc.",
+				parser: |arg| arg.to_str().map_err(|_| InvalidUtf8),
+			}),
+			target: target_option,
+		}.Cli,
+		{ name: "dev", description: "Launch a Roc dev build on Windows. Press Ctrl+R in the app to rebuild and relaunch.", mapper: |{ config, observe, target }| Dev({ config, observe: observe ?? "", target }) },
+	)
 
 test_command : SubCmd.SubcommandParserConfig(Command)
 test_command =
 	SubCmd.finish(
 		{
 			check: Opt.flag({ short: "", long: "check", help: "Check source, expects and spec syntax without launching the app." }),
+			config: config_option("Build variant: a folder under config/ to copy to config/selected/ before checking and building. Defaults to release. Ignored by apps without config/."),
 			failure_screenshot: Opt.flag({ short: "", long: "screenshot-on-failure", help: "Capture the failed step's window under build/specs/ on Windows." }),
+			observe: Opt.flag({ short: "", long: "observe", help: "Record each spec run to observatory.db in its artifact directory under build/specs/. See docs/observatory.adoc." }),
 			optimization: profile_option(Dev, "Roc build optimization for the scenario executable. Use dev (default) for the fastest build, or size or speed."),
 			skip_expects: Opt.flag({ short: "", long: "skip-expects", help: "Skip Roc expects while still checking source and Win32 specs." }),
+			specs: Opt.str({ short: "", long: "specs", help: "Run the .scm specs in this folder instead of tests/specs/, such as tests/live/ for specs that need a live server.", default: Value("") }),
 			stage_native: Opt.flag({ short: "", long: "stage-native", help: "Build the scenario executable and write its plans for a separate Windows test runner. Requires --target." }),
 			target: target_option,
 		}.Cli,
@@ -195,10 +238,23 @@ record_command =
 				},
 				default: Value(Gif),
 			}),
+			config: config_option(spec_config_help),
 			target: target_option,
 			path: Param.str({ name: "file", help: "A .scm file containing one demo.", default: NoDefault }),
 		}.Cli,
-		{ name: "record", description: "Record a demo spec on Windows.", mapper: |{ path, format, target }| Record(path, format, target) },
+		{ name: "record", description: "Record a demo spec on Windows.", mapper: |options| Record(options) },
+	)
+
+record_fixtures_command : SubCmd.SubcommandParserConfig(Command)
+record_fixtures_command =
+	SubCmd.finish(
+		{
+			config: config_option(spec_config_help),
+			target: target_option,
+			allow_host: Opt.str({ short: "", long: "allow-host", help: "Record these hosts too, comma-separated. The recorder records only loopback endpoints otherwise, since a recording holds what crossed the wire, credentials included.", default: Value("") }),
+			path: Param.str({ name: "file", help: "A .scm test or demo whose process-fixture, tcp-fixture and job-inputs forms name what to record.", default: NoDefault }),
+		}.Cli,
+		{ name: "record-fixtures", description: "Run a spec's named programs and endpoints for real on Windows and write what they did as its fixtures.", mapper: |options| RecordFixtures(options) },
 	)
 
 fuzz_command : SubCmd.SubcommandParserConfig(Command)
@@ -224,6 +280,26 @@ target_option =
 		default: Value(""),
 	})
 
+## A build variant is a folder under config/, named with lowercase ASCII
+## letters, digits and hyphens. `selected` is where the launcher copies it.
+config_option = |help|
+	Opt.single({
+		short: "",
+		long: "config",
+		type: "name",
+		help,
+		parser: |arg| match arg.to_str() {
+			Ok(name) if valid_variant_name(name) => Ok(name)
+			Ok(_) => Err(InvalidValue("expected a folder name under config/: lowercase letters, digits and hyphens, and not selected"))
+			Err(_) => Err(InvalidUtf8)
+		},
+		default: Value(""),
+	})
+
+shipping_config_help = "Build variant: a folder under config/ to copy to config/selected/ before Roc runs. Defaults to release. Ignored by apps without config/."
+
+spec_config_help = "Build variant: a folder under config/ to copy to config/selected/ before building the spec's app. Defaults to release. Ignored by apps without config/."
+
 shipping_profile_option = profile_option(Speed, "Roc build optimization. Use speed (default) for execution speed, size for smaller executables, or dev for the fastest build.")
 
 profile_option = |default, help|
@@ -246,6 +322,7 @@ package_command : SubCmd.SubcommandParserConfig(Command)
 package_command =
 	SubCmd.finish(
 		{
+			config: config_option(shipping_config_help),
 			target: target_option,
 			optimization: shipping_profile_option,
 			format: Opt.single({
@@ -268,7 +345,10 @@ package_command =
 		{ name: "package", description: "Build a Windows app and create an MSI installer or portable ZIP in dist/.", mapper: |options| Package(options) },
 	)
 
-parse_text = |args| Cli.parse_or_display_message(parser, args, |arg| Utf8(arg))
+parse_text = |args| {
+	given = if (args.first() == Ok("dev")) args.map(|arg| if (arg == "--observe") observe_default else arg) else args
+	Cli.parse_or_display_message(parser, given, |arg| Utf8(arg))
+}
 
 help_text =
 	match parse_text(["--help"]) {
@@ -282,9 +362,10 @@ execute! = |command|
 		Help => Stdout.line!(help_text)
 		Init(dir, source, simple) => init!(dir, source, simple)
 		Build(options) => build!(options).map_ok(|_| {})
-		Dev(target) => dev!(target)
+		Dev(options) => dev!(options)
 		Test(options) => test!(options)
-		Record(path, format, target) => record!(path, format, target)
+		Record(options) => record!(options)
+		RecordFixtures(options) => record_fixtures!(options)
 		Fuzz(check) => fuzz!(check)
 		Package(options) => package!(options)
 	}
@@ -302,22 +383,46 @@ windows_target! = || {
 ## Dev launches the app with the host's budget sentry on, which logs
 ## any sync whose native work is out of proportion to its change. Set
 ## ROC_HOST_BUDGET_SENTRY=0 to silence it. See docs/contributing.adoc.
-launch! = |{ dir, name, .. }| {
+## `observe` sets ROC_HOST_OBSERVE for the launch: "1" keeps a value the
+## environment already has, and "" leaves the environment alone. See
+## docs/observatory.adoc.
+launch! = |{ dir, name, .. }, observe| {
 	program = Path.absolute!(Path.utf8("${dir}/${name}.exe"))?
 	chosen = env!("ROC_HOST_BUDGET_SENTRY")
 	sentry = if (chosen.is_empty()) "1" else chosen
-	ran = Cmd.new(program.to_os_str()).cwd(Path.utf8(dir)).env("ROC_HOST_BUDGET_SENTRY", OsStr.from_str(sentry)).inherit_stdio().run!()?
+	base = Cmd.new(program.to_os_str()).cwd(Path.utf8(dir)).env("ROC_HOST_BUDGET_SENTRY", OsStr.from_str(sentry))
+	recording = if (observe == "1" and !env!("ROC_HOST_OBSERVE").is_empty()) "" else observe
+	cmd = if (recording.is_empty()) base else base.env("ROC_HOST_OBSERVE", OsStr.from_str(recording))
+	ran = cmd.inherit_stdio().run!()?
 	Ok(ran.status)
 }
 
-dev! : Str => Try({}, _)
-dev! = |requested| {
+## The capture path for a dev session's `launch`th launch. The host never
+## overwrites a capture, so each Ctrl+R relaunch records to its own file:
+## cap.db, then cap-2.db, cap-3.db and so on. The default path ("1") is
+## already unique per launch.
+observe_path : Str, U64 -> Str
+observe_path = |observe, launch|
+	if observe == "" or observe == "1" or launch < 2 {
+		observe
+	} else if observe.ends_with(".db") {
+		"${observe.drop_suffix(".db")}-${launch.to_str()}.db"
+	} else {
+		"${observe}-${launch.to_str()}"
+	}
+
+dev! : DevOptions => Try({}, _)
+dev! = |{ config, observe: requested_observe, target: requested }| {
 	own = windows_target!()
 	if (own.is_empty()) return Err(DevRequiresWindows)
 	target = if (requested.is_empty()) own else requested
+	variant = choose_variant!(config, Bool.True)?
+	# The app runs in its build directory, so a relative capture path is
+	# resolved against the directory dev was started in.
+	observe = if (requested_observe == "" or requested_observe == "1") requested_observe else Path.absolute!(Path.utf8(requested_observe))?.display()
 	ensure_dir!("build/dev")?
 	session = Env.create_temp_dir_in!(Path.utf8("build/dev"), ".windows-")?
-	outcome = dev_session!(target, session.display())
+	outcome = dev_session!(target, variant, session.display(), observe)
 	match outcome {
 		Err(BuildRecovery(_)) => {}
 		_ => Path.delete_all!(session) ?? {}
@@ -325,13 +430,17 @@ dev! = |requested| {
 	outcome
 }
 
-dev_session! = |target, parent| {
-	var $built = dev_build!(target, parent)?
+## Each rebuild copies the session's variant again, so Ctrl+R reloads the
+## variant's current files even if another build selected a different one.
+dev_session! = |target, variant, parent, observe| {
+	var $built = dev_build!(target, variant, parent)?
 	Stdout.line!("Press Ctrl+R in the app to rebuild and relaunch. Close the app to finish.")?
+	var $launches = 0.U64
 	while Bool.True {
-		status = launch!($built)?
+		$launches = $launches + 1
+		status = launch!($built, observe_path(observe, $launches))?
 		if (status != Exited(reload_exit)) return check_exit(status, "dev")
-		match dev_build!(target, parent) {
+		match dev_build!(target, variant, parent) {
 			Ok(next) => {
 				$built = next
 			}
@@ -346,9 +455,9 @@ dev_session! = |target, parent| {
 	}
 }
 
-dev_build! = |target, parent| {
+dev_build! = |target, variant, parent| {
 	settings = app_metadata!()?
-	build_in!(target, settings, Development, parent)
+	build_in!(target, settings, Development, variant, parent)
 }
 
 entry! : () => Try(Str, _)
@@ -390,6 +499,147 @@ platform_replacement! = || {
 check_exit = |status, step|
 	if (status == Exited(0)) Ok({}) else Err(ChildFailed(step, Str.inspect(status)))
 
+## Build variants. An app with a config/ folder keeps one folder per variant
+## in it, such as config/release/ and config/dev/. Roc has no conditional
+## import, so before Roc reads the app the launcher copies the chosen
+## variant to config/selected/, which the app imports from and git ignores.
+## An app without config/ is built exactly as before. See "Choose a build
+## variant" in docs/apps.adoc.
+Variant : [NoVariants, Chosen(Str)]
+
+Selection : [NothingSelected, Selected({ name : Str, stamp : Str })]
+
+config_root = "config"
+
+selected_config = "config/selected"
+
+## The launcher's record of the copy in config/selected/: the variant's name
+## and the build that copied it.
+variant_stamp = ".variant"
+
+default_variant = "release"
+
+valid_variant_name : Str -> Bool
+valid_variant_name = |name| {
+	bytes = name.to_utf8()
+	!bytes.is_empty()
+		and bytes.len() <= 32
+		and bytes.first() != Ok('-')
+		and name != "selected"
+		and bytes.all(|byte| (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or byte == '-')
+}
+
+## `dev` and `dev-*` variants are for development: package refuses them.
+development_variant : Str -> Bool
+development_variant = |name| name == "dev" or name.starts_with("dev-")
+
+variant_note : Variant -> Str
+variant_note = |variant| match variant {
+	NoVariants => ""
+	Chosen(name) => " with config ${name} (${config_root}/${name}/)"
+}
+
+## The variant a command uses: the one requested, or `dev` for a dev
+## session when config/dev/ exists, or `release`.
+choose_variant! : Str, Bool => Try(Variant, _)
+choose_variant! = |requested, developing| {
+	root = Path.utf8(config_root)
+	if !Path.exists!(root)? {
+		return if (requested.is_empty()) Ok(NoVariants) else Err(NoConfigFolder(requested))
+	}
+	if (!Path.is_dir!(root)?) return Err(ExpectedDirectory(config_root))
+	var $available = []
+	for entry in Path.list!(root)? {
+		part = Path.filename(entry)?.to_str() ? |_| InvalidVariant(entry.display())
+		if Path.is_dir!(entry)? and part != "selected" and !part.starts_with(".") {
+			if (!valid_variant_name(part)) return Err(InvalidVariant(entry.display()))
+			$available = $available.append(part)
+		}
+	}
+	available = $available.sort_with(compare_name_text)
+	name = if !requested.is_empty() {
+		requested
+	} else if developing and available.contains("dev") {
+		"dev"
+	} else {
+		default_variant
+	}
+	if (!available.contains(name)) return Err(UnknownVariant(name, available))
+	Ok(Chosen(name))
+}
+
+## For `local.example.txt`, the file `local.txt` that a developer fills in
+## from it, when that file is kept out of git.
+example_target : Str -> Try(Str, [NotAnExample])
+example_target = |path| {
+	parts = path.split_on("/")
+	file = parts.last() ?? ""
+	folder = parts.drop_last(1)
+	filled = match file.split_on(".example") {
+		[stem, rest] if !stem.is_empty() and (rest.is_empty() or rest.starts_with(".")) => "${stem}${rest}"
+		_ => return Err(NotAnExample)
+	}
+	Ok(Str.join_with(folder.append(filled), "/"))
+}
+
+## Copy the variant to config/selected/: into the build's own stage first, so
+## config/selected/ is replaced whole, and with a stamp naming this build.
+select_variant! : Variant, Str => Try(Selection, _)
+select_variant! = |variant, stage| match variant {
+	NoVariants => Ok(NothingSelected)
+	Chosen(name) => {
+		source = "${config_root}/${name}"
+		entries = assets!(Path.utf8(source), "")?
+		files = entries.keep_if(|entry| !entry.directory).map(|entry| entry.path)
+		for file in files {
+			match example_target(file) {
+				Ok(filled) if !files.contains(filled) => return Err(MissingVariantFile("${source}${filled}", "${source}${file}"))
+				_ => {}
+			}
+		}
+		staged = "${stage}/config"
+		for entry in entries {
+			next = "${staged}${entry.path}"
+			if entry.directory {
+				ensure_dir!(next)?
+			} else {
+				Path.copy!(entry.source, Path.utf8(next))?
+			}
+		}
+		stamp = "${name}\n${stage}\n"
+		Path.write_utf8!(Path.utf8("${staged}/${variant_stamp}"), stamp)?
+		selected = Path.utf8(selected_config)
+		replaced = match Path.exists!(selected) {
+			Ok(exists) if exists => {
+				match Path.delete_all!(selected) {
+					Ok({}) => Path.rename!(Path.utf8(staged), selected)
+					Err(problem) => Err(problem)
+				}
+			}
+			Ok(_) => Path.rename!(Path.utf8(staged), selected)
+			Err(problem) => Err(problem)
+		}
+		# Another build may be replacing it too, or a program may hold one of
+		# its files open.
+		match replaced {
+			Ok({}) => {}
+			Err(PathErr(error, _)) => return Err(SelectionBlocked(name, Str.inspect(error)))
+		}
+		Stdout.line!("Using config ${name}: copied ${source}/ to ${selected_config}/")?
+		Ok(Selected({ name, stamp }))
+	}
+}
+
+## Fail the build if another build replaced config/selected/ meanwhile.
+verify_variant! : Selection => Try({}, _)
+verify_variant! = |selection| match selection {
+	NothingSelected => Ok({})
+	Selected({ name, stamp }) => {
+		current = Path.read_utf8!(Path.utf8("${selected_config}/${variant_stamp}")) ?? ""
+		if (current == stamp) Ok({}) else Err(VariantReplaced(name))
+	}
+}
+
 test! : TestOptions => Try({}, _)
 test! = |options| {
 	if options.stage_native and (options.check or options.target.is_empty()) {
@@ -410,12 +660,25 @@ test! = |options| {
 		Err(Missing) => {}
 	}
 	entry = entry!()?
-	roc!(["check", entry], "check")?
-	if !options.skip_expects {
-		roc!(["test", entry], "test")?
+	variant = choose_variant!(options.config, Bool.False)?
+	match variant {
+		NoVariants => check_source!(entry, NothingSelected, options.skip_expects)?
+		Chosen(_) => {
+			ensure_dir!("build")?
+			stage = Env.create_temp_dir_in!(Path.utf8("build"), ".windows-")?
+			checked = match select_variant!(variant, stage.display()) {
+				Ok(selection) => check_source!(entry, selection, options.skip_expects)
+				Err(problem) => Err(problem)
+			}
+			Path.delete_all!(stage) ?? {}
+			checked?
+		}
 	}
-	spec_dir = Path.utf8("tests/specs")
-	if (!Path.is_dir!(spec_dir)?) return Ok({})
+	spec_dir = Path.utf8(if (options.specs.is_empty()) default_spec_dir else options.specs)
+	if !Path.is_dir!(spec_dir)? {
+		# The default folder is optional; one the person named is not.
+		return if (options.specs.is_empty()) Ok({}) else Err(ExpectedDirectory(options.specs))
+	}
 	paths = Path.list!(spec_dir)?.map(Path.display).keep_if(|path| path.ends_with(".scm")).sort_with(compare_name_text)
 	if (paths.is_empty()) return Ok({})
 
@@ -430,7 +693,7 @@ test! = |options| {
 	own = windows_target!()
 	if options.stage_native {
 		if (tests.is_empty() and demos.is_empty()) return Ok({})
-		built = build_with_metadata!(options.target, settings, ScenarioRunner(options.optimization))?
+		built = build_with_metadata!(options.target, settings, ScenarioRunner(options.optimization), variant)?
 		# Demos go to their own directory, so a runner of `plans` stays on tests.
 		stage_plans!("${built.dir}/plans", tests)?
 		stage_plans!("${built.dir}/demo-plans", demos)?
@@ -442,10 +705,10 @@ test! = |options| {
 	}
 
 	target = if (options.target.is_empty()) own else options.target
-	program = spec_executable!(target, options.optimization)?
+	program = spec_executable!(target, options.optimization, variant)?
 	var $failed = 0.U64
 	for scenario in tests {
-		match run_scenario!(program, scenario, "", options.failure_screenshot) {
+		match run_scenario!(program, scenario, "", options.failure_screenshot, options.observe, Replaying) {
 			Ok(output) => {
 				Stdout.line!("PASS ${scenario.path}")?
 				if !output.is_empty() {
@@ -454,12 +717,24 @@ test! = |options| {
 			}
 			Err(problem) => {
 				$failed = $failed + 1
-				Stderr.line!("FAIL ${scenario.path}\n  ${problem}")?
+				Stderr.line!("FAIL ${scenario.path}\n  ${format_scenario_run_error(problem)}")?
 			}
 		}
 	}
 	Stdout.line!("Executed ${tests.len().to_str()} Win32 scenarios. ${$failed.to_str()} failed.")?
 	if ($failed == 0) Ok({}) else Err(SpecSuiteFailed($failed))
+}
+
+## Where `test` finds an app's specs unless `--specs` names another folder.
+default_spec_dir = "tests/specs"
+
+check_source! = |entry, selection, skip_expects| {
+	checked = match roc!(["check", entry], "check") {
+		Ok({}) if !skip_expects => roc!(["test", entry], "test")
+		other => other
+	}
+	verify_variant!(selection)?
+	checked
 }
 
 stage_plans! = |dir, scenarios| {
@@ -474,22 +749,75 @@ stage_plans! = |dir, scenarios| {
 	Ok({})
 }
 
-record! : Str, RecordFormat, Str => Try({}, _)
-record! = |path, format, requested| {
+record! : RecordOptions => Try({}, _)
+record! = |{ path, format, config, target: requested }| {
 	scenario = read_scenario!(path)?
 	if (scenario.mode != DemoMode) return Err(SpecProblem(path, "Record requires a (demo ...) scenario"))
 	own = windows_target!()
 	if (own.is_empty()) return Err(RecordRequiresWindows)
 	target = if (requested.is_empty()) own else requested
-	program = spec_executable!(target, Dev)?
-	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False) ? |detail| SpecProblem(path, detail)
+	program = spec_executable!(target, Dev, choose_variant!(config, Bool.False)?)?
+	output = run_scenario!(program, scenario, if (format == Gif) "gif" else "png", Bool.False, Bool.False, Replaying) ? |detail| SpecProblem(path, format_scenario_run_error(detail))
 	Stdout.line!("Recorded ${scenario.name} in ${output}.")
 }
 
-spec_executable! : Str, Optimization => Try(Path.Path, _)
-spec_executable! = |target, optimization| {
+## Runs a test or demo spec with each program its `process-fixture` forms
+## name started for real and each endpoint its `tcp-fixture` forms name
+## connected to for real, and writes what each did to its fixture path,
+## with the jobs' random bytes and clock readings to its `job-inputs` path.
+## Programs and endpoints it does not name stay simulated. Only loopback
+## endpoints are recorded unless `--allow-host` names the host. Fixtures are
+## written only when the whole spec passes; one the run never used keeps
+## its old file.
+record_fixtures! : RecordFixturesOptions => Try({}, _)
+record_fixtures! = |{ path, config, target: requested, allow_host }| {
+	scenario = read_scenario!(path)?
+	fixtures = recorded_fixture_paths(scenario)
+	if (fixtures.is_empty()) return Err(SpecProblem(path, "record-fixtures needs a (process-fixture ...), (tcp-fixture ...) or (job-inputs ...) in the spec's setup"))
+	own = windows_target!()
+	if (own.is_empty()) return Err(RecordRequiresWindows)
+	target = if (requested.is_empty()) own else requested
+	program = spec_executable!(target, Dev, choose_variant!(config, Bool.False)?)?
+	output = run_scenario!(program, scenario, "", Bool.False, Bool.False, Recording(allow_host)) ? |detail| SpecProblem(path, format_scenario_run_error(detail))
+	for fixture in fixtures {
+		copied = match recorded_fixture_source(output, fixture) {
+			Ok(recorded) if Path.is_file!(recorded) ?? Bool.False => {
+				destination = Path.utf8(fixture)
+				parent = Path.parent(destination) ?? Path.utf8(".")
+				Path.create_all!(parent)?
+				_ = Path.copy!(recorded, destination)?
+				Bool.True
+			}
+			_ => Bool.False
+		}
+		if copied {
+			Stdout.line!("Recorded ${fixture}")?
+		} else {
+			Stdout.line!("Not run, kept ${fixture}")?
+		}
+	}
+	Ok({})
+}
+
+## The path of a recorded fixture inside a scenario's artifact directory, or
+## `NoArtifacts` when the run wrote no artifacts (and removed its directory)
+## so we never resolve `fixtures/...` against the working directory.
+recorded_fixture_source : Str, Str -> Try(Path.Path, [NoArtifacts])
+recorded_fixture_source = |output, fixture|
+	if (output.is_empty()) Err(NoArtifacts) else Ok(Path.utf8(output).join("fixtures").join(fixture))
+
+## The fixture paths a spec's `process-fixture`, `tcp-fixture` and
+## `job-inputs` forms name.
+recorded_fixture_paths : Scenario -> List(Str)
+recorded_fixture_paths = |scenario|
+	scenario.steps
+		.keep_if(|step| ["setup-process-fixture", "setup-tcp-fixture", "setup-job-inputs"].contains(step.op))
+		.keep_oks(|step| step.fields.last())
+
+spec_executable! : Str, Optimization, Variant => Try(Path.Path, _)
+spec_executable! = |target, optimization, variant| {
 	settings = app_metadata!()?
-	built = build_with_metadata!(target, settings, ScenarioRunner(optimization))?
+	built = build_with_metadata!(target, settings, ScenarioRunner(optimization), variant)?
 	Path.absolute!(Path.utf8("${built.dir}/${built.name}.exe"))
 }
 
@@ -501,22 +829,63 @@ read_scenario! = |path| {
 
 scenario_filename = |path| path.replace_each("\\", "/").split_on("/").last() ?? ""
 
-run_scenario! : Path.Path, Scenario, Str, Bool => Try(Str, Str)
-run_scenario! = |program, scenario, record_format, failure_screenshot| {
-	ensure_dir!("build/specs") ? |issue| "Could not prepare build/specs: ${Str.inspect(issue)}"
+ScenarioRunError : [
+	PrepareSpecsDirFailed(Str),
+	CreateArtifactDirFailed(Str),
+	ResolveArtifactDirFailed(Str),
+	WritePlanFailed(Str),
+	RunFailed({ detail : Str, artifact_note : Str }),
+	InspectRecordingFailed(Str),
+	MissingRecordingArtifact,
+	ScenarioFailed({ status : Str, explanation : Str, artifact_note : Str }),
+]
+
+format_scenario_run_error : ScenarioRunError -> Str
+format_scenario_run_error = |err| match err {
+	PrepareSpecsDirFailed(detail) => "Could not prepare build/specs: ${detail}"
+	CreateArtifactDirFailed(detail) => "Could not create an artifact directory: ${detail}"
+	ResolveArtifactDirFailed(detail) => "Could not resolve the artifact directory: ${detail}"
+	WritePlanFailed(detail) => "Could not write the scenario plan: ${detail}"
+	RunFailed({ detail, artifact_note }) => "Could not complete the native run: ${detail}${artifact_note}"
+	InspectRecordingFailed(detail) => "Could not inspect the recording: ${detail}"
+	MissingRecordingArtifact => "Recording finished without producing the expected artifact"
+	ScenarioFailed({ status, explanation, artifact_note }) => "Native scenario failed (${status}): ${explanation}${artifact_note}"
+}
+
+## With `observe`, the run records to observatory.db in its artifact
+## directory; see docs/observatory.adoc.
+## `record_fixtures` is `Replaying`, or `Recording(hosts)` for
+## `record-fixtures`, with the non-loopback hosts it may record.
+run_scenario! : Path.Path, Scenario, Str, Bool, Bool, [Replaying, Recording(Str)] => Try(Str, ScenarioRunError)
+run_scenario! = |program, scenario, record_format, failure_screenshot, observe, record_fixtures| {
+	(recording, allow_hosts) = match record_fixtures {
+		Replaying => ("", "")
+		Recording(hosts) => ("1", hosts)
+	}
+	ensure_dir!("build/specs") ? |issue| PrepareSpecsDirFailed(Str.inspect(issue))
 	name = scenario_filename(scenario.path)
 	stem = name.drop_suffix(".scm")
 	prefix = if (valid_asset_name(stem)) stem else "scenario"
-	directory = Env.create_temp_dir_in!(Path.utf8("build/specs"), "${prefix}-") ? |issue| "Could not create an artifact directory: ${Str.inspect(issue)}"
-	absolute = Path.absolute!(directory) ? |issue| "Could not resolve the artifact directory: ${Str.inspect(issue)}"
+	directory = Env.create_temp_dir_in!(Path.utf8("build/specs"), "${prefix}-") ? |issue| CreateArtifactDirFailed(Str.inspect(issue))
+	absolute = Path.absolute!(directory) ? |issue| ResolveArtifactDirFailed(Str.inspect(issue))
 	plan = absolute.join("plan.bin")
-	Path.write_bytes!(plan, spec_encode(scenario)) ? |issue| "Could not write the scenario plan: ${Str.inspect(issue)}"
-	result = Cmd.new(program.to_os_str())
+	Path.write_bytes!(plan, spec_encode(scenario)) ? |issue| WritePlanFailed(Str.inspect(issue))
+	base = Cmd.new(program.to_os_str())
 		.env("ROC_WINDOWS_SPEC", plan.to_os_str())
 		.env("ROC_WINDOWS_SPEC_OUT", absolute.to_os_str())
 		.env("ROC_WINDOWS_SPEC_FILE", OsStr.from_str(scenario.path))
 		.env("ROC_WINDOWS_SPEC_RECORD", OsStr.from_str(record_format))
 		.env("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT", OsStr.from_str(if (failure_screenshot) "1" else ""))
+		.env("ROC_WINDOWS_SPEC_RECORD_FIXTURES", OsStr.from_str(recording))
+		.env("ROC_WINDOWS_SPEC_RECORD_ALLOW", OsStr.from_str(allow_hosts))
+	# Without `observe`, clear any inherited ROC_HOST_OBSERVE so a test run
+	# never records into the default observatory under %LOCALAPPDATA%.
+	recorded =
+		if (observe)
+			base.env("ROC_HOST_OBSERVE", absolute.join("observatory.db").to_os_str())
+		else
+			base.env("ROC_HOST_OBSERVE", OsStr.from_str("")).env("ROC_HOST_OBSERVE_DETAIL", OsStr.from_str(""))
+	result = recorded
 		.stdin(Null)
 		.stdout(Capture)
 		.stderr(Capture)
@@ -530,14 +899,14 @@ run_scenario! = |program, scenario, record_format, failure_screenshot| {
 		Path.delete_all!(absolute) ?? {}
 	}
 	artifact_note = if (entries.is_empty()) "" else "\n  Artifacts: ${absolute.display()}"
-	outcome = result ? |issue| "Could not complete the native run: ${Str.inspect(issue)}${artifact_note}"
+	outcome = result ? |issue| RunFailed({ detail: Str.inspect(issue), artifact_note })
 	stdout = Str.from_utf8_lossy(outcome.stdout_bytes)
 	stderr = Str.from_utf8_lossy(outcome.stderr_bytes).trim()
 	match (outcome.status, stdout.trim().split_on("\n").last().map_ok(Str.trim)) {
 		(Exited(0), Ok("roc-windows-spec 1 done")) => {
-			ready = recording_ready!(record_format, absolute) ? |issue| "Could not inspect the recording: ${Str.inspect(issue)}"
+			ready = recording_ready!(record_format, absolute) ? |issue| InspectRecordingFailed(Str.inspect(issue))
 			if !ready {
-				Err("Recording finished without producing the expected artifact")
+				Err(MissingRecordingArtifact)
 			} else {
 				Ok(if (entries.is_empty()) "" else absolute.display())
 			}
@@ -549,7 +918,7 @@ run_scenario! = |program, scenario, record_format, failure_screenshot| {
 			} else {
 				Str.join_with(details, "\n  ")
 			}
-			Err("Native scenario failed (${Str.inspect(outcome.status)}): ${explanation}${artifact_note}")
+			Err(ScenarioFailed({ status: Str.inspect(outcome.status), explanation, artifact_note }))
 		}
 	}
 }
@@ -602,6 +971,7 @@ spec_parse = |path, source| {
 			for line in setup {
 				$compiled = $compiled.append(spec_setup(line)?)
 			}
+			spec_check_setup($compiled)?
 			for line in steps {
 				$compiled = $compiled.append(spec_step(line)?)
 			}
@@ -731,7 +1101,26 @@ spec_setup = |expr| {
 	at = spec_position(expr)
 	(op, fields) = match expr {
 		Form([Word("live-effects", _)], _) => Ok(("setup-live-effects", []))
-		Form([Word("live-effects", _), Word(scope, _)], _) if ["http", "time", "entropy"].contains(scope) => Ok(("setup-live-effects", [scope]))
+		Form([Word("live-effects", _), Word(scope, _)], _) if ["http", "time", "entropy", "tcp", "cmd"].contains(scope) => Ok(("setup-live-effects", [scope]))
+		Form([Word("tcp-fixture", _), Quoted(host, host_pos), port, Quoted(path, path_pos)], _) => {
+			if (host.is_empty() or host.contains(" ")) return Err(spec_error(host_pos, "Expected a host name without spaces in quotes"))
+			number = spec_number(port, "TCP port", 1, 65535)?
+			fixture = spec_fixture_path(path, path_pos)?
+			Ok(("setup-tcp-fixture", [host, number, fixture]))
+		}
+		Form([Word("process-fixture", _), program, Quoted(path, path_pos)], _) => {
+			(kind, name) = match program {
+				Quoted(text, _) if !text.is_empty() => Ok(("named", text))
+				Form([Word("asset", _), Quoted(alias, _)], _) if !alias.is_empty() => Ok(("asset", alias))
+				_ => Err(spec_error(spec_position(program), "Expected a program name in quotes or (asset \"alias\")"))
+			}?
+			fixture = spec_fixture_path(path, path_pos)?
+			Ok(("setup-process-fixture", [kind, name, fixture]))
+		}
+		Form([Word("job-inputs", _), Quoted(path, path_pos)], _) => {
+			fixture = spec_fixture_path(path, path_pos)?
+			Ok(("setup-job-inputs", [fixture]))
+		}
 		Form([Word("window-size", _), width, height], _) => {
 			w = spec_number(width, "window width", 1, 3840)?
 			h = spec_number(height, "window height", 1, 2160)?
@@ -742,12 +1131,19 @@ spec_setup = |expr| {
 			Ok(("setup-initial-time", [time]))
 		}
 		Form([Word("regional-fixture", _), Quoted(path, _)], _) => Ok(("setup-regional-fixture", [path]))
+		Form([Word("machine-id", _), Quoted(value, _)], _) if !value.is_empty() => Ok(("setup-machine-id", [value]))
 		Form([Word("worker-pool", _), value], _) => {
 			count = spec_number(value, "worker limit", 1, 32)?
 			Ok(("setup-worker-pool", [count]))
 		}
 		Form([Word(verb, _), Quoted(key, _), Quoted(value, _)], _) if ["local-storage", "session-storage"].contains(verb) =>
 			Ok(("setup-${verb}", [key, value]))
+		Form([Word("env", _), Quoted(key, key_pos), Quoted(value, _)], _) => {
+			if key.is_empty() or key.contains("=") or key.to_utf8().contains(0) {
+				return Err(spec_error(key_pos, "Expected a nonempty environment variable name without '=' or NUL"))
+			}
+			Ok(("setup-env", [key, value]))
+		}
 		_ => Err(spec_error(at, "Unknown setup form or invalid arguments"))
 	}?
 	Ok({ pos: at, op, fields })
@@ -833,6 +1229,39 @@ spec_step = |expr| {
 			top = spec_number(y, "pixel row", 0, 4095)?
 			delta = spec_number(tolerance, "channel tolerance", 0, 255)?
 			Ok(parts.concat([left, top, hex, delta]))
+		}
+		("expect-canvas-pixel", [locator, x, y, Quoted(hex, _), tolerance]) => {
+			parts = spec_locator(locator)?
+			left = spec_number(x, "pixel column", 0, 4095)?
+			top = spec_number(y, "pixel row", 0, 4095)?
+			delta = spec_number(tolerance, "channel tolerance", 0, 255)?
+			Ok(parts.concat([left, top, hex, delta]))
+		}
+		("wheel", [locator, x, y, dx, dy]) => {
+			parts = spec_locator(locator)?
+			position = spec_permille_pair(x, y)?
+			across = spec_number(dx, "horizontal scroll in DIPs", -10000, 10000)?
+			down = spec_number(dy, "vertical scroll in DIPs", -10000, 10000)?
+			Ok(parts.concat(position).concat([across, down]))
+		}
+		("ctrl-wheel", [locator, x, y, notches]) => {
+			parts = spec_locator(locator)?
+			position = spec_permille_pair(x, y)?
+			count = spec_number(notches, "wheel notches", -100, 100)?
+			Ok(parts.concat(position).append(count))
+		}
+		("pinch", [locator, x, y, factor]) => {
+			parts = spec_locator(locator)?
+			position = spec_permille_pair(x, y)?
+			scale = spec_scale(factor)?
+			Ok(parts.concat(position).append(scale))
+		}
+		("drag", [locator, x0, y0, x1, y1, steps]) => {
+			parts = spec_locator(locator)?
+			start = spec_permille_pair(x0, y0)?
+			finish = spec_permille_pair(x1, y1)?
+			count = spec_number(steps, "drag steps", 1, 1000)?
+			Ok(parts.concat(start).concat(finish).append(count))
 		}
 		("expect-list-rows", [locator, .. as keys]) => {
 			parts = spec_locator(locator)?
@@ -921,14 +1350,19 @@ spec_step = |expr| {
 		}
 		("pointer-cancel", [locator]) => spec_locator(locator)
 		("key-press", [locator, Quoted(key, key_at)]) => {
-			allowed = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]
-			if (!allowed.contains(key)) return Err(spec_error(key_at, "Expected a named navigation key"))
+			if (!spec_key_name(key)) return Err(spec_error(key_at, "Expected a named key such as \"ArrowLeft\", \"Enter\" or \"Ctrl+ArrowUp\""))
 			spec_locator(locator).map_ok(|parts| parts.append(key))
 		}
 		("set-slider", [locator, value]) | ("expect-slider", [locator, value]) => {
 			parts = spec_locator(locator)?
 			position = spec_number(value, "slider position", -2147483648, 2147483647)?
 			Ok(parts.append(position))
+		}
+		("set-range", [locator, low, high]) | ("expect-range", [locator, low, high]) => {
+			parts = spec_locator(locator)?
+			low_val = spec_number(low, "range low", -2147483648, 2147483647)?
+			high_val = spec_number(high, "range high", -2147483648, 2147483647)?
+			Ok(parts.append(low_val).append(high_val))
 		}
 		("close-window", [locator]) => spec_native_surface(locator, "window")
 		("dismiss", [locator]) => spec_native_surface(locator, "dialog")
@@ -1034,6 +1468,27 @@ spec_pointer_pair = |x, y| {
 	Ok([sample_x, sample_y])
 }
 
+## A position along a primitive's box in permille, for the canvas gestures.
+spec_permille_pair : SpecExpr, SpecExpr -> Try(List(Str), SpecIssue)
+spec_permille_pair = |x, y| {
+	across = spec_number(x, "x in permille", 0, 1000)?
+	down = spec_number(y, "y in permille", 0, 1000)?
+	Ok([across, down])
+}
+
+## A pinch's scale factor, kept as written for the host to parse.
+spec_scale : SpecExpr -> Try(Str, SpecIssue)
+spec_scale = |expr| {
+	bad = spec_error(spec_position(expr), "Expected a pinch scale factor from 0.05 through 20")
+	match expr {
+		Word(word, _) => {
+			scale = F64.from_str(word) ? |_| bad
+			if (scale >= 0.05 and scale <= 20.0) Ok(word) else Err(bad)
+		}
+		_ => Err(bad)
+	}
+}
+
 spec_pointer_points : List(SpecExpr), List(Str) -> Try(List(Str), SpecIssue)
 spec_pointer_points = |parts, collected| match parts {
 	[] => Ok(collected)
@@ -1070,6 +1525,21 @@ spec_texts = |nodes, problem| {
 		}
 	}
 	Ok($fields)
+}
+
+## A `key-press` key: a navigation or activation key, or `+`, `-` or `0`,
+## after any `Ctrl+`, `Shift+` and `Alt+` prefixes.
+spec_key_name : Str -> Bool
+spec_key_name = |key| {
+	keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Enter", "Space", "Escape", "+", "-", "0"]
+	if keys.contains(key) {
+		Bool.True
+	} else {
+		match ["Ctrl+", "Shift+", "Alt+"].find_first(|prefix| key.starts_with(prefix) and key != prefix) {
+			Ok(prefix) => spec_key_name(key.drop_prefix(prefix))
+			Err(_) => Bool.False
+		}
+	}
 }
 
 spec_locator : SpecExpr -> Try(List(Str), SpecIssue)
@@ -1114,13 +1584,67 @@ spec_native_surface = |expr, expected| {
 	}
 }
 
+# A fixture path is relative to the app and stays inside it, as the host
+# requires when it reads the file.
+spec_fixture_path : Str, SpecPos -> Try(Str, SpecIssue)
+spec_fixture_path = |path, pos| {
+	parts = path.replace_each("\\", "/").split_on("/")
+	absolute = path.starts_with("/") or path.starts_with("\\") or path.contains(":")
+	if path.is_empty() or absolute or parts.any(|part| part == "..") {
+		Err(spec_error(pos, "Expected a fixture path relative to the app, in quotes"))
+	} else {
+		Ok(path)
+	}
+}
+
+# Normalized relative fixture path for collision checks: Windows treats
+# separators and ASCII case as equivalent, and `./` is a no-op prefix.
+normalized_fixture_path : Str -> Str
+normalized_fixture_path = |path| Str.join_with(components(path).map(ascii_lower), "/")
+
+# Setup forms that only make sense once per target, or not beside each
+# other: a target is scripted once, each fixture file belongs to one
+# target, and a live effect has no fixtures.
+spec_check_setup : List(SpecStep) -> Try({}, SpecIssue)
+spec_check_setup = |setup| {
+	live = setup.keep_if(|step| step.op == "setup-live-effects").fold([], |scopes, step| scopes.concat(step.fields))
+	var $seen = []
+	var $paths = []
+	var $env_names = []
+	for step in setup {
+		if step.op == "setup-env" {
+			name = ascii_lower(step.fields.first() ?? "")
+			if $env_names.contains(name) {
+				return Err(spec_error(step.pos, "This environment variable is already set in this setup"))
+			}
+			$env_names = $env_names.append(name)
+		}
+		(effect, target, path) = match step.op {
+			"setup-tcp-fixture" => ("tcp", step.fields.take_first(2), step.fields.last() ?? "")
+			"setup-process-fixture" => ("cmd", step.fields.take_first(2), step.fields.last() ?? "")
+			"setup-job-inputs" => ("job-inputs", [], step.fields.last() ?? "")
+			_ => ("", [], "")
+		}
+		key = [effect].concat(target)
+		if !effect.is_empty() {
+			if ($seen.contains(key)) return Err(spec_error(step.pos, "This target already has a fixture in this setup"))
+			normalized = normalized_fixture_path(path)
+			if ($paths.contains(normalized)) return Err(spec_error(step.pos, "Another fixture in this setup already uses this path"))
+			if (live.contains(effect)) return Err(spec_error(step.pos, "A spec with (live-effects ${effect}) uses the real effect, so it cannot also script a fixture for it"))
+			$seen = $seen.append(key)
+			$paths = $paths.append(normalized)
+		}
+	}
+	Ok({})
+}
+
 spec_screenshot_name : Str, SpecPos -> Try(Str, SpecIssue)
 spec_screenshot_name = |name, pos|
 	if (valid_asset_name(name)) Ok(name) else Err(spec_error(pos, "Expected a Windows-safe screenshot name"))
 
 spec_locator_parts : SpecExpr -> Try(List(Str), SpecIssue)
 spec_locator_parts = |expr| {
-	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "toolbar", "toolbar-button", "tree-view", "slider", "shader-view"]
+	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "progress-ring", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
 	match expr {
 		Form([Word("within", _), outer, inner], _) => {
 			left = spec_locator_parts(outer)?
@@ -1220,7 +1744,20 @@ fuzz! = |check| {
 		_ => return Err(FuzzHost)
 	}
 	ensure_dir!("build")?
-	roc!(["build", "--fuzz", target, "--output=build/fuzz"], "build the roc-fuzz suite")?
+	variant = choose_variant!("", Bool.False)?
+	stage = Env.create_temp_dir_in!(Path.utf8("build"), ".windows-")?.display()
+	built = match select_variant!(variant, stage) {
+		Ok(selection) => {
+			compiled = roc!(["build", "--fuzz", target, "--output=build/fuzz"], "build the roc-fuzz suite")
+			match verify_variant!(selection) {
+				Ok({}) => compiled
+				Err(problem) => Err(problem)
+			}
+		}
+		Err(problem) => Err(problem)
+	}
+	Path.delete_all!(Path.utf8(stage)) ?? {}
+	built?
 	program = Path.absolute!(Path.utf8("build/fuzz"))?.to_os_str()
 	listed = Cmd.new(program).args([OsStr.from_str("--list-targets")]).capture!()?
 	for name in listed.split_on("\n").map(Str.trim).drop_if(Str.is_empty) {
@@ -1232,40 +1769,41 @@ fuzz! = |check| {
 	Ok({})
 }
 
-build! : BuildOptions => Try({ dir : Str, name : Str, target : Str }, _)
-build! = |{ target, optimization }| {
+build! : BuildOptions => Try({ dir : Str, name : Str, target : Str, variant : Variant }, _)
+build! = |{ config, target, optimization }| {
 	settings = app_metadata!()?
-	build_with_metadata!(target, settings, Shipping(optimization))
+	variant = choose_variant!(config, Bool.False)?
+	build_with_metadata!(target, settings, Shipping(optimization), variant)
 }
 
-build_with_metadata! = |requested, settings, profile| {
+build_with_metadata! = |requested, settings, profile, variant| {
 	own = windows_target!()
 	target = if (!requested.is_empty()) requested else if (own.is_empty()) "x64mingw" else own
 	parent = match profile {
 		ScenarioRunner(_) => "build/spec-executables"
 		Shipping(_) | Development => "build"
 	}
-	build_in!(target, settings, profile, parent)
+	build_in!(target, settings, profile, variant, parent)
 }
 
-build_in! = |target, settings, profile, parent| {
+build_in! = |target, settings, profile, variant, parent| {
 	entry = entry!()?
 	dir = "${parent}/${target}"
 	name = app_name(Env.cwd!()?.display())
 	ensure_dir!(parent)?
 	stage = Env.create_temp_dir_in!(Path.utf8(parent), ".windows-")?.display()
-	outcome = stage_build!(entry, name, target, stage, dir, settings, profile)
+	outcome = stage_build!(entry, name, target, stage, dir, settings, profile, variant)
 	match outcome {
 		Err(BuildRecovery(_)) => {}
 		_ => Path.delete_all!(Path.utf8(stage)) ?? {}
 	}
 	outcome?
-	Stdout.line!("Built ${dir}/${name}.exe")?
-	Ok({ dir, name, target })
+	Stdout.line!("Built ${dir}/${name}.exe${variant_note(variant)}")?
+	Ok({ dir, name, target, variant })
 }
 
-stage_build! : Str, Str, Str, Str, Str, AppMetadata, BuildProfile => Try({}, _)
-stage_build! = |entry, name, target, stage, dir, settings, profile| {
+stage_build! : Str, Str, Str, Str, Str, AppMetadata, BuildProfile, Variant => Try({}, _)
+stage_build! = |entry, name, target, stage, dir, settings, profile, variant| {
 	fresh = "${stage}/candidate"
 	backup = "${stage}/previous"
 	ensure_dir!(fresh)?
@@ -1282,14 +1820,20 @@ stage_build! = |entry, name, target, stage, dir, settings, profile| {
 		Shipping(Size) | ScenarioRunner(Size) => "size"
 		Shipping(Dev) | ScenarioRunner(Dev) | Development => "dev"
 	}
-	roc!(["build", entry, "--target=${target}", "--opt=${optimization}", "--output=${program}"], "build")?
+	# The variant is copied after the assets, just before Roc reads it, and
+	# checked again afterwards: another build in this folder may have
+	# replaced config/selected/ while Roc was reading it.
+	selection = select_variant!(variant, stage)?
+	compiled = roc!(["build", entry, "--target=${target}", "--opt=${optimization}", "--output=${program}"], "build")
+	verify_variant!(selection)?
+	compiled?
 	image = Path.utf8(program)
 	if !Path.is_file!(image)? {
 		return Err(MissingExecutable(program))
 	}
 	linked = gui_executable(Path.read_bytes!(image)?, target)?
 	binary = match profile {
-		Shipping(_) => strip_link_metadata(linked) ? |detail| BadExecutable(detail)
+		Shipping(_) => strip_link_metadata(linked) ? |detail| BadExecutable(format_pe_strip_error(detail))
 		_ => linked
 	}
 	app_resources = match settings.display_name {
@@ -1297,16 +1841,15 @@ stage_build! = |entry, name, target, stage, dir, settings, profile| {
 		Ok(title) => icon_resources.append(display_name_resource(title))
 	}
 	asset_resources = if (catalog.keys().is_empty()) app_resources else app_resources.append(asset_catalog_resource(catalog))
-	policy_resources = if (settings.origins.is_empty()) asset_resources else asset_resources.append(capability_resource(settings.origins))
 	resources = match profile {
-		ScenarioRunner(_) => policy_resources.append(execution_resource("roc-windows-scenario-1"))
-		Development => policy_resources.append(execution_resource("roc-windows-development-1"))
-		Shipping(_) => policy_resources
+		ScenarioRunner(_) => asset_resources.append(execution_resource("roc-windows-scenario-1"))
+		Development => asset_resources.append(execution_resource("roc-windows-development-1"))
+		Shipping(_) => asset_resources
 	}
 	updated = if resources.is_empty() {
 		binary
 	} else {
-		pe_with_resources(binary, resources) ? |detail| BadExecutable(detail)
+		pe_with_resources(binary, resources) ? |detail| BadExecutable(format_pe_resource_error(detail))
 	}
 	Path.write_bytes!(image, updated)?
 	for notice in ["LICENSE", "THIRD_PARTY_LICENSES.md"] {
@@ -1383,10 +1926,39 @@ little_endian : List(U8), U64, U64 -> U64
 little_endian = |bytes, start, len|
 	bytes.sublist({ start, len }).fold({ number: 0, shift: 0 }, |acc, byte| { number: acc.number + byte.to_u64().shl_wrap(acc.shift), shift: acc.shift + 8 }).number
 
+PeStripError : [
+	InvalidSectionsOrDirectories,
+	SignedImage,
+	InvalidSymbolOrStringTable,
+	UnsupportedAlignment,
+	TrailingDataAfterSymbols,
+	SectionOutsideImage,
+	InvalidLongSectionName,
+	ExpectedDiscardableDwarf,
+	LiveSectionAfterDebug,
+	InvalidImageSize,
+	DirectoryReferencesDiscarded,
+]
+
+format_pe_strip_error : PeStripError -> Str
+format_pe_strip_error = |err| match err {
+	InvalidSectionsOrDirectories => "invalid PE sections or data directories"
+	SignedImage => "refusing to strip a signed image"
+	InvalidSymbolOrStringTable => "invalid PE symbol or string table"
+	UnsupportedAlignment => "the executable's alignment is unsupported"
+	TrailingDataAfterSymbols => "unexpected data after the PE symbol table"
+	SectionOutsideImage => "a PE section extends outside the linked image"
+	InvalidLongSectionName => "invalid PE long section name"
+	ExpectedDiscardableDwarf => "expected a discardable DWARF section"
+	LiveSectionAfterDebug => "live section follows PE debug data"
+	InvalidImageSize => "invalid PE image size"
+	DirectoryReferencesDiscarded => "a PE data directory references discarded data"
+}
+
 # LLD appends DWARF sections and the COFF symbol table to Roc's linked image.
 # Remove that suffix before adding app resources so live sections keep their
 # file offsets and RVAs. The Build ID remains available for crash reports.
-strip_link_metadata : List(U8) -> Try(List(U8), Str)
+strip_link_metadata : List(U8) -> Try(List(U8), PeStripError)
 strip_link_metadata = |bytes| {
 	pe = little_endian(bytes, 60, 4)
 	header = pe + 24
@@ -1396,25 +1968,25 @@ strip_link_metadata = |bytes| {
 	headers_end = little_endian(bytes, header + 60, 4)
 	directories = little_endian(bytes, header + 108, 4)
 	if count == 0 or count > 96 or directories < 5 or 112 + 8 * directories > header_size or table + 40 * count > headers_end or headers_end > bytes.len() {
-		return Err("invalid PE sections or data directories")
+		return Err(InvalidSectionsOrDirectories)
 	}
-	if (little_endian(bytes, header + 144, 8) != 0) return Err("refusing to strip a signed image")
+	if (little_endian(bytes, header + 144, 8) != 0) return Err(SignedImage)
 	symbols_at = little_endian(bytes, pe + 12, 4)
 	symbols_count = little_endian(bytes, pe + 16, 4)
 	if (symbols_at == 0 and symbols_count == 0) return Ok(bytes)
 	strings_at = symbols_at + 18 * symbols_count
 	strings_size = little_endian(bytes, strings_at, 4)
 	if symbols_at < headers_end or strings_size < 4 or strings_at + strings_size > bytes.len() {
-		return Err("invalid PE symbol or string table")
+		return Err(InvalidSymbolOrStringTable)
 	}
 	file_align = little_endian(bytes, header + 36, 4)
 	mem_align = little_endian(bytes, header + 32, 4)
 	if file_align < 512 or file_align > 65536 or mem_align < file_align or mem_align > 65536 {
-		return Err("the executable's alignment is unsupported")
+		return Err(UnsupportedAlignment)
 	}
 	symbols_end = strings_at + strings_size
 	if bytes.len() > align_to(symbols_end, file_align) or bytes.drop_first(symbols_end).any(|byte| byte != 0) {
-		return Err("unexpected data after the PE symbol table")
+		return Err(TrailingDataAfterSymbols)
 	}
 	strings = bytes.sublist({ start: strings_at, len: strings_size })
 	var $live_count = 0
@@ -1430,17 +2002,17 @@ strip_link_metadata = |bytes| {
 		raw_at = little_endian(bytes, section + 20, 4)
 		flags = little_endian(bytes, section + 36, 4)
 		if raw_size != 0 and (raw_at < headers_end or raw_at + raw_size > symbols_at) {
-			return Err("a PE section extends outside the linked image")
+			return Err(SectionOutsideImage)
 		}
 		if name.first() == Ok('/') {
-			offset = U64.from_str(Str.from_utf8_lossy(name.drop_first(1).split_on(0).first() ?? [])) ? |_| "invalid PE long section name"
+			offset = U64.from_str(Str.from_utf8_lossy(name.drop_first(1).split_on(0).first() ?? [])) ? |_| InvalidLongSectionName
 			is_debug = offset >= 4 and offset < strings_size and strings.sublist({ start: offset, len: 7 }) == ".debug_".to_utf8()
 			if !is_debug or flags != 0x42000040 or raw_at < $live_file_end or rva < $live_memory_end {
-				return Err("expected a discardable DWARF section")
+				return Err(ExpectedDiscardableDwarf)
 			}
 			$debug_size = $debug_size + raw_size
 		} else {
-			if ($live_count != index) return Err("live section follows PE debug data")
+			if ($live_count != index) return Err(LiveSectionAfterDebug)
 			$live_count = $live_count + 1
 			$live_file_end = $live_file_end.max(raw_at + raw_size)
 			$live_memory_end = $live_memory_end.max(rva + memory_size.max(raw_size))
@@ -1448,12 +2020,12 @@ strip_link_metadata = |bytes| {
 	}
 	init_size = little_endian(bytes, header + 8, 4)
 	if $live_count == 0 or $debug_size > init_size or align_to($live_memory_end, mem_align) > 0xffffffff {
-		return Err("invalid PE image size")
+		return Err(InvalidImageSize)
 	}
 	for index in (0.U64).until(directories) {
 		dir = header + 112 + 8 * index
 		if little_endian(bytes, dir, 4) + little_endian(bytes, dir + 4, 4) > $live_memory_end {
-			return Err("a PE data directory references discarded data")
+			return Err(DirectoryReferencesDiscarded)
 		}
 	}
 	Ok(
@@ -1525,24 +2097,34 @@ copy_assets! = |entries, destination| {
 	Ok({})
 }
 
+AssetCatalogError : [InvalidJsonObject, TooManyAssets, InvalidAlias(Str), UnsafePath(Str)]
+
+format_asset_catalog_error : AssetCatalogError -> Str
+format_asset_catalog_error = |err| match err {
+	InvalidJsonObject => "expected a JSON object mapping asset names to paths relative to assets/"
+	TooManyAssets => "declare at most 64 named assets"
+	InvalidAlias(name) => "invalid name ${Str.inspect(name)}"
+	UnsafePath(name) => "${name} must use a Windows-safe path relative to assets/"
+}
+
 asset_catalog! : () => Try(AssetCatalog, _)
 asset_catalog! = || {
 	path = Path.utf8(asset_manifest)
 	if (!Path.exists!(path)?) return Ok(Dict.empty())
 	source = Path.read_utf8!(path)?
-	parse_asset_catalog(source).map_err(|detail| InvalidAssetCatalog(detail))
+	parse_asset_catalog(source).map_err(|detail| InvalidAssetCatalog(format_asset_catalog_error(detail)))
 }
 
-parse_asset_catalog : Str -> Try(AssetCatalog, Str)
+parse_asset_catalog : Str -> Try(AssetCatalog, AssetCatalogError)
 parse_asset_catalog = |source| {
 	catalog : AssetCatalog
-	catalog = Json.parse(source) ? |_| "expected a JSON object mapping asset names to paths relative to assets/"
-	if (catalog.keys().len() > 64) return Err("declare at most 64 named assets")
+	catalog = Json.parse(source) ? |_| InvalidJsonObject
+	if (catalog.keys().len() > 64) return Err(TooManyAssets)
 	for name in catalog.keys() {
 		path = catalog.get(name) ?? ""
-		if (!valid_asset_alias(name)) return Err("invalid name ${Str.inspect(name)}")
+		if (!valid_asset_alias(name)) return Err(InvalidAlias(name))
 		if path.count_utf8_bytes() > 240 or !path.split_on("/").all(valid_asset_name) {
-			return Err("${name} must use a Windows-safe path relative to assets/")
+			return Err(UnsafePath(name))
 		}
 	}
 	Ok(catalog)
@@ -1620,7 +2202,12 @@ package! : PackageOptions => Try({}, _)
 package! = |options| {
 	settings = app_metadata!()?
 	metadata = merge_metadata({ id: options.id, version: options.version, publisher: options.publisher }, settings.installer)
-	built = build_with_metadata!(options.target, settings, Shipping(options.optimization))?
+	variant = choose_variant!(options.config, Bool.False)?
+	match variant {
+		Chosen(chosen) if development_variant(chosen) => return Err(PackageDevelopmentVariant(chosen))
+		_ => {}
+	}
+	built = build_with_metadata!(options.target, settings, Shipping(options.optimization), variant)?
 	extension = if (options.format == Msi) "msi" else "zip"
 	ensure_dir!("dist")?
 	output = "dist/${built.name}-${built.target}.${extension}"
@@ -1636,72 +2223,117 @@ package! = |options| {
 	}
 	Path.delete_all!(stage) ?? {}
 	saved?
-	Stdout.line!("Packaged ${output}")
+	Stdout.line!("Packaged ${output}${variant_note(variant)}")
 }
 
 empty_metadata : MsiMetadata
 empty_metadata = { id: "", version: "", publisher: "" }
 
 empty_app_metadata : AppMetadata
-empty_app_metadata = { installer: empty_metadata, icon: Err(Missing), display_name: Err(Missing), origins: [] }
+empty_app_metadata = { installer: empty_metadata, icon: Err(Missing), display_name: Err(Missing) }
 
-parse_metadata : Str -> Try(AppMetadata, Str)
-parse_metadata = |source| {
-	fields = manifest_fields(source)?
-	known_fields(fields, ["id", "version", "publisher", "icon", "display_name", "capabilities"])?
-	display_name = optional_manifest_text(fields, "display_name")?
-	match display_name {
-		Ok(title) if !valid_display_name(title) => return Err("display_name must be a Windows-safe ASCII name of at most 64 bytes")
-		_ => {}
-	}
-	id = optional_manifest_text(fields, "id")?
-	version = optional_manifest_text(fields, "version")?
-	publisher = optional_manifest_text(fields, "publisher")?
-	icon = optional_manifest_text(fields, "icon")?
-	origins = match fields.get("capabilities") {
-		Ok(policy) => parse_capabilities(policy)?
-		Err(_) => []
-	}
-	Ok({ installer: { id: id ?? "", version: version ?? "", publisher: publisher ?? "" }, icon, display_name, origins })
+ManifestJsonError : [
+	TooLarge,
+	ExpectedObject,
+	ExpectedString,
+	UnterminatedString,
+	InvalidFieldName,
+	DuplicateField(Str),
+	ExpectedColon(Str),
+	NestedTooDeeply,
+	UnbalancedValue,
+	UnterminatedValue,
+	ExpectedObjectEnd,
+]
+
+MetadataError : [
+	Json(ManifestJsonError),
+	MovedCapabilities,
+	UnknownField(Str),
+	FieldNotString(Str),
+	InvalidDisplayName,
+]
+
+format_manifest_json_error : ManifestJsonError -> Str
+format_manifest_json_error = |err| match err {
+	TooLarge => "manifest must be at most 64 KiB"
+	ExpectedObject => "expected a JSON object"
+	ExpectedString => "expected a JSON string"
+	UnterminatedString => "unterminated JSON string"
+	InvalidFieldName => "invalid JSON field name"
+	DuplicateField(key) => "duplicate field ${key}"
+	ExpectedColon(key) => "expected a colon after ${key}"
+	NestedTooDeeply => "JSON value is nested too deeply"
+	UnbalancedValue => "unbalanced JSON value"
+	UnterminatedValue => "unterminated JSON value"
+	ExpectedObjectEnd => "expected the end of a JSON object"
 }
 
-optional_manifest_text : Dict(Str, Str), Str -> Try(Try(Str, [Missing]), Str)
+format_metadata_error : MetadataError -> Str
+format_metadata_error = |err| match err {
+	Json(json_err) => format_manifest_json_error(json_err)
+	MovedCapabilities => moved_capabilities
+	UnknownField(name) => "unknown field ${name}"
+	FieldNotString(key) => "${key} must be a string"
+	InvalidDisplayName => "display_name must be a Windows-safe ASCII name of at most 64 bytes"
+}
+
+parse_metadata : Str -> Try(AppMetadata, MetadataError)
+parse_metadata = |source| {
+	fields = manifest_fields(source) ? |err| Json(err)
+	if fields.contains("capabilities") {
+		return Err(MovedCapabilities)
+	}
+	known_fields(fields, ["id", "version", "publisher", "icon", "display_name"]) ? |UnknownField(name)| UnknownField(name)
+	display_name = optional_manifest_text(fields, "display_name") ? |FieldNotString(key)| FieldNotString(key)
+	match display_name {
+		Ok(title) if !valid_display_name(title) => return Err(InvalidDisplayName)
+		_ => {}
+	}
+	id = optional_manifest_text(fields, "id") ? |FieldNotString(key)| FieldNotString(key)
+	version = optional_manifest_text(fields, "version") ? |FieldNotString(key)| FieldNotString(key)
+	publisher = optional_manifest_text(fields, "publisher") ? |FieldNotString(key)| FieldNotString(key)
+	icon = optional_manifest_text(fields, "icon") ? |FieldNotString(key)| FieldNotString(key)
+	Ok({ installer: { id: id ?? "", version: version ?? "", publisher: publisher ?? "" }, icon, display_name })
+}
+
+optional_manifest_text : Dict(Str, Str), Str -> Try(Try(Str, [Missing]), [FieldNotString(Str)])
 optional_manifest_text = |fields, key| match fields.get(key) {
 	Ok(raw) => {
 		value : Str
-		value = Json.parse(raw) ? |_| "${key} must be a string"
+		value = Json.parse(raw) ? |_| FieldNotString(key)
 		Ok(Ok(value))
 	}
 	Err(_) => Ok(Err(Missing))
 }
 
-known_fields : Dict(Str, Str), List(Str) -> Try({}, Str)
+known_fields : Dict(Str, Str), List(Str) -> Try({}, [UnknownField(Str)])
 known_fields = |fields, allowed| match fields.keys().find_first(|name| !allowed.contains(name)) {
-	Ok(name) => Err("unknown field ${name}")
+	Ok(name) => Err(UnknownField(name))
 	Err(_) => Ok({})
 }
 
 # Keep JSON value slices so each schema can reject duplicate field names
 # before decoding its values. All recognized values below are parsed by Json.
-manifest_fields : Str -> Try(Dict(Str, Str), Str)
+manifest_fields : Str -> Try(Dict(Str, Str), ManifestJsonError)
 manifest_fields = |source| {
 	bytes = source.to_utf8()
-	if (bytes.len() > 65_536) return Err("manifest must be at most 64 KiB")
+	if (bytes.len() > 65_536) return Err(TooLarge)
 	first = manifest_gap(bytes, 0)
-	if (bytes.get(first) != Ok('{')) return Err("expected a JSON object")
+	if (bytes.get(first) != Ok('{')) return Err(ExpectedObject)
 	var $at = manifest_gap(bytes, first + 1)
 	var $fields = Dict.empty()
 	if bytes.get($at) != Ok('}') {
 		while $at < bytes.len() {
-			end = manifest_quote_end(bytes, $at)?
+			end = manifest_quote_end(bytes, $at) ? lift_quote_err
 			key_source = Str.from_utf8_lossy(bytes.sublist({ start: $at, len: end - $at }))
 			key : Str
-			key = Json.parse(key_source) ? |_| "invalid JSON field name"
-			if ($fields.get(key).is_ok()) return Err("duplicate field ${key}")
+			key = Json.parse(key_source) ? |_| InvalidFieldName
+			if ($fields.get(key).is_ok()) return Err(DuplicateField(key))
 			colon = manifest_gap(bytes, end)
-			if (bytes.get(colon) != Ok(':')) return Err("expected a colon after ${key}")
+			if (bytes.get(colon) != Ok(':')) return Err(ExpectedColon(key))
 			start = manifest_gap(bytes, colon + 1)
-			stop = manifest_value_end(bytes, start)?
+			stop = manifest_value_end(bytes, start) ? lift_value_err
 			$fields = $fields.insert(key, Str.from_utf8_lossy(bytes.sublist({ start, len: stop - start })).trim())
 			$at = stop
 			if (bytes.get($at) != Ok(',')) break
@@ -1709,9 +2341,24 @@ manifest_fields = |source| {
 		}
 	}
 	if bytes.get($at) != Ok('}') or manifest_gap(bytes, $at + 1) != bytes.len() {
-		return Err("expected the end of a JSON object")
+		return Err(ExpectedObjectEnd)
 	}
 	Ok($fields)
+}
+
+lift_quote_err : [ExpectedString, UnterminatedString] -> ManifestJsonError
+lift_quote_err = |err| match err {
+	ExpectedString => ExpectedString
+	UnterminatedString => UnterminatedString
+}
+
+lift_value_err : [ExpectedString, UnterminatedString, NestedTooDeeply, UnbalancedValue, UnterminatedValue] -> ManifestJsonError
+lift_value_err = |err| match err {
+	ExpectedString => ExpectedString
+	UnterminatedString => UnterminatedString
+	NestedTooDeeply => NestedTooDeeply
+	UnbalancedValue => UnbalancedValue
+	UnterminatedValue => UnterminatedValue
 }
 
 manifest_gap : List(U8), U64 -> U64
@@ -1723,33 +2370,36 @@ manifest_gap = |bytes, start| {
 	$at
 }
 
-manifest_quote_end : List(U8), U64 -> Try(U64, Str)
+manifest_quote_end : List(U8), U64 -> Try(U64, [ExpectedString, UnterminatedString])
 manifest_quote_end = |bytes, start| {
-	if (bytes.get(start) != Ok('"')) return Err("expected a JSON string")
+	if (bytes.get(start) != Ok('"')) return Err(ExpectedString)
 	var $at = start + 1
 	while $at < bytes.len() {
 		byte = bytes.get($at) ?? 0
 		if (byte == '"') return Ok($at + 1)
 		$at = $at + (if (byte == '\\') 2 else 1)
 	}
-	Err("unterminated JSON string")
+	Err(UnterminatedString)
 }
 
-manifest_value_end : List(U8), U64 -> Try(U64, Str)
+manifest_value_end : List(U8), U64 -> Try(U64, [ExpectedString, UnterminatedString, NestedTooDeeply, UnbalancedValue, UnterminatedValue])
 manifest_value_end = |bytes, start| {
 	var $at = start
 	var $closing = []
 	while $at < bytes.len() {
 		byte = bytes.get($at) ?? 0
 		if byte == '"' {
-			$at = manifest_quote_end(bytes, $at)?
+			$at = manifest_quote_end(bytes, $at) ? |err| match err {
+				ExpectedString => ExpectedString
+				UnterminatedString => UnterminatedString
+			}
 		} else {
 			if byte == '{' or byte == '[' {
-				if ($closing.len() >= 16) return Err("JSON value is nested too deeply")
+				if ($closing.len() >= 16) return Err(NestedTooDeeply)
 				$closing = $closing.append(if (byte == '{') '}' else ']')
 			} else if byte == '}' or byte == ']' {
 				if ($closing.is_empty()) return Ok($at)
-				if ($closing.last() != Ok(byte)) return Err("unbalanced JSON value")
+				if ($closing.last() != Ok(byte)) return Err(UnbalancedValue)
 				$closing = $closing.drop_last(1)
 			} else if byte == ',' and $closing.is_empty() {
 				return Ok($at)
@@ -1757,65 +2407,13 @@ manifest_value_end = |bytes, start| {
 			$at = $at + 1
 		}
 	}
-	Err("unterminated JSON value")
+	Err(UnterminatedValue)
 }
 
-parse_capabilities : Str -> Try(List(Str), Str)
-parse_capabilities = |source| {
-	fields = manifest_fields(source)?
-	known_fields(fields, ["version", "http"])?
-	version : U64
-	version = Json.parse(fields.get("version") ?? "") ? |_| "capabilities requires version 1"
-	if (version != 1) return Err("capabilities requires version 1")
-	http = match fields.get("http") {
-		Ok(value) => manifest_fields(value)?
-		Err(_) => return Ok([])
-	}
-	known_fields(http, ["origins"])?
-	declared : List(Str)
-	declared = Json.parse(http.get("origins") ?? "") ? |_| "http.origins must be an array of strings"
-	if (declared.len() > 64) return Err("declare at most 64 HTTP origins")
-	var $origins = []
-	for value in declared {
-		origin = canonical_origin(value)?
-		if ($origins.contains(origin)) return Err("duplicate HTTP origin ${origin}")
-		$origins = $origins.append(origin)
-	}
-	Ok($origins.sort_with(compare_name_text))
-}
-
-canonical_origin : Str -> Try(Str, Str)
-canonical_origin = |value| {
-	error = "expected an exact HTTP or HTTPS origin with an ASCII DNS name or IPv4 address"
-	parts = value.split_first("://") ? |_| error
-	scheme = ascii_lower(parts.before)
-	default = match scheme {
-		"http" => 80.U16
-		"https" => 443.U16
-		_ => return Err(error)
-	}
-	(host, port) = match parts.after.split_on(":") {
-		[name] => (ascii_lower(name), default)
-		[name, text] if text.to_utf8().all(|byte| byte >= '0' and byte <= '9') => (ascii_lower(name), U16.from_str(text) ? |_| error)
-		_ => return Err(error)
-	}
-	labels = host.split_on(".")
-	if port == 0 or host.count_utf8_bytes() > 253 or !labels.all(valid_dns_label) {
-		return Err(error)
-	}
-	if host.to_utf8().all(|byte| byte == '.' or (byte >= '0' and byte <= '9')) {
-		if labels.len() != 4 or !labels.all(|label| U8.from_str(label).map_ok(U8.to_str) == Ok(label)) {
-			return Err(error)
-		}
-	}
-	Ok("${scheme}://${host}:${port.to_str()}")
-}
-
-valid_dns_label : Str -> Bool
-valid_dns_label = |label| {
-	bytes = label.to_utf8()
-	!bytes.is_empty() and bytes.len() <= 63 and !label.starts_with("-") and !label.ends_with("-") and bytes.all(|byte| (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or byte == '-')
-}
+# windows.json says what the package is. What the app uses and may reach is
+# stated in Roc, in the app's `native` features, and checked by the host.
+moved_capabilities : Str
+moved_capabilities = "capabilities no longer belong here; grant HTTP origins in the app's native export instead, as in native = Win.Features.use([Win.Features.http({ origins: [\"https://api.example.com\"] })]) (see \"Select native features\" in docs/apps.adoc)"
 
 valid_display_name : Str -> Bool
 valid_display_name = |name|
@@ -1838,7 +2436,7 @@ app_metadata! = || {
 	path = Path.utf8(app_manifest)
 	if Path.exists!(path)? {
 		source = Path.read_utf8!(path)?
-		parse_metadata(source).map_err(|problem| InvalidManifest(problem))
+		parse_metadata(source).map_err(|problem| InvalidManifest(format_metadata_error(problem)))
 	} else Ok(empty_app_metadata)
 }
 
@@ -2158,6 +2756,13 @@ explain = |problem|
 		InvalidPlatform(path) => "Cannot put ${path} in a Roc app header."
 		DifferentDrive => "Place the app on the same drive as the local platform or use a platform URL."
 		PathErr(error, path) => "Could not access ${path.display()} (${Str.inspect(error)})."
+		NoConfigFolder(name) => "--config ${name} needs build variants in ${config_root}/, and this app has no ${config_root}/ folder."
+		InvalidVariant(path) => "Expected a build variant folder named with lowercase letters, digits and hyphens at ${path}."
+		UnknownVariant(name, available) => if (available.is_empty()) "Expected build variant folders in ${config_root}/, such as ${config_root}/${name}/." else "There is no build variant ${config_root}/${name}/. This app has ${Str.join_with(available, ", ")}. Choose one with --config."
+		MissingVariantFile(path, example) => "${path} is missing. It is kept out of git: copy ${example} to it and fill it in."
+		VariantReplaced(name) => "Another build replaced ${selected_config}/ while this one was using config ${name}. Run one build at a time in an app folder, then build again."
+		SelectionBlocked(name, detail) => "Could not copy config ${name} to ${selected_config}/ (${detail}). Another build in this app folder may be using it, or a program may have one of its files open. Run one build at a time in an app folder, then build again."
+		PackageDevelopmentVariant(name) => "Refusing to package config ${name}: dev and dev-* variants are for development. Choose another with --config."
 		other => Str.inspect(other)
 	}
 
@@ -2180,7 +2785,7 @@ expect spec_parse("broken.scm", "(test \"a\"\n  (steps\n    (clik (button \"Add\
 expect {
 	source =
 		\\(demo "run"
-		\\  (setup (window-size 640 480) (live-effects http))
+		\\  (setup (window-size 640 480) (live-effects http) (machine-id "machine-a"))
 		\\  (steps
 		\\    (expect-checked (within (test-id "row") (checkbox "Read")) #t)
 		\\    (stub-http "OK" :url "http://localhost/" :status 201 :headers (("content-type" "text/plain")))
@@ -2198,6 +2803,7 @@ expect {
 		steps: [
 			("setup-window-size", ["640", "480"]),
 			("setup-live-effects", ["http"]),
+			("setup-machine-id", ["machine-a"]),
 			("expect-checked", ["2", "test-id", "row", "checkbox", "Read", "true"]),
 			("stub-http", ["http://localhost/", "201", "", "1", "content-type", "text/plain"]),
 			("expect-request", ["1", "2", "method", "GET", "timeout", "25"]),
@@ -2208,6 +2814,71 @@ expect {
 }
 
 expect {
+	source =
+		\\(test "bind"
+		\\  (setup
+		\\    (tcp-fixture "ldap.test" 389 "tests/fixtures/bind.tcp")
+		\\    (process-fixture "git" "tests/fixtures/git-status.run")
+		\\    (process-fixture (asset "tool") "tests/fixtures/tool.run")
+		\\    (job-inputs "tests/fixtures/ntlm.inputs")
+		\\    (live-effects http))
+		\\  (steps (await-work)))
+		\\
+	spec_parse("io.scm", source).map_ok(|scenario| scenario.steps.map(|step| (step.op, step.fields))) == Ok([
+		("setup-tcp-fixture", ["ldap.test", "389", "tests/fixtures/bind.tcp"]),
+		("setup-process-fixture", ["named", "git", "tests/fixtures/git-status.run"]),
+		("setup-process-fixture", ["asset", "tool", "tests/fixtures/tool.run"]),
+		("setup-job-inputs", ["tests/fixtures/ntlm.inputs"]),
+		("setup-live-effects", ["http"]),
+		("await-work", []),
+	])
+}
+
+expect spec_parse("live.scm", "(test \"a\" (setup (live-effects tcp) (live-effects cmd)) (steps (await-work)))").map_ok(|scenario| scenario.steps.map(|step| (step.op, step.fields))) ==
+	Ok([("setup-live-effects", ["tcp"]), ("setup-live-effects", ["cmd"]), ("await-work", [])])
+
+# The same endpoint on another port, or the same name as a path and as an
+# asset, are different targets, each with its own fixture file.
+expect spec_parse("targets.scm", "(test \"a\" (setup (tcp-fixture \"h\" 1 \"a1.tcp\") (tcp-fixture \"h\" 2 \"a2.tcp\") (process-fixture \"t\" \"t-named.run\") (process-fixture (asset \"t\") \"t-asset.run\")) (steps (await-work)))").is_ok()
+
+expect spec_parse("same-path.scm", "(test \"a\"\n  (setup\n    (tcp-fixture \"h\" 1 \"tests/fixtures/a.tcp\")\n    (tcp-fixture \"h\" 2 \"./tests\\\\Fixtures/A.tcp\"))\n  (steps (await-work)))") ==
+	Err({ pos: { line: 4, column: 5 }, message: "Another fixture in this setup already uses this path" })
+
+expect spec_parse("cross-kind-path.scm", "(test \"a\" (setup (tcp-fixture \"h\" 1 \"shared.fix\") (process-fixture \"t\" \"shared.fix\")) (steps (await-work)))") ==
+	Err({ pos: { line: 1, column: 51 }, message: "Another fixture in this setup already uses this path" })
+
+expect spec_parse("twice.scm", "(test \"a\"\n  (setup\n    (tcp-fixture \"h\" 1 \"a.tcp\")\n    (tcp-fixture \"h\" 1 \"b.tcp\"))\n  (steps (await-work)))") ==
+	Err({ pos: { line: 4, column: 5 }, message: "This target already has a fixture in this setup" })
+
+expect spec_parse("live.scm", "(test \"a\" (setup (live-effects cmd) (process-fixture \"git\" \"git.run\")) (steps (await-work)))") ==
+	Err({ pos: { line: 1, column: 37 }, message: "A spec with (live-effects cmd) uses the real effect, so it cannot also script a fixture for it" })
+
+expect spec_parse("live.scm", "(test \"a\" (setup (tcp-fixture \"h\" 1 \"a.tcp\") (live-effects tcp)) (steps (await-work)))").is_err()
+
+expect spec_parse("path.scm", "(test \"a\" (setup (job-inputs \"../secrets.inputs\")) (steps (await-work)))") ==
+	Err({ pos: { line: 1, column: 30 }, message: "Expected a fixture path relative to the app, in quotes" })
+
+expect {
+	invalid = [
+		"(test \"a\" (setup (live-effects udp)) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"\" 389 \"a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"a host\" 389 \"a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 0 \"a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 65536 \"a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 389)) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 389 \"C:/fixtures/a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (tcp-fixture \"h\" 389 \"/fixtures/a.tcp\")) (steps (await-work)))",
+		"(test \"a\" (setup (process-fixture \"\" \"t.run\")) (steps (await-work)))",
+		"(test \"a\" (setup (process-fixture (asset \"\") \"t.run\")) (steps (await-work)))",
+		"(test \"a\" (setup (process-fixture (path \"t\") \"t.run\")) (steps (await-work)))",
+		"(test \"a\" (setup (process-fixture \"t\" \"\")) (steps (await-work)))",
+		"(test \"a\" (setup (job-inputs \"a.inputs\") (job-inputs \"b.inputs\")) (steps (await-work)))",
+		"(test \"a\" (setup (job-inputs \"fixtures\\\\..\\\\a.inputs\")) (steps (await-work)))",
+	]
+	invalid.all(|source| spec_parse("invalid.scm", source).is_err())
+}
+
+expect {
 	invalid = [
 		"(test \"a\" (steps))",
 		"(test \"a\" (steps (await-work))) trailing",
@@ -2215,6 +2886,7 @@ expect {
 		"(test \"a\" (steps (expect-checked (checkbox \"X\") yes)))",
 		"(test \"a\" (steps (advance-time -1)))",
 		"(test \"a\" (steps (expect-visible (test-id \"\"))))",
+		"(test \"a\" (setup (machine-id \"\")) (steps (await-work)))",
 		"(test \"a\" (steps (files \"\")))",
 		"(test \"a\" (steps (files \"bad\\z\")))",
 		"(test \"a\" (steps (await-work))",
@@ -2226,20 +2898,45 @@ expect {
 	invalid.all(|source| spec_parse("invalid.scm", source).is_err())
 }
 
-expect parse_text(["build", "--target", "arm64mingw"]) == Ok(Build({ target: "arm64mingw", optimization: Speed }))
-expect parse_text(["build", "--profile=size"]) == Ok(Build({ target: "", optimization: Size }))
-expect parse_text(["build", "--profile=dev"]) == Ok(Build({ target: "", optimization: Dev }))
+expect parse_text(["build", "--target", "arm64mingw"]) == Ok(Build({ config: "", target: "arm64mingw", optimization: Speed }))
+expect parse_text(["build", "--profile=size"]) == Ok(Build({ config: "", target: "", optimization: Size }))
+expect parse_text(["build", "--profile=dev"]) == Ok(Build({ config: "", target: "", optimization: Dev }))
 expect parse_text(["run", "--target=x64mingw"]).is_err()
-expect parse_text(["dev"]) == Ok(Dev(""))
-expect parse_text(["dev", "--target=arm64mingw"]) == Ok(Dev("arm64mingw"))
-expect parse_text(["test"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "" }))
-expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.True, stage_native: Bool.False, target: "arm64mingw" }))
-expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.True, target: "arm64mingw" }))
-expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.False, optimization: Speed, skip_expects: Bool.False, stage_native: Bool.True, target: "x64mingw" }))
-expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record("tests/specs/demo.scm", Png, ""))
-expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, failure_screenshot: Bool.True, optimization: Dev, skip_expects: Bool.False, stage_native: Bool.False, target: "arm64mingw" }))
-expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record("tests/specs/demo.scm", Gif, "arm64mingw"))
+expect parse_text(["dev"]) == Ok(Dev({ config: "", observe: "", target: "" }))
+expect parse_text(["dev", "--target=arm64mingw"]) == Ok(Dev({ config: "", observe: "", target: "arm64mingw" }))
+expect parse_text(["dev", "--observe"]) == Ok(Dev({ config: "", observe: "1", target: "" }))
+expect parse_text(["dev", "--observe", "--target", "x64mingw"]) == Ok(Dev({ config: "", observe: "1", target: "x64mingw" }))
+expect parse_text(["dev", "--observe=build/cap.db"]) == Ok(Dev({ config: "", observe: "build/cap.db", target: "" }))
+expect {
+	match parse_text(["test", "--observe"]) {
+		Ok(Test(options)) => options.observe
+		_ => Bool.False
+	}
+}
+expect parse_text(["test", "--observe=build/cap.db"]).is_err()
+expect observe_path("C:/caps/cap.db", 1) == "C:/caps/cap.db"
+expect observe_path("C:/caps/cap.db", 3) == "C:/caps/cap-3.db"
+expect observe_path("1", 3) == "1"
+expect parse_text(["test"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--check"]) == Ok(Test({ check: Bool.True, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "" }))
+expect parse_text(["test", "--target", "arm64mingw", "--skip-expects"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.True, specs: "", stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["test", "--target", "arm64mingw", "--stage-native"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.True, target: "arm64mingw" }))
+expect parse_text(["test", "--stage-native", "--profile", "speed", "--target", "x64mingw"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Speed, skip_expects: Bool.False, specs: "", stage_native: Bool.True, target: "x64mingw" }))
+expect parse_text(["record", "tests/specs/demo.scm", "--format", "png"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Png, config: "", target: "" }))
+expect parse_text(["test", "--target", "arm64mingw", "--screenshot-on-failure"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.True, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "", stage_native: Bool.False, target: "arm64mingw" }))
+expect parse_text(["record", "--target", "arm64mingw", "tests/specs/demo.scm"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Gif, config: "", target: "arm64mingw" }))
+expect parse_text(["record-fixtures", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", config: "", target: "", allow_host: "" }))
+expect parse_text(["record-fixtures", "--target", "arm64mingw", "tests/specs/tool.scm"]) == Ok(RecordFixtures({ path: "tests/specs/tool.scm", config: "", target: "arm64mingw", allow_host: "" }))
+expect parse_text(["test", "--specs", "tests/live"]) == Ok(Test({ check: Bool.False, config: "", failure_screenshot: Bool.False, observe: Bool.False, optimization: Dev, skip_expects: Bool.False, specs: "tests/live", stage_native: Bool.False, target: "" }))
+expect parse_text(["record", "--config", "dev", "tests/specs/demo.scm"]) == Ok(Record({ path: "tests/specs/demo.scm", format: Gif, config: "dev", target: "" }))
+expect parse_text(["record-fixtures", "--config", "dev", "tests/live/echo.scm"]) == Ok(RecordFixtures({ path: "tests/live/echo.scm", config: "dev", target: "", allow_host: "" }))
+expect parse_text(["record-fixtures", "--allow-host", "dc.example.test", "tests/specs/bind.scm"]) == Ok(RecordFixtures({ path: "tests/specs/bind.scm", config: "", target: "", allow_host: "dc.example.test" }))
+expect
+	spec_parse("tool.scm", "(test \"a\" (setup (process-fixture \"git\" \"tests/fixtures/git.run\") (process-fixture (asset \"tool\") \"tests/fixtures/tool.run\") (tcp-fixture \"localhost\" 389 \"tests/fixtures/bind.tcp\") (job-inputs \"tests/fixtures/bind.inputs\")) (steps (await-work)))")
+		.map_ok(recorded_fixture_paths)
+		== Ok(["tests/fixtures/git.run", "tests/fixtures/tool.run", "tests/fixtures/bind.tcp", "tests/fixtures/bind.inputs"])
+expect recorded_fixture_source("", "tests/fixtures/git.run").is_err()
+expect recorded_fixture_source("build/specs/tool-1", "tests/fixtures/git.run").map_ok(|path| path.display().replace_each("\\", "/")) == Ok("build/specs/tool-1/fixtures/tests/fixtures/git.run")
 expect parse_text(["help"]) == Ok(Help)
 expect parse_text([]) == Ok(Help)
 expect {
@@ -2254,19 +2951,16 @@ expect {
 		_ => Bool.False
 	}
 }
-expect parse_text(["package"]) == Ok(Package({ target: "", optimization: Speed, format: Msi, id: "", version: "", publisher: "" }))
-expect parse_text(["package", "--format", "zip", "--profile=size", "--target=arm64mingw"]) == Ok(Package({ target: "arm64mingw", optimization: Size, format: Zip, id: "", version: "", publisher: "" }))
-expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing), origins: [] })
-expect parse_metadata("{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"HTTPS://Example.COM\",\"http://127.0.0.1:8000\"]}}}").map_ok(|settings| settings.origins) ==
-	Ok(["http://127.0.0.1:8000", "https://example.com:443"])
+expect parse_text(["package"]) == Ok(Package({ config: "", target: "", optimization: Speed, format: Msi, id: "", version: "", publisher: "" }))
+expect parse_text(["package", "--format", "zip", "--profile=size", "--target=arm64mingw"]) == Ok(Package({ config: "", target: "arm64mingw", optimization: Size, format: Zip, id: "", version: "", publisher: "" }))
+expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing) })
+expect parse_metadata("{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"https://example.com\"]}}}") == Err(MovedCapabilities)
+expect parse_metadata("{\"id\":\"com.example.app\",\"capabilities\":{}}") == Err(MovedCapabilities)
+expect format_metadata_error(MovedCapabilities) == moved_capabilities
 expect [
 	"{\"id\":\"a\",\"id\":\"b\"}",
 	"{\"id\":\"a\",}",
-	"{\"capabilities\":{\"version\":2}}",
-	"{\"capabilities\":{\"version\":1,\"processes\":[]}}",
-	"{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"https://example.com\",\"https://example.com:443\"]}}}",
 ].all(|source| parse_metadata(source).is_err())
-expect ["https://user@example.com", "http://example.com/a", "ftp://example.com", "http://127.1", "http://example.com:0"].all(|origin| canonical_origin(origin).is_err())
 expect parse_metadata("{\"icon\":\"app.ico\"}").map_ok(|settings| settings.icon) == Ok(Ok("app.ico"))
 expect parse_metadata("{\"id\": 1}").is_err()
 expect parse_metadata("{\"product\":\"App\"}").is_err()
@@ -2279,6 +2973,24 @@ expect {
 }
 expect parse_text(["init", "--platform", "platform/main.roc", "starter"]) == Ok(Init("starter", "platform/main.roc", Bool.False))
 expect parse_text(["init", "starter", "--simple", "--platform", "platform/main.roc"]) == Ok(Init("starter", "platform/main.roc", Bool.True))
+expect parse_text(["build", "--config", "staging"]) == Ok(Build({ config: "staging", target: "", optimization: Speed }))
+expect parse_text(["dev", "--config=dev-local", "--observe"]) == Ok(Dev({ config: "dev-local", observe: "1", target: "" }))
+expect parse_text(["package", "--config", "release", "--format", "zip"]) == Ok(Package({ config: "release", target: "", optimization: Speed, format: Zip, id: "", version: "", publisher: "" }))
+expect {
+	match parse_text(["test", "--check", "--config", "dev"]) {
+		Ok(Test(options)) => options.config == "dev" and options.check
+		_ => Bool.False
+	}
+}
+expect ["selected", "Dev", "../dev", "dev/x", "-dev", "", "a b", "abcdefghijklmnopqrstuvwxyz0123456"].all(|name| parse_text(["build", "--config", name]).is_err())
+expect ["release", "dev", "dev-2", "staging-eu", "abcdefghijklmnopqrstuvwxyz012345"].all(valid_variant_name)
+expect development_variant("dev") and development_variant("dev-local") and !development_variant("devops") and !development_variant("release")
+expect variant_note(NoVariants) == "" and variant_note(Chosen("release")) == " with config release (config/release/)"
+expect example_target("/local.example.txt") == Ok("/local.txt")
+expect example_target("/keys/server.example") == Ok("/keys/server")
+expect example_target("/build.txt") == Err(NotAnExample)
+expect example_target("/my.examples.txt") == Err(NotAnExample)
+expect example_target("/.example.txt") == Err(NotAnExample)
 expect relative_to("/dev/demo/src", "/dev/platform/main.roc") == Ok("../../platform/main.roc")
 expect relative_to("C:\\dev\\demo\\src", "D:\\platform\\main.roc") == Err(DifferentDrive)
 expect relative_to("C:\\dev\\demo\\src", "C:\\dev\\platform\\main.roc") == Ok("../../platform/main.roc")
@@ -2352,8 +3064,8 @@ expect {
 		and little_endian(stripped, 144, 4) == 8192
 		and stripped.sublist({ start: table + 40, len: 40 }) == List.repeat(0, 40)
 		and strip_link_metadata(stripped) == Ok(stripped)
-		and strip_link_metadata(patch_bytes(image, 200, u32_bytes(8192).concat(u32_bytes(1)))) == Err("a PE data directory references discarded data")
-		and strip_link_metadata(image.append(1)) == Err("unexpected data after the PE symbol table")
+		and strip_link_metadata(patch_bytes(image, 200, u32_bytes(8192).concat(u32_bytes(1)))) == Err(DirectoryReferencesDiscarded)
+		and strip_link_metadata(image.append(1)) == Err(TrailingDataAfterSymbols)
 }
 
 expect {
@@ -2372,14 +3084,23 @@ expect {
 		and spec_civil_value(Bool.False, Word("no-time", pos)) == Ok("")
 }
 
+IconFrameError : [InvalidHeaderOrCount, InvalidOrOverlappingImage, InvalidImageFormatOrDimensions]
+
+format_icon_frame_error : IconFrameError -> Str
+format_icon_frame_error = |err| match err {
+	InvalidHeaderOrCount => "expected an ICO with 1 through 16 images and at most 2 MiB"
+	InvalidOrOverlappingImage => "invalid or overlapping ICO image"
+	InvalidImageFormatOrDimensions => "ICO image format or dimensions are invalid"
+}
+
 IconFrame : { directory : List(U8), bytes : List(U8) }
 
-icon_frames : List(U8) -> Try(List(IconFrame), Str)
+icon_frames : List(U8) -> Try(List(IconFrame), IconFrameError)
 icon_frames = |source| {
 	count = little_endian(source, 4, 2)
 	end = 6 + 16 * count
 	if source.take_first(4) != [0, 0, 1, 0] or count < 1 or count > 16 or source.len() < end or source.len() > 2_097_152 {
-		return Err("expected an ICO with 1 through 16 images and at most 2 MiB")
+		return Err(InvalidHeaderOrCount)
 	}
 	var $frames = []
 	var $ranges = []
@@ -2388,7 +3109,7 @@ icon_frames = |source| {
 		size = little_endian(source, at + 8, 4)
 		start = little_endian(source, at + 12, 4)
 		if size < 16 or start < end or start + size > source.len() or (source.get(at + 3) ?? 1) != 0 or $ranges.any(|(first, last)| start < last and start + size > first) {
-			return Err("invalid or overlapping ICO image")
+			return Err(InvalidOrOverlappingImage)
 		}
 		frame = source.sublist({ start, len: size })
 		width = icon_dimension(source.get(at) ?? 0)
@@ -2400,7 +3121,7 @@ icon_frames = |source| {
 			header = little_endian(frame, 0, 4)
 			header >= 40 and header <= frame.len() and little_endian(frame, 4, 4) == width and little_endian(frame, 8, 4) == height * 2 and little_endian(frame, 12, 2) == 1 and valid_icon_dib(frame, header, width, height)
 		}
-		if (!valid) return Err("ICO image format or dimensions are invalid")
+		if (!valid) return Err(InvalidImageFormatOrDimensions)
 		$frames = $frames.append({ directory: source.sublist({ start: at, len: 12 }), bytes: frame })
 		$ranges = $ranges.append((start, start + size))
 	}
@@ -2459,13 +3180,48 @@ ResourceName : { id : U64, languages : List(ResourceLanguage) }
 
 ResourceType : { id : U64, names : List(ResourceName) }
 
+PeResourceError : [
+	UnsupportedResourceDirectory,
+	InvalidResourceIdentifier,
+	ResourceBytesOutsideDirectory,
+	ExistingResourcesTooLarge,
+	ResourceCollision,
+	NoSpaceForResourceSection,
+	UnsupportedDirectoriesOrCertificate,
+	SectionHeaderAreaOccupied,
+	UnsupportedAlignment,
+	MissingPlatformResourceSection,
+	ResourceDirectoryOutsideExecutable,
+	SectionOutsideExecutable,
+	MissingPlatformManifest,
+	ResourcesExceedPe32Plus,
+]
+
+format_pe_resource_error : PeResourceError -> Str
+format_pe_resource_error = |err| match err {
+	UnsupportedResourceDirectory => "unsupported executable resource directory"
+	InvalidResourceIdentifier => "invalid executable resource identifier"
+	ResourceBytesOutsideDirectory => "resource bytes are outside the input resource directory"
+	ExistingResourcesTooLarge => "existing resources exceed the supported size"
+	ResourceCollision => "application resource collides with an existing resource"
+	NoSpaceForResourceSection => "the linked PE has no space for an application resource section"
+	UnsupportedDirectoriesOrCertificate => "the linked PE has unsupported data directories or a certificate"
+	SectionHeaderAreaOccupied => "the linked PE section header area is occupied"
+	UnsupportedAlignment => "the executable's alignment is unsupported"
+	MissingPlatformResourceSection => "expected the platform's existing resource section"
+	ResourceDirectoryOutsideExecutable => "resource directory is outside the executable"
+	SectionOutsideExecutable => "a PE section extends outside the linked executable"
+	MissingPlatformManifest => "expected the platform's Windows manifest"
+	ResourcesExceedPe32Plus => "application resources exceed the size of a PE32+ image"
+}
+
 # Integer resource identifiers are sufficient for the platform's manifest.
 # Retain other integer resources from the input executable.
-resource_entries : List(U8), U64, Bool -> Try(List((U64, U64)), Str)
+resource_entries : List(U8), U64, Bool -> Try(List((U64, U64)), [UnsupportedResourceDirectory, InvalidResourceIdentifier])
 resource_entries = |bytes, dir, subdirectory| {
 	count = little_endian(bytes, dir + 14, 2)
 	if dir + 16 + 8 * count > bytes.len() or count == 0 or count > 256 or little_endian(bytes, dir + 12, 2) != 0 {
-		return Err("unsupported executable resource directory")
+		return Err(UnsupportedResourceDirectory)
 	}
 	var $entries = []
 	var $previous = 0
@@ -2475,7 +3231,7 @@ resource_entries = |bytes, dir, subdirectory| {
 		offset = little_endian(bytes, at + 4, 4)
 		is_directory = offset >= 0x80000000
 		if id > 65535 or (index > 0 and id <= $previous) or is_directory != subdirectory {
-			return Err("invalid executable resource identifier")
+			return Err(InvalidResourceIdentifier)
 		}
 		$entries = $entries.append((id, offset.bitwise_and(0x7fffffff)))
 		$previous = id
@@ -2483,26 +3239,32 @@ resource_entries = |bytes, dir, subdirectory| {
 	Ok($entries)
 }
 
-pe_input_resources : List(U8), U64 -> Try(List(ResourceType), Str)
+lift_resource_entry_err : [UnsupportedResourceDirectory, InvalidResourceIdentifier] -> PeResourceError
+lift_resource_entry_err = |err| match err {
+	UnsupportedResourceDirectory => UnsupportedResourceDirectory
+	InvalidResourceIdentifier => InvalidResourceIdentifier
+}
+
+pe_input_resources : List(U8), U64 -> Try(List(ResourceType), PeResourceError)
 pe_input_resources = |bytes, base| {
-	types = resource_entries(bytes, 0, Bool.True)?
+	types = resource_entries(bytes, 0, Bool.True) ? lift_resource_entry_err
 	var $resources = []
 	var $budget = 0
 	for (kind, name_dir) in types {
-		names = resource_entries(bytes, name_dir, Bool.True)?
+		names = resource_entries(bytes, name_dir, Bool.True) ? lift_resource_entry_err
 		var $names = []
 		for (name, lang_dir) in names {
-			langs = resource_entries(bytes, lang_dir, Bool.False)?
+			langs = resource_entries(bytes, lang_dir, Bool.False) ? lift_resource_entry_err
 			var $langs = []
 			for (lang, info) in langs {
 				rva = little_endian(bytes, info, 4)
 				size = little_endian(bytes, info + 4, 4)
 				if info + 16 > bytes.len() or rva < base or rva - base + size > bytes.len() {
-					return Err("resource bytes are outside the input resource directory")
+					return Err(ResourceBytesOutsideDirectory)
 				}
 				$budget = $budget + 64 + size
 				if $budget > 4_194_304 {
-					return Err("existing resources exceed the supported size")
+					return Err(ExistingResourcesTooLarge)
 				}
 				$langs = $langs.append({ id: lang, code_page: little_endian(bytes, info + 8, 4), bytes: bytes.sublist({ start: rva - base, len: size }) })
 			}
@@ -2536,26 +3298,19 @@ asset_catalog_resource = |catalog| {
 	{ id: 10, names: [{ id: 502, languages: [{ id: 0, code_page: 65001, bytes }] }] }
 }
 
-# Keep resource 503 and its version header in sync with the Windows host.
-capability_resource : List(Str) -> ResourceType
-capability_resource = |origins| {
-	bytes = Str.join_with(["roc-windows-capabilities 1"].concat(origins), "\n").to_utf8()
-	{ id: 10, names: [{ id: 503, languages: [{ id: 0, code_page: 65001, bytes }] }] }
-}
-
 # Keep this neutral RT_RCDATA marker in sync with host startup and the MSI packager.
 execution_resource : Str -> ResourceType
 execution_resource = |marker|
 	{ id: 10, names: [{ id: 504, languages: [{ id: 0, code_page: 0, bytes: marker.to_utf8() }] }] }
 
-merge_resources : List(ResourceType), List(ResourceType) -> Try(List(ResourceType), Str)
+merge_resources : List(ResourceType), List(ResourceType) -> Try(List(ResourceType), [ResourceCollision])
 merge_resources = |original, added| {
 	var $resources = original
 	for resource in added {
 		match $resources.find_first(|kind| kind.id == resource.id) {
 			Ok(existing) => {
 				if resource.names.any(|entry| existing.names.any(|old| old.id == entry.id)) {
-					return Err("application resource collides with an existing resource")
+					return Err(ResourceCollision)
 				}
 				names = existing.names.concat(resource.names).sort_with(|a, b| if (a.id < b.id) Before else if (a.id > b.id) After else Same)
 				$resources = $resources.map(|kind| if (kind.id == resource.id) { ..kind, names } else kind)
@@ -2611,7 +3366,7 @@ pack_languages = |langs, offset, rva| {
 	$head.concat($records).concat($body)
 }
 
-pe_with_resources : List(U8), List(ResourceType) -> Try(List(U8), Str)
+pe_with_resources : List(U8), List(ResourceType) -> Try(List(U8), PeResourceError)
 pe_with_resources = |bytes, added| {
 	pe = little_endian(bytes, 60, 4)
 	header = pe + 24
@@ -2621,25 +3376,25 @@ pe_with_resources = |bytes, added| {
 	new_header = table + 40 * count
 	headers_end = little_endian(bytes, header + 60, 4)
 	if bytes.take_first(2) != [77, 90] or bytes.sublist({ start: pe, len: 4 }) != [80, 69, 0, 0] or little_endian(bytes, header, 2) != 0x20b or count == 0 or count >= 96 or header_size < 152 or new_header + 40 > headers_end or headers_end > bytes.len() {
-		return Err("the linked PE has no space for an application resource section")
+		return Err(NoSpaceForResourceSection)
 	}
 	if little_endian(bytes, header + 108, 4) < 5 or little_endian(bytes, header + 144, 8) != 0 {
-		return Err("the linked PE has unsupported data directories or a certificate")
+		return Err(UnsupportedDirectoriesOrCertificate)
 	}
 	if bytes.sublist({ start: new_header, len: 40 }).any(|byte| byte != 0) {
-		return Err("the linked PE section header area is occupied")
+		return Err(SectionHeaderAreaOccupied)
 	}
 	file_align = little_endian(bytes, header + 36, 4)
 	mem_align = little_endian(bytes, header + 32, 4)
 	if file_align < 512 or file_align > 65536 or mem_align < file_align or mem_align > 65536 {
-		return Err("the executable's alignment is unsupported")
+		return Err(UnsupportedAlignment)
 	}
 	resource_rva = little_endian(bytes, header + 128, 4)
 	resource_len = little_endian(bytes, header + 132, 4)
 	if resource_rva == 0 or resource_len == 0 or resource_len > 4_194_304 {
-		return Err("expected the platform's existing resource section")
+		return Err(MissingPlatformResourceSection)
 	}
-	var $original = Err("resource directory is outside the executable")
+	var $original = Err(ResourceDirectoryOutsideExecutable)
 	var $memory_end = 0
 	for index in (0.U64).until(count) {
 		s = table + 40 * index
@@ -2648,7 +3403,7 @@ pe_with_resources = |bytes, added| {
 		raw_size = little_endian(bytes, s + 16, 4)
 		raw_at = little_endian(bytes, s + 20, 4)
 		if raw_size != 0 and (raw_at < headers_end or raw_at + raw_size > bytes.len()) {
-			return Err("a PE section extends outside the linked executable")
+			return Err(SectionOutsideExecutable)
 		}
 		$memory_end = $memory_end.max(rva + memory_size.max(raw_size))
 		if resource_rva >= rva and resource_rva - rva + resource_len <= raw_size {
@@ -2657,9 +3412,9 @@ pe_with_resources = |bytes, added| {
 	}
 	original = pe_input_resources($original?, resource_rva)?
 	if !original.any(|item| item.id == 24) {
-		return Err("expected the platform's Windows manifest")
+		return Err(MissingPlatformManifest)
 	}
-	resources = merge_resources(original, added)?
+	resources = merge_resources(original, added) ? |ResourceCollision| ResourceCollision
 	rva = align_to($memory_end, mem_align)
 	data = pack_resource_tree(resources, rva)
 	raw_size = align_to(data.len(), file_align)
@@ -2667,7 +3422,7 @@ pe_with_resources = |bytes, added| {
 	image_size = align_to(rva + data.len(), mem_align)
 	init_size = little_endian(bytes, header + 8, 4) + raw_size
 	if image_size > 0xffffffff or raw_at + raw_size > 0xffffffff or init_size > 0xffffffff {
-		return Err("application resources exceed the size of a PE32+ image")
+		return Err(ResourcesExceedPe32Plus)
 	}
 	entry = ".winres\u(0000)".to_utf8().concat(u32_bytes(data.len())).concat(u32_bytes(rva)).concat(u32_bytes(raw_size)).concat(u32_bytes(raw_at)).concat(List.repeat(0, 12)).concat(u32_bytes(0x40000040))
 	updated = patch_bytes(bytes, pe + 6, u16_bytes(count + 1))
@@ -2679,20 +3434,25 @@ pe_with_resources = |bytes, added| {
 	Ok(updated.concat(List.repeat(0, raw_at - bytes.len())).concat(data).concat(List.repeat(0, raw_size - data.len())))
 }
 
-icon_path : Str -> Try(Str, Str)
+IconPathError : [InvalidIconPath]
+
+format_icon_path_error : IconPathError -> Str
+format_icon_path_error = |InvalidIconPath| "expected a Windows-safe path to an .ico file under assets"
+
+icon_path : Str -> Try(Str, IconPathError)
 icon_path = |name|
 	if name.ends_with(".ico") and name.split_on("/").all(valid_asset_name) {
 		Ok("assets/${name}")
 	} else {
-		Err("expected a Windows-safe path to an .ico file under assets")
+		Err(InvalidIconPath)
 	}
 
 read_icon! : Str, Str => Try(List(IconFrame), _)
 read_icon! = |root, asset| {
-	name = icon_path(asset) ? |detail| InvalidIcon(asset, detail)
+	name = icon_path(asset) ? |detail| InvalidIcon(asset, format_icon_path_error(detail))
 	path = Path.utf8(root).join(name)
 	if (!Path.is_file!(path)?) return Err(InvalidIcon(name, "file is missing"))
-	icon_frames(Path.read_bytes!(path)?).map_err(|detail| InvalidIcon(name, detail))
+	icon_frames(Path.read_bytes!(path)?).map_err(|detail| InvalidIcon(name, format_icon_frame_error(detail)))
 }
 
 expect icon_path("icons/checklist.ico") == Ok("assets/icons/checklist.ico")
@@ -2737,7 +3497,7 @@ expect {
 	invalid.all(|source| spec_parse("test.scm", source).is_err())
 }
 
-expect spec_parse("input.scm", "(test \"a\" (steps (pointer-down (image \"Preview\") 2500 5000) (pointer-move (image \"Preview\") outside 7500 5000) (pointer-up (image \"Preview\") outside) (key-press (slider \"Value\") \"ArrowRight\") (expect-slider (slider \"Value\") -9)))").is_ok()
+expect spec_parse("input.scm", "(test \"a\" (steps (pointer-down (image \"Preview\") 2500 5000) (pointer-move (image \"Preview\") outside 7500 5000) (pointer-up (image \"Preview\") outside) (key-press (slider \"Value\") \"ArrowRight\") (expect-slider (slider \"Value\") -9) (expect-visible (range-slider \"Price\")) (set-range (range-slider \"Price\") 10 80) (expect-range (range-slider \"Price\") 10 80)))").is_ok()
 
 expect {
 	invalid = [
@@ -2745,9 +3505,73 @@ expect {
 		"(test \"a\" (steps (pointer-move (image \"Preview\"))))",
 		"(test \"a\" (steps (pointer-up (image \"Preview\") outside outside)))",
 		"(test \"a\" (steps (key-press (image \"Preview\") \"Tab\")))",
+		"(test \"a\" (steps (key-press (test-id \"graph\") \"Ctrl+\")))",
+		"(test \"a\" (steps (key-press (test-id \"graph\") \"Meta+ArrowUp\")))",
+		"(test \"a\" (steps (key-press (test-id \"graph\") \"ctrl+ArrowUp\")))",
 		"(test \"a\" (steps (set-slider (slider \"Value\") 2147483648)))",
 	]
 	invalid.all(|source| spec_parse("input.scm", source).is_err())
+}
+
+## Key presses also name activation keys, the canvas zoom keys and
+## modifier combinations, and lower to the locator and the key.
+expect {
+	source =
+		\\(test "keys"
+		\\  (steps
+		\\    (key-press (test-id "graph") "Enter")
+		\\    (key-press (test-id "graph") "+")
+		\\    (key-press (test-id "graph") "Ctrl++")
+		\\    (key-press (test-id "graph") "Ctrl+Shift+ArrowUp")))
+	actual = match spec_parse("keys.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	expected = [
+		("key-press", ["1", "test-id", "graph", "Enter"]),
+		("key-press", ["1", "test-id", "graph", "+"]),
+		("key-press", ["1", "test-id", "graph", "Ctrl++"]),
+		("key-press", ["1", "test-id", "graph", "Ctrl+Shift+ArrowUp"]),
+	]
+	actual == expected
+}
+
+## Canvas gestures lower to a locator, permille positions and their amounts.
+expect {
+	source =
+		\\(test "chart"
+		\\  (steps
+		\\    (wheel (test-id "chart") 500 500 0 48)
+		\\    (ctrl-wheel (test-id "chart") 250 750 -2)
+		\\    (pinch (test-id "chart") 500 500 1.5)
+		\\    (drag (test-id "chart") 100 500 900 500 10)
+		\\    (expect-canvas-pixel (test-id "chart") 4 8 "#1080F0" 2)))
+	actual = match spec_parse("chart.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	expected = [
+		("wheel", ["1", "test-id", "chart", "500", "500", "0", "48"]),
+		("ctrl-wheel", ["1", "test-id", "chart", "250", "750", "-2"]),
+		("pinch", ["1", "test-id", "chart", "500", "500", "1.5"]),
+		("drag", ["1", "test-id", "chart", "100", "500", "900", "500", "10"]),
+		("expect-canvas-pixel", ["1", "test-id", "chart", "4", "8", "#1080F0", "2"]),
+	]
+	actual == expected
+}
+
+## Canvas gestures reject positions outside the box, bad scales and step counts.
+expect {
+	invalid = [
+		"(test \"a\" (steps (wheel (test-id \"c\") 1001 0 0 48)))",
+		"(test \"a\" (steps (wheel (test-id \"c\") 0 0 48)))",
+		"(test \"a\" (steps (ctrl-wheel (test-id \"c\") 0 0 1.5)))",
+		"(test \"a\" (steps (pinch (test-id \"c\") 500 500 0)))",
+		"(test \"a\" (steps (pinch (test-id \"c\") 500 500 big)))",
+		"(test \"a\" (steps (drag (test-id \"c\") 0 0 1000 1000 0)))",
+		"(test \"a\" (steps (expect-canvas-pixel (test-id \"c\") 0 0 \"#000000\" 256)))",
+	]
+	invalid.keep_if(|source| spec_parse("bad-chart.scm", source).is_ok()) == []
 }
 
 ## Bare and located files/folder steps lower to the expected operations and locator fields.
@@ -2790,4 +3614,38 @@ expect {
 		"(test \"a\" (steps (folder (within (folder-button \"Pick\") (dialog \"D\")) \"dir\")))",
 	]
 	invalid.keep_if(|source| spec_parse("bad-pickers.scm", source).is_ok()) == []
+}
+
+## Setup (env "KEY" "VALUE") lowers to setup-env and allows empty values.
+expect {
+	source =
+		\\(test "env"
+		\\  (setup
+		\\    (env "APP_EXPERIMENTAL_FEATURES" "1")
+		\\    (env "APP_EMPTY" ""))
+		\\  (steps
+		\\    (expect-visible (window "Main"))))
+	actual = match spec_parse("env.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	actual == [
+		("setup-env", ["APP_EXPERIMENTAL_FEATURES", "1"]),
+		("setup-env", ["APP_EMPTY", ""]),
+		("expect-visible", ["1", "window", "Main"]),
+	]
+}
+
+## Setup (env ...) rejects empty names, '=' in names, wrong shapes and ASCII case-insensitive duplicates.
+expect {
+	invalid = [
+		"(test \"a\" (setup (env \"\" \"1\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"A=B\" \"1\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"APP_FLAG\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env APP_FLAG \"1\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"APP_FLAG\" 1)) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"APP_FLAG\" \"1\") (env \"APP_FLAG\" \"2\")) (steps (expect-visible (window \"Main\"))))",
+		"(test \"a\" (setup (env \"APP_FLAG\" \"1\") (env \"app_flag\" \"2\")) (steps (expect-visible (window \"Main\"))))",
+	]
+	invalid.keep_if(|source| spec_parse("bad-env.scm", source).is_ok()) == []
 }

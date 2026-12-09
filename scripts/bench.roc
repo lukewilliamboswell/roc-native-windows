@@ -10,6 +10,7 @@ import cli.Env
 import cli.Monotonic
 import cli.OsStr
 import cli.Path
+import cli.Sqlite
 import cli.Stderr
 import cli.Stdout
 import cli.System
@@ -17,9 +18,10 @@ import cli.System
 # Sweep the host's work counters as apps grow. Each scenario spec in
 # examples/bench/tests/specs is a template: the harness rewrites its
 # `bench-size` setup, adds a passing `expect-work` probe after each step and
-# runs it once with ROC_HOST_WORK_REPORT, which makes every probe append
-# a JSON line to work.txt: the measured step's identity, its counters, span
-# timings and handle counts. See docs/contributing.adoc#benchmark-the-host.
+# runs it once with ROC_HOST_OBSERVE, which makes the host record every
+# probe's step in the observatory's spec_steps table: the measured step's
+# identity, its counters, span timings and handle counts. The harness reads
+# those rows with basic-cli's Sqlite module. See docs/contributing.adoc#benchmark-the-host.
 
 usage = "Usage: scripts/bench.roc -- [--large] [--repeat N] [--sizes N,N,...] [--only SCENARIO] [--no-examples | --examples-only] [--update-baseline] [--target x64mingw|arm64mingw]"
 
@@ -43,13 +45,78 @@ Options : {
 defaults : Options
 defaults = { large: Bool.False, repeats: 3, sizes: [], only: "", sweep: Bool.True, samples: Bool.True, update: Bool.False, target: "x64mingw" }
 
-parse_options : List(Str), Options -> Try(Options, Str)
+OptionError : [InvalidRepeat, InvalidSizes, Usage]
+
+IoOptionError : [InvalidSizes, InvalidHold, Usage]
+
+PlanError : [NotASpecPlan, TruncatedStep(Str), TruncatedPlan]
+
+RunFailure : [StepDidNotReport, SpecFailed(Str), RunIncomplete(Str)]
+
+BenchError : [
+	Options(OptionError),
+	IoOptions(IoOptionError),
+	WindowsOnly,
+	UpdateBaselineRequiresFullQuickSweep,
+	CrawlRunFailed({ size : U64, detail : Str }),
+	CrawlNoResult({ size : U64, stderr_line : Str }),
+	StageRunFailed({ dir : Str, detail : Str }),
+	StageFailed({ dir : Str, output : Str }),
+	ResolvePathFailed({ context : Str, detail : Str }),
+	ListPlansFailed({ dir : Str, detail : Str }),
+	ReadFileFailed({ path : Str, detail : Str }),
+	DecodePlanFailed({ file : Str, error : PlanError }),
+	SqliteOpenFailed({ path : Str, detail : Str }),
+	SqliteQueryFailed({ path : Str, detail : Str }),
+	NoMatchingScenario(Str),
+	FsFailed({ action : Str, detail : Str }),
+]
+
+format_plan_error : PlanError -> Str
+format_plan_error = |err| match err {
+	NotASpecPlan => "not a roc-windows-spec 1 plan"
+	TruncatedStep(line) => "truncated plan step at line ${line}"
+	TruncatedPlan => "truncated plan"
+}
+
+format_run_failure : RunFailure -> Str
+format_run_failure = |err| match err {
+	StepDidNotReport => "the step did not report"
+	SpecFailed(line) => line
+	RunIncomplete(detail) => "the run did not complete: ${detail}"
+}
+
+format_bench_error : BenchError -> Str
+format_bench_error = |err| match err {
+	Options(InvalidRepeat) => "--repeat needs a positive count"
+	Options(InvalidSizes) => "--sizes needs two or more positive sizes, such as 100,200,400"
+	Options(Usage) => usage
+	IoOptions(InvalidSizes) => "--sizes needs positive sizes"
+	IoOptions(InvalidHold) => "--hold needs milliseconds"
+	IoOptions(Usage) => "Usage: scripts/bench.roc -- --io [--sizes N,N,...] [--wait sleep|block|socket] [--hold MS]"
+	WindowsOnly => "Run the bench task on Windows: it drives the native spec runner."
+	UpdateBaselineRequiresFullQuickSweep => "--update-baseline needs a full quick sweep with the default sizes"
+	CrawlRunFailed({ size, detail }) => "crawl ${size.to_str()}: ${detail}"
+	CrawlNoResult({ size, stderr_line }) => "crawl ${size.to_str()} produced no result: ${stderr_line}"
+	StageRunFailed({ dir, detail }) => "${dir}: could not stage scenarios: ${detail}"
+	StageFailed({ dir, output }) => "${dir}: staging failed: ${output}"
+	ResolvePathFailed({ context, detail }) => if (context.is_empty()) detail else "${context}: ${detail}"
+	ListPlansFailed({ dir, detail }) => "Could not list ${dir}: ${detail}"
+	ReadFileFailed({ path, detail }) => "Could not read ${path}: ${detail}"
+	DecodePlanFailed({ file, error }) => "${file}: ${format_plan_error(error)}"
+	SqliteOpenFailed({ path, detail }) => "Could not open ${path}: ${detail}"
+	SqliteQueryFailed({ path, detail }) => "Could not read spec_steps from ${path}: ${detail}"
+	NoMatchingScenario(only) => "No bench scenario matches ${only}"
+	FsFailed({ action, detail }) => "${action}: ${detail}"
+}
+
+parse_options : List(Str), Options -> Try(Options, OptionError)
 parse_options = |args, options| match args {
 	[] => Ok(options)
 	["--large", .. as rest] => parse_options(rest, { ..options, large: Bool.True, repeats: 1 })
 	["--repeat", text, .. as rest] => match U64.from_str(text) {
 		Ok(count) if count > 0 => parse_options(rest, { ..options, repeats: count })
-		_ => Err("--repeat needs a positive count")
+		_ => Err(InvalidRepeat)
 	}
 	["--update-baseline", .. as rest] => parse_options(rest, { ..options, update: Bool.True })
 	["--no-examples", .. as rest] => parse_options(rest, { ..options, samples: Bool.False })
@@ -59,12 +126,12 @@ parse_options = |args, options| match args {
 	["--sizes", text, .. as rest] => {
 		sizes = text.split_on(",").map(|part| U64.from_str(part.trim()) ?? 0)
 		if sizes.len() < 2 or sizes.contains(0) {
-			Err("--sizes needs two or more positive sizes, such as 100,200,400")
+			Err(InvalidSizes)
 		} else {
 			parse_options(rest, { ..options, sizes })
 		}
 	}
-	_ => Err(usage)
+	_ => Err(Usage)
 }
 
 ## Sizes for each scenario: quick runs stay small enough for every pull
@@ -94,6 +161,10 @@ sizes_for = |options, scenario| {
 		"shader" => ([32, 64, 128], [500, 1000, 2000])
 		"effects" => ([16, 32, 64], [250, 500, 1000])
 		"windows" => ([4, 8, 16], [16, 32, 64])
+		"canvas-first-frame" => ([2500, 5000, 10000], [10000, 100000, 300000])
+		"canvas-pan-120-frames" => ([2500, 5000, 10000], [25000, 50000, 100000])
+		"canvas-recolour" => ([500, 1000, 2000], [3000, 6000, 12000])
+		"canvas-hover-sweep" => ([500, 1000, 2000], [3000, 6000, 12000])
 		_ => ([16, 32, 64], [256, 512, 1024])
 	}
 	if (options.large) large else quick
@@ -107,20 +178,22 @@ main! = |args| {
 	values = args.map(OsStr.display).drop_if(|arg| arg == "--")
 	match run!(values) {
 		Ok(code) => if (code == 0) Ok({}) else Err(Exit(code))
-		Err(message) => {
-			warn!(message)
+		Err(problem) => {
+			warn!(format_bench_error(problem))
 			Err(Exit(2))
 		}
 	}
 }
 
+run! : List(Str) => Try(I32, BenchError)
 run! = |args| {
-	parsed = parse_options(args, defaults)?
+	if (args.contains("--io")) return io_bench!(args.drop_if(|arg| arg == "--io"))
+	parsed = parse_options(args, defaults) ? |err| Options(err)
 	# A baseline keeps the greatest count it saw, so it takes more repeats.
 	options = if (parsed.update) { ..parsed, repeats: parsed.repeats.max(6) } else parsed
 	match System.target!().os() {
 		Windows(_) => {}
-		_ => return Err("Run the bench task on Windows: it drives the native spec runner.")
+		_ => return Err(WindowsOnly)
 	}
 	roc = Env.var_str!("ROC_WINDOWS_ROC") ?? "roc"
 	mkdir!(out_dir)?
@@ -147,7 +220,7 @@ run! = |args| {
 	}
 	say!("Finished in ${(elapsed // 1000).to_str()} s.")
 	if options.update {
-		if (options.large or !options.sweep or !options.only.is_empty() or !options.sizes.is_empty()) return Err("--update-baseline needs a full quick sweep with the default sizes")
+		if (options.large or !options.sweep or !options.only.is_empty() or !options.sizes.is_empty()) return Err(UpdateBaselineRequiresFullQuickSweep)
 		mkdir!("bench")?
 		write!(baseline_path, baseline_json(mode, fits))?
 		say!("Updated ${baseline_path} from this ${mode} run. Commit it with the change that moved it.")
@@ -180,7 +253,7 @@ Plan : { mode : Str, name : Str, source : Str, setup : List(Step), steps : List(
 
 ## The CLI's plan framing (cli/windows.roc `spec_encode`): NUL-terminated
 ## fields, then per step its line, column, field count and fields.
-decode_plan : List(U8) -> Try(Plan, Str)
+decode_plan : List(U8) -> Try(Plan, PlanError)
 decode_plan = |bytes| {
 	fields = bytes.split_on(0).map(Str.from_utf8_lossy).drop_last(1)
 	match fields {
@@ -188,19 +261,19 @@ decode_plan = |bytes| {
 			steps = decode_steps(rest, [])?
 			Ok({ mode, name, source: "", setup: steps.keep_if(is_setup), steps: steps.drop_if(is_setup) })
 		}
-		_ => Err("not a roc-windows-spec 1 plan")
+		_ => Err(NotASpecPlan)
 	}
 }
 
-decode_steps : List(Str), List(Step) -> Try(List(Step), Str)
+decode_steps : List(Str), List(Step) -> Try(List(Step), PlanError)
 decode_steps = |fields, steps| match fields {
 	[] => Ok(steps)
 	[line, column, count, command, .. as rest] => {
 		width = (U64.from_str(count) ?? 0).minus_saturated(1)
-		if (rest.len() < width) return Err("truncated plan step at line ${line}")
+		if (rest.len() < width) return Err(TruncatedStep(line))
 		decode_steps(rest.drop_first(width), steps.append({ line, column, command, args: rest.take_first(width) }))
 	}
-	_ => Err("truncated plan")
+	_ => Err(TruncatedPlan)
 }
 
 encode_plan : Plan, List(Step) -> List(U8)
@@ -268,13 +341,55 @@ Handles : { gdi_before : U64, gdi_after : U64, user_before : U64, user_after : U
 no_handles : Handles
 no_handles = { gdi_before: 0, gdi_after: 0, user_before: 0, user_after: 0 }
 
-## One work.txt line. `line` and `column` name the measured step in the
+## One spec_steps row. `line` and `column` name the measured step in the
 ## plan, 0 for the mount.
 Report : { line : U64, column : U64, step : Str, work : Work, spans : Work, handles : Handles, peak : U64 }
 
 ## `spans` holds each span's elapsed microseconds; see
 ## docs/spec-runner.adoc#work-report.
-Measure : { label : Str, run_ms : U64, work : Try(Work, Str), spans : Work, handles : Handles, peak : U64 }
+Measure : { label : Str, run_ms : U64, work : Try(Work, RunFailure), spans : Work, handles : Handles, peak : U64 }
+
+## The `crawl` scenario (`--io`): thousands of worker jobs that wait, live,
+## not in spec mode (see docs/contributing.adoc#crawl-benchmark). It runs the
+## host's ignored `crawl_benchmark` test once per size and prints its
+## `crawl-result` line. Local only: it measures this machine.
+IoOptions : { sizes : List(U64), wait : Str, hold_ms : U64 }
+
+parse_io : List(Str), IoOptions -> Try(IoOptions, IoOptionError)
+parse_io = |args, options| match args {
+	[] => Ok(options)
+	["--sizes", text, .. as rest] => {
+		sizes = text.split_on(",").map(|part| U64.from_str(part.trim()) ?? 0)
+		if (sizes.is_empty() or sizes.contains(0)) Err(InvalidSizes) else parse_io(rest, { ..options, sizes })
+	}
+	["--wait", wait, .. as rest] if ["sleep", "block", "socket"].contains(wait) => parse_io(rest, { ..options, wait })
+	["--hold", text, .. as rest] => match U64.from_str(text) {
+		Ok(ms) if ms > 0 => parse_io(rest, { ..options, hold_ms: ms })
+		_ => Err(InvalidHold)
+	}
+	_ => Err(Usage)
+}
+
+io_bench! = |args| {
+	options = parse_io(args, { sizes: [100, 300, 1000, 3000, 10000], wait: "sleep", hold_ms: 10000 }) ? |err| IoOptions(err)
+	for size in options.sizes {
+		output = command("cargo", ["test", "--manifest-path", "host/Cargo.toml", "--release", "--lib", "crawl_benchmark", "--", "--ignored", "--nocapture"])
+			.env(OsStr.from_str("CRAWL_N"), OsStr.from_str(size.to_str()))
+			.env(OsStr.from_str("CRAWL_WAIT"), OsStr.from_str(options.wait))
+			.env(OsStr.from_str("CRAWL_HOLD_MS"), OsStr.from_str(options.hold_ms.to_str()))
+			.stdout(Capture)
+			.stderr(Capture)
+			.timeout(Duration.seconds(900))
+			.output_limit(MaxBytes(4_000_000))
+			.run!() ? |error| CrawlRunFailed({ size, detail: Str.inspect(error) })
+		text = Str.from_utf8_lossy(output.stdout_bytes)
+		match text.split_on("\n").find_first(|line| line.starts_with("crawl-result ")) {
+			Ok(line) => say!(line)
+			Err(_) => return Err(CrawlNoResult({ size, stderr_line: first_line(Str.from_utf8_lossy(output.stderr_bytes)) }))
+		}
+	}
+	Ok(0)
+}
 
 ## Build the scenario executable and write its plans with the CLI itself.
 stage! = |roc, dir, target| {
@@ -285,20 +400,20 @@ stage! = |roc, dir, target| {
 		.stdout(Capture)
 		.stderr(Capture)
 		.output_limit(MaxBytes(4_000_000))
-	outcome = cmd.run!() ? |error| "${dir}: could not stage scenarios: ${Str.inspect(error)}"
-	if (outcome.status != Exited(0)) return Err("${dir}: staging failed: ${Str.from_utf8_lossy(outcome.stderr_bytes)}${Str.from_utf8_lossy(outcome.stdout_bytes)}")
+	outcome = cmd.run!() ? |error| StageRunFailed({ dir, detail: Str.inspect(error) })
+	if (outcome.status != Exited(0)) return Err(StageFailed({ dir, output: "${Str.from_utf8_lossy(outcome.stderr_bytes)}${Str.from_utf8_lossy(outcome.stdout_bytes)}" }))
 	name = Path.utf8(dir).filename().map_ok(Path.display) ?? dir
-	exe = Path.absolute!(Path.utf8("${dir}/build/spec-executables/${target}/${name}.exe")) ? |error| "${dir}: ${Str.inspect(error)}"
+	exe = Path.absolute!(Path.utf8("${dir}/build/spec-executables/${target}/${name}.exe")) ? |error| ResolvePathFailed({ context: dir, detail: Str.inspect(error) })
 	Ok(exe)
 }
 
 read_plans! = |dir| {
 	if (!(Path.is_dir!(Path.utf8(dir)) ?? Bool.False)) return Ok([])
-	files = Path.list!(Path.utf8(dir)) ? |error| "Could not list ${dir}: ${Str.inspect(error)}"
+	files = Path.list!(Path.utf8(dir)) ? |error| ListPlansFailed({ dir, detail: Str.inspect(error) })
 	var $plans = []
 	for file in files.map(Path.display).keep_if(|name| name.ends_with(".plan")).sort_with(compare_text) {
-		bytes = Path.read_bytes!(Path.utf8(file)) ? |error| "Could not read ${file}: ${Str.inspect(error)}"
-		plan = decode_plan(bytes) ? |problem| "${file}: ${problem}"
+		bytes = Path.read_bytes!(Path.utf8(file)) ? |error| ReadFileFailed({ path: file, detail: Str.inspect(error) })
+		plan = decode_plan(bytes) ? |error| DecodePlanFailed({ file, error })
 		source = (Path.utf8(file).filename().map_ok(Path.display) ?? file).drop_suffix(".plan")
 		$plans = $plans.append({ ..plan, source })
 	}
@@ -306,14 +421,16 @@ read_plans! = |dir| {
 }
 
 ## Run the plan's setup and `steps` once in a fresh workspace. With
-## ROC_HOST_WORK_REPORT set, every `expect-work` step appends the work of
-## the step before it to work.txt there, one JSON line each.
+## ROC_HOST_OBSERVE set, the host records the work of the step before every
+## `expect-work` step as a spec_steps row in observatory.db there. Only the
+## summary detail level is needed, which keeps recording out of the spans.
 run_plan! = |exe, app_dir, plan, steps| {
 	work_dir = "${out_dir}/run"
 	Path.delete_all!(Path.utf8(work_dir)) ?? {}
 	mkdir!(work_dir)?
-	workspace = Path.absolute!(Path.utf8(work_dir)) ? |error| Str.inspect(error)
+	workspace = Path.absolute!(Path.utf8(work_dir)) ? |error| ResolvePathFailed({ context: "", detail: Str.inspect(error) })
 	plan_file = workspace.join("plan.bin")
+	capture = workspace.join("observatory.db")
 	write_bytes!(plan_file, encode_plan(plan, steps))?
 	started = Monotonic.now!()
 	result = Cmd.new(exe.to_os_str())
@@ -323,7 +440,8 @@ run_plan! = |exe, app_dir, plan, steps| {
 		.env(OsStr.from_str("ROC_WINDOWS_SPEC_FILE"), OsStr.from_str(if (plan.source.is_empty()) plan.name else plan.source))
 		.env(OsStr.from_str("ROC_WINDOWS_SPEC_RECORD"), OsStr.from_str(""))
 		.env(OsStr.from_str("ROC_WINDOWS_SPEC_VERIFY"), OsStr.from_str(""))
-		.env(OsStr.from_str("ROC_HOST_WORK_REPORT"), OsStr.from_str("1"))
+		.env(OsStr.from_str("ROC_HOST_OBSERVE"), capture.to_os_str())
+		.env(OsStr.from_str("ROC_HOST_OBSERVE_DETAIL"), OsStr.from_str("summary"))
 		.stdin(Null)
 		.stdout(Capture)
 		.stderr(Capture)
@@ -331,49 +449,66 @@ run_plan! = |exe, app_dir, plan, steps| {
 		.output_limit(MaxBytes(1_000_000))
 		.run!()
 	ms = Monotonic.now!().since(started).to_millis()
+	outcome : Try({}, RunFailure)
 	outcome = match result {
 		Ok(output) if Str.from_utf8_lossy(output.stdout_bytes).contains("roc-windows-spec 1 done") => Ok({})
-		Ok(output) => Err(first_line(Str.from_utf8_lossy(output.stderr_bytes)))
-		Err(error) => Err("the run did not complete: ${Str.inspect(error)}")
+		Ok(output) => Err(SpecFailed(first_line(Str.from_utf8_lossy(output.stderr_bytes))))
+		Err(error) => Err(RunIncomplete(Str.inspect(error)))
 	}
-	report = Path.read_utf8!(workspace.join("work.txt")) ?? ""
-	lines = report.split_on("\n").map(Str.trim).drop_if(Str.is_empty)
-	Ok({ ms, outcome, reports: lines.map_with_index(read_report) })
+	reports = if (Path.is_file!(capture) ?? Bool.False) read_steps!(capture)? else []
+	Ok({ ms, outcome, reports })
 }
 
-## One work.txt line. A JSON line names its step; a line from a host
-## before the JSON report (`set-window-pos=3 sync-visit=40`, or `none`)
-## has only counters, so it keeps its position as its identity.
-read_report : Str, U64 -> Report
-read_report = |line, index| {
-	if (!line.starts_with("{")) return { line: 0, column: index, step: "", work: read_work(line), spans: [], handles: no_handles, peak: 0 }
-	num = |name| U64.from_str(json_raw(line, name) ?? "0") ?? 0
+## One spec_steps row as text: work and spans are `name=count` lists, with
+## span times in whole microseconds; see docs/spec-runner.adoc#work-report.
+StepRow : { line : Str, col : Str, step : Str, gdi_before : Str, gdi_after : Str, user_before : Str, user_after : Str, peak : Str, work : Str, spans_us : Str }
+
+## Read a capture's spec_steps, one row per measured step.
+read_steps! = |capture| {
+	db = Sqlite.open!(capture, { mode: ReadOnly }) ? |error| SqliteOpenFailed({ path: capture.display(), detail: Str.inspect(error) })
+	text = |name| Sqlite.Decoder.str(name)
+	decoder = {
+		line: text("line"),
+		col: text("col"),
+		step: text("step"),
+		gdi_before: text("gdi_before"),
+		gdi_after: text("gdi_after"),
+		user_before: text("user_before"),
+		user_after: text("user_after"),
+		peak: text("peak"),
+		work: text("work"),
+		spans_us: text("spans_us"),
+	}.Sqlite.Decoder
+	rows = db.query_all!(steps_query, decoder) ? |error| SqliteQueryFailed({ path: capture.display(), detail: Str.inspect(error) })
+	Ok(rows.map(read_step))
+}
+
+## Span times come back in whole microseconds.
+steps_query : Sqlite.Query
+steps_query =
+	\\SELECT CAST(s.line AS TEXT) AS line, CAST(s."column" AS TEXT) AS col, s.step AS step,
+	\\    CAST(s.gdi_before AS TEXT) AS gdi_before, CAST(s.gdi_after AS TEXT) AS gdi_after,
+	\\    CAST(s.user_before AS TEXT) AS user_before, CAST(s.user_after AS TEXT) AS user_after,
+	\\    CAST(s.peak_working_set AS TEXT) AS peak,
+	\\    COALESCE((SELECT group_concat(w.op || '=' || w.count, ' ') FROM spec_step_work AS w WHERE w.step_id = s.id AND w.count > 0), '') AS work,
+	\\    COALESCE((SELECT group_concat(p.span || '=' || (p.total_ns / 1000), ' ') FROM spec_step_spans AS p WHERE p.step_id = s.id), '') AS spans_us
+	\\FROM spec_steps AS s ORDER BY s.id
+
+read_step : StepRow -> Report
+read_step = |row| {
+	num = |text| U64.from_str(text) ?? 0
 	{
-		line: num("line"),
-		column: num("column"),
-		step: json_text(line, "step") ?? "",
-		# Zero counters are left out, as the text report did.
-		work: json_counts(line, "work").drop_if(|(_, count)| count == 0),
-		spans: json_counts(line, "spans_us"),
-		handles: { gdi_before: num("gdi_before"), gdi_after: num("gdi_after"), user_before: num("user_before"), user_after: num("user_after") },
-		peak: num("peak_working_set"),
+		line: num(row.line),
+		column: num(row.col),
+		step: row.step,
+		work: read_work(row.work).drop_if(|(_, count)| count == 0),
+		spans: read_work(row.spans_us),
+		handles: { gdi_before: num(row.gdi_before), gdi_after: num(row.gdi_after), user_before: num(row.user_before), user_after: num(row.user_after) },
+		peak: num(row.peak),
 	}
 }
 
-## The `"name": 1` pairs of a flat JSON object field.
-json_counts : Str, Str -> Work
-json_counts = |line, name| match line.split_on("\"${name}\": {") {
-	[_, rest, ..] =>
-		(rest.split_on("}").first() ?? "").split_on(",").keep_oks(
-			|pair| match pair.split_on(":") {
-				[key, value] => U64.from_str(value.trim()).map_ok(|count| (key.trim().drop_prefix("\"").drop_suffix("\""), count))
-				_ => Err(NotACounter)
-			},
-		)
-	_ => []
-}
-
-## A pre-JSON work.txt line: `set-window-pos=3 sync-visit=40`, or `none`.
+## `set-window-pos=3 sync-visit=40`, or empty.
 read_work : Str -> Work
 read_work = |line|
 	line.split_on(" ").keep_oks(
@@ -415,14 +550,11 @@ measure_plan! = |exe, app_dir, plan, steps, measured| {
 	names = ["mount"].concat(indexed.keep_oks(|(step, index)| if (probed(index, step)) Ok(label_at(index, step)) else Err(Skipped)))
 	run = run_plan!(exe, app_dir, plan, with_probes)?
 	failure = match run.outcome {
-		Ok({}) => "the step did not report"
+		Ok({}) => StepDidNotReport
 		Err(problem) => problem
 	}
 	label_of = |report|
-		if report.step.is_empty() {
-			# A text report: its position is its identity.
-			names.get(report.column) ?? ""
-		} else if report.line == 0 {
+		if report.line == 0 {
 			"mount"
 		} else {
 			match indexed.find_first(|(step, _)| step.line == report.line.to_str() and step.column == report.column.to_str() and step.command == report.step) {
@@ -454,7 +586,7 @@ sweep! = |roc, options| {
 	exe = stage!(roc, "examples/bench", options.target)?
 	plans = read_plans!("examples/bench/build/spec-executables/${options.target}/plans")?
 	selected = plans.keep_if(|plan| options.only.is_empty() or scenario_name(plan) == options.only)
-	if (selected.is_empty()) return Err("No bench scenario matches ${options.only}")
+	if (selected.is_empty()) return Err(NoMatchingScenario(options.only))
 	var $sweeps = []
 	for plan in selected {
 		name = scenario_name(plan)
@@ -636,7 +768,7 @@ baseline_json = |mode, fits| {
 
 read_baseline! = || {
 	if (!(Path.is_file!(Path.utf8(baseline_path)) ?? Bool.False)) return Ok([])
-	text = Path.read_utf8!(Path.utf8(baseline_path)) ? |error| "Could not read ${baseline_path}: ${Str.inspect(error)}"
+	text = Path.read_utf8!(Path.utf8(baseline_path)) ? |error| ReadFileFailed({ path: baseline_path, detail: Str.inspect(error) })
 	Ok(parse_baseline(text))
 }
 
@@ -724,7 +856,7 @@ compare = |fits, baseline| {
 ## Steps that return the UI to the state before an earlier step, as
 ## (scenario, first step, last step). The handles after the last must
 ## match the handles before the first.
-round_trips = [("churn", "click Toggle", "click Toggle #2"), ("appearance", "click Switch appearance", "click Switch appearance #2")]
+round_trips = [("churn", "click Toggle", "click Toggle #2"), ("appearance", "click Switch appearance", "click Switch appearance #2"), ("canvas-first-frame", "click Toggle", "click Toggle #2")]
 
 ## Steps that change only text and values, so they create no windows and
 ## keep no new GDI objects.
@@ -911,7 +1043,7 @@ results_json = |report| {
 	measure_json = |m| {
 		work = match m.work {
 			Ok(counters) => json_field("work", "{${Str.join_with(counters.map(|(name, count)| json_field(name, count.to_str())), ", ")}}")
-			Err(problem) => json_field("error", json_str(problem))
+			Err(problem) => json_field("error", json_str(format_run_failure(problem)))
 		}
 		spans = json_field("spans_us", "{${Str.join_with(m.spans.map(|(name, us)| json_field(name, us.to_str())), ", ")}}")
 		h = m.handles
@@ -983,10 +1115,10 @@ git_revision! = || {
 	}
 }
 
-problem_of : Try(a, Str) -> Str
+problem_of : Try(a, RunFailure) -> Str
 problem_of = |result| match result {
 	Ok(_) => ""
-	Err(problem) => problem
+	Err(problem) => format_run_failure(problem)
 }
 
 say! = |text| Stdout.line!(text) ?? {}
@@ -995,11 +1127,11 @@ warn! = |text| Stderr.line!(text) ?? {}
 
 command = |program, args| Cmd.new(OsStr.from_str(program)).args(args.map(OsStr.from_str))
 
-mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| "Could not create ${dir}: ${Str.inspect(error)}")
+mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| FsFailed({ action: "Could not create ${dir}", detail: Str.inspect(error) }))
 
 write! = |path, text| write_bytes!(Path.utf8(path), text.to_utf8())
 
-write_bytes! = |path, bytes| Path.write_bytes!(path, bytes).map_err(|error| "Could not write ${path.display()}: ${Str.inspect(error)}")
+write_bytes! = |path, bytes| Path.write_bytes!(path, bytes).map_err(|error| FsFailed({ action: "Could not write ${path.display()}", detail: Str.inspect(error) }))
 
 expect decode_plan(encode_plan({ mode: "test", name: "a", source: "", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, [probe])) == Ok({ mode: "test", name: "a", source: "", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [probe] })
 expect with_size({ mode: "test", name: "a", source: "", setup: [{ line: "2", column: "3", command: "setup-local-storage", args: ["bench-size", "8"] }], steps: [] }, 64).setup.first().map_ok(|step| step.args) == Ok(["bench-size", "64"])
@@ -1008,7 +1140,7 @@ expect step_label({ line: "1", column: "1", command: "tick-interval", args: ["10
 expect step_label({ line: "1", column: "1", command: "select", args: ["2", "window", "Main", "tabs", "Pages", "about"] }) == "select Pages about"
 expect unique_labels(["a", "b", "a"]) == ["a", "b", "a #2"]
 expect read_work("invalidate=2 sync-visit=7") == [("invalidate", 2), ("sync-visit", 7)]
-expect read_work("none") == []
+expect read_work("") == []
 expect first_line("roc-native-windows: 3:5: click: no button matches\n") == "3:5: click: no button matches"
 expect hundredths(slope([100, 200, 400], [100, 200, 400])) == "0.99"
 expect hundredths(slope([100, 200, 400], [7, 7, 7])) == "0.00"
@@ -1020,10 +1152,9 @@ expect parse_baseline(baseline_json("quick", [{ scenario: "list", step: "click C
 expect compare([{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 40], highs: [3, 40], slope: 3, flag: "" }], [{ scenario: "list", step: "mount", counter: "set-text", sizes: [1, 2], counts: [3, 4], highs: [3, 4], slope: 0.25 }]).regressions.len() == 1
 expect parse_options(["--large", "--sizes", "1,2"], defaults).map_ok(|options| (options.large, options.sizes)) == Ok((Bool.True, [1, 2]))
 expect {
-	line = "{\"v\": 1, \"work\": {\"set-text\": 6, \"invalidate\": 0, \"roc-turn\": 6}, \"spans_us\": {\"turn\": 234, \"sync\": 181}, \"span_calls\": {\"turn\": 6}, \"gdi_before\": 10, \"gdi_after\": 12, \"user_before\": 21, \"user_after\": 21, \"peak_working_set\": 17211392, \"roc_turns\": 6, \"line\": 11, \"column\": 5, \"spec\": \"tests/specs\\\\effects.scm\", \"test\": \"effects\", \"step\": \"tick-interval\", \"args\": [\"1000\", \"coalesced\"]}"
-	read_report(line, 0) == { line: 11, column: 5, step: "tick-interval", work: [("set-text", 6), ("roc-turn", 6)], spans: [("turn", 234), ("sync", 181)], handles: { gdi_before: 10, gdi_after: 12, user_before: 21, user_after: 21 }, peak: 17211392 }
+	row = { line: "11", col: "5", step: "tick-interval", gdi_before: "10", gdi_after: "12", user_before: "21", user_after: "21", peak: "17211392", work: "set-text=6 roc-turn=6", spans_us: "turn=234 sync=181" }
+	read_step(row) == { line: 11, column: 5, step: "tick-interval", work: [("set-text", 6), ("roc-turn", 6)], spans: [("turn", 234), ("sync", 181)], handles: { gdi_before: 10, gdi_after: 12, user_before: 21, user_after: 21 }, peak: 17211392 }
 }
-expect read_report("invalidate=2", 3) == { line: 0, column: 3, step: "", work: [("invalidate", 2)], spans: [], handles: no_handles, peak: 0 }
 expect {
 	m = |label, handles| { label, run_ms: 0, work: Ok([]), spans: [], handles, peak: 0 }
 	back = { gdi_before: 40, gdi_after: 40, user_before: 100, user_after: 100 }

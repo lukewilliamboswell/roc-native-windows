@@ -13,7 +13,6 @@ use windows_sys::Win32::System::LibraryLoader::{
 pub(crate) const APP_ICON: u16 = 1;
 pub(crate) const APP_NAME: u16 = 501;
 pub(crate) const ASSET_CATALOG: u16 = 502;
-pub(crate) const HTTP_POLICY: u16 = 503;
 pub(crate) const EXECUTION_MODE: u16 = 504;
 
 #[derive(Clone, Copy, Eq, PartialEq)]

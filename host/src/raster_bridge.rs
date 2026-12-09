@@ -25,7 +25,6 @@
 //!   poll retires pending work, so the counts do not depend on how far
 //!   the worker got.
 
-use crate::controls::picture::Resize;
 use crate::raster::{self, AssetDecoder, MAX_PIXELS, Pixels, byte_count};
 use crate::wire::{ASSET_IMAGE_TAG, Key, Kind, RASTER_BIND_EVENT, Reader, Tree};
 use crate::work::Op;
@@ -53,26 +52,17 @@ pub(crate) type Update = (Key, Picture);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Job {
     Source(Key),
-    Resize(Key),
 }
 
 impl Job {
     fn key(self) -> Key {
-        match self {
-            Self::Source(key) | Self::Resize(key) => key,
-        }
+        let Self::Source(key) = self;
+        key
     }
-}
-
-pub(crate) struct ResizeUpdate {
-    pub(crate) key: Key,
-    pub(crate) source: Arc<Pixels>,
-    pub(crate) image: Arc<Pixels>,
 }
 
 enum Prepared {
     Source(Arc<Pixels>),
-    Resize(Arc<Pixels>, Arc<Pixels>),
 }
 
 pub(crate) struct Attachment {
@@ -91,17 +81,12 @@ enum Source {
         root: PathBuf,
         name: String,
     },
-    Resize(Resize),
 }
 
 impl Source {
     fn queued_bytes(&self) -> usize {
         match self {
             Self::Raw { rgba, .. } => rgba.len(),
-            Self::Resize(Resize {
-                size: (width, height),
-                ..
-            }) => byte_count(*width, *height).unwrap_or(0),
             _ => 0,
         }
     }
@@ -191,6 +176,7 @@ impl Bridge {
             self.assets.retain(|key, _| tree.contains(*key));
             self.pending.retain(|job, _| tree.contains(job.key()));
             self.pending_bytes = self.pending.values().map(|(_, bytes)| bytes).sum();
+            self.note_backlog();
         }
         self.synced = Some((tree.removed_revision(), tree.revision()));
 
@@ -306,10 +292,6 @@ impl Bridge {
         }
     }
 
-    pub(crate) fn resize(&mut self, key: Key, resize: Resize) -> Result<()> {
-        self.queue(Job::Resize(key), Source::Resize(resize))
-    }
-
     fn queue(&mut self, job: Job, source: Source) -> Result<()> {
         if self.worker.is_none() {
             self.worker = Some(Worker::start()?);
@@ -329,6 +311,7 @@ impl Bridge {
         }
         self.pending.insert(job, (self.revision, bytes));
         self.pending_bytes += bytes;
+        self.note_backlog();
         self.worker
             .as_ref()
             .unwrap()
@@ -342,21 +325,30 @@ impl Bridge {
     fn unpend(&mut self, job: Job) -> Option<u64> {
         let (revision, bytes) = self.pending.remove(&job)?;
         self.pending_bytes -= bytes;
+        self.note_backlog();
         Some(revision)
+    }
+
+    /// Publish the pending job count for the observatory's samples.
+    #[inline]
+    fn note_backlog(&self) {
+        crate::observe::GAUGES.raster_backlog.store(
+            self.pending.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Take the images of every batch the worker has finished. The jobs
     /// queued since the last poll close a batch.
-    pub(crate) fn poll(&mut self) -> Result<(Vec<Update>, Vec<ResizeUpdate>)> {
+    pub(crate) fn poll(&mut self) -> Result<Vec<Update>> {
         let Some(worker) = &self.worker else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(Vec::new());
         };
         if let Some(end) = self.open.take() {
             self.batches.push_back(end);
         }
         let ready = worker.take(&mut self.batches);
         let mut sources = Vec::new();
-        let mut resized = Vec::new();
         let mut error = None;
         for (job, (revision, result)) in ready {
             if self.pending.get(&job).map(|(pending, _)| *pending) == Some(revision) {
@@ -364,11 +356,6 @@ impl Bridge {
                 if error.is_none() {
                     match result {
                         Ok(Prepared::Source(pixels)) => sources.push((job.key(), Some(pixels))),
-                        Ok(Prepared::Resize(source, image)) => resized.push(ResizeUpdate {
-                            key: job.key(),
-                            source,
-                            image,
-                        }),
                         Err(err) => error = Some(err),
                     }
                 }
@@ -377,7 +364,7 @@ impl Bridge {
         if let Some(err) = error {
             return Err(err);
         }
-        Ok((sources, resized))
+        Ok(sources)
     }
 
     /// No image is waiting for the worker or for publication.
@@ -533,12 +520,19 @@ type Digest = (u32, u32, [u8; 32]);
 fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
     let mut rasters = BTreeMap::<Digest, Weak<Pixels>>::new();
     let mut assets = BTreeMap::<(PathBuf, String), Weak<Pixels>>::new();
-    // The weak source keeps the allocation identity unique while the cache entry lives.
-    let mut scaled = BTreeMap::<(usize, u32, u32), (Weak<Pixels>, Weak<Pixels>)>::new();
     let mut since_prune = 0;
+    // Whether this thread has prepared a job since it last flushed its
+    // observatory records.
+    let mut prepared = false;
     loop {
         let (revision, job, source, decoder) = {
             let mut state = mailbox.lock().unwrap();
+            if prepared && state.queued.is_empty() {
+                // The batch is done: hand its records over before waiting.
+                drop(state);
+                crate::observe::flush_thread();
+                state = mailbox.lock().unwrap();
+            }
             while state.queued.is_empty() && !state.closing {
                 state = ready.wait(state).unwrap();
             }
@@ -554,13 +548,13 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
         // large batch does not rescan the caches for every image. A dead
         // entry only misses, and is replaced.
         since_prune += 1;
-        if since_prune >= (rasters.len() + assets.len() + scaled.len()).max(64) {
+        if since_prune >= (rasters.len() + assets.len()).max(64) {
             since_prune = 0;
             rasters.retain(|_, value| value.strong_count() > 0);
             assets.retain(|_, value| value.strong_count() > 0);
-            scaled
-                .retain(|_, (source, image)| source.strong_count() > 0 && image.strong_count() > 0);
         }
+        prepared = true;
+        let span = crate::work::span_with(crate::work::Span::RasterDecode, revision);
         let pixels = match source {
             Source::Raw {
                 width,
@@ -591,7 +585,7 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
                     Ok(Prepared::Source(pixels))
                 } else {
                     decoder
-                        .ok_or_else(|| "packaged images require Win.Features.image_codecs!".into())
+                        .ok_or_else(|| "packaged images require Win.Features.image_codecs".into())
                         .and_then(|decode| decode(&key.0, &key.1))
                         .inspect(|pixels| {
                             assets.insert(key, Arc::downgrade(pixels));
@@ -599,27 +593,9 @@ fn work((mailbox, ready): &(Mutex<Mailbox>, Condvar)) {
                         .map(Prepared::Source)
                 }
             }
-            Source::Resize(Resize {
-                source,
-                size: (width, height),
-            }) => {
-                let id = (Arc::as_ptr(&source) as usize, width, height);
-                let image = if let Some(pixels) =
-                    scaled.get(&id).and_then(|(_, image)| image.upgrade())
-                {
-                    Ok(pixels)
-                } else {
-                    source
-                        .resize(width, height)
-                        .map(Arc::new)
-                        .inspect(|pixels| {
-                            scaled.insert(id, (Arc::downgrade(&source), Arc::downgrade(pixels)));
-                        })
-                };
-                image.map(|image| Prepared::Resize(source, image))
-            }
             Source::Ready(_) => unreachable!("ready image attached on the window thread"),
         };
+        drop(span);
         let mut state = mailbox.lock().unwrap();
         state.running = None;
         // A newer input queued meanwhile replaces this result.
@@ -674,7 +650,7 @@ mod tests {
             }
             total
         });
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("bridge visits: {points:?}");
         }
     }
@@ -775,7 +751,7 @@ mod tests {
         let begin = Instant::now();
         let mut published = Vec::new();
         while !bridge.ready() {
-            let (sources, _) = bridge.poll().unwrap();
+            let sources = bridge.poll().unwrap();
             if !sources.is_empty() {
                 published.push(sources);
             }

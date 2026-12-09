@@ -7,12 +7,12 @@
  * `host/src/rooted.rs`, and `host/src/effects.rs`.
  *
  * Scope & Fidelity Notes:
- * - Models the process-global capability handle table (`HANDLES` in `files.rs`)
- *   with scaled capacity `MAX_HANDLES = 4` (512 in Rust), monotonic token
- *   allocation (`NEXT_TOKEN`), in-flight handle-slot reservation (`HandleReservation`)
- *   for mutating folder writes, queued `Event::Files` delivery/discard
- *   (`FileHandles::drop`), and deferred Roc box reclamation
- *   (`released_box` -> `collect_released`).
+ * - Models the process-global file capability table (`files.rs`, backed by
+ *   `host-handles`) with scaled capacity `MAX_HANDLES = 4` (4096 in Rust),
+ *   generation-tagged token allocation (`host-handles::token`), in-flight
+ *   handle-slot reservation (`HandleReservation`) for mutating folder writes,
+ *   queued `Event::Files` delivery/discard (`FileHandles::drop`), and deferred
+ *   Roc box reclamation (`roc_dealloc` -> owner-published retire and reap).
  * - Models a bounded Windows filesystem tree containing a primary granted root,
  *   a nested subdirectory, regular files, absent creation targets, a directory
  *   junction and file symlink (reparse points), a multi-link (hard-linked) file,
@@ -27,7 +27,7 @@ module file_capabilities {
   // 1. Types & Constants
   // =========================================================================
 
-  /// Mirrors `MAX_HANDLES: usize = 512` (`host/src/effects/files.rs`).
+  /// Mirrors `MAX_HANDLES: usize = 4096` (`host/src/effects/files.rs`).
   /// Scaled to 4 so short traces hit handle exhaustion, refusal, and reclaim.
   pure val MAX_HANDLES: int = 4
 
@@ -115,7 +115,7 @@ module file_capabilities {
     | FileHandle
     | FolderHandle
 
-  /// Entry stored in `HANDLES.files` (`host/src/effects/files.rs`).
+  /// Live file handle entries (`host/src/effects/files.rs`, backed by `host-handles`).
   type HandleEntry = {
     kind: HandleKind,
     node: int,
@@ -145,22 +145,22 @@ module file_capabilities {
   /// Modelled filesystem tree indexed by `NodeId`.
   var fs: int -> FsNode
 
-  /// `HANDLES.files: HashMap<u64, Entry>` (`host/src/effects/files.rs`).
+  /// Live file handles in the `host-handles` table (`host/src/effects/files.rs`).
   var handles: int -> HandleEntry
 
-  /// `NEXT_TOKEN: AtomicU64` (`host/src/effects/files.rs`).
+  /// Monotonic handle id counter (models generation-tagged tokens in `host-handles`).
   var nextHandleId: int
 
-  /// `HANDLES.released: Vec<u64>` — boxes dropped by Roc awaiting `collect_released`.
+  /// Boxes dropped by Roc awaiting owner publication and reaper cleanup.
   var releasedQueue: Set[int]
 
   /// `Event::Files` queued in `App.incoming` holding `FileHandles` prior to delivery.
   var pendingEvents: List[Set[int]]
 
-  /// Handles currently boxed and owned by Roc (`HANDLES.boxes` in `files.rs`).
+  /// Handles currently boxed and owned by Roc (`host/src/effects/files.rs`).
   var rocOwnedHandles: Set[int]
 
-  /// `HANDLES.reserved: usize` — slots reserved by in-flight handle-minting writes.
+  /// Slots reserved by in-flight handle-minting writes (`HandleReservation`).
   var reservedSlots: int
 
   /// Handle tokens already reclaimed or discarded (never valid again).
@@ -276,7 +276,7 @@ module file_capabilities {
   val remainingHandles: int =
     MAX_HANDLES - (handles.keys().size() + reservedSlots)
 
-  /// True iff handle `h` is currently boxed/owned by Roc and live in `HANDLES.files`.
+  /// True iff handle `h` is currently boxed/owned by Roc and live in the handle table.
   def isLiveHandle(h: int): bool =
     h.in(handles.keys()) and h.in(rocOwnedHandles) and not(h.in(releasedQueue))
 
@@ -675,7 +675,7 @@ module file_capabilities {
   }
 
   /// An in-flight folder write fails or is cancelled and drops its `HandleReservation`,
-  /// releasing the reserved slot back to `HANDLES` with zero leak.
+  /// releasing the reserved slot back to the file handle table with zero leak.
   action releaseWriteSlot: bool = all {
     reservedSlots > 0,
     reservedSlots' = reservedSlots - 1,
@@ -704,8 +704,8 @@ module file_capabilities {
     bookmarkViolation' = bookmarkViolation,
   }
 
-  /// Roc drops a live capability box (`roc_dealloc` -> `files::released_box`):
-  /// queues `h` in `releasedQueue` for deferred reclamation on the UI thread.
+  /// Roc drops a live capability box (`roc_dealloc` -> `host-handles` drop):
+  /// queues `h` in `releasedQueue` for deferred publication and reclamation.
   action rocReleaseBox(h: int): bool = all {
     isLiveHandle(h),
     not(h.in(allPendingEventHandles(pendingEvents))),
@@ -735,8 +735,8 @@ module file_capabilities {
     bookmarkViolation' = bookmarkViolation,
   }
 
-  /// `Effects::poll` / `Effects::drop` runs `files::collect_released()`, removing
-  /// all queued released handles from `HANDLES.files` and freeing their slots.
+  /// Owner publication / reaper cleanup (`host-handles`): retires all dropped
+  /// handles from the table and frees their slots.
   action collectReleased: bool = all {
     releasedQueue.size() > 0,
     val reclaimed = releasedQueue.intersect(handles.keys())
@@ -1910,7 +1910,7 @@ module file_capabilities {
 
   /// Handle-table ceiling and exact leak-free ownership accounting:
   /// live + reserved slots never exceed `MAX_HANDLES`, every minted handle is
-  /// either currently live or reclaimed, and every live handle in `HANDLES.files`
+  /// either currently live or reclaimed, and every live handle in the table
   /// is owned by Roc, queued in an undelivered `Event::Files`, or awaiting
   /// `collect_released` (no orphaned/leaked handles).
   val invHandleCeilingRespected: bool = and {

@@ -7,6 +7,18 @@ scrolling to reveal focus in a narrow window. It also opens the native
 Status filter and verifies Enter and Escape close it. Run from a Windows desktop where
 the probe can send keyboard input to the app at the same privilege level.
 
+The probes send real keystrokes with `SendInput`, which go to whichever window
+is in front. Before each key a probe checks that the app under test owns the
+foreground window. If it does not, for example because you clicked elsewhere
+or Windows refused to bring the app forward, the probe closes the app and exits
+with code 90 without typing anything. Code 91 means Windows blocked the input.
+Leave the desktop alone while a probe runs.
+
+Spec scenarios do not replace these probes. The scenario runner drives
+controls directly and ignores queued desktop keyboard input (see
+`docs/spec-runner.adoc`), so it has no Tab or Shift+Tab traversal step and
+cannot open the native drop-down or date chooser with real keys.
+
 From the repository root, use PowerShell with Roc, Zig, and the built local
 platform. Build through the launcher so it embeds the app metadata and
 stages the assets.

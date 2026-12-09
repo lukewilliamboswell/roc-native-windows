@@ -1,0 +1,8 @@
+roc-spec-io 1 process
+
+# Writes one line, then would run for a minute and more without exiting.
+process
+no-args
+stdout text "tick\n"
+wait 60000
+stdout text "tock\n"

@@ -1,6 +1,6 @@
 //! DWM window framing and uxtheme dark-mode control styling.
 
-use super::props::{BORDER_CORNERS, CAPTION, pair, set_pair};
+use super::props::{BORDER_CORNERS, CAPTION, pair, set_colors_no_invalidate, set_pair};
 use super::*;
 
 /// Whether Windows asks apps to use dark mode. Contrast themes are handled
@@ -49,12 +49,6 @@ fn build_number() -> u32 {
 }
 
 type SetWindowThemeFn = unsafe extern "system" fn(HWND, PCWSTR, PCWSTR) -> i32;
-type OpenThemeDataFn = unsafe extern "system" fn(HWND, PCWSTR) -> HTHEME;
-type CloseThemeDataFn = unsafe extern "system" fn(HTHEME) -> i32;
-type DrawThemeBackgroundFn =
-    unsafe extern "system" fn(HTHEME, HDC, i32, i32, *const RECT, *const RECT) -> i32;
-type GetThemePartSizeFn =
-    unsafe extern "system" fn(HTHEME, HDC, i32, i32, *const RECT, THEMESIZE, *mut SIZE) -> i32;
 type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
 type AllowDarkModeForWindowFn = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
 type VoidFn = unsafe extern "system" fn();
@@ -64,10 +58,6 @@ type VoidFn = unsafe extern "system" fn();
 #[derive(Default)]
 pub(super) struct UxTheme {
     set_window_theme: Option<SetWindowThemeFn>,
-    pub(super) open: Option<OpenThemeDataFn>,
-    pub(super) close: Option<CloseThemeDataFn>,
-    pub(super) draw_background: Option<DrawThemeBackgroundFn>,
-    pub(super) part_size: Option<GetThemePartSizeFn>,
     set_preferred_app_mode: Option<SetPreferredAppModeFn>,
     allow_dark_mode_for_window: Option<AllowDarkModeForWindowFn>,
     refresh_policy: Option<VoidFn>,
@@ -95,10 +85,6 @@ pub(super) fn uxtheme() -> &'static UxTheme {
             }
             UxTheme {
                 set_window_theme: cast!(named(b"SetWindowTheme\0"), SetWindowThemeFn),
-                open: cast!(named(b"OpenThemeData\0"), OpenThemeDataFn),
-                close: cast!(named(b"CloseThemeData\0"), CloseThemeDataFn),
-                draw_background: cast!(named(b"DrawThemeBackground\0"), DrawThemeBackgroundFn),
-                part_size: cast!(named(b"GetThemePartSize\0"), GetThemePartSizeFn),
                 // 17763 exports AllowDarkModeForApp(BOOL) at #135; later builds
                 // export SetPreferredAppMode(mode). Both accept 0 and 2 here.
                 set_preferred_app_mode: dark
@@ -131,7 +117,6 @@ fn allow_dark(hwnd: HWND, dark: bool) {
 
 /// Reread the immersive color policy after Windows changes its app mode.
 pub(crate) fn refresh_policy() {
-    super::paint::clear_button_themes();
     if let Some(refresh) = uxtheme().refresh_policy {
         // SAFETY: The ordinal takes no arguments.
         unsafe { refresh() };
@@ -157,16 +142,28 @@ pub(crate) fn frame(
     previous: Option<bool>,
 ) -> bool {
     let dark = palette.dark();
-    set_colors(
-        window,
-        brush,
-        palette.background(),
-        palette.foreground_on(palette.background()),
-        dark,
-        false,
-        palette.high_contrast(),
-        palette.rtl(),
-    );
+    let redraw = previous.is_some_and(|previous| previous != dark);
+    if redraw {
+        set_colors_no_invalidate(
+            window,
+            brush,
+            palette.background(),
+            palette.foreground_on(palette.background()),
+            dark,
+            palette.high_contrast(),
+            palette.rtl(),
+        );
+    } else {
+        set_colors(
+            window,
+            brush,
+            palette.background(),
+            palette.foreground_on(palette.background()),
+            dark,
+            palette.high_contrast(),
+            palette.rtl(),
+        );
+    }
     // Light is the native default, so a light first frame changes nothing.
     if previous.unwrap_or(false) != dark {
         let ux = uxtheme();
@@ -249,7 +246,6 @@ pub(crate) fn frame(
             set_dword(window, DWMWA_WINDOW_CORNER_PREFERENCE, corners);
         }
     }
-    let redraw = previous.is_some_and(|previous| previous != dark);
     if redraw {
         // The caption only repaints with dark mode after a frame change.
         crate::native::set_window_pos(
@@ -267,36 +263,4 @@ pub(crate) fn frame(
         );
     }
     redraw
-}
-
-/// The native theme class a stock control should use for the scheme.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ControlTheme {
-    /// Buttons, checkboxes, radios, text areas, owner-drawn list boxes,
-    /// list and tree views.
-    Explorer,
-    /// Edits and combo boxes.
-    Field,
-    /// Controls with no dark theme class; colors only.
-    None,
-}
-
-/// Switch a control between its light and dark theme classes.
-pub(crate) fn control(hwnd: HWND, theme: ControlTheme, dark: bool) {
-    let name = match (theme, dark) {
-        (ControlTheme::None, _) => return,
-        (_, false) => None,
-        (ControlTheme::Explorer, true) => Some(w!("DarkMode_Explorer")),
-        (ControlTheme::Field, true) => Some(w!("DarkMode_CFD")),
-    };
-    allow_dark(hwnd, dark);
-    set_window_theme(hwnd, name);
-}
-
-/// Set a header control (list views) to its dark items theme.
-pub(crate) fn header(hwnd: HWND, dark: bool) {
-    if !hwnd.is_null() {
-        allow_dark(hwnd, dark);
-        set_window_theme(hwnd, dark.then_some(w!("DarkMode_ItemsView")));
-    }
 }

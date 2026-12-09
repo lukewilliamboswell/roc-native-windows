@@ -123,15 +123,52 @@ struct CachedPlan {
 }
 
 impl CachedPlan {
+    /// Whether every child list the plan's shape depends on, and every node
+    /// it read, is as the plan saw it.
+    fn shape_kept(&self, tree: &Tree) -> bool {
+        self.shape.iter().all(|(key, children)| {
+            tree.contains(*key) && tree.node(*key).children.iter().eq(children.iter())
+        }) && self.plan.dependencies.iter().all(|&key| tree.contains(key))
+    }
+
+    /// Read the declarations again, and what the plan reads from each
+    /// dependency, without walking any content: with the shape kept, the
+    /// declarations' ids, wrappers, contents and owners stand, and only
+    /// their chrome attributes and listeners can differ. `None` when the
+    /// shape changed or a declaration is invalid, so the caller reads the
+    /// plan afresh and reports exactly the error a fresh read would.
+    fn redeclare(&self, tree: &Tree) -> Option<(Vec<Declaration>, Vec<u64>)> {
+        if !self.shape_kept(tree) {
+            return None;
+        }
+        let declarations = self
+            .plan
+            .declarations
+            .iter()
+            .map(|old| {
+                crate::work::count(crate::work::Op::PlanVisit);
+                match old.owner {
+                    None => declare_window(tree, old.id, old.wrapper, self.plan.managed),
+                    Some(owner) => declare_dialog(tree, old.id, old.content, owner),
+                }
+            })
+            .collect::<Result<Vec<_>>>()
+            .ok()?;
+        let signatures = self
+            .plan
+            .dependencies
+            .iter()
+            .map(|&key| signature(tree, key))
+            .collect();
+        Some((declarations, signatures))
+    }
+
     /// Bring the scopes up to date after a structural change that kept the
     /// plan's shape, visiting only subtrees changed since the plan was
     /// current. `false` when the change needs a fresh read: a declaration
     /// child list changed, or a window or dialog appeared in content.
     fn rescope(&mut self, tree: &Tree) -> bool {
-        let shape_kept = self.shape.iter().all(|(key, children)| {
-            tree.contains(*key) && tree.node(*key).children.iter().eq(children.iter())
-        });
-        if !shape_kept || !self.plan.dependencies.iter().all(|&key| tree.contains(key)) {
+        if !self.shape_kept(tree) {
             return false;
         }
         let since = self.revision;
@@ -145,24 +182,59 @@ impl CachedPlan {
             .iter()
             .map(|declaration| (declaration.content, declaration.id))
             .collect();
-        let dependencies = &self.plan.dependencies;
+        let declarations = &self.plan.declarations;
         let fits = roots.into_iter().all(|(content, owner)| {
-            rescope(tree, content, owner, since, dependencies, &mut scopes)
+            rescope(tree, content, owner, since, declarations, &mut scopes)
         });
         self.plan.scopes = scopes;
         fits
     }
 }
 
+/// Data-projected collection tags whose subtrees contain only rows, cells,
+/// tree items, or options (never nested windows, dialogs, or independently
+/// mounted views). Skipping them during window planning avoids thousands of
+/// redundant plan visits and `scopes` entries on large tables.
+fn is_data_collection(node: &crate::wire::Node) -> bool {
+    match &node.kind {
+        Kind::Element(tag) => {
+            matches!(
+                tag.as_str(),
+                "ui-list-view" | "ui-data-grid" | "ui-tree-view"
+            ) || (tag == "prim-box"
+                && matches!(node.attr("spec-kind"), Some("combo-box" | "list-box")))
+        }
+        _ => false,
+    }
+}
+
+/// Resolve the window scope that owns `key`: direct lookup in `scopes`, or
+/// inherited from an enclosing data-collection ancestor whose subtree was
+/// skipped during planning.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn scope_of(tree: &Tree, scopes: &BTreeMap<Key, Key>, key: Key) -> Option<Key> {
+    if let Some(&owner) = scopes.get(&key) {
+        return Some(owner);
+    }
+    let mut at = tree.parent(key)?;
+    loop {
+        if is_data_collection(tree.node(at)) {
+            return scopes.get(&at).copied();
+        }
+        at = tree.parent(at)?;
+    }
+}
+
 /// Give every node below `key` changed since `since` the scope `owner`,
-/// as `WindowPlan::visit` would. `false` on a window or dialog the plan
-/// does not know.
+/// as `WindowPlan::visit` would. `false` on a window, on a dialog the plan
+/// does not know, and on a known dialog under another owner than its
+/// declaration's, which a fresh read must re-own or reject as nested.
 fn rescope(
     tree: &Tree,
     key: Key,
     owner: Key,
     since: u64,
-    dependencies: &[Key],
+    declarations: &[Declaration],
     scopes: &mut BTreeMap<Key, Key>,
 ) -> bool {
     let node = tree.node(key);
@@ -174,30 +246,41 @@ fn rescope(
         match tag.as_str() {
             "ui-window" | "ui-windows" => return false,
             // A known dialog's body is its own declaration's content.
-            "ui-dialog" => return dependencies.contains(&key),
+            "ui-dialog" => {
+                return declarations
+                    .iter()
+                    .any(|declaration| declaration.id == key && declaration.owner == Some(owner));
+            }
+            _ if is_data_collection(node) => {
+                scopes.insert(key, owner);
+                return true;
+            }
             _ => {}
         }
     }
     scopes.insert(key, owner);
     node.children
         .iter()
-        .all(|&child| rescope(tree, child, owner, since, dependencies, scopes))
+        .all(|&child| rescope(tree, child, owner, since, declarations, scopes))
 }
 
 /// What a window plan reads from a declaration node: every attribute but
-/// the appearance, which only the window's own sync reads, and its
-/// close-request listener. Tags and children are covered by the
-/// structure revision.
+/// the appearance and backdrop, which only the window's own sync reads, and whether it
+/// has a close-request listener of which kind (`close_request` reads
+/// neither its handler nor its route). Tags and children are covered by
+/// the structure revision.
 fn signature(tree: &Tree, key: Key) -> u64 {
     use std::hash::{Hash, Hasher};
     let node = tree.node(key);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for (name, value) in &node.attrs {
-        if name != "appearance" {
+        if name != "appearance" && name != "backdrop" {
             (name, value).hash(&mut hasher);
         }
     }
-    format!("{:?}", tree.mounted_event(key, "close-request")).hash(&mut hasher);
+    tree.mounted_event(key, "close-request")
+        .map(|(_, listener)| listener.kind)
+        .hash(&mut hasher);
     hasher.finish()
 }
 
@@ -205,7 +288,9 @@ impl PlanCache {
     /// Make the cached plan current for `tree`, reading it again only when
     /// something it depends on changed. A dependency newer than the plan
     /// still counts as unchanged while what the plan reads from it is, so
-    /// an appearance change reads no plan. On error the old plan stays.
+    /// an appearance change reads no plan; a chrome change that keeps the
+    /// plan's shape re-reads only the declarations. On error the old plan
+    /// stays.
     fn refresh(&mut self, tree: &Tree, previous_mode: Option<bool>) -> Result<()> {
         if let Some(cached) = &mut self.0 {
             // A plan read as the first one is stricter than a later read.
@@ -224,7 +309,22 @@ impl PlanCache {
                                 || signature(tree, key) == read)
                     })
             };
-            if mode && read(cached) && (structure || cached.rescope(tree)) {
+            // `Some(None)`: the declarations stand; `Some(Some(..))`: they
+            // were read again; `None`: the plan needs a fresh read.
+            let declared = if !mode {
+                None
+            } else if read(cached) {
+                Some(None)
+            } else {
+                cached.redeclare(tree).map(Some)
+            };
+            if let Some(redeclared) = declared
+                && (structure || cached.rescope(tree))
+            {
+                if let Some((declarations, signatures)) = redeclared {
+                    cached.plan.declarations = declarations;
+                    cached.signatures = signatures;
+                }
                 cached.structure = tree.structure_revision();
                 cached.removed = tree.removed_revision();
                 cached.revision = tree.revision();
@@ -336,30 +436,8 @@ impl WindowPlan {
                 }
             }
         }
-        let content = WindowDeclaration::read(tree, wrapper, ROOT)?.content;
-        let title = match wrapper.and_then(|key| tree.node(key).attr("window-title")) {
-            None | Some("app") => Title::App,
-            Some(raw) if raw.starts_with("text:") => Title::Text(raw[5..].into()),
-            Some(_) => return Err("invalid window title declaration".into()),
-        };
-        let request = wrapper
-            .map(|key| close_request(tree, key, managed))
-            .transpose()?
-            .flatten();
-        let startup = Startup::read(
-            wrapper.and_then(|key| tree.node(key).attr("startup-position")),
-            wrapper.and_then(|key| tree.node(key).attr("startup-state")),
-            wrapper.and_then(|key| tree.node(key).attr("startup-size")),
-        )?;
-        self.declarations.push(Declaration {
-            id,
-            wrapper,
-            content,
-            owner: None,
-            title,
-            request,
-            startup,
-        });
+        let declaration = declare_window(tree, id, wrapper, managed)?;
+        self.declarations.push(declaration);
         Ok(())
     }
 
@@ -391,33 +469,77 @@ impl WindowPlan {
                 if children.next().is_some() {
                     return Err("Ui.dialog accepts one content element".into());
                 }
-                let title = Title::Text(
-                    node.attr("dialog-title")
-                        .ok_or("Ui.dialog needs a title")?
-                        .into(),
-                );
-                let request = close_request(tree, key, true)?;
+                let declaration = declare_dialog(tree, key, body, owner)?;
                 self.dependencies.push(key);
-                self.declarations.push(Declaration {
-                    id: key,
-                    wrapper: None,
-                    content: body,
-                    owner: Some(owner),
-                    title,
-                    request,
-                    startup: Startup::default(),
-                });
+                self.declarations.push(declaration);
                 self.scopes.insert(key, key);
                 return self.visit(tree, body, key, true, dialogs);
             }
             _ => {}
         }
         self.scopes.insert(key, owner);
+        if is_data_collection(node) {
+            return Ok(());
+        }
         for &child in &node.children {
             self.visit(tree, child, owner, in_dialog, dialogs)?;
         }
         Ok(())
     }
+}
+
+/// A window's declaration: what its wrapper's attributes and listeners
+/// declare, with the status bar and panes checked.
+fn declare_window(
+    tree: &Tree,
+    id: Key,
+    wrapper: Option<Key>,
+    managed: bool,
+) -> Result<Declaration> {
+    let content = WindowDeclaration::read(tree, wrapper, ROOT)?.content;
+    let title = match wrapper.and_then(|key| tree.node(key).attr("window-title")) {
+        None | Some("app") => Title::App,
+        Some(raw) if raw.starts_with("text:") => Title::Text(raw[5..].into()),
+        Some(_) => return Err("invalid window title declaration".into()),
+    };
+    let request = wrapper
+        .map(|key| close_request(tree, key, managed))
+        .transpose()?
+        .flatten();
+    let startup = Startup::read(
+        wrapper.and_then(|key| tree.node(key).attr("startup-position")),
+        wrapper.and_then(|key| tree.node(key).attr("startup-state")),
+        wrapper.and_then(|key| tree.node(key).attr("startup-size")),
+    )?;
+    Ok(Declaration {
+        id,
+        wrapper,
+        content,
+        owner: None,
+        title,
+        request,
+        startup,
+    })
+}
+
+/// A dialog's declaration, given its checked content element `body`.
+fn declare_dialog(tree: &Tree, key: Key, body: Key, owner: Key) -> Result<Declaration> {
+    let title = Title::Text(
+        tree.node(key)
+            .attr("dialog-title")
+            .ok_or("Ui.dialog needs a title")?
+            .into(),
+    );
+    let request = close_request(tree, key, true)?;
+    Ok(Declaration {
+        id: key,
+        wrapper: None,
+        content: body,
+        owner: Some(owner),
+        title,
+        request,
+        startup: Startup::default(),
+    })
 }
 
 fn close_request(tree: &Tree, key: Key, required: bool) -> Result<Option<Key>> {
@@ -429,9 +551,58 @@ fn close_request(tree: &Tree, key: Key, required: bool) -> Result<Option<Key>> {
     }
 }
 
+/// Screen-space rectangle in virtual-screen pixels (`left <= right`, `top <= bottom`),
+/// used by startup window placement clamping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlacementRect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
+/// Clamp `desired` into `work_area` so a restored or positioned startup window
+/// is never opened off-screen (e.g. on an unplugged monitor or above a top
+/// taskbar) and never exceeds the nearest monitor's work area.
+///
+/// - If `desired` already fits inside `work_area`, it is returned unchanged.
+/// - Width and height are capped to `work_area`'s dimensions.
+/// - Top-left is clamped into `[work_area.left, work_area.right - width]` and
+///   `[work_area.top, work_area.bottom - height]`, keeping the title bar visible.
+pub(crate) fn clamp_window_rect_to_work_area(
+    desired: PlacementRect,
+    work_area: PlacementRect,
+) -> PlacementRect {
+    let work_left = i64::from(work_area.left);
+    let work_top = i64::from(work_area.top);
+    let work_right = i64::from(work_area.right);
+    let work_bottom = i64::from(work_area.bottom);
+    let work_w = (work_right - work_left).max(0);
+    let work_h = (work_bottom - work_top).max(0);
+
+    let desired_w = (i64::from(desired.right) - i64::from(desired.left)).max(0);
+    let desired_h = (i64::from(desired.bottom) - i64::from(desired.top)).max(0);
+
+    let width = desired_w.min(work_w);
+    let height = desired_h.min(work_h);
+
+    let left = i64::from(desired.left).clamp(work_left, work_right - width);
+    let top = i64::from(desired.top).clamp(work_top, work_bottom - height);
+
+    PlacementRect {
+        left: left as i32,
+        top: top as i32,
+        right: (left + width) as i32,
+        bottom: (top + height) as i32,
+    }
+}
+
 #[cfg(windows)]
 mod native {
-    use super::{Declaration, PlanCache, Startup, StartupPosition, StartupState, Title};
+    use super::{
+        Declaration, PlacementRect, PlanCache, Startup, StartupPosition, StartupState, Title,
+        clamp_window_rect_to_work_area,
+    };
     use crate::Result;
     use crate::display_preferences::DisplayPreferences;
     use crate::modal::{self, Modal};
@@ -444,9 +615,11 @@ mod native {
     use crate::wire::{Changes, Key, ROOT, Tree};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    #[cfg(test)]
+    use windows_sys::Win32::Graphics::Gdi::MonitorFromWindow;
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
     };
     use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -456,24 +629,62 @@ mod native {
         WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
     };
 
+    impl From<RECT> for PlacementRect {
+        fn from(rect: RECT) -> Self {
+            Self {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            }
+        }
+    }
+
+    impl From<PlacementRect> for RECT {
+        fn from(rect: PlacementRect) -> Self {
+            Self {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            }
+        }
+    }
+
     fn place_startup(hwnd: HWND, startup: Startup) -> Result<()> {
         if let Some((width, height)) = startup.size
             && startup.state != StartupState::Fullscreen
         {
             size_client(hwnd, width, height)?;
         }
-        if startup.position == StartupPosition::System && startup.state != StartupState::Fullscreen
+        if startup.position == StartupPosition::System
+            && startup.state != StartupState::Fullscreen
+            && startup.size.is_none()
         {
             return Ok(());
         }
         // SAFETY: The validated HWND belongs to this thread and has yet to be shown.
         unsafe {
-            let monitor = match startup.position {
+            let mut current = RECT::default();
+            if GetWindowRect(hwnd, &mut current) == 0 {
+                return Err("could not measure the startup window".into());
+            }
+            let cur_w = (current.right - current.left).max(0);
+            let cur_h = (current.bottom - current.top).max(0);
+            let probe = match startup.position {
                 StartupPosition::At(x, y) => {
-                    MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST)
+                    let left = x.min(i32::MAX - cur_w);
+                    let top = y.min(i32::MAX - cur_h);
+                    RECT {
+                        left,
+                        top,
+                        right: left + cur_w,
+                        bottom: top + cur_h,
+                    }
                 }
-                _ => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                StartupPosition::Centered | StartupPosition::System => current,
             };
+            let monitor = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..MONITORINFO::default()
@@ -481,9 +692,8 @@ mod native {
             if GetMonitorInfoW(monitor, &mut info) == 0 {
                 return Err("could not read the startup window's monitor".into());
             }
-            let mut bounds = info.rcMonitor;
             let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
-            if startup.state == StartupState::Fullscreen {
+            let bounds: RECT = if startup.state == StartupState::Fullscreen {
                 let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
                 if SetWindowLongPtrW(
                     hwnd,
@@ -494,27 +704,35 @@ mod native {
                     return Err("could not set the startup window's fullscreen style".into());
                 }
                 flags |= SWP_FRAMECHANGED;
+                info.rcMonitor
             } else {
-                if GetWindowRect(hwnd, &mut bounds) == 0 {
-                    return Err("could not measure the startup window".into());
-                }
-                let work = info.rcWork;
-                let wide = work.right - work.left;
-                let high = work.bottom - work.top;
-                let width = (bounds.right - bounds.left).min(wide);
-                let height = (bounds.bottom - bounds.top).min(high);
-                let (x, y) = match startup.position {
-                    StartupPosition::At(x, y) => (x, y),
-                    _ => (
-                        work.left + (wide - width) / 2,
-                        work.top + (high - height) / 2,
-                    ),
+                let work = PlacementRect::from(info.rcWork);
+                let desired = match startup.position {
+                    StartupPosition::At(_, _) => PlacementRect::from(probe),
+                    StartupPosition::System => PlacementRect::from(current),
+                    StartupPosition::Centered => {
+                        let work_w = (i64::from(work.right) - i64::from(work.left)).max(0);
+                        let work_h = (i64::from(work.bottom) - i64::from(work.top)).max(0);
+                        let width = i64::from(cur_w).min(work_w);
+                        let height = i64::from(cur_h).min(work_h);
+                        let left = (i64::from(work.left) + (work_w - width) / 2) as i32;
+                        let top = (i64::from(work.top) + (work_h - height) / 2) as i32;
+                        PlacementRect {
+                            left,
+                            top,
+                            right: left.saturating_add(width as i32),
+                            bottom: top.saturating_add(height as i32),
+                        }
+                    }
                 };
-                bounds.left = x.clamp(work.left, work.right - width);
-                bounds.top = y.clamp(work.top, work.bottom - height);
-                bounds.right = bounds.left + width;
-                bounds.bottom = bounds.top + height;
-            }
+                let clamped = clamp_window_rect_to_work_area(desired, work);
+                if startup.position == StartupPosition::System
+                    && clamped == PlacementRect::from(current)
+                {
+                    return Ok(());
+                }
+                clamped.into()
+            };
             if !crate::native::set_window_pos(
                 hwnd,
                 null_mut(),
@@ -535,7 +753,7 @@ mod native {
         // SAFETY: The validated HWND belongs to this thread and has yet to be shown.
         unsafe {
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let scale = |value: u32| crate::layout::scale(dpi, value as i32);
+            let scale = |value: u32| crate::scale(dpi, value as i32);
             let mut rect = RECT {
                 left: 0,
                 top: 0,
@@ -628,7 +846,7 @@ mod native {
             .unwrap();
             let mut client = RECT::default();
             GetClientRect(hwnd, &mut client);
-            let scale = |value| crate::layout::scale(GetDpiForWindow(hwnd).max(96), value);
+            let scale = |value| crate::scale(GetDpiForWindow(hwnd).max(96), value);
             assert_eq!((client.right, client.bottom), (scale(300), scale(200)));
             place_startup(
                 hwnd,
@@ -666,6 +884,75 @@ mod native {
                 )
             );
 
+            let current_work = || {
+                let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut m_info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..MONITORINFO::default()
+                };
+                assert_ne!(GetMonitorInfoW(m, &mut m_info), 0);
+                PlacementRect {
+                    left: m_info.rcWork.left,
+                    top: m_info.rcWork.top,
+                    right: m_info.rcWork.right,
+                    bottom: m_info.rcWork.bottom,
+                }
+            };
+
+            place_startup(
+                hwnd,
+                Startup {
+                    position: StartupPosition::At(-100_000, -100_000),
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            let neg_rect = rect();
+            let neg_work = current_work();
+            assert!(
+                neg_rect.0 >= neg_work.left
+                    && neg_rect.1 >= neg_work.top
+                    && neg_rect.2 <= neg_work.right
+                    && neg_rect.3 <= neg_work.bottom,
+                "unplugged negative monitor rect {neg_rect:?} must clamp inside work area {neg_work:?}"
+            );
+
+            place_startup(
+                hwnd,
+                Startup {
+                    position: StartupPosition::At(100_000, 100_000),
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            let pos_rect = rect();
+            let pos_work = current_work();
+            assert!(
+                pos_rect.0 >= pos_work.left
+                    && pos_rect.1 >= pos_work.top
+                    && pos_rect.2 <= pos_work.right
+                    && pos_rect.3 <= pos_work.bottom,
+                "unplugged positive monitor rect {pos_rect:?} must clamp inside work area {pos_work:?}"
+            );
+
+            place_startup(
+                hwnd,
+                Startup {
+                    size: Some((16_000, 16_000)),
+                    ..Startup::default()
+                },
+            )
+            .unwrap();
+            let big_rect = rect();
+            let big_work = current_work();
+            assert!(
+                big_rect.0 >= big_work.left
+                    && big_rect.1 >= big_work.top
+                    && big_rect.2 <= big_work.right
+                    && big_rect.3 <= big_work.bottom,
+                "oversized startup rect {big_rect:?} must clamp inside work area {big_work:?}"
+            );
+
             place_startup(
                 hwnd,
                 Startup {
@@ -687,6 +974,7 @@ mod native {
         pub(crate) fn destroy(&mut self) {
             if !self.0.is_null() {
                 let hwnd = std::mem::replace(&mut self.0, null_mut());
+                crate::native::shown_by_app(hwnd, false);
                 // SAFETY: This owner belongs to the UI thread.
                 unsafe { DestroyWindow(hwnd) };
             }
@@ -790,47 +1078,39 @@ mod native {
             Ok(())
         }
 
-        pub(crate) fn retiring_calendars(
-            &mut self,
-            tree: &Tree,
-            open: impl Iterator<Item = (Key, Key)>,
-        ) -> Result<Vec<Key>> {
-            // The sync that follows in the same batch reuses this plan (wire-6).
-            self.plans.refresh(tree, self.managed)?;
-            let plan = self.plans.plan().expect("a refreshed plan");
-            let blocked: BTreeSet<_> = plan
-                .declarations
-                .iter()
-                .filter_map(|wanted| wanted.owner)
-                .collect();
-            Ok(open
-                .filter_map(|(owner, field)| {
-                    let mounted = plan.scopes.get(&field) == Some(&owner);
-                    let enabled = mounted
-                        && tree
-                            .node(field)
-                            .attr("enabled")
-                            .is_none_or(crate::wire::enabled_flag);
-                    (!enabled || blocked.contains(&owner)).then_some(owner)
-                })
-                .collect())
-        }
-
         /// Sync every window with the whole tree: the reference for
         /// `sync_changed`, and what a fresh mount does.
         pub(crate) fn sync(&mut self, tree: &Tree) -> Result<()> {
-            self.sync_with(tree, None)
+            let empty = BTreeMap::new();
+            self.sync_with(tree, None, &empty)
         }
 
         /// Sync the windows `changes` touch, each with only what changed in
         /// it. A window whose declaration's subtree did not change since its
         /// last sync, and whose appearance and rasters did not either, is
         /// not visited at all (reconcile-9).
+        #[cfg(test)]
         pub(crate) fn sync_changed(&mut self, tree: &Tree, changes: &Changes) -> Result<()> {
-            self.sync_with(tree, Some(changes))
+            let empty = BTreeMap::new();
+            self.sync_with(tree, Some(changes), &empty)
         }
 
-        fn sync_with(&mut self, tree: &Tree, changes: Option<&Changes>) -> Result<()> {
+        /// Sync while skipping controlled writes to any control in `native_dirty`.
+        pub(crate) fn sync_guarded(
+            &mut self,
+            tree: &Tree,
+            changes: Option<&Changes>,
+            native_dirty: &BTreeMap<Key, u64>,
+        ) -> Result<()> {
+            self.sync_with(tree, changes, native_dirty)
+        }
+
+        fn sync_with(
+            &mut self,
+            tree: &Tree,
+            changes: Option<&Changes>,
+            native_dirty: &BTreeMap<Key, u64>,
+        ) -> Result<()> {
             if self.exited {
                 return Ok(());
             }
@@ -955,11 +1235,24 @@ mod native {
                 let appearance = inherited_appearance.unwrap_or_else(|| chrome.appearance.clone());
                 let scopes = self.plans.scopes().unwrap();
                 let views_changed = match changes {
-                    Some(changes) => window
-                        .surface
-                        .sync_changed(tree, chrome, scopes, id, appearance, changes)?,
+                    Some(changes) => window.surface.sync_changed_guarded(
+                        tree,
+                        chrome,
+                        scopes,
+                        id,
+                        appearance,
+                        changes,
+                        native_dirty,
+                    )?,
                     None => {
-                        window.surface.sync(tree, chrome, scopes, id, appearance)?;
+                        window.surface.sync_guarded(
+                            tree,
+                            chrome,
+                            scopes,
+                            id,
+                            appearance,
+                            native_dirty,
+                        )?;
                         true
                     }
                 };
@@ -973,7 +1266,6 @@ mod native {
                         .surface
                         .register_file_drop(tree.event(scope, "drop").is_some());
                 }
-                window.surface.refresh_automation_interaction();
                 self.order.push(id);
             }
             if self.order.is_empty() {
@@ -1006,11 +1298,20 @@ mod native {
                     modal::position(hwnd, owner_hwnd, measure)?;
                     self.mounted.get_mut(&id).unwrap().surface.arrange(tree)?;
                     let guard = Modal::begin(owner_hwnd, hwnd);
-                    if !self.driven {
+                    if self.driven {
+                        // The driver keeps it hidden; the app shows it.
+                        crate::native::shown_by_app(hwnd, true);
+                    } else {
                         guard.show();
                     }
                     self.mounted.get_mut(&id).unwrap().modal = Some(guard);
-                } else if !self.driven {
+                } else if self.driven {
+                    // The driver keeps it hidden; the app shows it.
+                    crate::native::shown_by_app(
+                        hwnd,
+                        entry.declaration.startup.state != StartupState::Minimized,
+                    );
+                } else {
                     // SAFETY: The validated surface already owns all its native children.
                     let show = match entry.declaration.startup.state {
                         StartupState::Minimized => SW_SHOWMINNOACTIVE,
@@ -1025,12 +1326,6 @@ mod native {
                 }
             }
             Ok(())
-        }
-
-        pub(crate) fn refresh_automation_interaction(&self) {
-            for entry in self.mounted.values() {
-                entry.surface.refresh_automation_interaction();
-            }
         }
 
         fn title_for<'a>(&'a self, wanted: &'a Declaration) -> &'a str {
@@ -1100,11 +1395,10 @@ mod native {
             self.mounted.get(&id).map(|entry| entry.window.0)
         }
 
-        pub(crate) fn for_key(&self, key: Key) -> Option<Key> {
+        pub(crate) fn for_key(&self, tree: &Tree, key: Key) -> Option<Key> {
             self.plans
                 .scopes()
-                .and_then(|scopes| scopes.get(&key))
-                .copied()
+                .and_then(|scopes| super::scope_of(tree, scopes, key))
                 .filter(|id| self.mounted.contains_key(id))
         }
 
@@ -1129,16 +1423,8 @@ mod native {
             self.at(self.selected)
         }
 
-        pub(crate) fn current_mut(&mut self) -> Option<&mut Surface> {
-            self.at_mut(self.selected)
-        }
-
         pub(crate) fn active(&self) -> Result<&Surface> {
             self.current().ok_or_else(|| "no active window".into())
-        }
-
-        pub(crate) fn active_mut(&mut self) -> Result<&mut Surface> {
-            self.current_mut().ok_or_else(|| "no active window".into())
         }
 
         pub(crate) fn surfaces_mut(&mut self) -> impl Iterator<Item = &mut Surface> {
@@ -1379,7 +1665,7 @@ mod tests {
             assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
             total
         });
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("plan visits: {points:?}");
         }
     }
@@ -1410,6 +1696,96 @@ mod tests {
         });
     }
 
+    // reconcile-9 (fixed): a status text, status pane or taskbar progress
+    // change failed the cached plan's dependency check and read the whole
+    // window again. Now a change that keeps the plan's shape re-reads only
+    // the declarations.
+    #[test]
+    fn chrome_attribute_change_reads_the_window_plan_in_constant_work() {
+        use crate::oracle::scale::{CONSTANT, assert_scales};
+        use crate::work::{Op, measure};
+        let points = assert_scales("plan visits per chrome batch", 200, CONSTANT, |n| {
+            let mut tree = window_of_texts(n);
+            Commands::new()
+                .element(4, 1, 0, "ui-status-bar")
+                .attr(4, "text", Some("Ready"))
+                .element(5, 4, 0, "ui-status-part")
+                .attr(5, "text", Some("Ln 1"))
+                .apply(&mut tree)
+                .unwrap();
+            let mut plans = PlanCache::default();
+            plans.refresh(&tree, None).unwrap();
+            let mut total = 0;
+            for round in 0..4u32 {
+                let mut batch = Commands::new();
+                batch
+                    .attr(4, "text", Some(&format!("Saved {round}")))
+                    .attr(5, "text", Some(&format!("Ln {round}")))
+                    .attr(1, "taskbar-progress", Some(&format!("{round}/4")))
+                    .attr(10, "text", Some(&round.to_string()))
+                    .element(5000 + round, 3, 0, "ui-text");
+                batch.apply(&mut tree).unwrap();
+                let (_, work) = measure(|| plans.refresh(&tree, Some(false)).unwrap());
+                total += work.get(Op::PlanVisit);
+            }
+            assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
+            total
+        });
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
+            eprintln!("plan visits: {points:?}");
+        }
+    }
+
+    // A rescoped plan keeps a known dialog's owner, so it must never meet
+    // that dialog under another window. The wire moves a node only within
+    // its parent, so a dialog cannot change windows while keeping its key;
+    // rescope still checks the owner and reads afresh if it differs.
+    #[test]
+    fn a_known_dialog_keeps_its_owner_through_moves() {
+        let mut tree = Tree::new();
+        Commands::new()
+            .element(1, 0, 0, "ui-windows")
+            .element(2, 1, 0, "ui-window")
+            .element(3, 2, 0, "ui-window-content")
+            .element(7, 3, 0, "ui-text")
+            .element(10, 3, 0, "ui-dialog")
+            .element(11, 10, 0, "ui-dialog-content")
+            .attr(10, "dialog-title", Some("Notes"))
+            .listen(10, 10, "close-request")
+            .element(4, 1, 0, "ui-window")
+            .element(5, 4, 0, "ui-window-content")
+            .element(6, 5, 0, "ui-text")
+            .listen(2, 2, "close-request")
+            .listen(4, 4, "close-request")
+            .apply(&mut tree)
+            .unwrap();
+        let mut plans = PlanCache::default();
+        plans.refresh(&tree, None).unwrap();
+        let dialog = tree.key(10).unwrap();
+        let first = tree.key(2).unwrap();
+        let owner = |plans: &PlanCache| {
+            plans
+                .plan()
+                .unwrap()
+                .declarations
+                .iter()
+                .find(|declaration| declaration.id == dialog)
+                .and_then(|declaration| declaration.owner)
+        };
+        assert_eq!(owner(&plans), Some(first));
+
+        // Into the other window's content: the wire refuses it.
+        assert!(Commands::new().move_before(10, 6).apply(&mut tree).is_err());
+        plans.refresh(&tree, Some(true)).unwrap();
+        assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
+
+        // Within its window: rescoped, with the same owner.
+        Commands::new().move_before(10, 7).apply(&mut tree).unwrap();
+        plans.refresh(&tree, Some(true)).unwrap();
+        assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
+        assert_eq!(owner(&plans), Some(first));
+    }
+
     // reconcile-9: the cached plan always equals a fresh read, through
     // random declaration, dialog, status bar and content edits.
     #[test]
@@ -1422,10 +1798,11 @@ mod tests {
             let mut plans = PlanCache::default();
             let mut mode = None;
             let mut next = 100;
+            let mut parts = Vec::new();
             for step in 0..40 {
                 let mut batch = Commands::new();
                 let pick = |rng: &mut Rng, items: &[&'static str]| *rng.pick(items);
-                match rng.index(12) {
+                match rng.index(17) {
                     // Content structure: a nested subtree, a dialog inside
                     // one, an edit inside the dialog, and a removal.
                     9 => {
@@ -1446,7 +1823,7 @@ mod tests {
                     }
                     10 if tree.key(51).is_some() => {
                         next += 1;
-                        batch.element(next, 51, 0, "ui-checkbox");
+                        batch.element(next, 51, 0, "ui-button");
                     }
                     11 if next > 100 => {
                         let victim = 101 + rng.index((next - 100) as usize) as u32;
@@ -1489,6 +1866,7 @@ mod tests {
                     }
                     5 => {
                         next += 1;
+                        parts.push(next);
                         batch.element(next, 4, 0, "ui-status-part").attr(
                             next,
                             "width",
@@ -1501,6 +1879,48 @@ mod tests {
                     7 => {
                         next += 1;
                         batch.element(next, 3, 0, "ui-text");
+                    }
+                    // Chrome attributes and listeners on existing nodes,
+                    // which keep the plan's shape.
+                    12 if tree.key(4).is_some() => {
+                        batch.attr(4, "text", Some(pick(&mut rng, &["Ready", "Saved"])));
+                    }
+                    13 => {
+                        parts.retain(|&part| tree.key(part).is_some());
+                        if !parts.is_empty() {
+                            let part = parts[rng.index(parts.len())];
+                            if rng.chance(50) {
+                                let width = pick(&mut rng, &["64", "96", "x"]);
+                                batch.attr(part, "width", Some(width));
+                            } else {
+                                batch.attr(part, "text", Some(pick(&mut rng, &["Ln 1", "Ln 2"])));
+                            }
+                        }
+                    }
+                    14 => {
+                        let progress = pick(&mut rng, &["idle", "2/5", "bad"]);
+                        batch.attr(1, "taskbar-progress", Some(progress));
+                    }
+                    // Move the dialog within its parent, or try to move it
+                    // under another parent, which the wire refuses.
+                    16 if tree.key(50).is_some() => {
+                        let anchor = *rng.pick(&[0u32, 10, 11]);
+                        let parent = tree.parent(tree.key(50).unwrap());
+                        let within = anchor == 0
+                            || tree
+                                .key(anchor)
+                                .is_some_and(|key| tree.parent(key) == parent);
+                        let moved = Commands::new().move_before(50, anchor).apply(&mut tree);
+                        assert_eq!(moved.is_ok(), within);
+                    }
+                    15 => {
+                        let handler = 9 + rng.index(3) as u32;
+                        let target = if tree.key(50).is_some() && rng.chance(50) {
+                            50
+                        } else {
+                            1
+                        };
+                        batch.listen(target, handler, "close-request");
                     }
                     _ => {
                         let leaf = 10 + rng.index(4) as u32;
@@ -1542,5 +1962,199 @@ mod tests {
 
         element(&mut tree, 6, 4, "ui-dialog");
         assert!(WindowPlan::read(&tree, Some(false)).is_err());
+    }
+
+    #[test]
+    fn clamp_window_rect_keeps_on_screen_rect_unchanged() {
+        let work = PlacementRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let desired = PlacementRect {
+            left: 120,
+            top: 80,
+            right: 920,
+            bottom: 680,
+        };
+        assert_eq!(clamp_window_rect_to_work_area(desired, work), desired);
+    }
+
+    #[test]
+    fn clamp_window_rect_recovers_from_unplugged_monitors_and_top_taskbar() {
+        let primary = PlacementRect {
+            left: 0,
+            top: 40, // Top taskbar
+            right: 1920,
+            bottom: 1080,
+        };
+
+        // Window saved on a disconnected monitor to the left (negative coords).
+        let unplugged_left = PlacementRect {
+            left: -2560,
+            top: 120,
+            right: -1760,
+            bottom: 720,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(unplugged_left, primary),
+            PlacementRect {
+                left: 0,
+                top: 120,
+                right: 800,
+                bottom: 720,
+            }
+        );
+
+        // Window saved on a disconnected monitor to the right and below.
+        let unplugged_right = PlacementRect {
+            left: 3200,
+            top: 1400,
+            right: 4000,
+            bottom: 2000,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(unplugged_right, primary),
+            PlacementRect {
+                left: 1120,
+                top: 480,
+                right: 1920,
+                bottom: 1080,
+            }
+        );
+
+        // Title bar hidden above top taskbar (y < work.top) is pushed down so it stays visible.
+        let titlebar_hidden = PlacementRect {
+            left: 200,
+            top: -30,
+            right: 1000,
+            bottom: 570,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(titlebar_hidden, primary),
+            PlacementRect {
+                left: 200,
+                top: 40,
+                right: 1000,
+                bottom: 640,
+            }
+        );
+    }
+
+    #[test]
+    fn clamp_window_rect_caps_oversized_windows_and_handles_multi_monitor_coords() {
+        let work = PlacementRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Oversized height and width.
+        let oversized = PlacementRect {
+            left: 100,
+            top: 100,
+            right: 2600,
+            bottom: 1800,
+        };
+        assert_eq!(clamp_window_rect_to_work_area(oversized, work), work);
+
+        // Live secondary monitor to the left of primary (negative coordinates).
+        let left_monitor = PlacementRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let on_left = PlacementRect {
+            left: -1600,
+            top: 100,
+            right: -800,
+            bottom: 700,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(on_left, left_monitor),
+            on_left
+        );
+        let overhanging_left = PlacementRect {
+            left: -2100,
+            top: -50,
+            right: -1300,
+            bottom: 550,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(overhanging_left, left_monitor),
+            PlacementRect {
+                left: -1920,
+                top: 0,
+                right: -1120,
+                bottom: 600,
+            }
+        );
+
+        // Live secondary monitor to the right of primary (positive coordinates).
+        let right_monitor = PlacementRect {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+        };
+        let on_right = PlacementRect {
+            left: 2000,
+            top: 50,
+            right: 2800,
+            bottom: 650,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(on_right, right_monitor),
+            on_right
+        );
+        let overhanging_right = PlacementRect {
+            left: 3400,
+            top: 700,
+            right: 4200,
+            bottom: 1300,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(overhanging_right, right_monitor),
+            PlacementRect {
+                left: 3040,
+                top: 440,
+                right: 3840,
+                bottom: 1040,
+            }
+        );
+
+        // Extreme coordinates never overflow.
+        let extreme_neg = PlacementRect {
+            left: i32::MIN,
+            top: i32::MIN,
+            right: i32::MIN + 800,
+            bottom: i32::MIN + 600,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(extreme_neg, work),
+            PlacementRect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            }
+        );
+        let extreme_pos = PlacementRect {
+            left: i32::MAX - 800,
+            top: i32::MAX - 600,
+            right: i32::MAX,
+            bottom: i32::MAX,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(extreme_pos, work),
+            PlacementRect {
+                left: 1120,
+                top: 440,
+                right: 1920,
+                bottom: 1040,
+            }
+        );
     }
 }

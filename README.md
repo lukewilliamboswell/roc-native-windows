@@ -66,9 +66,44 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       <a href="examples/appearance/"><strong>Appearance</strong></a><br>
       Switch mode and theme and watch the window restyle.
     </td>
-    <td width="33%" valign="top"></td>
-    <td width="33%" valign="top"></td>
+    <td width="33%" valign="top">
+      <a href="examples/graphics/"><img src="docs/images/graphics.gif" width="100%" alt="Graphics pans a 12,000-sample time series, selects a node graph stage, and filters a region map"></a><br>
+      <a href="examples/graphics/"><strong>Graphics</strong></a><br>
+      Retained vector canvases: time series, node graph, and region map.
+    </td>
+    <td width="33%" valign="top">
+      <a href="examples/fluent/"><img src="docs/images/fluent.gif" width="100%" alt="Fluent 2 Gallery showcases all controls, themes, and light and dark modes"></a><br>
+      <a href="examples/fluent/"><strong>Fluent 2 Gallery</strong></a><br>
+      WinUI 3-style reference of every control, token, and curated theme.
+    </td>
   </tr>
 </table>
+
+More examples in [`examples/`](examples/): [**Variants**](examples/variants/), [**Programs**](examples/programs/), and [**TCP**](examples/tcp/).
+
+## Architecture
+
+`roc-native-windows` splits UI into three testable layers: pure Roc Fluent 2 controls built from eight primitives, a portable Rust scene and accessibility engine, and a native Windows host presenting each window on a single DirectComposition surface with Windows UI Automation and Mica/Acrylic backdrops. See the [architecture guide](docs/architecture.adoc) for the full design.
+
+```mermaid
+flowchart LR
+    app["Roc App"] --> roc["Fluent 2 UI in Roc\n(roc-signals)"]
+    roc -->|"Incremental wire stream"| scene["Pure Rust Scene Core\ntaffy · parley · vello_cpu"]
+    scene --> win["Windows Host\nDirectComposition · windows-rs"]
+    scene --> a11y["Accessibility\nAccessKit · UI Automation"]
+    win -.->|"Events & input"| roc
+```
+
+### Built on the Rust GUI & Open-Source Ecosystem
+
+This platform stands on the shoulders of generous open-source communities and crates:
+
+- **[Linebender](https://github.com/linebender)** ([`vello_cpu`](https://github.com/linebender/vello), [`parley` & `fontique`](https://github.com/linebender/parley), [`kurbo`](https://github.com/linebender/kurbo), [`peniko`](https://github.com/linebender/peniko)) — 2D vector and retained canvas rasterization, geometry, brushes, font fallback, and rich text layout.
+- **[Dioxus Labs](https://github.com/DioxusLabs)** ([`taffy`](https://github.com/DioxusLabs/taffy)) — Flexbox and CSS Grid layout engine.
+- **[AccessKit](https://github.com/AccessKit/accesskit)** (`accesskit`, `accesskit_windows`) — cross-platform accessibility tree model and native Windows UI Automation provider.
+- **[Google Fonts / Fontations](https://github.com/googlefonts/fontations)** (`skrifa`, `read-fonts`) & **[HarfRust](https://github.com/harfbuzz/harfrust)** (`harfrust`, via `parley`) — pure-Rust OpenType shaping and font parsing.
+- **[Microsoft `windows-rs`](https://github.com/microsoft/windows-rs)** (`windows`, `windows-sys`) — Win32, DirectComposition, Direct3D 11, DXGI, DWM, WIC, and OLE bindings.
+- **[Roc](https://github.com/roc-lang/roc)** & **[`roc-signals`](https://github.com/lukewilliamboswell/roc-signals)** — pure functional language, platform architecture, and fine-grained reactive signal runtime.
+- **[Informal Systems](https://github.com/informalsystems)** ([`quint`](https://github.com/quint-co/quint)) & **[Apalache](https://github.com/apalache-mc/apalache)** — formal specification and model checking of host concurrency, input, overlay, canvas, and collections invariants (see [`models/`](models/)).
 
 [Report an issue](https://github.com/lukewilliamboswell/roc-native-windows/issues) · [License](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES.md)

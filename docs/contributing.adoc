@@ -56,7 +56,14 @@ hosts and the platform bundle once on Linux. Every later job builds and
 tests the apps against that bundle, served on loopback, so they all use
 the hosts a release would ship. CI runs the source checks on macOS,
 cross-builds every app with the Roc dev backend on Linux, and checks the
-Win32 behavior scenarios on Windows x64. Run the interactive desktop
+Win32 behavior scenarios on Windows x64. It also runs the host's unit
+tests on a hosted Windows ARM64 runner with `ROC_WINDOWS_ARM64_PREEMPT=1`,
+so the clock-preemption tests run on real ARM64 (see
+xref:architecture.adoc#clock-preemption[Stopping a job that never
+yields]). ARM64 clock preemption stays off by default until that job has
+passed; turning it on is a one-line change to
+`ARM64_CLOCK_PREEMPTION_DEFAULT` in `host/src/effects/preempt.rs`, in its
+own commit. Run the interactive desktop
 checks below for Narrator, input focus, and display settings.
 The workflow's manual options run the external UI Automation probe and
 native ARM64 scenarios. The macOS runner stages ARM64 apps and scenario
@@ -66,6 +73,48 @@ project generated from that preview on Windows x64 with a fresh Roc cache.
 
 Run xref:accessibility.adoc#verify-uia[the accessibility probe and desktop
 walkthroughs] before recording accessibility verification for a release.
+
+[#local-downstream-checkout]
+=== Develop a downstream app against a local checkout
+
+When developing or testing a downstream application against a local sibling
+`roc-native-windows` checkout or git worktree, avoid rewriting relative
+platform paths in `src/main.roc` or duplicating `scripts/build.roc`'s Zig
+link-library staging in downstream scripts. Instead, stage the platform once
+in your `roc-native-windows` checkout and point the app launcher at it with
+`ROC_WINDOWS_PLATFORM_SOURCE` and `ROC_WINDOWS_PLATFORM_BUNDLE`:
+
+. In the `roc-native-windows` checkout, build the platform bundle (which
+  compiles the host static library and generates the MinGW link inputs):
++
+[source,powershell]
+----
+blueprint run bundle
+----
+. Serve `dist/platform` locally over loopback (or copy the generated
+  `targets/` folder into `platform/` if targeting a local checkout directly):
++
+[source,powershell]
+----
+blueprint run serve -- dist/platform
+----
+. From the downstream app directory (including a git worktree at a different
+  directory depth), set `ROC_WINDOWS_PLATFORM_SOURCE` to the exact platform
+  path or URL declared in the app's `src/main.roc` and
+  `ROC_WINDOWS_PLATFORM_BUNDLE` to the loopback bundle URL (or local
+  `platform/main.roc` path), then run the normal launcher commands:
++
+[source,powershell]
+----
+$env:ROC_WINDOWS_PLATFORM_SOURCE = "../roc-native-windows/platform/main.roc"
+$env:ROC_WINDOWS_PLATFORM_BUNDLE = "http://127.0.0.1:8000/<HASH>.tar.zst"
+roc windows.roc -- test --profile size --observe
+roc windows.roc -- build --profile size --target x64mingw
+----
+
+The launcher forwards both variables to Roc as `--replace-dep`, so `build`,
+`dev`, `test`, and `package` all share the staged host without modifying app
+source files or maintaining separate linker scripts in CI.
 
 [#windows-handoff]
 == Windows handoff checks
@@ -233,6 +282,12 @@ or `enabled` change reads only that option or radio.
 |`choice-message`
 |Any other option list or tab strip message, such as a selection query.
 
+|`set-redraw`
+|`WM_SETREDRAW` sent to turn painting off and on again: for a window
+whose sync destroys many controls, and for a list view, data grid or
+option list taking a bulk change of more than eight rows, cells or
+options.
+
 |`tree-read`
 |Tree nodes a tree view reads from the wire tree.
 
@@ -255,6 +310,24 @@ data grid's UI Automation provider.
 tests read the rectangles back with `native::take_invalidated`.
 |===
 
+Moves and hides leave erasing and painting to `WM_PAINT`. Arrange
+moves with `SWP_DEFERERASE`, and `native::hide` hides with
+`SWP_HIDEWINDOW | SWP_DEFERERASE` in one deferred batch per parent, each
+counted as a `set-window-pos` (translated by `apply_window_pos_batch` to
+`DeferWindowPos(..., SWP_NOREDRAW)` plus a single `redraw_parts` per
+parent). Without the flag each call sent `WM_SYNCPAINT`, which erased the
+uncovered parent (`erase`) and painted frames (`nc-paint`) inside the
+sync. Destroying a shown window erases its parent the same way, so a sync
+that destroys controls of a shown window hides them first with
+`native::hide` (`view::sync::Surface::hide_doomed`). Top-level windows
+never receive `WM_SETREDRAW`: turning redraw off on a top-level HWND
+clears `WS_VISIBLE`, which drops its taskbar button and flashes its frame
+on resume. The `test_host::bulk` tests check that a shown window erases
+and paints nothing inside such syncs while keeping `WS_VISIBLE` intact.
+The ignored `bulk_syncs_paint_like_a_fresh_repaint` also checks that the
+screen then matches a fresh repaint. It needs an unobscured window, so
+run it with `--include-ignored` on an interactive desktop.
+
 Budget tests live in `host/src/test_host.rs`. `TestHost::mount` builds
 a tree with `wire_builder::Commands` and mounts it in a hidden native
 window. `apply` runs one batch and its incremental sync
@@ -263,7 +336,8 @@ its `Work`. `TestHost::reference` mounts a host that syncs every batch
 with the full reference walk instead, to measure what a change cost
 before incremental sync. Assert the work with `work.at_most(&[(Op::SetWindowPos, 0)])`,
 or check which windows the batch touched with `touched(Op::Invalidate)`.
-Set `ROC_HOST_WORK_REPORT=1` to print each batch's work.
+Set `ROC_HOST_TEST_REPORT=1` to print each batch's work. This test-only
+variable was called `ROC_HOST_WORK_REPORT`.
 
 [source,rust]
 ----
@@ -298,23 +372,38 @@ Some counters measure host work beyond Win32 calls:
 |`command-bytes` |bytes of view commands the turns returned
 |`raster-queued`, `raster-dropped` |image jobs queued for the image worker, and pending jobs a newer input for the same image replaced
 |`raster-backlog` |image jobs queued while 64 jobs or 64 MiB were already pending
+|`scene-raster` |pixels the primitive scene rasterized; after the first frame only damaged tiles count
+|`scene-upload` |bytes of scene pixels uploaded to the swap chain or blitted by the GDI fallback
+|`buffer-prepare` |`prim-layer` buffers the buffer worker read and decoded; a buffer shared with identical bytes does not count
+|`geometry-prepare` |the `buffer-prepare` decodes that were slot 0 `RGEO` geometry
+|`layer-cache-hit`, `layer-cache-miss` |frames that composited a canvas's cached world layers, and frames that had to rasterize them again; each canvas counts at most once a frame
 |===
 
 Native tests that need an app use `window::turn_tests`. They build an
 `App` whose script answers each turn in place of Roc, so they can queue
 effect answers and measure one pump tick.
 
+Live apps execute Roc UI turns off the window thread via `window/turn_executor.rs`
+(`EngineThread`), while specs and unit tests use `TurnExecutor::Inline`.
+Roc worker jobs run separately from `effects/pool.rs` through
+`effects/worker_coordinator.rs`, combining the per-job arena allocator
+(`effects/arena.rs`), the memory/admission/eviction/slice scheduler
+(`effects/scheduler.rs`), and the dedicated Windows fiber worker pool and
+preemption ticker (`effects/preempt.rs`).
+
 In a spec, `(expect-work ...)` asserts the previous step's work. See
 xref:spec-runner.adoc#expect-work[Assert native work]. Choose budgets
 that hold now and would fail on the regression they guard. Check that
-by reverting the fix locally. With `ROC_HOST_WORK_REPORT=1`, each
-`expect-work` step also appends a JSON line to `work.txt` in the spec's
-artifacts directory, since the CLI keeps a passing spec's output to
-itself. The line names the step and holds every counter, the span
-times, the GDI and USER handle counts before and after the step and the
-peak working set. See xref:spec-runner.adoc#work-report[Read the work report]
-for the fields. Set `ROC_WINDOWS_FULL_SYNC=1` as well to measure the
-same steps with the full reference walk.
+by reverting the fix locally. When `ROC_HOST_OBSERVE` is set, as
+`roc windows.roc -- test --observe` does, a scenario run records each
+`expect-work` step's work in the observatory's `spec_steps` table, since
+the CLI keeps a passing spec's output to itself. A row names the step
+and holds its counters, span times, GDI and USER handle counts before
+and after the step and the peak working set. See
+xref:spec-runner.adoc#work-report[Read the work report] and
+xref:observatory.adoc#observatory[Record and read performance]. Set
+`ROC_WINDOWS_FULL_SYNC=1` as well to measure the same steps with the full
+reference walk.
 
 Sync work is bounded by the change, not the window, so a budget can
 name visits. `sync-visit` and `style-visit` count the nodes a sync
@@ -339,8 +428,12 @@ drops. The spans are:
 |`turn` |the Roc engine's mount and each event, in `App::start` and `App::deliver`
 |`apply` |`App::apply`, which reads the turn's commands and, unless the turn is coalesced, syncs
 |`sync` |`App::flush`, one native sync of one or more turns
-|`layout` |`Layout::place_root` and `measure_root` (not yet guarded, so 0 until `layout.rs` holds the span)
-|`arrange` |`Surface::place`, which lays a window out and moves its controls (not yet guarded, so 0 until `view.rs` holds the span)
+|`layout` |`Layout::place_root_in`, `place_changes_in` and `measure_root_in` in `layout.rs`
+|`arrange` |`Surface::place` in `view/layout_bridge.rs`, which lays a window out and moves its controls
+|`window-pos` |`native::set_window_pos` and `native::apply_window_pos_batch`: the `SetWindowPos` and `DeferWindowPos` calls that move, show and hide controls, mostly inside `arrange`
+|`hide` |`native::hide`, which hides controls that layout no longer places or that a sync is about to destroy
+|`prune` |`Surface::prune` and `prune_removed` in `view/sync.rs`, which drop removed nodes' views and destroy their windows
+|`column-width` |a list view or data grid's `layout_columns` after arrange moved it
 |`paint` |dispatching a `WM_PAINT`, in the message loop and the spec runner
 |`pump` |`App::poll`, one pump tick
 |===
@@ -352,9 +445,14 @@ counters, the totals are thread-local, allocate nothing and stay on in
 release builds. `QueryPerformanceCounter` reads the invariant TSC in user
 mode, so a span is two reads and a few adds: `spans_cost_little`
 measures about 30 ns a span in a release test build, against a step's
-handful of spans and the microseconds each Win32 call costs. Spec runs
-report span times in `work.txt`. They are machine-dependent, so the
-benchmark reports them and never gates on them.
+handful of spans and the microseconds each Win32 call costs.
+
+When the observatory is recording, each span also streams its start,
+duration and thread to the capture's `spans` table at the `standard`
+detail level, and each tick's phase times go to `ticks`. Scenario runs
+record each measured step's span totals in `spec_step_spans`. Span times
+are machine-dependent, so the benchmark reports them and never gates on
+them. See xref:observatory.adoc#observatory[Record and read performance].
 
 [#budget-sentry]
 === Watch a running app's budget
@@ -365,7 +463,13 @@ builds (`windows.roc dev`, whose executable carries the development
 marker). A shipped app never runs it, and spec runs leave it off
 because specs assert their own budgets. Set `ROC_HOST_BUDGET_SENTRY=0`
 to silence it, or `=1` to turn it on for any build. Off, it costs one
-branch per sync. On, it copies the counters before and after each sync.
+branch per sync. On, it reads the work and span deltas the sync already
+measures for the observatory.
+
+When the observatory is recording, it judges every sync, in any build,
+and writes each finding to the capture's `findings` table next to the
+sync's row in `syncs`. `syncs.sql` lists them. The stderr lines below
+still appear in dev builds.
 
 It uses the sync's change set from `Tree::take_changes`, the nodes
 created or changed and the parents whose children changed, and names a
@@ -374,8 +478,9 @@ sync when one of these holds:
 * A counter of native or tree work exceeds 16 per changed node and 256
   in all (`work::sentry::PER_NODE` and `FLOOR`). Polls, system queries,
   paints, Roc turns and command bytes are not judged.
-* `RedrawWindow` with `RDW_ALLCHILDREN` (`redraw-all`) ran on a sync that
-  changed no window's `appearance` and opened or closed no window.
+* `RedrawWindow` with `RDW_ALLCHILDREN` (`redraw-all` or `redraw-bulk`)
+  ran on a sync that changed no window's `appearance` and opened or
+  closed no window.
 * The sync took longer than a 60 Hz frame, 16 ms.
 
 The mount is never judged. The log goes to standard error, at most one
@@ -424,16 +529,17 @@ widths, maximum widths and DPIs. It checks that:
 * a row narrower than its `stack-below` width stacks as a column.
 
 The containment check skips trees where some container is given less
-width than its padding. The original algorithm never clamps padding, so
-such a container overflows its parent; the test reports how many trees
-it checked.
+width than its padding, or a grid less than its padding, its gaps and a
+pixel per track. Padding and gaps are fixed, as in XAML and CSS, so such
+a container overflows its parent, and the overflow counts in the content
+size the window scrolls by; the test reports how many trees it checked.
 
 Run it, and the linear-scaling tests next to it, with
 `cargo test --manifest-path host/Cargo.toml layout`. The in-tree
 generator in `host/src/oracle/rng.rs` is SplitMix64 seeded from
 `ROC_HOST_SEED` (decimal or `0x` hex) or a fixed default, so every run
 checks the same 2,000 trees. Set `ROC_HOST_ITERS` to check more, and
-`ROC_HOST_WORK_REPORT=1` with `-- --nocapture` to print the coverage:
+`ROC_HOST_TEST_REPORT=1` with `-- --nocapture` to print the coverage:
 
 [source,powershell]
 ----
@@ -448,7 +554,11 @@ To keep a failure as a regression test, copy the shrunk specs into a
 `#[test]` next to `nested_rows_layout_is_linear`.
 
 Scrolling keeps the layout and moves every child with one
-`ScrollWindowEx`. A control whose top lies beyond the 16-bit range
+`ScrollWindowEx`. A sync that shortens the content clamps the scroll
+position the same way when fewer controls changed their place in the
+content than kept it, and then moves only the changed ones;
+`clamped_scroll_moves_only_the_changed_controls` in
+`host/src/test_host/bulk.rs` bounds that work. A control whose top lies beyond the 16-bit range
 `SetWindowPos` accepts is parked at the clamp, and a scroll that brings it
 within reach moves it to its place;
 `content_taller_than_the_native_limit_stays_in_place` checks that at about
@@ -468,9 +578,12 @@ the change.
 
 The host's pure code is checked against simpler references, so a fix or
 an optimisation cannot quietly change behaviour. The oracles live in
-`host/src/oracle/` and run with `cargo test`. They need no extra crates, and
-share the generator and shrinker described in
-xref:#property-tests[Check layout against its reference model].
+`host/src/oracle/` and run with `cargo test`. Most share the generator and
+shrinker described in
+xref:#property-tests[Check layout against its reference model]. Properties
+over nested values use the dev-only `proptest` crate, which shrinks inside
+a value as well as across a list (see Proptest properties below). Nothing
+in `oracle/` links into the shipped host.
 
 The wire tree model::
 `oracle/model.rs` holds `ModelTree`, a naive reference for `wire::Tree`.
@@ -485,6 +598,13 @@ The tree and the model must agree on whether the edit applied. The tree
 must pass `Tree::check_invariants`. The two `canonical()` forms must be
 equal. The recorded `Tree::changes` must match the model's. A failure is
 shrunk with ddmin and printed with its seed.
++
+ddmin drops whole edits but cannot simplify the template inside one, so
+`oracle/template_prop.rs` checks templates on their own. It defines a
+random nested template, instantiates it and updates some of its holes,
+checking every step with the same comparison against `ModelTree`. proptest
+shrinks a failure to the smallest tree, hole list and field values that
+still fail, usually a three-node template with one hole.
 
 Tree invariants::
 `Tree::check_invariants` asserts the following:
@@ -573,7 +693,9 @@ wire tree counts `tree-scan` (child lookups and ref sweeps) and
 `tree-shift` (siblings moved to make or close a gap). A node's children
 are a linked list, so a child lookup is one step and inserting, moving
 and removing a child moves no siblings: `tree-shift` stays 0.
-`WindowPlan::visit` counts `plan-visit`, and the raster bridge counts
+`plan-visit` counts each node a full window plan read visits
+(`WindowPlan::visit`), each changed node a cached plan rescopes, and each
+declaration it re-reads after a chrome change. The raster bridge counts
 `bridge-visit`. Write a scaling test before a complexity fix, watch it
 fail, then fix.
 
@@ -584,8 +706,38 @@ fails. Replay a failure with that seed, for example
 `ROC_HOST_ITERS` sets the number of cases. The defaults are 300 model and
 plan cases and 2,000 fuzz inputs. Before a change to `wire.rs`, `windows.rs`
 or the sync in `view.rs`, run once with `ROC_HOST_ITERS=20000`. Set
-`ROC_HOST_WORK_REPORT=1` to print the scaling points and the generators'
+`ROC_HOST_TEST_REPORT=1` to print the scaling points and the generators'
 statistics.
+
+Proptest properties::
+Use proptest when a failing input is a nested value whose fields and shape
+should shrink, such as a template, a wire value or a layout tree with
+constraints. Keep `oracle/rng.rs` and ddmin for command streams generated
+from the state they change, mutation fuzzing and scaling checks.
++
+* Run the property through `TestRunner` with
+  `Config { cases: rng::iterations(256), rng_seed: RngSeed::Fixed(rng::seed() ^ SALT), failure_persistence: None, .. }`,
+  not the `proptest!` macro's defaults. `ROC_HOST_SEED` then replays it and
+  `ROC_HOST_ITERS` scales it like every other random test, and `cargo test`
+  stays deterministic. Give each property its own `SALT`, and print
+  `ROC_HOST_SEED` with the minimal case when it fails.
+* Avoid `prop_flat_map` in a strategy that must shrink. Shrinking the outer
+  value regenerates the inner one, so shrinking stalls at proptest's
+  iteration limit far from a small case. Draw the parts independently and
+  fit them together in `prop_map`, as `template_prop.rs` fits hole paths to
+  the tree.
+* Guard the generator: count the cases that reach the code under test, and
+  assert that enough do, as `tree_matches_the_reference_model` does.
+* Persistence is off. `proptest-regressions/` is ignored by git, and saved
+  seeds would go stale when a strategy changes. To keep a failure, copy the
+  minimal case into a named test.
+* Keep the default case count small, around 256, so `cargo test` stays
+  quick. Long campaigns, such as `ROC_HOST_ITERS=20000`, run locally and
+  never in CI.
+* `proptest` is a dev-dependency, pinned exactly with
+  `default-features = false` and only the `std` feature, and locked in
+  `host/Cargo.lock`. It is not shipped or vendored, so it is not listed in
+  `THIRD_PARTY_LICENSES.md`. Pin any further dev-dependency the same way.
 
 === Verify specs against a fresh mount
 
@@ -653,15 +805,16 @@ remount, switch the appearance and advance a shader. Each
 `tests/specs/*.scm` file is a scenario at a small size and passes as an
 ordinary spec. The harness rewrites the spec's `bench-size` setup and
 drops its assertions. It adds an `(expect-work (sync-visit >= 0))` probe
-after every step and runs the plan with `ROC_HOST_WORK_REPORT=1`, so each
-probe appends a JSON line for that step to `work.txt`
-(xref:spec-runner.adoc#work-report[Read the work report]). Each line
-names the step it measured by line, column and command, so the harness
-matches a line to its step by that identity, not by its position, and a
-missing line cannot shift the rest onto the wrong steps. A step followed
-by `await-work` shares its probe with the wait. `mount` is the work from
-startup to the first step. The harness still reads the counter-only
-lines of an older host by position.
+after every step and runs the plan with `ROC_HOST_OBSERVE` set to
+`observatory.db` in its workspace, at the `summary` detail level. Each
+probe records a `spec_steps` row for that step
+(xref:spec-runner.adoc#work-report[Read the work report]), and the
+harness reads the rows with basic-cli's `Sqlite` module. Each row names the step it
+measured by line, column and command, so the harness matches a row to
+its step by that identity, not by its position, and a missing row cannot
+shift the rest onto the wrong steps. A step followed by `await-work`
+shares its probe with the wait. `mount` is the work from startup to the
+first step.
 
 The harness writes three reports to `build/bench/`:
 
@@ -721,6 +874,59 @@ or oracle campaigns such as `ROC_HOST_ITERS=20000` are local too.
 `plans/`, so the harness can sample demos. Demos run without their `wait`
 steps.
 
+[#crawl-benchmark]
+=== Waiting-job crawl benchmark
+
+`blueprint run bench -- --io` runs the host's ignored `crawl_benchmark`
+test (`host/src/effects/crawl_bench.rs`) locally to measure how thousands
+of waiting worker jobs scale on the real worker pool (fibers, arenas,
+scheduler, and memory gate). It never runs in CI. For each N, a harness
+thread playing the UI thread polls completions on a 16 ms heartbeat while
+ramping N waiters (each allocates 300 KiB, frees it, then waits until one
+shared deadline), running `cores - 1` spinning CPU jobs beside them,
+waking all N at once (the herd), measuring 200 single 1–5 ms wakes both
+idle and busy, and finally cancelling a second batch of N waiters.
+
+Reference release measurements on a 16-logical-core Windows 11 x64
+machine (15 worker threads, 23 admission slots):
+
+*Before (blocking waits, `CRAWL_WAIT=block`):* 15 waiters fill every
+worker thread; beyond the 23 slots and 256-request queue, requests (and
+CPU spinners) are refused, CPU-job throughput drops to 0%, and each
+blocked waiter holds ~323 KiB (4,721 of 5,000 refused).
+
+*After (parked waits on the reactor, `CRAWL_WAIT=sleep`):*
+
+[cols="1,1,1,1,1,2,2,2",options="header"]
+|===
+| N | Refused | KiB / waiter | Idle CPU (% core) | CPU throughput (wait / herd) | Herd resumed (time) | Wake p50 / p99 (herd) | Cancel-all (UI / all ended)
+| 100 | 0 | 36.5 | 0.00 | 95% / <1 beat | 100 | 10.1 / 10.5 ms | 0.1 / 16 ms
+| 300 | 0 | 38.9 | 0.00 | 97% / 115% | 300 (32 ms) | 8.9 / 10.8 ms | 0.3 / 16 ms
+| 1,000 | 0 | 40.0 | 0.00 | 100% / 97% | 1,000 (17 ms) | 12.3 / 15.3 ms | 0.8 / 16 ms
+| 3,000 | 0 | 39.9 | 1.55 | 99% / 94% | 3,000 (32 ms) | 20.2 / 31.0 ms | 2.5 / 64 ms
+| 5,000 | 0 | 40.0 | 0.00 | 115% / 122% | 5,000 (31 ms) | 22.9 / 33.5 ms | 3.2 / 64 ms
+| 10,000 | 0 | 39.9 | 0.00 | 100% / 77% | 10,000 (32 ms) | 20.6 / 37.9 ms | 5.9 / 128 ms
+|===
+
+Threads stay constant at 15 workers plus the reactor, timer, and reaper
+threads, and private bytes stay flat at ~40 KiB per waiter (well under
+the 128 KiB target). The single-wake reactor timer
+(`CreateWaitableTimerExW` with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
+without calling `timeBeginPeriod`) brought single-wake p99 down from the
+15.6 ms system-tick floor (~15.2 ms p99) to sub-millisecond typical
+latency:
+
+[cols="1,2,2",options="header"]
+|===
+| N | Single wake idle p50 / p99 / max | Single wake busy p50 / p99 / max
+| 100 | 0.51 / 0.78 / 1.00 ms | 0.45 / 1.24 / 15.6 ms
+| 300 | 0.51 / 0.69 / 1.04 ms | 0.47 / 8.85 / 22.1 ms
+| 1,000 | 0.53 / 4.83 / 9.94 ms | 0.50 / 9.93 / 30.7 ms
+| 3,000 | 0.42 / 0.62 / 0.71 ms | 0.49 / 0.65 / 0.96 ms
+| 5,000 | 0.50 / 0.68 / 0.92 ms | 0.45 / 0.63 / 0.66 ms
+| 10,000 | 0.32 / 0.66 / 0.81 ms | 0.50 / 4.59 / 7.45 ms
+|===
+
 [#windows-diagnostics]
 == Diagnose a local Windows build
 
@@ -772,6 +978,121 @@ to inspect individual findings.
   as a `.PML` file. Check the filtered trace before sharing it because paths
   and process details can contain local information.
 
+[#add-an-effect-that-waits]
+== Add an effect that waits
+
+An effect that waits on the outside world is a job effect: a worker
+task calls it, and its job parks until the answer comes. Read
+xref:architecture.adoc#effects-that-wait[Effects that wait] for the
+rules it must keep, and xref:architecture.adoc#host-structure[Host
+structure] for where its code goes. If the host can run the whole
+exchange itself and no app code acts between its steps, make a service
+request from the page instead, as HTTP does.
+
+The steps below follow the two effects built this way: `Win.Tcp` and
+`Win.Cmd`. Take every name and number (hosted function prefix, feature
+number, handle kind, answer codes, spec codes, loopback ports) from
+your range in `docs/allocations.adoc`.
+
+. *A pure crate.* Put the feature's policy, protocol and buffer state in
+  a crate of its own under `host/crates/`, with no Win32. Where it is a
+  state machine, write a Quint model in `models/` whose actions are the
+  crate's public transitions, and a property test that drives the crate
+  with those names. Write property tests either way.
+  TCP: `host-net` holds the read bound, write chunks, budgets, the
+  StartTLS guard, close states and TLS framing, with property tests in
+  `host-net/tests/`; its policy is `host-policy/src/tcp.rs`, modelled by
+  `models/tcp_policy.qnt` and checked by
+  `host-policy/tests/tcp_policy_model.rs`.
+  Cmd: `host-cmd` holds quoting, the batch-file rule, the `PATH` name,
+  the request wire, the environment block and the pipe buffers, with
+  property tests in `host-cmd/tests/`. It has no model: none of it is a
+  state machine worth one.
+. *The grant.* Add the feature to `host_policy::grants::Feature`, a
+  registration to `platform/Features.roc` with its hosted function in
+  `platform/FeatureHost.roc`, and its `roc_windows_register_<feature>`
+  entry point in the host crate. The registration goes through
+  `host/src/grants.rs`, which checks the grant in the startup pass and
+  seals it. A grant that a worker thread reads goes in the sealed
+  process-wide table.
+  TCP: `Win.Features.tcp({ endpoints })` encodes its list in
+  `Features.roc` (`tcp_grant`), and `roc_windows_register_tcp` in
+  `host/src/effects/tcp/mod.rs` parses it with `host_policy::tcp`.
+  Cmd: `Win.Features.cmd` carries no grant; `roc_windows_register_cmd`
+  is in `host/src/effects/cmd.rs`.
+. *The policy.* Every hosted function checks, in order: the caller
+  context (`host_policy::context::Effect`, through `host/src/context.rs`),
+  then the grant, then anything else. A denial answers `WrongContext`
+  (254) or `NotPermitted` (253), and touches nothing: no lookup, no
+  socket, no process, no slot, no fixture. Write a host test that proves
+  it.
+  TCP: `admit` in `host/src/effects/tcp/mod.rs` checks `Effect::Tcp`,
+  decodes the request, then `Policy::admits` on the name as written; the
+  test is `without_a_grant_nothing_is_resolved_opened_or_taken`.
+  Cmd: `host/src/effects/cmd.rs` checks `Effect::Wait`, then
+  `Feature::Cmd`; a host test proves the echo fixture's trace file is
+  never written without the grant.
+. *A resource kind in the heap.* Whatever the job opens is a slot of a
+  kind of its own in `host-handles`: a `KindSpec` with its caps and its
+  sharing, a resource type implementing `slot::Destroy`, and a table
+  made lazily so an app without the feature registers no kind. The
+  destructor must not block. An operation in flight keeps its own
+  reference until its completion arrives.
+  TCP: kind 24, `Exclusive`, 16,384 and 256, in
+  `host/src/effects/tcp/conn.rs`.
+  Cmd: kind 40, `Exclusive`, 1,024 and 64, in
+  `host/src/effects/cmd/process.rs`.
+. *A thin shell of host calls that wait through the primitive.* Each
+  call checks its state under a lock. If nothing is ready, it registers
+  with `preempt::wait_register` (which marks the run), starts or
+  re-checks the operation, and parks with `preempt::wait_park`. Nothing
+  owned may sit on the job's stack across a park, because a stopped
+  job's fiber is deleted without running destructors. Overlapped I/O
+  goes through the reactor (`host/src/effects/reactor.rs`): an `IoOp`
+  whose target is your operation, and an `OpCell` the job parks on. A
+  call that may block for long, such as certificate validation, runs on
+  a thread of its own while the job parks.
+  TCP: `host/src/effects/tcp/conn.rs` (`park`), `socket.rs` and
+  `lookup.rs`.
+  Cmd: `host/src/effects/cmd/process.rs` (pipe reads and writes, the
+  process-exit bridge) and `launch.rs`.
+. *The exported functions in the host crate.* Declare each hosted
+  function in a Roc module of its own that only the feature's API module
+  imports, bind it in `platform/main.roc`, and regenerate
+  `host/src/roc_platform_abi.rs` with `scripts/check_glue.roc` (never
+  edit it by hand). The `extern "C"` functions stay in the host crate.
+  Then extend `check_linked_features!` in `scripts/build.roc` so it
+  shows that an app without the feature does not link it.
+  TCP: `platform/TcpHost.roc`, `roc_tcp_*`; the starter, HTTP and files
+  examples import neither `secur32` nor `crypt32`, and `examples/tcp`
+  imports both.
+  Cmd: `platform/CmdHost.roc`, `roc_cmd_*`; those examples contain no
+  `CreateProcessW`, and `examples/programs` does.
+. *Roc decoding at the door.* The API module turns each answer into a
+  typed result in one place, with an `expect` for every code, and
+  crashes on an answer the contract does not allow. Document the
+  contract in the module's doc comments.
+  TCP: `platform/Tcp.roc`. Cmd: `platform/Cmd.roc`.
+. *Spec simulation.* Put the simulator in `host-spec-io`, built on the
+  pure crate so it decides what the real code decides. It is reached
+  only after the policy check: its entry points take a proof that only
+  the host's check makes, so a fixture cannot grant. A spec runs the
+  real effect only with `live-effects`.
+  TCP: `host_spec_io::net`, reached from
+  `host/src/effects/tcp/simulated.rs`, with `tcp-fixture` specs in
+  `examples/tcp/tests/specs` and `tests/native-input`.
+  Cmd: `host_spec_io::process`, reached from
+  `host/src/effects/cmd/simulated.rs`, with `process-fixture` specs in
+  `examples/programs/tests/specs`, `tests/native-input` and
+  `tests/cmd-ungranted`.
+. *Security discussion.* Add the feature's section to
+  xref:architecture.adoc#feature-security[Security of each feature], as
+  <<review-host-authority>> describes.
+. *Docs.* The app's guide in `docs/apps.adoc`, the spec forms in
+  `docs/spec-runner.adoc`, the model in `models/README.md`, the change
+  in `docs/releases/unreleased.adoc`, and an example under `examples/`
+  with specs on fixtures. TCP: `examples/tcp`. Cmd: `examples/programs`.
+
 [#review-host-authority]
 == Review each feature's security model
 
@@ -804,7 +1125,9 @@ security boundary as it is, a brief explanation is enough.
   Windows. Use specs for repeatable policy and result behavior.
 
 Put lasting explanations of hazards, controls, and security limits
-in the relevant manual chapter. Keep API doc comments focused on the
+in the relevant manual chapter. For a feature that grants external
+authority or waits on the outside world, that is its section in
+xref:architecture.adoc#feature-security[Security of each feature]. Keep API doc comments focused on the
 contract callers need at the call site, including authority, defaults,
 and result tags. Link to the manual for the rationale and examples.
 
@@ -874,6 +1197,48 @@ blueprint run packager
 export ROC_WINDOWS_MSI="$PWD/packaging/target/release/roc-windows-msi"
 cd examples/counter
 roc ../../cli/windows.roc -- package --target x64mingw
+----
+
+[#host-crates]
+=== Host crates
+
+`host/` is a Cargo workspace. The host crate, `roc-native-windows`, is
+the root package, so `cargo build --manifest-path host/Cargo.toml` still
+writes `libroc_native_windows.a`. Pure cores live under `host/crates/`,
+each named with a `host-` prefix: `host-policy`, `host-scheduler`,
+`host-reactor`, `host-handles`, `host-net`, `host-cmd` and `host-spec-io`.
+The gates run `cargo fmt --all` and `cargo clippy` and `cargo test` with
+`--workspace`.
+
+Follow these rules when you add host code to a crate:
+
+* A crate under `host/crates/` has no `windows-sys` in its manifest, starts
+no thread, reads no clock and owns no global. Time arrives as a number,
+and the operating system sits behind a small trait that the host crate
+implements. Check it with `cargo tree -p <crate>`.
+* Exported `roc_*` functions and feature registrations stay in the host
+crate and call into the others. After a crate split, run `blueprint run
+build`, whose linked-feature assertion checks what an app without a
+feature still links.
+* A crate does not import the host's `observe`, `abi` or `wire` modules.
+It returns typed results, and the host crate adapts them.
+* Move code into a crate in a commit of its own, with no behaviour change
+and the existing tests unaltered. Change it in later commits.
+* A model of a crate names that crate, and its actions share names with
+the crate's public transitions. A property test in the crate drives it
+with those names and asserts the model's invariants by name.
+
+`proptest` and `loom` are pinned once under `[workspace.dependencies]`;
+a crate refers to them with `workspace = true`. `loom` checks lock-free
+protocols in `host-handles` and `host-reactor`. It runs only with
+`--cfg loom`, in a target directory of its own, because ordinary threaded
+and property tests do not run under it. `loom`'s own dependencies reach
+`windows-sys` on Windows; they are test-only and never part of a build.
+
+[source,sh]
+----
+RUSTFLAGS="--cfg loom" cargo test --manifest-path host/Cargo.toml \
+  --release --target-dir host/target/loom -p host-handles -p host-reactor
 ----
 
 [#publish-a-packager-release]
@@ -993,3 +1358,38 @@ Use the https://github.com/lukewilliamboswell/roc-automation/blob/main/docs/plat
 for the release matrix and the
 https://github.com/lukewilliamboswell/roc-automation/blob/main/docs/software-bill-of-materials.adoc[SBOM contract]
 for release evidence.
+
+[#roc-error-handling]
+== Structure Roc errors as tag unions
+
+Return structured error tag unions (`Try(value, MyError)`) from Roc
+functions instead of `Try(value, Str)`. Tag unions let callers match
+failure cases exhaustively, attach typed payloads, and test specific
+conditions without matching prose.
+
+* Define a focused tag union for each decoder, validator, or task boundary
+  (for example `DecodeError`, `PeStripError`, or `CheckError`).
+* Propagate matching errors with `?` and wrap child errors with context
+  using `? |err| Context(err)`.
+* Supply fallback defaults with `??` when the error case needs no
+  distinction.
+* Format structured errors to `Str` only at the final display, CLI,
+  `crash`, or foreign-platform boundary (such as an `EngineHost` callback
+  or the compiler's `platform glue` entry point, commenting why the
+  boundary requires `Str`).
+
+[source,roc]
+----
+DecodeError : [
+	WrongFieldCount(U64),
+	InvalidAccent(RgbaError),
+	InvalidUiFont(UnescapeError),
+]
+
+decode : Str -> Try(SystemFacts, DecodeError)
+decode = |wire| {
+	accent = parse_rgba(accent_part) ? |err| InvalidAccent(err)
+	ui_font = unescape_field(font_part) ? |err| InvalidUiFont(err)
+	...
+}
+----

@@ -1,0 +1,9 @@
+# A TLS server that drops the connection without close_notify part way
+# through a response, written by hand.
+roc-spec-io 1 tcp
+
+connection
+tls ok
+send text "HEAD / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: roc-native-windows-tcp-example\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n"
+recv text "HTTP/1.1 200 OK\r\n"
+end truncated

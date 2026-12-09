@@ -1,6 +1,7 @@
-use super::http_policy::{Policy, Target};
 use super::{MAX_TIMEOUT, Result, Stop, put_string};
 use crate::wire::{Reader, service_answer};
+use host_policy::grants::{Feature, Grant};
+use host_policy::http::{Policy, Target};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -14,6 +15,14 @@ use windows_sys::Win32::UI::Shell::UrlCombineW;
 const MAX_BODY: usize = 16 << 20;
 const MAX_HEADERS: usize = 256 << 10;
 const MAX_REDIRECTS: usize = 20;
+/// Find the proxy as the system does. Tests talk only to loopback servers
+/// and skip proxy discovery, which can stall or route loopback through a
+/// proxy on machines configured for one.
+const ACCESS_TYPE: u32 = if cfg!(test) {
+    WINHTTP_ACCESS_TYPE_NO_PROXY
+} else {
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+};
 
 pub(super) type Transport = fn(Request, Target, &Policy, &Stop, &dyn Fn(Vec<u8>)) -> Vec<u8>;
 
@@ -22,9 +31,13 @@ thread_local! {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn roc_windows_register_http() -> u8 {
-    TRANSPORT.set(Some(Request::run));
-    0
+extern "C" fn roc_windows_register_http(origins: crate::abi::RocList) -> u8 {
+    let grant = Grant::Http(origins.bytes().to_vec());
+    // SAFETY: Roc transferred one reference to the encoded origins.
+    unsafe { origins.release_bytes() };
+    crate::grants::register_with(Feature::Http, grant, || {
+        TRANSPORT.set(Some(Request::run));
+    })
 }
 
 pub(super) fn transport() -> Option<Transport> {
@@ -150,7 +163,7 @@ impl Request {
         let session = unsafe {
             Handle::new(WinHttpOpen(
                 wide("roc-native-windows")?.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                ACCESS_TYPE,
                 null(),
                 null(),
                 0,
@@ -568,7 +581,7 @@ pub(super) fn failure(message: &str) -> Vec<u8> {
 pub(super) fn policy_denied() -> Vec<u8> {
     // TODO return the dedicated HTTP denial when the pinned Signals codec supports it.
     // https://gist.github.com/lukewilliamboswell/92c68a01222f8d36c1ddc893762d481d
-    failure("HTTP origin is not allowed by this application's capabilities")
+    failure("HTTP origin is not granted in this app's Win.Features.http")
 }
 
 pub(super) fn encode_response<'a>(
@@ -607,27 +620,86 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    fn grant(origins: &[&str]) -> crate::abi::RocList {
+        let mut bytes = (origins.len() as u32).to_le_bytes().to_vec();
+        for origin in origins {
+            bytes.extend((origin.len() as u32).to_le_bytes());
+            bytes.extend(origin.as_bytes());
+        }
+        crate::abi::RocList::owned_bytes(&bytes)
+    }
+
+    #[test]
+    fn the_startup_pass_validates_the_http_grant_before_installing_http() {
+        let error = crate::grants::run_pass(|| {
+            vec![roc_windows_register_http(grant(&[
+                "https://ok.test",
+                "ftp://bad.test",
+            ]))]
+        })
+        .unwrap_err();
+        assert!(
+            error.starts_with(
+                "native entry 1, Win.Features.http, cannot be registered: \"ftp://bad.test\""
+            ),
+            "{error}"
+        );
+        assert!(transport().is_none());
+
+        let grants = crate::grants::run_pass(|| {
+            vec![roc_windows_register_http(grant(&["HTTPS://OK.test"]))]
+        })
+        .unwrap();
+        let admitted = Target::parse("https://ok.test/path").unwrap();
+        assert!(grants.http().admits(&admitted));
+        assert!(
+            !grants
+                .http()
+                .admits(&Target::parse("https://other.test").unwrap())
+        );
+        assert!(transport().is_some());
+    }
+
+    #[test]
+    fn registering_http_from_a_worker_thread_is_refused_and_changes_nothing() {
+        let (code, transport) = thread::spawn(|| {
+            crate::abi::register_thread_role(crate::abi::ThreadRole::Worker);
+            let origins = crate::abi::RocList::owned_bytes(&[0, 0, 0, 0]);
+            (roc_windows_register_http(origins), transport().is_some())
+        })
+        .join()
+        .unwrap();
+        assert_eq!(code, crate::grants::WRONG_CONTEXT);
+        assert!(!transport);
+    }
+
+    /// Accept the next connection, failing after 5 seconds instead of
+    /// hanging when the request never arrives.
+    fn accept(listener: &TcpListener, path: &str) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("waiting for {path}: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+    }
+
     fn serve(
         listener: TcpListener,
         exchanges: Vec<(&'static str, String)>,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
             for (path, response) in exchanges {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let mut socket = loop {
-                    match listener.accept() {
-                        Ok((socket, _)) => break socket,
-                        Err(error)
-                            if error.kind() == io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(error) => panic!("waiting for {path}: {error}"),
-                    }
-                };
-                socket.set_nonblocking(false).unwrap();
+                let mut socket = accept(&listener, path);
                 socket
                     .set_read_timeout(Some(Duration::from_secs(4)))
                     .unwrap();
@@ -675,14 +747,7 @@ mod tests {
     fn cancel_unblocks_a_request_the_server_never_answers() {
         let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let origin = format!("http://{}", host.local_addr().unwrap());
-        let policy = Policy::parse(
-            format!(
-                "roc-windows-capabilities 1
-{origin}"
-            )
-            .as_bytes(),
-        )
-        .unwrap();
+        let policy = Policy::from_origins(&[&origin]).unwrap();
         let stop = std::sync::Arc::new(Stop::default());
         let (done, finished) = std::sync::mpsc::channel();
         let worker = {
@@ -706,7 +771,10 @@ mod tests {
             })
         };
         // Accept and read the request, then never answer.
-        let (socket, _) = host.accept().unwrap();
+        let socket = accept(&host, "/stall");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
         let mut line = String::new();
         BufReader::new(&socket).read_line(&mut line).unwrap();
         thread::sleep(Duration::from_millis(100));
@@ -724,8 +792,7 @@ mod tests {
     fn follows_relative_redirect_within_the_granted_origin() {
         let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let origin = format!("http://{}", host.local_addr().unwrap());
-        let policy =
-            Policy::parse(format!("roc-windows-capabilities 1\n{origin}").as_bytes()).unwrap();
+        let policy = Policy::from_origins(&[&origin]).unwrap();
         let server = serve(
             host,
             vec![
@@ -754,11 +821,12 @@ mod tests {
         for allowed in [false, true] {
             let first = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let origin = format!("http://{}", first.local_addr().unwrap());
-            let mut policy = format!("roc-windows-capabilities 1\n{origin}");
-            if allowed {
-                policy.push_str(&format!("\n{other}"));
-            }
-            let policy = Policy::parse(policy.as_bytes()).unwrap();
+            let granted = if allowed {
+                vec![origin.clone(), other.clone()]
+            } else {
+                vec![origin.clone()]
+            };
+            let policy = Policy::from_origins(&granted).unwrap();
             let server = serve(first, vec![("/start", redirect(&format!("{other}/other")))]);
             let result = get(&origin, &policy);
             if allowed {
@@ -824,7 +892,7 @@ mod tests {
     #[test]
     fn redirect_target_enforces_origin_resolution_and_rejects_malformed_locations() {
         let current = Target::parse("https://api.example/v1/start").unwrap();
-        let policy = Policy::parse(b"roc-windows-capabilities 1\nhttps://api.example:443").unwrap();
+        let policy = Policy::from_origins(&["https://api.example"]).unwrap();
 
         // Protocol-relative, scheme-downgrade, and port-mismatch redirects must resolve
         // to distinct origins denied by the policy.
@@ -879,8 +947,7 @@ mod tests {
         // Redirect ceiling: 21 same-origin redirects exceed MAX_REDIRECTS (20).
         let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let origin = format!("http://{}", host.local_addr().unwrap());
-        let policy =
-            Policy::parse(format!("roc-windows-capabilities 1\n{origin}").as_bytes()).unwrap();
+        let policy = Policy::from_origins(&[&origin]).unwrap();
         let exchanges = (0..=MAX_REDIRECTS)
             .map(|_| ("/start", redirect("/start")))
             .collect();
@@ -893,8 +960,7 @@ mod tests {
         // host fails closed and never reports streamed progress past MAX_BODY.
         let host = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let origin = format!("http://{}", host.local_addr().unwrap());
-        let policy =
-            Policy::parse(format!("roc-windows-capabilities 1\n{origin}").as_bytes()).unwrap();
+        let policy = Policy::from_origins(&[&origin]).unwrap();
         let body_server = thread::spawn(move || {
             let (mut socket, _) = host.accept().unwrap();
             let mut line = String::new();

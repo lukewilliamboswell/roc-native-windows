@@ -1,7 +1,8 @@
 ## The display state for a file selection and its asynchronous results.
 Inspector := [].{
 	Display : { name : Str, size : Str, status : Str, preview : Str, digest : Str }
-	Action : [Choose(Str, U64), Refused, Clear, Preview(Try(List(U8), Str)), Digest(Try(List(U8), Str))]
+	ReadOutcome : [Bytes(List(U8)), Failed(Str)]
+	Action : [Choose(Str, U64), Refused, Clear, Preview(ReadOutcome), Digest(ReadOutcome)]
 
 	preview_limit : U64
 	preview_limit = 256
@@ -15,10 +16,10 @@ Inspector := [].{
 			Choose(name, size) => { name, size: "${size.to_str()} bytes", status: "", preview: "Reading…", digest: "Hashing…" }
 			Refused => { ..Inspector.idle, status: "Could not open the selected file." }
 			Clear => Inspector.idle
-			Preview(Ok(bytes)) => { ..display, preview: Inspector.preview(bytes) }
-			Preview(Err(problem)) => { ..display, preview: "Read failed: ${problem}" }
-			Digest(Ok(bytes)) => { ..display, digest: "SHA-256: ${Inspector.hex(bytes)}" }
-			Digest(Err(problem)) => { ..display, digest: "Digest failed: ${problem}" }
+			Preview(Bytes(bytes)) => { ..display, preview: Inspector.preview(bytes) }
+			Preview(Failed(problem)) => { ..display, preview: "Read failed: ${problem}" }
+			Digest(Bytes(bytes)) => { ..display, digest: "SHA-256: ${Inspector.hex(bytes)}" }
+			Digest(Failed(problem)) => { ..display, digest: "Digest failed: ${problem}" }
 		}
 
 	extension : Str -> Str

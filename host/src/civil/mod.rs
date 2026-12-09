@@ -81,41 +81,6 @@ impl std::fmt::Display for Value {
     }
 }
 
-pub(crate) mod calendar;
-#[cfg(windows)]
-pub(crate) mod calendar_native;
-#[cfg(windows)]
-pub(crate) mod edit;
-mod format;
-
-#[cfg(windows)]
-pub(crate) mod native {
-    use super::Kind;
-    use super::format::CivilFormat;
-    use windows_sys::Win32::Globalization::{
-        LOCALE_S1159, LOCALE_S2359, LOCALE_SSHORTDATE, LOCALE_SSHORTTIME,
-    };
-
-    pub(crate) fn format(kind: Kind) -> CivilFormat {
-        let pattern = match kind {
-            Kind::Date => LOCALE_SSHORTDATE,
-            Kind::Time => LOCALE_SSHORTTIME,
-        };
-        CivilFormat::new(
-            kind,
-            &locale_setting(pattern),
-            [locale_setting(LOCALE_S1159), locale_setting(LOCALE_S2359)],
-        )
-    }
-
-    pub(crate) fn locale_setting(kind: u32) -> String {
-        crate::win32::locale::locale_setting(kind).unwrap_or_default()
-    }
-}
-
-#[cfg(windows)]
-pub(crate) use format::CivilFormat;
-
 #[cfg(test)]
 mod tests {
     use super::*;

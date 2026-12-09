@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath};
@@ -92,6 +93,9 @@ impl Store {
         let sequence = queue.next;
         queue.failed.remove(key);
         queue.pending.insert(key.to_owned(), (sequence, value));
+        crate::observe::GAUGES
+            .storage_queued
+            .store(queue.pending.len() as u64, Ordering::Relaxed);
         wake.notify_all();
     }
 
@@ -139,6 +143,8 @@ impl Drop for Store {
 fn write_queued(local: &Local, shared: &(Mutex<Queue>, Condvar), persist: Persist) {
     let (queue, wake) = shared;
     let mut state = queue.lock().unwrap();
+    // Whether this thread has written since it last flushed its records.
+    let mut wrote = false;
     loop {
         let Some((key, (sequence, value))) = state
             .pending
@@ -146,6 +152,14 @@ fn write_queued(local: &Local, shared: &(Mutex<Queue>, Condvar), persist: Persis
             .min_by_key(|(_, (sequence, _))| *sequence)
             .map(|(key, entry)| (key.clone(), entry.clone()))
         else {
+            if wrote {
+                // The queue is drained: hand this batch's records over.
+                wrote = false;
+                drop(state);
+                crate::observe::flush_thread();
+                state = queue.lock().unwrap();
+                continue;
+            }
             if state.closing {
                 return;
             }
@@ -153,11 +167,18 @@ fn write_queued(local: &Local, shared: &(Mutex<Queue>, Condvar), persist: Persis
             continue;
         };
         drop(state);
-        let result = persist(local, &key, value.as_deref());
+        let result = {
+            let _span = crate::work::span_with(crate::work::Span::StorageWrite, sequence);
+            persist(local, &key, value.as_deref())
+        };
+        wrote = true;
         state = queue.lock().unwrap();
         // A newer update to this key stays queued and is written next.
         if state.pending.get(&key).map(|(current, _)| *current) == Some(sequence) {
             state.pending.remove(&key);
+            crate::observe::GAUGES
+                .storage_queued
+                .store(state.pending.len() as u64, Ordering::Relaxed);
             if let Err(error) = result {
                 eprintln!("could not update local storage: {error}");
                 state.failed.insert(key, value);
@@ -321,26 +342,46 @@ mod tests {
         persist(local, key, value)
     }
 
+    /// A disk that blocks every write until the test opens `GATE`, and
+    /// records what it wrote, so a test can prove callers never wait for
+    /// it without measuring time.
+    static GATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+        (std::sync::Mutex::new(false), std::sync::Condvar::new());
+    static WRITES: std::sync::Mutex<Vec<(String, Option<String>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn gated(local: &Local, key: &str, value: Option<&str>) -> io::Result<()> {
+        let (open, wake) = &GATE;
+        let guard = open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_open, timeout) = wake
+            .wait_timeout_while(guard, std::time::Duration::from_secs(60), |open| !*open)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!timeout.timed_out(), "the test never opened the disk gate");
+        WRITES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((key.to_owned(), value.map(str::to_owned)));
+        persist(local, key, value)
+    }
+
     // effects-5: StorageSet ran the staged write, fsync and rename on the
     // UI thread. Before: 10 writes to a store whose disk takes 100 ms each
     // blocked the caller for about 1 s. Now they queue at once, reads see
-    // them immediately and only the latest value per key is written.
+    // them immediately and only the latest value per key is written. The
+    // disk here blocks until the test opens it, so every set returning
+    // while it is shut proves none waits, with no timing to flake.
     #[test]
     fn writes_return_at_once_and_persist_the_last_value_per_key_in_order() {
         let fixture = Fixture::new("writer");
-        let store = Store::with_persist(fixture.storage(), slow);
-        let begin = std::time::Instant::now();
+        let store = Store::with_persist(fixture.storage(), gated);
         for index in 0..10 {
             store.set("drag", Some(format!("{index}")));
         }
         store.set("other", Some("kept".into()));
         store.set("gone", Some("soon".into()));
         store.set("gone", None);
-        assert!(
-            begin.elapsed() < std::time::Duration::from_millis(50),
-            "{:?}",
-            begin.elapsed()
-        );
         assert_eq!(store.read("drag").unwrap(), "9");
         assert_eq!(store.read("other").unwrap(), "kept");
         assert_eq!(
@@ -348,13 +389,26 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert!(!store.idle());
+        {
+            let (open, wake) = &GATE;
+            *open
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            wake.notify_all();
+        }
         store.flush();
         let disk = fixture.storage();
         assert_eq!(disk.read("drag").unwrap(), "9");
         assert_eq!(disk.read("other").unwrap(), "kept");
         assert!(disk.read("gone").is_err());
-        // At most the first value and the last were written to "drag".
-        assert!(begin.elapsed() < std::time::Duration::from_millis(900));
+        // At most the first value, taken before the gate opened, and the
+        // last were written to "drag".
+        let writes = WRITES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let drag = writes.iter().filter(|(key, _)| key == "drag").count();
+        assert!((1..=2).contains(&drag), "{writes:?}");
+        assert_eq!(writes.last().map(|(key, _)| key.as_str()), Some("gone"));
     }
 
     #[test]

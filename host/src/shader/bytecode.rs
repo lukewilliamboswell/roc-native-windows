@@ -117,6 +117,12 @@ impl Reflection {
         Ok(reflection)
     }
 
+    /// Whether the shader's `b0` buffer declares a constant with this name.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn declares(&self, name: &str) -> bool {
+        self.offsets.contains_key(name)
+    }
+
     pub(crate) fn constants(&self, parameters: &BTreeMap<String, f32>) -> Result<Vec<u8>> {
         let mut constants = vec![0u8; self.width];
         for (name, &offset) in &self.offsets {

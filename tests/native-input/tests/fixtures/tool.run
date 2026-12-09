@@ -1,0 +1,6 @@
+roc-spec-io 1 process
+
+process
+arg text "--version"
+stdout text "tool 1.0\n"
+exit 0

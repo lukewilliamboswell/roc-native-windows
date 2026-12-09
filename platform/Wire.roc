@@ -5,7 +5,8 @@ import engine.WireCodec
 ## Encode and decode typed values that cross between an app and its workers.
 Wire := [].{
 
-	# Derivation needs the canonical format path until roc-lang/roc#13022 is fixed.
+	# TODO(roc-lang/roc#13022): derivation needs the canonical format path until
+	# https://github.com/roc-lang/roc/issues/13022 is fixed.
 	## Types that can cross between instances, with derived or handwritten
 	## codecs. Functions and absent codecs are compile errors.
 	a.Sendable :
@@ -36,7 +37,7 @@ Wire := [].{
 	## A wrong wire value at a byte offset or a missing required field.
 	Error : WireCodec.Error
 
-	## The opaque context a Web codec carries alongside an attached file.
+	## The opaque context a codec carries alongside an attached handle.
 	Scope : FileWire.Scope
 
 	## An attached resource already supplied by the format. Pass it through

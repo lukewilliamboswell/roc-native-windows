@@ -11,7 +11,7 @@ import TodoStyle
 main : Engine.Program(_)
 main = Engine.program_store({ zone_days: 366 }, |boot| store.with_initial(cells.clock, { now: boot.now_ms, zone: boot.zone }), |_boot| view())
 
-native = Win.Features.use([Win.Features.image_codecs!])
+native = Win.Features.use([Win.Features.image_codecs])
 
 Clock : { now : I64, zone : Engine.Zone }
 
@@ -29,6 +29,7 @@ store = Engine.store(
 	Todos,
 	{
 		draft: Engine.cell(""),
+		search: Engine.cell(""),
 		clock: Engine.cell(default_clock),
 		due_date: Engine.cell(NoDate),
 		due_time: Engine.cell(NoTime),
@@ -44,13 +45,25 @@ view : () -> Elem(Engine.StoreRoot(_))
 view = || {
 	design = TodoStyle.{}
 	draft = cells.draft.signal()
+	search = cells.search.signal()
 	due_date = cells.due_date.signal()
 	due_time = cells.due_time.signal()
 	todos = cells.todos.signal()
+	visible_todos = { todos, search }.Signal.map(|state| TaskList.ordered(TaskList.filter_tasks(state.todos, state.search)))
 	clock = cells.clock.signal()
 	outside = clock.map(|sample| if (sample.zone.offset_at(sample.now).is_err()) [sample.now] else [])
 	new_todo = { draft, due_date, due_time, id: cells.next_id.signal() }.Signal.map(
 		|{ draft: text, due_date: date, due_time: time, id }| { id, title: text.trim(), done: Bool.False, notes: "", due_date: date, due_time: time },
+	)
+	empty_state = { total: todos.map(List.len), visible: visible_todos.map(List.len) }.Signal.map(
+		|counts|
+			if counts.total == 0 {
+				NoTasks
+			} else if counts.visible == 0 {
+				NoMatches
+			} else {
+				HasTasks
+			},
 	)
 	content = Win.Ui.vstack(
 		design.page,
@@ -62,20 +75,6 @@ view = || {
 					Win.Ui.text_with("To-do list", design.title),
 				],
 			),
-			Win.Ui.hstack(
-				design.summary,
-				[
-					Win.Ui.text_with(todos.map(TaskList.remaining), design.remaining),
-					Win.Ui.aggregate_checkbox(
-						"Complete all visible tasks",
-						{
-							state: todos.map(TaskList.completion),
-							enabled: todos.map(|all| !all.is_empty()),
-							on_change: Engine.handle(|done| [cells.todos.update(|all| all.map(|task| { ..task, done }))]),
-						},
-					),
-				],
-			),
 			Win.Ui.panel(
 				design.entry_panel,
 				Win.Ui.vstack(
@@ -84,8 +83,29 @@ view = || {
 						Win.Ui.hstack(
 							design.entry_title,
 							[
-								Win.Ui.text_field(draft, { label: "New to-do", placeholder: "What needs doing?", on_input: Engine.handle(|text| [cells.draft.set(text)]) }),
-								Win.Ui.button("Add", { enabled: new_todo.map(|t| !t.title.is_empty()), on_press: Engine.handle_by(new_todo, |todo, _| add(todo)) }),
+								Win.Ui.flex(
+									1,
+									Win.Ui.text_field(
+										draft,
+										{
+											label: "New to-do",
+											placeholder: "What needs doing?",
+											tooltip: "Enter a task title",
+											on_input: Engine.handle(|text| [cells.draft.set(text)]),
+										},
+									),
+								),
+								Win.Ui.button(
+									"Add",
+									{
+										emphasis: Accent,
+										enter_action: WindowDefault,
+										icon: Engine.const(IconGlyph(Add)),
+										tooltip: "Add this task to the list",
+										enabled: new_todo.map(|t| !t.title.is_empty()),
+										on_press: Engine.handle_by(new_todo, |todo, _| add(todo)),
+									},
+								),
 							],
 						),
 						Win.Ui.hstack(
@@ -98,11 +118,72 @@ view = || {
 					],
 				),
 			),
+			Win.Ui.panel(
+				design.filter_panel,
+				Win.Ui.vstack(
+					design.filter_stack,
+					[
+						Win.Ui.search_box(
+							search,
+							{
+								label: "Filter tasks",
+								placeholder: "Filter by title or notes...",
+								on_input: Engine.handle(|text| [cells.search.set(text)]),
+							},
+						),
+						Win.Ui.hstack(
+							design.summary,
+							[
+								Win.Ui.text_with(visible_todos.map(TaskList.remaining), design.remaining),
+								Win.Ui.spacer(),
+								Win.Ui.aggregate_checkbox(
+									"Complete all visible tasks",
+									{
+										state: visible_todos.map(TaskList.completion),
+										enabled: visible_todos.map(|all| !all.is_empty()),
+										on_change: Engine.handle_by(
+											visible_todos,
+											|shown, done| {
+												ids = shown.map(|task| task.id)
+												[cells.todos.update(|all| all.map(|task| if (ids.contains(task.id)) { ..task, done } else task))]
+											},
+										),
+									},
+								),
+							],
+						),
+					],
+				),
+			),
 			notes_panel(),
-			Engine.each(
-				todos.map(TaskList.ordered),
-				|todo| todo.id.to_str(),
-				|row| todo_row(row.item()),
+			Win.Ui.scroll_view(
+				{ axis: Vertical, height: Fill },
+				Win.Ui.vstack(
+					design.task_list,
+					[
+						Engine.when(
+							empty_state.map(|state| state != HasTasks),
+							|| Win.Ui.info_bar({
+								severity: Engine.const(Informational),
+								title: empty_state.map(|state| if (state == NoTasks) "No tasks yet" else "No matching tasks"),
+								message: empty_state.map(
+									|state|
+										if state == NoTasks {
+											"Add a task above with an optional due date and time to get started."
+										} else {
+											"Try a different search term or clear the filter."
+										},
+								),
+							}),
+							|| Engine.text_s(Engine.const("")),
+						),
+						Engine.each(
+							visible_todos,
+							|todo| todo.id.to_str(),
+							|row| todo_row(row.item()),
+						),
+					],
+				),
 			),
 			Engine.watch(
 				Engine.const({}),
@@ -126,7 +207,15 @@ view = || {
 			),
 		],
 	)
-	Win.Ui.window({ appearance: Engine.const(design.appearance) }, content)
+	open_text = todos.map(|all| "${TaskList.open_count(all).to_str()} open")
+	done_text = todos.map(|all| "${TaskList.done_count(all).to_str()} completed")
+	Win.Ui.window(
+		{
+			appearance: Engine.const(design.appearance),
+			status_bar: StatusBar({ text: open_text, trailing: [{ text: done_text }] }),
+		},
+		content,
+	)
 }
 
 todo_row = |item| {
@@ -134,6 +223,7 @@ todo_row = |item| {
 	today = cells.clock.signal().map(|sample| TaskList.project_date(sample.zone, sample.now))
 	date = item.map(|todo| todo.due_date)
 	detail = { item, today }.Signal.map(|reading| TaskList.due_summary(reading.item, reading.today))
+	status = { item, today }.Signal.map(|reading| TaskList.due_status(reading.item, reading.today))
 	content = Win.Ui.vstack(
 		design.task,
 		[
@@ -144,11 +234,25 @@ todo_row = |item| {
 						item.map(|todo| todo.title),
 						{ checked: item.map(|todo| todo.done), on_change: Engine.handle_by(item, |todo, done| update(todo.id, |task| { ..task, done })) },
 					),
+					Win.Ui.spacer(),
 					Win.Ui.button(
 						item.map(|todo| "Notes for ${todo.title}"),
-						{ on_press: Engine.handle_by(item, |todo, _| [cells.note_editor.set(Editing({ id: todo.id, title: todo.title, draft: todo.notes }))]) },
+						{
+							emphasis: Subtle,
+							icon: Engine.const(IconGlyph(Edit)),
+							tooltip: "Open notes for this task",
+							on_press: Engine.handle_by(item, |todo, _| [cells.note_editor.set(Editing({ id: todo.id, title: todo.title, draft: todo.notes }))]),
+						},
 					),
-					Win.Ui.button("Remove", { on_press: Engine.handle_by(item, |todo, _| remove(todo.id)) }),
+					Win.Ui.button(
+						"Remove",
+						{
+							emphasis: Critical,
+							icon: Engine.const(IconGlyph(Delete)),
+							tooltip: "Delete this task",
+							on_press: Engine.handle_by(item, |todo, _| remove(todo.id)),
+						},
+					),
 				],
 			),
 			Win.Ui.hstack(
@@ -171,7 +275,20 @@ todo_row = |item| {
 					),
 				],
 			),
-			Win.Ui.text_with(detail, design.task_detail),
+			Win.Ui.hstack(
+				design.task_meta,
+				[
+					Win.Ui.text_with(detail, design.task_detail),
+					Engine.when(
+						status.map(|state| state != Normal),
+						|| Win.Ui.badge(
+							status.map(|state| if (state == Overdue) "Overdue" else "Due today"),
+							{ tone: status.map(|state| if (state == Overdue) Critical else Warning) },
+						),
+						|| Engine.text_s(Engine.const("")),
+					),
+				],
+			),
 		],
 	)
 	Win.Ui.panel(design.task_panel, content)
@@ -200,23 +317,39 @@ notes_panel = || {
 		},
 	)
 	Win.Ui.dialog(
-		{ title, open: is_open, on_close_request: Engine.handle(|_| [cells.note_editor.set(Closed)]) },
-		Win.Ui.panel(
-			design.notes_panel,
-			Win.Ui.vstack(
-				design.notes,
-				[
-					Win.Ui.text_area(draft, { label: "Notes", rows: 4, mode: Editable(Engine.handle(write_note)) }),
-					Win.Ui.hstack(
-						design.notes_commands,
-						[
-							Win.Ui.button("Save notes", { enter_action: WindowDefault, on_press: Engine.handle_by(editor, |current, _| save_note(current)) }),
-							Win.Ui.button("Cancel", { on_press: Engine.handle(|_| [cells.note_editor.set(Closed)]) }),
-						],
-					),
-				],
+		{
+			title,
+			subtitle: "Add details or reminders for this task.",
+			open: is_open,
+			on_close_request: Engine.handle(|_| [cells.note_editor.set(Closed)]),
+			footer: Footer(
+				Win.Ui.hstack(
+					design.notes_commands,
+					[
+						Win.Ui.spacer(),
+						Win.Ui.button(
+							"Cancel",
+							{
+								emphasis: Subtle,
+								tooltip: "Discard unsaved note changes",
+								on_press: Engine.handle(|_| [cells.note_editor.set(Closed)]),
+							},
+						),
+						Win.Ui.button(
+							"Save notes",
+							{
+								emphasis: Accent,
+								enter_action: WindowDefault,
+								icon: Engine.const(IconGlyph(Save)),
+								tooltip: "Save notes for this task",
+								on_press: Engine.handle_by(editor, |current, _| save_note(current)),
+							},
+						),
+					],
+				),
 			),
-		),
+		},
+		Win.Ui.text_area(draft, { label: "Notes", rows: 5, mode: Editable(Engine.handle(write_note)) }),
 	)
 }
 

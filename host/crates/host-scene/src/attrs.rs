@@ -1,0 +1,1313 @@
+//! Wire attribute parsing and per-primitive property structs.
+
+use kurbo::{Point, Rect};
+use peniko::Color;
+use taffy::style::{
+    AlignItems, AlignSelf, Dimension, Display, FlexDirection, FlexWrap, JustifyContent,
+    LengthPercentage, LengthPercentageAuto, Position, RepetitionCount, Style,
+};
+use taffy::style_helpers::{auto, fr, length, minmax, percent, repeat};
+
+use crate::transition::{Easing, TransitionProp, TransitionSpec};
+use crate::types::{
+    A11yActions, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort, CapturePolicy, CursorKind,
+    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule,
+    GridColumns, ImageFit, InputMode, LayoutDir, PickMode, ScrollAxis, ShadowLayer, ShapeBar,
+    ShapeKind, StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
+};
+
+/// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
+pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI Variable Text";
+
+/// Layout properties parsed from `layout-*` wire attributes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutProps {
+    pub dir: LayoutDir,
+    pub gap: f32,
+    pub pad: EdgeWidths,
+    pub margin: EdgeWidths,
+    pub align: AlignItems,
+    pub align_self: Option<AlignSelf>,
+    /// Stretch horizontally to 100% when placed inside a `Column` container
+    /// (without forcing 100% width inside a `Row` container).
+    pub fill_width: bool,
+    pub justify: JustifyContent,
+    pub grow: f32,
+    pub shrink: f32,
+    pub width: Dimension,
+    pub height: Dimension,
+    pub min_width: LengthPercentageAuto,
+    pub min_height: LengthPercentageAuto,
+    pub max_width: LengthPercentageAuto,
+    pub max_height: LengthPercentageAuto,
+    pub pos: Position,
+    pub inset: [LengthPercentageAuto; 4], // top, right, bottom, left
+    /// Flex items wrap onto new lines (`layout-wrap="wrap"`).
+    pub wrap: bool,
+    /// Responsive breakpoint in DIPs (`layout-stack-below`): a `LayoutDir::Row`
+    /// container whose available width is below this lays out as a column.
+    /// `0` disables the breakpoint.
+    pub stack_below: f32,
+    /// CSS Grid column track specification (`layout-grid-columns`).
+    pub grid_columns: GridColumns,
+    /// Explicit vertical gap between rows (`layout-row-gap`); falls back to `gap`.
+    pub row_gap: Option<f32>,
+    /// Explicit horizontal gap between columns (`layout-col-gap`); falls back to `gap`.
+    pub col_gap: Option<f32>,
+}
+
+impl Default for LayoutProps {
+    fn default() -> Self {
+        Self {
+            dir: LayoutDir::Column,
+            gap: 0.0,
+            pad: EdgeWidths::default(),
+            margin: EdgeWidths::default(),
+            align: AlignItems::default(),
+            align_self: None,
+            fill_width: false,
+            justify: JustifyContent::default(),
+            grow: 0.0,
+            shrink: 1.0,
+            width: auto(),
+            height: auto(),
+            min_width: auto(),
+            min_height: auto(),
+            max_width: auto(),
+            max_height: auto(),
+            pos: Position::Relative,
+            inset: [auto(), auto(), auto(), auto()],
+            wrap: false,
+            stack_below: 0.0,
+            grid_columns: GridColumns::None,
+            row_gap: None,
+            col_gap: None,
+        }
+    }
+}
+
+impl LayoutProps {
+    /// Convert these properties into a `taffy::Style`, given whether this node's
+    /// parent is a `LayoutDir::Stack` container and whether this node has borders.
+    #[must_use]
+    pub fn to_taffy_style(
+        &self,
+        parent_is_stack: bool,
+        border: EdgeWidths,
+        clip_overflow: bool,
+    ) -> Style {
+        let (display, flex_direction) = match self.dir {
+            LayoutDir::Row => (Display::Flex, FlexDirection::Row),
+            LayoutDir::Column => (Display::Flex, FlexDirection::Column),
+            LayoutDir::Stack => (Display::Grid, FlexDirection::Column),
+        };
+
+        let mut style = Style {
+            display,
+            flex_direction,
+            flex_wrap: if self.wrap {
+                FlexWrap::Wrap
+            } else {
+                FlexWrap::NoWrap
+            },
+            gap: taffy::Size {
+                width: length(self.col_gap.unwrap_or(self.gap)),
+                height: length(self.row_gap.unwrap_or(self.gap)),
+            },
+            padding: taffy::Rect {
+                top: LengthPercentage::length(self.pad.top),
+                right: LengthPercentage::length(self.pad.right),
+                bottom: LengthPercentage::length(self.pad.bottom),
+                left: LengthPercentage::length(self.pad.left),
+            },
+            margin: taffy::Rect {
+                top: LengthPercentageAuto::length(self.margin.top),
+                right: LengthPercentageAuto::length(self.margin.right),
+                bottom: LengthPercentageAuto::length(self.margin.bottom),
+                left: LengthPercentageAuto::length(self.margin.left),
+            },
+            border: taffy::Rect {
+                top: LengthPercentage::length(border.top),
+                right: LengthPercentage::length(border.right),
+                bottom: LengthPercentage::length(border.bottom),
+                left: LengthPercentage::length(border.left),
+            },
+            align_items: self.align,
+            align_self: self.align_self,
+            justify_content: self.justify,
+            flex_grow: self.grow,
+            flex_shrink: self.shrink,
+            size: taffy::Size {
+                width: self.width,
+                height: self.height,
+            },
+            min_size: taffy::Size {
+                width: self.min_width,
+                height: self.min_height,
+            },
+            max_size: taffy::Size {
+                width: self.max_width,
+                height: self.max_height,
+            },
+            position: self.pos,
+            inset: taffy::Rect {
+                top: self.inset[0],
+                right: self.inset[1],
+                bottom: self.inset[2],
+                left: self.inset[3],
+            },
+            ..Default::default()
+        };
+
+        match self.grid_columns {
+            GridColumns::None => {}
+            GridColumns::Fixed(n) => {
+                style.display = Display::Grid;
+                style.grid_template_columns =
+                    vec![repeat(RepetitionCount::Count(n), vec![fr(1.0)])];
+                if style.align_items == AlignItems::default() {
+                    style.align_items = AlignItems::STRETCH;
+                }
+            }
+            GridColumns::AutoFill(min_w) => {
+                style.display = Display::Grid;
+                style.grid_template_columns = vec![repeat(
+                    RepetitionCount::AutoFill,
+                    vec![minmax(length(min_w), fr(1.0))],
+                )];
+                if style.align_items == AlignItems::default() {
+                    style.align_items = AlignItems::STRETCH;
+                }
+            }
+        }
+
+        if clip_overflow {
+            style.overflow = taffy::Point {
+                x: taffy::Overflow::Hidden,
+                y: taffy::Overflow::Hidden,
+            };
+        }
+
+        if parent_is_stack && self.pos == Position::Relative {
+            style.grid_row = taffy::Line {
+                start: taffy::style_helpers::line(1),
+                end: taffy::style_helpers::line(2),
+            };
+            style.grid_column = taffy::Line {
+                start: taffy::style_helpers::line(1),
+                end: taffy::style_helpers::line(2),
+            };
+        }
+
+        style
+    }
+}
+
+/// Whether a node inherits interactive state (`disabled`, `pressed`, `hovered`,
+/// `focused`) from its parent (`state-inherit` wire attribute).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StateInherit {
+    /// `NodeKind::Text` nodes with state color overrides automatically inherit
+    /// interactive state from an interactive/directly-targeted parent; other
+    /// nodes use their own state only.
+    #[default]
+    Auto,
+    /// Always inherit interactive state from the parent node (OR'd with own state).
+    Parent,
+    /// Never inherit interactive state from the parent node.
+    None,
+}
+
+/// Parse `state-inherit` (`parent` | `none` | `auto` / empty).
+#[must_use]
+pub fn parse_state_inherit(value: &str) -> StateInherit {
+    match value.trim() {
+        "parent" => StateInherit::Parent,
+        "none" => StateInherit::None,
+        _ => StateInherit::Auto,
+    }
+}
+
+/// Visual paint properties (`prim-box`, `prim-shape`, and containers).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintProps {
+    pub fill: Option<Color>,
+    /// Gradient fill (`fill` given as `linear(...)` / `radial(...)`) over the
+    /// border box; `fill` is `None` while it is set.
+    pub fill_gradient: Option<GradientSpec>,
+    pub border_color: Option<Color>,
+    /// Interactive state fill overrides (`disabled > pressed > hovered > focused > fill`).
+    pub hover_fill: Option<Color>,
+    pub pressed_fill: Option<Color>,
+    pub disabled_fill: Option<Color>,
+    pub focus_fill: Option<Color>,
+    /// Interactive state border-color overrides (`disabled > pressed > hovered > focused > border-color`).
+    pub hover_border_color: Option<Color>,
+    pub pressed_border_color: Option<Color>,
+    pub disabled_border_color: Option<Color>,
+    pub focus_border_color: Option<Color>,
+    /// Parent interactive state inheritance policy (`state-inherit`).
+    pub state_inherit: StateInherit,
+    pub border_width: EdgeWidths,
+    pub radius: f32,
+    pub opacity: f32,
+    pub scale: f32,
+    pub clip: bool,
+    pub cursor: CursorKind,
+    /// Fluent 2 gradient border painted instead of `border_color`
+    /// (`paint-elevation-border`).
+    pub elevation_border: Option<ElevationBorder>,
+    /// Drop-shadow layers painted behind the node, bottom-most first
+    /// (`paint-shadow`).
+    pub shadows: Vec<ShadowLayer>,
+    /// Post-layout node transform (`transform`).
+    pub transform: Transform2D,
+}
+
+impl PaintProps {
+    /// Returns `true` if any interactive state fill or border override is configured.
+    #[must_use]
+    pub const fn has_state_overrides(&self) -> bool {
+        self.hover_fill.is_some()
+            || self.pressed_fill.is_some()
+            || self.disabled_fill.is_some()
+            || self.focus_fill.is_some()
+            || self.hover_border_color.is_some()
+            || self.pressed_border_color.is_some()
+            || self.disabled_border_color.is_some()
+            || self.focus_border_color.is_some()
+    }
+}
+
+impl Default for PaintProps {
+    fn default() -> Self {
+        Self {
+            fill: None,
+            fill_gradient: None,
+            border_color: None,
+            hover_fill: None,
+            pressed_fill: None,
+            disabled_fill: None,
+            focus_fill: None,
+            hover_border_color: None,
+            pressed_border_color: None,
+            disabled_border_color: None,
+            focus_border_color: None,
+            state_inherit: StateInherit::Auto,
+            border_width: EdgeWidths::default(),
+            radius: 0.0,
+            opacity: 1.0,
+            scale: 1.0,
+            clip: false,
+            cursor: CursorKind::Default,
+            elevation_border: None,
+            shadows: Vec::new(),
+            transform: Transform2D::IDENTITY,
+        }
+    }
+}
+
+/// Text styling properties (`prim-text`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextProps {
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub color: Color,
+    /// Interactive state text color overrides (`disabled > pressed > hovered > focused > color`).
+    pub hover_color: Option<Color>,
+    pub pressed_color: Option<Color>,
+    pub disabled_color: Option<Color>,
+    pub focus_color: Option<Color>,
+    pub align: TextAlign,
+    pub wrap: TextWrap,
+    /// Explicit absolute line height in DIPs (`text-line-height`), or `None`
+    /// to use the font's natural line metrics.
+    pub line_height: Option<f32>,
+    /// Italic font style (`text-italic`).
+    pub italic: bool,
+    /// OpenType tabular numerals (`tnum`, `text-tabular`).
+    pub tabular: bool,
+}
+
+impl TextProps {
+    /// Returns `true` if any interactive state text color override is configured.
+    #[must_use]
+    pub const fn has_state_overrides(&self) -> bool {
+        self.hover_color.is_some()
+            || self.pressed_color.is_some()
+            || self.disabled_color.is_some()
+            || self.focus_color.is_some()
+    }
+}
+
+impl Default for TextProps {
+    fn default() -> Self {
+        Self {
+            font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            font_size: 14.0,
+            font_weight: 400,
+            color: Color::from_rgba8(255, 255, 255, 255),
+            hover_color: None,
+            pressed_color: None,
+            disabled_color: None,
+            focus_color: None,
+            align: TextAlign::Start,
+            wrap: TextWrap::Wrap,
+            line_height: None,
+            italic: false,
+            tabular: false,
+        }
+    }
+}
+
+/// Vector shape properties (`prim-shape`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapeProps {
+    pub kind: ShapeKind,
+    pub path: String,
+    pub bars: Vec<ShapeBar>,
+    pub stroke_color: Option<Color>,
+    pub stroke_width: f32,
+    pub stroke_join: StrokeJoin,
+    pub stroke_cap: StrokeCap,
+    /// Dash lengths in stroke units (empty for a solid stroke).
+    pub stroke_dash: Vec<f64>,
+    pub stroke_dash_offset: f64,
+    pub fill_rule: FillRule,
+    pub stroke_scaling: StrokeScaling,
+}
+
+impl ShapeProps {
+    /// The `kurbo` stroke style for a line of `width` units.
+    #[must_use]
+    pub fn stroke_style(&self, width: f64) -> kurbo::Stroke {
+        let join = match self.stroke_join {
+            StrokeJoin::Miter => kurbo::Join::Miter,
+            StrokeJoin::Round => kurbo::Join::Round,
+            StrokeJoin::Bevel => kurbo::Join::Bevel,
+        };
+        let cap = match self.stroke_cap {
+            StrokeCap::Butt => kurbo::Cap::Butt,
+            StrokeCap::Round => kurbo::Cap::Round,
+            StrokeCap::Square => kurbo::Cap::Square,
+        };
+        let stroke = kurbo::Stroke::new(width).with_join(join).with_caps(cap);
+        if self.stroke_dash.is_empty() {
+            stroke
+        } else {
+            stroke.with_dashes(self.stroke_dash_offset, self.stroke_dash.iter().copied())
+        }
+    }
+}
+
+/// Scroll container properties (`prim-scroll`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollProps {
+    pub axis: ScrollAxis,
+}
+
+/// Text-edit primitive properties (`prim-text-edit`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextEditProps {
+    pub value: String,
+    pub placeholder: String,
+    pub input_mode: InputMode,
+    pub multiline: bool,
+    pub read_only: bool,
+    pub enabled: bool,
+    pub font_family: String,
+    pub font_size: f32,
+    pub color: Color,
+    pub placeholder_color: Color,
+    pub selection_color: Color,
+    pub caret_color: Color,
+}
+
+impl Default for TextEditProps {
+    fn default() -> Self {
+        Self {
+            value: String::new(),
+            placeholder: String::new(),
+            input_mode: InputMode::Plain,
+            multiline: false,
+            read_only: false,
+            enabled: true,
+            font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            font_size: 14.0,
+            color: Color::from_rgba8(255, 255, 255, 255),
+            placeholder_color: Color::from_rgba8(255, 255, 255, 138),
+            selection_color: Color::from_rgba8(96, 205, 255, 110),
+            caret_color: Color::from_rgba8(255, 255, 255, 255),
+        }
+    }
+}
+
+/// Input routing properties (`focusable`, `capture-pointer`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputProps {
+    pub focusable: bool,
+    pub capture_pointer: CapturePolicy,
+    pub pick: PickMode,
+}
+
+/// Resolve the requested font family to an optical-size Segoe UI Variable stack
+/// matching Windows 11 DirectWrite family names (`Segoe UI Variable Small` /
+/// `Text` / `Display`), with clean fallbacks.
+#[must_use]
+pub fn resolve_font_stack(requested: &str, font_size: f32) -> String {
+    let trimmed = requested.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Segoe UI Variable")
+        || trimmed.eq_ignore_ascii_case("Segoe UI Variable Text")
+    {
+        let optical = if font_size < 12.0 {
+            "Segoe UI Variable Small"
+        } else if font_size >= 20.0 {
+            "Segoe UI Variable Display"
+        } else {
+            "Segoe UI Variable Text"
+        };
+        if optical == "Segoe UI Variable Text" {
+            return "Segoe UI Variable Text, Segoe UI, sans-serif".to_owned();
+        }
+        return format!("{optical}, Segoe UI Variable Text, Segoe UI, sans-serif");
+    }
+    format!("{trimmed}, Segoe UI Variable Text, Segoe UI, sans-serif")
+}
+
+/// Parse `#RRGGBBAA` or `#RRGGBB` hex colors.
+#[must_use]
+pub fn parse_color(value: &str) -> Option<Color> {
+    let s = value.trim();
+    let hex = s.strip_prefix('#')?;
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(Color::from_rgba8(r, g, b, 255))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(Color::from_rgba8(r, g, b, a))
+        }
+        _ => None,
+    }
+}
+
+/// Where a gradient runs, in fractions of the painted bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientKind {
+    /// Through the bounds' centre at `angle_deg` (`0` left to right, `90` top
+    /// to bottom), spanning the bounds along that line (CSS
+    /// `linear-gradient` length, so the corners reach the first and last
+    /// stops).
+    Linear { angle_deg: f32 },
+    /// Centred at (`cx`, `cy`) (fractions of the width and height) with
+    /// radius `r` (a fraction of the larger side).
+    Radial { cx: f32, cy: f32, r: f32 },
+}
+
+/// A gradient fill (`linear(...)` / `radial(...)`) laid over the painted
+/// bounds: a node's border box or each layer mark's bounds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradientSpec {
+    pub kind: GradientKind,
+    /// `(offset, colour)` stops, offsets in `0..=1` and non-decreasing.
+    pub stops: Vec<(f32, Color)>,
+}
+
+impl GradientSpec {
+    /// The `peniko` gradient over `bounds`, every stop's alpha multiplied by
+    /// `alpha`.
+    #[must_use]
+    pub fn to_gradient(&self, bounds: Rect, alpha: f32) -> peniko::Gradient {
+        let (w, h) = (bounds.width(), bounds.height());
+        let gradient = match self.kind {
+            GradientKind::Linear { angle_deg } => {
+                let (sin, cos) = f64::from(angle_deg).to_radians().sin_cos();
+                let half = (w * cos).abs().mul_add(0.5, (h * sin).abs() * 0.5);
+                let c = bounds.center();
+                let d = kurbo::Vec2::new(cos * half, sin * half);
+                peniko::Gradient::new_linear(c - d, c + d)
+            }
+            GradientKind::Radial { cx, cy, r } => {
+                let centre = Point::new(
+                    f64::from(cx).mul_add(w, bounds.x0),
+                    f64::from(cy).mul_add(h, bounds.y0),
+                );
+                let radius = (f64::from(r) * w.max(h)).max(f64::EPSILON) as f32;
+                peniko::Gradient::new_radial(centre, radius)
+            }
+        };
+        let stops: Vec<(f32, Color)> = self
+            .stops
+            .iter()
+            .map(|&(o, c)| (o, c.multiply_alpha(alpha)))
+            .collect();
+        gradient.with_stops(stops.as_slice())
+    }
+}
+
+/// Whether `value` is gradient syntax (`linear(` / `radial(`), valid or not.
+#[must_use]
+pub fn is_gradient_syntax(value: &str) -> bool {
+    let v = value.trim_start();
+    v.starts_with("linear(") || v.starts_with("radial(")
+}
+
+/// Parse `linear(<angle_deg>,<#RRGGBBAA>@<stop>,...)` or
+/// `radial(<cx>,<cy>,<r>,<#RRGGBBAA>@<stop>,...)`. Offsets are clamped to
+/// `0..=1` and to at least the previous stop; at least one stop is needed.
+#[must_use]
+pub fn parse_gradient(value: &str) -> Option<GradientSpec> {
+    let v = value.trim();
+    let (name, rest) = v.split_once('(')?;
+    let body = rest.strip_suffix(')')?;
+    let mut parts = body.split(',').map(str::trim);
+    let mut number = || -> Option<f32> {
+        parts
+            .next()
+            .and_then(|p| p.parse::<f32>().ok())
+            .filter(|f| f.is_finite())
+    };
+    let kind = match name.trim() {
+        "linear" => GradientKind::Linear {
+            angle_deg: number()?,
+        },
+        "radial" => {
+            let (cx, cy, r) = (number()?, number()?, number()?);
+            if r < 0.0 {
+                return None;
+            }
+            GradientKind::Radial { cx, cy, r }
+        }
+        _ => return None,
+    };
+    let skip = match kind {
+        GradientKind::Linear { .. } => 1,
+        GradientKind::Radial { .. } => 3,
+    };
+    let mut stops: Vec<(f32, Color)> = Vec::new();
+    for part in body.split(',').map(str::trim).skip(skip) {
+        let (color, offset) = part.split_once('@')?;
+        let offset = offset
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|f| f.is_finite())?;
+        let floor = stops.last().map_or(0.0, |s| s.0);
+        stops.push((offset.clamp(0.0, 1.0).max(floor), parse_color(color)?));
+    }
+    (!stops.is_empty()).then_some(GradientSpec { kind, stops })
+}
+
+/// Parse a boolean wire attribute (`true` | `false`).
+#[must_use]
+pub fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse a finite `f32`.
+#[must_use]
+pub fn parse_f32(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// Parse a finite `f64`.
+#[must_use]
+pub fn parse_f64(value: &str) -> Option<f64> {
+    value.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Parse a layout dimension (`auto` | `<px>` | `<pct>%`).
+#[must_use]
+pub fn parse_dimension(value: &str) -> Option<Dimension> {
+    let s = value.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Some(auto());
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = parse_f32(pct)?;
+        return Some(percent(p / 100.0));
+    }
+    let px = s.strip_suffix("px").unwrap_or(s);
+    Some(length(parse_f32(px)?))
+}
+
+/// Parse a length-percentage-auto inset component (`""` / `auto` / `<px>` / `<pct>%`).
+#[must_use]
+pub fn parse_length_pct_auto(value: &str) -> Option<LengthPercentageAuto> {
+    let s = value.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+        return Some(auto());
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = parse_f32(pct)?;
+        return Some(percent(p / 100.0));
+    }
+    let px = s.strip_suffix("px").unwrap_or(s);
+    Some(length(parse_f32(px)?))
+}
+
+/// Parse `t,r,b,l` (or uniform `a`, or `v,h`) into `EdgeWidths`.
+#[must_use]
+pub fn parse_edges(value: &str) -> Option<EdgeWidths> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [a] => {
+            let v = parse_f32(a)?.max(0.0);
+            Some(EdgeWidths::uniform(v))
+        }
+        [v, h] => {
+            let vert = parse_f32(v)?.max(0.0);
+            let horiz = parse_f32(h)?.max(0.0);
+            Some(EdgeWidths {
+                top: vert,
+                right: horiz,
+                bottom: vert,
+                left: horiz,
+            })
+        }
+        [t, r, b, l] => Some(EdgeWidths {
+            top: parse_f32(t)?.max(0.0),
+            right: parse_f32(r)?.max(0.0),
+            bottom: parse_f32(b)?.max(0.0),
+            left: parse_f32(l)?.max(0.0),
+        }),
+        _ => None,
+    }
+}
+
+/// Parse signed `t,r,b,l` (or uniform `a`, or `v,h`) into `EdgeWidths`
+/// without clamping negative values (used for `layout-margin`).
+#[must_use]
+pub fn parse_signed_edges(value: &str) -> Option<EdgeWidths> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [a] => Some(EdgeWidths::uniform(parse_f32(a)?)),
+        [v, h] => {
+            let vert = parse_f32(v)?;
+            let horiz = parse_f32(h)?;
+            Some(EdgeWidths {
+                top: vert,
+                right: horiz,
+                bottom: vert,
+                left: horiz,
+            })
+        }
+        [t, r, b, l] => Some(EdgeWidths {
+            top: parse_f32(t)?,
+            right: parse_f32(r)?,
+            bottom: parse_f32(b)?,
+            left: parse_f32(l)?,
+        }),
+        _ => None,
+    }
+}
+
+/// Parse `layout-inset` (`all`, `v,h`, or `t,r,b,l`; empty = auto).
+#[must_use]
+pub fn parse_inset(value: &str) -> Option<[LengthPercentageAuto; 4]> {
+    let parts: Vec<&str> = value.split(',').collect();
+    match parts.as_slice() {
+        [all] => {
+            let v = parse_length_pct_auto(all)?;
+            Some([v, v, v, v])
+        }
+        [vert, horiz] => {
+            let v = parse_length_pct_auto(vert)?;
+            let h = parse_length_pct_auto(horiz)?;
+            Some([v, h, v, h])
+        }
+        [t, r, b, l] => Some([
+            parse_length_pct_auto(t)?,
+            parse_length_pct_auto(r)?,
+            parse_length_pct_auto(b)?,
+            parse_length_pct_auto(l)?,
+        ]),
+        _ => None,
+    }
+}
+
+/// Parse `layout-grid-columns` (`fixed:<N>` with `N >= 1` or `auto-fill:<min_w>` with `min_w > 0`).
+#[must_use]
+pub fn parse_grid_columns(value: &str) -> GridColumns {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix("fixed:") {
+        if let Ok(n) = rest.trim().parse::<u16>()
+            && n >= 1
+        {
+            return GridColumns::Fixed(n);
+        }
+        return GridColumns::None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("auto-fill:") {
+        if let Some(min_w) = parse_f32(rest)
+            && min_w > 0.0
+        {
+            return GridColumns::AutoFill(min_w);
+        }
+        return GridColumns::None;
+    }
+    GridColumns::None
+}
+
+/// Parse `layout-align` (`start` | `center` | `end` | `stretch`).
+#[must_use]
+pub fn parse_align(value: &str) -> AlignItems {
+    match value.trim() {
+        "start" => AlignItems::START,
+        "center" => AlignItems::CENTER,
+        "end" => AlignItems::END,
+        "stretch" => AlignItems::STRETCH,
+        _ => AlignItems::default(),
+    }
+}
+
+/// Parse `layout-align-self` (`auto` | `start` | `center` | `end` | `stretch`).
+#[must_use]
+pub fn parse_align_self(value: &str) -> Option<AlignSelf> {
+    match value.trim() {
+        "start" => Some(AlignSelf::START),
+        "center" => Some(AlignSelf::CENTER),
+        "end" => Some(AlignSelf::END),
+        "stretch" => Some(AlignSelf::STRETCH),
+        _ => None,
+    }
+}
+
+/// Parse `layout-justify` (`start` | `center` | `end` | `between`).
+#[must_use]
+pub fn parse_justify(value: &str) -> JustifyContent {
+    match value.trim() {
+        "start" => JustifyContent::START,
+        "center" => JustifyContent::CENTER,
+        "end" => JustifyContent::END,
+        "between" => JustifyContent::SPACE_BETWEEN,
+        _ => JustifyContent::default(),
+    }
+}
+
+/// Parse `transition` (`<prop>:<ms>:<ease>,...`).
+#[must_use]
+pub fn parse_transitions(value: &str) -> Vec<TransitionSpec> {
+    let mut specs = Vec::new();
+    for entry in value.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split(':');
+        let Some(prop_str) = parts.next() else {
+            continue;
+        };
+        let Some(ms_str) = parts.next() else {
+            continue;
+        };
+        let ease_str = parts.next().unwrap_or("ease-out");
+        let (Some(prop), Ok(duration_ms), Some(easing)) = (
+            TransitionProp::parse(prop_str),
+            ms_str.trim().parse::<u32>(),
+            Easing::parse(ease_str),
+        ) else {
+            continue;
+        };
+        let looping = match parts.next().map(str::trim) {
+            None | Some("") => false,
+            Some("loop") if prop == TransitionProp::Transform => true,
+            Some(_) => continue,
+        };
+        if let Some(existing) = specs
+            .iter_mut()
+            .find(|s: &&mut TransitionSpec| s.prop == prop)
+        {
+            existing.duration_ms = duration_ms;
+            existing.easing = easing;
+            existing.looping = looping;
+        } else {
+            specs.push(TransitionSpec {
+                prop,
+                duration_ms,
+                easing,
+                looping,
+            });
+        }
+    }
+    specs
+}
+
+/// Parse `shape-bars` (semicolon-separated `x,y,w,h,r,#RRGGBBAA`).
+#[must_use]
+pub fn parse_shape_bars(value: &str) -> Vec<ShapeBar> {
+    let mut bars = Vec::new();
+    for entry in value.split(';') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if parts.len() != 6 {
+            continue;
+        }
+        if let (Some(x), Some(y), Some(w), Some(h), Some(r), Some(color)) = (
+            parse_f32(parts[0]),
+            parse_f32(parts[1]),
+            parse_f32(parts[2]),
+            parse_f32(parts[3]),
+            parse_f32(parts[4]),
+            parse_color(parts[5]),
+        ) {
+            bars.push(ShapeBar {
+                x,
+                y,
+                w: w.max(0.0),
+                h: h.max(0.0),
+                r: r.max(0.0),
+                color,
+            });
+        }
+    }
+    bars
+}
+
+const fn elevation(mapping: ElevationMapping, stops: [(u32, f32); 2]) -> ElevationBorder {
+    ElevationBorder {
+        mapping,
+        stops: [
+            ElevationStop {
+                position: stops[0].1,
+                color: rgba_hex(stops[0].0),
+            },
+            ElevationStop {
+                position: stops[1].1,
+                color: rgba_hex(stops[1].0),
+            },
+        ],
+    }
+}
+
+const fn rgba_hex(rgba: u32) -> Color {
+    let [r, g, b, a] = rgba.to_be_bytes();
+    Color::from_rgba8(r, g, b, a)
+}
+
+const BOTTOM: ElevationMapping = ElevationMapping::Absolute(ElevationAnchor::Bottom);
+const TOP: ElevationMapping = ElevationMapping::Absolute(ElevationAnchor::Top);
+
+/// Parse `paint-elevation-border`.
+///
+/// Presets follow `docs/design/fluent/tokens.json` `elevationBorder`:
+/// `control-light` / `control-dark`, `accent-light` / `accent-dark`,
+/// `text-light` / `text-dark`, `circle-light` / `circle-dark`, plus
+/// `text-focused:<#accent>,<#base>` (2 DIP hard-edge bottom band in `accent`,
+/// `base` elsewhere). `none` or empty clears the border.
+#[must_use]
+pub fn parse_elevation_border(value: &str) -> Option<ElevationBorder> {
+    let value = value.trim();
+    let preset = match value {
+        "control-light" => elevation(BOTTOM, [(0x0000_0029, 0.99), (0x0000_000F, 3.0)]),
+        "control-dark" => elevation(TOP, [(0xFFFF_FF18, 0.99), (0xFFFF_FF12, 3.0)]),
+        "accent-light" => elevation(BOTTOM, [(0x0000_0066, 0.99), (0xFFFF_FF14, 3.0)]),
+        "accent-dark" => elevation(BOTTOM, [(0x0000_0023, 0.99), (0xFFFF_FF14, 3.0)]),
+        "text-light" => elevation(BOTTOM, [(0x0000_0072, 1.0), (0x0000_000F, 2.0)]),
+        "text-dark" => elevation(BOTTOM, [(0xFFFF_FF8B, 1.0), (0xFFFF_FF12, 2.0)]),
+        "circle-light" => elevation(
+            ElevationMapping::Relative,
+            [(0x0000_000F, 0.5), (0x0000_0029, 0.7)],
+        ),
+        "circle-dark" => elevation(
+            ElevationMapping::Relative,
+            [(0xFFFF_FF12, 0.5), (0xFFFF_FF18, 0.7)],
+        ),
+        _ => {
+            let args = value.strip_prefix("text-focused:")?;
+            let (accent, base) = args.split_once(',')?;
+            return Some(ElevationBorder {
+                mapping: BOTTOM,
+                stops: [
+                    ElevationStop {
+                        position: 2.0,
+                        color: parse_color(accent)?,
+                    },
+                    ElevationStop {
+                        position: 2.0,
+                        color: parse_color(base)?,
+                    },
+                ],
+            });
+        }
+    };
+    Some(preset)
+}
+
+const fn shadow(offset_y: f32, blur: f32, rgba: u32) -> ShadowLayer {
+    ShadowLayer {
+        offset_x: 0.0,
+        offset_y,
+        blur,
+        color: rgba_hex(rgba),
+    }
+}
+
+/// Fluent 2 shadow presets from `docs/design/fluent/tokens.json` `shadow`.
+fn shadow_preset(name: &str) -> Option<&'static [ShadowLayer]> {
+    const CARD_REST_LIGHT: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_000A)];
+    const CARD_HOVER_LIGHT: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_001A)];
+    const TOOLTIP_LIGHT: [ShadowLayer; 1] = [shadow(4.0, 8.0, 0x0000_0024)];
+    const FLYOUT_LIGHT: [ShadowLayer; 1] = [shadow(8.0, 16.0, 0x0000_0024)];
+    const DIALOG_LIGHT: [ShadowLayer; 2] = [
+        shadow(2.0, 21.0, 0x0000_0026),
+        shadow(32.0, 64.0, 0x0000_0030),
+    ];
+    const CARD_REST_DARK: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_0021)];
+    const CARD_HOVER_DARK: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_0042)];
+    const TOOLTIP_DARK: [ShadowLayer; 1] = [shadow(4.0, 8.0, 0x0000_0042)];
+    const FLYOUT_DARK: [ShadowLayer; 1] = [shadow(8.0, 16.0, 0x0000_0042)];
+    const DIALOG_DARK: [ShadowLayer; 2] = [
+        shadow(2.0, 21.0, 0x0000_005E),
+        shadow(32.0, 64.0, 0x0000_005E),
+    ];
+    let layers: &'static [ShadowLayer] = match name {
+        "card-rest-light" => &CARD_REST_LIGHT,
+        "card-hover-light" => &CARD_HOVER_LIGHT,
+        "tooltip-light" => &TOOLTIP_LIGHT,
+        "flyout-light" => &FLYOUT_LIGHT,
+        "dialog-light" => &DIALOG_LIGHT,
+        "card-rest-dark" => &CARD_REST_DARK,
+        "card-hover-dark" => &CARD_HOVER_DARK,
+        "tooltip-dark" => &TOOLTIP_DARK,
+        "flyout-dark" => &FLYOUT_DARK,
+        "dialog-dark" => &DIALOG_DARK,
+        _ => return None,
+    };
+    Some(layers)
+}
+
+/// Parse `paint-shadow`: semicolon-separated entries, each either a Fluent 2
+/// preset name (`card-rest-light`, `card-hover-light`, `tooltip-light`,
+/// `flyout-light`, `dialog-light`, or the `-dark` variants) or an explicit
+/// `x,y,blur,#RRGGBBAA` layer. Malformed entries are skipped; `none` or empty
+/// yields no shadow.
+#[must_use]
+pub fn parse_shadows(value: &str) -> Vec<ShadowLayer> {
+    let mut layers = Vec::new();
+    for entry in value.split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() || entry == "none" {
+            continue;
+        }
+        if let Some(preset) = shadow_preset(entry) {
+            layers.extend_from_slice(preset);
+            continue;
+        }
+        let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
+        if let [x, y, blur, color] = parts.as_slice()
+            && let (Some(offset_x), Some(offset_y), Some(blur), Some(color)) = (
+                parse_f32(x),
+                parse_f32(y),
+                parse_f32(blur),
+                parse_color(color),
+            )
+        {
+            layers.push(ShadowLayer {
+                offset_x,
+                offset_y,
+                blur: blur.max(0.0),
+                color,
+            });
+        }
+    }
+    layers
+}
+
+/// Parse a `transform` attribute: space-separated `translate(tx,ty)`,
+/// `rotate(deg)`, `scale(s)` or `scale(sx,sy)` and `origin(ox%,oy%)`
+/// functions in any order. Empty text is the identity; any malformed
+/// function or non-finite number rejects the whole value.
+#[must_use]
+pub fn parse_transform(value: &str) -> Option<Transform2D> {
+    let mut transform = Transform2D::IDENTITY;
+    let mut rest = value.trim();
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let close = rest.find(')')?;
+        if close < open {
+            return None;
+        }
+        let name = rest[..open].trim();
+        let args: Vec<f32> = rest[open + 1..close]
+            .split(',')
+            .map(|arg| {
+                let arg = arg.trim();
+                let arg = arg.strip_suffix('%').unwrap_or(arg);
+                arg.parse::<f32>().ok().filter(|v| v.is_finite())
+            })
+            .collect::<Option<Vec<f32>>>()?;
+        match (name, args.as_slice()) {
+            ("translate", [x, y]) => {
+                transform.tx = *x;
+                transform.ty = *y;
+            }
+            ("rotate", [deg]) => transform.rotate_rad = deg.to_radians(),
+            ("scale", [s]) => {
+                transform.sx = *s;
+                transform.sy = *s;
+            }
+            ("scale", [sx, sy]) => {
+                transform.sx = *sx;
+                transform.sy = *sy;
+            }
+            ("origin", [ox, oy]) => {
+                transform.origin_x_frac = ox / 100.0;
+                transform.origin_y_frac = oy / 100.0;
+            }
+            _ => return None,
+        }
+        rest = rest[close + 1..].trim_start();
+    }
+    Some(transform)
+}
+
+/// Parse `stroke-join` (`miter` | `round` | `bevel`).
+#[must_use]
+pub fn parse_stroke_join(value: &str) -> Option<StrokeJoin> {
+    match value.trim() {
+        "miter" => Some(StrokeJoin::Miter),
+        "round" => Some(StrokeJoin::Round),
+        "bevel" => Some(StrokeJoin::Bevel),
+        _ => None,
+    }
+}
+
+/// Parse `stroke-cap` (`butt` | `round` | `square`).
+#[must_use]
+pub fn parse_stroke_cap(value: &str) -> Option<StrokeCap> {
+    match value.trim() {
+        "butt" => Some(StrokeCap::Butt),
+        "round" => Some(StrokeCap::Round),
+        "square" => Some(StrokeCap::Square),
+        _ => None,
+    }
+}
+
+/// Parse `fill-rule` (`nonzero` | `evenodd`).
+#[must_use]
+pub fn parse_fill_rule(value: &str) -> Option<FillRule> {
+    match value.trim() {
+        "nonzero" => Some(FillRule::NonZero),
+        "evenodd" => Some(FillRule::EvenOdd),
+        _ => None,
+    }
+}
+
+/// Parse `stroke-scaling` (`world` | `screen`).
+#[must_use]
+pub fn parse_stroke_scaling(value: &str) -> Option<StrokeScaling> {
+    match value.trim() {
+        "world" => Some(StrokeScaling::World),
+        "screen" => Some(StrokeScaling::Screen),
+        _ => None,
+    }
+}
+
+/// Parse `image-fit` (`contain` | `cover` | `fill`).
+#[must_use]
+pub fn parse_image_fit(value: &str) -> ImageFit {
+    match value.trim() {
+        "cover" => ImageFit::Cover,
+        "fill" => ImageFit::Fill,
+        _ => ImageFit::Contain,
+    }
+}
+
+/// Parse `pick` (`auto` | `none` | `fill` | `stroke` | `bounds` |
+/// `visible-painted`).
+#[must_use]
+pub fn parse_pick(value: &str) -> Option<PickMode> {
+    match value.trim() {
+        "" | "auto" => Some(PickMode::Auto),
+        "none" => Some(PickMode::None),
+        "fill" => Some(PickMode::Fill),
+        "stroke" => Some(PickMode::Stroke),
+        "bounds" => Some(PickMode::Bounds),
+        "visible-painted" => Some(PickMode::VisiblePainted),
+        _ => None,
+    }
+}
+
+/// Parse a `stroke-dash` value `a,b,...[@offset]` into `(pattern, offset)`.
+///
+/// Empty text is a solid stroke. Lengths must be finite and non-negative
+/// with a positive sum; otherwise the whole value is rejected.
+#[must_use]
+pub fn parse_stroke_dash(value: &str) -> Option<(Vec<f64>, f64)> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Some((Vec::new(), 0.0));
+    }
+    let (pattern, offset) = match value.split_once('@') {
+        Some((pattern, offset)) => (pattern, offset.trim().parse::<f64>().ok()?),
+        None => (value, 0.0),
+    };
+    let lengths = pattern
+        .split(',')
+        .map(|len| len.trim().parse::<f64>().ok())
+        .collect::<Option<Vec<f64>>>()?;
+    let valid = offset.is_finite()
+        && lengths.iter().all(|len| len.is_finite() && *len >= 0.0)
+        && lengths.iter().sum::<f64>() > 0.0;
+    valid.then_some((lengths, offset))
+}
+
+/// Parse a non-negative integer attribute (`a11y-row-index`, `a11y-level`, ...).
+#[must_use]
+pub fn parse_usize(value: &str) -> Option<usize> {
+    value.trim().parse::<usize>().ok()
+}
+
+/// Parse `a11y-sort` (`ascending` | `descending`; anything else clears it).
+#[must_use]
+pub fn parse_a11y_sort(value: &str) -> Option<A11ySort> {
+    match value.trim() {
+        "ascending" => Some(A11ySort::Ascending),
+        "descending" => Some(A11ySort::Descending),
+        _ => None,
+    }
+}
+
+/// Parse `a11y-role`.
+#[must_use]
+pub fn parse_a11y_role(value: &str) -> Option<A11yRole> {
+    match value.trim() {
+        "table" => Some(A11yRole::Table),
+        "grid" | "data-grid" => Some(A11yRole::Grid),
+        "row" => Some(A11yRole::Row),
+        "cell" => Some(A11yRole::Cell),
+        "column-header" => Some(A11yRole::ColumnHeader),
+        "tree" => Some(A11yRole::Tree),
+        "tree-item" => Some(A11yRole::TreeItem),
+        "menu" => Some(A11yRole::Menu),
+        "menu-item" => Some(A11yRole::MenuItem),
+        "dialog" => Some(A11yRole::Dialog),
+        "tooltip" => Some(A11yRole::Tooltip),
+        "splitter" => Some(A11yRole::Splitter),
+        "status" => Some(A11yRole::Status),
+        "button" => Some(A11yRole::Button),
+        "link" => Some(A11yRole::Link),
+        "checkbox" | "check-box" => Some(A11yRole::CheckBox),
+        "switch" => Some(A11yRole::Switch),
+        "radio" | "radio-button" => Some(A11yRole::Radio),
+        "radio-group" | "radiogroup" => Some(A11yRole::RadioGroup),
+        "slider" => Some(A11yRole::Slider),
+        "text-input" => Some(A11yRole::TextInput),
+        "multiline-text-input" | "text-area" => Some(A11yRole::MultilineTextInput),
+        "search" => Some(A11yRole::Search),
+        "group" => Some(A11yRole::Group),
+        "region" => Some(A11yRole::Region),
+        "heading" => Some(A11yRole::Heading),
+        "progress" => Some(A11yRole::Progress),
+        "disclosure" => Some(A11yRole::Disclosure),
+        "separator" => Some(A11yRole::Separator),
+        "image" => Some(A11yRole::Image),
+        "label" => Some(A11yRole::Label),
+        "tab-list" | "tablist" => Some(A11yRole::TabList),
+        "tab" => Some(A11yRole::Tab),
+        "combo-box" | "combobox" => Some(A11yRole::ComboBox),
+        "list-box" | "listbox" => Some(A11yRole::ListBox),
+        "list-box-option" | "option" => Some(A11yRole::ListBoxOption),
+        "toolbar" => Some(A11yRole::Toolbar),
+        "graphics-document" => Some(A11yRole::GraphicsDocument),
+        "graphics-object" => Some(A11yRole::GraphicsObject),
+        "graphics-symbol" => Some(A11yRole::GraphicsSymbol),
+        "figure" => Some(A11yRole::Figure),
+        "list" => Some(A11yRole::List),
+        "list-item" | "listitem" => Some(A11yRole::ListItem),
+        "generic" => Some(A11yRole::Generic),
+        _ => None,
+    }
+}
+
+/// Parse `a11y-live`.
+#[must_use]
+pub fn parse_a11y_live(value: &str) -> Option<A11yLive> {
+    match value.trim() {
+        "off" => Some(A11yLive::Off),
+        "polite" => Some(A11yLive::Polite),
+        "assertive" => Some(A11yLive::Assertive),
+        _ => None,
+    }
+}
+
+/// Parse `a11y-checked`.
+#[must_use]
+pub fn parse_a11y_checked(value: &str) -> Option<A11yChecked> {
+    match value.trim() {
+        "true" => Some(A11yChecked::True),
+        "false" => Some(A11yChecked::False),
+        "mixed" => Some(A11yChecked::Mixed),
+        _ => None,
+    }
+}
+
+/// Parse `a11y-actions` (comma-separated `click,focus,set-value,increment,decrement`).
+#[must_use]
+pub fn parse_a11y_actions(value: &str) -> A11yActions {
+    let mut actions = A11yActions::default();
+    for item in value.split(',') {
+        match item.trim() {
+            "click" => actions.click = true,
+            "focus" => actions.focus = true,
+            "set-value" => actions.set_value = true,
+            "increment" => actions.increment = true,
+            "decrement" => actions.decrement = true,
+            _ => {}
+        }
+    }
+    actions
+}
+
+/// Apply an `a11y-*` attribute to `A11yProps`. Returns `true` if `key` was an `a11y-*` attr.
+pub fn apply_a11y_attr(a11y: &mut A11yProps, key: &str, value: &str) -> bool {
+    let opt_str = |v: &str| (!v.is_empty()).then(|| v.to_owned());
+    match key {
+        "a11y-id" => a11y.id = opt_str(value),
+        "a11y-role" => a11y.role = parse_a11y_role(value),
+        "a11y-name" => a11y.name = opt_str(value),
+        "a11y-description" => a11y.description = opt_str(value),
+        "a11y-live" => a11y.live = parse_a11y_live(value).unwrap_or_default(),
+        "a11y-disabled" => a11y.disabled = parse_bool(value).unwrap_or(false),
+        "a11y-read-only" => a11y.read_only = parse_bool(value).unwrap_or(false),
+        "a11y-expanded" => a11y.expanded = parse_bool(value),
+        "a11y-checked" => a11y.checked = parse_a11y_checked(value),
+        "a11y-selected" => a11y.selected = parse_bool(value),
+        "a11y-invalid" => a11y.invalid = parse_bool(value).unwrap_or(false),
+        "a11y-value-now" | "a11y-value" => a11y.value_now = parse_f64(value),
+        "a11y-value-min" | "a11y-min" => a11y.value_min = parse_f64(value),
+        "a11y-value-max" | "a11y-max" => a11y.value_max = parse_f64(value),
+        "a11y-value-step" => a11y.value_step = parse_f64(value),
+        "a11y-value-text" => a11y.value_text = opt_str(value),
+        "a11y-labelled-by" => a11y.labelled_by = opt_str(value),
+        "a11y-described-by" => a11y.described_by = opt_str(value),
+        "a11y-actions" => a11y.actions = parse_a11y_actions(value),
+        "a11y-row-index" => a11y.row_index = parse_usize(value),
+        "a11y-col-index" => a11y.col_index = parse_usize(value),
+        "a11y-row-count" => a11y.row_count = parse_usize(value),
+        "a11y-col-count" => a11y.col_count = parse_usize(value),
+        "a11y-level" => a11y.level = parse_usize(value).filter(|&l| l > 0),
+        "a11y-modal" => a11y.modal = parse_bool(value).unwrap_or(false),
+        "a11y-sort" => a11y.sort = parse_a11y_sort(value),
+        "a11y-hidden" => a11y.hidden = parse_bool(value).unwrap_or(false),
+        "a11y-role-description" => a11y.role_description = opt_str(value),
+        _ => return false,
+    }
+    true
+}

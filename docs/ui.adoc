@@ -1,4 +1,4 @@
-= Win32 controls
+= UI controls
 
 Import `pf.Win` to use `Win.Ui` for controls, `Win.Files` for files and
 `Win.System` for system services. The standalone `pf.Ui` import also
@@ -42,12 +42,39 @@ and return a `Ui.window` from each row. A managed window requires
 close. Remove the declaration to accept the request. Closing the last
 independent window ends the app once the turn settles.
 
-`Ui.dialog({ title, open, on_close_request }, content)` mounts an owned
-modal dialog while its open signal is true. Its owner is the enclosing
-window. Close and Escape request dismissal, and the app accepts by
-clearing the open signal. Save and Cancel can update state and dismiss
-in one turn. The dialog's controls can set their own default Enter action.
-Opening or closing the dialog leaves the owner's layout in place.
+`Ui.dialog({ title, open, on_close_request, subtitle, footer }, content)` mounts
+an owned modal dialog while its `open` signal is true. Its owner is the enclosing
+window. Close and Escape request dismissal, and the app accepts by clearing the
+`open` signal. Save and Cancel can update state and dismiss in one turn. The
+dialog's controls can set their own default Enter action. Opening or closing the
+dialog leaves the owner's layout in place.
+
+Supplying the optional `subtitle` signal or `footer: Footer(elem)` frames the
+dialog in Fluent `ContentDialog` structure, adding the title/subtitle header and
+a divided footer bar automatically without hand-rolling dividers:
+
+[source,roc]
+----
+Ui.dialog(
+	{
+		title: Engine.const("Export orders"),
+		subtitle: Engine.const("Choose columns and output format."),
+		open: cells.export_open.signal(),
+		on_close_request: close_export,
+		footer: Footer(
+			Ui.hstack(
+				{ spacing: 8, padding: 0, align: Center },
+				[
+					Ui.spacer(),
+					Ui.button(Engine.const("Cancel"), { on_press: close_export }),
+					Ui.button(Engine.const("Export"), { emphasis: Accent, enter_action: WindowDefault, on_press: run_export }),
+				],
+			),
+		),
+	},
+	export_form,
+)
+----
 
 [#window-chrome]
 == Window chrome
@@ -74,18 +101,61 @@ values. A handler sends writes to the state the view reads. See the
 https://github.com/lukewilliamboswell/roc-signals[Roc Signals manual]
 for state, stores, and worker tasks.
 
+[WARNING]
+====
+*Keep `Engine.store` at or below 64 cells.*
+`roc-signals` tracks dirty store cells in a 64-bit bitmask (`cell_id % 64`,
+tracked in https://github.com/lukewilliamboswell/roc-signals/issues/331[roc-signals#331]).
+If a store registers more than 64 `Engine.cell` entries, writes to one cell
+silently collide with the cell 64 indices away, triggering false-positive
+signal recomputations and severe UI-thread turn and allocation blowups.
+
+Group related UI or feature fields into record cells instead of declaring
+one cell per field:
+
+[source,roc]
+----
+# Prefer grouped record cells over dozens of flat scalar cells:
+clean_ui: Engine.cell({
+	search: "",
+	selected_row: NoSelection,
+	sort: Unsorted,
+	page: 0,
+}),
+filters: Engine.cell({
+	status: "all",
+	min_total: 0,
+	max_total: 1000,
+}),
+----
+====
+
+[NOTE]
+====
+*Conditional rendering and layout stability.*
+Use `Ui.empty()` as the zero-node placeholder for the false branch of
+`Engine.when(...)` rather than `Engine.text_s(Engine.const(""))`. When
+frequently toggling transient indicators such as a thin `progress_bar` or a
+bottom status strip inside a `vstack`, prefer keeping the control mounted at
+a fixed height (for example showing `Idle` progress or an empty status text)
+instead of mounting and unmounting it so downstream content does not jump or
+re-layout on every state transition.
+====
+
 [cols="1,2,3",options="header"]
 |===
 | Builder | Native role | Inputs
+| `Ui.empty` | Zero-node placeholder | Takes `()`; renders nothing—use as the false branch of `Engine.when`
 | `Ui.vstack` | Vertical layout | Children, `spacing`, `padding` (`Uniform`, `Axes`, `Edges`), cross-axis `align`, and main-axis `justify` (`Start`, `Center`, `End`, `SpaceBetween`)
 | `Ui.hstack` | Horizontal layout | Children, `spacing`, `padding`, `stack_below`, cross-axis `align`, and main-axis `justify`
-| `Ui.spacer` | Flexible space | Expands to absorb leftover main-axis space inside a stack without creating a native control
+| `Ui.spacer` | Flexible space | Expands to absorb leftover main-axis space inside a stack without painting a visual element
 | `Ui.flex` | Weighted flex wrapper | Positive integer weight and child element for proportional space distribution inside a stack
 | `Ui.divider` | Hairline separator | `orientation` (`Horizontal`, `Vertical`)
-| `Ui.scroll_view` | Independent scroll container | Child content and optional `axis` (`Vertical`, `Horizontal`, `Both`), `width`, `height`, and `padding`
+| `Ui.scroll_view` | Independent scroll container | Child content and optional `axis` (`Vertical`, `Horizontal`, `Both`), `width`, `height`, `min_height`, `max_height`, and `padding`
 | `Ui.wrap` | Flow-wrapping layout | Children and optional `spacing_x`, `spacing_y`, and `padding`
 | `Ui.grid` | Responsive column grid | Children and optional `columns` (`FixedColumns`, `AutoFill`), `column_gap`, `row_gap`, and `padding`
 | `Ui.split_pane` | Resizable split container | Primary and secondary panes with `orientation`, `initial_primary`, `min_primary`, `min_secondary`, and `height`
+| `Ui.controlled_split_pane` | Controlled, collapsible split container | Primary and secondary panes with `value` (`Ui.SplitValue`), `on_change`, optional `collapsed` (`Expanded`, `FirstCollapsed`, `SecondCollapsed`), `orientation`, `min_primary`, `min_secondary`, `enabled`, `label`, and `height`
 | `Ui.panel` | Padded grouping surface | Content and optional `surface` (`Inset`, `Elevated`, `AccentTint`, `Transparent`), `border` (`NoBorder`, `Subtle`, `Outline`), `radius`, `padding`, `width`, `min_width`, `max_width`, `height`, and `min_height`
 | `Ui.text`, `Ui.text_with` | Label | Text signal and optional `style` (`Body`, `BodyStrong`, `Caption`, `Heading`, `Subtitle`, `Title`, `Display`, `Monospace`), `tone`, `align`, `overflow`, `width`, `numerals` (`Proportional`, `Tabular`), and `font`
 | `Ui.icon` | Vector icon glyph | `glyph` (Segoe Fluent Icons / MDL2), optional `size`, `tone`, and `description`
@@ -94,37 +164,44 @@ for state, stores, and worker tasks.
 | `Ui.link` | Accessible hyperlink | Label signal, `on_press`, optional `enabled` and `tooltip`
 | `Ui.expander` | Collapsible settings card | `title`, optional `subtitle`, `expanded`, `on_toggle`, `enabled`, and collapsible body element
 | `Ui.button` | Push button | Title, `on_press`, optional `enabled`, `enter_action`, `icon` (`IconAsset` or `IconGlyph`), `emphasis` (`Standard`, `Accent`, `Subtle`, `Critical`), and `tooltip`
-| `Ui.menu_button` | Dropdown action button | Title, optional `enabled`, `emphasis`, `tooltip`, and a list of `MenuItem` actions/separators
-| `Ui.context_menu` | Context popup menu wrapper | List of `MenuItem` actions/separators and target child content
+| `Ui.menu_button` | Dropdown action button | Title, optional `enabled`, `emphasis`, `tooltip`, and a list of `MenuItem` (`MenuAction`, `MenuToggle`, `MenuSubmenu`, `MenuSeparator`, with optional item `icon`)
+| `Ui.context_menu` | Context popup menu wrapper | List of `MenuItem` (`MenuAction`, `MenuToggle`, `MenuSubmenu`, `MenuSeparator`) and target child content
+| `Ui.flyout` | Anchored popup flyout | `trigger`, `content`, `open`, `on_open_change`, optional `label` and `placement` (`OverlayPlacement`)
+| `Ui.tooltip` | Standalone Fluent tooltip | `text`, optional `visibility` (`Automatic` or `Controlled`), `placement`, `show_delay_ms`, `reshow_delay_ms`, and any child element
 | `Ui.toolbar` | Command toolbar | Group label, ordered commands (with optional `icon` and `tooltip`) and separators
-| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder`, `enabled`, `input_mode` (`PlainText`, `Password`), `feedback`, and `tooltip`
+| `Ui.text_field` | Single-line edit control | Value, `on_input`, optional `label`, `placeholder`, `enabled`, `read_only`, `input_mode` (`PlainText`, `Password`), `feedback`, `tooltip`, `width` (`SizeSpec`), `reference`, `on_blur`, `on_focus`, `on_focus_change`, and `on_submit`
 | `Ui.search_box` | Search input with clear action | Query signal, `label`, `on_input`, optional `placeholder`, `on_submit`, and `enabled`
 | `Ui.text_area` | Multiline edit control | Value and `label`, optional `rows`, `height`, `enabled`, `mode`, `feedback`, and `reference`
 | `Ui.checkbox` | Check box | Title, `checked`, `on_change`, optional `enabled`
 | `Ui.toggle_switch` | On/off switch (a check box to assistive technology) | Title, `checked`, `on_change`, optional `enabled`
-| `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, and its options as children
+| `Ui.combo_box` | Selection-only drop-down | `label`, `selected`, `on_select`, optional `enabled`, `width` (`SizeSpec`), `placeholder`, `feedback`, `tooltip`, `label_visibility`, and its options as children
 | `Ui.list_box` | Single-selection list | `label`, `selected`, `on_select`, optional `enabled`, `visible_rows` (default 6), `height`, and its options as children
-| `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`
-| `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`
+| `Ui.date_field` | Civil date entry | Date selection signal, accessible `label`, typed `on_change`, optional `enabled`, `min`, `max`, `today`, `placeholder`, and `reference`
+| `Ui.time_field` | Civil time entry | Time selection signal, accessible `label`, typed `on_change`, optional `enabled`, `minute_increment`, `use_24_hour`, `placeholder`, and `reference`
 | `Ui.progress_bar` | Progress indicator | Progress signal, accessible `label`, optional `height` (default 16 DIP) and `tone` (`SemanticTone`)
 | `Ui.radio_group` | Labeled radio buttons | `label`, `selected` key, `on_select`, optional `enabled`, and a fixed list of `Ui.radio` items
-| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled`, `visible_rows` (default 8), `height`, and its nodes as children
+| `Ui.tree_view` | Hierarchical selection | `label`, `selected`, `on_select`, `on_expand`, optional `enabled`, `visible_rows` (default 8), `height`, and its nodes (`Ui.tree_node`, with an optional `icon`) as children
 | `Ui.tabs` | Tab strip and active page | `label`, `selected` key, `on_select`, optional `style` (`Underline`, `Segmented`) and `label_visibility`, a fixed list of `Ui.tab` / `Ui.tab_with` items, and the page element
 | `Ui.file_drop_target` | Explorer drop area | `label`, `on_files`, optional `style` (`DropZone`, `Borderless`), `label_visibility`, `radius`, and content
 | `Ui.file_button` | System file picker | Title, `on_files`, and optional `selection`, `filters`, `enabled`, `icon`, `emphasis`, and `tooltip`
 | `Ui.folder_button` | System folder picker | Title, `on_folder`, and optional `enabled`, `icon`, `emphasis`, and `tooltip`
-| `Ui.list_view` | Single-selection report | `label`, `columns` (`Auto`, `Fixed`, `Fill`, `Weighted`, `align`, `numerals`), rows, `selected`, handlers, optional `sort`, `density`, `height`, and `label_visibility`
-| `Ui.data_grid` | Editable report grid | `label`, `columns`, table rows, optional `sort`, `density`, `height`, `on_paste`, and `label_visibility`
+| `Ui.list_view` | Single-selection report | `label`, `columns` (`Auto`, `Fixed`, `Fill`, `Weighted`, `align`, `numerals`), rows and optional `Ui.list_group` section headers, `selected`, handlers, optional `sort`, `density`, `height`, and `label_visibility`
+| `Ui.data_grid` | Editable report grid | `label`, `columns` (`align`, `numerals`), table rows, optional `sort`, `on_column_press`, `density`, `height`, `on_paste`, and `label_visibility`
 | `Ui.asset_image` | Packaged image | Asset path, `description`, `width`, `height` and optional `fit`
 | `Ui.image` | Raster image | Raster source signal, `description`, `width`, `height` and optional `fit`
+| `Ui.canvas` | Retained vector canvas | World rectangle, `fit`, `y_axis`, optional `on_size`, `interaction` (pan/zoom, `on_mark`, pointer/hover events) / `cache`, and `Ui.CanvasLayer` mark layers (`Rects`, `Lines`, `Shapes`, `Symbols`, `Labels`)
 | `Ui.shader_view` | Shader-drawn surface | Packaged pixel shader, `description`, size, optional textures and parameter signals
 | `Ui.slider` | Horizontal trackbar | Integer value signal, accessible `label`, `on_change`, optional range, step and focus reference
+| `Ui.range_slider` | Dual-handle range trackbar | `Ui.RangeValue` (`{ low, high }`) signal, `on_change`, optional `label`, `range`, `step`, histogram `bins` preview signal, `enabled`, and `reference`
 |===
 
 Stack spacing, padding and image dimensions use device-independent pixels.
 Set `stack_below` on a horizontal stack to lay its children out vertically
 when the available width in device-independent pixels drops below that
 value. The default of 0 keeps a horizontal layout at every width.
+`Ui.combo_box` and `Ui.text_field` accept an optional `width` (`Ui.SizeSpec`:
+`Natural`, `Fixed(dip)`, or `Fill`) directly, so fixed-width toolbar inputs
+and dropdowns do not need a wrapper `Ui.panel`.
 An image path is relative to the app's `assets/` directory. Give each
 interactive control a meaningful caption or label. The test runner uses
 those names to locate controls.
@@ -185,14 +262,15 @@ becomes the displayed selection when the handler updates that signal.
 `Ui.CivilDate.from_parts({ year, month, day })` validates a Gregorian date
 from 1753-01-01 through 9999-12-31, inclusive. It returns
 `YearOutOfRange` or `InvalidCalendarDate` on error. The date picker uses
-the Windows short-date format and renders the `NoDate` selection with
-its checkbox clear. The typed change handler receives `Date(date)` or
-`NoDate`.
+the Windows short-date format and renders the `NoDate` selection as an
+empty field showing its placeholder. The typed change handler receives
+`Date(date)` or `NoDate`.
 
 `Ui.CivilTime.from_parts({ hour, minute })` accepts clock hours 0–23 and
 minutes 0–59 and returns `InvalidClockTime` on error. The time picker
-uses the Windows short-time format and renders `NoTime` with its
-checkbox clear. The change handler receives `Time(time)` or `NoTime`.
+uses the Windows short-time format and renders `NoTime` as an empty
+field showing its placeholder. The change handler receives `Time(time)`
+or `NoTime`.
 The field displays an example in the Windows short-date or short-time format.
 Date input uses four-digit Gregorian years and also accepts ISO `YYYY-MM-DD`.
 Time input has minute precision and also accepts 24-hour `HH:MM`.
@@ -209,14 +287,51 @@ and restores focus to *Choose date*.
 Both civil types expose `parts()` and `to_iso()`. A date and clock
 reading describe calendar fields. To resolve them to an instant,
 supply an application policy for timezones, offsets and ambiguous times.
+On `Ui.date_field`, pass optional `min` and `max` (`Signal(ctx, Ui.DateLimit)`:
+`NoLimit` or `Limit(date)`) to bound selectable dates, `today`
+(`Signal(ctx, Ui.DateSelection)`) to highlight the current day in the calendar,
+`placeholder` (default `"YYYY-MM-DD"`), and `reference` for focus commands.
+On `Ui.time_field`, pass optional `minute_increment` (default `1`; `0` steps by
+60 minutes), `use_24_hour` (default `Bool.True`; `Bool.False` formats and picks
+on the 12-hour AM/PM dial), `placeholder` (default `"HH:MM"`), and `reference`.
+
+[#overlays-and-split]
+=== Flyouts, tooltips, menus, and controlled split panes
+
+`Ui.flyout({ trigger, content, open, on_open_change, label, placement })`
+anchors a light-dismissing Fluent 2 popup surface to `trigger`. Clicking outside
+or pressing Escape calls `on_open_change` with `Bool.False`. `placement`
+(`Ui.OverlayPlacement`) accepts `Top` (default), `BottomStart`, `Bottom`,
+`RightStart`, `Auto`, `Cursor`, or `Center`.
+
+`Ui.tooltip({ text, visibility, placement, show_delay_ms, reshow_delay_ms }, owner)`
+attaches a standalone Fluent 2 tooltip to any `Elem(ctx)`—such as a KPI badge,
+icon, truncated cell, or chart legend. `visibility` defaults to `Automatic`
+(hover/focus with configurable delays) or can be `Controlled(Signal(ctx, Bool))`.
+
+`Ui.menu_button` and `Ui.context_menu` accept `Ui.MenuItem(ctx)` values:
+`MenuAction` (a command with optional `shortcut` and `icon : Ui.CommandIcon`),
+`MenuToggle` (a checkable item with `checked` and `on_toggle`), `MenuSubmenu`
+(a cascading submenu with nested `items` and optional `icon`), and
+`MenuSeparator`.
+
+`Ui.controlled_split_pane(props, primary, secondary)` exposes controlled split
+state (`value : Signal(ctx, Ui.SplitValue)`, initialized via
+`Ui.split_value(Ratio(0.3))` or `Ui.split_value(Primary(260))`, and
+`on_change : HandlerOf(ctx, Ui.SplitValue)`) and collapsible panes via
+`collapsed : Signal(ctx, Ui.SplitCollapse)` (`Expanded`, `FirstCollapsed`, or
+`SecondCollapsed`), alongside `enabled`, `label`, `orientation`, `min_primary`,
+`min_secondary`, and `height`. Keep using `Ui.split_pane` when uncontrolled
+host-managed splitting is all you need.
 
 [#tree-view]
 === Tree views
 
 `Ui.tree_view(props, nodes)` takes its nodes as flat children. Each
-`Ui.tree_node(label, { key, parent, expanded })` names its parent, `Root`
-or `ChildOf(key)`, and whether it is expanded (default `False`). Parents
-can appear anywhere among the nodes. The order of the children orders
+`Ui.tree_node(label, { key, parent, expanded, icon })` names its parent,
+`Root` or `ChildOf(key)`, whether it is expanded (default `False`), and an
+optional `icon` (default `NoIcon`). Parents can appear anywhere among the
+nodes. The order of the children orders
 siblings. Use unique nonempty keys and existing parents. Build the nodes in
 one of three ways:
 
@@ -225,10 +340,11 @@ one of three ways:
   `Ui.TreeLiteral`, with the branches in the `expanded` signal of keys
   open. Expansion is controlled, so update that set from `on_expand`.
 * `Ui.tree_nodes(nodes, expanded)` for nodes that follow a `Signal` of a
-  `List(Ui.TreeNode)` and a `Signal` of the expanded set of keys.
+  `List(Ui.TreeNode)`, each a `{ key, label, parent, icon }` record, and
+  a `Signal` of the expanded set of keys.
 * `Ui.rows_by(table, sort, template)` with `Ui.tree_node` rows, for nodes
-  kept in an `Engine.table`. A label or expansion change then updates
-  that one node.
+  kept in an `Engine.table`. A label, icon or expansion change then
+  updates that one node.
 
 [source,roc]
 ----
@@ -236,6 +352,22 @@ Ui.tree_view(
     { label: "Folders", selected, on_select, on_expand },
     Ui.tree_literal([Branch("docs", "Documents", [Leaf("cv", "CV.docx")]), Leaf("notes", "Notes.txt")], expanded),
 )
+----
+
+A node's icon is a `Ui.CommandIcon`, as on buttons and tabs:
+`IconGlyph(Folder)` draws a Segoe Fluent Icons glyph (Segoe MDL2 Assets on
+Windows 10) and `IconAsset("folder.ico")` an `.ico` asset, both at 16 DIP
+between the chevron and the label. Glyphs take the label's color, so they
+follow light, dark, High Contrast, hover, selection and the disabled
+state, and they scale with the window's DPI. Once any node has an icon,
+every node keeps an icon's width before its label, so sibling labels
+stay aligned. Icons are decorative: a node's accessible name is its label.
+Prefer a glyph to a symbol in the label text, which Windows draws from
+whichever fallback font has it.
+
+[source,roc]
+----
+Ui.tree_node(name, { key, parent: Engine.const(Root), icon: Engine.const(IconGlyph(Folder)) })
 ----
 
 A tree supports up to 16,384 nodes, 64 levels, keys of up to 1024 UTF-8
@@ -246,14 +378,14 @@ and rebuilds the tree's model in time linear in its nodes.
 
 `on_expand` receives a key and either `Expanded` or `Collapsed`. Write membership and any selection
 change in the same handler. If the app keeps a selected descendant when its
-branch collapses, the native caret moves to the collapsed ancestor and the
+branch collapses, keyboard focus moves to the collapsed ancestor and the
 descendant has no visible selection until it is revealed again.
 
 [#tabs]
 === Tabs
 
 `Ui.tabs(props, tabs, page)` displays a Fluent tab strip above the active
-page (using native styling in contrast themes). Set `style` to `Underline`
+page (using the Windows High Contrast system colors in contrast themes). Set `style` to `Underline`
 (default, with an accent active indicator bar) or `Segmented` (pill tray).
 Set `label_visibility: AccessibleOnly` on `tabs`, `list_view`, `data_grid`,
 `tree_view`, or `file_drop_target` to keep the accessible name for screen
@@ -295,6 +427,9 @@ name changes. Windows may still allow another program to edit that file
 in place.
 On Windows, `Engine.object_url` returns `Err(Unavailable)` for these
 capabilities. Use a file read or image decode to display the contents.
+A file read or hash returns `Unreadable`, `TooLarge`, or `Unavailable`
+when Windows cannot supply the bytes, and `Refused` when the request was
+not admitted or the host could not run it.
 
 Save As asks the user to confirm an overwrite before it writes to an
 existing file. It holds the chosen directory and the confirmed file.
@@ -328,6 +463,15 @@ display and:
   persist and reopen folder capabilities across sessions, and
   `Files.open_folder_at` / `Files.open_file_at` to open local drive or UNC
   paths directly.
+
+Each folder service reports why it failed. Listings return
+`FolderListError`: `Unavailable` when Windows cannot read the folder,
+`TimedOut` after 10 seconds, and `Refused` when the request was not
+admitted or the host could not run it. Relative opens, bookmark
+reopening, and path opens report `TimedOut` and `Refused` the same way
+beside their specific errors (`NotFound`, `InvalidName`,
+`NotADirectory`, `AccessDenied`, and so on). Folder writes have no
+deadline and report `Refused` when the host could not run them.
 
 [#toolbar]
 == Command toolbars
@@ -363,17 +507,34 @@ Use `Fixed(width)` for a positive width in device-independent pixels, or
 across flex columns with no trailing header gap. Set `density` to `Compact`
 (24 DIP), `Standard` (34 DIP, default), or `Comfortable` (42 DIP).
 The list scrolls independently. Set `visible_rows` to budget space for
-1–64 rows. The default is eight.
+1–64 rows (the default is eight), or set `height` (`Ui.ControlHeight`) to
+`AutoRows` (default, derived from `visible_rows`), `Fixed(dip)` for an exact
+height in device-independent pixels, or `Fill` to expand into remaining
+vertical space in a stack or split pane. `Ui.tree_view`, `Ui.list_box`, and
+`Ui.data_grid` accept the same `ControlHeight` prop.
 
 Build rows with `Ui.list_row({ key }, cells)` and
-`Ui.list_cell(value, { column, tone, presentation })`. Give each row a
+`Ui.list_cell(value, { column, tone, presentation })`, and insert non-selectable
+section headers anywhere in the row stream with
+`Ui.list_group(label, { key })`. Give each row a
 stable, unique, nonempty key and one cell per column. The column key
 determines where the cell appears. Optional `tone` (`Primary`, `Secondary`,
-`Accent`, `Positive`, `Warning`, `Critical`) and `presentation` (`Plain` or
-`Pill` badge) signals style individual cells in both `list_view` and
-`data_grid` while preserving WCAG AA text contrast in light and dark modes.
+`Accent`, `Positive`, `Warning`, `Critical`) and `presentation` (`Plain`,
+`Pill` badge, or sequential heatmap shades `Heat1` through `Heat6`) signals
+style individual cells in both `list_view` and `data_grid` while preserving
+WCAG AA text contrast in light and dark modes.
 For dynamic rows, pass the element produced by `Engine.each` or
 `Engine.table_view` in the list's child array.
+
+[TIP]
+====
+*Paginate or window large tables (>200 rows).*
+Although `host-scene` virtualizes painting to the visible viewport,
+`Engine.each` still materializes every mounted row's Roc signals on the UI
+thread. For datasets larger than roughly 200 rows, either slice pages (in
+Roc or in a worker task) or back the table with a windowed
+`Engine.table_view` so only the active page's signals exist at once.
+====
 
 Supply a `selected` signal of type `Ui.Selection` and write its new value
 from `on_select`. The selection is `NoSelection` or `Selected(key)`.
@@ -384,15 +545,14 @@ on a row, even if it is already selected. Use
 row order in Roc.
 
 Show the order with `sort`, a signal of `Unsorted`, `Ascending(column)` or
-`Descending(column)`. The header item of that column shows the native sort
-arrow, which the host also draws in dark mode. The arrow does not reorder
+`Descending(column)`. The header item of that column shows a Fluent sort
+chevron in both light and dark modes. The chevron does not reorder
 rows: sort them in Roc, for example with the `sort` of `Ui.rows_by` or a
-table view's plan. A change of `sort` writes only the header. UI
-Automation exposes a header item's name and its Invoke pattern, which
-presses the column, but not the arrow: the Win32 header proxy leaves its
-`ItemStatus` empty and ignores annotations of it. When the order matters
-to a screen reader user, also say it in nearby text, such as a status bar.
-Specs check the arrow with `expect-sort`.
+table view's plan. A change of `sort` updates only the header. UI
+Automation exposes a header item's name, its Invoke pattern (which
+presses the column), and its spoken sort state (`Sorted ascending` or
+`Sorted descending` in `HelpText`). Specs check the sort state with
+`expect-sort`.
 
 [source,roc]
 ----
@@ -443,8 +603,9 @@ before the reset is applied.
 == Editable data grids
 
 Use `Ui.data_grid({ label, columns }, rows)` with `Engine.table_view` or
-`Ui.rows_by` over a typed table. Column widths, the visible-row budget and
-the `sort` arrow follow report lists.
+`Ui.rows_by` over a typed table. Column widths, alignment, `Tabular` numerals,
+the visible-row budget, `sort` arrows, and `on_column_press: Handle(handler)`
+header sorting follow report lists.
 A grid can mount up to 1024 rows and 64 columns. Use the table view's window
 to page larger datasets.
 
@@ -475,7 +636,7 @@ and at most 64 rows by 32 columns. A single active cell is the top-left
 corner for the pasted rectangle. A selected range must match the paste size.
 A paste that exceeds the mounted rows, includes read-only cells or has
 unequal line lengths returns a paste error before any cells change.
-Ctrl+V in the open cell editor uses the native EDIT clipboard behavior.
+Ctrl+V in the open cell editor pastes directly into the scene's text editor.
 
 [#native-styling]
 == Native styling
@@ -511,6 +672,8 @@ Win.Ui.window(
   packaged static TrueType face across interactive controls and default text
   labels (with automatic fallback to Segoe UI if unavailable, and `Monospace`
   preserving Consolas).
+* `backdrop` is `Solid`, `Mica`, `MicaAlt`, `Acrylic` or
+  `ShaderBackdrop({ shader, parameters })`. See <<window-backdrops>>.
 
 The host derives tints, outlines and secondary and accent text from these
 colors. Text keeps at least 4.5:1 contrast and interactive outlines 3:1,
@@ -526,13 +689,13 @@ specs find it with `toggle-switch`.
 
 Push buttons (`Ui.button`, `Ui.file_button`, `Ui.folder_button`, and
 `Ui.copy_button`) share unified Fluent 4 DIP rounded styling in both light
-and dark modes (keeping native drawing in contrast themes). Set `emphasis`
-to `Standard` (default elevated surface), `Accent` (primary action filled
-with the window accent), or `Subtle` (quiet borderless action with rounded
-hover pill). Literal `&` characters in button, checkbox, radio, and drop-target
-captions are escaped automatically so they display as `&` rather than being
-swallowed as Win32 mnemonics. `Ui.toolbar` draws matching 4 DIP rounded
-hover/pressed pills for both icon and text-only commands.
+and dark modes (following the Windows High Contrast system colors in
+contrast themes). Set `emphasis` to `Standard` (default elevated
+surface), `Accent` (primary action filled with the window accent), or
+`Subtle` (quiet borderless action with rounded hover pill). Literal `&`
+characters in button, checkbox, radio, and drop-target captions display
+verbatim as `&`. `Ui.toolbar` draws matching 4 DIP rounded hover/pressed
+pills for both icon and text-only commands.
 
 Lists, list boxes, trees, grids and dropdowns select rows in the accent
 when the app sets an accent or palette. Report tables (`Ui.list_view` and
@@ -540,18 +703,13 @@ when the app sets an accent or palette. Report tables (`Ui.list_view` and
 accent-bar row selection, semantic cell tones, and pill badges in both light
 and dark modes. Other windows keep the system selection.
 
-Sliders and progress bars draw a Fluent track, an accent fill and a round
-slider thumb unless the window uses the light system palette. Progress
-marquees sweep an accent segment. Column headers, disabled buttons and
-disabled date and time fields use palette colors when dark or custom.
-
-Contrast themes keep native drawing for all of these. Custom drawing
-follows the window DPI, right to left layout, disabled state and focus
-cues.
-
-In dark windows, stock controls use the Windows dark control themes.
-Date picker calendars and toolbar icons keep their light drawing, and
-other controls may differ from the native dark style.
+All controls—including sliders, progress bars and rings, column headers,
+buttons, toolbars, date and time pickers, calendars, and overlays—render
+as Fluent 2 primitives through the window's scene engine (`SceneHost`
+and `OverlayBridge`). They follow Light, Dark, custom accents and
+palettes, the Windows High Contrast system color palette, window DPI,
+right-to-left layout, disabled state, reduced motion, and focus cues
+uniformly.
 
 `Ui.text_with` defaults to `Body` style, `PrimaryText` tone, `Start`
 alignment and `Natural` width. Other styles are `Caption`, `Heading`,
@@ -566,7 +724,9 @@ remaining horizontal space inside an `hstack`.
 `Ui.panel(props, content)` defaults to `Inset` surface, `NoBorder`,
 `radius: 0`, 12 DIP of padding and `Natural` width. Use `Elevated` for a
 lifted card surface with subtle elevation shadow, `AccentTint` for a tinted
-surface, `Transparent` to pass the parent surface through, `Subtle` for a
+surface, `Transparent` to pass the parent surface through,
+`ShaderSurface({ shader, parameters })` for a hero card with its own shader
+backdrop (see <<card-backdrops>>), `Subtle` for a
 decorative hairline border, `Outline` for a 3:1 contrast border, `radius`
 (in DIP, e.g. `6` or `8`) for antialiased rounded corners, and `Fill` for
 the width available after fixed-width siblings and gaps. A panel uses a
@@ -582,6 +742,78 @@ caption in an app-owned style record, and tint only their entry panel.
 See Appearance for live theme switching. It derives one appearance signal
 from a mode, a theme preset and toggle switches, and its `Themes` module
 collects the example palettes for reuse.
+
+[#window-backdrops]
+=== Window backdrops
+
+The `backdrop` field of `AppearanceProps` sets what shows behind a
+window's content. `Solid`, the default, paints the palette's window color.
+
+[source,roc]
+----
+appearance: Engine.const({ backdrop: Mica })
+----
+
+* `Mica`, `MicaAlt` and `Acrylic` ask Windows 11 (22H2 or later) for its
+  system material. The compositor draws it, so the app spends no GPU time
+  on it. Without a custom palette, the window color is the material's
+  Fluent tone for the scheme: `#F3F3F3` or `#202020` for Mica, `#DADADA`
+  or `#0A0A0A` for Mica Alt, and `#FCFCFC` or `#2C2C2C` for Acrylic.
+* `ShaderBackdrop({ shader, parameters })` draws a packaged `ps_5_0`
+  pixel shader, as `Ui.shader_view` does, behind the whole client area.
+  The host bakes it once into a cached bitmap. It bakes again only when
+  the window size, DPI, scheme or parameters change, so an idle window
+  uses no GPU time. The shader receives `TEXCOORD0` from 0 to 1 across
+  the window and its scalars at `b0`. The host fills `width` and `height`
+  (client pixels), `aspect` (width over height), `scale` (DPI over 96) and
+  `dark` (1 in a dark scheme) when the shader declares them and
+  `parameters` leaves them out. Return opaque color: the host composites
+  any transparency over the window color. Apps that use one list
+  `Win.Features.direct3d` in `native`.
+
+The backdrop shows through the window ground and everything on it: text,
+images, `Transparent` panels, the space around rounded corners and
+shadows, and the status bar. `Inset`, `Elevated` and `AccentTint` panels,
+fields, lists and the controls on those panels stay opaque, so cards stay
+crisp with their border and shadow. Changing only the backdrop's
+parameters bakes again without restyling any control.
+
+Windows 10, contrast themes and dialogs use the solid window color. A
+shader that does not load or a missing Direct3D device also leaves the
+solid window color. Spec screenshots show a baked shader backdrop as on
+screen. They show a system material as the solid window color, since only
+the compositor can draw it.
+
+Controls are painted onto the window's single premultiplied-alpha
+DirectComposition surface (`SceneHost`) directly over the backdrop,
+with zero per-control child HWNDs. Text and rounded corners blend
+smoothly over both system materials (`Mica`, `MicaAlt`, `Acrylic`) and
+baked shader backdrops without color-keyed layered child windows. Where
+DirectComposition is unavailable, the host falls back to GDI rendering
+over the window color or baked shader bitmap.
+
+The Appearance example's Backdrop box switches between the materials and
+an accent glow shader (`examples/appearance/shaders/glow.hlsl`) that bakes
+again when the accent hue changes.
+
+[#card-backdrops]
+==== Hero cards
+
+A panel with `surface: ShaderSurface({ shader, parameters })` is an
+elevated card that shows its own packaged shader, on any window backdrop.
+The host bakes it for the card's size, as it does a window's shader
+backdrop: again only when the card's size, the DPI, the scheme or the
+parameters change. The shader gets the same `TEXCOORD0` and built-in
+constants, measured on the card. Texts and images on the card draw over its
+bitmap, and the controls on it show it around their own fills. The card
+keeps its border, rounded corners and shadow. The parameters are part of
+the panel's props, so they are fixed for the card's life. Use the window's
+backdrop for parameters that follow app state.
+
+System materials are whole-window effects in Windows, so a card cannot
+show Mica or Acrylic of its own. Contrast themes show a plain elevated
+card, as does a shader that fails to bake. The Appearance example's
+Shader surface sample is such a card.
 
 [#packaged-fonts]
 === Packaged fonts
@@ -611,19 +843,15 @@ heading = Win.Ui.text_with("Reading list", page_title)
 ----
 
 `Ui.PackagedFontProps` defaults to `Regular` and also accepts `Bold`,
-`Italic`, or `BoldItalic`. Use a separate asset for each face. The GDI
-family name can differ from the filename and has a maximum of 31 UTF-16
-code units. The host selects the weight the file declares. `Bold` needs
-the bold style bit or at least SemiBold (600); `Regular` accepts any file
-without the bold bit, such as a Medium or SemiBold family. The text style supplies the size and fallback role. Windows
-registers the font privately for the app process. The host verifies the
-selected face against the file and uses the system role when the face
-cannot be loaded or selected, or when the text needs complex shaping or
-glyphs the packaged face lacks. Use a Windows system role for text
-that regularly mixes scripts. The native label retains its full text as
-its accessible name. To apply a packaged font across interactive controls as
-well, set `font` on `Ui.AppearanceProps` (with safe Segoe UI fallback if the
-asset cannot be loaded).
+`Italic`, or `BoldItalic`. Use a separate asset for each face. The font
+family name can differ from the filename, and the host loads the packaged
+`.ttf`/`.otf` asset directly into the scene's text shaper alongside the
+system UI fallback fonts. The text style supplies the size and fallback
+role. When a face cannot be loaded or lacks glyphs for a script, the
+scene falls back to the system UI font stack. Text elements retain their
+full text as their accessible name. To apply a packaged font across
+interactive controls as well, set `font` on `Ui.AppearanceProps` (with
+safe Segoe UI fallback if the asset cannot be loaded).
 
 The ordinary build, ZIP, and MSI asset flow carries the font. Check that
 its license permits redistribution and keep the license text alongside
@@ -642,7 +870,11 @@ picture in the requested size while keeping its aspect ratio. The default
 surface, and JPEG orientation is applied before fitting.
 
 To preview a picked or dropped `Engine.File`, issue `Ui.decode_image(file)`
-with `Engine.watch_latest`. Keep the resulting `Ui.Raster` in app state.
+with `Engine.watch_latest`. A failed decode reports `Unreadable`,
+`UnsupportedFormat`, `TooLarge`, or `DecodeFailed` for the file;
+`Unavailable` when no decoder is available; `TimedOut` after 15 seconds;
+and `Refused` when the request was not admitted or could not run.
+Keep the resulting `Ui.Raster` in app state.
 Show it as `RasterImage(raster)` with `Ui.image`, or pass `NoImage` to clear
 the surface. Use `Ui.raster({ width, height, rgba })` when the app already
 has the pixels, such as a heatmap or rendered report page. Supply
@@ -657,6 +889,66 @@ host-held raster by capability. App-produced RGBA crosses through a typed
 binary attachment and is converted to premultiplied BGRA for presentation.
 The Files example uses one decoded image in an ordinary view and in a
 shader and supplies a second raster generated in Roc.
+
+[#vector-graphics]
+== Vector graphics canvases
+
+Use `Ui.canvas(props, layers)` for charts, maps and diagrams. Each layer
+is drawn on the host's retained scene. A view change then sends only the
+columns that changed, without a Roc turn per frame. `world` is the
+rectangle of world coordinates the canvas shows at rest. `fit` maps it
+into the box (`Contain` by default), and `y_axis: YUp` makes y increase
+upwards, as on a chart.
+
+Each layer is a `Ui.CanvasLayer` record with a `key` and a `kind`:
+
+* `Rects` takes `x`, `y`, `w` and `h` columns, and `Lines` takes `x`/`y`
+  columns split into polylines by `runs`.
+* `Shapes` takes RGEO geometry built with `Ui.geometry`,
+  `Ui.geometry_from_svg` or `Ui.geometry_from_bytes`.
+* `Symbols` stamps one geometry at each `x`/`y`, sized in screen DIPs or
+  world units.
+* `Labels` places text at each `x`/`y` with an anchor and an offset.
+  Labels never scale with zoom. When two labels overlap, the one with the
+  higher priority is drawn.
+
+A column is a `Same` constant or a per-mark list, and large lists travel
+as binary buffers. `fill` and `stroke` take colours, and `fill_gradient`
+takes a `Linear` or `Radial` gradient instead of a fill colour.
+`Ui.data_viz(Light)` and `Ui.data_viz(Dark)` give eight categorical
+colours and sequential and diverging ramps, each at least 3:1 against the
+window and card surfaces.
+
+A canvas is `ReadOnly` by default. Supply `on_size: Handle(handler)` on
+`Ui.CanvasProps` to observe the canvas's content box size (`Ui.CanvasSize`:
+`{ width : U32, height : U32 }` in DIPs) on both read-only and interactive
+canvases. Use
+`interaction: Interactive({ pan, zoom, wheel, on_viewport, on_mark, on_pointer_move, on_pointer_down, on_pointer_up, on_hover_change, ... })`
+to let the user explore it or track canvas-level pointer coordinates
+(`Ui.PointerEvent`) and hover state. The host moves a live preview of the viewport
+on every frame of a drag, wheel, `Ctrl`+wheel, touch pinch or
+precision-touchpad gesture, and then reports it to `on_viewport` as
+`Begin`, `Update`, `End` or `Cancel`. Commit the reported viewport to the
+`viewport` signal to keep it. `inertia` lets a released pan coast, except
+when Windows animations are turned off. `motion: Animate(...)` animates
+viewport jumps set by the app. With focus on the canvas, `+`, `-` and `0`
+zoom and reset, and `Ctrl`+arrows pan.
+
+Marks report `Enter`, `Leave`, `Press`, `Click`, `Context` and `Focus`
+events, with the layer key and the mark id, to `on_mark`. Arrows move
+keyboard focus between marks, `Ctrl`+Up/Down change layer, and Enter or
+Space clicks the focused mark. A layer's `a11y` labels expose each mark
+to UI Automation as a graphics symbol with its own bounds. Large layers
+expose a window of marks around focus (500 by default, set with
+`a11y_threshold`), and the layer's description reports the total count.
+Pair a dense canvas with `Ui.canvas_data_table` so every value can also
+be read as a row.
+
+World layers are cached as pixels while the content is unchanged. A pan
+shifts the cached image and draws only the exposed strips. A zoom scales
+the image until the gesture ends, then redraws it sharp. Use
+`cache: NoCache` for content that changes on every frame. The Graphics
+example draws a time series, a node graph and a region map this way.
 
 [#shader-views]
 == Shader views
@@ -715,3 +1007,25 @@ Set `range` and positive `step` to change them. The handler receives a
 requested position. Update the signal to commit the value. Use
 `reference` with a `Focus` command to move focus to the slider when
 a user drags its companion graphic.
+
+`Ui.range_slider(value, props)` selects an inclusive integer interval using
+a `Ui.RangeValue` (`{ low : I32, high : I32 }`) signal, with optional
+`label`, `range` (default `{ min: 0, max: 100 }`), `step` (default `1`),
+`enabled`, `reference`, and an optional reactive `bins : Signal(ctx, List(U32))`
+histogram preview rendered directly above the track:
+
+[source,roc]
+----
+Ui.range_slider(
+	cells.filters.signal().map(|f| Ui.RangeValue.{ low: f.min_weight, high: f.max_weight }),
+	{
+		label: Engine.const("Weight band (kg)"),
+		range: { min: 0, max: 500 },
+		step: 10,
+		bins: cells.weight_histogram.signal(),
+		on_change: Engine.handle(|next| [
+			cells.filters.update(|f| { ..f, min_weight: next.low, max_weight: next.high }),
+		]),
+	},
+)
+----

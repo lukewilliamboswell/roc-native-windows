@@ -121,6 +121,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Ensure unzip is available for setup-roc
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            cat <<'EOF' > "$RUNNER_TEMP/bin/unzip"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          archive=""
+          for arg in "$@"; do
+            case "$arg" in
+              -*) ;;
+              *) archive="$arg"; break ;;
+            esac
+          done
+          exec /c/Windows/System32/tar.exe -xf "$archive"
+          EOF
+            chmod +x "$RUNNER_TEMP/bin/unzip"
+            cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
       - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
         with:
           version: nightly
@@ -207,6 +227,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Ensure unzip is available for setup-roc
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/bin"
+            cat <<'EOF' > "$RUNNER_TEMP/bin/unzip"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          archive=""
+          for arg in "$@"; do
+            case "$arg" in
+              -*) ;;
+              *) archive="$arg"; break ;;
+            esac
+          done
+          exec /c/Windows/System32/tar.exe -xf "$archive"
+          EOF
+            chmod +x "$RUNNER_TEMP/bin/unzip"
+            cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          fi
       - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
         with:
           version: nightly

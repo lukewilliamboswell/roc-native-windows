@@ -58,7 +58,19 @@ function Invoke-ExampleProbe($name, $directory, $tool, $label, $builtDirectory) 
         }
         $exe = @(Get-ChildItem -LiteralPath $builtDirectory -File -Filter "*.exe")
         if ($exe.Count -ne 1) { throw "Expected exactly one built executable for $label in $builtDirectory." }
-        $app = Start-Process -FilePath $exe[0].FullName -WorkingDirectory $directory -PassThru
+        # The app inherits this shell's environment. Clear the observatory
+        # variables for its launch only, so a probe never records into the
+        # default observatory under %LOCALAPPDATA%.
+        $observe = $env:ROC_HOST_OBSERVE
+        $observeDetail = $env:ROC_HOST_OBSERVE_DETAIL
+        try {
+            $env:ROC_HOST_OBSERVE = $null
+            $env:ROC_HOST_OBSERVE_DETAIL = $null
+            $app = Start-Process -FilePath $exe[0].FullName -WorkingDirectory $directory -PassThru
+        } finally {
+            $env:ROC_HOST_OBSERVE = $observe
+            $env:ROC_HOST_OBSERVE_DETAIL = $observeDetail
+        }
         $probe = $null
         try {
             $probe = Start-Process -FilePath "powershell.exe" -ArgumentList @(

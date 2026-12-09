@@ -1,0 +1,6 @@
+# Built into dev builds (roc windows.roc -- dev, or --config dev).
+#
+host = example.com
+# The loopback test server tools/local_server.py runs, granted exactly
+# and spoken to without TLS. Package refuses this variant.
+local = 127.0.0.1:47700

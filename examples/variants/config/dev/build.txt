@@ -1,0 +1,6 @@
+# Values built into development builds: a local test service and the
+# debug panel. Package refuses this variant.
+kind = development
+label = Development build
+service = http://127.0.0.1:48080/dev-api
+debug_panel = on

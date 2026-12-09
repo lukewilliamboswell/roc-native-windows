@@ -1310,8 +1310,93 @@ const _: () = assert!(core::mem::size_of::<AnonStructF29a1b847614096c>() == 28, 
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::align_of::<AnonStructF29a1b847614096c>() == 4, "AnonStructF29a1b847614096c alignment mismatch");
 
+/// Arguments for CmdHost.close_input!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdHostCloseInputArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for CmdHost.kill!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdHostKillArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for CmdHost.output!
+/// Roc signature: List(U8) => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdHostOutputArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
+/// Arguments for CmdHost.read!
+/// Roc signature: U64, U64, U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdHostReadArgs {
+    pub arg0: u64,
+    pub arg1: u64,
+    pub arg2: u64,
+}
+
+/// Arguments for CmdHost.spawn!
+/// Roc signature: U64, List(U8) => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdHostSpawnArgs {
+    pub arg0: u64,
+    pub arg1: RocListWith<u8, false>,
+}
+
+/// Arguments for CmdHost.wait!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdHostWaitArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for CmdHost.write!
+/// Roc signature: U64, List(U8) => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CmdHostWriteArgs {
+    pub arg0: u64,
+    pub arg1: RocListWith<u8, false>,
+}
+
+/// Arguments for JobInputHost.random!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JobInputHostRandomArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for StreamHost.emit!
+/// Roc signature: List(U8) => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StreamHostEmitArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
 /// Arguments for Hosted.append!
-/// Roc signature: U64, List(U8) => U8
+/// Roc signature: U64, List(U8) => List(U8)
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1321,7 +1406,7 @@ pub struct HostedAppendArgs {
 }
 
 /// Arguments for Hosted.append_file!
-/// Roc signature: U64, U64, U64, U64 => U8
+/// Roc signature: U64, U64, U64, U64 => List(U8)
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1333,17 +1418,16 @@ pub struct HostedAppendFileArgs {
 }
 
 /// Arguments for Hosted.finish!
-/// Roc signature: U64, U64 => U8
+/// Roc signature: U64 => List(U8)
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HostedFinishArgs {
     pub arg0: u64,
-    pub arg1: u64,
 }
 
 /// Arguments for Hosted.open!
-/// Roc signature: U64, List(U8), List(U8), U64, U64, U64 => U8
+/// Roc signature: U64, List(U8), List(U8), U64, U64, U64 => List(U8)
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1376,6 +1460,98 @@ pub struct HostedSizeArgs {
     pub arg0: u64,
 }
 
+/// Arguments for TcpHost.boxed!
+/// Roc signature: U64 => Box(U64)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TcpHostBoxedArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for TcpHost.close!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TcpHostCloseArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for TcpHost.connect!
+/// Roc signature: List(U8) => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TcpHostConnectArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
+/// Arguments for TcpHost.read!
+/// Roc signature: U64, U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TcpHostReadArgs {
+    pub arg0: u64,
+    pub arg1: u64,
+}
+
+/// Arguments for TcpHost.read_line!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TcpHostReadLineArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for TcpHost.start_tls!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TcpHostStartTlsArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for TcpHost.write!
+/// Roc signature: U64, List(U8) => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TcpHostWriteArgs {
+    pub arg0: u64,
+    pub arg1: RocListWith<u8, false>,
+}
+
+/// Arguments for WaitHost.sleep!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WaitHostSleepArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for FeatureHost.http!
+/// Roc signature: List(U8) => U8
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FeatureHostHttpArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
+/// Arguments for FeatureHost.tcp!
+/// Roc signature: List(U8) => U8
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FeatureHostTcpArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
 // Platform Type Aliases
 
 pub type AskForHostArg0 = WorkerRuntimeKept;
@@ -1396,7 +1572,7 @@ impl AnonStruct7a0276c81cf30b48 {
     /// `self` must own one live Roc reference for each refcounted field.
     pub unsafe fn decref(self, roc_host: &RocHost) {
         let value = self;
-        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type7), roc_host); }
+        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type24), roc_host); }
         unsafe { value.out.decref(roc_host); }
     }
 
@@ -1476,7 +1652,7 @@ impl AnonStructF29a1b847614096c {
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type15(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type32(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
@@ -1487,11 +1663,11 @@ pub unsafe fn decref_list_of_box_of_type15(value: RocList<*mut u64>, roc_host: &
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type20(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type37(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
-unsafe extern "C" fn decref_box_payload_type7(data_ptr: *mut c_void, roc_host: *mut RocHost) {
+unsafe extern "C" fn decref_box_payload_type24(data_ptr: *mut c_void, roc_host: *mut RocHost) {
     if data_ptr.is_null() || roc_host.is_null() {
         return;
     }
@@ -1564,20 +1740,95 @@ fn direct_roc_host() -> RocHost {
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    /// Hosted symbol for Hosted.append!
-    /// Roc signature: U64, List(U8) => U8
+    /// Hosted symbol for CmdHost.close_input!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_cmd_close_input(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for CmdHost.kill!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_cmd_kill(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for CmdHost.mint!
+    /// Roc signature: {} => Box(U64)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_cmd_mint() -> *mut u64;
+
+    /// Hosted symbol for CmdHost.output!
+    /// Roc signature: List(U8) => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_cmd_output(arg0: RocListWith<u8, false>) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for CmdHost.read!
+    /// Roc signature: U64, U64, U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_cmd_read(arg0: u64, arg1: u64, arg2: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for CmdHost.spawn!
+    /// Roc signature: U64, List(U8) => List(U8)
     /// Owned arguments. Release each exactly once before returning, unless it is
     /// moved into storage or into the result:
     ///     unsafe { arg1.decref(roc_host); }
-    pub fn roc_task_append(arg0: u64, arg1: RocListWith<u8, false>) -> u8;
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_cmd_spawn(arg0: u64, arg1: RocListWith<u8, false>) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for CmdHost.wait!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_cmd_wait(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for CmdHost.write!
+    /// Roc signature: U64, List(U8) => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg1.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_cmd_write(arg0: u64, arg1: RocListWith<u8, false>) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for JobInputHost.monotonic!
+    /// Roc signature: {} => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_job_clock_monotonic() -> RocListWith<u8, false>;
+
+    /// Hosted symbol for JobInputHost.now!
+    /// Roc signature: {} => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_job_clock_now() -> RocListWith<u8, false>;
+
+    /// Hosted symbol for JobInputHost.random!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_job_random_bytes(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for StreamHost.emit!
+    /// Roc signature: List(U8) => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_stream_emit(arg0: RocListWith<u8, false>) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for Hosted.append!
+    /// Roc signature: U64, List(U8) => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg1.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_task_append(arg0: u64, arg1: RocListWith<u8, false>) -> RocListWith<u8, false>;
 
     /// Hosted symbol for Hosted.append_file!
-    /// Roc signature: U64, U64, U64, U64 => U8
-    pub fn roc_task_append_file(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> u8;
+    /// Roc signature: U64, U64, U64, U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_task_append_file(arg0: u64, arg1: u64, arg2: u64, arg3: u64) -> RocListWith<u8, false>;
 
     /// Hosted symbol for Hosted.finish!
-    /// Roc signature: U64, U64 => U8
-    pub fn roc_task_finish(arg0: u64, arg1: u64) -> u8;
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_task_finish(arg0: u64) -> RocListWith<u8, false>;
 
     /// Hosted symbol for Hosted.mint!
     /// Roc signature: {} => Box(U64)
@@ -1585,12 +1836,13 @@ unsafe extern "C" {
     pub fn roc_task_mint() -> *mut u64;
 
     /// Hosted symbol for Hosted.open!
-    /// Roc signature: U64, List(U8), List(U8), U64, U64, U64 => U8
+    /// Roc signature: U64, List(U8), List(U8), U64, U64, U64 => List(U8)
     /// Owned arguments. Release each exactly once before returning, unless it is
     /// moved into storage or into the result:
     ///     unsafe { arg1.decref(roc_host); }
     ///     unsafe { arg2.decref(roc_host); }
-    pub fn roc_task_open(arg0: u64, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u64, arg4: u64, arg5: u64) -> u8;
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_task_open(arg0: u64, arg1: RocListWith<u8, false>, arg2: RocListWith<u8, false>, arg3: u64, arg4: u64, arg5: u64) -> RocListWith<u8, false>;
 
     /// Hosted symbol for Hosted.read!
     /// Roc signature: U64, U64, U64 => List(U8)
@@ -1601,35 +1853,95 @@ unsafe extern "C" {
     /// Roc signature: U64 => U64
     pub fn roc_task_size(arg0: u64) -> u64;
 
-    /// Hosted symbol for Features.clipboard!
+    /// Hosted symbol for TcpHost.boxed!
+    /// Roc signature: U64 => Box(U64)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_tcp_box(arg0: u64) -> *mut u64;
+
+    /// Hosted symbol for TcpHost.close!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_tcp_close(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for TcpHost.connect!
+    /// Roc signature: List(U8) => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_tcp_connect(arg0: RocListWith<u8, false>) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for TcpHost.read!
+    /// Roc signature: U64, U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_tcp_read(arg0: u64, arg1: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for TcpHost.read_line!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_tcp_read_line(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for TcpHost.start_tls!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_tcp_start_tls(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for TcpHost.write!
+    /// Roc signature: U64, List(U8) => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg1.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_tcp_write(arg0: u64, arg1: RocListWith<u8, false>) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for WaitHost.sleep!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_wait_sleep(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for FeatureHost.clipboard!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_clipboard() -> u8;
 
-    /// Hosted symbol for Features.direct3d!
+    /// Hosted symbol for FeatureHost.cmd!
+    /// Roc signature: {} => U8
+    pub fn roc_windows_register_cmd() -> u8;
+
+    /// Hosted symbol for FeatureHost.direct3d!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_direct3d() -> u8;
 
-    /// Hosted symbol for Features.files!
+    /// Hosted symbol for FeatureHost.files!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_files() -> u8;
 
-    /// Hosted symbol for Features.grid!
+    /// Hosted symbol for FeatureHost.grid!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_grid() -> u8;
 
-    /// Hosted symbol for Features.http!
-    /// Roc signature: {} => U8
-    pub fn roc_windows_register_http() -> u8;
+    /// Hosted symbol for FeatureHost.http!
+    /// Roc signature: List(U8) => U8
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    pub fn roc_windows_register_http(arg0: RocListWith<u8, false>) -> u8;
 
-    /// Hosted symbol for Features.image_codecs!
+    /// Hosted symbol for FeatureHost.image_codecs!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_image_codecs() -> u8;
 
-    /// Hosted symbol for Features.taskbar!
+    /// Hosted symbol for FeatureHost.taskbar!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_taskbar() -> u8;
 
-    /// Hosted symbol for Features.workers!
+    /// Hosted symbol for FeatureHost.tcp!
+    /// Roc signature: List(U8) => U8
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    pub fn roc_windows_register_tcp(arg0: RocListWith<u8, false>) -> u8;
+
+    /// Hosted symbol for FeatureHost.workers!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_workers() -> u8;
 
@@ -1813,6 +2125,9 @@ unsafe extern "C" {
     /// Entrypoint: prepare_for_host!
     pub fn roc_engine_prepare(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> *mut WorkerRuntimeKept;
 
+    /// Entrypoint: register_for_host!
+    pub fn roc_engine_register() -> RocListWith<u8, false>;
+
     /// Entrypoint: version_for_host
     pub fn roc_engine_version() -> u32;
 
@@ -1857,6 +2172,19 @@ const _: () = assert!(core::mem::align_of::<RocOwned<*mut WorkerRuntimeKept, Roc
 /// The raw entrypoint and its arguments must satisfy the generated host ABI.
 pub unsafe fn roc_engine_prepare_owned(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> RocOwned<*mut WorkerRuntimeKept, RocBoxRelease<WorkerRuntimeKept, WorkerRuntimeKeptRelease>> {
     let value = unsafe { roc_engine_prepare(arg0, arg1) };
+    unsafe { RocOwned::from_raw(value) }
+}
+
+const _: () = assert!(core::mem::size_of::<RocOwned<RocListWith<u8, false>, RocListSpineRelease>>() == core::mem::size_of::<RocListWith<u8, false>>(), "roc_engine_register owned result size mismatch");
+const _: () = assert!(core::mem::align_of::<RocOwned<RocListWith<u8, false>, RocListSpineRelease>>() == core::mem::align_of::<RocListWith<u8, false>>(), "roc_engine_register owned result alignment mismatch");
+
+/// Owning wrapper for `roc_engine_register`. The returned value is recursively
+/// released on Drop with no runtime descriptor or extra storage.
+///
+/// # Safety
+/// The raw entrypoint and its arguments must satisfy the generated host ABI.
+pub unsafe fn roc_engine_register_owned() -> RocOwned<RocListWith<u8, false>, RocListSpineRelease> {
+    let value = unsafe { roc_engine_register() };
     unsafe { RocOwned::from_raw(value) }
 }
 

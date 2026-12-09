@@ -1,0 +1,6 @@
+# Values built into release builds. src/Build.roc parses this file at
+# compile time, so a mistake here fails the build, not the app.
+kind = release
+label = Release build
+service = https://service.example.com/v1
+debug_panel = off

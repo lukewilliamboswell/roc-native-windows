@@ -10,7 +10,7 @@ import pf.Win
 ## (setup (local-storage "bench-scenario" "list") (local-storage "bench-size" "1000"))
 ## ```
 Bench := [].{
-	Scenario : [Breadth, Depth, List, Grid, Tree, TreeTable, Combo, ComboTable, Churn, Rate, Appearance, LongText, PackagedFont, MixedScript, Images, Shader, Effects, Windows]
+	Scenario : [Breadth, Depth, List, Grid, Tree, TreeTable, Combo, ComboTable, Churn, Rate, Appearance, LongText, PackagedFont, MixedScript, Images, Shader, Effects, Windows, CanvasFirstFrame, CanvasPan, CanvasRecolour, CanvasHoverSweep]
 
 	Config : { scenario : Scenario, size : U64 }
 
@@ -44,14 +44,28 @@ Bench := [].{
 		("shader", Shader),
 		("effects", Effects),
 		("windows", Windows),
+		("canvas-first-frame", CanvasFirstFrame),
+		("canvas-pan-120-frames", CanvasPan),
+		("canvas-recolour", CanvasRecolour),
+		("canvas-hover-sweep", CanvasHoverSweep),
 	]
 
 	## The largest size a spec may ask for. Depth stays under the host's
-	## wire nesting limit.
+	## wire nesting limit, and a canvas's first frame goes up to 300,000
+	## vertices.
 	limit : Scenario -> U64
 	limit = |scenario| match scenario {
 		Depth => 96
+		CanvasFirstFrame => 300_000
 		_ => 200_000
+	}
+
+	## The canvas scenarios size their marks, not the table, so they mount
+	## no rows.
+	row_count : Config -> U64
+	row_count = |config| match config.scenario {
+		CanvasFirstFrame | CanvasPan | CanvasRecolour | CanvasHoverSweep => 0
+		_ => config.size
 	}
 
 	parse : Try(Str, [Missing]), Try(Str, [Missing]) -> Config
@@ -169,6 +183,64 @@ Bench := [].{
 		shade = (value * 40 % 256).to_u8_wrap()
 		(0.U64).until(16).fold([], |bytes, _| bytes.concat([shade, 128, 255 - shade, 255]))
 	}
+
+	## Vertices per polyline of `polylines`.
+	run_length : U64
+	run_length = 1000
+
+	## `count` vertices as polylines of up to `run_length` vertices, one
+	## per world row, with a jagged deterministic trace. `runs` holds each
+	## polyline's end vertex offset.
+	polylines : U64 -> { x : List(F32), y : List(F32), runs : List(U32) }
+	polylines = |count| {
+		xs = (0.U64).until(count).fold([], |out, index| out.append((index % run_length).to_f32()))
+		ys = (0.U64).until(count).fold([], |out, index| out.append((index // run_length * 2).to_f32() + ((index * 7919) % 100).to_f32() / 100))
+		ends = (1.U64).until(polyline_count(count) + 1).fold([], |out, run| out.append((run * run_length).min(count).to_u32_wrap()))
+		{ x: xs, y: ys, runs: ends }
+	}
+
+	polyline_count : U64 -> U64
+	polyline_count = |count| (count + run_length - 1) // run_length
+
+	## The world rectangle `polylines(count)` fills: width, then height.
+	polyline_extent : U64 -> (F32, F32)
+	polyline_extent = |count| (run_length.to_f32(), (polyline_count(count) * 2).max(1).to_f32())
+
+	## The side of the smallest square grid that holds `count` tiles.
+	columns : U64 -> U64
+	columns = |count| {
+		var $side = 1.U64
+		while $side * $side < count {
+			$side = $side + 1
+		}
+		$side
+	}
+
+	## The top-left corner of tile `index` on a grid `side` tiles wide.
+	tile_corner : U64, U64 -> (F32, F32)
+	tile_corner = |side, index| ((index % side).to_f32(), (index // side).to_f32())
+
+	## `count` square tiles on a grid, one unit apart and 0.8 units wide,
+	## each closed so it fills and picks as a polygon.
+	tiles : U64 -> List(Win.Ui.Feature)
+	tiles = |count| {
+		side = columns(count)
+		(0.U64).until(count).fold(
+			[],
+			|out, index| {
+				(x, y) = tile_corner(side, index)
+				out.append({ id: index.to_u32_wrap(), path: [MoveTo(x, y), LineTo(x + 0.8, y), LineTo(x + 0.8, y + 0.8), LineTo(x, y + 0.8), Close] })
+			},
+		)
+	}
+
+	## One categorical colour per tile, shifted by `phase` so every
+	## recolour changes every tile.
+	tile_colors : U64, U64 -> List(Win.Ui.MarkColor)
+	tile_colors = |count, phase| {
+		hues = Win.Ui.data_viz(Light)
+		(0.U64).until(count).fold([], |out, index| out.append(Color(Win.Ui.data_viz_hue(hues, index + phase))))
+	}
 }
 
 expect Bench.parse(Ok("list"), Ok("1000")) == { scenario: List, size: 1000 }
@@ -184,3 +256,11 @@ expect Bench.ordered(Bench.items(5), { reverse: Bool.True, evens: Bool.True }).m
 expect Bench.tree_order(Bench.ordered(Bench.items(12), { reverse: Bool.True, evens: Bool.False })).map(|entry| entry.key) == [10, 11, 0, 9, 8, 7, 6, 5, 4, 3, 2, 1]
 expect Bench.words(3) == "native windows wrap"
 expect Bench.pixels(1).len() == 64
+expect Bench.parse(Ok("canvas-first-frame"), Ok("300000")) == { scenario: CanvasFirstFrame, size: 300_000 }
+expect Bench.row_count({ scenario: CanvasRecolour, size: 500 }) == 0
+expect Bench.polylines(2500).runs == [1000, 2000, 2500]
+expect Bench.polylines(2500).y.len() == 2500
+expect Bench.polyline_extent(2500) == (1000, 6)
+expect Bench.columns(10) == 4
+expect Bench.tiles(10).len() == 10
+expect Bench.tile_colors(3, 0) != Bench.tile_colors(3, 1)

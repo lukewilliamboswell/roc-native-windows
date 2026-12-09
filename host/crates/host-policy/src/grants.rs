@@ -1,0 +1,459 @@
+//! The grant table: which native features the app's `native` registrations
+//! link, and what they may reach.
+//!
+//! The startup pass opens a [`Startup`] table; each registration adds one
+//! entry to it, in list order; and [`Startup::seal`] closes it into
+//! [`Grants`], which nothing changes afterwards. A registration that is
+//! repeated or carries a bad grant stops startup instead of being ignored,
+//! so list order never decides a grant.
+
+use crate::http::{self, Policy};
+use crate::tcp;
+use std::collections::BTreeSet;
+use std::fmt;
+
+/// What a registration answers when it registered its feature.
+pub const REGISTERED: u8 = 0;
+/// The feature was already registered in this startup pass.
+pub const REPEATED: u8 = 1;
+/// The registration's grant is invalid.
+pub const BAD_GRANT: u8 = 2;
+
+/// What a registration grants beyond linking its feature, as the platform
+/// sends it. The host validates and canonicalises it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Grant {
+    /// The feature reaches nothing outside the app on its own.
+    None,
+    /// The encoded origins of `Win.Features.http({ origins })`.
+    Http(Vec<u8>),
+    /// The encoded endpoints of `Win.Features.tcp({ endpoints })`.
+    Tcp(Vec<u8>),
+}
+
+/// A native feature an app can register through `Win.Features`. The
+/// numbers are stable (`docs/allocations.adoc`).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(u8)]
+pub enum Feature {
+    Clipboard = 1,
+    Direct3d = 2,
+    Files = 3,
+    Grid = 4,
+    Http = 5,
+    ImageCodecs = 6,
+    Taskbar = 7,
+    Workers = 8,
+    Tcp = 16,
+    /// Run other programs (`Win.Cmd`). It carries no grant: with it the app,
+    /// and every dependency it has, may run any program (D16).
+    Cmd = 24,
+}
+
+impl Feature {
+    pub const ALL: [Self; 10] = [
+        Self::Clipboard,
+        Self::Direct3d,
+        Self::Files,
+        Self::Grid,
+        Self::Http,
+        Self::ImageCodecs,
+        Self::Taskbar,
+        Self::Workers,
+        Self::Tcp,
+        Self::Cmd,
+    ];
+
+    /// The name after `Win.Features.` in the app's `native` list.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Clipboard => "clipboard",
+            Self::Direct3d => "direct3d",
+            Self::Files => "files",
+            Self::Grid => "grid",
+            Self::Http => "http",
+            Self::ImageCodecs => "image_codecs",
+            Self::Taskbar => "taskbar",
+            Self::Workers => "workers",
+            Self::Tcp => "tcp",
+            Self::Cmd => "cmd",
+        }
+    }
+}
+
+impl fmt::Display for Feature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Win.Features.{}", self.name())
+    }
+}
+
+/// Why one registration was refused.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    /// The feature was already registered in this pass.
+    Repeated,
+    /// The grant is invalid, for this reason.
+    BadGrant(String),
+}
+
+impl Refusal {
+    /// The byte the registration answers Roc.
+    pub const fn code(&self) -> u8 {
+        match self {
+            Self::Repeated => REPEATED,
+            Self::BadGrant(_) => BAD_GRANT,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Repeated => f.write_str("it is listed more than once; list each feature once"),
+            Self::BadGrant(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// The table the startup pass fills, one entry per registration in list
+/// order.
+#[derive(Debug, Default)]
+pub struct Startup {
+    entries: Vec<(Feature, Result<(), Refusal>)>,
+    features: BTreeSet<Feature>,
+    http: Policy,
+    tcp: tcp::Policy,
+}
+
+impl Startup {
+    /// Add the next registration. A refused one changes nothing but the
+    /// record of what the pass saw.
+    pub fn register(&mut self, feature: Feature, grant: Grant) -> Result<(), Refusal> {
+        let result = self.admit(feature, grant);
+        self.entries.push((feature, result.clone()));
+        result
+    }
+
+    fn admit(&mut self, feature: Feature, grant: Grant) -> Result<(), Refusal> {
+        if self.features.contains(&feature) {
+            return Err(Refusal::Repeated);
+        }
+        match (feature, grant) {
+            (Feature::Http, Grant::Http(bytes)) => {
+                self.http = Policy::from_grant(&bytes)
+                    .map_err(|error: http::GrantError| Refusal::BadGrant(error.to_string()))?;
+            }
+            (Feature::Tcp, Grant::Tcp(bytes)) => {
+                self.tcp = tcp::Policy::from_grant(&bytes)
+                    .map_err(|error: tcp::GrantError| Refusal::BadGrant(error.to_string()))?;
+            }
+            (Feature::Http | Feature::Tcp, Grant::None)
+            | (_, Grant::Http(_))
+            | (_, Grant::Tcp(_)) => {
+                return Err(Refusal::BadGrant(
+                    "the platform sent the wrong kind of grant".into(),
+                ));
+            }
+            (_, Grant::None) => {}
+        }
+        self.features.insert(feature);
+        Ok(())
+    }
+
+    /// Close the pass. `codes` are the bytes the registrations answered
+    /// Roc, in list order, as the platform reports them. The first refused
+    /// or inconsistent entry stops startup, naming that entry.
+    pub fn seal(self, codes: &[u8]) -> Result<Grants, StartupError> {
+        for (index, (feature, result)) in self.entries.iter().enumerate() {
+            let entry = index + 1;
+            if let Err(refusal) = result {
+                return Err(StartupError::Refused {
+                    entry,
+                    feature: *feature,
+                    refusal: refusal.clone(),
+                });
+            }
+            if codes.get(index) != Some(&REGISTERED) {
+                return Err(StartupError::Mismatch {
+                    entry,
+                    reported: codes.get(index).copied(),
+                });
+            }
+        }
+        if codes.len() != self.entries.len() {
+            return Err(StartupError::Mismatch {
+                entry: self.entries.len() + 1,
+                reported: codes.get(self.entries.len()).copied(),
+            });
+        }
+        Ok(Grants {
+            features: self.features,
+            http: self.http,
+            tcp: self.tcp,
+        })
+    }
+}
+
+/// Why the startup pass stopped the app.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StartupError {
+    /// The registration at `entry` (1-based) of `native` was refused.
+    Refused {
+        entry: usize,
+        feature: Feature,
+        refusal: Refusal,
+    },
+    /// The platform reported a result the host never gave, or none, for
+    /// the registration at `entry`: the pass and the host disagree.
+    Mismatch { entry: usize, reported: Option<u8> },
+}
+
+impl fmt::Display for StartupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused {
+                entry,
+                feature,
+                refusal,
+            } => write!(
+                f,
+                "native entry {entry}, {feature}, cannot be registered: {refusal}"
+            ),
+            Self::Mismatch {
+                entry,
+                reported: Some(code),
+            } => write!(
+                f,
+                "native entry {entry} reported code {code} for a registration the host did not refuse"
+            ),
+            Self::Mismatch {
+                entry,
+                reported: None,
+            } => write!(
+                f,
+                "native entry {entry} reached the host but the platform reported no result for it"
+            ),
+        }
+    }
+}
+
+/// The sealed grant table: what the startup pass registered. Nothing
+/// changes it after the pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Grants {
+    features: BTreeSet<Feature>,
+    http: Policy,
+    tcp: tcp::Policy,
+}
+
+impl Grants {
+    /// Whether the app registered `feature`.
+    pub fn has(&self, feature: Feature) -> bool {
+        self.features.contains(&feature)
+    }
+
+    /// The HTTP origins the app granted; none without `Win.Features.http`.
+    pub fn http(&self) -> &Policy {
+        &self.http
+    }
+
+    /// The TCP endpoints the app granted; none without `Win.Features.tcp`.
+    pub fn tcp(&self) -> &tcp::Policy {
+        &self.tcp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grant(feature: Feature, origins: &[&str]) -> Grant {
+        if feature != Feature::Http {
+            return Grant::None;
+        }
+        let mut bytes = (origins.len() as u32).to_le_bytes().to_vec();
+        for origin in origins {
+            bytes.extend((origin.len() as u32).to_le_bytes());
+            bytes.extend(origin.as_bytes());
+        }
+        Grant::Http(bytes)
+    }
+
+    fn pass(features: &[Feature]) -> (Startup, Vec<u8>) {
+        let mut startup = Startup::default();
+        let codes = features
+            .iter()
+            .map(
+                |feature| match startup.register(*feature, grant(*feature, &[])) {
+                    Ok(()) => REGISTERED,
+                    Err(refusal) => refusal.code(),
+                },
+            )
+            .collect();
+        (startup, codes)
+    }
+
+    #[test]
+    fn a_clean_pass_seals_the_listed_features_only() {
+        let (startup, codes) = pass(&[Feature::Http, Feature::Clipboard]);
+        let grants = startup.seal(&codes).unwrap();
+        assert!(grants.has(Feature::Http) && grants.has(Feature::Clipboard));
+        assert!(!grants.has(Feature::Files));
+        assert_eq!(Startup::default().seal(&[]), Ok(Grants::default()));
+    }
+
+    #[test]
+    fn a_repeated_registration_stops_startup_naming_the_entry() {
+        let (startup, codes) = pass(&[Feature::Files, Feature::Http, Feature::Files]);
+        assert_eq!(codes, [REGISTERED, REGISTERED, REPEATED]);
+        let error = startup.seal(&codes).unwrap_err();
+        assert_eq!(
+            error,
+            StartupError::Refused {
+                entry: 3,
+                feature: Feature::Files,
+                refusal: Refusal::Repeated
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "native entry 3, Win.Features.files, cannot be registered: it is listed more than once; list each feature once"
+        );
+    }
+
+    #[test]
+    fn the_platform_and_host_must_agree_on_every_entry() {
+        let (startup, _) = pass(&[Feature::Grid]);
+        assert!(matches!(
+            startup.seal(&[REPEATED]),
+            Err(StartupError::Mismatch {
+                entry: 1,
+                reported: Some(REPEATED)
+            })
+        ));
+        let (startup, _) = pass(&[Feature::Grid]);
+        assert!(matches!(
+            startup.seal(&[]),
+            Err(StartupError::Mismatch {
+                entry: 1,
+                reported: None
+            })
+        ));
+        let (startup, _) = pass(&[Feature::Grid]);
+        assert!(matches!(
+            startup.seal(&[REGISTERED, REGISTERED]),
+            Err(StartupError::Mismatch {
+                entry: 2,
+                reported: Some(REGISTERED)
+            })
+        ));
+    }
+
+    #[test]
+    fn the_http_grant_is_validated_and_sealed_with_the_feature() {
+        let mut startup = Startup::default();
+        let origins = ["HTTPS://API.example.com", "http://127.0.0.1:8080"];
+        assert_eq!(
+            startup.register(Feature::Http, grant(Feature::Http, &origins)),
+            Ok(())
+        );
+        let grants = startup.seal(&[REGISTERED]).unwrap();
+        assert_eq!(grants.http(), &Policy::from_origins(&origins).unwrap());
+        assert!(
+            grants
+                .http()
+                .admits(&http::Target::parse("https://api.example.com/v1").unwrap())
+        );
+        assert_eq!(Grants::default().http(), &Policy::default());
+    }
+
+    #[test]
+    fn a_bad_or_repeated_http_grant_stops_startup_naming_the_entry() {
+        let mut startup = Startup::default();
+        assert_eq!(startup.register(Feature::Clipboard, Grant::None), Ok(()));
+        let refusal = startup
+            .register(
+                Feature::Http,
+                grant(Feature::Http, &["https://a.test/path"]),
+            )
+            .unwrap_err();
+        assert_eq!(refusal.code(), BAD_GRANT);
+        let error = startup.seal(&[REGISTERED, BAD_GRANT]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "native entry 2, Win.Features.http, cannot be registered: \"https://a.test/path\" is not an exact origin; write a scheme, an ASCII DNS name or IPv4 address, and an optional port, such as \"https://api.example.com\""
+        );
+
+        // A second http entry is refused even when its origins differ, so
+        // neither list wins by its position.
+        let mut startup = Startup::default();
+        let first = grant(Feature::Http, &["https://a.test"]);
+        let second = grant(Feature::Http, &["https://b.test"]);
+        assert_eq!(startup.register(Feature::Http, first), Ok(()));
+        assert_eq!(
+            startup.register(Feature::Http, second),
+            Err(Refusal::Repeated)
+        );
+        assert!(matches!(
+            startup.seal(&[REGISTERED, REPEATED]),
+            Err(StartupError::Refused {
+                entry: 2,
+                feature: Feature::Http,
+                refusal: Refusal::Repeated
+            })
+        ));
+
+        let mut startup = Startup::default();
+        assert!(startup.register(Feature::Http, Grant::None).is_err());
+        assert!(
+            startup
+                .register(Feature::Grid, Grant::Http(Vec::new()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_tcp_grant_is_validated_and_sealed_with_the_feature() {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.push(2);
+        bytes.extend(636u32.to_le_bytes());
+        let mut startup = Startup::default();
+        assert_eq!(startup.register(Feature::Tcp, Grant::Tcp(bytes)), Ok(()));
+        let grants = startup.seal(&[REGISTERED]).unwrap();
+        assert!(grants.has(Feature::Tcp));
+        assert!(
+            grants
+                .tcp()
+                .admits(&tcp::Target::parse("ldap.example.com", 636).unwrap())
+        );
+        assert_eq!(Grants::default().tcp(), &tcp::Policy::default());
+
+        let mut startup = Startup::default();
+        let refusal = startup
+            .register(Feature::Tcp, Grant::Tcp(vec![1, 0, 0, 0, 2, 0, 0, 0, 0]))
+            .unwrap_err();
+        assert_eq!(refusal.code(), BAD_GRANT);
+        assert_eq!(
+            startup.seal(&[BAD_GRANT]).unwrap_err().to_string(),
+            "native entry 1, Win.Features.tcp, cannot be registered: AnyHostOn(0) needs a port from 1 through 65535"
+        );
+        let mut startup = Startup::default();
+        assert!(startup.register(Feature::Tcp, Grant::None).is_err());
+        assert!(
+            startup
+                .register(Feature::Http, Grant::Tcp(Vec::new()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn feature_numbers_and_names_are_stable() {
+        let numbers: Vec<u8> = Feature::ALL.iter().map(|feature| *feature as u8).collect();
+        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 16, 24]);
+        assert_eq!(Feature::Cmd.to_string(), "Win.Features.cmd");
+        assert_eq!(
+            Feature::ImageCodecs.to_string(),
+            "Win.Features.image_codecs"
+        );
+    }
+}

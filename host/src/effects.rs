@@ -1,48 +1,101 @@
 //! Operating-system effects requested by the engine. Only the UI thread delivers turns.
 
+pub(crate) mod arena;
 mod bookmarks;
+mod cmd;
+#[cfg(test)]
+mod crawl_bench;
 mod files;
 mod folder_write;
 mod folders;
+pub(crate) mod handles;
+#[cfg(test)]
+pub(crate) mod heap;
 mod http;
-mod http_policy;
 mod images;
+mod job_input;
 mod pickers;
+mod pool;
+pub(crate) mod preempt;
+mod reactor;
+pub(crate) mod scheduler;
 mod storage;
+mod streams;
 mod system;
+mod tcp;
+mod waits;
+mod worker_coordinator;
 mod workers;
 
+use host_policy::grants::Feature;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+};
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::clipboard;
-use crate::regional::{self, Snapshot};
+use crate::observe::{self, Detail, EffectEvent};
+use crate::regional::{self, Snapshot, Unsampled};
 use crate::spec::effects::{self as spec_effects, Simulated};
 use crate::spec::plan::valid_file_name;
-use crate::wire::{Declarations, Reader, service_answer};
+use crate::wire::{Declarations, MAX_ENV_VALUE_BYTES, Reader, service_answer};
+use crate::work::{self, Span};
 use crate::{Event, Result};
 
-pub(crate) use files::{register_handle_box, released_box};
 pub(crate) use pickers::parse_filters;
+pub(crate) use waits::simulation_time;
 
 const EFFECT_NODE: u32 = u32::MAX;
 const MAX_TIMEOUT: u32 = 600_000;
-// The pinned environment adapter maps any non-environment result to Refused.
-// Timeout is the supported empty wire result for an unsuccessful refresh.
-const REFRESH_FAILED: u16 = 7;
-/// The most jobs admitted at once, unless a spec sets its own pool size.
+/// An environment snapshot answer: declared facts encoded by `Declarations`.
+const ENVIRONMENT_SNAPSHOT: u16 = 31;
+/// An environment refresh that could not sample a fact; the one-byte body
+/// is the `Unsampled` code naming which fact.
+const ENVIRONMENT_UNSAMPLED: u16 = 81;
+/// An environment refresh whose sampler outlived its deadline.
+const ENVIRONMENT_TIMED_OUT: u16 = 82;
+/// An environment refresh the host could not run: its work queue was full
+/// or the sampler ended without an answer.
+const ENVIRONMENT_REFUSED: u16 = 83;
+/// How long a live environment sampler may run before it times out.
+const ENVIRONMENT_TIMEOUT_MS: u32 = 15_000;
+/// The upper bound on jobs admitted at once. Live apps reserve one core for
+/// the Win32 UI thread; specs can set an explicit `worker_limit` up to this cap.
 const WORKER_LIMIT: usize = 32;
-/// The most effect threads alive at once. A cancelled job gives back its
-/// admission slot at once, but a native call that ignores its stop flag
+/// The effect kind of a Roc worker job.
+const WORKER_KIND: u16 = 8;
+/// Minimum interval between `Worker.capacity` subscription pushes (at most 4/sec, §3.3).
+const CAPACITY_RATE_LIMIT: Duration = Duration::from_millis(250);
+
+fn default_worker_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        cores.saturating_sub(1).clamp(1, WORKER_LIMIT)
+    })
+}
+
+fn lower_worker_thread_priority() {
+    // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this
+    // background worker thread, and lowering priority cannot fail unsafely.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+/// The most non-worker effect jobs running at once. A cancelled job gives back
+/// its admission slot at once, but a native call that ignores its stop flag
 /// keeps its thread until it returns; this bounds those threads.
 const MAX_THREADS: usize = 128;
 const MAX_QUEUED: usize = 1024;
@@ -107,7 +160,6 @@ impl Stop {
     }
 }
 
-type WorkerRun = fn(workers::Order, &AtomicBool) -> Outcome;
 type NativeSave = fn(HWND, u64, u64, u64, &str) -> Result<Option<files::SaveJob>>;
 type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
 type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
@@ -132,12 +184,16 @@ struct FileOperations {
 
 thread_local! {
     static FILES: Cell<Option<FileOperations>> = const { Cell::new(None) };
-    static WORKER_RUN: Cell<Option<WorkerRun>> = const { Cell::new(None) };
+    static WORKER_RUN: Cell<Option<worker_coordinator::WorkerBodyFn>> = const { Cell::new(None) };
     static COPY_TEXT: Cell<Option<CopyText>> = const { Cell::new(None) };
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_files() -> u8 {
+    crate::grants::register(Feature::Files, install_files)
+}
+
+fn install_files() {
     FILES.set(Some(FileOperations {
         open: pickers::open,
         folder: pickers::folder,
@@ -150,7 +206,10 @@ extern "C" fn roc_windows_register_files() -> u8 {
         run: files::FileTask::run,
         list: |request, stop| match request.folder.list(request.limit, &request.after, stop) {
             Ok((files, flags)) => Outcome::Folder { files, flags },
-            Err(_) => Outcome::Bytes(service_answer(true, 41, 0, &[])),
+            Err(_) => Outcome::Bytes(folders::list_error(
+                folders::FILES_ERROR,
+                folders::ListError::Unavailable,
+            )),
         },
         entries: |request, stop| match request.folder.list_entries(
             request.limit,
@@ -162,7 +221,10 @@ extern "C" fn roc_windows_register_files() -> u8 {
                 kinds,
                 entries,
             },
-            Err(_) => Outcome::Bytes(service_answer(true, 52, 0, &[])),
+            Err(_) => Outcome::Bytes(folders::list_error(
+                folders::CHILDREN_ERROR,
+                folders::ListError::Unavailable,
+            )),
         },
         subdirectory: |request, stop| match request
             .folder
@@ -173,7 +235,7 @@ extern "C" fn roc_windows_register_files() -> u8 {
                 error_tag: 48,
                 entry,
             },
-            Err(error) => Outcome::Bytes(service_answer(true, 48, 0, &[error.code()])),
+            Err(error) => Outcome::Bytes(error.answer(48)),
         },
         open_file: |request, stop| match request.folder.open_file(&request.rel_path, stop) {
             Ok(entry) => Outcome::FolderOpen {
@@ -181,30 +243,33 @@ extern "C" fn roc_windows_register_files() -> u8 {
                 error_tag: 50,
                 entry,
             },
-            Err(error) => Outcome::Bytes(service_answer(true, 50, 0, &[error.code()])),
+            Err(error) => Outcome::Bytes(error.answer(50)),
         },
         write: folder_write::Request::run,
         take_drop: crate::win32::paths_from_drop,
         accept_drops: DragAcceptFiles,
     }));
-    0
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_workers() -> u8 {
-    WORKER_RUN.set(Some(workers::Order::run));
-    0
+    crate::grants::register(Feature::Workers, || {
+        WORKER_RUN.set(Some(workers::make_request_body));
+    })
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_clipboard() -> u8 {
+    crate::grants::register(Feature::Clipboard, install_clipboard)
+}
+
+fn install_clipboard() {
     COPY_TEXT.set(Some(|owner, text| clipboard::write(owner, text).is_some()));
-    0
 }
 
 #[cfg(test)]
 fn register_files_for_test() {
-    roc_windows_register_files();
+    install_files();
 }
 
 #[cfg(test)]
@@ -215,7 +280,7 @@ fn clear_files_for_test() {
 fn file_operations() -> Result<FileOperations> {
     FILES
         .get()
-        .ok_or("file operations require Win.Features.files!".into())
+        .ok_or("file operations require Win.Features.files".into())
 }
 
 pub(crate) fn require_file_operations() -> Result<()> {
@@ -224,7 +289,12 @@ pub(crate) fn require_file_operations() -> Result<()> {
 
 #[cfg(test)]
 pub(crate) fn register_files_for_tests() {
-    roc_windows_register_files();
+    install_files();
+}
+
+#[cfg(test)]
+pub(crate) fn register_clipboard_for_tests() {
+    install_clipboard();
 }
 
 pub(crate) enum ModalDialog {
@@ -321,9 +391,20 @@ impl ModalDialog {
         }
     }
 
+    /// What the user would see, for errors that refuse to show it.
+    pub(crate) fn describe(&self) -> &'static str {
+        match self {
+            Self::Open { .. } | Self::OpenAsk { .. } => "file picker",
+            Self::Folder { .. } | Self::FolderAsk { .. } => "folder picker",
+            Self::Save { .. } => "Save As dialog",
+            Self::SaveError { .. } => "save error message box",
+        }
+    }
+
     /// Run a modal shell dialog on the UI thread with no `App` borrow held,
     /// so paint, resize, timer, and sibling-window messages stay responsive.
     pub(crate) fn run(self) -> Result<ModalOutcome> {
+        modal_ui_allowed(self.describe())?;
         if let Self::SaveError { owner, message } = self {
             show_save_error(owner, &message);
             return Ok(ModalOutcome::Canceled);
@@ -442,7 +523,56 @@ impl ModalDialog {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static MODAL_UI_OPT_IN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The one gate in front of every real modal shell UI: the file, folder, and
+/// Save As pickers and the save-error message box. A spec run never shows
+/// one, since nobody is there to answer it. A unit test panics unless it
+/// opted in with [`allow_modal_ui_for_test`], so a stray dialog fails loudly
+/// instead of blocking the test binary forever.
+pub(crate) fn modal_ui_allowed(what: &str) -> Result<()> {
+    #[cfg(test)]
+    if !MODAL_UI_OPT_IN.get() {
+        if std::thread::panicking() {
+            return Err(format!("real modal UI in unit test: {what}"));
+        }
+        panic!("real modal UI in unit test: {what}");
+    }
+    if crate::spec_active() {
+        return Err(format!(
+            "a spec run reached a native {what};              answer pickers with (files …) or (folder …) instead"
+        ));
+    }
+    Ok(())
+}
+
+/// Lets real modal UI show on this thread until the guard drops. Only a
+/// test that drives the shell dialog itself (and is `#[ignore]`d) uses it.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn allow_modal_ui_for_test() -> ModalUiOptIn {
+    MODAL_UI_OPT_IN.set(true);
+    ModalUiOptIn(())
+}
+
+#[cfg(test)]
+pub(crate) struct ModalUiOptIn(());
+
+#[cfg(test)]
+impl Drop for ModalUiOptIn {
+    fn drop(&mut self) {
+        MODAL_UI_OPT_IN.set(false);
+    }
+}
+
 fn show_save_error(owner: HWND, message: &str) {
+    if let Err(refused) = modal_ui_allowed("save error message box") {
+        eprintln!("{refused}: {message}");
+        return;
+    }
     // The owner may have closed while the copy ran; an unowned
     // message box still tells the user the file was not saved.
     // SAFETY: IsWindow accepts any handle value, including stale ones.
@@ -463,16 +593,75 @@ pub(crate) fn accept_drops(window: HWND, accept: bool) {
 
 struct WorkOptions {
     timeout: u32,
-    timeout_tag: u16,
+    /// The answer delivered when `timeout` expires; unused without one.
+    timed_out: Vec<u8>,
     finish_on_cancel: bool,
     unavailable: Vec<u8>,
 }
 
+fn system_options(timeout: u32, failure: fn(u8) -> Vec<u8>) -> WorkOptions {
+    WorkOptions {
+        timeout,
+        timed_out: failure(system::TIMED_OUT),
+        finish_on_cancel: false,
+        unavailable: failure(system::REFUSED),
+    }
+}
+
+/// A folder listing (`error_tag` 41 or 52) answers its own timeout and
+/// refusal codes.
+fn folder_list_options(error_tag: u16) -> WorkOptions {
+    WorkOptions {
+        timeout: folders::TIMEOUT_MS,
+        timed_out: folders::list_error(error_tag, folders::ListError::TimedOut),
+        finish_on_cancel: false,
+        unavailable: folders::list_error(error_tag, folders::ListError::Refused),
+    }
+}
+
+/// A relative open (`error_tag` 48 or 50) answers its own timeout and
+/// refusal codes.
+fn folder_open_options(error_tag: u16) -> WorkOptions {
+    WorkOptions {
+        timeout: folders::TIMEOUT_MS,
+        timed_out: folders::OpenError::TimedOut.answer(error_tag),
+        finish_on_cancel: false,
+        unavailable: folders::OpenError::Refused.answer(error_tag),
+    }
+}
+
+/// Reopening a bookmark answers its own timeout and refusal codes.
+fn bookmark_open_options() -> WorkOptions {
+    WorkOptions {
+        timeout: bookmarks::OPEN_TIMEOUT_MS,
+        timed_out: bookmarks::open_bookmark_err(bookmarks::BOOKMARK_TIMED_OUT),
+        finish_on_cancel: false,
+        unavailable: bookmarks::open_bookmark_err(bookmarks::BOOKMARK_REFUSED),
+    }
+}
+
+/// Opening a path answers its own timeout and refusal codes through `error`,
+/// the folder or file path error answer.
+fn path_open_options(error: fn(u8) -> Vec<u8>) -> WorkOptions {
+    WorkOptions {
+        timeout: bookmarks::OPEN_TIMEOUT_MS,
+        timed_out: error(bookmarks::PATH_TIMED_OUT),
+        finish_on_cancel: false,
+        unavailable: error(bookmarks::PATH_REFUSED),
+    }
+}
+
 struct Queued {
     id: u32,
+    kind: u16,
     cancelled: Arc<Stop>,
     options: WorkOptions,
     run: Job,
+}
+
+struct CapacitySub {
+    last_sent: scheduler::Capacity,
+    last_sent_at: Instant,
 }
 
 enum Outcome {
@@ -481,7 +670,7 @@ enum Outcome {
     Raster(Arc<crate::raster::Pixels>),
     Work {
         output: Vec<u8>,
-        files: Vec<files::Entry>,
+        files: Vec<workers::Answered>,
     },
     Folder {
         flags: u8,
@@ -517,7 +706,7 @@ struct Timer {
 
 struct Flight {
     cancelled: Arc<Stop>,
-    deadline: Option<(Instant, u16)>,
+    deadline: Option<(Instant, Vec<u8>)>,
     finish_on_cancel: bool,
     delivers: bool,
 }
@@ -527,11 +716,13 @@ pub(crate) struct SpecOptions {
     pub(crate) output: PathBuf,
     pub(crate) local: Vec<(String, String)>,
     pub(crate) session: Vec<(String, String)>,
+    pub(crate) env: Vec<(String, String)>,
     pub(crate) initial_time: i64,
     pub(crate) live_time: bool,
     pub(crate) live_http: bool,
     pub(crate) live_entropy: bool,
     pub(crate) regional: crate::spec::regional::Regional,
+    pub(crate) machine_id: Option<String>,
     pub(crate) worker_limit: usize,
 }
 
@@ -547,6 +738,12 @@ impl SpecState {
     fn new(options: SpecOptions) -> Self {
         let mut simulated = Simulated::default();
         simulated.now = options.initial_time;
+        crate::spec::io::simulate_job_inputs(
+            !options.live_time,
+            !options.live_entropy,
+            simulated.now,
+            simulated.mono,
+        );
         Self {
             options,
             simulated,
@@ -558,20 +755,31 @@ impl SpecState {
 }
 
 pub(crate) struct Effects {
+    /// The epoch of `System.monotonic`'s marks: the process's, which a
+    /// job's `System.monotonic_ms!` shares (N5).
     started: Instant,
     declarations: Declarations,
-    http_policy: http_policy::Policy,
+    /// The HTTP origins sealed by the startup pass.
+    http_policy: host_policy::http::Policy,
     send: mpsc::Sender<Event>,
     complete: mpsc::Sender<Completion>,
     completed: mpsc::Receiver<Completion>,
     flights: HashMap<u32, Flight>,
-    /// Live effect threads, cancelled or not.
+    /// Jobs running on effect threads, cancelled or not.
     running: Arc<AtomicUsize>,
-    /// Jobs holding an admission slot: started and neither finished nor
-    /// cancelled.
+    /// Non-worker effect jobs holding an admission slot: started and neither
+    /// finished nor cancelled.
     admitted: Arc<AtomicUsize>,
+    /// Dedicated Roc worker coordinator (lazy; spawns zero worker threads until
+    /// a worker job actually runs).
+    workers: Option<worker_coordinator::WorkerCoordinator>,
+    /// Active `Worker.capacity` subscriptions (kind 23, rate-limited <= 4/sec).
+    capacity_subs: HashMap<u32, CapacitySub>,
+    /// The delivery queues of open streaming requests (kind 184).
+    streams: streams::Streams,
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
+    env: HashMap<String, String>,
     local: Option<storage::Store>,
     bookmarks: Option<bookmarks::Store>,
     /// Save As copies running off the UI thread, and their failures.
@@ -585,6 +793,14 @@ pub(crate) struct Effects {
     /// suppress its delivery and discard any minted handles when it returns.
     active_modal_ask: Option<(u32, bool)>,
     spec: Option<SpecState>,
+    /// The request `start` is serving, `(id, kind)`, so `spawn` knows the
+    /// kind and `answer` can tell a synchronous answer for the observatory.
+    request: Option<(u32, u16)>,
+    /// Effect kinds by id, kept only while the observatory records, for
+    /// the lifecycle rows written after `start` returns.
+    kinds: HashMap<u32, u16>,
+    /// The threads jobs run on, reused from one job to the next.
+    pool: pool::Pool,
 }
 
 impl Effects {
@@ -593,18 +809,23 @@ impl Effects {
         let local_root = storage::Local::discover();
         let bookmarks = local_root.clone().map(bookmarks::Store::new);
         let local = local_root.map(storage::Store::start);
+        let env = read_declared_env(&declarations.env_vars);
         Ok(Self {
-            started: Instant::now(),
+            started: job_input::epoch(),
             declarations,
-            http_policy: http_policy::Policy::load()?,
+            http_policy: crate::grants::http_policy(),
             send,
             complete,
             completed,
             flights: HashMap::new(),
             running: Arc::default(),
             admitted: Arc::default(),
+            workers: None,
+            capacity_subs: HashMap::new(),
+            streams: streams::Streams::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
+            env,
             local,
             bookmarks,
             saving: Arc::default(),
@@ -613,6 +834,9 @@ impl Effects {
             queued: VecDeque::new(),
             active_modal_ask: None,
             spec: None,
+            request: None,
+            kinds: HashMap::new(),
+            pool: pool::Pool::new(lower_worker_thread_priority),
         })
     }
 
@@ -638,21 +862,85 @@ impl Effects {
         for (key, value) in std::mem::take(&mut options.session) {
             self.storage(3, &key, Some(value))?;
         }
+        let mut spec_env = HashMap::new();
+        for (raw_key, value) in std::mem::take(&mut options.env) {
+            if value.len() <= MAX_ENV_VALUE_BYTES
+                && let Some(declared) = self
+                    .declarations
+                    .env_vars
+                    .iter()
+                    .find(|k| k.eq_ignore_ascii_case(&raw_key))
+            {
+                spec_env.insert(declared.clone(), value);
+            }
+        }
+        self.env = spec_env;
         self.spec = Some(SpecState::new(options));
+        self.workers = None;
         Ok(())
     }
 
-    /// Nothing for the pump to poll: no live thread, queued job, flight or
-    /// wall-clock timer.
+    fn workers_mut(&mut self) -> &mut worker_coordinator::WorkerCoordinator {
+        let declared = self.declarations.worker_budget_mib;
+        let (worker_limit, spec_mode) = match &self.spec {
+            Some(spec) => (spec.options.worker_limit, true),
+            None => (default_worker_limit(), false),
+        };
+        self.workers.get_or_insert_with(|| {
+            worker_coordinator::WorkerCoordinator::new(declared, worker_limit, spec_mode)
+        })
+    }
+
+    fn has_unsent_capacity_update(&self) -> bool {
+        if self.capacity_subs.is_empty() {
+            return false;
+        }
+        let Some(workers) = &self.workers else {
+            return false;
+        };
+        let cap = workers.capacity();
+        self.capacity_subs.values().any(|sub| sub.last_sent != cap)
+    }
+
+    /// Nothing for the pump to poll: no live thread, queued job, flight,
+    /// wall-clock timer, or pending capacity push.
     pub(crate) fn idle(&self) -> bool {
-        self.work_done() && self.flights.is_empty() && self.timers.is_empty()
+        self.work_done()
+            && self.flights.is_empty()
+            && self.timers.is_empty()
+            && !self.has_unsent_capacity_update()
     }
 
     pub(crate) fn work_done(&self) -> bool {
+        self.host_work_done()
+            && self
+                .workers
+                .as_ref()
+                .is_none_or(worker_coordinator::WorkerCoordinator::work_done)
+    }
+
+    fn host_work_done(&self) -> bool {
         self.queued.is_empty()
             && self.running.load(Ordering::Acquire) == 0
             && self.saving.load(Ordering::Acquire) == 0
             && self.local.as_ref().is_none_or(storage::Store::idle)
+            && self.streams.quiet()
+    }
+
+    /// A spec's `await-work`: the work is done, or every job still live is
+    /// parked on the spec's simulation (a simulated process waiting for
+    /// virtual time, or for a stop), which only a later step can move.
+    pub(crate) fn work_settled(&self) -> bool {
+        if self.work_done() {
+            return true;
+        }
+        let parked = waits::parked_on_simulation();
+        parked > 0
+            && self.host_work_done()
+            && self
+                .workers
+                .as_ref()
+                .is_some_and(|workers| workers.only_parked(parked))
     }
 
     pub(crate) fn pending(&self) -> usize {
@@ -669,6 +957,10 @@ impl Effects {
                 .values()
                 .filter(|flight| flight.delivers)
                 .count()
+            + self
+                .workers
+                .as_ref()
+                .map_or(0, worker_coordinator::WorkerCoordinator::pending_delivering)
     }
 
     pub(crate) fn interval_count(&self, ms: u32) -> usize {
@@ -687,6 +979,10 @@ impl Effects {
     }
 
     pub(crate) fn send_simulated(&self, (id, payload): (u32, Vec<u8>)) {
+        if observe::admits(Detail::Standard) {
+            let kind = self.kinds.get(&id).copied().unwrap_or(0);
+            note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
+        }
         self.answer(id, payload);
     }
 
@@ -696,6 +992,10 @@ impl Effects {
             .as_mut()
             .and_then(|spec| spec.simulated.next_timeout())
         {
+            if observe::admits(Detail::Standard) {
+                let kind = self.kinds.get(&id).copied().unwrap_or(0);
+                note(id, kind, EffectEvent::TimedOut, 0, "timed-out");
+            }
             self.answer(id, service_answer(true, 7, 0, &[]));
             true
         } else {
@@ -738,23 +1038,36 @@ impl Effects {
             if now < timer.next {
                 return true;
             }
-            let payload = match regional::unix_ms(SystemTime::now()) {
-                Ok(timestamp) => crate::wire::timer_tick(timestamp, timer.recurring),
-                Err(_) => service_answer(true, REFRESH_FAILED, 0, &[]),
+            let (payload, outcome) = match regional::unix_ms(SystemTime::now()) {
+                Ok(timestamp) => (crate::wire::timer_tick(timestamp, timer.recurring), "ok"),
+                Err(_) => (crate::wire::clock_unavailable(timer.recurring), "error"),
             };
+            // A timer runs on no worker: each firing completes it.
+            let kind = if timer.recurring { 4 } else { 3 };
+            note(
+                id,
+                kind,
+                EffectEvent::Completed,
+                payload.len() as u64,
+                outcome,
+            );
             answers.push((id, payload));
             timer.next = now + timer.interval;
             timer.recurring
         });
         let mut timed_out = false;
         self.flights.retain(|&id, flight| {
-            if let Some((deadline, tag)) = flight.deadline
-                && now >= deadline
+            if let Some((deadline, answer)) = &mut flight.deadline
+                && now >= *deadline
             {
                 flight.cancelled.cancel();
                 flight.cancelled.release(&self.admitted);
+                if observe::admits(Detail::Standard) {
+                    let kind = self.kinds.get(&id).copied().unwrap_or(0);
+                    note(id, kind, EffectEvent::TimedOut, 0, "timed-out");
+                }
                 if flight.delivers {
-                    answers.push((id, service_answer(true, tag, 0, &[])));
+                    answers.push((id, std::mem::take(answer)));
                 }
                 timed_out = true;
                 return false;
@@ -764,8 +1077,9 @@ impl Effects {
         if timed_out {
             self.queued
                 .retain(|queued| !queued.cancelled.load(Ordering::Acquire));
+            self.note_queue();
         }
-        files::collect_released();
+        handles::publish_page();
         let save_errors = self.drain_save_errors();
         for (id, token, outcome) in self.completed.try_iter() {
             let Some(flight) = self
@@ -785,15 +1099,7 @@ impl Effects {
                         answers.push((id, payload))
                     }
                     Outcome::Work { output, files } => {
-                        let prefix = (files.len() as u32).to_le_bytes().to_vec();
-                        self.file_answer(
-                            id,
-                            10,
-                            prefix,
-                            files,
-                            &output,
-                            service_answer(true, 11, 0, &[2]),
-                        );
+                        self.work_answer(id, files, &output);
                     }
                     Outcome::Raster(pixels) => {
                         self.file_answer(
@@ -802,7 +1108,7 @@ impl Effects {
                             Vec::new(),
                             vec![files::Entry::image(pixels)],
                             &[],
-                            images::error(5),
+                            images::error(images::UNAVAILABLE),
                         );
                     }
                     Outcome::Folder { flags, files } => {
@@ -812,7 +1118,10 @@ impl Effects {
                             folders::answer_body(files.len(), flags),
                             files,
                             &[],
-                            service_answer(true, 41, 0, &[]),
+                            folders::list_error(
+                                folders::FILES_ERROR,
+                                folders::ListError::Unavailable,
+                            ),
                         );
                     }
                     Outcome::FolderEntries {
@@ -826,7 +1135,10 @@ impl Effects {
                             folders::entries_answer_body(&kinds, flags),
                             entries,
                             &[],
-                            service_answer(true, 52, 0, &[]),
+                            folders::list_error(
+                                folders::CHILDREN_ERROR,
+                                folders::ListError::Unavailable,
+                            ),
                         );
                     }
                     Outcome::FolderOpen {
@@ -840,12 +1152,7 @@ impl Effects {
                             Vec::new(),
                             vec![entry],
                             &[],
-                            service_answer(
-                                true,
-                                error_tag,
-                                0,
-                                &[folders::OpenError::Unavailable.code()],
-                            ),
+                            folders::OpenError::Unavailable.answer(error_tag),
                         );
                     }
                     Outcome::Entry {
@@ -861,10 +1168,54 @@ impl Effects {
                         reservation,
                     } => {
                         let mut body = Vec::new();
-                        let token = reservation.mint(entry, &mut body);
-                        let record = service_answer(true, tag, 1, &body);
-                        let _ = self.send_files(EFFECT_NODE, id, record, vec![token]);
+                        if let Some(token) = reservation.mint(entry, &mut body) {
+                            let record = service_answer(true, tag, 1, &body);
+                            let _ = self.send_files(EFFECT_NODE, id, record, vec![token]);
+                        } else {
+                            self.answer(
+                                id,
+                                folder_write::error(tag + 1, folder_write::WriteError::Unavailable),
+                            );
+                        }
                     }
+                }
+            }
+        }
+        let worker_completions = self
+            .workers
+            .as_mut()
+            .map_or_else(Vec::new, worker_coordinator::WorkerCoordinator::poll);
+        // Every update is its own turn, and a stream's end follows its last.
+        for (id, frame) in self.streams.take() {
+            self.answer(id, frame);
+        }
+        for done in worker_completions {
+            for frame in self.streams.end(done.effect_id) {
+                self.answer(done.effect_id, frame);
+            }
+            match done.outcome {
+                Outcome::Bytes(payload) | Outcome::Progress(payload) => {
+                    answers.push((done.effect_id, payload));
+                }
+                Outcome::Work { output, files } => {
+                    self.work_answer(done.effect_id, files, &output);
+                }
+                _ => {}
+            }
+        }
+        if !self.capacity_subs.is_empty() {
+            let cap = self.workers_mut().capacity();
+            let encoded = cap.encode();
+            for (&sub_id, sub) in &mut self.capacity_subs {
+                if cap != sub.last_sent
+                    && now.saturating_duration_since(sub.last_sent_at) >= CAPACITY_RATE_LIMIT
+                {
+                    answers.push((
+                        sub_id,
+                        service_answer(false, scheduler::CAPACITY_ANSWER_TAG, 0, &encoded),
+                    ));
+                    sub.last_sent = cap;
+                    sub.last_sent_at = now;
                 }
             }
         }
@@ -873,6 +1224,39 @@ impl Effects {
         }
         self.start_queued();
         save_errors
+    }
+
+    /// A job's answer: its files get page handles of their own, each with
+    /// its snapshot; a handle of another kind has already moved to the page
+    /// and has no record. Refused as a resource limit when the page is out of
+    /// file handles, and the moved handles are retired.
+    fn work_answer(&self, id: u32, answered: Vec<workers::Answered>, output: &[u8]) {
+        let mut body = (answered.len() as u32).to_le_bytes().to_vec();
+        // Retires every handle so far if the answer cannot be delivered.
+        let mut tokens = FileHandles(Vec::with_capacity(answered.len()));
+        for item in answered {
+            match item {
+                workers::Answered::Handle(handle) => tokens.0.push(handle.into_token()),
+                workers::Answered::File(entry) => {
+                    let Some(minted) = files::mint_entries(vec![entry], &mut body) else {
+                        drop(tokens);
+                        // Any remaining `Answered::Handle` items in `answered` are
+                        // retired automatically when the iterator drops here.
+                        self.answer(id, service_answer(true, 11, 0, &[2]));
+                        return;
+                    };
+                    tokens.0.extend(minted);
+                }
+            }
+        }
+        body.extend_from_slice(output);
+        let tokens = tokens.take();
+        let record = service_answer(true, 10, tokens.len(), &body);
+        if tokens.is_empty() {
+            self.answer(id, record);
+        } else {
+            let _ = self.send_files(EFFECT_NODE, id, record, tokens);
+        }
     }
 
     fn file_answer(
@@ -898,6 +1282,13 @@ impl Effects {
     }
 
     fn answer(&self, id: u32, payload: Vec<u8>) {
+        // `start` answered without a job: the request is complete.
+        if observe::admits(Detail::Standard)
+            && let Some((request, kind)) = self.request
+            && request == id
+        {
+            note(id, kind, EffectEvent::Completed, payload.len() as u64, "ok");
+        }
         let _ = self.send.send(Event::Turn {
             node: EFFECT_NODE,
             handler: id,
@@ -911,9 +1302,28 @@ impl Effects {
         options: WorkOptions,
         run: impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static,
     ) {
+        self.enqueue(id, options, Box::new(run));
+    }
+
+    fn enqueue(&mut self, id: u32, mut options: WorkOptions, run: Job) {
+        // From here the job, not `answer`, reports how the request ends.
+        let kind = match self.request.take() {
+            Some((request, kind)) if request == id => kind,
+            other => {
+                self.request = other;
+                0
+            }
+        };
         // Production and specs admit the same way: jobs past the pool size
         // wait in a bounded queue, and only a full queue refuses.
         if self.queued.len() >= MAX_QUEUED {
+            note(
+                id,
+                kind,
+                EffectEvent::Completed,
+                options.unavailable.len() as u64,
+                "refused",
+            );
             self.answer(id, options.unavailable);
             return;
         }
@@ -921,7 +1331,7 @@ impl Effects {
         let deadline = (options.timeout != 0).then(|| {
             (
                 Instant::now() + millis(options.timeout.min(MAX_TIMEOUT)),
-                options.timeout_tag,
+                std::mem::take(&mut options.timed_out),
             )
         });
         self.flights.insert(
@@ -935,16 +1345,39 @@ impl Effects {
         );
         self.queued.push_back(Queued {
             id,
+            kind,
             cancelled,
             options,
-            run: Box::new(run),
+            run,
         });
+        note(id, kind, EffectEvent::Queued, 0, "");
         self.start_queued();
     }
 
+    /// Publish the queue depth for the observatory's samples.
+    #[inline]
+    fn note_queue(&self) {
+        let worker_queued = self
+            .workers
+            .as_ref()
+            .map_or(0, worker_coordinator::WorkerCoordinator::queued_count);
+        observe::GAUGES.effects_queued.store(
+            (self.queued.len() + worker_queued) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// The kind of effect `id`, while the observatory records and `id`
+    /// was requested during the session. The UI thread uses it for the
+    /// `delivered` row of an answer turn.
+    pub(crate) fn kind_of(&self, id: u32) -> Option<u16> {
+        self.kinds.get(&id).copied()
+    }
+
     fn start_queued(&mut self) {
-        struct WorkerGuard {
+        struct EffectGuard {
             id: u32,
+            kind: u16,
             token: Arc<Stop>,
             admitted: Arc<AtomicUsize>,
             running: Arc<AtomicUsize>,
@@ -952,17 +1385,27 @@ impl Effects {
             unavailable: Option<Vec<u8>>,
         }
 
-        impl Drop for WorkerGuard {
+        impl Drop for EffectGuard {
             fn drop(&mut self) {
                 if let Some(unavailable) = self.unavailable.take()
                     && !self.token.load(Ordering::Acquire)
                 {
+                    note(
+                        self.id,
+                        self.kind,
+                        EffectEvent::Completed,
+                        unavailable.len() as u64,
+                        "unavailable",
+                    );
                     let _ = self.sender.send((
                         self.id,
                         Arc::clone(&self.token),
                         Outcome::Bytes(unavailable),
                     ));
                 }
+                // Before the job counts as finished, so `work_done` means
+                // its records have reached the writer.
+                observe::flush_thread();
                 self.token.release(&self.admitted);
                 self.running.fetch_sub(1, Ordering::Release);
                 // The pump may have stopped its timer while idle.
@@ -973,12 +1416,13 @@ impl Effects {
         let limit = self
             .spec
             .as_ref()
-            .map_or(WORKER_LIMIT, |spec| spec.options.worker_limit);
+            .map_or_else(default_worker_limit, |spec| spec.options.worker_limit);
         while self.admitted.load(Ordering::Acquire) < limit
             && self.running.load(Ordering::Acquire) < MAX_THREADS
         {
             let Some(Queued {
                 id,
+                kind,
                 cancelled,
                 options,
                 run,
@@ -997,12 +1441,12 @@ impl Effects {
             let token = Arc::clone(&cancelled);
             let sender = self.complete.clone();
             let fallback = options.unavailable.clone();
-            if std::thread::Builder::new()
-                .name("roc-effect".into())
-                .stack_size(8 << 20)
-                .spawn(move || {
-                    let mut guard = WorkerGuard {
+            if self
+                .pool
+                .run(move || {
+                    let mut guard = EffectGuard {
                         id,
+                        kind,
                         token,
                         admitted,
                         running,
@@ -1010,8 +1454,22 @@ impl Effects {
                         unavailable: Some(fallback),
                     };
                     if !guard.token.load(Ordering::Acquire) {
+                        // Allocations on this thread belong to this job.
+                        let job = if observe::on() { observe::next_id() } else { 0 };
+                        let outer = observe::set_current_turn(job);
+                        note(id, kind, EffectEvent::Started, 0, "");
+                        // Hand the started row to the writer before it begins.
+                        observe::flush_thread();
+                        let timed = work::span_with(Span::EffectJob, u64::from(id));
                         let outcome = run(&guard.token, &|payload| {
                             if !guard.token.load(Ordering::Acquire) {
+                                note(
+                                    guard.id,
+                                    guard.kind,
+                                    EffectEvent::Progress,
+                                    payload.len() as u64,
+                                    "",
+                                );
                                 let _ = guard.sender.send((
                                     guard.id,
                                     Arc::clone(&guard.token),
@@ -1020,10 +1478,23 @@ impl Effects {
                                 crate::win32::wake_pump();
                             }
                         });
+                        drop(timed);
                         guard.unavailable = None;
+                        note(
+                            id,
+                            kind,
+                            EffectEvent::Completed,
+                            outcome.bytes(),
+                            if guard.token.load(Ordering::Acquire) {
+                                "cancelled"
+                            } else {
+                                "ok"
+                            },
+                        );
                         let _ = guard
                             .sender
                             .send((guard.id, Arc::clone(&guard.token), outcome));
+                        observe::set_current_turn(outer);
                     } else {
                         guard.unavailable = None;
                     }
@@ -1031,6 +1502,13 @@ impl Effects {
                 .is_err()
             {
                 self.running.fetch_sub(1, Ordering::Relaxed);
+                note(
+                    id,
+                    kind,
+                    EffectEvent::Completed,
+                    options.unavailable.len() as u64,
+                    "unavailable",
+                );
                 cancelled.release(&self.admitted);
                 if self
                     .flights
@@ -1041,6 +1519,7 @@ impl Effects {
                 }
             }
         }
+        self.note_queue();
     }
 
     pub(crate) fn cancel(&mut self, id: u32) {
@@ -1049,16 +1528,38 @@ impl Effects {
         {
             *cancelled = true;
         }
-        if let Some(spec) = &mut self.spec {
+        let simulated = if let Some(spec) = &mut self.spec {
             spec.simulated.cancel(id);
+            true
+        } else {
+            false
+        };
+        let timer = self.timers.remove(&id);
+        let cap_sub = self.capacity_subs.remove(&id).is_some();
+        self.streams.close(id);
+        let worker_cancelled = self
+            .workers
+            .as_mut()
+            .is_some_and(|workers| workers.cancel(id));
+        if observe::admits(Detail::Standard)
+            && (simulated
+                || timer.is_some()
+                || cap_sub
+                || worker_cancelled
+                || self.flights.contains_key(&id))
+        {
+            let kind = self.kinds.remove(&id).unwrap_or(0);
+            note(id, kind, EffectEvent::Cancelled, 0, "");
         }
-        self.timers.remove(&id);
+        if worker_cancelled {
+            self.note_queue();
+        }
         if let Some(flight) = self.flights.get_mut(&id) {
             if flight.finish_on_cancel {
                 flight.delivers = false;
                 flight
                     .deadline
-                    .get_or_insert_with(|| (Instant::now() + millis(MAX_TIMEOUT), 7));
+                    .get_or_insert_with(|| (Instant::now() + millis(MAX_TIMEOUT), Vec::new()));
             } else {
                 // The slot frees now, even if the job's native call has not
                 // returned yet, so a queued job can start in its place.
@@ -1072,7 +1573,105 @@ impl Effects {
         }
     }
 
+    /// Start effect `id` of `kind` (opcode 32 in `apply`).
     pub(crate) fn start(
+        &mut self,
+        id: u32,
+        kind: u16,
+        progress_ms: u32,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<()> {
+        if observe::admits(Detail::Standard) {
+            note(
+                id,
+                kind,
+                EffectEvent::Requested,
+                reader.rest().len() as u64,
+                "",
+            );
+            self.remember_kind(id, kind);
+        }
+        self.request = Some((id, kind));
+        let started = self.start_kind(id, kind, progress_ms, handles, reader);
+        self.request = None;
+        started
+    }
+
+    /// Keep `kind` for the lifecycle rows written after `start`, dropping
+    /// finished effects' kinds once the table grows.
+    #[cold]
+    fn remember_kind(&mut self, id: u32, kind: u16) {
+        /// Effects in flight stay; the newest finished ones stay too, for
+        /// the delivery of their answers.
+        const KEEP: usize = 1024;
+        if self.kinds.len() >= 4 * KEEP {
+            let (flights, timers, cap_subs, workers) = (
+                &self.flights,
+                &self.timers,
+                &self.capacity_subs,
+                &self.workers,
+            );
+            self.kinds.retain(|&known, _| {
+                id.wrapping_sub(known) < KEEP as u32
+                    || flights.contains_key(&known)
+                    || timers.contains_key(&known)
+                    || cap_subs.contains_key(&known)
+                    || workers.as_ref().is_some_and(|w| w.has_live(known))
+            });
+        }
+        self.kinds.insert(id, kind);
+    }
+
+    /// Start a worker request (kind 8), or a streaming one (kind 184) whose
+    /// updates go to a delivery queue that keeps `stream`.
+    fn start_worker(
+        &mut self,
+        id: u32,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+        stream: Option<streams::Keep>,
+    ) -> Result<()> {
+        let mut request = match workers::JobRequest::read(handles, reader)? {
+            Ok(request) => request,
+            // A handle it carries cannot go (N-H2): a typed fault,
+            // and nothing moved.
+            Err(fault) => {
+                self.answer(id, service_answer(true, 11, 0, &[fault]));
+                return Ok(());
+            }
+        };
+        if let Some(keep) = stream {
+            request.stream = Some(self.streams.open(id, keep));
+        }
+        let Some(body_fn) = WORKER_RUN.get() else {
+            self.streams.close(id);
+            self.answer(id, service_answer(true, 11, 0, &[1]));
+            return Ok(());
+        };
+        if self.request.is_some_and(|(request, _)| request == id) {
+            self.request = None;
+        }
+        if !self
+            .workers_mut()
+            .submit(id, request, worker_coordinator::BodyMaker::Fn(body_fn))
+        {
+            self.streams.close(id);
+            let refused = service_answer(true, scheduler::REFUSED_ANSWER_TAG, 0, &[]);
+            note(
+                id,
+                WORKER_KIND,
+                EffectEvent::Completed,
+                refused.len() as u64,
+                "refused",
+            );
+            self.answer(id, refused);
+        }
+        self.note_queue();
+        Ok(())
+    }
+
+    fn start_kind(
         &mut self,
         id: u32,
         kind: u16,
@@ -1098,7 +1697,7 @@ impl Effects {
                     return Ok(());
                 }
                 let Some(transport) = http::transport() else {
-                    self.answer(id, http::failure("HTTP requires Win.Features.http!"));
+                    self.answer(id, http::failure("HTTP requires Win.Features.http"));
                     return Ok(());
                 };
                 if let Some(spec) = self.spec.as_mut().filter(|spec| !spec.options.live_http) {
@@ -1110,7 +1709,7 @@ impl Effects {
                         id,
                         WorkOptions {
                             timeout: request.timeout,
-                            timeout_tag: 7,
+                            timed_out: service_answer(true, 7, 0, &[]),
                             finish_on_cancel: false,
                             unavailable: http::failure("HTTP worker unavailable"),
                         },
@@ -1171,55 +1770,69 @@ impl Effects {
                 self.answer(id, payload);
             }
             22 => self.environment(id),
+            scheduler::CAPACITY_SERVICE_KIND => {
+                if !handles.is_empty() {
+                    return Err("worker capacity subscription takes no handles".into());
+                }
+                if !reader.done() {
+                    return Err("worker capacity subscription takes no payload".into());
+                }
+                let cap = self.workers_mut().capacity();
+                let now = Instant::now();
+                self.capacity_subs.insert(
+                    id,
+                    CapacitySub {
+                        last_sent: cap,
+                        last_sent_at: now,
+                    },
+                );
+                // Subscription stays live until cancelled; do not log it as a
+                // completed synchronous request.
+                if self.request == Some((id, scheduler::CAPACITY_SERVICE_KIND)) {
+                    self.request = None;
+                }
+                self.answer(
+                    id,
+                    service_answer(false, scheduler::CAPACITY_ANSWER_TAG, 0, &cap.encode()),
+                );
+            }
             19 => {
                 // A raw request carries no native Copy gesture. Consume the
                 // whole frame and deny it before the simulator or clipboard.
                 clipboard::request(reader)?;
                 self.answer(id, service_answer(true, 24, 0, &[1]));
             }
-            8 => {
-                let order = workers::Order::read(handles, reader)?;
-                let Some(run) = WORKER_RUN.get() else {
-                    self.answer(id, service_answer(true, 11, 0, &[1]));
-                    return Ok(());
-                };
-                self.spawn(
-                    id,
-                    WorkOptions {
-                        timeout: order.timeout,
-                        timeout_tag: 7,
-                        finish_on_cancel: order.finish_on_cancel,
-                        unavailable: service_answer(true, 11, 0, &[6]),
-                    },
-                    move |stop, _| run(order, stop),
-                );
+            WORKER_KIND => self.start_worker(id, handles, reader, None)?,
+            streams::STREAM_KIND => {
+                let keep = streams::keep_of(reader.u8()?)?;
+                self.start_worker(id, handles, reader, Some(keep))?;
             }
-            40 => {
+            40 | 47 => {
+                let error_tag = if kind == 40 {
+                    folders::FILES_ERROR
+                } else {
+                    folders::CHILDREN_ERROR
+                };
                 if let (Some(request), Some(operations)) =
                     (folders::list_request(handles, reader)?, FILES.get())
                 {
-                    self.spawn(
-                        id,
-                        WorkOptions {
-                            timeout: folders::TIMEOUT_MS,
-                            timeout_tag: 41,
-                            finish_on_cancel: false,
-                            unavailable: service_answer(true, 41, 0, &[]),
-                        },
-                        move |stop, _| (operations.list)(request, stop),
-                    );
+                    let list = if kind == 40 {
+                        operations.list
+                    } else {
+                        operations.entries
+                    };
+                    self.spawn(id, folder_list_options(error_tag), move |stop, _| {
+                        list(request, stop)
+                    });
                 } else {
-                    self.answer(id, service_answer(true, 41, 0, &[]));
+                    self.answer(
+                        id,
+                        folders::list_error(error_tag, folders::ListError::Unavailable),
+                    );
                 }
             }
             45 | 46 => {
                 let error_tag = if kind == 45 { 48 } else { 50 };
-                let unavailable = service_answer(
-                    true,
-                    error_tag,
-                    0,
-                    &[folders::OpenError::Unavailable.code()],
-                );
                 if let (Some(request), Some(operations)) =
                     (folders::open_request(handles, reader)?, FILES.get())
                 {
@@ -1228,41 +1841,15 @@ impl Effects {
                     } else {
                         operations.open_file
                     };
-                    self.spawn(
-                        id,
-                        WorkOptions {
-                            timeout: folders::TIMEOUT_MS,
-                            timeout_tag: error_tag,
-                            finish_on_cancel: false,
-                            unavailable,
-                        },
-                        move |stop, _| open(request, stop),
-                    );
+                    self.spawn(id, folder_open_options(error_tag), move |stop, _| {
+                        open(request, stop)
+                    });
                 } else {
-                    self.answer(id, unavailable);
-                }
-            }
-            47 => {
-                if let (Some(request), Some(operations)) =
-                    (folders::list_request(handles, reader)?, FILES.get())
-                {
-                    self.spawn(
-                        id,
-                        WorkOptions {
-                            timeout: folders::TIMEOUT_MS,
-                            timeout_tag: 52,
-                            finish_on_cancel: false,
-                            unavailable: service_answer(true, 52, 0, &[]),
-                        },
-                        move |stop, _| (operations.entries)(request, stop),
-                    );
-                } else {
-                    self.answer(id, service_answer(true, 52, 0, &[]));
+                    self.answer(id, folders::OpenError::Unavailable.answer(error_tag));
                 }
             }
             53..=58 => {
                 let err_tag = folder_write::error_tag(kind);
-                files::collect_released();
                 let parsed = folder_write::Request::read(kind, handles, reader)?;
                 let Some(operations) = FILES.get() else {
                     self.answer(
@@ -1282,11 +1869,11 @@ impl Effects {
                     id,
                     WorkOptions {
                         timeout: 0,
-                        timeout_tag: 0,
+                        timed_out: Vec::new(),
                         finish_on_cancel: false,
                         unavailable: folder_write::error(
                             err_tag,
-                            folder_write::WriteError::Unavailable,
+                            folder_write::WriteError::Refused,
                         ),
                     },
                     move |stop, _| (operations.write)(request, stop),
@@ -1295,16 +1882,16 @@ impl Effects {
             41 => {
                 let request = images::Request::read(handles, reader)?;
                 let Some((_, decoder)) = crate::raster::decoders() else {
-                    self.answer(id, images::error(5));
+                    self.answer(id, images::error(images::UNAVAILABLE));
                     return Ok(());
                 };
                 self.spawn(
                     id,
                     WorkOptions {
                         timeout: images::TIMEOUT_MS,
-                        timeout_tag: 7,
+                        timed_out: images::error(images::TIMED_OUT),
                         finish_on_cancel: false,
-                        unavailable: images::error(5),
+                        unavailable: images::error(images::REFUSED),
                     },
                     move |_, _| match request.decode(decoder) {
                         Ok(pixels) => Outcome::Raster(pixels),
@@ -1339,7 +1926,7 @@ impl Effects {
                         ),
                     );
                 } else {
-                    self.system_request(id, system::TIMEOUT_MS, system::regional_settings);
+                    self.system_request(id, system::regional_failure, system::regional_settings);
                 }
             }
             44 => {
@@ -1362,10 +1949,40 @@ impl Effects {
                             };
                             self.answer(id, answer);
                         } else {
-                            self.system_request(id, system::TIMEOUT_MS, move || request.format());
+                            self.system_request(id, system::formatted_failure, move || {
+                                request.format()
+                            });
                         }
                     }
-                    None => self.answer(id, system::formatted_answer(3, &[])),
+                    None => self.answer(id, system::formatted_failure(system::TOO_LARGE)),
+                }
+            }
+            system::MACHINE_ID_KIND => {
+                if !handles.is_empty() {
+                    return Err("machine id request takes no handles".into());
+                }
+                let answer = if let Some(spec) = self.spec.as_ref() {
+                    let fingerprint = spec
+                        .options
+                        .machine_id
+                        .clone()
+                        .unwrap_or_else(system::spec_default_machine_id);
+                    system::machine_id_answer(0, &fingerprint)
+                } else {
+                    system::machine_id()
+                };
+                self.answer(id, answer);
+            }
+            system::LOCALE_INFO_KIND => {
+                if !handles.is_empty() {
+                    return Err("locale info request takes no handles".into());
+                }
+                if let Some(spec) = self.spec.as_ref().filter(|spec| !spec.options.live_time) {
+                    let info =
+                        crate::regional::LocaleInfo::simulated(&spec.options.regional.locale);
+                    self.answer(id, system::locale_info_answer(0, Some(&info)));
+                } else {
+                    self.system_request(id, system::locale_info_failure, system::locale_info);
                 }
             }
             48 => {
@@ -1428,12 +2045,7 @@ impl Effects {
                 };
                 self.spawn(
                     id,
-                    WorkOptions {
-                        timeout: bookmarks::OPEN_TIMEOUT_MS,
-                        timeout_tag: 58,
-                        finish_on_cancel: false,
-                        unavailable: bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
-                    },
+                    bookmark_open_options(),
                     move |_, _| match files::Entry::for_folder(path) {
                         Ok(entry) => Outcome::Entry {
                             tag: 57,
@@ -1469,12 +2081,7 @@ impl Effects {
                 };
                 self.spawn(
                     id,
-                    WorkOptions {
-                        timeout: bookmarks::OPEN_TIMEOUT_MS,
-                        timeout_tag: 60,
-                        finish_on_cancel: false,
-                        unavailable: bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE),
-                    },
+                    path_open_options(bookmarks::open_folder_err),
                     move |_, _| match files::Entry::open_folder_at(path) {
                         Ok(entry) => Outcome::Entry {
                             tag: 59,
@@ -1505,12 +2112,7 @@ impl Effects {
                 };
                 self.spawn(
                     id,
-                    WorkOptions {
-                        timeout: bookmarks::OPEN_TIMEOUT_MS,
-                        timeout_tag: 62,
-                        finish_on_cancel: false,
-                        unavailable: bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE),
-                    },
+                    path_open_options(bookmarks::open_file_err),
                     move |_, _| match files::Entry::open_file_at(&path) {
                         Ok(entry) => Outcome::Entry {
                             tag: 61,
@@ -1526,16 +2128,16 @@ impl Effects {
             11 | 13 | 14 => {
                 let task = files::FileTask::read(kind, handles, reader)?;
                 let Some(operations) = FILES.get() else {
-                    self.answer(id, service_answer(true, 13, 0, &[3]));
+                    self.answer(id, files::task_error(files::FILE_UNAVAILABLE));
                     return Ok(());
                 };
                 self.spawn(
                     id,
                     WorkOptions {
                         timeout: 0,
-                        timeout_tag: 0,
+                        timed_out: Vec::new(),
                         finish_on_cancel: false,
-                        unavailable: service_answer(true, 13, 0, &[3]),
+                        unavailable: files::task_error(files::FILE_REFUSED),
                     },
                     move |stop, _| Outcome::Bytes((operations.run)(task, stop)),
                 );
@@ -1548,7 +2150,7 @@ impl Effects {
         Ok(())
     }
 
-    pub(crate) fn snapshot(&self, boot: bool) -> Result<Snapshot> {
+    pub(crate) fn snapshot(&self, boot: bool) -> std::result::Result<Snapshot, Unsampled> {
         let span = self.declarations.zone_days;
         let live_entropy = self
             .spec
@@ -1560,9 +2162,9 @@ impl Effects {
                 .regional
                 .snapshot(spec.simulated.now, span)
                 .or_else(|| boot.then(|| Snapshot::simulated(spec.simulated.now, span)))
-                .ok_or("the regional fixture does not cover the wall sample")?;
+                .ok_or(Unsampled::TimeZone)?;
             if live_entropy && !crate::win32::crypto::random(&mut snapshot.seed) {
-                return Err("could not obtain random seed from Windows".into());
+                return Err(Unsampled::Seed);
             }
             Ok(snapshot)
         } else {
@@ -1579,19 +2181,24 @@ impl Effects {
         };
         let local = sampled(false, &declarations.local_keys);
         let session = sampled(true, &declarations.session_keys);
-        let encode = move |facts: Result<Snapshot>| match facts {
+        let env = self.env.clone();
+        let encode = move |facts: std::result::Result<Snapshot, Unsampled>| match facts {
             Ok(facts) => {
-                let body = declarations.environment(&facts, |is_session, key| {
-                    if is_session {
-                        session.get(key)
-                    } else {
-                        local.get(key)
-                    }
-                    .cloned()
-                });
-                service_answer(true, 31, 0, &body)
+                let body = declarations.environment(
+                    &facts,
+                    |is_session, key| {
+                        if is_session {
+                            session.get(key)
+                        } else {
+                            local.get(key)
+                        }
+                        .cloned()
+                    },
+                    |key| env.get(key).cloned(),
+                );
+                service_answer(true, ENVIRONMENT_SNAPSHOT, 0, &body)
             }
-            Err(_) => service_answer(true, REFRESH_FAILED, 0, &[]),
+            Err(fact) => service_answer(true, ENVIRONMENT_UNSAMPLED, 0, &[fact as u8]),
         };
         if self
             .spec
@@ -1605,26 +2212,31 @@ impl Effects {
                 .as_ref()
                 .is_none_or(|spec| spec.options.live_entropy);
             let span = self.declarations.zone_days;
-            self.system_request(id, 15_000, move || {
-                encode(regional::snapshot(span, false, live_entropy))
-            });
+            self.spawn(
+                id,
+                WorkOptions {
+                    timeout: ENVIRONMENT_TIMEOUT_MS,
+                    timed_out: service_answer(true, ENVIRONMENT_TIMED_OUT, 0, &[]),
+                    finish_on_cancel: false,
+                    unavailable: service_answer(true, ENVIRONMENT_REFUSED, 0, &[]),
+                },
+                move |_, _| Outcome::Bytes(encode(regional::snapshot(span, false, live_entropy))),
+            );
         }
     }
 
+    /// Run a system service on the pool. `failure` frames the service's own
+    /// answer for a result code, so a timeout or a request the host could not
+    /// run reaches the app as that service's `TimedOut` or `Refused`.
     fn system_request(
         &mut self,
         id: u32,
-        timeout: u32,
+        failure: fn(u8) -> Vec<u8>,
         work: impl FnOnce() -> Vec<u8> + Send + 'static,
     ) {
         self.spawn(
             id,
-            WorkOptions {
-                timeout,
-                timeout_tag: REFRESH_FAILED,
-                finish_on_cancel: false,
-                unavailable: service_answer(true, REFRESH_FAILED, 0, &[]),
-            },
+            system_options(system::TIMEOUT_MS, failure),
             move |_, _| Outcome::Bytes(work()),
         );
     }
@@ -1662,6 +2274,10 @@ impl Effects {
             return self.session.get(key).cloned();
         }
         self.local.as_ref()?.read(key).ok()
+    }
+
+    pub(crate) fn boot_env(&self, key: &str) -> Option<String> {
+        self.env.get(key).cloned()
     }
 
     pub(crate) fn storage(&mut self, op: u8, key: &str, value: Option<String>) -> Result<()> {
@@ -1732,7 +2348,7 @@ impl Effects {
 
     /// Decode a programmatic file or folder picker service ask (kinds 59 and 60).
     /// Returns `Ok(None)` and answers Unavailable cleanly in spec mode or when
-    /// `Win.Features.files!` is not registered.
+    /// `Win.Features.files` is not registered.
     pub(crate) fn prepare_picker(
         &mut self,
         id: u32,
@@ -1875,7 +2491,12 @@ impl Effects {
         let spawned = std::thread::Builder::new()
             .name("roc-save".into())
             .spawn(move || {
-                if let Err(error) = job() {
+                let saved = {
+                    let _span = work::span(Span::SaveJob);
+                    job()
+                };
+                observe::flush_thread();
+                if let Err(error) = saved {
                     let _ = failed.send((owner, error));
                 }
                 saving.fetch_sub(1, Ordering::AcqRel);
@@ -1913,6 +2534,52 @@ impl Effects {
     pub(crate) fn queue_save_failure_for_test(&self, owner: HWND, message: String) {
         let _ = self.saved.0.send((owner as usize, message));
     }
+
+    #[cfg(test)]
+    fn worker_pool_initialized_for_test(&self) -> bool {
+        self.workers
+            .as_ref()
+            .is_some_and(worker_coordinator::WorkerCoordinator::pool_initialized)
+    }
+
+    #[cfg(test)]
+    fn worker_capacity(&mut self) -> scheduler::Capacity {
+        self.workers_mut().capacity()
+    }
+
+    #[cfg(test)]
+    fn submit_test_worker(
+        &mut self,
+        id: u32,
+        request: workers::JobRequest,
+        maker: worker_coordinator::BodyMaker,
+    ) -> bool {
+        if observe::admits(Detail::Standard) {
+            note(id, WORKER_KIND, EffectEvent::Requested, 0, "");
+            self.remember_kind(id, WORKER_KIND);
+        }
+        let ok = self.workers_mut().submit(id, request, maker);
+        self.note_queue();
+        ok
+    }
+
+    #[cfg(test)]
+    fn spawn_blocking_effect_for_test(
+        &mut self,
+        id: u32,
+        work: impl FnOnce() -> Outcome + Send + 'static,
+    ) {
+        self.spawn(
+            id,
+            WorkOptions {
+                timeout: 0,
+                timed_out: Vec::new(),
+                finish_on_cancel: false,
+                unavailable: vec![11, 6],
+            },
+            move |_, _| work(),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1942,6 +2609,7 @@ pub(crate) fn discard_test_file_handles(tokens: Vec<u64>) {
 
 impl Drop for Effects {
     fn drop(&mut self) {
+        self.workers.take();
         for flight in self.flights.values() {
             flight.cancelled.cancel();
         }
@@ -1955,7 +2623,7 @@ impl Drop for Effects {
                 show_save_error(owner, &message);
             }
         }
-        files::collect_released();
+        handles::publish_page();
     }
 }
 
@@ -1972,6 +2640,74 @@ pub(crate) fn resolve_raster(
         .ok_or_else(|| "expected a raster capability".into())
 }
 
+/// A byte range of a file capability, checked on the window thread and
+/// read later on a worker (`buffer_bridge`). It holds the file open, so
+/// Roc may drop its handle once the command is sent.
+pub(crate) struct FileSlice {
+    entry: files::Entry,
+    start: u64,
+    len: u64,
+}
+
+impl FileSlice {
+    /// The number of bytes the slice reads.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Read the range. A file that shrank since the check fails.
+    pub(crate) fn read(&self) -> std::io::Result<Vec<u8>> {
+        self.entry.read_range(self.start, self.len)
+    }
+}
+
+/// The range `start..start + len` of file handle `token`. A folder, a
+/// decoded raster or a range outside the file is refused.
+pub(crate) fn resolve_file_slice(token: u64, start: u64, len: u64) -> Result<FileSlice> {
+    let entry = files::resolve(token)?;
+    if entry.folder.is_some() || entry.image.is_some() {
+        return Err("expected a file capability".into());
+    }
+    entry
+        .check_range(start, len)
+        .map_err(|error| format!("file range: {error}"))?;
+    Ok(FileSlice { entry, start, len })
+}
+
+/// Record one lifecycle event of effect `id`, if the observatory records
+/// effects. On a worker thread the turn is the job's id.
+#[inline]
+fn note(id: u32, kind: u16, event: EffectEvent, bytes: u64, outcome: &'static str) {
+    if observe::admits(Detail::Standard) {
+        observe::emit(observe::Record::Effect(observe::Effect {
+            effect_id: id,
+            kind,
+            event,
+            at: work::ticks(),
+            bytes,
+            outcome,
+            turn: observe::current_turn(),
+        }));
+    }
+}
+
+impl Outcome {
+    /// The size of the answer, for the observatory: the payload or the
+    /// worker's output, and pixel bytes for a decoded image.
+    fn bytes(&self) -> u64 {
+        match self {
+            Outcome::Bytes(payload) | Outcome::Progress(payload) => payload.len() as u64,
+            Outcome::Work { output, .. } => output.len() as u64,
+            Outcome::Raster(pixels) => pixels.bgra.len() as u64,
+            Outcome::Folder { .. }
+            | Outcome::FolderEntries { .. }
+            | Outcome::FolderOpen { .. }
+            | Outcome::Entry { .. }
+            | Outcome::FolderWrite { .. } => 0,
+        }
+    }
+}
+
 fn storage_error(error: io::Error) -> String {
     format!("could not update local storage: {error}")
 }
@@ -1981,6 +2717,26 @@ fn millis(ms: u32) -> Duration {
 fn put_string(output: &mut Vec<u8>, string: &str) {
     output.extend((string.len() as u32).to_le_bytes());
     output.extend(string.as_bytes());
+}
+
+fn read_declared_env(declared: &[String]) -> HashMap<String, String> {
+    read_declared_env_with(declared, |key| std::env::var_os(key))
+}
+
+fn read_declared_env_with(
+    declared: &[String],
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for key in declared {
+        if let Some(raw) = lookup(key)
+            && let Some(text) = raw.to_str()
+            && text.len() <= MAX_ENV_VALUE_BYTES
+        {
+            out.insert(key.clone(), text.to_owned());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1993,11 +2749,13 @@ mod tests {
             output: PathBuf::new(),
             local: Vec::new(),
             session: Vec::new(),
+            env: Vec::new(),
             initial_time: 0,
             live_time: false,
             live_http: false,
             live_entropy: false,
             regional: Default::default(),
+            machine_id: None,
             worker_limit,
         }
     }
@@ -2005,7 +2763,7 @@ mod tests {
     fn work_options() -> WorkOptions {
         WorkOptions {
             timeout: 0,
-            timeout_tag: 7,
+            timed_out: service_answer(true, 7, 0, &[]),
             finish_on_cancel: false,
             unavailable: vec![11, 6],
         }
@@ -2021,13 +2779,27 @@ mod tests {
     ) -> impl FnOnce(&Stop, &dyn Fn(Vec<u8>)) -> Outcome + Send + 'static {
         let gate = Arc::clone(gate);
         move |_, _| {
-            let (open, opened) = &*gate;
-            let mut open = open.lock().unwrap();
-            while !*open {
-                open = opened.wait(open).unwrap();
-            }
+            wait_open(&gate);
             Outcome::Bytes(vec![answer])
         }
+    }
+
+    /// Block until the test opens the gate. The deadline is far beyond any
+    /// healthy run; it turns a failed assertion that never opens the gate
+    /// into a panic instead of a worker thread stuck forever.
+    fn wait_open(gate: &Gate) {
+        const DEADLINE: Duration = Duration::from_secs(60);
+        let (open, opened) = &**gate;
+        let guard = open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_open, waited) = opened
+            .wait_timeout_while(guard, DEADLINE, |open| !*open)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            !waited.timed_out(),
+            "test gate stayed closed for {DEADLINE:?}; the test failed before opening it"
+        );
     }
 
     fn open(gate: &Gate) {
@@ -2056,6 +2828,182 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         answers
+    }
+
+    #[test]
+    fn the_observatory_records_effect_lifecycles_and_job_spans() {
+        use crate::observe::sqlite::{self, Db};
+        let _session = crate::observe::tests::session_lock();
+        if let Err(error) = sqlite::available() {
+            eprintln!("skipping: {error}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("roc-effects-observe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.db");
+        observe::start(observe::Config::new(path.clone(), Detail::Standard)).unwrap();
+
+        // Ids no other test uses, since every thread records while the
+        // session runs.
+        const CLOCK: u32 = 7_000_001;
+        const REGIONAL: u32 = 7_000_002;
+        const TIMER: u32 = 7_000_003;
+        const INTERVAL: u32 = 7_000_004;
+        const WORKER: u32 = 7_000_005;
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        let none = &mut Reader::new(&[]);
+        effects.start(CLOCK, 42, 0, &[], none).unwrap();
+        effects.start(REGIONAL, 43, 0, &[], none).unwrap();
+        let delay = 5u32.to_le_bytes();
+        effects
+            .start(TIMER, 3, 0, &[], &mut Reader::new(&delay))
+            .unwrap();
+        let delay = 60_000u32.to_le_bytes();
+        effects
+            .start(INTERVAL, 4, 0, &[], &mut Reader::new(&delay))
+            .unwrap();
+        assert_eq!(effects.kind_of(REGIONAL), Some(43));
+        effects.cancel(INTERVAL);
+        // A worker job whose scratch arena allocation is freed before it
+        // returns and whose remaining arena allocation is released wholesale
+        // when the job finishes.
+        struct TestBody<F: FnMut() + Send>(F);
+        impl<F: FnMut() + Send> preempt::JobBody for TestBody<F> {
+            fn execute(&mut self) {
+                (self.0)();
+            }
+        }
+        effects.submit_test_worker(
+            WORKER,
+            workers::JobRequest {
+                task: "example.org/heap/test".into(),
+                input: Vec::new(),
+                files: Vec::new(),
+                prep: None,
+                timeout: 0,
+                finish_on_cancel: false,
+                memory_expect_mib: 0,
+                memory_limit_mib: 0,
+                arrival_seq: 1,
+                stream: None,
+            },
+            worker_coordinator::BodyMaker::Closure(Arc::new(|_req, slot| {
+                Box::new(TestBody(move || {
+                    let scratch = crate::abi::RocList::owned_bytes(&vec![7u8; 1 << 20]);
+                    // SAFETY: The job holds the only reference to its list.
+                    unsafe { scratch.release_bytes() };
+                    // Leave one 4096-byte block live in the arena so wholesale
+                    // release records `retained_bytes` and `arena_released`.
+                    let _kept = crate::abi::RocList::owned_bytes(&[1; 4096]);
+                    *slot.lock().unwrap() = Some(Ok((vec![1], Vec::new())));
+                }))
+            })),
+        );
+        let answered = answers(&mut effects, &receive, 4);
+        assert_eq!(
+            answered.keys().copied().collect::<Vec<_>>(),
+            vec![CLOCK, REGIONAL, TIMER, WORKER]
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effects.work_done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(effects.work_done());
+        drop(effects);
+        observe::flush_thread();
+        observe::stop(observe::Ending::Normal);
+
+        let db = Db::open(&path, sqlite::OPEN_READWRITE).unwrap();
+        let rows = |sql: &str, columns| db.query_rows(sql, columns).unwrap();
+        let events = |id: u32| {
+            rows(
+                &format!(
+                    "SELECT e.event, e.kind, t.name, e.outcome, e.turn_id, e.bytes                      FROM effects AS e JOIN threads AS t ON t.id = e.thread_id                      WHERE e.effect_id = {id} ORDER BY e.ts_ns, e.id"
+                ),
+                6,
+            )
+        };
+        let field = |row: &Vec<Option<String>>, at: usize| row[at].clone().unwrap_or_default();
+        let names = |id: u32| {
+            events(id)
+                .iter()
+                .map(|row| field(row, 0))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(names(CLOCK), ["requested", "completed"]);
+        assert_eq!(
+            names(REGIONAL),
+            ["requested", "queued", "started", "completed"]
+        );
+        assert_eq!(names(TIMER), ["requested", "completed"]);
+        assert_eq!(names(INTERVAL), ["requested", "cancelled"]);
+        let regional = events(REGIONAL);
+        assert!(regional.iter().all(|row| field(row, 1) == "43"));
+        let ui = field(&regional[0], 2);
+        assert_eq!(
+            field(&regional[1], 2),
+            ui,
+            "queued on the requesting thread"
+        );
+        assert_eq!(field(&regional[2], 2), "roc-effect", "started on a worker");
+        assert_eq!(
+            field(&regional[3], 2),
+            "roc-effect",
+            "completed on a worker"
+        );
+        assert_ne!(ui, "roc-effect");
+        assert_eq!(field(&regional[3], 3), "ok");
+        assert!(field(&regional[3], 5).parse::<u64>().unwrap() > 0);
+        let job = field(&regional[2], 4);
+        assert_ne!(job, "0", "the job has its own id");
+        assert_eq!(field(&regional[3], 4), job);
+        assert_eq!(field(&events(CLOCK)[1], 3), "ok");
+        assert_eq!(field(&events(INTERVAL)[1], 1), "4");
+
+        let job = rows(
+            &format!(
+                "SELECT task, wait, peak_bytes, retained_bytes, outcome, \
+                 started_ns >= queued_ns AND ended_ns >= started_ns \
+                 FROM worker_jobs WHERE effect_id = {WORKER}"
+            ),
+            6,
+        );
+        assert_eq!(job.len(), 1, "{job:?}");
+        let number = |at: usize| field(&job[0], at).parse::<u64>().unwrap();
+        assert_eq!(field(&job[0], 0), "example.org/heap/test");
+        assert_eq!(field(&job[0], 1), "none");
+        assert!(
+            number(2) > 1 << 20,
+            "the peak counts the freed scratch list"
+        );
+        assert!(
+            (4096..8192).contains(&number(3)),
+            "the kept list is retained until wholesale arena release: {}",
+            number(3)
+        );
+        assert_eq!(field(&job[0], 4), "ok");
+        assert_eq!(number(5), 1);
+
+        let spans = rows(
+            &format!(
+                "SELECT t.name, s.depth, s.end_ns >= s.start_ns FROM spans AS s                  JOIN threads AS t ON t.id = s.thread_id                  WHERE s.span = 'effect-job' AND s.arg = {REGIONAL}"
+            ),
+            3,
+        );
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(
+            spans[0],
+            [
+                Some("roc-effect".into()),
+                Some("0".into()),
+                Some("1".into())
+            ]
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // effects-1: before the fix a cancelled job kept its slot until its
@@ -2156,7 +3104,7 @@ mod tests {
 
     #[test]
     fn raw_clipboard_denial_leaves_a_native_copy_and_its_fixture_available() {
-        roc_windows_register_clipboard();
+        install_clipboard();
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
         effects.spec = Some(SpecState::new(SpecOptions {
@@ -2164,11 +3112,13 @@ mod tests {
             output: PathBuf::new(),
             local: Vec::new(),
             session: Vec::new(),
+            env: Vec::new(),
             initial_time: 0,
             live_time: false,
             live_http: false,
             live_entropy: false,
             regional: Default::default(),
+            machine_id: None,
             worker_limit: 1,
         }));
         effects.spec_mut().unwrap().clipboard_busy = true;
@@ -2246,7 +3196,7 @@ mod tests {
             (tag, handles, body)
         }
 
-        roc_windows_register_files();
+        install_files();
         let root = Scratch(std::env::temp_dir().join(format!(
             "roc-effects-folders-{}-{}",
             std::process::id(),
@@ -2354,6 +3304,82 @@ mod tests {
         files::discard_entries(folder_tokens);
     }
 
+    // Folder services once timed out with an empty answer under their error
+    // tag and refused with Unavailable; the Roc readers' catch-all turned
+    // both, and anything malformed, into Unavailable.
+    #[test]
+    fn folder_services_answer_timeouts_and_refusals_with_their_own_codes() {
+        let pair = |options: WorkOptions| (options.timed_out, options.unavailable);
+        assert_eq!(
+            pair(folder_list_options(41)),
+            (
+                service_answer(true, 41, 0, &[2]),
+                service_answer(true, 41, 0, &[3])
+            )
+        );
+        assert_eq!(
+            pair(folder_list_options(52)),
+            (
+                service_answer(true, 52, 0, &[2]),
+                service_answer(true, 52, 0, &[3])
+            )
+        );
+        for tag in [48, 50] {
+            assert_eq!(
+                pair(folder_open_options(tag)),
+                (
+                    service_answer(true, tag, 0, &[4]),
+                    service_answer(true, tag, 0, &[5])
+                )
+            );
+        }
+        assert_eq!(
+            pair(bookmark_open_options()),
+            (
+                service_answer(true, 58, 0, &[3]),
+                service_answer(true, 58, 0, &[4])
+            )
+        );
+        assert_eq!(
+            pair(path_open_options(bookmarks::open_folder_err)),
+            (
+                service_answer(true, 60, 0, &[6]),
+                service_answer(true, 60, 0, &[7])
+            )
+        );
+        assert_eq!(
+            pair(path_open_options(bookmarks::open_file_err)),
+            (
+                service_answer(true, 62, 0, &[6]),
+                service_answer(true, 62, 0, &[7])
+            )
+        );
+        assert_eq!(
+            folder_write::error(64, folder_write::WriteError::Refused),
+            service_answer(true, 64, 0, &[8])
+        );
+
+        // A listing whose handle is not a held folder is Unavailable, not an
+        // empty answer.
+        install_files();
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        let mut request = Vec::new();
+        request.extend_from_slice(&0u64.to_le_bytes());
+        request.extend_from_slice(&0u64.to_le_bytes());
+        request.extend_from_slice(&16u16.to_le_bytes());
+        put_string(&mut request, "");
+        effects
+            .start(1, 40, 0, &[0], &mut Reader::new(&request))
+            .unwrap();
+        effects
+            .start(2, 47, 0, &[0], &mut Reader::new(&request))
+            .unwrap();
+        let answered = answers(&mut effects, &receive, 2);
+        assert_eq!(answered.get(&1), Some(&service_answer(true, 41, 0, &[1])));
+        assert_eq!(answered.get(&2), Some(&service_answer(true, 52, 0, &[1])));
+    }
+
     #[test]
     fn programmatic_pickers_return_unavailable_without_files_or_in_spec_mode() {
         let (send, receive) = mpsc::channel();
@@ -2403,7 +3429,7 @@ mod tests {
         assert_eq!(folder_answer, service_answer(true, 80, 0, &[]));
 
         // Registered FILES feature queues modal dialogs in live mode.
-        roc_windows_register_files();
+        install_files();
         let mut reader = Reader::new(&payload);
         let Some(ModalDialog::OpenAsk {
             id: 12,
@@ -2500,6 +3526,239 @@ mod tests {
         assert!(effects.idle());
     }
 
+    // With preemptive cancellation on the dedicated fiber pool, superseding a
+    // running Roc worker job stops it promptly without leaving orphaned threads
+    // or blocking non-worker effects on `pool.rs`.
+    #[test]
+    fn superseded_roc_jobs_preempt_promptly_and_do_not_block_effects() {
+        struct SpinBody<F: FnMut() + Send>(F);
+        impl<F: FnMut() + Send> preempt::JobBody for SpinBody<F> {
+            fn execute(&mut self) {
+                (self.0)();
+            }
+        }
+
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        let entered = Arc::new(AtomicUsize::new(0));
+
+        const LAST: u32 = 12;
+        for id in 1..=LAST {
+            if id > 1 {
+                effects.cancel(id - 1);
+            }
+            let entered_t = Arc::clone(&entered);
+            let is_last = id == LAST;
+            effects.submit_test_worker(
+                id,
+                workers::JobRequest {
+                    task: "supersede/spin".into(),
+                    input: vec![id as u8],
+                    files: Vec::new(),
+                    prep: None,
+                    timeout: 0,
+                    finish_on_cancel: false,
+                    memory_expect_mib: 1,
+                    memory_limit_mib: 0,
+                    arrival_seq: u64::from(id),
+                    stream: None,
+                },
+                worker_coordinator::BodyMaker::Closure(Arc::new(move |req, slot| {
+                    let entered_i = Arc::clone(&entered_t);
+                    Box::new(SpinBody(move || {
+                        entered_i.fetch_add(1, Ordering::AcqRel);
+                        if !is_last {
+                            preempt::enter_roc();
+                            let mut spin = 0u64;
+                            loop {
+                                spin = std::hint::black_box(spin.wrapping_add(1));
+                            }
+                        }
+                        *slot.lock().unwrap() = Some(Ok((req.input.clone(), Vec::new())));
+                    }))
+                })),
+            );
+            if !is_last {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while entered.load(Ordering::Acquire) < id as usize && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+
+        // Non-worker effects stay completely independent on `pool.rs`.
+        effects.spawn(100, work_options(), |_, _| Outcome::Bytes(vec![100]));
+
+        let got = answers(&mut effects, &receive, 2);
+        assert_eq!(got.get(&100), Some(&vec![100]));
+        assert!(
+            got.contains_key(&LAST),
+            "expected final worker job {LAST} to answer"
+        );
+        assert_eq!(got.len(), 2, "superseded jobs must not deliver answers");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effects.idle() && Instant::now() < deadline {
+            effects.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(effects.idle());
+    }
+
+    // workers-2: an observatory capture of a large app showed 90
+    // `roc-effect` threads for 90 jobs, never more than 20 at once: every
+    // job spawned a thread and its 8 MiB stack reservation, and left a
+    // `threads` row and a sampling handle behind it.
+    #[test]
+    fn many_worker_jobs_reuse_a_bounded_set_of_threads() {
+        const LIMIT: usize = 4;
+        const JOBS: u32 = 200;
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.spec = Some(SpecState::new(spec_options(LIMIT)));
+        let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        for id in 1..=JOBS {
+            let seen = Arc::clone(&seen);
+            effects.request = Some((id, 43));
+            effects.spawn(id, work_options(), move |_, _| {
+                seen.lock().unwrap().insert(std::thread::current().id());
+                std::thread::sleep(Duration::from_micros(200));
+                Outcome::Bytes(vec![id as u8])
+            });
+        }
+        assert_eq!(
+            answers(&mut effects, &receive, JOBS as usize).len(),
+            JOBS as usize
+        );
+        let threads = seen.lock().unwrap().len();
+        // A thread finishing a job is briefly neither busy nor idle, so a
+        // job started in that moment may get a new thread; a few spares
+        // absorb it from then on.
+        assert!(
+            threads <= 2 * LIMIT,
+            "{JOBS} jobs ran on {threads} threads with {LIMIT} admitted at once"
+        );
+        assert!(effects.pool.threads() <= 2 * LIMIT);
+    }
+
+    // A refresh that could not sample a fact once answered with the empty
+    // Timeout tag, so the app saw Refused instead of what went wrong.
+    #[test]
+    fn environment_refresh_names_the_fact_it_could_not_sample() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        let mut options = spec_options(1);
+        // The fixture's zone covers 100..=200, not the wall sample at 0.
+        options.regional = crate::spec::regional::Regional::read(
+            "span 100 200
+offset 100 60",
+        )
+        .unwrap();
+        effects.spec = Some(SpecState::new(options));
+
+        effects.start(1, 22, 0, &[], &mut Reader::new(&[])).unwrap();
+        let first = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            first.get(&1),
+            Some(&service_answer(
+                true,
+                ENVIRONMENT_UNSAMPLED,
+                0,
+                &[Unsampled::TimeZone as u8]
+            ))
+        );
+        assert_eq!(Unsampled::TimeZone as u8, 3);
+
+        effects.spec.as_mut().unwrap().simulated.now = 150;
+        effects.start(2, 22, 0, &[], &mut Reader::new(&[])).unwrap();
+        let second = answers(&mut effects, &receive, 1);
+        let snapshot = second.get(&2).unwrap();
+        assert_eq!(snapshot[..4], [32, 1, ENVIRONMENT_SNAPSHOT as u8, 0]);
+    }
+
+    // System services once timed out or were refused with the empty generic
+    // tag 7, which their readers' catch-all reported as Unavailable.
+    #[test]
+    fn system_services_answer_timeouts_and_refusals_in_their_own_tags() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        let gate: Gate = Arc::default();
+        effects.spawn(
+            1,
+            system_options(1, system::regional_failure),
+            stalled(&gate, 1),
+        );
+        effects.spawn(
+            2,
+            system_options(1, system::formatted_failure),
+            stalled(&gate, 2),
+        );
+        let timed_out = answers(&mut effects, &receive, 2);
+        open(&gate);
+        assert_eq!(timed_out.get(&1), Some(&service_answer(true, 45, 0, &[5])));
+        assert_eq!(timed_out.get(&2), Some(&service_answer(true, 46, 0, &[5])));
+
+        effects.spawn(3, system_options(0, system::formatted_failure), |_, _| {
+            panic!("simulated system service panic")
+        });
+        let refused = answers(&mut effects, &receive, 1);
+        assert_eq!(refused.get(&3), Some(&service_answer(true, 46, 0, &[2])));
+    }
+
+    // A file task the host could not run once answered 13 [3], which the
+    // app read as Unavailable, the same as a failed native read.
+    #[test]
+    fn file_task_the_host_could_not_run_answers_refused() {
+        install_files();
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.spec = Some(SpecState::new(spec_options(1)));
+        let gate: Gate = Arc::default();
+        effects.spawn(1, work_options(), stalled(&gate, 1));
+        for id in 2..=(1 + MAX_QUEUED as u32) {
+            effects.spawn(id, work_options(), stalled(&gate, 1));
+        }
+        assert_eq!(effects.queued.len(), MAX_QUEUED);
+
+        // The queue is full: a file read is refused with its own code.
+        let path = std::env::temp_dir().join(format!(
+            "roc-effects-refused-read-{}-{}",
+            std::process::id(),
+            files::next_token()
+        ));
+        std::fs::write(&path, b"hello").unwrap();
+        let (_, handles) = files::selection(vec![path.clone()]).unwrap();
+        let mut request = vec![1];
+        request.extend_from_slice(&0u64.to_le_bytes());
+        request.extend_from_slice(&5u64.to_le_bytes());
+        request.extend_from_slice(&16u64.to_le_bytes());
+        let read = 1_000_000;
+        effects
+            .start(read, 11, 0, &handles, &mut Reader::new(&request))
+            .unwrap();
+        let mut refused = None;
+        for event in receive.try_iter() {
+            if let Event::Turn {
+                handler, payload, ..
+            } = event
+                && handler == read
+            {
+                refused = Some(payload);
+            }
+        }
+        for id in 1..=(1 + MAX_QUEUED as u32) {
+            effects.cancel(id);
+        }
+        open(&gate);
+        files::discard_entries(handles);
+        let _ = std::fs::remove_file(path);
+        assert_eq!(refused, Some(files::task_error(files::FILE_REFUSED)));
+        assert_eq!(
+            files::task_error(files::FILE_REFUSED),
+            service_answer(true, 13, 0, &[4])
+        );
+    }
+
     #[test]
     fn panicking_worker_releases_slots_and_delivers_unavailable() {
         let (send, receive) = mpsc::channel();
@@ -2522,7 +3781,7 @@ mod tests {
 
     #[test]
     fn dropping_undelivered_files_event_reclaims_handle_table_entries() {
-        roc_windows_register_files();
+        install_files();
         let root = std::env::temp_dir().join(format!(
             "roc-effects-drop-event-{}-{}",
             std::process::id(),
@@ -2550,5 +3809,236 @@ mod tests {
         assert!(files::resolve(token).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[should_panic(expected = "real modal UI in unit test: save error message box")]
+    fn unit_tests_panic_before_showing_real_modal_ui() {
+        let dialog = ModalDialog::SaveError {
+            owner: null_mut(),
+            message: "disk full".into(),
+        };
+        let _ = dialog.run();
+    }
+
+    #[test]
+    fn spec_runs_refuse_real_modal_ui_even_when_a_test_opts_in() {
+        register_files_for_tests();
+        let _allowed = allow_modal_ui_for_test();
+        crate::set_spec_active(true);
+        let refused = ModalDialog::Folder {
+            owner: null_mut(),
+            node: 1,
+            handler: 2,
+        }
+        .run();
+        crate::set_spec_active(false);
+        let Err(error) = refused else {
+            panic!("a spec run must never show a folder picker");
+        };
+        assert!(error.contains("folder picker"), "{error}");
+        assert!(error.contains("(files …) or (folder …)"), "{error}");
+    }
+
+    #[test]
+    fn machine_id_serves_live_and_deterministic_or_overridden_spec_values() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        // Reject handles.
+        assert!(
+            effects
+                .start(1, system::MACHINE_ID_KIND, 0, &[42], &mut Reader::new(&[]))
+                .is_err()
+        );
+
+        // Live mode returns tag 86 with a 64-char lowercase hex SHA-256 fingerprint.
+        effects
+            .start(2, system::MACHINE_ID_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let live = answers(&mut effects, &receive, 1);
+        let live_payload = live.get(&2).unwrap();
+        assert!(live_payload.starts_with(&[32, 1, 86, 0]));
+        assert_eq!(live_payload[12], 0);
+        let mut reader = Reader::new(&live_payload[13..]);
+        let live_id = reader.string().unwrap();
+        assert!(reader.done());
+        assert_eq!(live_id.len(), 64);
+
+        // Spec mode without override returns deterministic default machine ID.
+        effects.spec = Some(SpecState::new(spec_options(1)));
+        effects
+            .start(3, system::MACHINE_ID_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let spec_default = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            spec_default.get(&3),
+            Some(&system::machine_id_answer(
+                0,
+                &system::spec_default_machine_id()
+            ))
+        );
+
+        // Spec mode with override returns the configured machine ID.
+        let mut custom = spec_options(1);
+        custom.machine_id = Some("other-machine-fingerprint".into());
+        effects.spec = Some(SpecState::new(custom));
+        effects
+            .start(4, system::MACHINE_ID_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let spec_override = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            spec_override.get(&4),
+            Some(&system::machine_id_answer(0, "other-machine-fingerprint"))
+        );
+    }
+
+    #[test]
+    fn locale_info_serves_live_and_spec_values() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        // Reject handles.
+        assert!(
+            effects
+                .start(1, system::LOCALE_INFO_KIND, 0, &[42], &mut Reader::new(&[]))
+                .is_err()
+        );
+
+        // Live mode returns tag 87 with all 12 locale fields.
+        effects
+            .start(2, system::LOCALE_INFO_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let live = answers(&mut effects, &receive, 1);
+        let live_payload = live.get(&2).unwrap();
+        assert!(live_payload.starts_with(&[32, 1, 87, 0]));
+        assert_eq!(live_payload[12], 0);
+        let mut reader = Reader::new(&live_payload[13..]);
+        assert!(!reader.string().unwrap().is_empty()); // locale_tag
+        assert!(!reader.string().unwrap().is_empty()); // decimal_separator
+        let _ = reader.string().unwrap(); // grouping_separator
+        assert!(!reader.string().unwrap().is_empty()); // grouping
+        assert!(!reader.string().unwrap().is_empty()); // currency_symbol
+        let _ = reader.u8().unwrap(); // currency_decimals
+        let _ = reader.u8().unwrap(); // currency_positive_format
+        let _ = reader.u8().unwrap(); // currency_negative_format
+        assert!(!reader.string().unwrap().is_empty()); // negative_sign
+        assert!(!reader.string().unwrap().is_empty()); // list_separator
+        assert!(!reader.string().unwrap().is_empty()); // short_date_pattern
+        assert!(!reader.string().unwrap().is_empty()); // short_time_pattern
+        assert!(reader.done());
+
+        // Spec mode returns deterministic US-English conventions with the spec locale tag.
+        let spec = spec_options(1);
+        let expected = crate::regional::LocaleInfo::simulated(&spec.regional.locale);
+        effects.spec = Some(SpecState::new(spec));
+        effects
+            .start(3, system::LOCALE_INFO_KIND, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let simulated = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            simulated.get(&3),
+            Some(&system::locale_info_answer(0, Some(&expected)))
+        );
+    }
+
+    #[test]
+    fn declared_env_reads_allowlist_only_and_handles_edge_cases() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let declared = vec![
+            "APP_FLAG".to_owned(),
+            "APP_EMPTY".to_owned(),
+            "APP_UNSET".to_owned(),
+            "APP_MAX".to_owned(),
+            "APP_TOO_LARGE".to_owned(),
+            "APP_BAD_UTF16".to_owned(),
+        ];
+        let mut queried = Vec::new();
+        let exact_max = "x".repeat(MAX_ENV_VALUE_BYTES);
+        let over_max = "x".repeat(MAX_ENV_VALUE_BYTES + 1);
+        let env = read_declared_env_with(&declared, |key| {
+            queried.push(key.to_owned());
+            match key {
+                "APP_FLAG" => Some(OsString::from("1")),
+                "APP_EMPTY" => Some(OsString::new()),
+                "APP_UNSET" => None,
+                "APP_MAX" => Some(OsString::from(exact_max.as_str())),
+                "APP_TOO_LARGE" => Some(OsString::from(over_max.as_str())),
+                "APP_BAD_UTF16" => Some(OsString::from_wide(&[0xD800])),
+                _ => panic!("queried undeclared key: {key}"),
+            }
+        });
+        assert_eq!(queried, declared);
+        assert_eq!(env.get("APP_FLAG").map(String::as_str), Some("1"));
+        assert_eq!(env.get("APP_EMPTY").map(String::as_str), Some(""));
+        assert_eq!(env.get("APP_UNSET"), None);
+        assert_eq!(
+            env.get("APP_MAX").map(String::len),
+            Some(MAX_ENV_VALUE_BYTES)
+        );
+        assert_eq!(env.get("APP_TOO_LARGE"), None);
+        assert_eq!(env.get("APP_BAD_UTF16"), None);
+    }
+
+    #[test]
+    fn declared_env_live_reads_and_spec_isolation() {
+        let live_windir = std::env::var("WINDIR").expect("WINDIR is always set on Windows");
+        let declarations = Declarations {
+            env_vars: vec![
+                "WinDir".into(),
+                "APP_EXPERIMENTAL_FEATURES".into(),
+                "APP_EMPTY".into(),
+            ],
+            ..Declarations::default()
+        };
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, declarations).unwrap();
+
+        // Live startup reads only declared keys case-insensitively and preserves declared spelling.
+        assert_eq!(effects.boot_env("WinDir"), Some(live_windir));
+        assert_eq!(effects.boot_env("WINDIR"), None);
+        assert_eq!(effects.boot_env("PATH"), None);
+
+        // Configuring spec mode completely clears host process env and maps only declared spec env.
+        let mut options = spec_options(1);
+        options.env = vec![
+            ("app_experimental_features".into(), "1".into()),
+            ("APP_EMPTY".into(), String::new()),
+            ("UNDECLARED_SECRET".into(), "must-not-leak".into()),
+        ];
+        effects.configure_spec(options).unwrap();
+
+        assert_eq!(effects.boot_env("WinDir"), None);
+        assert_eq!(
+            effects.boot_env("APP_EXPERIMENTAL_FEATURES"),
+            Some("1".into())
+        );
+        assert_eq!(effects.boot_env("APP_EMPTY"), Some(String::new()));
+        assert_eq!(effects.boot_env("UNDECLARED_SECRET"), None);
+
+        // Environment refresh (service kind 22) carries the exact same declared env snapshot in section 12.
+        effects.start(7, 22, 0, &[], &mut Reader::new(&[])).unwrap();
+        let reply = answers(&mut effects, &receive, 1);
+        let bytes = reply.get(&7).unwrap();
+        assert!(bytes.starts_with(&[32, 1, 31, 0]));
+        let mut frame = Reader::new(&bytes[12..]);
+        let mut section_12 = None;
+        while !frame.done() {
+            let tag = frame.u8().unwrap();
+            let len = frame.u32().unwrap() as usize;
+            let body = frame.raw(len).unwrap();
+            if tag == 12 {
+                section_12 = Some(body);
+            }
+        }
+        let mut pairs = Reader::new(section_12.expect("missing section 12 in snapshot"));
+        assert_eq!(pairs.u32().unwrap(), 2);
+        assert_eq!(pairs.str().unwrap(), "APP_EXPERIMENTAL_FEATURES");
+        assert_eq!(pairs.str().unwrap(), "1");
+        assert_eq!(pairs.str().unwrap(), "APP_EMPTY");
+        assert_eq!(pairs.str().unwrap(), "");
+        assert!(pairs.done());
     }
 }

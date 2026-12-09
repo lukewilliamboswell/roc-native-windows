@@ -6,23 +6,22 @@ use crate::capture::{self, Recorder};
 use crate::civil::{Kind as CivilKind, Value as CivilValue};
 use crate::controls::progress::Progress;
 use crate::effects::SpecOptions;
-use crate::native_snapshot::NativeSnapshot;
 use crate::spec::plan::{Locator, MAX_PLAN_BYTES, Mode, PROTOCOL, Plan, Step, valid_file_name};
 use crate::surface_input::Phase;
 use crate::surfaces::{OwnedWindow, SurfaceRegistry};
-use crate::view::Control;
 use crate::wire::{Key, Kind};
-use crate::work::Op;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
-use windows_sys::Win32::UI::Controls::{TCN_SELCHANGE, WM_MOUSEHOVER, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Controls::{WM_MOUSEHOVER, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -40,7 +39,8 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
     let workspace = plan_path
         .parent()
         .ok_or("spec plan needs a parent directory")?;
-    let (options, size) = read_setup(&plan, workspace, &output)?;
+    let (options, size, io) = read_setup(&plan, workspace, &output)?;
+    crate::spec::io::install(io)?;
     let failure_picture =
         std::env::var("ROC_WINDOWS_SPEC_FAILURE_SCREENSHOT").is_ok_and(|value| value == "1");
     let recording = std::env::var("ROC_WINDOWS_SPEC_RECORD").unwrap_or_default();
@@ -101,6 +101,7 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
         measuring = step.command != "expect-work";
         let result = perform(&mut windows, step, &mut capture, started)
             .and_then(|()| pump(&mut windows, &mut capture, started))
+            .and_then(|()| crate::spec::io::check_failure())
             .and_then(|()| match verify {
                 true => {
                     let spans = crate::work::Spans::now();
@@ -125,6 +126,18 @@ pub(super) fn run(window: OwnedWindow, plan_path: &Path) -> Result<()> {
             return Err(step.problem(problem));
         }
     }
+    crate::spec::io::check_failure()?;
+    if crate::spec::io::recording_requested() {
+        let out = capture.output.join("fixtures");
+        let (written, unused) = crate::spec::io::with(|io| io.write_recordings(&out))
+            .unwrap_or(Ok(Default::default()))?;
+        for path in written {
+            println!("recorded {path}");
+        }
+        for path in unused {
+            println!("not run {path}");
+        }
+    }
     capture.finish(started.elapsed())?;
     println!("PASS {}", plan.name);
     println!("{PROTOCOL} done");
@@ -142,18 +155,22 @@ fn read_setup(
     plan: &Plan<'_>,
     workspace: &Path,
     output: &Path,
-) -> Result<(SpecOptions, (i32, i32))> {
+) -> Result<(SpecOptions, (i32, i32), crate::spec::io::SpecIo)> {
     let demo = plan.mode == Mode::Demo;
+    let mut io = crate::spec::io::SpecIo::new(crate::spec::io::recording_requested());
+    io.allow_recording(crate::spec::io::recording_allowed_hosts());
     let mut options = SpecOptions {
         storage: workspace.join("storage"),
         output: output.to_owned(),
         local: Vec::new(),
         session: Vec::new(),
+        env: Vec::new(),
         initial_time: 0,
         live_time: demo,
         live_http: demo,
         live_entropy: demo,
         regional: crate::spec::regional::Regional::default(),
+        machine_id: None,
         worker_limit: 32,
     };
     let mut size = (640, 520);
@@ -163,6 +180,12 @@ fn read_setup(
         .take_while(|step| step.command.starts_with("setup-"))
     {
         let parse = |problem| step.problem(problem);
+        if io
+            .setup(step.command, &step.args, read_io_fixture)
+            .map_err(parse)?
+        {
+            continue;
+        }
         match (step.command, step.args.as_slice()) {
             ("setup-initial-time", [value]) => {
                 options.initial_time = number(value).map_err(parse)?
@@ -181,11 +204,23 @@ fn read_setup(
                     .map_err(|_| step.problem("expected a UTF-8 regional fixture"))?;
                 options.regional = crate::spec::regional::Regional::read(text).map_err(parse)?;
             }
+            ("setup-machine-id", [value]) => {
+                if value.is_empty() {
+                    return Err(step.problem("machine-id must not be empty"));
+                }
+                options.machine_id = Some((*value).into());
+            }
             ("setup-local-storage", [key, value]) => {
                 options.local.push(((*key).into(), (*value).into()))
             }
             ("setup-session-storage", [key, value]) => {
                 options.session.push(((*key).into(), (*value).into()))
+            }
+            ("setup-env", [key, value]) => {
+                if key.is_empty() || key.contains('=') || key.contains('\0') {
+                    return Err(step.problem("env name must be nonempty and contain no '=' or NUL"));
+                }
+                options.env.push(((*key).into(), (*value).into()));
             }
             ("setup-worker-pool", [count]) => {
                 options.worker_limit = number(count).map_err(parse)?;
@@ -205,7 +240,7 @@ fn read_setup(
             _ => return Err(step.problem("unknown setup or invalid arguments")),
         }
     }
-    Ok((options, size))
+    Ok((options, size, io))
 }
 
 /// A new WS_VSCROLL window shows its scrollbar until a range is set. Give
@@ -291,8 +326,13 @@ fn verify_fresh(windows: &Windows) -> Result<()> {
         for _ in 0..3 {
             let mut resized = false;
             for surface in surfaces.iter().filter(|surface| !surface.is_dialog) {
-                if let Some(fresh) = twin.handle(surface.id) {
-                    resized |= match_client(fresh, surface.handle)?;
+                if let Some(fresh) = twin.handle(surface.id)
+                    && match_client(fresh, surface.handle)?
+                {
+                    resized = true;
+                    if let Some(target) = twin.at_mut(surface.id) {
+                        target.resize(&app.tree)?;
+                    }
                 }
             }
             twin.sync(&app.tree)?;
@@ -302,23 +342,9 @@ fn verify_fresh(windows: &Windows) -> Result<()> {
         }
         let mut problems = Vec::new();
         for surface in &surfaces {
-            match (
-                app.surface.at(surface.id),
-                twin.at(surface.id),
-                twin.handle(surface.id),
-            ) {
-                (Some(incremental), Some(fresh), Some(fresh_window)) => {
-                    let ours = NativeSnapshot::take(surface.handle, incremental, &app.tree);
-                    let theirs = NativeSnapshot::take(fresh_window, fresh, &app.tree);
-                    let lines = ours.differences(&theirs, &app.tree);
-                    if !lines.is_empty() {
-                        problems.push(format!(
-                            "window {}: synced {}; fresh {}",
-                            surface.id,
-                            crate::native_snapshot::geometry(surface.handle),
-                            crate::native_snapshot::geometry(fresh_window)
-                        ));
-                    }
+            match (app.surface.at(surface.id), twin.at(surface.id)) {
+                (Some(incremental), Some(fresh)) => {
+                    let lines = incremental.verify_matches(fresh);
                     problems.extend(
                         lines
                             .into_iter()
@@ -489,8 +515,10 @@ impl Windows {
                 // messages flowing without applying queued desktop input.
                 if !desktop_input(message.message) {
                     let _paint = (message.message == WM_PAINT).then(|| {
-                        crate::work::touch(Op::Paint, message.hwnd as usize);
-                        crate::work::span(crate::work::Span::Paint)
+                        (
+                            crate::work::paint(message.hwnd as usize),
+                            crate::work::span(crate::work::Span::Paint),
+                        )
                     });
                     DispatchMessageW(&message);
                 }
@@ -597,33 +625,25 @@ fn perform(
         }
         ("expect-work", triples) => {
             // Let the previous step's work settle before reading it. Images
-            // the step queued count as its work, so wait for them: when the
-            // worker finishes is timing, what it does is not.
+            // and buffers the step queued count as its work, so wait for
+            // them: when the worker finishes is timing, what it does is not.
             pump(windows, capture, started)?;
             let begin = Instant::now();
             while !windows.exited
-                && !with_app(|app| Ok(app.rasters.ready()))?
+                && !with_app(|app| Ok(app.rasters.ready() && app.buffers.ready()))?
                 && begin.elapsed() < WORK_LIMIT
             {
                 settle();
                 pump(windows, capture, started)?;
             }
             let work = crate::work::since_mark();
-            // The CLI keeps a passing spec's output to itself, so the report
-            // goes next to the step's other artifacts.
-            if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
-                use std::io::Write;
-                let line = capture.ledger.line(&work);
-                let report = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(capture.output.join("work.txt"))
-                    .and_then(|mut file| writeln!(file, "{line}"));
-                if let Err(error) = report {
-                    eprintln!("could not write the work report: {error}");
-                }
+            let checked = crate::work::check(&work, triples);
+            // While the observatory records, each measured step is a
+            // spec_steps row. See docs/spec-runner.adoc#work-report.
+            if crate::observe::on() {
+                capture.ledger.record(&work, triples, checked.is_ok());
             }
-            crate::work::check(&work, triples)
+            checked
         }
         ("screenshot", [stem]) => {
             capture.screenshot(windows.default.ok_or("no live window to capture")?, stem)
@@ -647,13 +667,14 @@ struct Capture {
     ledger: Ledger,
 }
 
-/// What a `work.txt` line needs beyond the counters: the step being
-/// measured, and the handles and spans as that step began.
+/// What a spec_steps row needs beyond the counters: the step being
+/// measured, and the clock, handles and spans as that step began.
 struct Ledger {
     spec: String,
     test: String,
     /// Line, column, command and arguments of the step since the mark.
     step: Option<(usize, usize, String, Vec<String>)>,
+    start: u64,
     handles: (u32, u32),
     spans: crate::work::Spans,
     /// Spans the verify mode spent since the mark.
@@ -666,7 +687,8 @@ impl Ledger {
             spec: String::new(),
             test: String::new(),
             step: None,
-            // The mount's report counts from before the app started.
+            // The mount's row counts from before the app started.
+            start: crate::work::ticks(),
             handles: crate::native::gui_handles(),
             spans: crate::work::Spans::default(),
             excluded: crate::work::Spans::default(),
@@ -680,6 +702,7 @@ impl Ledger {
             step.command.to_owned(),
             step.args.iter().map(|arg| (*arg).to_owned()).collect(),
         ));
+        self.start = crate::work::ticks();
         self.handles = crate::native::gui_handles();
         self.spans = crate::work::Spans::now();
         self.excluded = crate::work::Spans::default();
@@ -689,73 +712,46 @@ impl Ledger {
         self.excluded = self.excluded.plus(&crate::work::Spans::since(start));
     }
 
-    /// One JSON object for `work.txt`. See docs/spec-runner.adoc#work-report.
-    fn line(&self, work: &crate::work::Work) -> String {
+    /// Record the measured step's work as a spec_steps row. A probe
+    /// before any other step measures the mount, as line 0.
+    fn record(&self, work: &crate::work::Work, triples: &[&str], passed: bool) {
         use crate::work::{Op, Span};
-        use std::fmt::Write;
         let spans = crate::work::Spans::since(self.spans).minus(&self.excluded);
         let (gdi, user) = crate::native::gui_handles();
-        let mut line = String::from("{\"v\": 1, \"work\": {");
-        for (index, &op) in Op::ALL.iter().enumerate() {
-            let comma = if index == 0 { "" } else { ", " };
-            let _ = write!(line, "{comma}\"{}\": {}", op.name(), work.get(op));
-        }
-        line.push_str("}, \"spans_us\": {");
-        for (index, &span) in Span::ALL.iter().enumerate() {
-            let comma = if index == 0 { "" } else { ", " };
-            let _ = write!(line, "{comma}\"{}\": {}", span.name(), spans.micros(span));
-        }
-        line.push_str("}, \"span_calls\": {");
-        for (index, &span) in Span::ALL.iter().enumerate() {
-            let comma = if index == 0 { "" } else { ", " };
-            let _ = write!(line, "{comma}\"{}\": {}", span.name(), spans.calls(span));
-        }
-        let _ = write!(
-            line,
-            "}}, \"gdi_before\": {}, \"gdi_after\": {gdi}, \"user_before\": {}, \"user_after\": {user}, \"peak_working_set\": {}, \"roc_turns\": {}, \"command_bytes\": {}, \"raster_queued\": {}, \"raster_dropped\": {}",
-            self.handles.0,
-            self.handles.1,
-            crate::native::peak_working_set(),
-            work.get(Op::RocTurn),
-            work.get(Op::CommandBytes),
-            work.get(Op::RasterQueued),
-            work.get(Op::RasterDropped),
-        );
-        let (at, column, name, args) = match &self.step {
-            Some((at, column, name, args)) => (*at, *column, name.as_str(), args.as_slice()),
-            None => (0, 0, "mount", &[][..]),
+        let (line, column, step, args) = match &self.step {
+            Some((line, column, name, args)) => (*line, *column, name.as_str(), args.clone()),
+            None => (0, 0, "mount", Vec::new()),
         };
-        let _ = write!(
-            line,
-            ", \"line\": {at}, \"column\": {column}, \"spec\": {}, \"test\": {}, \"step\": {}, \"args\": [{}]}}",
-            json_str(&self.spec),
-            json_str(&self.test),
-            json_str(name),
-            args.iter()
-                .map(|arg| json_str(arg))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        line
+        crate::observe::emit(crate::observe::Record::SpecStep(Box::new(
+            crate::observe::SpecStep {
+                spec: self.spec.clone(),
+                test: self.test.clone(),
+                step: step.to_owned(),
+                args,
+                line: line as u32,
+                column: column as u32,
+                start: self.start,
+                end: crate::work::ticks(),
+                work: Op::ALL
+                    .iter()
+                    .map(|&op| (op, work.get(op)))
+                    .filter(|&(_, count)| count != 0)
+                    .collect(),
+                spans: Span::ALL
+                    .iter()
+                    .map(|&span| (span, spans.ticks(span), spans.calls(span)))
+                    .filter(|&(_, _, calls)| calls != 0)
+                    .collect(),
+                gdi_before: self.handles.0,
+                gdi_after: gdi,
+                user_before: self.handles.1,
+                user_after: user,
+                peak_working_set: crate::native::peak_working_set(),
+                expectation: triples.join(" "),
+                passed,
+            },
+        )));
     }
-}
-
-fn json_str(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 impl Capture {
@@ -828,8 +824,29 @@ impl App {
                     return Err("close-window needs a window and dismiss needs a dialog".into());
                 }
                 self.prepare_surface(&surface, true)?;
-                self.request_close(surface.id)
+                if self.surface.at(surface.id).is_some() {
+                    self.request_close(surface.id)
+                } else if self.tree.event(surface.id, "overlay-dismiss").is_some() {
+                    self.deliver_control_event(surface.id, "overlay-dismiss", "close".to_owned())
+                } else {
+                    self.deliver_control_event(surface.id, "close-request", String::new())
+                }
             }
+            ("expect-dialog", [title]) => {
+                let locator = Locator {
+                    dialog: Some(*title),
+                    ..Locator::default()
+                };
+                self.one_surface(&locator).map(|_| ())
+            }
+            ("expect-dialog", _) => {
+                let (locator, args) = Locator::read(&step.args)?;
+                if !args.is_empty() || locator.dialog.is_none() || !locator.controls.is_empty() {
+                    return Err("expect-dialog needs a dialog title or locator".into());
+                }
+                self.one_surface(&locator).map(|_| ())
+            }
+            ("tab" | "shift-tab", []) => self.spec_tab(step.command == "shift-tab"),
             ("folder", []) => Ok(()),
             ("folder", [name]) => self.spec_folder(name),
             ("clipboard-busy", []) => {
@@ -853,7 +870,10 @@ impl App {
             }
             ("run-effect", [count]) => self.run_simulated(number(count)?),
             ("set-wall-time", [value]) => {
-                self.effects.spec_mut()?.simulated.now = number(value)?;
+                self.effects
+                    .spec_mut()?
+                    .simulated
+                    .set_wall_time(number(value)?);
                 Ok(())
             }
             ("random-bytes", [count, path]) => {
@@ -979,7 +999,7 @@ impl App {
             }
             (
                 "pointer-down" | "pointer-move" | "pointer-up" | "pointer-cancel" | "key-press"
-                | "set-slider" | "expect-slider",
+                | "set-slider" | "expect-slider" | "set-range" | "expect-range",
                 _,
             ) => self.control_step(step),
             (
@@ -987,7 +1007,8 @@ impl App {
                 | "expect-text" | "expect-checked" | "expect-disabled" | "select"
                 | "expect-selection" | "set-date" | "expect-date" | "set-time" | "expect-time"
                 | "press-escape" | "expect-invalid" | "expect-progress" | "expand" | "collapse"
-                | "expect-expanded" | "drop-files" | "files-at" | "folder-at",
+                | "expect-expanded" | "drop-files" | "files-at" | "folder-at" | "focus"
+                | "expect-focus",
                 _,
             ) => self.control_step(step),
             (
@@ -1013,6 +1034,9 @@ impl App {
                 _,
             ) => self.control_step(step),
             ("expect-shader" | "expect-shader-pixel", _) => self.control_step(step),
+            ("wheel" | "ctrl-wheel" | "pinch" | "drag" | "expect-canvas-pixel", _) => {
+                self.control_step(step)
+            }
             _ => Err("unknown step or invalid arguments".into()),
         }
     }
@@ -1029,10 +1053,12 @@ impl App {
     }
 
     fn spec_files_on(&mut self, key: Key, args: &[&str]) -> Result<()> {
-        if !matches!(&self.tree.node(key).kind, Kind::Element(tag) if tag == "ui-file-button") {
+        let picker = self.tree.node(key);
+        if !matches!(&picker.kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag) && picker.attr("spec-kind") == Some("file-button"))
+        {
             return Err("files requires a file-button".into());
         }
-        if self.surface.active()?.spec_disabled(key)? {
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
             return Err("the file picker is disabled".into());
         }
         let (node, listener) = self
@@ -1072,10 +1098,12 @@ impl App {
     }
 
     fn spec_folder_on(&mut self, key: Key, fixture: Option<&str>) -> Result<()> {
-        if !matches!(&self.tree.node(key).kind, Kind::Element(tag) if tag == "ui-folder-button") {
+        let picker = self.tree.node(key);
+        if !matches!(&picker.kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag) && picker.attr("spec-kind") == Some("folder-button"))
+        {
             return Err("folder requires a folder-button".into());
         }
-        if self.surface.active()?.spec_disabled(key)? {
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
             return Err("the folder picker is disabled".into());
         }
         let Some(fixture) = fixture else {
@@ -1149,17 +1177,55 @@ impl App {
                 }
                 Ok(())
             }
-            ("key-press", [name]) => self.spec_key(key, name),
+            ("key-press", [name]) => {
+                let node = self.tree.node(key);
+                if node.listens("keydown") || node.listens("keyup") {
+                    self.spec_key(key, name)
+                } else if matches!(&node.kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+                {
+                    self.spec_scene_key(&surface, key, name)
+                } else {
+                    self.spec_key(key, name)
+                }
+            }
             ("expect-slider", [value]) => {
-                let (_, actual) = self.surface.active()?.spec_slider(key, None)?;
+                let (_, actual) = self.surface.active()?.spec_slider(&self.tree, key)?;
                 expect(actual, number(value)?)
             }
             ("set-slider", [value]) => {
-                let (handle, _) = self
-                    .surface
-                    .active()?
-                    .spec_slider(key, Some(number(value)?))?;
-                self.slider_changed(handle)
+                let wanted: i32 = number(value)?;
+                let active = self.surface.active()?;
+                if active.spec_disabled(&self.tree, key)? {
+                    return Err("control is disabled".into());
+                }
+                let (target, _) = active.spec_slider(&self.tree, key)?;
+                self.deliver_control_event(target, "a11y-action", format!("set-value:{wanted}"))
+            }
+            ("expect-range", [low, high]) => {
+                let (_, actual) = self.surface.active()?.spec_range_slider(&self.tree, key)?;
+                expect(actual, (number(low)?, number(high)?))
+            }
+            ("set-range", [low, high]) => {
+                let (new_low, new_high): (i32, i32) = (number(low)?, number(high)?);
+                let active = self.surface.active()?;
+                if active.spec_disabled(&self.tree, key)? {
+                    return Err("control is disabled".into());
+                }
+                let ((low_key, high_key), (_, old_high)) =
+                    active.spec_range_slider(&self.tree, key)?;
+                let steps = if new_low > old_high {
+                    [(high_key, new_high), (low_key, new_low)]
+                } else {
+                    [(low_key, new_low), (high_key, new_high)]
+                };
+                for (thumb_key, value) in steps {
+                    self.deliver_control_event(
+                        thumb_key,
+                        "a11y-action",
+                        format!("set-value:{value}"),
+                    )?;
+                }
+                Ok(())
             }
             ("expect-shader", [status]) => {
                 expect(self.surface.active()?.shader_status(key)?, *status)
@@ -1169,67 +1235,91 @@ impl App {
                     .surface
                     .active()?
                     .shader_pixel(key, number(x)?, number(y)?)?;
-                let hex = hex.strip_prefix('#').unwrap_or(hex);
-                if hex.len() != 6 || !hex.bytes().all(|value| value.is_ascii_hexdigit()) {
-                    return Err("shader color must be six RGB hex digits".into());
-                }
-                let wanted = [0, 2, 4].map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap());
-                let tolerance: u8 = number(tolerance)?;
-                if pixel
-                    .iter()
-                    .zip(wanted)
-                    .any(|(&actual, wanted)| actual.abs_diff(wanted) > tolerance)
-                {
-                    return Err(format!(
-                        "expected shader pixel {wanted:?} Â± {tolerance}, got {pixel:?}"
-                    ));
-                }
-                Ok(())
+                expect_pixel("shader", pixel, hex, tolerance)
+            }
+            ("wheel" | "ctrl-wheel" | "pinch" | "drag", _) => {
+                self.spec_canvas_gesture(&surface, key, step.command, args)
+            }
+            ("expect-canvas-pixel", [x, y, hex, tolerance]) => {
+                let host = self.spec_scene_host(&surface, key)?;
+                let pixel = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .spec_pixel(host_scene::NodeId(key as u64), number(x)?, number(y)?)?;
+                expect_pixel("canvas", pixel, hex, tolerance)
             }
             ("expect-visible", []) => Ok(()),
+            ("focus", []) => self.spec_focus(&surface, key),
+            ("expect-focus", []) => self.spec_expect_focus(&surface, key),
             ("drop-files", files) => self.spec_drop(Some(key), files),
             ("files-at", files) => self.spec_files_on(key, files),
             ("folder-at", []) => self.spec_folder_on(key, None),
             ("folder-at", [name]) => self.spec_folder_on(key, Some(name)),
-            ("expect-text", [expected]) => {
-                expect(self.surface.active()?.spec_text(key)?.as_str(), *expected)
-            }
-            ("expect-checked", [value]) => {
-                let active = self.surface.active()?;
-                if active.spec_handle(key).is_none() || !active.kind(key).is_checkbox() {
-                    return Err("expect-checked requires a checkbox".into());
-                }
-                expect(active.check_state(key), *value)
-            }
+            ("expect-text", [expected]) => expect(
+                self.surface.active()?.spec_text(&self.tree, key)?.as_str(),
+                *expected,
+            ),
+            ("expect-checked", [value]) => expect(
+                self.surface.active()?.spec_checked(&self.tree, key)?,
+                *value,
+            ),
             ("press-enter", []) => {
-                let focused = self
-                    .surface
-                    .active()?
-                    .spec_handle(key)
-                    .ok_or("locator is not a native control")?;
-                if !self.commit_civil(focused)? {
-                    self.enter(focused, None)?;
+                if !matches!(
+                    &self.tree.node(key).kind,
+                    Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                ) {
+                    return Err("locator is not a primitive control".into());
                 }
-                Ok(())
+                if self.surface.active()?.spec_disabled(&self.tree, key)? {
+                    return Err("control is disabled".into());
+                }
+                match self.tree.node(key).attr("spec-kind") {
+                    Some("text-field") => {
+                        self.enter(surface.handle, None)?;
+                        Ok(())
+                    }
+                    Some("button" | "file-button" | "folder-button") => {
+                        let target =
+                            crate::view::spec_scene_click_target(&self.tree, key).unwrap_or(key);
+                        self.invoke_scene_click(target)
+                    }
+                    _ => {
+                        let target =
+                            crate::view::spec_scene_text_edit(&self.tree, key).unwrap_or(key);
+                        self.deliver_control_event(target, "key-down", "Enter|".to_owned())
+                    }
+                }
             }
-            ("expect-disabled", [value]) => {
-                expect(self.surface.active()?.spec_disabled(key)?, number(value)?)
-            }
-            ("expect-progress", [wanted]) => self.surface.active()?.spec_progress(key, wanted),
-            ("expect-selection", [wanted]) => {
-                expect(self.surface.active()?.spec_selection(key)?, *wanted)
-            }
-            ("press-escape", []) => {
-                let handle = self
-                    .surface
+            ("expect-disabled", [value]) => expect(
+                self.surface.active()?.spec_disabled(&self.tree, key)?,
+                number(value)?,
+            ),
+            ("expect-progress", [wanted]) => self
+                .surface
+                .active()?
+                .spec_progress(&self.tree, key, wanted),
+            ("expect-selection", [wanted]) => expect(
+                self.surface
                     .active()?
-                    .spec_handle(key)
-                    .ok_or("locator is not a native control")?;
-                self.cancel_civil(handle)?;
-                Ok(())
+                    .spec_selection(&self.tree, key)?
+                    .as_str(),
+                *wanted,
+            ),
+            ("press-escape", []) => {
+                if matches!(
+                    &self.tree.node(key).kind,
+                    Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                ) {
+                    if self.surface.active()?.spec_disabled(&self.tree, key)? {
+                        return Err("control is disabled".into());
+                    }
+                    let target = crate::view::spec_scene_text_edit(&self.tree, key).unwrap_or(key);
+                    return self.deliver_control_event(target, "key-down", "Escape|".to_owned());
+                }
+                Err("press-escape requires a date, time, or text control".into())
             }
             ("expect-invalid", [wanted]) => expect(
-                self.surface.active()?.spec_civil_invalid(key)?,
+                self.surface.active()?.spec_civil_invalid(&self.tree, key)?,
                 number(wanted)?,
             ),
             ("set-date" | "set-time" | "expect-date" | "expect-time", [value]) => {
@@ -1238,80 +1328,178 @@ impl App {
                 } else {
                     CivilKind::Time
                 };
-                let change = step.command.starts_with("set-");
-                let (handle, actual) =
+                let expected_kind = match mode {
+                    CivilKind::Date => "date-picker",
+                    CivilKind::Time => "time-picker",
+                };
+                let node = self.tree.node(key);
+                if !matches!(&node.kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+                    || node.attr("spec-kind") != Some(expected_kind)
+                {
+                    return Err("locator needs a civil field of the requested type".into());
+                }
+                if step.command.starts_with("set-") {
+                    if self.surface.active()?.spec_disabled(&self.tree, key)? {
+                        return Err("control is disabled".into());
+                    }
+                    let canonical = CivilValue::parse(mode, value)?.to_string();
+                    let edit_key = crate::view::spec_scene_text_edit(&self.tree, key)
+                        .ok_or("locator needs a civil field of the requested type")?;
                     self.surface
-                        .active_mut()?
-                        .spec_civil(key, mode, change.then_some(*value))?;
-                if change {
-                    self.commit_civil(handle)?;
-                    Ok(())
+                        .active()?
+                        .set_scene_text_edit(&self.tree, key, edit_key, &canonical);
+                    self.deliver_control_event(edit_key, "input", canonical)?;
+                    self.deliver_control_event(edit_key, "key-down", "Enter|".to_owned())
                 } else {
+                    let actual = CivilValue::parse(mode, node.attr("spec-value").unwrap_or(""))?;
                     expect(actual, CivilValue::parse(mode, value)?)
                 }
             }
-            ("expect-expanded", [item, value]) => expect(
-                self.surface.active()?.spec_tree_expanded(key, item)?,
-                number(value)?,
-            ),
-            ("expand" | "collapse", [item]) => {
-                if self.surface.active()?.spec_disabled(key)? {
-                    return Err("control is disabled".into());
-                }
-                let intent = self.surface.active_mut()?.spec_tree_expand(
-                    key,
-                    item,
-                    step.command == "expand",
-                )?;
-                intent.map_or(Ok(()), |intent| self.tree_event(key, intent))
+            ("expect-expanded", [item, value]) => {
+                let host = self.spec_scene_host(&surface, key)?;
+                let expanded = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_tree_is_expanded(host_scene::NodeId(key as u64), item)?;
+                expect(expanded, number(value)?)
             }
-            ("select", [value])
-                if self.surface.current().is_some_and(|active| {
-                    active.spec_handle(key).is_some() && active.kind(key) == Control::TreeView
-                }) =>
-            {
-                if self.surface.active()?.spec_disabled(key)? {
+            ("expand" | "collapse", [item]) => {
+                if self.surface.active()?.spec_disabled(&self.tree, key)? {
                     return Err("control is disabled".into());
                 }
-                let intent = self.surface.active_mut()?.spec_tree_select(key, value)?;
-                intent.map_or(Ok(()), |intent| self.tree_event(key, intent))
+                let host = self.spec_scene_host(&surface, key)?;
+                let ev = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_tree_expand(
+                        host_scene::NodeId(key as u64),
+                        item,
+                        step.command == "expand",
+                    )?;
+                self.deliver_scene_events(ev.into_iter().collect())
             }
             ("click" | "fill" | "toggle" | "select", _) => {
-                if self.surface.active()?.spec_disabled(key)? {
+                if self.surface.active()?.spec_disabled(&self.tree, key)? {
                     return Err("control is disabled".into());
                 }
-                let (handle, notification) = match (step.command, args) {
+                match (step.command, args) {
                     ("click", []) => {
-                        if let Some((toolbar, id)) = self.surface.active()?.toolbar_command(key) {
-                            return self.toolbar_command(toolbar, id);
+                        if matches!(
+                            &self.tree.node(key).kind,
+                            Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                        ) {
+                            let target = crate::view::spec_scene_click_target(&self.tree, key)
+                                .unwrap_or(key);
+                            if self.surface.active()?.spec_disabled(&self.tree, target)? {
+                                return Err("control is disabled".into());
+                            }
+                            return self.invoke_scene_click(target);
                         }
-                        let active = self.surface.active()?;
-                        let handle = active
-                            .spec_handle(key)
-                            .ok_or("locator is not a native control")?;
-                        if active.kind(key) != Control::Button {
-                            return Err("click requires a push button".into());
-                        }
-                        (handle, BN_CLICKED)
+                        Err("click requires a push button".into())
                     }
                     ("fill", [value]) => {
-                        (self.surface.active()?.spec_input(key, value)?, EN_CHANGE)
+                        if matches!(
+                            &self.tree.node(key).kind,
+                            Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                        ) {
+                            let is_text_area =
+                                self.tree.node(key).attr("spec-kind") == Some("text-area");
+                            if is_text_area && self.tree.node(key).attr("editable") != Some("true")
+                            {
+                                return Err("cannot fill a read-only text area".into());
+                            }
+                            let edit_key = crate::view::spec_scene_text_edit(&self.tree, key)
+                                .ok_or("fill requires a text, date, or time field")?;
+                            if self.surface.active()?.spec_disabled(&self.tree, edit_key)? {
+                                return Err("control is disabled".into());
+                            }
+                            let next = if is_text_area {
+                                crate::view::canonical_lines(value)
+                            } else {
+                                (*value).to_owned()
+                            };
+                            self.surface
+                                .active()?
+                                .set_scene_text_edit(&self.tree, key, edit_key, &next);
+                            return self.deliver_control_event(edit_key, "input", next);
+                        }
+                        Err("fill requires a text, date, or time field".into())
                     }
-                    ("select", [value]) => self.surface.active()?.spec_choice(key, value)?,
-                    ("toggle", []) => (self.surface.active()?.spec_toggle(key)?, BN_CLICKED),
-                    _ => return Err("invalid control arguments".into()),
-                };
-                if notification == TCN_SELCHANGE {
-                    self.notify(handle, notification)
-                } else {
-                    self.command(handle, notification as u16)
+                    ("select", [value]) => match self.tree.node(key).attr("spec-kind") {
+                        Some("tabs") => {
+                            let target =
+                                crate::view::spec_tabs_choice_target(&self.tree, key, value)?;
+                            self.deliver_control_event(target, "click", String::new())
+                        }
+                        Some("radio-group")
+                            if matches!(
+                                &self.tree.node(key).kind,
+                                Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                            ) =>
+                        {
+                            let target =
+                                crate::view::spec_radio_choice_target(&self.tree, key, value)?;
+                            self.deliver_control_event(target, "click", String::new())
+                        }
+                        Some("list-box" | "combo-box")
+                            if matches!(
+                                &self.tree.node(key).kind,
+                                Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                            ) =>
+                        {
+                            if !value.is_empty()
+                                && !crate::scene::choice::wire_choice_has_key(
+                                    &self.tree, key, value,
+                                )
+                            {
+                                return Err(format!("no option has key {value:?}"));
+                            }
+                            self.deliver_control_event(key, "select", (*value).to_owned())
+                        }
+                        Some("tree-view")
+                            if matches!(
+                                &self.tree.node(key).kind,
+                                Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                            ) =>
+                        {
+                            let host = self.spec_scene_host(&surface, key)?;
+                            let ev = host
+                                .try_borrow_mut()
+                                .map_err(|_| "the scene is busy")?
+                                .collection_tree_select(host_scene::NodeId(key as u64), value)?;
+                            self.deliver_scene_events(ev.into_iter().collect())
+                        }
+                        _ => Err("select requires a choice control".into()),
+                    },
+                    ("toggle", []) => {
+                        if matches!(
+                            &self.tree.node(key).kind,
+                            Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
+                        ) {
+                            if !matches!(
+                                self.tree.node(key).attr("spec-kind"),
+                                Some("checkbox" | "toggle-switch")
+                            ) {
+                                return Err("toggle requires a checkbox".into());
+                            }
+                            let target = crate::view::spec_scene_click_target(&self.tree, key)
+                                .unwrap_or(key);
+                            if self.surface.active()?.spec_disabled(&self.tree, target)? {
+                                return Err("control is disabled".into());
+                            }
+                            return self.deliver_control_event(target, "click", String::new());
+                        }
+                        Err("toggle requires a checkbox".into())
+                    }
+                    _ => Err("invalid control arguments".into()),
                 }
             }
             ("expect-sort", [expected]) => {
-                let observed = match self.surface.active()?.report_sort(key)? {
-                    None => String::new(),
-                    Some((column, up)) => format!("{}{column}", if up { "+" } else { "-" }),
-                };
+                let host = self.spec_scene_host(&surface, key)?;
+                let observed = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_sort(host_scene::NodeId(key as u64))?;
                 expect(observed.as_str(), *expected)
             }
             (
@@ -1321,7 +1509,7 @@ impl App {
                 | "expect-row-selected"
                 | "expect-list-rows",
                 _,
-            ) => self.report_step(key, step.command, args),
+            ) => self.report_step(&surface, key, step.command, args),
             (
                 "focus-cell"
                 | "begin-cell"
@@ -1334,98 +1522,291 @@ impl App {
                 | "select-cell-range"
                 | "paste-grid",
                 _,
-            ) => self.grid_step(key, step.command, args),
+            ) => self.grid_step(&surface, key, step.command, args),
             _ => Err("invalid control arguments".into()),
         }
     }
 
-    fn grid_step(&mut self, key: Key, command: &str, args: &[&str]) -> Result<()> {
-        let active = self.surface.active_mut()?;
-        let (root, font) = active.grid_coordinates();
-        let (hwnd, grid) = active.grid_mut(key).ok_or("step requires a data grid")?;
-        let cell = |grid: &dyn crate::controls::grid::MountedGrid, row: &str, column: &str| {
-            let index = number::<usize>(row)?
+    /// The primitive scene holding located element `key`: the surface's own
+    /// top-level `SceneHost` or an open `OverlayBridge` dialog host.
+    fn spec_scene_host(
+        &self,
+        surface: &SpecSurface,
+        key: Key,
+    ) -> Result<Rc<RefCell<crate::scene::SceneHost>>> {
+        let node = host_scene::NodeId(key as u64);
+        let holds = |host: &Rc<RefCell<crate::scene::SceneHost>>| {
+            host.try_borrow().is_ok_and(|host| host.contains_node(node))
+        };
+        crate::scene::lookup_host(surface.handle)
+            .filter(holds)
+            .or_else(|| crate::scene::surface_bridge::find_host_containing_node(node))
+            .ok_or_else(|| "the locator does not name a primitive in a scene".into())
+    }
+
+    /// `wheel`, `ctrl-wheel`, `pinch` and `drag` on a primitive: drive its
+    /// scene directly, as normalized input would, and deliver what it
+    /// reports. Positions are permille of the element's box.
+    fn spec_canvas_gesture(
+        &mut self,
+        surface: &SpecSurface,
+        key: Key,
+        command: &str,
+        args: &[&str],
+    ) -> Result<()> {
+        let host = self.spec_scene_host(surface, key)?;
+        let node = host_scene::NodeId(key as u64);
+        let events = {
+            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            match (command, args) {
+                ("wheel", [x, y, dx, dy]) => host.spec_wheel(
+                    node,
+                    (permille(x)?, permille(y)?),
+                    (number(dx)?, number(dy)?),
+                    false,
+                )?,
+                ("ctrl-wheel", [x, y, notches]) => {
+                    // A notch away from the user scrolls up 48 DIPs.
+                    let notches: i16 = number(notches)?;
+                    let dy = -f32::from(notches) * crate::scene::input::DIPS_PER_NOTCH as f32;
+                    host.spec_wheel(node, (permille(x)?, permille(y)?), (0.0, dy), true)?;
+                }
+                ("pinch", [x, y, factor]) => {
+                    host.spec_pinch(node, (permille(x)?, permille(y)?), number(factor)?)?;
+                }
+                ("drag", [x0, y0, x1, y1, steps]) => {
+                    let steps: u32 = number(steps)?;
+                    if !(1..=1000).contains(&steps) {
+                        return Err("a drag takes 1 to 1000 steps".into());
+                    }
+                    host.spec_drag(
+                        node,
+                        (permille(x0)?, permille(y0)?),
+                        (permille(x1)?, permille(y1)?),
+                        steps,
+                    )?;
+                }
+                _ => return Err("unknown step or invalid arguments".into()),
+            }
+            host.drain_wire_events()
+        };
+        self.deliver_scene_events(events)
+    }
+
+    /// `key-press` on a primitive: focus it and press the key through its
+    /// scene, as keyboard input would, so the scene's own keys (mark
+    /// navigation, canvas zoom and pan, Enter and Space activation) run
+    /// before the app sees `key-down`.
+    fn spec_scene_key(&mut self, surface: &SpecSurface, key: Key, name: &str) -> Result<()> {
+        let (scene_key, mods) = scene_key(name)?;
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
+            return Err("control is disabled".into());
+        }
+        let host = self.spec_scene_host(surface, key)?;
+        let prefer = crate::view::spec_scene_key_target(&self.tree, key)
+            .map(|listener| host_scene::NodeId(listener as u64));
+        let events = {
+            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            host.spec_key(host_scene::NodeId(key as u64), prefer, scene_key, mods)?;
+            host.drain_wire_events()
+        };
+        self.deliver_scene_events(events)
+    }
+
+    fn spec_tab(&mut self, shift: bool) -> Result<()> {
+        let surfaces = self.spec_surfaces();
+        // Prefer an open dialog surface when present, otherwise the selected/default window.
+        let target_handle = surfaces
+            .iter()
+            .rev()
+            .find(|s| s.is_dialog)
+            .or_else(|| surfaces.iter().find(|s| s.id == self.surface.selected()))
+            .or_else(|| surfaces.first())
+            .map(|s| s.handle)
+            .ok_or("no live window for tab navigation")?;
+        if let Some(host) = crate::scene::lookup_host(target_handle) {
+            let (events, a11y) = {
+                let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+                host.spec_tab(shift)
+            };
+            if let Some(a11y) = a11y {
+                a11y.raise();
+            }
+            return self.deliver_scene_events(events);
+        }
+        // Legacy HWND tab navigation fallback.
+        // SAFETY: Query and advance native dialog tab stop on this UI thread.
+        unsafe {
+            let current = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+            let next = GetNextDlgTabItem(target_handle, current, i32::from(shift));
+            if !next.is_null() {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(next);
+            }
+        }
+        Ok(())
+    }
+
+    fn spec_focus(&mut self, surface: &SpecSurface, key: Key) -> Result<()> {
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
+            return Err("control is disabled".into());
+        }
+        let host = self.spec_scene_host(surface, key)?;
+        let (events, a11y) = {
+            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            host.spec_focus_node(host_scene::NodeId(key as u64))?
+        };
+        if let Some(a11y) = a11y {
+            a11y.raise();
+        }
+        self.deliver_scene_events(events)
+    }
+
+    fn spec_expect_focus(&self, surface: &SpecSurface, key: Key) -> Result<()> {
+        let host = self.spec_scene_host(surface, key)?;
+        let focused = host
+            .try_borrow()
+            .map_err(|_| "the scene is busy")?
+            .node_has_focus(host_scene::NodeId(key as u64));
+        expect(focused, true)
+    }
+
+    fn grid_step(
+        &mut self,
+        surface: &SpecSurface,
+        key: Key,
+        command: &str,
+        args: &[&str],
+    ) -> Result<()> {
+        let host = self.spec_scene_host(surface, key)?;
+        let owner = host_scene::NodeId(key as u64);
+        let row_index = |row: &str| -> Result<usize> {
+            number::<usize>(row)?
                 .checked_sub(1)
-                .ok_or("grid rows start at one")?;
-            grid.location(index, column)
+                .ok_or_else(|| "grid rows start at one".into())
         };
         match (command, args) {
             ("expect-cell-focused", [row, column]) => {
-                let (r, c) = cell(grid, row, column)?;
-                expect(grid.active(r, c), true)
+                let r = row_index(row)?;
+                let active = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_is_active_cell(owner, r, column)?;
+                expect(active, true)
             }
             ("expect-cell-text", [row, column, value]) => {
-                let (r, c) = cell(grid, row, column)?;
-                expect(grid.native_text(hwnd, r, c).as_str(), *value)
+                let r = row_index(row)?;
+                let text = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_cell_text(owner, r, column)
+                    .ok_or_else(|| format!("grid cell ({row}, {column:?}) not found"))?;
+                expect(text.as_str(), *value)
             }
             ("expect-cell-feedback", [row, column, value]) => {
-                let (r, c) = cell(grid, row, column)?;
-                expect(grid.error(r, c), *value)
+                let r = row_index(row)?;
+                let feedback = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_cell_feedback(owner, r, column)
+                    .ok_or_else(|| format!("grid cell ({row}, {column:?}) not found"))?;
+                expect(feedback.as_str(), *value)
             }
-            ("focus-cell" | "begin-cell", [row, column]) => {
-                let (r, c) = cell(grid, row, column)?;
-                grid.activate(hwnd, r, c)?;
-                if command == "begin-cell" {
-                    grid.begin(hwnd, root, font)?;
-                }
-                active.refresh_grid(&self.tree, key)
+            ("focus-cell", [row, column]) => {
+                let r = row_index(row)?;
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_select_cell(owner, r, column)?;
+                self.deliver_scene_events(events)
+            }
+            ("begin-cell", [row, column]) => {
+                let r = row_index(row)?;
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_begin_cell(owner, r, column)?;
+                self.deliver_scene_events(events)
             }
             ("select-cell-range", [first_row, first_column, last_row, last_column]) => {
-                let first = cell(grid, first_row, first_column)?;
-                let last = cell(grid, last_row, last_column)?;
-                grid.select_range(hwnd, first, last)?;
-                active.refresh_grid(&self.tree, key)
+                let r0 = row_index(first_row)?;
+                let r1 = row_index(last_row)?;
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_select_range(owner, r0, first_column, r1, last_column)?;
+                self.deliver_scene_events(events)
             }
             ("paste-grid", [text]) => {
-                let clipboard = crate::clipboard::read::ClipboardText::from_text(text);
-                let intent = grid
-                    .paste(key, clipboard)
-                    .ok_or("the grid does not accept paste")?;
-                self.deliver_grid(intent)
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_paste(owner, text)?;
+                self.deliver_scene_events(events)
             }
-            ("fill-cell", [text]) => grid.fill(text),
+            ("fill-cell", [text]) => host
+                .try_borrow_mut()
+                .map_err(|_| "the scene is busy")?
+                .collection_grid_fill_cell(owner, text),
             ("commit-cell", []) => {
-                if let Some(intent) = grid.commit(key, hwnd) {
-                    self.deliver_grid(intent)?;
-                }
-                Ok(())
+                let ev = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_commit_cell(owner)?;
+                self.deliver_scene_events(ev.into_iter().collect())
             }
-            ("cancel-cell", []) => {
-                grid.cancel(hwnd, true);
-                Ok(())
-            }
+            ("cancel-cell", []) => host
+                .try_borrow_mut()
+                .map_err(|_| "the scene is busy")?
+                .collection_grid_cancel_cell(owner),
             _ => Err("invalid grid arguments".into()),
         }
     }
 
-    fn report_step(&mut self, key: Key, command: &str, args: &[&str]) -> Result<()> {
-        let active = self.surface.active()?;
-        let (hwnd, report) = active.report(key).ok_or("step requires a list view")?;
+    fn report_step(
+        &mut self,
+        surface: &SpecSurface,
+        key: Key,
+        command: &str,
+        args: &[&str],
+    ) -> Result<()> {
+        let host = self.spec_scene_host(surface, key)?;
+        let owner = host_scene::NodeId(key as u64);
         match (command, args) {
             ("expect-row-selected", [expected]) => {
-                return expect(report.selection(hwnd).unwrap_or(""), *expected);
+                let selected = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_list_selected(owner)?
+                    .to_owned();
+                return expect(selected.as_str(), *expected);
             }
-            ("expect-list-rows", rows) => return expect(report.row_keys(hwnd)?.as_slice(), rows),
+            ("expect-list-rows", rows) => {
+                let observed: Vec<String> = host
+                    .try_borrow()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_list_rows(owner)
+                    .ok_or("step requires a list view")?
+                    .into_iter()
+                    .map(|(row_key, _)| row_key)
+                    .collect();
+                let observed_refs: Vec<&str> = observed.iter().map(String::as_str).collect();
+                return expect(observed_refs.as_slice(), rows);
+            }
             _ => {}
         }
-        if active.spec_disabled(key)? {
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
             return Err("control is disabled".into());
         }
-        match (command, args) {
-            ("select-row", [row]) => {
-                report.select(hwnd, (!row.is_empty()).then_some(*row))?;
-                self.report_selected(key)
+        let ev = {
+            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            match (command, args) {
+                ("select-row", [row]) => host.collection_list_select(owner, row)?,
+                ("activate-row", [row]) => host.collection_list_activate(owner, row)?,
+                ("press-column", [column]) => host.collection_list_column_press(owner, column)?,
+                _ => return Err("invalid report arguments".into()),
             }
-            ("activate-row", [row]) if report.has_row(row) => {
-                self.report_event(key, "activate", (*row).into())
-            }
-            ("press-column", [column]) if report.has_column(column) => {
-                self.report_event(key, "column-press", (*column).into())
-            }
-            ("activate-row", [row]) => Err(format!("unknown report row {row:?}")),
-            ("press-column", [column]) => Err(format!("unknown report column {column:?}")),
-            _ => Err("invalid report arguments".into()),
-        }
+        };
+        self.deliver_scene_events(ev.into_iter().collect())
     }
 
     fn default_spec_surface(&self) -> Result<SpecSurface> {
@@ -1442,7 +1823,12 @@ impl App {
                 surface.title
             ));
         }
-        self.select_surface(surface.id)
+        let backing = if self.surface.at(surface.id).is_some() {
+            surface.id
+        } else {
+            surface.owner.ok_or("dialog has no owning window")?
+        };
+        self.select_surface(backing)
     }
 
     fn spec_picker(&mut self, kind: &str) -> Result<Key> {
@@ -1532,9 +1918,22 @@ impl App {
                     ..locator.clone()
                 };
                 let mut seen = Vec::new();
-                for (surface, key) in self.controls(&wild)?.into_iter().take(12) {
-                    self.select_surface(surface)?;
-                    seen.extend(self.surface.current().and_then(|s| s.spec_label(key, kind)));
+                for (surface_id, key) in self.controls(&wild)?.into_iter().take(12) {
+                    let backing = if self.surface.at(surface_id).is_some() {
+                        surface_id
+                    } else {
+                        self.spec_surfaces()
+                            .into_iter()
+                            .find(|s| s.id == surface_id)
+                            .and_then(|s| s.owner)
+                            .unwrap_or(surface_id)
+                    };
+                    self.select_surface(backing)?;
+                    seen.extend(
+                        self.surface
+                            .current()
+                            .and_then(|s| s.spec_label(&self.tree, key, kind)),
+                    );
                 }
                 return Err(format!(
                     "no control matches {selectors:?}, observed {seen:?}"
@@ -1552,7 +1951,12 @@ impl App {
     fn controls(&mut self, locator: &Locator<'_>) -> Result<Vec<(Key, Key)>> {
         let mut result = Vec::new();
         for surface in self.located_surfaces(locator)? {
-            self.select_surface(surface.id)?;
+            let backing = if self.surface.at(surface.id).is_some() {
+                surface.id
+            } else {
+                surface.owner.unwrap_or(surface.id)
+            };
+            self.select_surface(backing)?;
             for key in self.controls_in(surface.root, &locator.controls)? {
                 result.push((surface.id, key));
             }
@@ -1573,13 +1977,19 @@ impl App {
             while let Some(key) = walk.pop() {
                 let node = self.tree.node(key);
                 if key != root
-                    && matches!(&node.kind, Kind::Element(tag) if matches!(tag.as_str(), "ui-window" | "ui-windows" | "ui-dialog"))
+                    && (matches!(&node.kind, Kind::Element(tag) if matches!(tag.as_str(), "ui-window" | "ui-windows" | "ui-dialog"))
+                        || crate::scene::overlay::bridge::parse_overlay_spec(&self.tree, key)
+                            .is_some_and(|spec| {
+                                spec.kind == crate::scene::overlay::OverlayKind::Dialog
+                                    || !spec.open
+                            }))
                 {
                     continue;
                 }
                 walk.extend(&node.children);
                 let matches = if kind == "test-id" {
-                    !label.is_empty() && node.attr("test-id") == Some(label)
+                    // `Engine.test_id` writes `data-testid`.
+                    !label.is_empty() && node.attr("data-testid") == Some(label)
                 } else {
                     let expected = match kind {
                         "image" => "asset-image",
@@ -1589,16 +1999,62 @@ impl App {
                     };
                     matches!(&node.kind, Kind::Element(tag) if tag.strip_prefix("ui-") == Some(expected)
                         || (kind == "image" && tag == "ui-image")
-                        || (kind == "text" && tag == "ui-status-text")
-                        || (expected == "checkbox" && tag == "ui-aggregate-checkbox")
-                        || (expected == "text-area" && tag == "textarea"))
+                        || (kind == "image"
+                            && crate::scene::is_primitive_tag(tag)
+                            && matches!(node.attr("spec-kind"), Some("image" | "asset-image")))
+                        || (kind == "text"
+                            && crate::scene::is_primitive_tag(tag)
+                            && (matches!(
+                                node.attr("spec-kind"),
+                                Some("text" | "status-text" | "info-bar")
+                            ) || (tag == "prim-box" && node.attr("a11y-role") == Some("status"))))
+                        || (kind == "tabs"
+                            && tag == "ui-vstack"
+                            && node.attr("spec-kind") == Some("tabs"))
+                        || (crate::scene::is_primitive_tag(tag)
+                            && matches!(
+                                expected,
+                                "progress-bar"
+                                    | "progress-ring"
+                                    | "range-slider"
+                                    | "link"
+                                    | "expander"
+                                    | "badge"
+                                    | "checkbox"
+                                    | "toggle-switch"
+                                    | "radio-group"
+                                    | "slider"
+                                    | "search-box"
+                                    | "divider"
+                                    | "button"
+                                    | "file-button"
+                                    | "folder-button"
+                                    | "file-drop-target"
+                                    | "split-pane"
+                                    | "scroll-view"
+                                    | "shader-view"
+                                    | "panel"
+                                    | "text"
+                                    | "status-text"
+                                    | "text-field"
+                                    | "text-area"
+                                    | "icon"
+                                    | "toolbar"
+                                    | "toolbar-button"
+                                    | "list-box"
+                                    | "combo-box"
+                                    | "list-view"
+                                    | "tree-view"
+                                    | "data-grid"
+                                    | "tabs"
+                                    | "date-picker"
+                                    | "time-picker"
+                            )
+                            && node.attr("spec-kind") == Some(expected)))
                         && (label.is_empty()
-                            || self
-                                .surface
-                                .current()
-                                .and_then(|s| s.spec_label(key, kind))
-                                .as_deref()
-                                == Some(label))
+                            || self.surface.current().is_some_and(|s| {
+                                s.spec_label_matches(&self.tree, key, kind, label)
+                            }))
                 };
                 if matches {
                     found.push(key);
@@ -1649,10 +2105,94 @@ fn read_regional_fixture(path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// A `tcp`, `process` or `job-inputs` fixture, as UTF-8 text.
+fn read_io_fixture(path: &str) -> Result<String> {
+    use std::io::Read;
+    let limit = host_spec_io::fixture::MAX_FIXTURE_BYTES as u64;
+    let file = std::fs::File::open(fixture_path(path)?)
+        .map_err(|error| format!("cannot read fixture {path}: {error}"))?;
+    let mut text = String::new();
+    file.take(limit + 1)
+        .read_to_string(&mut text)
+        .map_err(|error| format!("cannot read fixture {path}: {error}"))?;
+    if text.len() as u64 > limit {
+        return Err(format!("fixture {path} exceeds 4 MiB"));
+    }
+    Ok(text)
+}
+
 fn number<T: FromStr>(value: &str) -> Result<T> {
     value
         .parse()
         .map_err(|_| format!("invalid value {value:?}"))
+}
+
+/// A position along an element's box in permille (0 through 1000).
+fn permille(value: &str) -> Result<f64> {
+    let value: u16 = number(value)?;
+    if value > 1000 {
+        return Err("positions are permille of the element, 0 through 1000".into());
+    }
+    Ok(f64::from(value) / 1000.0)
+}
+
+/// A `key-press` key name, after any `Ctrl+`, `Shift+` and `Alt+`
+/// prefixes, as the key and modifiers a scene receives.
+fn scene_key(name: &str) -> Result<(host_scene::Key, host_scene::Modifiers)> {
+    use host_scene::Key as K;
+    let mut mods = host_scene::Modifiers::default();
+    let mut rest = name;
+    loop {
+        let key = match rest {
+            "ArrowLeft" => K::ArrowLeft,
+            "ArrowRight" => K::ArrowRight,
+            "ArrowUp" => K::ArrowUp,
+            "ArrowDown" => K::ArrowDown,
+            "Home" => K::Home,
+            "End" => K::End,
+            "PageUp" => K::PageUp,
+            "PageDown" => K::PageDown,
+            "Enter" => K::Enter,
+            "Space" => K::Space,
+            "Escape" => K::Escape,
+            "+" | "-" | "0" => K::Character(rest.to_owned()),
+            _ => {
+                let (flag, tail) = if let Some(tail) = rest.strip_prefix("Ctrl+") {
+                    (&mut mods.ctrl, tail)
+                } else if let Some(tail) = rest.strip_prefix("Shift+") {
+                    (&mut mods.shift, tail)
+                } else if let Some(tail) = rest.strip_prefix("Alt+") {
+                    (&mut mods.alt, tail)
+                } else {
+                    return Err(format!("unsupported key {name:?}"));
+                };
+                *flag = true;
+                rest = tail;
+                continue;
+            }
+        };
+        return Ok((key, mods));
+    }
+}
+
+/// Compare an RGB `pixel` with `#RRGGBB` within `tolerance` per channel.
+fn expect_pixel(what: &str, pixel: [u8; 3], hex: &str, tolerance: &str) -> Result<()> {
+    let hex = hex.strip_prefix('#').unwrap_or(hex);
+    if hex.len() != 6 || !hex.bytes().all(|value| value.is_ascii_hexdigit()) {
+        return Err(format!("{what} color must be six RGB hex digits"));
+    }
+    let wanted = [0, 2, 4].map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap());
+    let tolerance: u8 = number(tolerance)?;
+    if pixel
+        .iter()
+        .zip(wanted)
+        .any(|(&actual, wanted)| actual.abs_diff(wanted) > tolerance)
+    {
+        return Err(format!(
+            "expected {what} pixel {wanted:?} within {tolerance}, got {pixel:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn expect<T: PartialEq + Debug>(actual: T, expected: T) -> Result<()> {
@@ -1730,5 +2270,103 @@ mod tests {
         }
         Windows::new((16, 16), false).messages().unwrap();
         assert_eq!(*observed.borrow(), [CHECKPOINT]);
+    }
+
+    #[test]
+    fn setup_machine_id_parses_override_and_rejects_empty() {
+        let mut plan_text = [
+            PROTOCOL,
+            "test",
+            "machine-id",
+            "1",
+            "2",
+            "2",
+            "setup-machine-id",
+            "spec-machine-b",
+            "2",
+            "2",
+            "1",
+            "await-work",
+        ]
+        .join("\0");
+        plan_text.push('\0');
+        let plan = Plan::read(&plan_text).unwrap();
+        let (options, _, _) = read_setup(&plan, Path::new("."), Path::new(".")).unwrap();
+        assert_eq!(options.machine_id.as_deref(), Some("spec-machine-b"));
+
+        let mut empty_text = [
+            PROTOCOL,
+            "test",
+            "empty-machine-id",
+            "1",
+            "2",
+            "2",
+            "setup-machine-id",
+            "",
+            "2",
+            "2",
+            "1",
+            "await-work",
+        ]
+        .join("\0");
+        empty_text.push('\0');
+        let empty_plan = Plan::read(&empty_text).unwrap();
+        assert!(read_setup(&empty_plan, Path::new("."), Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn canvas_positions_are_permille_and_pixels_compare_within_tolerance() {
+        assert_eq!(permille("0").unwrap(), 0.0);
+        assert_eq!(permille("250").unwrap(), 0.25);
+        assert_eq!(permille("1000").unwrap(), 1.0);
+        assert!(permille("1001").is_err());
+        assert!(permille("-1").is_err());
+        assert!(permille("0.5").is_err());
+
+        assert!(expect_pixel("canvas", [0x10, 0x80, 0xF0], "#1080F0", "0").is_ok());
+        assert!(expect_pixel("canvas", [0x12, 0x7E, 0xF0], "#1080f0", "2").is_ok());
+        let error = expect_pixel("canvas", [0x13, 0x80, 0xF0], "#1080F0", "2").unwrap_err();
+        assert!(error.starts_with("expected canvas pixel [16, 128, 240]"));
+        assert!(expect_pixel("canvas", [0; 3], "#10800", "0").is_err());
+        assert!(expect_pixel("canvas", [0; 3], "#10800G", "0").is_err());
+        assert!(expect_pixel("canvas", [0; 3], "#000000", "256").is_err());
+    }
+
+    #[test]
+    fn key_press_names_map_to_scene_keys_and_modifiers() {
+        use host_scene::{Key as K, Modifiers};
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            scene_key("ArrowUp").unwrap(),
+            (K::ArrowUp, Modifiers::default())
+        );
+        assert_eq!(
+            scene_key("Enter").unwrap(),
+            (K::Enter, Modifiers::default())
+        );
+        assert_eq!(scene_key("Space").unwrap().0, K::Space);
+        assert_eq!(scene_key("Escape").unwrap().0, K::Escape);
+        assert_eq!(scene_key("+").unwrap().0, K::Character("+".into()));
+        assert_eq!(
+            scene_key("Ctrl++").unwrap(),
+            (K::Character("+".into()), ctrl)
+        );
+        assert_eq!(scene_key("Ctrl+ArrowLeft").unwrap(), (K::ArrowLeft, ctrl));
+        let (key, mods) = scene_key("Ctrl+Shift+Alt+0").unwrap();
+        assert_eq!(key, K::Character("0".into()));
+        assert!(mods.ctrl && mods.shift && mods.alt && !mods.meta);
+        for bad in [
+            "",
+            "Ctrl+",
+            "Tab",
+            "ctrl+ArrowUp",
+            "Meta+ArrowUp",
+            "ArrowUp+Ctrl",
+        ] {
+            assert!(scene_key(bad).is_err(), "{bad:?}");
+        }
     }
 }

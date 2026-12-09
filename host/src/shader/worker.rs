@@ -131,6 +131,9 @@ const MAX_CACHED_PROGRAMS: usize = 64;
 
 fn decode_loop(shared: &Shared) {
     let mut cache: HashMap<(PathBuf, String), Arc<Pixels>> = HashMap::new();
+    // Whether this thread has decoded since it last flushed its
+    // observatory records.
+    let mut decoded = false;
     loop {
         let (id, job) = {
             let mut state = shared.state.lock().unwrap();
@@ -141,9 +144,19 @@ fn decode_loop(shared: &Shared) {
                 if let Some(item) = state.decode.pop_first() {
                     break item;
                 }
+                if decoded {
+                    // The queue is drained: hand the records over first.
+                    decoded = false;
+                    drop(state);
+                    crate::observe::flush_thread();
+                    state = shared.state.lock().unwrap();
+                    continue;
+                }
                 state = shared.decode.wait(state).unwrap();
             }
         };
+        decoded = true;
+        let span = crate::work::span_with(crate::work::Span::ShaderRender, id);
         let mut images = job.reuse;
         for (index, target) in images.iter_mut().enumerate() {
             if target.is_none() {
@@ -168,6 +181,7 @@ fn decode_loop(shared: &Shared) {
                 };
             }
         }
+        drop(span);
         let mut state = shared.state.lock().unwrap();
         if !state.stop && state.live.contains_key(&id) {
             state.decoded.insert(
@@ -249,7 +263,12 @@ impl View {
         let result = (|| {
             let program = self.program.as_ref().map_err(Clone::clone)?;
             let gpu = gpu.as_ref().map_err(Clone::clone)?;
-            let parameters = parameters(&self.wanted.parameters)?;
+            let mut parameters = parameters(&self.wanted.parameters)?;
+            for &(name, value) in &self.wanted.builtins {
+                if program.reflection.declares(name) {
+                    parameters.entry(name.into()).or_insert(value);
+                }
+            }
             let mut textures = [None, None];
             for (index, needed) in program.reflection.textures.iter().copied().enumerate() {
                 if needed {
@@ -267,13 +286,7 @@ impl View {
         })();
         match result {
             Ok(frame) => Display::Rendered(frame),
-            Err(error) => {
-                let original = images.images[0]
-                    .as_ref()
-                    .and_then(|image| image.as_ref().ok())
-                    .cloned();
-                Display::Failed(error, original)
-            }
+            Err(error) => Display::Failed(error),
         }
     }
 }
@@ -469,6 +482,7 @@ fn render_loop(shared: &Shared) {
             retired.append(&mut state.retired);
             state.live.keys().copied().collect::<BTreeSet<_>>()
         };
+        let batch = crate::work::span(crate::work::Span::ShaderRender);
         let dirty = apply_batch(&mut views, &mut programs, &live, wanted, decoded, retired);
         let mut retry = Vec::new();
         let mut lost = false;
@@ -520,6 +534,8 @@ fn render_loop(shared: &Shared) {
             }
             retry = next_retry;
         }
+        drop(batch);
+        crate::observe::flush_thread();
         deadline = Instant::now() + FRAME_INTERVAL;
     }
 }
@@ -571,6 +587,7 @@ mod tests {
                 parameters: String::new(),
                 sampling: Sampling::Linear,
                 sources: [source, Source::NoTexture],
+                builtins: Vec::new(),
             },
         }
     }

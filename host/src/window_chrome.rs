@@ -1,4 +1,5 @@
 use crate::Result;
+use crate::backdrop::Backdrop;
 use crate::controls::progress::Progress;
 use crate::style::Appearance;
 use crate::wire::{Key, Kind, Tree};
@@ -8,6 +9,9 @@ pub(crate) struct WindowDeclaration<'a> {
     pub(crate) status: Option<StatusDeclaration<'a>>,
     pub(crate) taskbar_progress: Progress,
     pub(crate) appearance: Appearance,
+    /// Only the Windows host applies the backdrop.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) backdrop: Backdrop,
 }
 
 pub(crate) struct StatusDeclaration<'a> {
@@ -23,6 +27,7 @@ impl<'a> WindowDeclaration<'a> {
                 status: None,
                 taskbar_progress: Progress::Idle,
                 appearance: Appearance::default(),
+                backdrop: Backdrop::default(),
             });
         };
 
@@ -38,13 +43,18 @@ impl<'a> WindowDeclaration<'a> {
                 _ => return Err(format!("unexpected or repeated window declaration {tag:?}")),
             }
         }
+        let backdrop = Backdrop::parse(tree.node(wrapper).attr("backdrop").unwrap_or(""))?;
+        let mut appearance =
+            Appearance::parse(tree.node(wrapper).attr("appearance").unwrap_or(""))?;
+        appearance.material = backdrop.material;
         Ok(Self {
             content: content.ok_or("Ui.window needs a content element")?,
             status,
             taskbar_progress: Progress::parse(
                 tree.node(wrapper).attr("taskbar-progress").unwrap_or(""),
             )?,
-            appearance: Appearance::parse(tree.node(wrapper).attr("appearance").unwrap_or(""))?,
+            appearance,
+            backdrop,
         })
     }
 }
@@ -112,8 +122,7 @@ fn pane_edges(
 pub(crate) mod native {
     use super::{StatusDeclaration, pane_edges};
     use crate::Result;
-    use crate::layout::scale;
-    use crate::view::position;
+    use crate::scale;
     use crate::win32::{child, wide};
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Gdi::HFONT;
@@ -121,7 +130,9 @@ pub(crate) mod native {
         CCS_NOPARENTALIGN, CCS_NORESIZE, SB_GETPARTS, SB_GETTEXTLENGTHW, SB_GETTEXTW, SB_SETPARTS,
         SB_SETTEXTW, STATUSCLASSNAMEW,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, HWND_TOP, SendMessageW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, HWND_TOP, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageW,
+    };
 
     pub(crate) struct StatusBar {
         pub(crate) handle: HWND,
@@ -129,6 +140,7 @@ pub(crate) mod native {
         trailing: Vec<(String, u32)>,
         edges: Vec<i32>,
         displayed: Vec<String>,
+        rect: Option<(i32, i32, i32, i32)>,
     }
 
     impl StatusBar {
@@ -147,6 +159,7 @@ pub(crate) mod native {
                 trailing: Vec::new(),
                 edges: Vec::new(),
                 displayed: Vec::new(),
+                rect: None,
             })
         }
 
@@ -194,54 +207,78 @@ pub(crate) mod native {
                     .iter()
                     .map(|(_, width)| scale(dpi, *width as i32)),
             );
-            if self.edges != edges {
-                // SAFETY: Each native right edge remains readable for the synchronous call.
-                if unsafe {
-                    SendMessageW(
-                        self.handle,
-                        SB_SETPARTS,
-                        edges.len(),
-                        edges.as_ptr() as isize,
-                    )
-                } == 0
-                {
-                    return Err("could not lay out the native status bar panes".into());
-                }
-                self.displayed.truncate(edges.len());
-                self.edges = edges;
+            let parts_changed = self.edges != edges;
+            let text_changed = parts_changed
+                || std::iter::once(self.primary.as_str())
+                    .chain(self.trailing.iter().map(|(text, _)| text.as_str()))
+                    .take(edges.len())
+                    .enumerate()
+                    .any(|(index, text)| {
+                        self.displayed
+                            .get(index)
+                            .is_none_or(|previous| previous != text)
+                    });
+            if text_changed {
+                // `msctls_statusbar32` calls `UpdateWindow` synchronously inside
+                // `SB_SETTEXTW`, causing `paint-in-sync` on every status tick.
+                // Defer the paint so the status bar renders once after the sync.
+                crate::native::defer_paints_during(self.handle, || -> Result<()> {
+                    if parts_changed {
+                        // SAFETY: Each native right edge remains readable for the synchronous call.
+                        if unsafe {
+                            SendMessageW(
+                                self.handle,
+                                SB_SETPARTS,
+                                edges.len(),
+                                edges.as_ptr() as isize,
+                            )
+                        } == 0
+                        {
+                            return Err("could not lay out the native status bar panes".into());
+                        }
+                        self.displayed.truncate(edges.len());
+                        self.edges = edges;
+                    }
+                    let texts = std::iter::once(self.primary.as_str())
+                        .chain(self.trailing.iter().map(|(text, _)| text.as_str()));
+                    for (index, text) in texts.take(self.edges.len()).enumerate() {
+                        if self
+                            .displayed
+                            .get(index)
+                            .is_some_and(|previous| previous == text)
+                        {
+                            continue;
+                        }
+                        let native = wide(text);
+                        // SAFETY: The status bar copies the terminated UTF-16 text synchronously.
+                        if unsafe {
+                            SendMessageW(self.handle, SB_SETTEXTW, index, native.as_ptr() as isize)
+                        } == 0
+                        {
+                            return Err(format!("could not set text for status pane {index}"));
+                        }
+                        if let Some(previous) = self.displayed.get_mut(index) {
+                            *previous = text.into();
+                        } else {
+                            self.displayed.push(text.into());
+                        }
+                    }
+                    Ok(())
+                })?;
             }
-            let texts = std::iter::once(self.primary.as_str())
-                .chain(self.trailing.iter().map(|(text, _)| text.as_str()));
-            for (index, text) in texts.take(self.edges.len()).enumerate() {
-                if self
-                    .displayed
-                    .get(index)
-                    .is_some_and(|previous| previous == text)
-                {
-                    continue;
-                }
-                let native = wide(text);
-                // SAFETY: The status bar copies the terminated UTF-16 text synchronously.
-                if unsafe {
-                    SendMessageW(self.handle, SB_SETTEXTW, index, native.as_ptr() as isize)
-                } == 0
-                {
-                    return Err(format!("could not set text for status pane {index}"));
-                }
-                if let Some(previous) = self.displayed.get_mut(index) {
-                    *previous = text.into();
-                } else {
-                    self.displayed.push(text.into());
-                }
+            let target = (0, height - bar_height, width, bar_height);
+            if self.rect != Some(target) {
+                self.rect = Some(target);
+                crate::native::set_window_pos(
+                    self.handle,
+                    HWND_TOP,
+                    target.0,
+                    target.1,
+                    target.2,
+                    target.3,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
             }
-            position(
-                self.handle,
-                HWND_TOP,
-                0,
-                height - bar_height,
-                width,
-                bar_height,
-            );
             Ok(bar_height)
         }
 

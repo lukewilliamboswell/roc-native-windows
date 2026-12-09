@@ -31,6 +31,7 @@ absent_app! {
     fn roc_engine_init(_boot: Bytes) -> Step;
     fn roc_engine_keys() -> Bytes;
     fn roc_engine_prepare(_task: Bytes, _files: Files) -> *mut WorkerRuntimeKept;
+    fn roc_engine_register() -> Bytes;
     fn roc_engine_version() -> u32;
     fn roc_engine_work(_task: Bytes, _files: Files) -> Bytes;
 }

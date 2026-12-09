@@ -41,6 +41,7 @@ ops! {
     RedrawErase = "redraw-erase",
     RedrawFrame = "redraw-frame",
     RedrawAllChildren = "redraw-all",
+    RedrawBulk = "redraw-bulk",
     SetText = "set-text",
     EnableWindow = "enable-window",
     SetTextRedundant = "set-text-redundant",
@@ -79,6 +80,7 @@ ops! {
     ChoiceDelete = "choice-delete",
     ChoiceSet = "choice-set",
     ChoiceMessage = "choice-message",
+    SetRedraw = "set-redraw",
     TreeRead = "tree-read",
     TreeQuery = "tree-query",
     TreeEdit = "tree-edit",
@@ -96,6 +98,15 @@ ops! {
     RasterQueued = "raster-queued",
     RasterDropped = "raster-dropped",
     RasterBacklog = "raster-backlog",
+    SceneRaster = "scene-raster",
+    SceneUpload = "scene-upload",
+    BufferPrepare = "buffer-prepare",
+    GeometryPrepare = "geometry-prepare",
+    LayerCacheHit = "layer-cache-hit",
+    LayerCacheMiss = "layer-cache-miss",
+    ExposedStripPx = "exposed-strip-px",
+    Pick = "pick",
+    A11yVirtualNodes = "a11y-virtual-nodes",
 }
 
 const N: usize = Op::ALL.len();
@@ -141,6 +152,81 @@ pub(crate) fn touch(op: Op, hwnd: usize) {
     if tracing() {
         TRACE.with(|trace| trace.borrow_mut().push((op, hwnd)));
     }
+    if crate::observe::admits(crate::observe::Detail::Full) {
+        native_call(op, hwnd);
+    }
+}
+
+thread_local! {
+    /// The windows whose `WM_PAINT` is being handled, innermost last.
+    static PAINTING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A `WM_PAINT` of one window being handled; see `paint`.
+pub(crate) struct PaintScope(Option<usize>);
+
+impl Drop for PaintScope {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0 {
+            PAINTING.with(|painting| {
+                let mut painting = painting.borrow_mut();
+                if let Some(at) = painting.iter().rposition(|&at| at == hwnd) {
+                    painting.remove(at);
+                }
+            });
+        }
+    }
+}
+
+/// Count one `paint` of `hwnd` for the `WM_PAINT` being handled, while the
+/// scope lives. Every place a `WM_PAINT` passes through opens one: the
+/// message loop that dispatches a queued one, and each window procedure
+/// and subclass that handles one, since a paint sent straight to a window
+/// (`UpdateWindow`, `RDW_UPDATENOW`, or a control repainting itself inside
+/// a message) comes through no message loop. A scope opened for a window
+/// already being painted is the same message passed along, and counts
+/// nothing, so a sync that paints shows each paint once in its work.
+pub(crate) fn paint(hwnd: usize) -> PaintScope {
+    let fresh = PAINTING.with(|painting| {
+        let mut painting = painting.borrow_mut();
+        let fresh = !painting.contains(&hwnd);
+        if fresh {
+            painting.push(hwnd);
+        }
+        fresh
+    });
+    if !fresh {
+        return PaintScope(None);
+    }
+    touch(Op::Paint, hwnd);
+    PaintScope(Some(hwnd))
+}
+
+#[cold]
+fn native_call(op: Op, hwnd: usize) {
+    crate::observe::emit(crate::observe::Record::NativeCall {
+        sync: current_sync(),
+        at: ticks(),
+        op,
+        hwnd: hwnd as u64,
+    });
+}
+
+thread_local! {
+    static CURRENT_SYNC: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The observatory id of the native sync running on this thread, so a
+/// `native_calls` row can name it. 0 outside one.
+#[inline]
+pub(crate) fn current_sync() -> u64 {
+    CURRENT_SYNC.with(Cell::get)
+}
+
+/// Set the sync running on this thread, returning the previous one.
+#[inline]
+pub(crate) fn set_current_sync(id: u64) -> u64 {
+    CURRENT_SYNC.with(|sync| sync.replace(id))
 }
 
 #[inline(always)]
@@ -293,6 +379,26 @@ spans! {
     Arrange = "arrange",
     Paint = "paint",
     Pump = "pump",
+    Message = "message",
+    RocWork = "roc-work",
+    EffectJob = "effect-job",
+    RasterDecode = "raster-decode",
+    ShaderRender = "shader-render",
+    StorageWrite = "storage-write",
+    SaveJob = "save-job",
+    WindowPos = "window-pos",
+    Hide = "hide",
+    Prune = "prune",
+    ColumnWidth = "column-width",
+    SyncView = "sync-view",
+    Style = "style",
+    Ground = "ground",
+    SceneRaster = "scene-raster",
+    SceneUpload = "scene-upload",
+    BufferPrepare = "buffer-prepare",
+    D3d11Init = "d3d11-init",
+    FontLoad = "font-load",
+    ShaderBake = "shader-bake",
 }
 
 const S: usize = Span::ALL.len();
@@ -301,6 +407,8 @@ thread_local! {
     static SPAN_TICKS: [Cell<u64>; S] = const { [const { Cell::new(0) }; S] };
     static SPAN_CALLS: [Cell<u64>; S] = const { [const { Cell::new(0) }; S] };
     static SPAN_DEPTH: [Cell<u32>; S] = const { [const { Cell::new(0) }; S] };
+    /// How many distinct spans this thread is inside, for the observatory.
+    static NEST: Cell<u8> = const { Cell::new(0) };
 }
 
 /// The performance counter, in `frequency()` ticks per second.
@@ -364,22 +472,47 @@ pub(crate) fn micros(ticks: u64) -> u64 {
 
 /// Times one span until dropped. Hold it for the phase:
 /// `let _span = work::span(Span::Sync);`.
+///
+/// While the observatory records at standard detail, each outermost span
+/// also becomes a `spans` row; `arg` is the message id or effect id.
 #[must_use]
 pub(crate) struct SpanGuard {
     span: Span,
     start: u64,
+    arg: u64,
+    outer: bool,
 }
 
 #[inline(always)]
 pub(crate) fn span(span: Span) -> SpanGuard {
+    span_with(span, 0)
+}
+
+/// Merge span ticks and call count measured on another thread (such as the
+/// dedicated UI engine thread) into this thread's totals.
+#[inline(always)]
+pub(crate) fn add_span(span: Span, elapsed_ticks: u64, calls: u64) {
+    let i = span as usize;
+    SPAN_TICKS.with(|total| total[i].set(total[i].get().wrapping_add(elapsed_ticks)));
+    SPAN_CALLS.with(|count| count[i].set(count[i].get().wrapping_add(calls)));
+}
+
+/// A span that names what it timed: a message id or an effect id.
+#[inline(always)]
+pub(crate) fn span_with(span: Span, arg: u64) -> SpanGuard {
     let outer = SPAN_DEPTH.with(|depth| {
         let cell = &depth[span as usize];
         cell.set(cell.get() + 1);
         cell.get() == 1
     });
+    if outer {
+        NEST.with(|nest| nest.set(nest.get().saturating_add(1)));
+    }
     SpanGuard {
         span,
         start: if outer { ticks() } else { 0 },
+        arg,
+        outer,
     }
 }
 
@@ -393,11 +526,42 @@ impl Drop for SpanGuard {
             cell.get() == 0
         });
         if outer {
-            let elapsed = ticks().wrapping_sub(self.start);
+            let end = ticks();
+            let elapsed = end.wrapping_sub(self.start);
             SPAN_TICKS.with(|total| total[i].set(total[i].get().wrapping_add(elapsed)));
             SPAN_CALLS.with(|calls| calls[i].set(calls[i].get().wrapping_add(1)));
         }
+        if self.outer {
+            let depth = NEST.with(|nest| {
+                let depth = nest.get().saturating_sub(1);
+                nest.set(depth);
+                depth
+            });
+            if crate::observe::admits(crate::observe::Detail::Standard) {
+                span_row(self.span, self.start, depth, self.arg);
+            }
+        }
     }
+}
+
+/// Window messages shorter than this are not `spans` rows: a running app
+/// dispatches thousands, and only slow ones explain a slow frame. The
+/// `full` level records every message in `messages` instead.
+const MESSAGE_SPAN_US: u64 = 1_000;
+
+#[cold]
+fn span_row(span: Span, start: u64, depth: u8, arg: u64) {
+    let end = ticks();
+    if span == Span::Message && micros(end.wrapping_sub(start)) < MESSAGE_SPAN_US {
+        return;
+    }
+    crate::observe::emit(crate::observe::Record::Span(crate::observe::SpanRecord {
+        span,
+        start,
+        end,
+        depth,
+        arg,
+    }));
 }
 
 /// A snapshot or a difference of every span's total ticks and entries.
@@ -440,6 +604,11 @@ impl Spans {
 
     pub(crate) fn micros(&self, span: Span) -> u64 {
         micros(self.ticks[span as usize])
+    }
+
+    /// The span's total in performance counter ticks.
+    pub(crate) fn ticks(&self, span: Span) -> u64 {
+        self.ticks[span as usize]
     }
 
     pub(crate) fn calls(&self, span: Span) -> u64 {
@@ -491,7 +660,7 @@ pub(crate) mod sentry {
 
     /// Counters that are not native work a change causes: polls, reads
     /// of system state, the Roc side of a turn, paints owed to an earlier
-    /// turn and image jobs.
+    /// turn, and image and buffer jobs.
     fn judged(op: Op) -> bool {
         !matches!(
             op,
@@ -503,6 +672,15 @@ pub(crate) mod sentry {
                 | Op::RasterQueued
                 | Op::RasterDropped
                 | Op::RasterBacklog
+                | Op::SceneRaster
+                | Op::SceneUpload
+                | Op::BufferPrepare
+                | Op::GeometryPrepare
+                | Op::LayerCacheHit
+                | Op::LayerCacheMiss
+                | Op::ExposedStripPx
+                | Op::Pick
+                | Op::A11yVirtualNodes
                 | Op::Paint
                 | Op::Erase
                 | Op::NcPaint
@@ -518,6 +696,10 @@ pub(crate) mod sentry {
         /// `RedrawWindow` with `RDW_ALLCHILDREN` on a turn that changed no
         /// appearance and opened no window.
         WholeRedraw(u64),
+        /// WM_PAINTs handled inside the sync, on a turn that changed no
+        /// appearance: a control painting itself synchronously, where the
+        /// sync means to leave painting to WM_PAINT after it.
+        PaintInSync(u64),
         /// The sync took longer than a frame, in microseconds.
         Slow(u64),
     }
@@ -529,13 +711,17 @@ pub(crate) mod sentry {
         let allowed = PER_NODE.saturating_mul(changed.max(1) as u64).max(FLOOR);
         let mut findings: Vec<Finding> = Op::ALL
             .iter()
-            .filter(|&&op| judged(op) && op != Op::RedrawAllChildren)
+            .filter(|&&op| judged(op) && !matches!(op, Op::RedrawAllChildren | Op::RedrawBulk))
             .filter(|&&op| work.get(op) > allowed)
             .map(|&op| Finding::PerNode(op, work.get(op)))
             .collect();
-        let redraws = work.get(Op::RedrawAllChildren);
+        let redraws = work.get(Op::RedrawAllChildren) + work.get(Op::RedrawBulk);
         if redraws > 0 && !restyle {
             findings.push(Finding::WholeRedraw(redraws));
+        }
+        let paints = work.get(Op::Paint);
+        if paints > 0 && !restyle {
+            findings.push(Finding::PaintInSync(paints));
         }
         let us = micros(ticks);
         if us > FRAME_US {
@@ -580,6 +766,7 @@ pub(crate) mod sentry {
                 Finding::WholeRedraw(n) => {
                     format!("redraw-all={n} on a turn that changed no appearance")
                 }
+                Finding::PaintInSync(n) => format!("paint={n} inside the sync"),
                 Finding::Slow(us) => format!(
                     "sync took {}.{} ms (frame budget {} ms)",
                     us / 1000,
@@ -725,7 +912,7 @@ mod tests {
             let _span = span(Span::Apply);
         }
         let per_span_ns = micros(ticks() - begin) * 1000 / N;
-        if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+        if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
             eprintln!("one span costs {per_span_ns} ns");
         }
         assert!(per_span_ns < 2_000, "a span cost {per_span_ns} ns");
@@ -758,15 +945,33 @@ mod tests {
         let redraw = work(&[(Op::RedrawAllChildren, 1)]);
         assert_eq!(judge(&redraw, 1, 0, false), [Finding::WholeRedraw(1)]);
         assert!(judge(&redraw, 1, 0, true).is_empty());
-        // Polls and paints never count against a change.
+        // Top-level bulk redraws are also flagged as WholeRedraw so nothing
+        // can bypass the sentry by suspending/redrawing a top-level HWND.
+        let bulk = work(&[(Op::SetRedraw, 2), (Op::RedrawBulk, 1)]);
+        assert_eq!(judge(&bulk, 1, 0, false), [Finding::WholeRedraw(1)]);
+        // Polls and canvas/a11y work counters never trip per-node sync alarms.
+        assert!(judge(&work(&[(Op::PumpTick, 9_999)]), 1, 0, false).is_empty());
         assert!(
             judge(
-                &work(&[(Op::PumpTick, 9_999), (Op::Paint, 999)]),
+                &work(&[
+                    (Op::ExposedStripPx, 50_000),
+                    (Op::Pick, 1_000),
+                    (Op::A11yVirtualNodes, 500),
+                ]),
                 1,
                 0,
                 false
             )
             .is_empty()
+        );
+        // A paint inside the sync is named however few, unless the
+        // appearance changed.
+        let paint = work(&[(Op::Paint, 1)]);
+        assert_eq!(judge(&paint, 100, 0, false), [Finding::PaintInSync(1)]);
+        assert!(judge(&paint, 100, 0, true).is_empty());
+        assert_eq!(
+            sentry::describe(&[Finding::PaintInSync(2)], 1),
+            "paint=2 inside the sync"
         );
         assert!(matches!(
             judge(&normal, 1, frame * 2, false).as_slice(),
@@ -808,5 +1013,28 @@ mod tests {
         assert!(check(&work, &["set-window-pos", "<", "0"]).is_err());
         assert!(check(&work, &["set-window-pos", "<="]).is_err());
         assert!(check(&work, &[]).is_err());
+    }
+
+    #[test]
+    fn host_init_spans_have_unique_expected_names_and_time() {
+        assert_eq!(Span::D3d11Init.name(), "d3d11-init");
+        assert_eq!(Span::FontLoad.name(), "font-load");
+        assert_eq!(Span::ShaderBake.name(), "shader-bake");
+
+        let mut names: Vec<_> = Span::ALL.iter().map(|s| s.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Span::ALL.len());
+
+        let start = Spans::now();
+        {
+            let _d3d = span(Span::D3d11Init);
+            let _fonts = span(Span::FontLoad);
+            let _shader = span(Span::ShaderBake);
+        }
+        let spans = Spans::since(start);
+        assert_eq!(spans.calls(Span::D3d11Init), 1);
+        assert_eq!(spans.calls(Span::FontLoad), 1);
+        assert_eq!(spans.calls(Span::ShaderBake), 1);
     }
 }

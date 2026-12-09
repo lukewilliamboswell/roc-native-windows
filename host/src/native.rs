@@ -7,24 +7,22 @@
 //! nothing.
 #![allow(clippy::disallowed_methods)]
 
-use crate::work::{Op, count, touch, tracing};
+use crate::work::{self, Op, Span, count, touch, tracing};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::null;
-use windows_sys::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DeleteObject, DrawTextW,
-    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, RDW_ALLCHILDREN,
-    RDW_ERASE, RDW_FRAME, RedrawWindow,
+    CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DeleteObject, DrawTextW, HBRUSH, HDC,
+    HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
+    RDW_INVALIDATE, RedrawWindow,
 };
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetParent, SCROLLINFO, SW_ERASE,
-    SW_INVALIDATE, SW_SCROLLCHILDREN, SWP_FRAMECHANGED, ScrollWindowEx, SendMessageW, SetPropW,
-    SetWindowPos, SetWindowTextW, WM_SETFONT,
+    GWL_STYLE, GetParent, GetWindowLongPtrW, SCROLLINFO, SWP_FRAMECHANGED, SendMessageW, SetPropW,
+    SetWindowPos, SetWindowTextW, WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 use windows_sys::core::PCWSTR;
 
@@ -37,7 +35,6 @@ struct Shadow {
 
 thread_local! {
     static SHADOW: RefCell<BTreeMap<usize, Shadow>> = const { RefCell::new(BTreeMap::new()) };
-    static INVALIDATED: RefCell<Vec<(usize, RECT)>> = const { RefCell::new(Vec::new()) };
     static FONT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static COVERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -58,30 +55,10 @@ fn shadow(hwnd: HWND, update: impl FnOnce(&mut Shadow)) {
     }
 }
 
-/// Forget the shadow of a destroyed window, so a new window that reuses
-/// its handle does not look redundant.
-pub(crate) fn forget(hwnd: HWND) {
-    if tracing() {
-        SHADOW.with(|shadow| shadow.borrow_mut().remove(&(hwnd as usize)));
-    }
-}
-
 /// Reset thread-local tracing shadow state between native unit tests.
 #[cfg(test)]
 pub(crate) fn clear_test_state() {
     SHADOW.with(|shadow| shadow.borrow_mut().clear());
-    INVALIDATED.with(|rects| rects.borrow_mut().clear());
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct WindowPosMove {
-    pub(crate) hwnd: HWND,
-    pub(crate) after: HWND,
-    pub(crate) x: i32,
-    pub(crate) y: i32,
-    pub(crate) width: i32,
-    pub(crate) height: i32,
-    pub(crate) flags: u32,
 }
 
 fn record_window_pos(hwnd: HWND, after: HWND, x: i32, y: i32, width: i32, height: i32, flags: u32) {
@@ -107,70 +84,198 @@ pub(crate) fn set_window_pos(
     height: i32,
     flags: u32,
 ) -> bool {
+    let _span = work::span(Span::WindowPos);
     record_window_pos(hwnd, after, x, y, width, height, flags);
     // SAFETY: The caller passes live HWNDs owned by this thread.
     unsafe { SetWindowPos(hwnd, after, x, y, width, height, flags) != 0 }
 }
 
-/// Apply multiple child window moves under the same parent in a single
-/// `BeginDeferWindowPos`/`DeferWindowPos`/`EndDeferWindowPos` transaction,
-/// falling back to direct `SetWindowPos` if Windows cannot extend the HDWP.
-pub(crate) fn apply_window_pos_batch(moves: &[WindowPosMove]) {
-    if moves.is_empty() {
-        return;
-    }
-    if moves.len() == 1 {
-        let m = moves[0];
-        set_window_pos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
-        return;
-    }
-    for m in moves {
-        record_window_pos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
-    }
-    // SAFETY: Caller guarantees every HWND in `moves` shares one live parent on this thread.
-    let mut hdwp = unsafe { BeginDeferWindowPos(moves.len() as i32) };
-    if hdwp.is_null() {
-        for m in moves {
-            // SAFETY: Live HWNDs on this thread.
-            unsafe {
-                SetWindowPos(m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags);
-            }
+/// Count every `WM_PAINT` that reaches `hwnd`'s own window procedure as a
+/// `paint` (`work::paint`), however it was sent.
+pub(crate) fn count_paints(hwnd: HWND) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    // SAFETY: The callback is static and the window belongs to this thread.
+    unsafe { SetWindowSubclass(hwnd, Some(paint_counter), 0x5043, 0) };
+}
+
+unsafe extern "system" fn paint_counter(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_PAINT};
+    let _paint = (message == WM_PAINT).then(|| work::paint(hwnd as usize));
+    // SAFETY: Windows calls this on the window's thread with its payloads.
+    unsafe {
+        if message == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(paint_counter), id);
         }
-        return;
+        DefSubclassProc(hwnd, message, wparam, lparam)
     }
-    for (index, m) in moves.iter().enumerate() {
-        // SAFETY: `hdwp` is valid and every HWND shares one live parent on this thread.
-        let next =
-            unsafe { DeferWindowPos(hdwp, m.hwnd, m.after, m.x, m.y, m.width, m.height, m.flags) };
-        if next.is_null() {
-            // On failure Windows invalidates `hdwp`; apply remaining moves directly.
-            for rest in &moves[index..] {
-                // SAFETY: Live HWNDs on this thread.
-                unsafe {
-                    SetWindowPos(
-                        rest.hwnd,
-                        rest.after,
-                        rest.x,
-                        rest.y,
-                        rest.width,
-                        rest.height,
-                        rest.flags,
-                    );
+}
+
+/// Top-level windows whose visibility the app and Windows disagree on.
+#[derive(Default)]
+struct TopLevels {
+    /// Shown as far as the app knows, but kept hidden by whatever drives it.
+    driven: Vec<usize>,
+}
+
+thread_local! {
+    static TOP_LEVELS: RefCell<TopLevels> = RefCell::new(TopLevels::default());
+}
+
+/// Record that the app shows top-level `hwnd`, or no longer has it, while
+/// a driver keeps it hidden.
+pub(crate) fn shown_by_app(hwnd: HWND, shown: bool) {
+    TOP_LEVELS.with(|top| {
+        let mut top = top.borrow_mut();
+        top.driven.retain(|&at| at != hwnd as usize);
+        if shown {
+            top.driven.push(hwnd as usize);
+        }
+    });
+}
+
+fn style_visible(hwnd: HWND) -> bool {
+    // SAFETY: A live window on this thread; a destroyed one reads 0.
+    unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 }
+}
+
+fn top_level_shown(hwnd: HWND) -> bool {
+    style_visible(hwnd) || TOP_LEVELS.with(|top| top.borrow().driven.contains(&(hwnd as usize)))
+}
+
+fn on_screen(hwnd: HWND) -> bool {
+    let mut at = hwnd;
+    while !at.is_null() {
+        // SAFETY: A live window on this thread; a destroyed one reads 0.
+        if unsafe { GetWindowLongPtrW(at, GWL_STYLE) } as u32 & WS_CHILD == 0 {
+            return top_level_shown(at);
+        }
+        if !style_visible(at) {
+            return false;
+        }
+        // SAFETY: As above; a child's parent is a live window or null.
+        at = unsafe { GetParent(at) };
+    }
+    true
+}
+
+struct Deferred {
+    hwnd: HWND,
+    erase: bool,
+    frame: bool,
+}
+
+thread_local! {
+    static DEFERRED: RefCell<Vec<Deferred>> = const { RefCell::new(Vec::new()) };
+}
+
+const DEFER_PAINTS: usize = 0x4446;
+
+unsafe extern "system" fn deferring(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT,
+    };
+    let mark = |erase: bool| {
+        DEFERRED.with(|deferred| {
+            if let Some(at) = deferred.borrow_mut().iter_mut().find(|at| at.hwnd == hwnd) {
+                if erase {
+                    at.erase = true;
+                } else {
+                    at.frame = true;
                 }
             }
-            return;
+        });
+    };
+    match message {
+        WM_PAINT => return 0,
+        WM_ERASEBKGND => {
+            mark(true);
+            return 0;
         }
-        hdwp = next;
+        WM_NCPAINT => {
+            mark(false);
+            return 0;
+        }
+        WM_NCDESTROY => {
+            DEFERRED.with(|deferred| deferred.borrow_mut().retain(|at| at.hwnd != hwnd));
+            // SAFETY: Removing this subclass from the window it is on.
+            unsafe { RemoveWindowSubclass(hwnd, Some(deferring), id) };
+        }
+        _ => {}
     }
-    // SAFETY: `hdwp` is a live handle returned by BeginDeferWindowPos/DeferWindowPos.
-    unsafe {
-        EndDeferWindowPos(hdwp);
+    // SAFETY: Windows calls this on the window's thread with its payloads.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+/// Defer synchronous `WM_PAINT`, `WM_ERASEBKGND`, and `WM_NCPAINT` sent to
+/// `hwnd` while `f` runs (for example `SB_SETTEXTW` / `SB_SETPARTS` on a
+/// status bar, which call `UpdateWindow` synchronously).
+pub(crate) fn defer_paints_during<R>(hwnd: HWND, f: impl FnOnce() -> R) -> R {
+    use windows_sys::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
+    if hwnd.is_null() || !on_screen(hwnd) {
+        return f();
     }
+    let installed = DEFERRED.with(|deferred| {
+        let mut deferred = deferred.borrow_mut();
+        if deferred.iter().any(|at| at.hwnd == hwnd) {
+            false
+        } else {
+            deferred.push(Deferred {
+                hwnd,
+                erase: false,
+                frame: false,
+            });
+            true
+        }
+    });
+    if !installed {
+        return f();
+    }
+    struct Guard(HWND);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let entry = DEFERRED.with(|deferred| {
+                let mut deferred = deferred.borrow_mut();
+                deferred
+                    .iter()
+                    .position(|at| at.hwnd == self.0)
+                    .map(|index| deferred.swap_remove(index))
+            });
+            if let Some(at) = entry {
+                // SAFETY: The subclass was installed on this thread and the window is still live.
+                unsafe { RemoveWindowSubclass(at.hwnd, Some(deferring), DEFER_PAINTS) };
+                let flags =
+                    (if at.erase { RDW_ERASE } else { 0 }) | if at.frame { RDW_FRAME } else { 0 };
+                if flags != 0 && on_screen(at.hwnd) && !COVERED.with(std::cell::Cell::get) {
+                    redraw(at.hwnd, RDW_INVALIDATE | flags);
+                }
+            }
+        }
+    }
+    // SAFETY: Static callback installed on a live window owned by this thread.
+    unsafe { SetWindowSubclass(hwnd, Some(deferring), DEFER_PAINTS, 0) };
+    let _guard = Guard(hwnd);
+    f()
 }
 
 /// Invalidate the whole client area, erasing first when `erase` is set.
 pub(crate) fn invalidate(hwnd: HWND, erase: bool) -> bool {
-    if COVERED.with(std::cell::Cell::get) {
+    if COVERED.with(std::cell::Cell::get) || !on_screen(hwnd) {
         return true;
     }
     touch(
@@ -185,32 +290,6 @@ pub(crate) fn invalidate(hwnd: HWND, erase: bool) -> bool {
     unsafe { InvalidateRect(hwnd, null(), i32::from(erase)) != 0 }
 }
 
-/// Invalidate part of the client area. While tracing, tests can read the
-/// rectangles back with `take_invalidated`.
-pub(crate) fn invalidate_rect(hwnd: HWND, rect: &RECT, erase: bool) -> bool {
-    touch(Op::InvalidateRect, hwnd as usize);
-    if tracing() {
-        INVALIDATED.with(|rects| rects.borrow_mut().push((hwnd as usize, *rect)));
-    }
-    // SAFETY: The rectangle is read before the call returns.
-    unsafe { InvalidateRect(hwnd, rect, i32::from(erase)) != 0 }
-}
-
-/// The partial invalidations recorded since the last take.
-#[cfg(test)]
-pub(crate) fn take_invalidated() -> Vec<(usize, RECT)> {
-    INVALIDATED.with(|rects| std::mem::take(&mut *rects.borrow_mut()))
-}
-
-/// Send a collection control message, counted as `op`: an item insert,
-/// delete or text change, or a plain query.
-pub(crate) fn send(op: Op, hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    touch(op, hwnd as usize);
-    // SAFETY: The caller sends a documented message to a live HWND and keeps
-    // any pointed-to payload alive until the synchronous call returns.
-    unsafe { SendMessageW(hwnd, message, wparam, lparam) }
-}
-
 /// `RedrawWindow` over the whole window.
 pub(crate) fn redraw(hwnd: HWND, flags: u32) -> bool {
     touch(Op::Redraw, hwnd as usize);
@@ -223,15 +302,8 @@ pub(crate) fn redraw(hwnd: HWND, flags: u32) -> bool {
     if flags & RDW_ALLCHILDREN != 0 {
         count(Op::RedrawAllChildren);
     }
-    // SAFETY: Null update rectangle and region name the whole window.
+    // SAFETY: Null update region names the whole window.
     unsafe { RedrawWindow(hwnd, null(), std::ptr::null_mut(), flags) != 0 }
-}
-
-/// Enable or disable a control's input, as a control's `enabled` asks.
-pub(crate) fn enable(hwnd: HWND, enabled: bool) {
-    touch(Op::EnableWindow, hwnd as usize);
-    // SAFETY: The caller passes a live window on this thread.
-    unsafe { EnableWindow(hwnd, i32::from(enabled)) };
 }
 
 /// Set a window's text from a NUL-terminated UTF-16 string.
@@ -265,14 +337,6 @@ pub(crate) fn dwm_set_dword(hwnd: HWND, attribute: u32, value: u32) -> bool {
     }
 }
 
-/// Send a message that makes the control repaint, such as a color, check
-/// or style change. Plain queries keep using `SendMessageW`.
-pub(crate) fn send_repaint(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    touch(Op::RepaintMessage, hwnd as usize);
-    // SAFETY: The caller sends a documented message to a live HWND.
-    unsafe { SendMessageW(hwnd, message, wparam, lparam) }
-}
-
 /// `WM_SETFONT`, which remeasures and, with `redraw`, repaints a control.
 pub(crate) fn set_font(hwnd: HWND, font: HFONT, redraw: bool) {
     touch(Op::SetFont, hwnd as usize);
@@ -293,53 +357,12 @@ pub(crate) fn create_font(metrics: &LOGFONTW) -> HFONT {
     unsafe { CreateFontIndirectW(metrics) }
 }
 
-/// How many fonts this thread has created. A new font can reuse a deleted
-/// font's handle, so text measurements keyed by handle are kept only
-/// while this stays the same.
 pub(crate) fn font_epoch() -> u64 {
     FONT_EPOCH.with(std::cell::Cell::get)
 }
 
-/// Put the font epoch back after work that created and deleted only its
-/// own fonts, such as the spec verify mode's fresh twin. Measurements keyed
-/// by the fonts that survived it stay valid, and any later font still
-/// moves the epoch on.
 pub(crate) fn restore_font_epoch(epoch: u64) {
     FONT_EPOCH.with(|current| current.set(epoch));
-}
-
-/// `ScrollWindowEx` with `SW_SCROLLCHILDREN`: shift the client pixels
-/// inside `clip` by `(dx, dy)` and move every child window by the same
-/// amount in one call, then invalidate and erase only the uncovered strip.
-pub(crate) fn scroll_children(hwnd: HWND, dx: i32, dy: i32, clip: &RECT) -> bool {
-    touch(Op::ScrollWindow, hwnd as usize);
-    if tracing() {
-        // The children moved without set_window_pos; keep their shadows true.
-        SHADOW.with(|shadow| {
-            for (&child, shadow) in shadow.borrow_mut().iter_mut() {
-                if let Some(position) = &mut shadow.position
-                    // SAFETY: GetParent tolerates a stale handle.
-                    && unsafe { GetParent(child as HWND) } == hwnd
-                {
-                    position.1 += dx;
-                    position.2 += dy;
-                }
-            }
-        });
-    }
-    // SAFETY: The window is live on this thread and `clip` outlives the call.
-    unsafe {
-        ScrollWindowEx(
-            hwnd,
-            dx,
-            dy,
-            null(),
-            clip,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            SW_SCROLLCHILDREN | SW_INVALIDATE | SW_ERASE,
-        ) != 0
-    }
 }
 
 pub(crate) fn delete_object(object: HGDIOBJ) -> bool {
@@ -380,18 +403,7 @@ pub(crate) unsafe fn draw_text(
     unsafe { DrawTextW(dc, text, length, rect, format) }
 }
 
-/// Measure one line of text in the DC's font.
-pub(crate) fn text_extent(dc: HDC, text: &[u16]) -> SIZE {
-    count(Op::MeasureText);
-    let mut size = SIZE::default();
-    // SAFETY: The length is the slice's, and size is writable.
-    unsafe { GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut size) };
-    size
-}
-
 /// The GDI and USER objects this process holds, from `GetGuiResources`.
-/// A Windows process can hold at most 10,000 of each, so the spec
-/// runner's work report records them before and after every step.
 pub(crate) fn gui_handles() -> (u32, u32) {
     use windows_sys::Win32::System::Threading::{
         GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
@@ -428,19 +440,17 @@ pub(crate) fn peak_working_set() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_host::{CONTENT, TestHost};
     use crate::win32::wide;
     use crate::work::measure;
     use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER};
 
-    const LIGHT: &str = "light;0,120,215;system;system";
-
     #[test]
     fn shadow_counts_redundant_writes_and_forgets_on_reset() {
-        let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Initial");
-        });
-        let hwnd = host.handle(3);
+        crate::window::register_test_class();
+        crate::work::begin_tracing();
+        clear_test_state();
+        let window = crate::window::create_window("shadow-test").unwrap();
+        let hwnd = window.0;
         let text = wide("Shadowed");
 
         let (_, first) = measure(|| {
@@ -450,67 +460,55 @@ mod tests {
                 std::ptr::null_mut(),
                 4,
                 6,
-                80,
-                20,
+                100,
+                40,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            dwm_set_dword(hwnd, 20, 1);
         });
-        assert_eq!(first.get(Op::SetText), 1);
         assert_eq!(first.get(Op::SetTextRedundant), 0);
-        assert_eq!(first.get(Op::SetWindowPos), 1);
         assert_eq!(first.get(Op::SetWindowPosRedundant), 0);
+        assert_eq!(first.get(Op::DwmSetRedundant), 0);
 
-        let (_, repeated) = measure(|| {
+        let (_, second) = measure(|| {
             set_text(hwnd, &text);
             set_window_pos(
                 hwnd,
                 std::ptr::null_mut(),
                 4,
                 6,
-                80,
-                20,
+                100,
+                40,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            dwm_set_dword(hwnd, 20, 1);
         });
-        assert_eq!(repeated.get(Op::SetTextRedundant), 1);
-        assert_eq!(repeated.get(Op::SetWindowPosRedundant), 1);
+        assert_eq!(second.get(Op::SetTextRedundant), 1);
+        assert_eq!(second.get(Op::SetWindowPosRedundant), 1);
+        assert_eq!(second.get(Op::DwmSetRedundant), 1);
 
-        let (_, after_forget) = measure(|| {
-            forget(hwnd);
+        clear_test_state();
+        let (_, reset) = measure(|| {
             set_text(hwnd, &text);
-            set_window_pos(
-                hwnd,
-                std::ptr::null_mut(),
-                4,
-                6,
-                80,
-                20,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            dwm_set_dword(hwnd, 20, 1);
         });
-        assert_eq!(after_forget.get(Op::SetTextRedundant), 0);
-        assert_eq!(after_forget.get(Op::SetWindowPosRedundant), 0);
+        assert_eq!(reset.get(Op::SetTextRedundant), 0);
+        assert_eq!(reset.get(Op::DwmSetRedundant), 0);
     }
 
     #[test]
-    fn covered_suppresses_whole_window_invalidations_and_restores_outer_state() {
-        let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Covered");
+    fn covered_skips_whole_window_invalidations() {
+        crate::window::register_test_class();
+        let window = crate::window::create_window("covered-test").unwrap();
+        shown_by_app(window.0, true);
+        let (_, uncovered) = measure(|| {
+            invalidate(window.0, false);
         });
-        let hwnd = host.handle(3);
-
-        let (_, work) = measure(|| {
-            covered(true, || {
-                invalidate(hwnd, false);
-                invalidate(hwnd, true);
-                covered(false, || {
-                    invalidate(hwnd, false);
-                });
-                invalidate(hwnd, true);
-            });
-            invalidate(hwnd, false);
+        assert_eq!(uncovered.get(Op::Invalidate), 1);
+        let (_, skipped) = measure(|| {
+            covered(true, || invalidate(window.0, false));
         });
-        assert_eq!(work.get(Op::Invalidate), 2);
-        assert_eq!(work.get(Op::InvalidateErase), 0);
+        assert_eq!(skipped.get(Op::Invalidate), 0);
+        shown_by_app(window.0, false);
     }
 }

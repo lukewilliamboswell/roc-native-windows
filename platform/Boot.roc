@@ -46,9 +46,112 @@ Boot := [].{
 		is_eq : _
 	}
 
+	## Validation errors for a [ZoneTable].
+	ZoneError : [
+		NameTooLong,
+		SpanInverted,
+		OffsetCountOutOfRange,
+		FirstOffsetMismatch,
+		OffsetOutsideSpan,
+		OffsetsNotAscending,
+	]
+
+	## Decoding errors within a single boot section body.
+	SectionBodyError : [
+		TruncatedLength,
+		TruncatedText,
+		InvalidUtf8,
+		ExpectedFlag,
+		TrailingBytes,
+		PairsWhileUnavailable,
+		MediaCountMismatch,
+		LanguageCountOutOfRange,
+		LanguageTooLong,
+		ZoneOffsetCountOutOfRange,
+		InvalidZone(ZoneError),
+	]
+
+	## Reason a specific boot section failed validation or decoding.
+	SectionErrorReason : [
+		MissingSection,
+		MissingTag,
+		UnexpectedTag({ expected : U8, got : U8 }),
+		TruncatedLength,
+		TruncatedBody,
+		Body(SectionBodyError),
+	]
+
+	## Decoding errors for a boot environment payload.
+	EnvironmentError : [
+		SectionError({ tag : U8, name : Str, reason : SectionErrorReason }),
+		TrailingBytes,
+	]
+
+	## Validation errors for declared media queries.
+	MediaCatalogueError : [TooManyQueries(Str), InvalidQueryLength(Str), DuplicateQuery(Str)]
+
+	## Validation errors for declared environment variable names.
+	EnvCatalogueError : [TooManyVars(Str), InvalidVarName(Str), DuplicateVar(Str)]
+
+	## Validation errors for boot storage and environment keys against declarations.
+	KeyCheckError : [UndeclaredLocalKey(Str), UndeclaredSessionKey(Str), UndeclaredEnvVar(Str)]
+
+	## Format a [ZoneError] for a contract diagnostic.
+	format_zone_error : ZoneError -> Str
+	format_zone_error = |err| match err {
+		NameTooLong => "zone name exceeds 64 UTF-8 bytes"
+		SpanInverted => "zone span starts after it ends"
+		OffsetCountOutOfRange => "expected 1 to 128 zone offsets"
+		FirstOffsetMismatch => "first zone offset must start at from_ms"
+		OffsetOutsideSpan => "zone offset starts outside the span"
+		OffsetsNotAscending => "zone offsets must start in strictly ascending order"
+	}
+
+	## Format an [EnvironmentError] for a contract diagnostic.
+	format_environment_error : EnvironmentError -> Str
+	format_environment_error = |err| match err {
+		TrailingBytes => "contract: boot trailing bytes or unknown section"
+		SectionError({ tag, name, reason }) => {
+			context = "contract: boot section ${tag.to_str()} (${name})"
+			detail = match reason {
+				MissingSection => "missing section"
+				MissingTag => "missing tag"
+				UnexpectedTag({ expected, got }) => "expected tag ${expected.to_str()}, got ${got.to_str()} (unknown, repeated or out-of-order section)"
+				TruncatedLength => "truncated length"
+				TruncatedBody => "truncated body"
+				Body(body_err) => format_section_body_error(body_err)
+			}
+			"${context} ${detail}"
+		}
+	}
+
+	## Format a [MediaCatalogueError] for a contract diagnostic.
+	format_media_catalogue_error : MediaCatalogueError -> Str
+	format_media_catalogue_error = |err| match err {
+		TooManyQueries(query) => "contract: more than 32 declared media queries (query \"${query}\" is over the bound)"
+		InvalidQueryLength(query) => "contract: media query \"${query}\" must be 1 to 256 UTF-8 bytes"
+		DuplicateQuery(query) => "contract: media query \"${query}\" is declared twice"
+	}
+
+	## Format an [EnvCatalogueError] for a contract diagnostic.
+	format_env_catalogue_error : EnvCatalogueError -> Str
+	format_env_catalogue_error = |err| match err {
+		TooManyVars(name) => "contract: more than 64 declared environment variables (variable ${Str.inspect(name)} is over the bound)"
+		InvalidVarName(name) => "contract: environment variable ${Str.inspect(name)} must be 1 to 256 UTF-8 bytes, contain no '=' or NUL, and not start with ROC_WINDOWS_SPEC"
+		DuplicateVar(name) => "contract: environment variable ${Str.inspect(name)} is declared twice"
+	}
+
+	## Format a [KeyCheckError] for a contract diagnostic.
+	format_key_check_error : KeyCheckError -> Str
+	format_key_check_error = |err| match err {
+		UndeclaredLocalKey(key) => "contract: boot section 2 (local-storage) pair for undeclared key \"${key}\""
+		UndeclaredSessionKey(key) => "contract: boot section 11 (session-storage) pair for undeclared key ${Str.inspect(key)}"
+		UndeclaredEnvVar(name) => "contract: boot section 12 (env) pair for undeclared variable ${Str.inspect(name)}"
+	}
+
 	## For boot and its harnesses: the zone a checked table describes, or
 	## why the table is not one. The only way to make a zone from data.
-	zone_from : ZoneTable -> Try(Zone, Str)
+	zone_from : ZoneTable -> Try(Zone, ZoneError)
 	zone_from = |held| check_zone(held).map_ok(|_| Zone.(held))
 
 	## For writers of boot bytes and their harnesses: the table a zone holds.
@@ -67,11 +170,12 @@ Boot := [].{
 	## Facts decoded for a boot-based first render or an environment result:
 	## the initial route, declared storage keys' values (missing keys are absent),
 	## connectivity and visibility flags, declared media query values, wall time,
-	## entropy seed, languages and time zone. All fields have defaults: a URL of
+	## entropy seed, languages, time zone, declared session keys' values and
+	## declared environment variables' values. All fields have defaults: a URL of
 	## `/`, empty available storage, online and visible, with no media queries,
-	## wall time and seed zero, en-US and full-range UTC. Each returned record is
-	## an immutable sample; another environment request samples again, and timers
-	## supply time through Fired.
+	## wall time and seed zero, en-US, full-range UTC and empty environment
+	## variables. Each returned record is an immutable sample; another
+	## environment request samples again, and timers supply time through Fired.
 	Facts := {
 		url : Str ?? "/",
 		storage : List((Str, Str)) ?? [],
@@ -80,6 +184,7 @@ Boot := [].{
 		storage_available : Bool ?? True,
 		session : List((Str, Str)) ?? [],
 		session_available : Bool ?? True,
+		env : List((Str, Str)) ?? [],
 		media : List((Str, Bool)) ?? [],
 		now_ms : I64 ?? 0,
 		seed : U128 ?? 0,
@@ -96,10 +201,10 @@ Boot := [].{
 	## `with_workers`. Defaults let a caller name only what differs. `zone_days`
 	## declares the zone probe span on each side of mount (default 366, at most
 	## 7305); zero requests only the offset at mount.
-	ProgramProps := { storage_keys : List(Str) ?? [], max_inflight : U64 ?? 32, media : List(Str) ?? [], zone_days : U16 ?? 366, session_keys : List(Str) ?? [] }
+	ProgramProps := { storage_keys : List(Str) ?? [], max_inflight : U64 ?? 32, media : List(Str) ?? [], zone_days : U16 ?? 366, session_keys : List(Str) ?? [], env_vars : List(Str) ?? [] }
 
 	## Decode app-visible boot sections after the engine framing has been separated.
-	read_environment : List(U8), List(Str) -> Try(Facts, Str)
+	read_environment : List(U8), List(Str) -> Try(Facts, EnvironmentError)
 	read_environment = |bytes, queries| {
 		initial : Facts
 		initial = { media: queries.map(|query| (query, False)) }
@@ -109,24 +214,23 @@ Boot := [].{
 		}
 		var $at = 0.U64
 		for section in boot_sections(queries) {
-			context = "contract: boot section ${section.tag.to_str()} (${section.name})"
 			if $at == bytes.len() {
-				return Err("${context} missing section")
+				return Err(SectionError({ tag: section.tag, name: section.name, reason: MissingSection }))
 			}
-			tag = bytes.get($at) ? |_| "${context} missing tag"
+			tag = bytes.get($at) ? |_| SectionError({ tag: section.tag, name: section.name, reason: MissingTag })
 			if tag != section.tag {
-				return Err("${context} expected tag ${section.tag.to_str()}, got ${tag.to_str()} (unknown, repeated or out-of-order section)")
+				return Err(SectionError({ tag: section.tag, name: section.name, reason: UnexpectedTag({ expected: section.tag, got: tag }) }))
 			}
-			length = boot_u32(bytes, $at + 1) ? |reason| "${context} ${reason}"
+			length = boot_u32(bytes, $at + 1) ? |_| SectionError({ tag: section.tag, name: section.name, reason: TruncatedLength })
 			start = $at + 5
 			if length.to_u64() > bytes.len() - start {
-				return Err("${context} truncated body")
+				return Err(SectionError({ tag: section.tag, name: section.name, reason: TruncatedBody }))
 			}
-			$boot = (section.read)($boot, bytes.sublist({ start, len: length.to_u64() })) ? |reason| "${context} ${reason}"
+			$boot = (section.read)($boot, bytes.sublist({ start, len: length.to_u64() })) ? |reason| SectionError({ tag: section.tag, name: section.name, reason: Body(reason) })
 			$at = start + length.to_u64()
 		}
 		if $at != bytes.len() {
-			return Err("contract: boot trailing bytes or unknown section")
+			return Err(TrailingBytes)
 		}
 		Ok($boot)
 	}
@@ -153,7 +257,9 @@ Boot := [].{
 		}
 		zone_bytes = put_section(put_section(seed, 9, languages), 10, $offsets)
 		body = boot.session.fold(put_u32([if (boot.session_available) 1 else 0], boot.session.len().to_u32_wrap()), |bytes, (key, value)| put_str(put_str(bytes, key), value))
-		put_section(zone_bytes, 11, body)
+		session_bytes = put_section(zone_bytes, 11, body)
+		env_body = boot.env.fold(put_u32([], boot.env.len().to_u32_wrap()), |bytes, (key, value)| put_str(put_str(bytes, key), value))
+		put_section(session_bytes, 12, env_body)
 	}
 
 	## The boot value of a declared storage key, or `Missing` if it has none.
@@ -170,6 +276,14 @@ Boot := [].{
 		Err(_) => Err(Missing)
 	}
 
+	## The boot value of a declared environment variable, or `Missing` if it was
+	## unset (or undeclared). Distinguishes an empty string `Ok("")` from `Err(Missing)`.
+	boot_env : Facts, Str -> Try(Str, [Missing])
+	boot_env = |boot, name| match boot.env.find_first(|(k, _)| k == name) {
+		Ok((_, value)) => Ok(value)
+		Err(_) => Err(Missing)
+	}
+
 	## Read a declared media query's boot value. An undeclared query is an
 	## explicit error, so a pure test can catch a misspelt declaration.
 	boot_media : Facts, Str -> Try(Bool, [Undeclared])
@@ -180,36 +294,78 @@ Boot := [].{
 
 	## Validate program text before mounting: at most 32 distinct nonempty
 	## media queries, each no longer than 256 UTF-8 bytes.
-	media_catalogue : List(Str) -> Try(List(Str), Str)
+	media_catalogue : List(Str) -> Try(List(Str), MediaCatalogueError)
 	media_catalogue = |queries| {
 		var $seen = []
 		for query in queries {
 			if $seen.len() >= 32 {
-				return Err("contract: more than 32 declared media queries (query \"${query}\" is over the bound)")
+				return Err(TooManyQueries(query))
 			}
 			if query.is_empty() or query.count_utf8_bytes() > 256 {
-				return Err("contract: media query \"${query}\" must be 1 to 256 UTF-8 bytes")
+				return Err(InvalidQueryLength(query))
 			}
 			if $seen.contains(query) {
-				return Err("contract: media query \"${query}\" is declared twice")
+				return Err(DuplicateQuery(query))
 			}
 			$seen = $seen.append(query)
 		}
 		Ok(queries)
 	}
 
-	## Check storage membership after parsing, while the declared key sets are
-	## available. The boot decoder never invents a key or value.
-	check_keys : Facts, { local_keys : List(Str), session_keys : List(Str) } -> Try({}, Str)
-	check_keys = |boot, { local_keys, session_keys }| {
-		check_boot_keys(boot, local_keys)?
+	## Validate declared environment variable names before mounting: at most 64
+	## distinct names (ASCII case-insensitively), each 1 to 256 UTF-8 bytes,
+	## containing no '=' or NUL byte, and not starting with `ROC_WINDOWS_SPEC`.
+	env_catalogue : List(Str) -> Try(List(Str), EnvCatalogueError)
+	env_catalogue = |names| {
+		var $seen = []
+		for name in names {
+			if $seen.len() >= 64 {
+				return Err(TooManyVars(name))
+			}
+			if !valid_env_name(name) {
+				return Err(InvalidVarName(name))
+			}
+			folded = ascii_upper(name)
+			if $seen.contains(folded) {
+				return Err(DuplicateVar(name))
+			}
+			$seen = $seen.append(folded)
+		}
+		Ok(names)
+	}
+
+	## Check storage and environment variable membership after parsing, while the
+	## declared key sets are available. The boot decoder never invents a key or value.
+	check_keys : Facts, { local_keys : List(Str), session_keys : List(Str), env_vars : List(Str) } -> Try({}, KeyCheckError)
+	check_keys = |boot, { local_keys, session_keys, env_vars }| {
+		check_boot_keys(boot, local_keys) ? |UndeclaredLocalKey(key)| UndeclaredLocalKey(key)
 		for (key, _) in boot.session {
 			if !session_keys.contains(key) {
-				return Err("contract: boot section 11 (session-storage) pair for undeclared key ${Str.inspect(key)}")
+				return Err(UndeclaredSessionKey(key))
+			}
+		}
+		for (name, _) in boot.env {
+			if !env_vars.contains(name) {
+				return Err(UndeclaredEnvVar(name))
 			}
 		}
 		Ok({})
 	}
+}
+
+format_section_body_error : Boot.SectionBodyError -> Str
+format_section_body_error = |err| match err {
+	TruncatedLength => "truncated length"
+	TruncatedText => "truncated text"
+	InvalidUtf8 => "text is not UTF-8"
+	ExpectedFlag => "expected a flag (0 or 1)"
+	TrailingBytes => "unexpected trailing bytes in body"
+	PairsWhileUnavailable => "pairs while storage is unavailable"
+	MediaCountMismatch => "media flag count differs from declared query count"
+	LanguageCountOutOfRange => "expected 1 to 16 languages"
+	LanguageTooLong => "language exceeds 64 UTF-8 bytes"
+	ZoneOffsetCountOutOfRange => "expected 1 to 128 zone offsets"
+	InvalidZone(zone_err) => Boot.format_zone_error(zone_err)
 }
 
 put_u32 : List(U8), U32 -> List(U8)
@@ -230,14 +386,14 @@ put_str = |buf, s| {
 ## The boot section decoders consume bounded bodies, so a malformed field
 ## cannot shift the following section. Every nonempty payload must contain
 ## each row, in order.
-boot_sections : List(Str) -> List({ tag : U8, name : Str, read : Boot.Facts, List(U8) -> Try(Boot.Facts, Str) })
+boot_sections : List(Str) -> List({ tag : U8, name : Str, read : Boot.Facts, List(U8) -> Try(Boot.Facts, Boot.SectionBodyError) })
 boot_sections = |queries| [
 	{
 		tag: 1,
 		name: "location",
 		read: |boot, body| {
-			(url, at) = boot_str(body, 0)?
-			boot_end(body, at)?
+			(url, at) = boot_str(body, 0) ? lift_str_err
+			boot_end(body, at) ? |_| TrailingBytes
 			Ok({ ..boot, url })
 		},
 	},
@@ -245,21 +401,21 @@ boot_sections = |queries| [
 		tag: 2,
 		name: "local-storage",
 		read: |boot, body| {
-			available = boot_flag(body, 0)?
-			count = boot_u32(body, 1)?.to_u64()
+			available = boot_flag(body, 0) ? |_| ExpectedFlag
+			count = (boot_u32(body, 1) ? |_| TruncatedLength).to_u64()
 			var $at = 5.U64
 			var $pairs = []
 			var $index = 0.U64
 			while $index < count {
-				(key, next) = boot_str(body, $at)?
-				(value, end) = boot_str(body, next)?
+				(key, next) = boot_str(body, $at) ? lift_str_err
+				(value, end) = boot_str(body, next) ? lift_str_err
 				$pairs = $pairs.append((key, value))
 				$at = end
 				$index = $index + 1
 			}
-			boot_end(body, $at)?
+			boot_end(body, $at) ? |_| TrailingBytes
 			if !available and !$pairs.is_empty() {
-				return Err("pairs while storage is unavailable")
+				return Err(PairsWhileUnavailable)
 			}
 			Ok({ ..boot, storage: $pairs, storage_available: available })
 		},
@@ -268,8 +424,8 @@ boot_sections = |queries| [
 		tag: 3,
 		name: "connectivity",
 		read: |boot, body| {
-			online = boot_flag(body, 0)?
-			boot_end(body, 1)?
+			online = boot_flag(body, 0) ? |_| ExpectedFlag
+			boot_end(body, 1) ? |_| TrailingBytes
 			Ok({ ..boot, online })
 		},
 	},
@@ -277,8 +433,8 @@ boot_sections = |queries| [
 		tag: 4,
 		name: "visibility",
 		read: |boot, body| {
-			visible = boot_flag(body, 0)?
-			boot_end(body, 1)?
+			visible = boot_flag(body, 0) ? |_| ExpectedFlag
+			boot_end(body, 1) ? |_| TrailingBytes
 			Ok({ ..boot, visible })
 		},
 	},
@@ -287,12 +443,12 @@ boot_sections = |queries| [
 		name: "media",
 		read: |boot, body| {
 			if body.len() != queries.len() {
-				return Err("media flag count differs from declared query count")
+				return Err(MediaCountMismatch)
 			}
 			var $pairs = []
 			var $at = 0.U64
 			for query in queries {
-				matches = boot_flag(body, $at)?
+				matches = boot_flag(body, $at) ? |_| ExpectedFlag
 				$pairs = $pairs.append((query, matches))
 				$at = $at + 1
 			}
@@ -303,8 +459,8 @@ boot_sections = |queries| [
 		tag: 7,
 		name: "time",
 		read: |boot, body| {
-			now_ms = boot_u64(body, 0)?.to_i64_wrap()
-			boot_end(body, 8)?
+			now_ms = (boot_u64(body, 0) ? |_| TruncatedLength).to_i64_wrap()
+			boot_end(body, 8) ? |_| TrailingBytes
 			Ok({ ..boot, now_ms })
 		},
 	},
@@ -312,9 +468,9 @@ boot_sections = |queries| [
 		tag: 8,
 		name: "seed",
 		read: |boot, body| {
-			low = boot_u64(body, 0)?.to_u128()
-			high = boot_u64(body, 8)?.to_u128()
-			boot_end(body, 16)?
+			low = (boot_u64(body, 0) ? |_| TruncatedLength).to_u128()
+			high = (boot_u64(body, 8) ? |_| TruncatedLength).to_u128()
+			boot_end(body, 16) ? |_| TrailingBytes
 			Ok({ ..boot, seed: low + high.shl_wrap(64) })
 		},
 	},
@@ -322,21 +478,21 @@ boot_sections = |queries| [
 		tag: 9,
 		name: "languages",
 		read: |boot, body| {
-			count = boot_u32(body, 0)?.to_u64()
+			count = (boot_u32(body, 0) ? |_| TruncatedLength).to_u64()
 			if count == 0 or count > 16 {
-				return Err("expected 1 to 16 languages")
+				return Err(LanguageCountOutOfRange)
 			}
 			var $at = 4.U64
 			var $languages = []
 			while $languages.len() < count {
-				(language, after) = boot_str(body, $at)?
+				(language, after) = boot_str(body, $at) ? lift_str_err
 				if language.count_utf8_bytes() > 64 {
-					return Err("language exceeds 64 UTF-8 bytes")
+					return Err(LanguageTooLong)
 				}
 				$languages = $languages.append(language)
 				$at = after
 			}
-			boot_end(body, $at)?
+			boot_end(body, $at) ? |_| TrailingBytes
 			Ok({ ..boot, languages: $languages })
 		},
 	},
@@ -344,23 +500,23 @@ boot_sections = |queries| [
 		tag: 10,
 		name: "time-zone",
 		read: |boot, body| {
-			(name, after_name) = boot_str(body, 0)?
-			from_ms = boot_u64(body, after_name)?.to_i64_wrap()
-			until_ms = boot_u64(body, after_name + 8)?.to_i64_wrap()
-			count = boot_u32(body, after_name + 16)?.to_u64()
+			(name, after_name) = boot_str(body, 0) ? lift_str_err
+			from_ms = (boot_u64(body, after_name) ? |_| TruncatedLength).to_i64_wrap()
+			until_ms = (boot_u64(body, after_name + 8) ? |_| TruncatedLength).to_i64_wrap()
+			count = (boot_u32(body, after_name + 16) ? |_| TruncatedLength).to_u64()
 			if count == 0 or count > 128 {
-				return Err("expected 1 to 128 zone offsets")
+				return Err(ZoneOffsetCountOutOfRange)
 			}
 			var $at = after_name + 20
 			var $offsets = []
 			while $offsets.len() < count {
-				start = boot_u64(body, $at)?.to_i64_wrap()
-				minutes = boot_u32(body, $at + 8)?.to_i32_wrap()
+				start = (boot_u64(body, $at) ? |_| TruncatedLength).to_i64_wrap()
+				minutes = (boot_u32(body, $at + 8) ? |_| TruncatedLength).to_i32_wrap()
 				$offsets = $offsets.append({ from_ms: start, minutes })
 				$at = $at + 12
 			}
-			boot_end(body, $at)?
-			zone = Boot.zone_from({ name, from_ms, until_ms, offsets: $offsets })?
+			boot_end(body, $at) ? |_| TrailingBytes
+			zone = Boot.zone_from({ name, from_ms, until_ms, offsets: $offsets }) ? |err| InvalidZone(err)
 			Ok({ ..boot, zone })
 		},
 	},
@@ -368,50 +524,76 @@ boot_sections = |queries| [
 		tag: 11,
 		name: "session-storage",
 		read: |boot, body| {
-			available = boot_flag(body, 0)?
-			count = boot_u32(body, 1)?.to_u64()
+			available = boot_flag(body, 0) ? |_| ExpectedFlag
+			count = (boot_u32(body, 1) ? |_| TruncatedLength).to_u64()
 			var $at = 5.U64
 			var $pairs = []
 			var $index = 0.U64
 			while $index < count {
-				(key, next) = boot_str(body, $at)?
-				(value, end) = boot_str(body, next)?
+				(key, next) = boot_str(body, $at) ? lift_str_err
+				(value, end) = boot_str(body, next) ? lift_str_err
 				$pairs = $pairs.append((key, value))
 				$at = end
 				$index = $index + 1
 			}
-			boot_end(body, $at)?
+			boot_end(body, $at) ? |_| TrailingBytes
 			if !available and !$pairs.is_empty() {
-				return Err("pairs while storage is unavailable")
+				return Err(PairsWhileUnavailable)
 			}
 			Ok({ ..boot, session: $pairs, session_available: available })
 		},
 	},
+	{
+		tag: 12,
+		name: "env",
+		read: |boot, body| {
+			count = (boot_u32(body, 0) ? |_| TruncatedLength).to_u64()
+			var $at = 4.U64
+			var $pairs = []
+			var $index = 0.U64
+			while $index < count {
+				(key, next) = boot_str(body, $at) ? lift_str_err
+				(value, end) = boot_str(body, next) ? lift_str_err
+				$pairs = $pairs.append((key, value))
+				$at = end
+				$index = $index + 1
+			}
+			boot_end(body, $at) ? |_| TrailingBytes
+			Ok({ ..boot, env: $pairs })
+		},
+	},
 ]
 
-check_zone : Boot.ZoneTable -> Try({}, Str)
+lift_str_err : [TruncatedLength, TruncatedText, InvalidUtf8] -> Boot.SectionBodyError
+lift_str_err = |err| match err {
+	TruncatedLength => TruncatedLength
+	TruncatedText => TruncatedText
+	InvalidUtf8 => InvalidUtf8
+}
+
+check_zone : Boot.ZoneTable -> Try({}, Boot.ZoneError)
 check_zone = |zone| {
 	if zone.name.count_utf8_bytes() > 64 {
-		return Err("zone name exceeds 64 UTF-8 bytes")
+		return Err(NameTooLong)
 	}
 	if zone.from_ms > zone.until_ms {
-		return Err("zone span starts after it ends")
+		return Err(SpanInverted)
 	}
 	if zone.offsets.is_empty() or zone.offsets.len() > 128 {
-		return Err("expected 1 to 128 zone offsets")
+		return Err(OffsetCountOutOfRange)
 	}
 	first = zone.offsets.first() ?? crash "internal: zone has no first offset"
 	if first.from_ms != zone.from_ms {
-		return Err("first zone offset must start at from_ms")
+		return Err(FirstOffsetMismatch)
 	}
 	var $previous = zone.from_ms
 	var $first = True
 	for offset in zone.offsets {
 		if offset.from_ms < zone.from_ms or offset.from_ms > zone.until_ms {
-			return Err("zone offset starts outside the span")
+			return Err(OffsetOutsideSpan)
 		}
 		if !$first and offset.from_ms <= $previous {
-			return Err("zone offsets must start in strictly ascending order")
+			return Err(OffsetsNotAscending)
 		}
 		$first = False
 		$previous = offset.from_ms
@@ -419,7 +601,7 @@ check_zone = |zone| {
 	Ok({})
 }
 
-boot_u64 : List(U8), U64 -> Try(U64, Str)
+boot_u64 : List(U8), U64 -> Try(U64, [TruncatedLength])
 boot_u64 = |bytes, at| {
 	low = boot_u32(bytes, at)?.to_u64()
 	high = boot_u32(bytes, at + 4)?.to_u64()
@@ -439,44 +621,56 @@ put_u128 = |bytes, seed| {
 	$bytes
 }
 
-boot_u32 : List(U8), U64 -> Try(U32, Str)
+boot_u32 : List(U8), U64 -> Try(U32, [TruncatedLength])
 boot_u32 = |bytes, at| match bytes.sublist({ start: at, len: 4 }) {
 	[a, b, c, d] => Ok(a.to_u32() + b.to_u32().shl_wrap(8) + c.to_u32().shl_wrap(16) + d.to_u32().shl_wrap(24))
-	_ => Err("truncated length")
+	_ => Err(TruncatedLength)
 }
 
-boot_str : List(U8), U64 -> Try((Str, U64), Str)
+boot_str : List(U8), U64 -> Try((Str, U64), [TruncatedLength, TruncatedText, InvalidUtf8])
 boot_str = |bytes, at| {
-	count = boot_u32(bytes, at)?.to_u64()
+	count = (boot_u32(bytes, at) ? |_| TruncatedLength).to_u64()
 	start = at + 4
 	if count > bytes.len() - start {
-		return Err("truncated text")
+		return Err(TruncatedText)
 	}
-	text = Str.from_utf8(bytes.sublist({ start, len: count })) ? |_| "text is not UTF-8"
+	text = Str.from_utf8(bytes.sublist({ start, len: count })) ? |_| InvalidUtf8
 	Ok((text, start + count))
 }
 
-boot_flag : List(U8), U64 -> Try(Bool, Str)
+boot_flag : List(U8), U64 -> Try(Bool, [ExpectedFlag])
 boot_flag = |bytes, at| match bytes.get(at) {
 	Ok(0) => Ok(False)
 	Ok(1) => Ok(True)
-	_ => Err("expected a flag (0 or 1)")
+	_ => Err(ExpectedFlag)
 }
 
-boot_end : List(U8), U64 -> Try({}, Str)
-boot_end = |bytes, at| if (at == bytes.len()) Ok({}) else Err("unexpected trailing bytes in body")
+boot_end : List(U8), U64 -> Try({}, [TrailingBytes])
+boot_end = |bytes, at| if (at == bytes.len()) Ok({}) else Err(TrailingBytes)
 
 put_section : List(U8), U8, List(U8) -> List(U8)
 put_section = |bytes, tag, body| put_u32(bytes.append(tag), body.len().to_u32_wrap()).concat(body)
 
-check_boot_keys : Boot.Facts, List(Str) -> Try({}, Str)
+check_boot_keys : Boot.Facts, List(Str) -> Try({}, [UndeclaredLocalKey(Str)])
 check_boot_keys = |boot, keys| {
 	for (key, _) in boot.storage {
 		if !keys.contains(key) {
-			return Err("contract: boot section 2 (local-storage) pair for undeclared key \"${key}\"")
+			return Err(UndeclaredLocalKey(key))
 		}
 	}
 	Ok({})
+}
+
+ascii_upper : Str -> Str
+ascii_upper = |text| Str.from_utf8(text.to_utf8().map(|byte| if (byte >= 'a' and byte <= 'z') byte - 32 else byte)) ?? crash "internal: Boot.ascii_upper: ASCII case conversion preserves UTF-8"
+
+valid_env_name : Str -> Bool
+valid_env_name = |name| {
+	bytes = name.to_utf8()
+	!bytes.is_empty()
+		and bytes.len() <= 256
+		and !bytes.any(|byte| byte == 0 or byte == '=')
+		and !ascii_upper(name).starts_with("ROC_WINDOWS_SPEC")
 }
 
 ## Empty boot bytes and a partial Facts record share the public defaults.
@@ -500,7 +694,7 @@ expect {
 expect {
 	location = put_section([], 1, put_str([], "/"))
 	local = put_section([], 2, put_u32([1], 0))
-	actual = [Boot.read_environment([9], []), Boot.read_environment(location.concat(location), []), Boot.read_environment(local, []), Boot.read_environment(location, [])]
+	actual = [Boot.read_environment([9], []), Boot.read_environment(location.concat(location), []), Boot.read_environment(local, []), Boot.read_environment(location, [])].map(|res| res.map_err(Boot.format_environment_error))
 	actual == [
 		Err("contract: boot section 1 (location) expected tag 1, got 9 (unknown, repeated or out-of-order section)"),
 		Err("contract: boot section 2 (local-storage) expected tag 2, got 1 (unknown, repeated or out-of-order section)"),
@@ -511,7 +705,7 @@ expect {
 
 ## Lengths, UTF-8 and trailing bytes are checked inside their owning section.
 expect {
-	actual = [Boot.read_environment([1], []), Boot.read_environment([1, 9, 0, 0, 0], []), Boot.read_environment(put_section([], 1, put_str([], "/").append(0)), []), Boot.read_environment(put_section([], 1, [1, 0, 0, 0, 255]), [])]
+	actual = [Boot.read_environment([1], []), Boot.read_environment([1, 9, 0, 0, 0], []), Boot.read_environment(put_section([], 1, put_str([], "/").append(0)), []), Boot.read_environment(put_section([], 1, [1, 0, 0, 0, 255]), [])].map(|res| res.map_err(Boot.format_environment_error))
 	actual == [
 		Err("contract: boot section 1 (location) truncated length"),
 		Err("contract: boot section 1 (location) truncated body"),
@@ -525,7 +719,11 @@ expect {
 	boot : Boot.Facts
 	boot = { storage: [("secret", "value")] }
 	unavailable = Boot.write_environment({ ..boot, storage_available: False })
-	{ unavailable: read_default(unavailable), undeclared: check_boot_keys(boot, []), declared: check_boot_keys(boot, ["secret", "secret"]) } == {
+	{
+		unavailable: read_default(unavailable).map_err(Boot.format_environment_error),
+		undeclared: check_boot_keys(boot, []).map_err(|UndeclaredLocalKey(k)| Boot.format_key_check_error(UndeclaredLocalKey(k))),
+		declared: check_boot_keys(boot, ["secret", "secret"]),
+	} == {
 		unavailable: Err("contract: boot section 2 (local-storage) pairs while storage is unavailable"),
 		undeclared: Err("contract: boot section 2 (local-storage) pair for undeclared key \"secret\""),
 		declared: Ok({}),
@@ -609,5 +807,83 @@ expect {
 	{ session: Boot.boot_session(boot, "draft"), local: Boot.boot_storage(boot, "saved"), missing: Boot.boot_session(boot, "absent"), unavailable: read_default(Boot.write_environment({ session_available: False, session: [("draft", "x")] })).is_err() } == { session: Ok("new λ"), local: Ok("old"), missing: Err(Missing), unavailable: True }
 }
 
-read_default : List(U8) -> Try(Boot.Facts, Str)
+## Declared environment variables round-trip section 12, distinguishing empty from unset.
+expect {
+	boot : Boot.Facts
+	boot = { env: [("APP_EXPERIMENTAL_FEATURES", "1"), ("APP_EMPTY", ""), ("APP_UTF8", "βeta")] }
+	encoded = Boot.write_environment(boot)
+	decoded = read_default(encoded)?
+	{
+		round_trip: decoded == boot,
+		bytes_match: Boot.write_environment(decoded) == encoded,
+		flag: Boot.boot_env(decoded, "APP_EXPERIMENTAL_FEATURES"),
+		empty: Boot.boot_env(decoded, "APP_EMPTY"),
+		utf8: Boot.boot_env(decoded, "APP_UTF8"),
+		missing: Boot.boot_env(decoded, "APP_ABSENT"),
+	} == {
+		round_trip: True,
+		bytes_match: True,
+		flag: Ok("1"),
+		empty: Ok(""),
+		utf8: Ok("βeta"),
+		missing: Err(Missing),
+	}
+}
+
+## Boot key checks reject undeclared environment variables alongside storage keys.
+expect {
+	boot : Boot.Facts
+	boot = { env: [("APP_FLAG", "1")] }
+	{
+		declared: Boot.check_keys(boot, { local_keys: [], session_keys: [], env_vars: ["APP_FLAG"] }),
+		undeclared: Boot.check_keys(boot, { local_keys: [], session_keys: [], env_vars: [] }).map_err(Boot.format_key_check_error),
+	} == {
+		declared: Ok({}),
+		undeclared: Err("contract: boot section 12 (env) pair for undeclared variable \"APP_FLAG\""),
+	}
+}
+
+## The env catalogue enforces bounds, forbidden bytes, reserved prefixes and case-insensitive uniqueness.
+expect {
+	var $vars = []
+	for index in 0.U64..<64 {
+		$vars = $vars.append("APP_VAR_${index.to_str()}")
+	}
+	vars = $vars
+	with_nul = Str.from_utf8([65, 0, 66]) ?? ""
+	{
+		full: Boot.env_catalogue(vars).is_ok(),
+		excess: match Boot.env_catalogue(vars.append("APP_OVER")) {
+			Err(TooManyVars("APP_OVER")) => True
+			_ => False
+		},
+		empty: Boot.env_catalogue([""]) == Err(InvalidVarName("")),
+		max_len: Boot.env_catalogue([Str.repeat("A", 256)]).is_ok(),
+		too_long: Boot.env_catalogue([Str.repeat("A", 257)]).is_err(),
+		equals: Boot.env_catalogue(["A=B"]) == Err(InvalidVarName("A=B")),
+		hidden_drive: Boot.env_catalogue(["=C:"]) == Err(InvalidVarName("=C:")),
+		nul: Boot.env_catalogue([with_nul]) == Err(InvalidVarName(with_nul)),
+		reserved_upper: Boot.env_catalogue(["ROC_WINDOWS_SPEC"]) == Err(InvalidVarName("ROC_WINDOWS_SPEC")),
+		reserved_prefix: Boot.env_catalogue(["roc_windows_spec_verify"]) == Err(InvalidVarName("roc_windows_spec_verify")),
+		reserved_mixed: Boot.env_catalogue(["Roc_Windows_Spec_Foo"]) == Err(InvalidVarName("Roc_Windows_Spec_Foo")),
+		dup_exact: Boot.env_catalogue(["APP_FLAG", "APP_FLAG"]) == Err(DuplicateVar("APP_FLAG")),
+		dup_case: Boot.env_catalogue(["APP_FLAG", "app_flag"]) == Err(DuplicateVar("app_flag")),
+	} == {
+		full: True,
+		excess: True,
+		empty: True,
+		max_len: True,
+		too_long: True,
+		equals: True,
+		hidden_drive: True,
+		nul: True,
+		reserved_upper: True,
+		reserved_prefix: True,
+		reserved_mixed: True,
+		dup_exact: True,
+		dup_case: True,
+	}
+}
+
+read_default : List(U8) -> Try(Boot.Facts, Boot.EnvironmentError)
 read_default = |bytes| Boot.read_environment(bytes, [])

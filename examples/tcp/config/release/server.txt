@@ -1,0 +1,8 @@
+# Built into release builds. src/Server.roc parses this file at compile
+# time, so a mistake here fails the build, not the app.
+#
+# The host the connect form starts with. The app may reach any host on
+# port 443, over TLS.
+host = example.com
+# A loopback test server granted beyond port 443: none in a release.
+local = none

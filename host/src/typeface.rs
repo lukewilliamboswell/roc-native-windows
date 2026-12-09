@@ -1,7 +1,6 @@
 use crate::Result;
 use crate::rooted::{Identity, identity, read_asset};
 use crate::win32::wide;
-use crate::wire::Node;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -9,10 +8,12 @@ use std::io::Read;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::rc::{Rc, Weak};
-use windows_sys::Win32::Foundation::{HANDLE, HWND, S_FALSE};
-use windows_sys::Win32::Globalization::{
-    CSTR_EQUAL, CompareStringOrdinal, SIC_COMPLEX, ScriptIsComplex,
-};
+#[cfg(test)]
+use windows_sys::Win32::Foundation::S_FALSE;
+use windows_sys::Win32::Foundation::{HANDLE, HWND};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+#[cfg(test)]
+use windows_sys::Win32::Globalization::{SIC_COMPLEX, ScriptIsComplex};
 use windows_sys::Win32::Graphics::Gdi::*;
 
 const MAX_FONT_BYTES: u64 = 16 * 1024 * 1024;
@@ -31,14 +32,6 @@ impl Typeface {
             family,
             face,
         }
-    }
-
-    pub(crate) fn read(node: &Node) -> Option<Self> {
-        Some(Self {
-            asset: node.attr("font-asset")?.into(),
-            family: node.attr("font-family").unwrap_or("").into(),
-            face: node.attr("font-face").unwrap_or("").into(),
-        })
     }
 
     fn selection(&self) -> Result<Selection> {
@@ -312,6 +305,7 @@ impl PackagedFont {
         self.handle
     }
 
+    #[cfg(test)]
     pub(crate) fn for_caption(&self, window: HWND, caption: &str, fallback: HFONT) -> HFONT {
         // Tabs and line breaks are handled by DrawText, independent of glyph coverage.
         let units = caption
@@ -551,8 +545,8 @@ mod tests {
 
     #[test]
     fn verifies_private_file_identity_across_logical_fonts_and_caption_fallback() {
-        let assets = std::env::temp_dir().join(format!("roc-fonts-{}", std::process::id()));
-        std::fs::create_dir_all(&assets).unwrap();
+        let scratch = crate::test_host::Scratch::new("fonts");
+        let assets = scratch.path().to_owned();
         for (name, bytes) in [
             ("sans.ttf", SANS),
             ("mono.ttf", MONO),
@@ -620,7 +614,7 @@ mod tests {
         drop(larger);
         drop(loaded);
         assert!(private_face.upgrade().is_none());
-        std::fs::remove_dir_all(assets).unwrap();
+        scratch.remove();
     }
 
     // paint-4 / reconcile-8: every Text with a packaged font reopened the
@@ -629,8 +623,8 @@ mod tests {
     // Now one font per (asset, face, metrics), shared by all of them.
     #[test]
     fn texts_sharing_a_packaged_font_open_and_verify_it_once() {
-        let assets = std::env::temp_dir().join(format!("roc-font-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&assets).unwrap();
+        let scratch = crate::test_host::Scratch::new("font-cache");
+        let assets = scratch.path().to_owned();
         std::fs::write(assets.join("sans.ttf"), SANS).unwrap();
         let window = unsafe { GetDesktopWindow() };
         let mut loaded = Registrations::default();
@@ -659,6 +653,6 @@ mod tests {
         assert_eq!(again.get(crate::work::Op::CreateFont), 1);
         drop(scaled);
         drop(loaded);
-        std::fs::remove_dir_all(assets).unwrap();
+        scratch.remove();
     }
 }

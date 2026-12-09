@@ -4,19 +4,55 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# The host crate stays the root package, so the build's manifest path and
+# the archive it produces do not change. Pure cores live in `crates/`, and
+# none of them depends on `windows-sys` (docs/contributing.adoc, "Host
+# crates").
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+# Pinned once for every member, so no crate edits the workspace manifest
+# or the lockfile to use them. `loom` runs only under `--cfg loom`.
+[workspace.dependencies]
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
+loom = "=0.7.3"
+kurbo = "=0.13.1"
+peniko = "=0.6.1"
+taffy = { version = "=0.16.1", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid"] }
+vello_cpu = { version = "=0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+parley = { version = "=0.13.0", default-features = false, features = ["std"] }
+accesskit = "=0.25.2"
+
 [lib]
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 gif = "=0.14.2"
+host-a11y = { path = "crates/host-a11y" }
+host-cmd = { path = "crates/host-cmd" }
+host-handles = { path = "crates/host-handles" }
+host-net = { path = "crates/host-net" }
+host-policy = { path = "crates/host-policy" }
+host-reactor = { path = "crates/host-reactor" }
+host-scene = { path = "crates/host-scene" }
+host-scheduler = { path = "crates/host-scheduler" }
+host-spec-io = { path = "crates/host-spec-io" }
 
 [target.'cfg(windows)'.dependencies]
+accesskit = { workspace = true }
+accesskit_windows = "=0.35.3"
 windows-core = "=0.62.2"
 windows = { version = "=0.62.2", default-features = false, features = [
     "Foundation",
     "UI_ViewManagement",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    # Precision touchpad pinch and pan (scene/manipulation.rs). COM only:
+    # created with CoCreateInstance, so no new static DLL import.
+    "Win32_Graphics_DirectManipulation",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Imaging",
     "Win32_System_Com_StructuredStorage",
@@ -35,11 +71,17 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
+    "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
@@ -55,9 +97,161 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Ime",
+    # Touch pinch and pan: GetPointerInfo and GetPointerType (user32).
+    "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # Cmd (P): job objects and named pipes for running other programs.
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
 ] }
 
+[dev-dependencies]
+proptest = { workspace = true }
+host-scheduler = { path = "crates/host-scheduler", features = ["test-support"] }
+
 [profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
 panic = "abort"
+
+[profile.release.package.vello_cpu]
+opt-level = 3
+
+# Strict lint profile for the pure workspace crates (`host/crates/*`), which
+# opt in via `[lints] workspace = true`. Every lint here catches real bugs,
+# unsafe-hygiene regressions, or debug leftovers without fighting Win32 FFI.
+[workspace.lints.rust]
+dead_code = "warn"
+macro_use_extern_crate = "warn"
+meta_variable_misuse = "warn"
+non_ascii_idents = "warn"
+noop_method_call = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+single_use_lifetimes = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+unsafe_attr_outside_unsafe = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_imports = "warn"
+unused_must_use = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+empty_drop = "warn"
+empty_structs_with_brackets = "warn"
+explicit_deref_methods = "warn"
+explicit_into_iter_loop = "warn"
+fallible_impl_from = "warn"
+filter_map_next = "warn"
+flat_map_option = "warn"
+format_collect = "warn"
+implicit_clone = "warn"
+inconsistent_struct_constructor = "warn"
+inefficient_to_string = "warn"
+invalid_upcast_comparisons = "warn"
+iter_filter_is_ok = "warn"
+iter_filter_is_some = "warn"
+linkedlist = "warn"
+lossy_float_literal = "warn"
+macro_use_imports = "warn"
+manual_instant_elapsed = "warn"
+manual_ok_or = "warn"
+mem_forget = "warn"
+mut_mut = "warn"
+mutex_integer = "warn"
+needless_bitwise_bool = "warn"
+needless_for_each = "warn"
+needless_pass_by_value = "warn"
+no_effect_underscore_binding = "warn"
+option_as_ref_cloned = "warn"
+panic_in_result_fn = "warn"
+path_buf_push_overwrite = "warn"
+print_stdout = "warn"
+range_minus_one = "warn"
+rc_mutex = "warn"
+read_zero_byte_vec = "warn"
+redundant_else = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+return_self_not_must_use = "warn"
+same_functions_in_if_condition = "warn"
+string_add_assign = "warn"
+string_lit_as_bytes = "warn"
+todo = "warn"
+trait_duplication_in_bounds = "warn"
+type_repetition_in_bounds = "warn"
+unchecked_time_subtraction = "warn"
+undocumented_unsafe_blocks = "warn"
+unicode_not_nfc = "warn"
+unimplemented = "warn"
+unnecessary_join = "warn"
+unnecessary_safety_doc = "warn"
+verbose_bit_mask = "warn"
+zero_sized_map_values = "warn"
+
+# Root host crate lints: matches `[workspace.lints]` except for lints with
+# pre-existing Win32-shell warnings in `host/src/` (to promote as those files
+# are cleaned up: `undocumented_unsafe_blocks`, `unused_qualifications`,
+# `rust_2018_idioms`, `needless_pass_by_value`, `print_stdout`,
+# `panic_in_result_fn`, `same_functions_in_if_condition`).
+[lints.rust]
+dead_code = "warn"
+macro_use_extern_crate = "warn"
+meta_variable_misuse = "warn"
+non_ascii_idents = "warn"
+noop_method_call = "warn"
+single_use_lifetimes = "warn"
+unsafe_attr_outside_unsafe = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_imports = "warn"
+unused_must_use = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+empty_drop = "warn"
+empty_structs_with_brackets = "warn"
+explicit_deref_methods = "warn"
+explicit_into_iter_loop = "warn"
+fallible_impl_from = "warn"
+filter_map_next = "warn"
+flat_map_option = "warn"
+format_collect = "warn"
+implicit_clone = "warn"
+inconsistent_struct_constructor = "warn"
+inefficient_to_string = "warn"
+invalid_upcast_comparisons = "warn"
+iter_filter_is_ok = "warn"
+iter_filter_is_some = "warn"
+linkedlist = "warn"
+lossy_float_literal = "warn"
+macro_use_imports = "warn"
+manual_instant_elapsed = "warn"
+manual_ok_or = "warn"
+mem_forget = "warn"
+mut_mut = "warn"
+mutex_integer = "warn"
+needless_bitwise_bool = "warn"
+needless_for_each = "warn"
+no_effect_underscore_binding = "warn"
+option_as_ref_cloned = "warn"
+path_buf_push_overwrite = "warn"
+range_minus_one = "warn"
+rc_mutex = "warn"
+read_zero_byte_vec = "warn"
+redundant_else = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+return_self_not_must_use = "warn"
+string_add_assign = "warn"
+string_lit_as_bytes = "warn"
+todo = "warn"
+trait_duplication_in_bounds = "warn"
+type_repetition_in_bounds = "warn"
+unchecked_time_subtraction = "warn"
+unicode_not_nfc = "warn"
+unimplemented = "warn"
+unnecessary_join = "warn"
+unnecessary_safety_doc = "warn"
+verbose_bit_mask = "warn"
+zero_sized_map_values = "warn"

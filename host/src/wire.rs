@@ -4,7 +4,7 @@ use crate::{Result, regional::Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(windows)]
-pub(crate) const VERSION: u32 = 24;
+pub(crate) const VERSION: u32 = 25;
 #[cfg(windows)]
 pub(crate) const EFFECT_NODE: u32 = u32::MAX;
 const MAX_DEPTH: usize = 256;
@@ -123,8 +123,18 @@ pub(crate) fn service_answer(ends: bool, tag: u16, handles: usize, body: &[u8]) 
     payload
 }
 
+/// A timer or interval firing that sampled the wall clock.
+const CLOCK_TICK: u16 = 5;
+/// A timer or interval firing whose wall clock was outside signed Unix
+/// milliseconds. An interval keeps running after one.
+const CLOCK_UNAVAILABLE: u16 = 84;
+
 pub(crate) fn timer_tick(now: i64, recurring: bool) -> Vec<u8> {
-    service_answer(!recurring, 5, 0, &now.to_le_bytes())
+    service_answer(!recurring, CLOCK_TICK, 0, &now.to_le_bytes())
+}
+
+pub(crate) fn clock_unavailable(recurring: bool) -> Vec<u8> {
+    service_answer(!recurring, CLOCK_UNAVAILABLE, 0, &[])
 }
 
 pub(crate) fn put_str(bytes: &mut Vec<u8>, text: &str) {
@@ -132,20 +142,34 @@ pub(crate) fn put_str(bytes: &mut Vec<u8>, text: &str) {
     bytes.extend_from_slice(text.as_bytes());
 }
 
+/// Maximum declared worker memory budget in MiB (1 TiB).
+pub(crate) const MAX_WORKER_BUDGET_MIB: u32 = 1_048_576;
+/// Maximum number of declared environment variables (section 12).
+pub(crate) const MAX_ENV_VARS: usize = 64;
+/// Maximum UTF-8 byte length of a declared environment variable name.
+pub(crate) const MAX_ENV_KEY_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of a declared environment variable value.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const MAX_ENV_VALUE_BYTES: usize = 32_768;
+
 #[derive(Clone, Default)]
 pub(crate) struct Declarations {
     pub(crate) local_keys: Vec<String>,
     pub(crate) media_queries: Vec<String>,
     pub(crate) zone_days: u16,
     pub(crate) session_keys: Vec<String>,
+    pub(crate) env_vars: Vec<String>,
     pub(crate) startup: Vec<u8>,
+    /// Declared worker memory budget in MiB, or 0 for `Auto` (section 15).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) worker_budget_mib: u32,
 }
 
 impl Declarations {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         let mut out = Self::default();
         let mut reader = Reader::new(bytes);
-        for expected in [2, 6, 10, 11, 14] {
+        for expected in [2, 6, 10, 11, 12, 14] {
             let tag = reader.u8()?;
             let len = reader.u32()? as usize;
             let section = reader.raw(len)?;
@@ -158,6 +182,7 @@ impl Declarations {
                 6 => out.media_queries = read_strings(&mut body)?,
                 10 => out.zone_days = body.u16()?,
                 11 => out.session_keys = read_strings(&mut body)?,
+                12 => out.env_vars = read_env_vars(&mut body)?,
                 14 => {
                     out.startup = section.to_vec();
                     continue;
@@ -169,6 +194,25 @@ impl Declarations {
             }
         }
         if !reader.done() {
+            let tag = reader.u8()?;
+            if tag != 15 {
+                return Err(format!("expected declaration 15, got {tag}"));
+            }
+            let len = reader.u32()? as usize;
+            let section = reader.raw(len)?;
+            let mut body = Reader::new(section);
+            let mib = body.u32()?;
+            if !body.done() {
+                return Err("unread data in declaration 15".into());
+            }
+            if mib > MAX_WORKER_BUDGET_MIB {
+                return Err(format!(
+                    "worker budget {mib} MiB exceeds {MAX_WORKER_BUDGET_MIB} MiB (1 TiB)"
+                ));
+            }
+            out.worker_budget_mib = mib;
+        }
+        if !reader.done() {
             return Err("unread data after declarations".into());
         }
         Ok(out)
@@ -178,6 +222,7 @@ impl Declarations {
         &self,
         snapshot: &Snapshot,
         mut lookup: impl FnMut(bool, &str) -> Option<String>,
+        env_lookup: impl FnMut(&str) -> Option<String>,
     ) -> Vec<u8> {
         let mut result = Vec::new();
         let mut url = Vec::new();
@@ -215,6 +260,7 @@ impl Declarations {
             11,
             &storage_pairs(&self.session_keys, |key| lookup(true, key)),
         );
+        put_section(&mut result, 12, &env_pairs(&self.env_vars, env_lookup));
         result
     }
 
@@ -222,8 +268,9 @@ impl Declarations {
         &self,
         snapshot: &Snapshot,
         lookup: impl FnMut(bool, &str) -> Option<String>,
+        env_lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Vec<u8>> {
-        let mut result = self.environment(snapshot, lookup);
+        let mut result = self.environment(snapshot, lookup, env_lookup);
         let mut startup = Reader::new(&self.startup);
         match startup.u8()? {
             0 => {
@@ -255,6 +302,43 @@ fn read_strings(reader: &mut Reader<'_>) -> Result<Vec<String>> {
     (0..reader.u32()?).map(|_| reader.str()).collect()
 }
 
+fn read_env_vars(reader: &mut Reader<'_>) -> Result<Vec<String>> {
+    let count = reader.u32()? as usize;
+    if count > MAX_ENV_VARS {
+        return Err(format!(
+            "declared environment variables ({count}) exceed {MAX_ENV_VARS}"
+        ));
+    }
+    let mut vars = Vec::with_capacity(count);
+    let mut seen = BTreeSet::new();
+    for _ in 0..count {
+        let name = reader.str()?;
+        if name.is_empty() || name.len() > MAX_ENV_KEY_BYTES {
+            return Err(format!(
+                "declared environment variable {name:?} must be 1 to {MAX_ENV_KEY_BYTES} UTF-8 bytes"
+            ));
+        }
+        if name.contains('\0') || name.contains('=') {
+            return Err(format!(
+                "declared environment variable {name:?} must not contain '=' or NUL"
+            ));
+        }
+        let upper = name.to_ascii_uppercase();
+        if upper.starts_with("ROC_WINDOWS_SPEC") {
+            return Err(format!(
+                "declared environment variable {name:?} uses reserved ROC_WINDOWS_SPEC prefix"
+            ));
+        }
+        if !seen.insert(upper) {
+            return Err(format!(
+                "declared environment variable {name:?} is duplicated"
+            ));
+        }
+        vars.push(name);
+    }
+    Ok(vars)
+}
+
 fn storage_pairs(keys: &[String], mut get: impl FnMut(&str) -> Option<String>) -> Vec<u8> {
     let mut bytes = vec![1, 0, 0, 0, 0];
     let mut count = 0_u32;
@@ -269,15 +353,40 @@ fn storage_pairs(keys: &[String], mut get: impl FnMut(&str) -> Option<String>) -
     bytes
 }
 
+fn env_pairs(keys: &[String], mut get: impl FnMut(&str) -> Option<String>) -> Vec<u8> {
+    let mut bytes = vec![0, 0, 0, 0];
+    let mut count = 0_u32;
+    for key in keys {
+        if let Some(value) = get(key) {
+            put_str(&mut bytes, key);
+            put_str(&mut bytes, &value);
+            count += 1;
+        }
+    }
+    bytes[0..4].copy_from_slice(&count.to_le_bytes());
+    bytes
+}
+
 pub(crate) type Key = usize;
 pub(crate) const ROOT: Key = 0;
 
-/// The element tag and listener the raster bridge follows. The tree keeps
-/// an index of the nodes that carry them, so the bridge never scans.
+/// The element tag and listeners the host bridges follow. The tree keeps
+/// an index of the nodes that carry them, so bridges never scan.
 pub(crate) const ASSET_IMAGE_TAG: &str = "ui-asset-image";
 pub(crate) const RASTER_BIND_EVENT: &str = "roc-raster-bind";
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const SYSTEM_FACTS_EVENT: &str = "roc-system-facts";
+/// A `prim-layer` listens for this to learn its buffer binding (service
+/// kind 121, `buffer_bridge`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const BUFFER_BIND_EVENT: &str = "roc-buffer-bind";
+/// Policy bit on opcode 11 (`LISTEN`) marking a document-level key listener
+/// (`Engine.on_document_key` in `roc-signals`).
+pub(crate) const DOCUMENT_KEY_POLICY: u32 = 16;
+/// Listener payload kind for keyboard events (`Engine.on_key` / `Engine.on_document_key`).
+pub(crate) const KEY_LISTENER_KIND: u8 = 4;
 const INDEXED_TAGS: [&str; 1] = [ASSET_IMAGE_TAG];
-const INDEXED_EVENTS: [&str; 1] = [RASTER_BIND_EVENT];
+const INDEXED_EVENTS: [&str; 3] = [RASTER_BIND_EVENT, SYSTEM_FACTS_EVENT, BUFFER_BIND_EVENT];
 
 #[derive(Clone)]
 pub(crate) enum Kind {
@@ -337,7 +446,7 @@ impl Default for Children {
 }
 
 impl Children {
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -355,11 +464,12 @@ impl Children {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn first(&self) -> Option<&Key> {
         self.iter().next()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn last(&self) -> Option<&Key> {
         self.iter().next_back()
     }
@@ -376,6 +486,7 @@ impl Children {
     }
 
     /// The children as a slice, built once after each change.
+    #[cfg(test)]
     pub(crate) fn as_slice(&self) -> &[Key] {
         self.flat.get_or_init(|| self.iter().copied().collect())
     }
@@ -398,6 +509,13 @@ impl Children {
     fn next_after(&self, at: u32) -> Option<Key> {
         let next = self.slots[at as usize].next;
         (next != NIL).then(|| self.slots[next as usize].key)
+    }
+
+    /// The child before the one in slot `at`.
+    #[cfg(test)]
+    fn prev_before(&self, at: u32) -> Option<Key> {
+        let prev = self.slots[at as usize].prev;
+        (prev != NIL).then(|| self.slots[prev as usize].key)
     }
 
     /// Link `key` in before the child in slot `before`, or last, and
@@ -667,6 +785,10 @@ pub(crate) struct Changes {
     pub(crate) changed: BTreeSet<Key>,
     /// Nodes whose list of children changed.
     pub(crate) structure: BTreeSet<Key>,
+    /// Nodes moved among their siblings. Nothing else changes place: a
+    /// move keeps its parent, and every other child list change creates
+    /// or removes nodes.
+    pub(crate) moved: BTreeSet<Key>,
     /// Nodes removed since the last `Tree::take_changes`.
     pub(crate) removed: Vec<Key>,
 }
@@ -792,6 +914,9 @@ pub(crate) struct Tree {
     changes: Changes,
     tagged: BTreeMap<&'static str, BTreeSet<Key>>,
     listening: BTreeMap<&'static str, BTreeSet<Key>>,
+    /// Active document-level key registrations (`Engine.on_document_key`), in
+    /// mount order so reverse iteration finds the most recently mounted match.
+    document_keys: Vec<(Key, String)>,
 }
 
 impl Tree {
@@ -810,6 +935,7 @@ impl Tree {
             changes: Changes::default(),
             tagged: BTreeMap::new(),
             listening: BTreeMap::new(),
+            document_keys: Vec::new(),
         }
     }
 
@@ -829,6 +955,20 @@ impl Tree {
 
     pub(crate) fn contains(&self, key: Key) -> bool {
         self.nodes.contains_key(&key)
+    }
+
+    /// The sibling after `key`, O(1).
+    #[cfg(all(windows, test))]
+    pub(crate) fn next_sibling(&self, key: Key) -> Option<Key> {
+        let node = self.nodes.get(&key)?;
+        self.node(node.parent?).children.next_after(node.slot)
+    }
+
+    /// The sibling before `key`, O(1).
+    #[cfg(all(windows, test))]
+    pub(crate) fn prev_sibling(&self, key: Key) -> Option<Key> {
+        let node = self.nodes.get(&key)?;
+        self.node(node.parent?).children.prev_before(node.slot)
     }
 
     pub(crate) fn reference(&self, id: u32) -> Option<Key> {
@@ -879,10 +1019,38 @@ impl Tree {
     }
 
     /// The live nodes with a listener for an indexed event
-    /// (`RASTER_BIND_EVENT`), in key order.
+    /// (`RASTER_BIND_EVENT`, `SYSTEM_FACTS_EVENT`, `BUFFER_BIND_EVENT`), in
+    /// key order.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn listening(&self, event: &str) -> impl Iterator<Item = Key> + '_ {
         self.listening.get(event).into_iter().flatten().copied()
+    }
+
+    /// Whether any document-level key listeners are currently registered.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn has_document_keys(&self) -> bool {
+        !self.document_keys.is_empty()
+    }
+
+    /// Active document-level key registrations for `event` (`"keydown"` or
+    /// `"keyup"`), ordered most-recently-mounted first.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn document_key_listeners<'a>(
+        &'a self,
+        event: &'a str,
+    ) -> impl Iterator<Item = (Key, u32, Listener)> + 'a {
+        self.document_keys
+            .iter()
+            .rev()
+            .filter_map(move |(key, ev)| {
+                if ev != event {
+                    return None;
+                }
+                let (node, listener) = self.mounted_event(*key, event)?;
+                (listener.kind == KEY_LISTENER_KIND
+                    && (listener.policies & DOCUMENT_KEY_POLICY) != 0)
+                    .then_some((*key, node, listener))
+            })
     }
 
     pub(crate) fn event(&self, mut key: Key, name: &str) -> Option<(u32, Listener)> {
@@ -1009,7 +1177,26 @@ impl Tree {
         if let Some(event) = INDEXED_EVENTS.into_iter().find(|event| *event == name) {
             self.listening.entry(event).or_default().insert(key);
         }
+        let is_doc_key =
+            listener.kind == KEY_LISTENER_KIND && (listener.policies & DOCUMENT_KEY_POLICY) != 0;
+        if is_doc_key {
+            if !self
+                .document_keys
+                .iter()
+                .any(|(existing, event)| *existing == key && event == &name)
+            {
+                self.document_keys.push((key, name.clone()));
+            }
+        } else if !self.document_keys.is_empty() {
+            self.document_keys
+                .retain(|(existing, event)| !(*existing == key && event == &name));
+        }
         self.node_mut(key).listeners.insert(name, listener) != Some(listener)
+    }
+
+    /// Release all out-of-tree document key registrations owned by `key`.
+    fn release_document_keys(&mut self, key: Key) {
+        self.document_keys.retain(|(existing, _)| *existing != key);
     }
 
     /// Fail unless `parent` may take a child: it is not `key` or inside
@@ -1108,8 +1295,12 @@ impl Tree {
                     keys.remove(&key);
                 }
             }
+            if !self.document_keys.is_empty() {
+                self.release_document_keys(key);
+            }
             self.changes.changed.remove(&key);
             self.changes.structure.remove(&key);
+            self.changes.moved.remove(&key);
             if record {
                 self.changes.removed.push(key);
             }
@@ -1286,6 +1477,7 @@ impl Tree {
                         self.detach(key)?;
                         self.adopt(key, parent, before)?;
                         self.restructure(parent);
+                        self.changes.moved.insert(key);
                     }
                 }
             }
@@ -1371,7 +1563,10 @@ impl Tree {
                 }
             }
             23 => {
-                reader.u32()?; // No out-of-tree document registrations.
+                let id = reader.u32()?;
+                if let Some(&key) = self.ids.get(&id) {
+                    self.release_document_keys(key);
+                }
             }
             _ => return Ok(false),
         }
@@ -1615,8 +1810,37 @@ impl Tree {
                 return Err(format!("the {event} listener index is stale"));
             }
         }
+        let mut seen_document_keys = BTreeSet::new();
+        for (key, event) in &self.document_keys {
+            if !seen_document_keys.insert((*key, event.as_str())) {
+                return Err(format!(
+                    "duplicate document key registration ({key}, {event})"
+                ));
+            }
+            let Some(node) = self.nodes.get(key) else {
+                return Err(format!(
+                    "document key registration targets removed node {key}"
+                ));
+            };
+            let Some(listener) = node.listeners.get(event) else {
+                return Err(format!(
+                    "document key registration ({key}, {event}) has no matching listener"
+                ));
+            };
+            if listener.kind != KEY_LISTENER_KIND || (listener.policies & DOCUMENT_KEY_POLICY) == 0
+            {
+                return Err(format!(
+                    "document key registration ({key}, {event}) is not a document key listener"
+                ));
+            }
+        }
 
-        let recorded = self.changes.changed.iter().chain(&self.changes.structure);
+        let recorded = self
+            .changes
+            .changed
+            .iter()
+            .chain(&self.changes.structure)
+            .chain(&self.changes.moved);
         if let Some(key) = recorded
             .into_iter()
             .find(|key| !self.nodes.contains_key(key))
@@ -1767,58 +1991,6 @@ mod tests {
     }
 
     #[test]
-    fn report_reads_cells_in_column_order_and_validates_schema() {
-        fn element(bytes: &mut Vec<u8>, id: u32, parent: u32, tag: &str, key: &str) {
-            bytes.push(8);
-            ints(bytes, &[id, parent, 0]);
-            name(bytes, tag);
-            bytes.push(1);
-            bytes.push(9);
-            ints(bytes, &[id]);
-            name(bytes, "list-key");
-            bytes.push(1);
-            put_str(bytes, key);
-        }
-
-        fn caption(bytes: &mut Vec<u8>, id: u32, parent: u32, text: &str) {
-            bytes.push(10);
-            ints(bytes, &[id, parent, 0]);
-            put_str(bytes, text);
-        }
-
-        let mut tree = Tree::new();
-        let mut bytes = Vec::new();
-        element(&mut bytes, 1, 0, "ui-list-view", "");
-        element(&mut bytes, 2, 1, "ui-list-column", "title");
-        caption(&mut bytes, 3, 2, "Title");
-        element(&mut bytes, 4, 1, "ui-list-column", "status");
-        element(&mut bytes, 5, 1, "ui-list-row", "a");
-        element(&mut bytes, 6, 5, "ui-list-cell", "status");
-        caption(&mut bytes, 7, 6, "Unread");
-        apply(&mut tree, &bytes);
-        let root = tree.get(1).unwrap();
-        let read = crate::controls::list_view::Report::read;
-        assert!(read(&tree, root).unwrap_err().contains("missing column"));
-
-        bytes.clear();
-        element(&mut bytes, 8, 5, "ui-list-cell", "title");
-        caption(&mut bytes, 9, 8, "CafÃ©");
-        apply(&mut tree, &bytes);
-        let report = read(&tree, root).unwrap();
-        assert_eq!(report.rows[0].cells, ["CafÃ©", "Unread"]);
-        assert_eq!(report.columns[0].heading, "Title");
-
-        bytes.clear();
-        element(&mut bytes, 10, 1, "ui-list-row", "a");
-        apply(&mut tree, &bytes);
-        assert!(
-            read(&tree, root)
-                .unwrap_err()
-                .contains("duplicate report row")
-        );
-    }
-
-    #[test]
     fn child_lists_link_reuse_slots_and_index_from_either_end() {
         let mut children = Children::default();
         let a = children.link(10, None);
@@ -1863,15 +2035,25 @@ mod tests {
     fn boot_read_copies_declared_storage_and_frames_sections() {
         let source = Declarations {
             local_keys: vec!["key".into()],
+            env_vars: vec!["APP_FLAG".into(), "APP_EMPTY".into(), "APP_UNSET".into()],
             startup: vec![0],
             ..Declarations::default()
         };
         let bytes = source
-            .boot(&Snapshot::simulated(123, 3), |session, key| {
-                assert!(!session);
-                assert_eq!(key, "key");
-                Some("value".into())
-            })
+            .boot(
+                &Snapshot::simulated(123, 3),
+                |session, key| {
+                    assert!(!session);
+                    assert_eq!(key, "key");
+                    Some("value".into())
+                },
+                |key| match key {
+                    "APP_FLAG" => Some("1".into()),
+                    "APP_EMPTY" => Some(String::new()),
+                    "APP_UNSET" => None,
+                    other => panic!("unexpected env lookup: {other}"),
+                },
+            )
             .unwrap();
         let mut frame = Reader::new(&bytes);
         let mut tags = Vec::new();
@@ -1887,22 +2069,109 @@ mod tests {
                 assert_eq!(values.str().unwrap(), "key");
                 assert_eq!(values.str().unwrap(), "value");
             }
+            if tag == 12 {
+                let mut values = Reader::new(section);
+                assert_eq!(values.u32().unwrap(), 2);
+                assert_eq!(values.str().unwrap(), "APP_FLAG");
+                assert_eq!(values.str().unwrap(), "1");
+                assert_eq!(values.str().unwrap(), "APP_EMPTY");
+                assert_eq!(values.str().unwrap(), "");
+                assert!(values.done());
+            }
         }
-        assert_eq!(tags, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 13, 14]);
+        assert_eq!(tags, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
 
-        let mut keys = Vec::new();
-        for (tag, body) in [
-            (2_u8, vec![0; 4]),
-            (6, vec![0; 4]),
-            (10, vec![3, 0]),
-            (11, vec![0; 4]),
-            (14, vec![0]),
-        ] {
-            keys.push(tag);
-            ints(&mut keys, &[body.len() as u32]);
-            keys.extend(body);
-        }
-        assert_eq!(Declarations::decode(&keys).unwrap().zone_days, 3);
+        let build_declarations = |env_names: &[&str]| {
+            let mut env_body = (env_names.len() as u32).to_le_bytes().to_vec();
+            for name in env_names {
+                put_str(&mut env_body, name);
+            }
+            let mut keys = Vec::new();
+            for (tag, body) in [
+                (2_u8, vec![0; 4]),
+                (6, vec![0; 4]),
+                (10, vec![3, 0]),
+                (11, vec![0; 4]),
+                (12, env_body),
+                (14, vec![0]),
+            ] {
+                keys.push(tag);
+                ints(&mut keys, &[body.len() as u32]);
+                keys.extend(body);
+            }
+            keys
+        };
+        let keys = build_declarations(&["APP_FLAG", "MY_FEATURE_FLAG"]);
+        let decoded = Declarations::decode(&keys).unwrap();
+        assert_eq!(decoded.zone_days, 3);
+        assert_eq!(decoded.env_vars, ["APP_FLAG", "MY_FEATURE_FLAG"]);
+        assert_eq!(decoded.worker_budget_mib, 0);
+
+        let with_section_15 = |body: &[u8]| {
+            let mut bytes = keys.clone();
+            bytes.push(15);
+            ints(&mut bytes, &[body.len() as u32]);
+            bytes.extend_from_slice(body);
+            bytes
+        };
+        assert_eq!(
+            Declarations::decode(&with_section_15(&0_u32.to_le_bytes()))
+                .unwrap()
+                .worker_budget_mib,
+            0
+        );
+        assert_eq!(
+            Declarations::decode(&with_section_15(&512_u32.to_le_bytes()))
+                .unwrap()
+                .worker_budget_mib,
+            512
+        );
+        assert_eq!(
+            Declarations::decode(&with_section_15(&MAX_WORKER_BUDGET_MIB.to_le_bytes()))
+                .unwrap()
+                .worker_budget_mib,
+            MAX_WORKER_BUDGET_MIB
+        );
+        assert!(
+            Declarations::decode(&with_section_15(&(MAX_WORKER_BUDGET_MIB + 1).to_le_bytes()))
+                .is_err()
+        );
+        assert!(Declarations::decode(&with_section_15(&[1, 2])).is_err());
+        assert!(Declarations::decode(&with_section_15(&[0, 0, 0, 0, 0])).is_err());
+
+        // Section 12 validation enforces bounds, forbidden characters, reserved prefix, and uniqueness.
+        let max_names: Vec<String> = (0..MAX_ENV_VARS).map(|i| format!("APP_VAR_{i}")).collect();
+        let max_refs: Vec<&str> = max_names.iter().map(String::as_str).collect();
+        assert_eq!(
+            Declarations::decode(&build_declarations(&max_refs))
+                .unwrap()
+                .env_vars
+                .len(),
+            MAX_ENV_VARS
+        );
+        let mut over_refs = max_refs;
+        over_refs.push("APP_OVER");
+        assert!(Declarations::decode(&build_declarations(&over_refs)).is_err());
+        assert!(Declarations::decode(&build_declarations(&[""])).is_err());
+        let ok_len = "A".repeat(MAX_ENV_KEY_BYTES);
+        let too_long = "A".repeat(MAX_ENV_KEY_BYTES + 1);
+        assert!(Declarations::decode(&build_declarations(&[&ok_len])).is_ok());
+        assert!(Declarations::decode(&build_declarations(&[&too_long])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["A=B"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["=C:"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["A\0B"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["ROC_WINDOWS_SPEC"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["roc_windows_spec_verify"])).is_err());
+        assert!(Declarations::decode(&build_declarations(&["APP_FLAG", "app_flag"])).is_err());
+    }
+
+    // A firing that could not read the wall clock once reused the empty
+    // Timeout tag, which the Roc clock reader rejects as a contract error.
+    #[test]
+    fn clock_failures_have_their_own_answer_and_keep_intervals_running() {
+        assert_eq!(clock_unavailable(false), service_answer(true, 84, 0, &[]));
+        assert_eq!(clock_unavailable(true), service_answer(false, 84, 0, &[]));
+        assert_eq!(timer_tick(-1, true), service_answer(false, 5, 0, &[255; 8]));
     }
 
     #[test]
@@ -1938,5 +2207,83 @@ mod tests {
         Commands::new().remove(2).apply(&mut tree).unwrap();
         assert!(tree.removed_revision() > rev0);
         assert_eq!(tree.take_changes().removed, vec![k2]);
+    }
+
+    #[test]
+    fn tracks_document_key_listeners_in_mount_order_and_releases_on_opcode_23_or_removal() {
+        use crate::wire_builder::Commands;
+        let mut tree = Tree::new();
+        assert!(!tree.has_document_keys());
+
+        Commands::new()
+            .element(1, 0, 0, "prim-box")
+            .element(2, 1, 0, "prim-box")
+            .element(3, 1, 0, "prim-box")
+            .element(4, 1, 0, "prim-box")
+            // Node 1: document keydown (handler 10, DOCUMENT = 16)
+            .prop(1, 4, "pa----P1:k")
+            .listen_with(1, 10, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY)
+            // Node 2: non-document element keydown (policies = 0) — must not enter document_keys.
+            .prop(2, 4, "pa-----5:Enter")
+            .listen_with(2, 20, "keydown", KEY_LISTENER_KIND, 0)
+            // Node 3: document keydown with STOP + DOCUMENT (18) and document keyup (16).
+            .prop(3, 4, "pa-----6:Escape")
+            .listen_with(3, 30, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY | 2)
+            .prop(3, 5, "ka-----2:F5")
+            .listen_with(3, 31, "keyup", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY)
+            // Node 4: document keydown mounted last (handler 40).
+            .prop(4, 4, "pa----P1:s")
+            .listen_with(4, 40, "keydown", KEY_LISTENER_KIND, DOCUMENT_KEY_POLICY)
+            .apply(&mut tree)
+            .unwrap();
+        tree.check_invariants().unwrap();
+        assert!(tree.has_document_keys());
+
+        // Most-recently-mounted order: 4 -> 3 -> 1 (node 2 is element-level only).
+        let down: Vec<(u32, u32)> = tree
+            .document_key_listeners("keydown")
+            .map(|(_, node, l)| (node, l.handler))
+            .collect();
+        assert_eq!(down, vec![(4, 40), (3, 30), (1, 10)]);
+        let up: Vec<(u32, u32)> = tree
+            .document_key_listeners("keyup")
+            .map(|(_, node, l)| (node, l.handler))
+            .collect();
+        assert_eq!(up, vec![(3, 31)]);
+
+        // Opcode 23 releases node 3's document registrations (both keydown & keyup).
+        let mut release = vec![23];
+        ints(&mut release, &[3]);
+        apply(&mut tree, &release);
+        tree.check_invariants().unwrap();
+        let down: Vec<(u32, u32)> = tree
+            .document_key_listeners("keydown")
+            .map(|(_, node, l)| (node, l.handler))
+            .collect();
+        assert_eq!(down, vec![(4, 40), (1, 10)]);
+        assert_eq!(tree.document_key_listeners("keyup").count(), 0);
+
+        // Opcode 23 for an unknown/already-gone wire id is a benign no-op.
+        let mut release_unknown = vec![23];
+        ints(&mut release_unknown, &[999]);
+        apply(&mut tree, &release_unknown);
+        tree.check_invariants().unwrap();
+
+        // Replacing a document listener with a non-document one drops its registration.
+        Commands::new()
+            .listen_with(4, 41, "keydown", KEY_LISTENER_KIND, 0)
+            .apply(&mut tree)
+            .unwrap();
+        tree.check_invariants().unwrap();
+        let down: Vec<(u32, u32)> = tree
+            .document_key_listeners("keydown")
+            .map(|(_, node, l)| (node, l.handler))
+            .collect();
+        assert_eq!(down, vec![(1, 10)]);
+
+        // Removing node 1 via opcode 5 cleans up its registration even without opcode 23.
+        Commands::new().remove(1).apply(&mut tree).unwrap();
+        tree.check_invariants().unwrap();
+        assert!(!tree.has_document_keys());
     }
 }

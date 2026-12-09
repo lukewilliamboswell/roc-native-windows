@@ -1,0 +1,7 @@
+roc-spec-io 1 tcp
+
+connection
+send text "HEAD / HTTP/1.1\r\nHost: 127.0.0.1:47700\r\nUser-Agent: roc-native-windows-tcp-example\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n"
+recv text "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 17\r\nX-Path: /\r\n\r\n"
+send text "HEAD /second HTTP/1.1\r\nHost: 127.0.0.1:47700\r\nUser-Agent: roc-native-windows-tcp-example\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n"
+recv text "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 23\r\nX-Path: /second\r\n\r\n"

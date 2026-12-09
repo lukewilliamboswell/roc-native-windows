@@ -1,6 +1,5 @@
-//! Full and incremental wire-tree reconciliation, styling, and layout fingerprinting.
+//! Single-surface wire-tree reconciliation, styling, scene media, and overlays.
 
-use super::layout_bridge::number;
 use super::*;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -12,45 +11,37 @@ pub(super) enum StatusChange {
     Presence,
 }
 
-/// How far `Surface::sync_view` leaves the walk to go below a node.
-pub(super) enum Below {
-    /// Every child is synced as a node of the content.
-    Children,
-    /// Only a tab strip's page is, owned by the strip.
-    Page(Key),
-    /// The node reads its own subtree, such as a list's rows.
-    Nothing,
-}
-
 impl Surface {
-    /// Carry the palette into the frame, status bar and every control, then
-    /// release brushes that no control uses any more.
-    pub(super) fn restyle(&mut self, tree: &Tree) -> Result<()> {
+    /// Carry the palette into the frame, status bar, overlays, and scene host,
+    /// then release unused brushes.
+    pub(super) fn restyle(&mut self) {
         self.brushes.begin();
         let background = self.palette.background();
         let brush = self.brushes.get(background);
-        // A switch between light and dark redraws the frame and every
-        // child, so a control that recolours need not invalidate itself as
-        // well (paint-9).
         let dark = self.palette.dark();
         let switched = self.framed.is_some_and(|framed| framed != dark);
         let repaint = std::mem::take(&mut self.repaint);
         let redrawn = native::covered(switched || repaint, || {
             let redrawn = theme::frame(self.window, &self.palette, brush, self.framed);
-            self.tooltips.set_theme(dark, self.dpi);
+            self.overlays.set_dark(dark);
             self.style_status();
-            self.style_node(tree, self.content, background, None)
-                .map(|()| redrawn)
-        })?;
+            redrawn
+        });
         self.framed = Some(dark);
         self.brushes.sweep();
+        self.propagate_scene_tokens();
+        if let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            host.set_backdrop_colorref(background);
+            host.invalidate_backdrop_no_present();
+        }
         if repaint && !redrawn {
             native::redraw(
                 self.window,
                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
             );
         }
-        Ok(())
     }
 
     pub(super) fn style_status(&mut self) {
@@ -64,366 +55,631 @@ impl Surface {
                 background,
                 palette.foreground_on(background),
                 palette.dark(),
-                false,
                 palette.high_contrast(),
                 palette.rtl(),
             );
         }
     }
 
-    /// Style `key` and its subtree on `background`, adding each styled
-    /// key to `styled` when given.
-    fn style_node(
-        &mut self,
-        tree: &Tree,
-        key: Key,
-        mut background: u32,
-        mut styled: Option<&mut HashSet<Key>>,
-    ) -> Result<()> {
-        work::count(Op::StyleVisit);
-        let node = tree.node(key);
-        let Kind::Element(tag) = &node.kind else {
-            return Ok(());
-        };
-        if tag == "ui-dialog" {
-            return Ok(());
-        }
-        if self.views.contains_key(&key) {
-            background = self.style_view(tree, key, background)?;
-            if let Some(styled) = styled.as_deref_mut() {
-                styled.insert(key);
+    /// If `self.content` is (or wraps via `""` / `"ui-window-content"` /
+    /// `"ui-dialog-content"`) a single pure-primitive `prim-*` root, return
+    /// that primitive element's `Key` so the window mounts directly on top-level
+    /// `Surface.scene_host` (`allow_dcomp = true`) with zero child HWNDs.
+    fn primitive_scene_root(&self, tree: &Tree) -> Result<Option<Key>> {
+        let mut cur = self.content;
+        loop {
+            if !tree.contains(cur) {
+                return Ok(None);
             }
-        }
-        for &child in &node.children {
-            self.style_node(tree, child, background, styled.as_deref_mut())?;
-        }
-        Ok(())
-    }
-
-    /// Restyle one view with the background its ancestors give it, as the
-    /// full walk would. A panel whose background changed restyles its
-    /// subtree, since its descendants inherit it.
-    /// Adds the keys a panel's subtree restyle styled to `styled`.
-    fn style_one(&mut self, tree: &Tree, key: Key, styled: &mut HashSet<Key>) -> Result<()> {
-        let Some(view) = self.views.get(&key) else {
-            return Ok(());
-        };
-        work::count(Op::StyleVisit);
-        let before = view.surface_color;
-        let background = self.inherited_background(tree, key);
-        let below = self.style_view(tree, key, background)?;
-        if matches!(self.views[&key].kind, Control::Panel | Control::Expander)
-            && before != Some(below)
-        {
-            for &child in &tree.node(key).children {
-                self.style_node(tree, child, below, Some(styled))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The background the nearest non-transparent panel or expander above `key`
-    /// paints, or the window's.
-    fn inherited_background(&self, tree: &Tree, key: Key) -> u32 {
-        let mut at = key;
-        while at != self.content {
-            let Some(parent) = tree.parent(at) else { break };
-            if let Some(view) = self.views.get(&parent) {
-                if view.kind == Control::Panel {
-                    let node = tree.node(parent);
-                    let (surface, border, radius) = panel_style(node);
-                    if surface != PanelSurface::Transparent {
-                        let outer = self.inherited_background(tree, parent);
-                        return self
-                            .palette
-                            .panel(outer, surface, border, radius)
-                            .background;
-                    }
-                } else if view.kind == Control::Expander {
-                    let outer = self.inherited_background(tree, parent);
-                    return self.palette.expander(outer).fill;
-                }
-            }
-            at = parent;
-        }
-        self.palette.background()
-    }
-
-    /// Style the view mounted for `key` on `background`, and return the
-    /// background its children sit on.
-    fn style_view(&mut self, tree: &Tree, key: Key, mut background: u32) -> Result<u32> {
-        let node = tree.node(key);
-        if let Some(view) = self.views.get_mut(&key) {
-            if view.kind == Control::Panel {
-                let (surface, border, radius) = panel_style(node);
-                let panel = self.palette.panel(background, surface, border, radius);
-                background = panel.background;
-                view.surface_color = Some(background);
-                view.paint(panel)?;
-            } else if view.kind == Control::Divider {
-                view.paint(self.palette.divider(background))?;
-            } else if view.kind == Control::SplitPane {
-                if let Some(split) = &view.split_pane {
-                    split.set_colors(self.palette.splitter(background));
-                }
-            } else if view.kind == Control::Text {
-                view.paint(self.palette.text_styled(
-                    background,
-                    node.attr("text-tone").unwrap_or(""),
-                    node.attr("text-align").unwrap_or(""),
-                    view.props.ellipsize,
-                    view.props.tabular,
-                ))?;
-            } else if view.kind == Control::Icon {
-                let glyph = parse_glyph_hex(node.attr("glyph").unwrap_or(""));
-                let tone = CellTone::parse(node.attr("tone"));
-                view.paint(self.palette.icon(background, tone, glyph))?;
-            } else if view.kind == Control::Badge {
-                let tone = CellTone::parse(node.attr("badge-tone"));
-                let pill = self.palette.pill(tone, background);
-                theme::set_badge(
-                    view.handle,
-                    Some(theme::BadgeConfig {
-                        outer_bg: background,
-                        fill: pill.fill,
-                        text: pill.text,
-                        high_contrast: self.palette.high_contrast(),
-                        rtl: self.palette.rtl(),
-                    }),
-                );
-            } else if let Some(bar) = &mut view.info_bar {
-                let severity = InfoBarSeverity::parse(node.attr("severity"));
-                let colors = self.palette.info_bar(severity, background);
-                let fill_brush = self.brushes.get(colors.fill);
-                bar.style(&self.palette, colors, fill_brush);
-            } else if let Some(expander) = &mut view.expander {
-                let colors = self.palette.expander(background);
-                let caption_font = self
-                    .ui_fonts
-                    .as_ref()
-                    .and_then(|app| app.get(FontRole::Caption))
-                    .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
-                expander.style(view.handle, colors, self.fonts.body_strong(), caption_font);
-                background = colors.fill;
-                view.surface_color = Some(background);
-            }
-            if let Some(report) = &mut view.list_view {
-                report.set_rtl(view.handle, self.palette.rtl());
-            }
-            if let Some(grid) = &mut view.grid {
-                grid.report_mut().set_rtl(view.handle, self.palette.rtl());
-            }
-            if !view.label.is_null() {
-                let label = self.palette.text(background, "primary", "start", false);
-                if let Some(style) = &mut view.label_style {
-                    style.update(label);
-                } else {
-                    view.label_style = Some(StyledWindow::new(view.label, label)?);
-                }
-            }
-            if let Some(editor) = &mut view.civil_edit {
-                editor.style(self.palette.text(background, "primary", "start", false))?;
-            }
-            if let Some(picture) = &mut view.picture {
-                picture.set_background(background);
-            }
-            if let Some(shader) = &mut view.shader {
-                shader.set_background(background);
-            }
-            let fill = if view.kind.is_field() {
-                self.palette.field()
-            } else {
-                background
+            let node = tree.node(cur);
+            let Kind::Element(tag) = &node.kind else {
+                return Ok(None);
             };
-            let colors = (fill, self.palette.foreground_on(fill), self.palette.dark());
-            let brush = self.brushes.get(fill);
-            let chrome_brush = self.brushes.get(background);
-            if let Some(search) = &mut view.search_box {
-                let search_colors = self.palette.search_box(background);
-                search.style(&self.palette, search_colors, brush);
+            if crate::scene::is_primitive_tag(tag) {
+                validate_pure_primitive(tree, cur)?;
+                return Ok(Some(cur));
             }
-            apply_colors(
-                view,
-                colors,
-                brush,
-                chrome_brush,
-                background,
-                self.palette.high_contrast(),
-                self.palette.rtl(),
-            );
-            if view.kind == Control::ToggleSwitch {
-                theme::set_switch(view.handle, &self.palette, background);
-            }
-            self.decorate(tree, key, fill, background);
-        }
-        Ok(background)
-    }
-
-    /// Record the custom-drawn parts a control paints with: accent
-    /// selection, column headers, Fluent push buttons, Fluent tabs
-    /// and drop targets, and slider and progress fills. Each falls back to
-    /// native drawing when `None`.
-    fn decorate(&self, tree: &Tree, key: Key, fill: u32, background: u32) {
-        let Some(view) = self.views.get(&key) else {
-            return;
-        };
-        let node = tree.node(key);
-        let palette = &self.palette;
-        match view.kind {
-            Control::ListView | Control::DataGrid => {
-                theme::set_list_colors(view.handle, Some(palette.list(fill)));
-                // SAFETY: The report view is live on this thread.
-                let header = unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND;
-                theme::set_header(
-                    header,
-                    (!palette.high_contrast()).then(|| palette.header(fill)),
-                    palette.rtl(),
-                );
-            }
-            Control::Checkbox | Control::AggregateCheckbox => {
-                theme::set_check(view.handle, palette.check(background), palette.rtl());
-            }
-            Control::RadioGroup => {
-                let check = palette.check(background);
-                theme::set_check(view.handle, check, palette.rtl());
-                for &radio in view.choices.radios() {
-                    theme::set_check(radio, check, palette.rtl());
+            if matches!(tag.as_str(), "" | "ui-window-content" | "ui-dialog-content") {
+                let mut elems = node.children.iter().copied().filter(|&c| {
+                    tree.contains(c)
+                        && matches!(
+                            &tree.node(c).kind,
+                            Kind::Element(t) if t != "ui-dialog"
+                        )
+                });
+                let Some(only) = elems.next() else {
+                    return Ok(None);
+                };
+                if elems.next().is_some() {
+                    return Err(
+                        "window content must have a single primitive root element (e.g. prim-box or prim-scroll)"
+                            .into(),
+                    );
                 }
+                cur = only;
+                continue;
             }
-            Control::Edit | Control::TextArea | Control::DatePicker | Control::TimePicker => {
-                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
-                let invalid = !view.props.feedback.is_empty()
-                    || view.civil_edit.as_ref().is_some_and(CivilEdit::invalid);
-                theme::set_field_invalid(view.handle, invalid);
-                if let Some(chooser) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-                    let button = palette.button(background, ButtonEmphasis::Standard, false);
-                    let disabled = palette.disabled_button(background);
-                    theme::set_button(chooser, button, disabled, palette.rtl());
-                }
+            if tag == "ui-window" {
+                return Err("Ui.window must be the single outermost element".into());
             }
-            Control::TreeView => {
-                theme::set_selection(view.handle, palette.selection(fill));
-                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
-                // Remove Win95 dotted connector lines outside High Contrast; keep them in HC.
-                // SAFETY: The TreeView handle is live on this UI thread.
-                unsafe {
-                    let style = GetWindowLongPtrW(view.handle, GWL_STYLE) as u32;
-                    let lines = TVS_HASLINES | TVS_LINESATROOT;
-                    let desired = if palette.high_contrast() {
-                        style | lines
-                    } else {
-                        style & !lines
-                    };
-                    if desired != style {
-                        SetWindowLongPtrW(view.handle, GWL_STYLE, desired as isize);
-                    }
-                }
-            }
-            Control::ListBox | Control::ComboBox => {
-                theme::set_selection(view.handle, palette.selection(fill));
-                theme::set_field_colors(view.handle, palette.field_colors(background, fill));
-            }
-            Control::Button | Control::MenuButton | Control::FileButton | Control::FolderButton => {
-                let button =
-                    palette.button(background, view.props.emphasis, view.props.window_default);
-                let disabled = palette.disabled_button(background);
-                theme::set_button(view.handle, button, disabled, palette.rtl());
-            }
-            Control::Link => {
-                theme::set_link(view.handle, Some(palette.link(background)));
-            }
-            Control::Slider => {
-                theme::set_range(view.handle, palette.range(background));
-            }
-            Control::ProgressBar => {
-                let tone = CellTone::parse(node.attr("tone").or(Some("accent")));
-                theme::set_range(view.handle, palette.progress_range(background, tone));
-            }
-            Control::Tabs => {
-                let segmented = node.attr("tab-style") == Some("segmented");
-                let config = palette
-                    .tabs(background)
-                    .map(|colors| theme::TabStyleConfig {
-                        colors,
-                        segmented,
-                        rtl: palette.rtl(),
-                    });
-                theme::set_tab_style(view.handle, config);
-            }
-            Control::FileDropTarget => {
-                let borderless = node.attr("drop-style") == Some("borderless");
-                let show_label = !view.props.hide_label && !view.props.label.is_empty();
-                let radius = number(node, "radius", 8).clamp(0, 64);
-                let config =
-                    palette
-                        .drop_target(background)
-                        .map(|colors| theme::DropTargetConfig {
-                            colors,
-                            borderless,
-                            show_label,
-                            radius,
-                            rtl: palette.rtl(),
-                        });
-                theme::set_drop_target(view.handle, config);
-            }
-            _ => {}
+            return Err(format!("unsupported native control {tag}"));
         }
     }
 
-    /// Bring the whole window up to date with the tree: visit every node,
-    /// restyle every control and lay the window out again. This is the
-    /// reference that `sync_changed` must match. It runs on a surface's
-    /// first sync, when its content root changes, in the spec verify
-    /// mode's fresh twins, in the differential tests, and for every batch
-    /// under `ROC_WINDOWS_FULL_SYNC=1`.
-    pub(crate) fn sync(
+    fn sync_top_level_scene(
         &mut self,
         tree: &Tree,
         wrapper: WindowDeclaration<'_>,
-        scopes: &BTreeMap<Key, Key>,
-        owner: Key,
+        scene_root: Key,
         appearance: Appearance,
-    ) -> Result<()> {
-        let owns = |key: &Key| scopes.get(key) == Some(&owner);
-        let focus = self.snapshot_focus();
+        changes: Option<&Changes>,
+    ) -> Result<bool> {
         self.content = wrapper.content;
-        self.set_appearance(appearance)?;
+        let fresh_host = self.scene_host.is_none();
+        if !self.mounted || fresh_host {
+            crate::observe::mark_current_sync_mount();
+        }
+        let root_changed = self.scene_root != Some(scene_root);
+        self.scene_root = Some(scene_root);
+        let restyle = self.set_appearance(appearance)?;
+        let backdrop_changed = self.backdrop != wrapper.backdrop;
+        self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
-        self.sync_status(wrapper.status)?;
-        self.prune(owns);
-        self.prints.clear();
-        self.sync_node(tree, self.content, None)?;
-        self.restyle(tree)?;
+        let status_change = self.sync_status(wrapper.status)?;
+
+        let background = self.palette.background();
+        let dark = self.palette.dark();
+        if restyle || self.framed.is_none() {
+            self.brushes.begin();
+            let brush = self.brushes.get(background);
+            theme::frame(self.window, &self.palette, brush, self.framed);
+            self.overlays.set_dark(dark);
+            self.framed = Some(dark);
+            self.brushes.sweep();
+        }
+        if status_change == StatusChange::Presence || restyle {
+            self.style_status();
+        }
+        let bar_height = if status_change != StatusChange::None || !self.mounted {
+            self.arrange_status_height()?
+        } else {
+            self.status_height_px
+        };
+        let inset_changed = bar_height != self.status_height_px;
+        self.status_height_px = bar_height;
+
+        if !self.mounted || restyle || backdrop_changed || status_change == StatusChange::Presence {
+            let _shader_bake = (self.backdrop.material == Material::Shader)
+                .then(|| crate::work::span(crate::work::Span::ShaderBake));
+            self.sync_ground()?;
+        }
+
+        if fresh_host {
+            // Single-surface scenes handle scrolling via `prim-scroll`; clear
+            // any top-level `WS_VSCROLL` range so no stray Win32 scrollbar
+            // paints over DirectComposition.
+            let empty = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                ..SCROLLINFO::default()
+            };
+            native::set_scroll_info(self.window, SB_VERT, &empty, false);
+            let title = window_text(self.window);
+            let handle = crate::scene::SceneHandle::new(self.window, true, title);
+            {
+                let mut host = handle.borrow_mut();
+                host.bind_compositor_hwnd();
+                host.set_assets_dir(self.assets.clone());
+            }
+            self.scene_host = Some(handle);
+        }
+
+        let full_walk = fresh_host || root_changed || changes.is_none();
+        let mut top_font_loaded = false;
+        if let Some(host) = &self.scene_host {
+            let mut host = host.borrow_mut();
+            host.set_dpi(self.dpi);
+            host.set_backdrop_colorref(background);
+            host.set_bottom_inset_px(bar_height);
+            top_font_loaded = self
+                .appearance
+                .font
+                .as_ref()
+                .is_some_and(|f| host.ensure_font_asset(&f.asset));
+            host.set_tokens(self.scene_tokens(top_font_loaded));
+            if restyle || backdrop_changed {
+                host.invalidate_backdrop_no_present();
+            }
+            let a11y_events = match changes {
+                Some(changes) if !fresh_host && !root_changed => {
+                    host.sync_wire_changes(tree, scene_root, changes)?
+                }
+                _ => host.sync_wire_tree(tree, scene_root)?,
+            };
+            if let Some(events) = a11y_events {
+                self.pending_a11y.push(events);
+            }
+        }
+
+        let had_drop_targets = !self.scene_drop_targets.is_empty();
+        let (touched_images, touched_shaders) = if full_walk {
+            self.rebuild_scene_registries(tree, scene_root);
+            (
+                self.scene_images.iter().copied().collect::<BTreeSet<_>>(),
+                self.scene_shader_keys
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>(),
+            )
+        } else {
+            self.update_scene_registries_incremental(tree, scene_root, changes.unwrap())
+        };
+        let drop_targets_changed = had_drop_targets != !self.scene_drop_targets.is_empty();
         self.check_default_button()?;
-        self.raster_changes.clear();
+
+        let mut dirty_images = touched_images;
+        let mut dirty_shaders = touched_shaders;
+        if restyle {
+            dirty_shaders.extend(self.scene_shader_keys.iter().copied());
+        }
+        let pending_rasters = std::mem::take(&mut self.raster_changes);
+        for key in pending_rasters {
+            if !tree.contains(key) {
+                continue;
+            }
+            for at in std::iter::once(key).chain(tree.parent(key)) {
+                if self.scene_images.contains(&at) {
+                    dirty_images.insert(at);
+                }
+                if self.scene_shader_keys.contains(&at) {
+                    dirty_shaders.insert(at);
+                }
+            }
+        }
+
+        self.sync_scene_media(
+            tree,
+            &dirty_images,
+            &dirty_shaders,
+            full_walk || inset_changed || changes.is_some_and(|c| !c.structure.is_empty()),
+        )?;
+
+        if let Some(active_drop) = self.active_scene_drop.get() {
+            if !self.scene_drop_targets.contains(&active_drop) {
+                self.set_scene_drop_active(None);
+            } else if let Some(host) = &self.scene_host {
+                let (border, tint) = if dark {
+                    ("#60CDFFFF", "#60CDFF1F")
+                } else {
+                    ("#0067C0FF", "#0067C014")
+                };
+                host.borrow_mut()
+                    .set_drop_target_active(active_drop, true, border, tint);
+            }
+        }
+
+        if let Some(host) = &self.scene_host {
+            let mut host = host.borrow_mut();
+            if fresh_host
+                || root_changed
+                || restyle
+                || backdrop_changed
+                || inset_changed
+                || status_change == StatusChange::Presence
+            {
+                host.present_with_inset()?;
+            } else {
+                host.present_with_inset_if_dirty()?;
+            }
+            if crate::scene::a11y::is_placeholder(self.window)
+                && let Some(events) = host.sync_a11y()
+            {
+                self.pending_a11y.push(events);
+            }
+        }
+
+        let tokens = self.scene_tokens(top_font_loaded);
+        self.overlays.set_tokens(tokens);
+        self.sync_overlays(tree)?;
         self.mounted = true;
-        self.arrange(tree)?;
-        if let Some(focus) = focus {
-            let reveal = focus.was_in_view;
-            self.restore_focus(focus);
-            self.reveal_focus(tree, reveal)?;
+        Ok(fresh_host || root_changed || drop_targets_changed)
+    }
+
+    fn sync_empty_surface(
+        &mut self,
+        tree: &Tree,
+        wrapper: WindowDeclaration<'_>,
+        appearance: Appearance,
+    ) -> Result<bool> {
+        self.content = wrapper.content;
+        if !self.mounted {
+            crate::observe::mark_current_sync_mount();
+        }
+        let had_scene = self.scene_host.is_some();
+        self.clear_scene_state();
+        self.default_buttons.clear();
+        self.overlay_keys.clear();
+        self.overlays.clear_attr_tooltips();
+        let restyle = self.set_appearance(appearance)?;
+        let backdrop_changed = self.backdrop != wrapper.backdrop;
+        self.backdrop = wrapper.backdrop;
+        self.taskbar_progress = wrapper.taskbar_progress;
+        let status_change = self.sync_status(wrapper.status)?;
+
+        let background = self.palette.background();
+        let dark = self.palette.dark();
+        if restyle || self.framed.is_none() {
+            self.brushes.begin();
+            let brush = self.brushes.get(background);
+            theme::frame(self.window, &self.palette, brush, self.framed);
+            self.overlays.set_dark(dark);
+            self.framed = Some(dark);
+            self.brushes.sweep();
+        }
+        if status_change == StatusChange::Presence || restyle {
+            self.style_status();
+        }
+        if status_change != StatusChange::None || !self.mounted {
+            self.status_height_px = self.arrange_status_height()?;
+        }
+        if !self.mounted || restyle || backdrop_changed || status_change == StatusChange::Presence {
+            let _shader_bake = (self.backdrop.material == Material::Shader)
+                .then(|| crate::work::span(crate::work::Span::ShaderBake));
+            self.sync_ground()?;
+        }
+        self.raster_changes.clear();
+        self.sync_overlays(tree)?;
+        self.mounted = true;
+        Ok(had_scene)
+    }
+
+    fn rebuild_scene_registries(&mut self, tree: &Tree, scene_root: Key) {
+        self.default_buttons.clear();
+        self.overlay_keys.clear();
+        self.scene_drop_targets.clear();
+        self.scene_images.clear();
+        self.scene_shader_keys.clear();
+        self.overlays.clear_attr_tooltips();
+        collect_scene_registries(
+            tree,
+            scene_root,
+            &mut self.default_buttons,
+            &mut self.overlay_keys,
+            &mut self.scene_drop_targets,
+            &mut self.scene_images,
+            &mut self.scene_shader_keys,
+            &mut self.overlays,
+        );
+    }
+
+    fn update_scene_registries_incremental(
+        &mut self,
+        tree: &Tree,
+        scene_root: Key,
+        changes: &Changes,
+    ) -> (BTreeSet<Key>, BTreeSet<Key>) {
+        let mut dirty_images = BTreeSet::new();
+        let mut dirty_shaders = BTreeSet::new();
+        if !changes.removed.is_empty() {
+            for &key in &changes.removed {
+                self.default_buttons.remove(&key);
+                self.overlay_keys.remove(&key);
+                self.scene_drop_targets.remove(&key);
+                self.scene_images.remove(&key);
+                self.scene_assets.remove(&key);
+                self.scene_rasters.remove(&key);
+                self.scene_shader_keys.remove(&key);
+                self.scene_shaders.remove(&key);
+                self.raster_inputs.remove(&key);
+                self.overlays.remove_attr_tooltip(key);
+            }
+        }
+        for &key in changes
+            .changed
+            .iter()
+            .chain(changes.structure.iter())
+            .chain(changes.moved.iter())
+        {
+            if !tree.contains(key) {
+                continue;
+            }
+            let node = tree.node(key);
+            let Kind::Element(tag) = &node.kind else {
+                continue;
+            };
+            if tag == "ui-dialog" || !belongs_to_content(tree, key, scene_root) {
+                continue;
+            }
+            if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
+                self.overlay_keys.insert(key);
+                continue;
+            }
+            self.overlay_keys.remove(&key);
+            if has_overlay_ancestor(tree, key, scene_root) {
+                continue;
+            }
+            if node.attr("window-default").is_some_and(enabled_flag) {
+                self.default_buttons.insert(key);
+            } else {
+                self.default_buttons.remove(&key);
+            }
+            if let Some(tip) = node.attr("tooltip") {
+                self.overlays.set_attr_tooltip(key, tip);
+            } else {
+                self.overlays.remove_attr_tooltip(key);
+            }
+            if crate::scene::is_primitive_tag(tag)
+                && node.attr("spec-kind") == Some("file-drop-target")
+            {
+                self.scene_drop_targets.insert(key);
+            } else {
+                self.scene_drop_targets.remove(&key);
+            }
+            if is_scene_shader_node(tag, node) {
+                self.scene_shader_keys.insert(key);
+                dirty_shaders.insert(key);
+            } else {
+                self.scene_shader_keys.remove(&key);
+            }
+            if is_scene_image_node(tag, node) {
+                self.scene_images.insert(key);
+                dirty_images.insert(key);
+            } else {
+                self.scene_images.remove(&key);
+            }
+            // A raster child (`ui-image-raster` / `ui-shader-raster`) changing
+            // touches its parent image or shader-view.
+            if let Some(parent) = tree.parent(key) {
+                if self.scene_images.contains(&parent) {
+                    dirty_images.insert(parent);
+                }
+                if self.scene_shader_keys.contains(&parent) {
+                    dirty_shaders.insert(parent);
+                }
+            }
+        }
+        (dirty_images, dirty_shaders)
+    }
+
+    pub(super) fn apply_pending_scene_rasters(&mut self, tree: &Tree) -> Result<bool> {
+        let mut dirty_images = BTreeSet::new();
+        let mut dirty_shaders = BTreeSet::new();
+        for key in std::mem::take(&mut self.raster_changes) {
+            if !tree.contains(key) {
+                continue;
+            }
+            for at in std::iter::once(key).chain(tree.parent(key)) {
+                if self.scene_images.contains(&at) {
+                    dirty_images.insert(at);
+                }
+                if self.scene_shader_keys.contains(&at) {
+                    dirty_shaders.insert(at);
+                }
+            }
+        }
+        if dirty_images.is_empty() && dirty_shaders.is_empty() {
+            return Ok(false);
+        }
+        self.sync_scene_media(tree, &dirty_images, &dirty_shaders, false)?;
+        Ok(true)
+    }
+
+    pub(super) fn refresh_scene_shaders(&mut self, tree: &Tree, all: bool) -> Result<()> {
+        if self.scene_shader_keys.is_empty() {
+            return Ok(());
+        }
+        let dirty: BTreeSet<Key> = if all {
+            self.scene_shader_keys.iter().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.sync_scene_media(tree, &BTreeSet::new(), &dirty, all)
+    }
+
+    pub(super) fn sync_scene_media(
+        &mut self,
+        tree: &Tree,
+        dirty_images: &BTreeSet<Key>,
+        dirty_shaders: &BTreeSet<Key>,
+        resync_structure: bool,
+    ) -> Result<()> {
+        // Drop stale shader/image state and detach removed synthetic backdrop nodes.
+        let removed_shaders: Vec<Key> = self
+            .scene_shaders
+            .keys()
+            .copied()
+            .filter(|k| !self.scene_shader_keys.contains(k))
+            .collect();
+        if !removed_shaders.is_empty()
+            && let Some(host) = &self.scene_host
+        {
+            let mut host = host.borrow_mut();
+            for key in &removed_shaders {
+                host.clear_node_image(host_scene::NodeId(*key as u64));
+            }
+        }
+        for key in removed_shaders {
+            self.scene_shaders.remove(&key);
+        }
+        self.scene_assets
+            .retain(|k, _| self.scene_images.contains(k));
+        self.scene_rasters
+            .retain(|k, _| self.scene_images.contains(k));
+
+        // 1. Sync `prim-image` (`spec-kind="image"` and `spec-kind="asset-image"`).
+        for &key in dirty_images {
+            if !tree.contains(key) || !self.scene_images.contains(&key) {
+                continue;
+            }
+            let node = tree.node(key);
+            let is_asset =
+                node.attr("spec-kind") == Some("asset-image") || node.attr("asset").is_some();
+            if is_asset && self.raster(key).is_none() {
+                let name = node.attr("asset").unwrap_or("");
+                let needs_decode = self
+                    .scene_assets
+                    .get(&key)
+                    .is_none_or(|(cached_name, _)| cached_name != name);
+                if needs_decode {
+                    let decoded = if name.is_empty() {
+                        None
+                    } else {
+                        decode_scene_asset(&self.assets, name).ok()
+                    };
+                    self.scene_assets
+                        .insert(key, (name.to_owned(), decoded.clone()));
+                    if let Some(host) = &self.scene_host {
+                        let mut host = host.borrow_mut();
+                        let id = host_scene::NodeId(key as u64);
+                        if let Some(pixels) = decoded {
+                            let rgba = crate::scene::surface_bridge::bgra_to_rgba(&pixels.bgra);
+                            host.set_node_image_premul_rgba(id, pixels.width, pixels.height, rgba);
+                        } else {
+                            host.clear_node_image(id);
+                        }
+                    }
+                }
+            } else {
+                let pixels = self.scene_image_raster(tree, key);
+                let changed = match (self.scene_rasters.get(&key), &pixels) {
+                    (None, Some(_)) => true,
+                    (None, None) => false,
+                    (Some(None), None) => false,
+                    (Some(Some(old)), Some(next)) => !Arc::ptr_eq(old, next),
+                    _ => true,
+                };
+                if changed {
+                    self.scene_rasters.insert(key, pixels.clone());
+                    if let Some(host) = &self.scene_host {
+                        let mut host = host.borrow_mut();
+                        let id = host_scene::NodeId(key as u64);
+                        if let Some(pixels) = pixels {
+                            let rgba = crate::scene::surface_bridge::bgra_to_rgba(&pixels.bgra);
+                            host.set_node_image_premul_rgba(id, pixels.width, pixels.height, rgba);
+                        } else {
+                            host.clear_node_image(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Re-attach synthetic backdrop image children on `prim-box` shader
+        //    cards after `sync_wire_tree` rebuilds their children lists, and
+        //    schedule bakes for dirty or resized shader nodes.
+        if self.scene_shader_keys.is_empty() {
+            return Ok(());
+        }
+        let high_contrast = self.palette.high_contrast();
+        let dark = self.palette.dark();
+        let scale = self.dpi as f32 / 96.0;
+        let keys_to_check: Vec<Key> = if resync_structure {
+            self.scene_shader_keys.iter().copied().collect()
+        } else {
+            dirty_shaders.iter().copied().collect()
+        };
+        if keys_to_check.is_empty() {
+            return Ok(());
+        }
+        let _shader_bake = crate::work::span(crate::work::Span::ShaderBake);
+        for key in keys_to_check {
+            if !tree.contains(key) || !self.scene_shader_keys.contains(&key) {
+                continue;
+            }
+            let node = tree.node(key);
+            let is_box = matches!(&node.kind, Kind::Element(tag) if tag == "prim-box");
+            if is_box && high_contrast {
+                if self.scene_shaders.remove(&key).is_some()
+                    && let Some(host) = &self.scene_host
+                {
+                    host.borrow_mut()
+                        .clear_node_image(host_scene::NodeId(key as u64));
+                }
+                continue;
+            }
+            let inputs = if let Some(raw_backdrop) = node.attr("backdrop")
+                && raw_backdrop.starts_with("shader")
+            {
+                let parsed = Backdrop::parse(raw_backdrop)?;
+                if parsed.material != Material::Shader {
+                    continue;
+                }
+                ShaderInputs::backdrop(
+                    &self.assets,
+                    &parsed.shader,
+                    &parsed.parameters,
+                    dark,
+                    scale,
+                )
+            } else {
+                ShaderInputs::read(&self.assets, tree, key, |child| self.raster(child))
+            };
+            let size = self.scene_host.as_ref().and_then(|h| {
+                h.borrow_mut()
+                    .node_pixel_size(host_scene::NodeId(key as u64))
+            });
+            let entry = match self.scene_shaders.entry(key) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(SceneShader {
+                    bake: shader::backdrop()?,
+                    status: "pending",
+                    last_frame: None,
+                    last_inputs: None,
+                    last_size: None,
+                }),
+            };
+            if entry.last_inputs.as_ref() != Some(&inputs) {
+                entry.bake.set_inputs(inputs.clone());
+                entry.last_inputs = Some(inputs);
+                entry.status = "pending";
+            }
+            if let Some((w, h)) = size
+                && entry.last_size != Some((w, h))
+            {
+                entry.bake.set_size(w, h);
+                entry.last_size = Some((w, h));
+            }
+            if is_box
+                && resync_structure
+                && let Some(host) = &self.scene_host
+            {
+                host.borrow_mut()
+                    .ensure_box_shader_bg_attached(host_scene::NodeId(key as u64));
+            }
         }
         Ok(())
     }
 
-    /// Bring the window up to date with what `changes` records, doing work
-    /// in proportion to the change rather than to the window (reconcile-4):
-    ///
-    /// - Only the changed and created nodes, and the parents whose children
-    ///   changed, are synced. A change inside a node that reads its own
-    ///   subtree, such as a list's rows, syncs that node.
-    /// - Only a new palette restyles every control. Otherwise the synced
-    ///   controls restyle, and a panel whose background changed restyles
-    ///   its subtree (reconcile-5, paint-5).
-    /// - The window is laid out again only when a synced node's layout
-    ///   description changed, and then only the changed nodes and their
-    ///   ancestors are measured again.
-    /// - Focus is saved and restored only when a node's children changed or
-    ///   the focused control or an ancestor of it changed (reconcile-6).
-    ///
-    /// `sync` is the reference: both give the same native state. Returns
-    /// whether the window's set of views may have changed.
-    pub(crate) fn sync_changed(
+    fn scene_image_raster(&self, tree: &Tree, key: Key) -> Option<Arc<Pixels>> {
+        if let Some(px) = self.raster(key) {
+            return Some(px);
+        }
+        tree.node(key)
+            .children
+            .iter()
+            .find_map(|&child| self.raster(child))
+    }
+
+    pub(crate) fn sync_guarded(
+        &mut self,
+        tree: &Tree,
+        wrapper: WindowDeclaration<'_>,
+        _scopes: &BTreeMap<Key, Key>,
+        _owner: Key,
+        appearance: Appearance,
+        _native_dirty: &BTreeMap<Key, u64>,
+    ) -> Result<()> {
+        self.content = wrapper.content;
+        if let Some(scene_root) = self.primitive_scene_root(tree)? {
+            self.sync_top_level_scene(tree, wrapper, scene_root, appearance, None)?;
+        } else {
+            self.sync_empty_surface(tree, wrapper, appearance)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_changed_guarded(
         &mut self,
         tree: &Tree,
         wrapper: WindowDeclaration<'_>,
@@ -431,176 +687,25 @@ impl Surface {
         owner: Key,
         appearance: Appearance,
         changes: &Changes,
+        native_dirty: &BTreeMap<Key, u64>,
     ) -> Result<bool> {
         if !self.mounted || wrapper.content != self.content {
-            self.sync(tree, wrapper, scopes, owner, appearance)?;
+            self.sync_guarded(tree, wrapper, scopes, owner, appearance, native_dirty)?;
             return Ok(true);
         }
-        let owns = |key: &Key| scopes.get(key) == Some(&owner);
-        let structure = changes.structure.iter().any(owns);
-        // Save focus before any view goes, and only when it could move.
-        let focus = if structure || self.focus_touched(tree, changes) {
-            self.snapshot_focus()
-        } else {
-            None
-        };
-        let (restyle, font_relayout) = self.set_appearance(appearance)?;
-        self.taskbar_progress = wrapper.taskbar_progress;
-        let status = self.sync_status(wrapper.status)?;
-        if !changes.removed.is_empty() {
-            if changes.removed.len() * 4 < self.views.len() {
-                self.prune_removed(&changes.removed);
-                for &key in &changes.removed {
-                    self.prints.remove(&key);
-                    self.layout_memo.remove(key);
-                    self.text_cache.remove(key);
-                }
-            } else {
-                self.prune(owns);
-                self.prints.retain(|&key, _| tree.contains(key));
-                self.layout_memo.retain(|key| tree.contains(key));
-                self.text_cache.retain(|key| tree.contains(key));
-            }
+        if let Some(scene_root) = self.primitive_scene_root(tree)? {
+            return self.sync_top_level_scene(tree, wrapper, scene_root, appearance, Some(changes));
         }
-
-        let mut targets = BTreeMap::new();
-        // What changed below each mounted collection, so it reads only the
-        // rows those nodes belong to (data-1).
-        let mut deltas: BTreeMap<Key, Delta> = BTreeMap::new();
-        let parents = changes.structure.iter().map(|key| (key, true));
-        for (key, restructured) in changes
-            .changed
-            .iter()
-            .map(|key| (key, false))
-            .chain(parents)
-        {
-            if owns(key)
-                && let Some((target, tab_owner)) = self.sync_target(tree, *key)
-            {
-                targets.insert(target, tab_owner);
-                if self.views.get(&target).is_some_and(View::is_collection) {
-                    let delta = deltas.entry(target).or_default();
-                    if restructured {
-                        delta.structure.push(*key);
-                    } else {
-                        delta.changed.push(*key);
-                    }
-                }
-            }
-        }
-        // A raster shows in its image, or is a shader's input.
-        let mut pictures = BTreeSet::new();
-        for key in std::mem::take(&mut self.raster_changes) {
-            if !tree.contains(key) {
-                continue;
-            }
-            for at in std::iter::once(key).chain(tree.parent(key)) {
-                match self.views.get(&at).map(|view| view.kind) {
-                    Some(Control::Image) => {
-                        pictures.insert(at);
-                    }
-                    Some(Control::ShaderView) => {
-                        if let Some((target, tab_owner)) = self.sync_target(tree, at) {
-                            targets.insert(target, tab_owner);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // New controls are created in tree order, as the full walk creates
-        // them, since a control that layout never places keeps the
-        // z-order it was created in.
-        let mut targets: Vec<(Key, Option<Key>)> = targets.into_iter().collect();
-        if targets.len() > 1 && targets.iter().any(|(key, _)| !self.views.contains_key(key)) {
-            sort_by_preorder(tree, &mut targets);
-        }
-        let epoch = native::font_epoch();
-        let mut moved = Vec::new();
-        let mut default_button = false;
-        for &(target, tab_owner) in &targets {
-            let (_, collection) = self.sync_view(tree, target, tab_owner, deltas.get(&target))?;
-            let Some(view) = self.views.get(&target) else {
-                if self.remember_print(tree, target) {
-                    moved.push(target);
-                }
-                continue;
-            };
-            default_button |= view.props.window_default;
-            if view.kind == Control::Image {
-                pictures.insert(target);
-            }
-            // A collection is measured from its native control (row and
-            // header heights, tab pages, toolbar rows) and places its radio
-            // buttons, so one that read its rows again lays out again.
-            if self.remember_print(tree, target) || collection {
-                moved.push(target);
-            }
-        }
-        // A packaged font resolved during the sync can reuse a handle.
-        let relayout =
-            font_relayout || status == StatusChange::Presence || native::font_epoch() != epoch;
-
-        if restyle {
-            self.restyle(tree)?;
-        } else {
-            if status == StatusChange::Presence {
-                self.style_status();
-            }
-            // A panel whose background changed restyles its subtree, so
-            // the targets inside it, such as a remounted panel's children,
-            // need no second visit.
-            let mut styled = HashSet::new();
-            for &(target, _) in &targets {
-                if !styled.contains(&target) {
-                    self.style_one(tree, target, &mut styled)?;
-                }
-            }
-        }
-        if default_button {
-            self.check_default_button()?;
-        }
-
-        if relayout || !moved.is_empty() {
-            if relayout {
-                self.layout_memo.clear();
-            }
-            for key in moved {
-                self.invalidate_layout(tree, key);
-            }
-            let was_in_view = focus.is_none() && self.focus_in_view();
-            // Arranging an image shows its raster at its new size.
-            for key in self.place(tree)? {
-                pictures.remove(&key);
-            }
-            if focus.is_none() {
-                self.reveal_focus(tree, was_in_view)?;
-            }
-        } else if status == StatusChange::Parts {
-            self.arrange_status()?;
-        }
-        for key in pictures {
-            self.refresh_picture(tree, key)?;
-        }
-        if let Some(focus) = focus {
-            let reveal = focus.was_in_view;
-            self.restore_focus(focus);
-            self.reveal_focus(tree, reveal)?;
-        }
-        Ok(structure)
+        self.sync_empty_surface(tree, wrapper, appearance)
     }
 
-    fn set_appearance(&mut self, appearance: Appearance) -> Result<(bool, bool)> {
+    fn set_appearance(&mut self, appearance: Appearance) -> Result<bool> {
         if self.appearance == appearance {
-            return Ok((false, false));
+            return Ok(false);
         }
         let font_changed = self.appearance.font != appearance.font;
-        // Restyling repaints only the controls whose colors change; a
-        // scheme switch repaints the whole frame in theme::frame.
         self.appearance = appearance;
         self.palette = Palette::new(&self.appearance, self.window);
-        let mut relayout = false;
         if font_changed {
             let ui_fonts = self.appearance.font.as_ref().and_then(|requested| {
                 AppFonts::resolve(
@@ -614,68 +719,18 @@ impl Surface {
             let font = ui_fonts
                 .as_ref()
                 .map_or_else(|| self.fonts.get(FontRole::Body), AppFonts::body);
-            let caption_font = ui_fonts
-                .as_ref()
-                .and_then(|app| app.get(FontRole::Caption))
-                .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
-            let strong_font = self.fonts.body_strong();
             let effective_change =
                 font != self.font || ui_fonts.is_some() || self.ui_fonts.is_some();
             if effective_change {
-                for view in self.views.values_mut() {
-                    if view.kind == Control::Text {
-                        let caption = view.props.caption.clone();
-                        view.rebuild_text_font(
-                            &self.fonts,
-                            ui_fonts.as_ref(),
-                            &self.font_registry,
-                            &self.assets,
-                            &caption,
-                        );
-                    } else if view.kind == Control::Icon {
-                        let icon_font = self.fonts.icon(view.props.icon_size).unwrap_or(null_mut());
-                        view.set_text_font(icon_font);
-                    } else if view.kind == Control::Badge {
-                        view.set_text_font(caption_font);
-                    } else {
-                        view.font(font);
-                    }
-                    if let Some(bar) = &mut view.info_bar {
-                        bar.set_fonts(font, strong_font);
-                    }
-                    if let Some(grid) = &view.grid {
-                        grid.font(font);
-                    }
-                }
                 if let Some(status) = &self.status {
                     status.font(font);
                 }
                 self.font = font;
                 self.ui_fonts = ui_fonts;
-                for view in self.views.values_mut() {
-                    if let Some(report) = &mut view.list_view {
-                        report.measure(view.handle, font, self.dpi)?;
-                    }
-                    if let Some(grid) = &mut view.grid {
-                        grid.report_mut().measure(view.handle, font, self.dpi)?;
-                    }
-                    if view.kind == Control::Tabs {
-                        view.choices.sync_tab_metrics(
-                            view.handle,
-                            &self.assets,
-                            self.dpi,
-                            self.fonts.icon(16),
-                        );
-                    }
-                }
-                self.layout_memo.clear();
-                self.text_cache.clear();
-                self.prints.clear();
                 self.repaint = true;
-                relayout = true;
             }
         }
-        Ok((true, relayout))
+        Ok(true)
     }
 
     fn sync_status(
@@ -703,84 +758,22 @@ impl Surface {
         })
     }
 
-    /// Show new status texts in place. The bar keeps its height, so the
-    /// content keeps its layout.
-    pub(super) fn arrange_status(&mut self) -> Result<()> {
+    /// Show new status texts in place and return the reserved status bar height
+    /// in physical pixels (`0` when no status bar is mounted).
+    pub(super) fn arrange_status_height(&mut self) -> Result<u32> {
         if let Some(status) = &mut self.status {
             let mut client = RECT::default();
             // SAFETY: The client rectangle and app HWND are live.
             unsafe { GetClientRect(self.window, &mut client) };
-            status.arrange(
+            let height = status.arrange(
                 client.right,
                 client.bottom,
                 self.dpi,
                 self.preferences.text_scale,
             )?;
+            return Ok(height.max(0) as u32);
         }
-        Ok(())
-    }
-
-    /// Drop the views of nodes this window no longer owns.
-    fn prune(&mut self, owns: impl Fn(&Key) -> bool) {
-        self.raster_inputs.retain(|key, _| owns(key));
-        self.views.retain(|key, view| {
-            if owns(key) {
-                true
-            } else {
-                self.tooltips.remove(view.handle);
-                self.handles.remove(&(view.handle as usize));
-                if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-                    self.handles.remove(&(button as usize));
-                }
-                if let Some(bar) = &view.info_bar {
-                    for btn in [bar.action, bar.dismiss].into_iter().flatten() {
-                        self.handles.remove(&(btn as usize));
-                    }
-                }
-                if let Some(search) = &view.search_box {
-                    self.handles.remove(&(search.clear as usize));
-                }
-                for &radio in view.choices.radios() {
-                    self.radio_handles.remove(&(radio as usize));
-                }
-                self.poll_views.remove(key);
-                self.grid_views.remove(key);
-                self.combo_views.remove(key);
-                self.default_buttons.remove(key);
-                self.expander_views.remove(key);
-                false
-            }
-        });
-    }
-
-    /// Drop only the removed keys in O(R).
-    fn prune_removed(&mut self, removed: &[Key]) {
-        for &key in removed {
-            self.raster_inputs.remove(&key);
-            if let Some(view) = self.views.remove(&key) {
-                self.tooltips.remove(view.handle);
-                self.handles.remove(&(view.handle as usize));
-                if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser) {
-                    self.handles.remove(&(button as usize));
-                }
-                if let Some(bar) = &view.info_bar {
-                    for btn in [bar.action, bar.dismiss].into_iter().flatten() {
-                        self.handles.remove(&(btn as usize));
-                    }
-                }
-                if let Some(search) = &view.search_box {
-                    self.handles.remove(&(search.clear as usize));
-                }
-                for &radio in view.choices.radios() {
-                    self.radio_handles.remove(&(radio as usize));
-                }
-                self.poll_views.remove(&key);
-                self.grid_views.remove(&key);
-                self.combo_views.remove(&key);
-                self.default_buttons.remove(&key);
-                self.expander_views.remove(&key);
-            }
-        }
+        Ok(0)
     }
 
     fn check_default_button(&self) -> Result<()> {
@@ -790,640 +783,369 @@ impl Surface {
         Ok(())
     }
 
-    /// The node whose sync reads `key`, and its tab owner, as the full walk
-    /// from the content root would reach it: a text is read by its parent,
-    /// and a node inside a list, tree, option list, toolbar, grid or shader
-    /// by that control. `None` when the walk never reaches `key`, such as a
-    /// window declaration or a dialog's content. O(depth).
-    fn sync_target(&self, tree: &Tree, key: Key) -> Option<(Key, Option<Key>)> {
-        let mut path = vec![key];
-        let mut at = key;
-        while at != self.content {
-            at = tree.parent(at)?;
-            path.push(at);
-        }
-        let mut tab_owner = None;
-        let mut parent_owner = None;
-        for index in (0..path.len()).rev() {
-            let at = path[index];
-            let node = tree.node(at);
-            let Kind::Element(tag) = &node.kind else {
-                // Text and comments sit only below elements.
-                return path.get(index + 1).map(|&parent| (parent, parent_owner));
-            };
-            if tag == "ui-dialog" {
-                return None;
-            }
-            if index == 0 {
-                return Some((at, tab_owner));
-            }
-            let next = path[index - 1];
-            parent_owner = tab_owner;
-            match Control::from_tag(tag).ok().flatten() {
-                Some(Control::Tabs) if tab_panel(tree, node) == Some(next) => {
-                    tab_owner = Some(at);
-                }
-                Some(kind) if kind.owns_subtree() => {
-                    return Some((at, tab_owner));
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-    /// A fingerprint of everything layout reads about `key`: its item,
-    /// whether it stretches in a row, and whether it shows.
-    fn print(&self, tree: &Tree, key: Key) -> u64 {
-        use std::hash::{Hash, Hasher};
-        struct Writer<'a>(&'a mut std::collections::hash_map::DefaultHasher);
-        impl std::fmt::Write for Writer<'_> {
-            fn write_str(&mut self, text: &str) -> std::fmt::Result {
-                self.0.write(text.as_bytes());
-                Ok(())
-            }
-        }
-        let nodes = self.nodes(tree);
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        let _ = std::fmt::Write::write_fmt(
-            &mut Writer(&mut hasher),
-            format_args!("{:?}", nodes.item(key)),
-        );
-        nodes.flex(key).hash(&mut hasher);
-        if let Some(view) = self.views.get(&key) {
-            view.progress.visible().hash(&mut hasher);
-        }
-        hasher.finish()
-    }
-
-    /// Record `key`'s layout fingerprint and say whether it changed.
-    fn remember_print(&mut self, tree: &Tree, key: Key) -> bool {
-        let print = self.print(tree, key);
-        self.prints.insert(key, print) != Some(print)
-    }
-
-    /// Forget the measurements of `key` and its ancestors.
-    pub(super) fn invalidate_layout(&mut self, tree: &Tree, key: Key) {
-        self.layout_memo.invalidate(key);
-        let mut child = key;
-        while child != self.content
-            && let Some(parent) = tree.parent(child)
+    /// Reconcile every `overlay-kind` wire subtree and active Fluent 2 tooltip
+    /// belonging to this window onto live `RocSceneOverlay` popup surfaces.
+    pub(crate) fn sync_overlays(&mut self, tree: &Tree) -> Result<()> {
+        if self.overlay_keys.is_empty()
+            && self.overlays.open_count() == 0
+            && self.overlays.auto_tooltip_open().is_none()
         {
-            self.layout_memo.invalidate_above(parent, child);
-            child = parent;
-        }
-    }
-
-    /// Show an image's current raster and fit at its arranged size.
-    fn refresh_picture(&mut self, tree: &Tree, key: Key) -> Result<()> {
-        let pixels = self.picture_pixels(tree, key);
-        let Some(view) = self.views.get_mut(&key) else {
             return Ok(());
+        }
+        let keys: Vec<Key> = self
+            .overlay_keys
+            .iter()
+            .copied()
+            .filter(|&k| tree.contains(k))
+            .collect();
+        let scale = self.dpi as f32 / 96.0;
+        let scene_host = &self.scene_host;
+        self.overlays.sync_from_wire(
+            tree,
+            &keys,
+            |key| resolve_overlay_anchor_rect(tree, key, scene_host),
+            scale,
+        )
+    }
+
+    /// Whether this surface currently has an open modal overlay.
+    pub(crate) fn has_modal_overlay(&self, tree: &Tree) -> bool {
+        self.overlays.open_count() > 0
+            && self.overlay_keys.iter().any(|&key| {
+                tree.contains(key)
+                    && crate::scene::overlay::bridge::parse_overlay_spec(tree, key)
+                        .is_some_and(|spec| spec.open && spec.modal)
+            })
+    }
+
+    /// Whether the currently focused node in this surface's `SceneHost` (or
+    /// the scene host owning `focus`) is an editable text input (`prim-text-edit`).
+    pub(crate) fn focused_is_text_edit(&self, tree: &Tree, focus: HWND) -> bool {
+        let key_is_text_edit = |host: &crate::scene::SceneHost, key: Key| -> bool {
+            host.text_edit_value(host_scene::NodeId(key as u64))
+                .is_some()
+                || (tree.contains(key)
+                    && matches!(
+                        &tree.node(key).kind,
+                        Kind::Element(tag) if tag == "prim-text-edit"
+                    ))
         };
-        if let (Some(picture), Some(size)) = (&mut view.picture, view.picture_size) {
-            let contain = tree.node(key).attr("fit") == Some("contain");
-            picture.update(pixels, contain, size)?;
-            self.shown_images.insert(key);
+        if !focus.is_null()
+            && focus != self.window
+            && let Some(host) = crate::scene::lookup_host(focus)
+            && let Ok(h) = host.try_borrow()
+        {
+            return h
+                .focused_wire_key()
+                .is_some_and(|key| key_is_text_edit(&h, key));
         }
-        Ok(())
-    }
-    /// The full walk: sync `key` and everything below it that the content
-    /// shows, recording each node's layout fingerprint.
-    fn sync_node(&mut self, tree: &Tree, key: Key, tab_owner: Option<Key>) -> Result<()> {
-        let (below, _) = self.sync_view(tree, key, tab_owner, None)?;
-        if matches!(tree.node(key).kind, Kind::Element(_)) {
-            self.remember_print(tree, key);
+        if let Some(host) = &self.scene_host
+            && let Ok(h) = host.inner().try_borrow()
+            && let Some(key) = h.focused_wire_key()
+        {
+            return key_is_text_edit(&h, key);
         }
-        match below {
-            Below::Children => {
-                for &child in &tree.node(key).children {
-                    self.sync_node(tree, child, tab_owner)?;
-                }
-            }
-            Below::Page(panel) => self.sync_node(tree, panel, Some(key))?,
-            Below::Nothing => {}
-        }
-        Ok(())
-    }
-
-    /// The native parent HWND for `key`: the nearest enclosing `Ui.scroll_view`,
-    /// or the top-level surface window.
-    pub(super) fn parent_hwnd(&self, tree: &Tree, key: Key) -> HWND {
-        let mut at = key;
-        while at != self.content {
-            let Some(parent) = tree.parent(at) else { break };
-            if let Some(view) = self.views.get(&parent)
-                && view.kind == Control::ScrollView
-            {
-                return view.handle;
-            }
-            at = parent;
-        }
-        self.window
-    }
-
-    /// Bring one node's view up to date, and say how far the walk goes
-    /// below it and whether a collection read its rows again. A collection
-    /// whose subtree, font, DPI and enabled state are unchanged since it
-    /// last read them skips its rows (data-1). Given `delta`, what changed
-    /// below it since its last sync, it reads only the rows that holds.
-    fn sync_view(
-        &mut self,
-        tree: &Tree,
-        key: Key,
-        tab_owner: Option<Key>,
-        delta: Option<&Delta>,
-    ) -> Result<(Below, bool)> {
-        work::count(Op::SyncVisit);
-        let node = tree.node(key);
-        if let Kind::Element(tag) = &node.kind {
-            if tag == "ui-dialog" {
-                return Ok((Below::Nothing, false));
-            }
-            if let Some(kind) = Control::from_tag(tag)? {
-                let parent = self.parent_hwnd(tree, key);
-                let mut created = false;
-                if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(key) {
-                    let caption_font = self
-                        .ui_fonts
-                        .as_ref()
-                        .and_then(|app| app.get(FontRole::Caption))
-                        .map_or_else(|| self.fonts.get(FontRole::Caption), PackagedFont::handle);
-                    let view = View::new(
-                        parent,
-                        self.font,
-                        self.fonts.body_strong(),
-                        caption_font,
-                        kind,
-                    )?;
-                    self.handles.insert(view.handle as usize, key);
-                    if let Some(button) = view.civil_edit.as_ref().and_then(|editor| editor.chooser)
-                    {
-                        self.handles.insert(button as usize, key);
-                    }
-                    if let Some(search) = &view.search_box {
-                        self.handles.insert(search.clear as usize, key);
-                    }
-                    if view.civil_edit.is_some() || view.shader.is_some() {
-                        self.poll_views.insert(key);
-                    }
-                    if view.grid.is_some() {
-                        self.grid_views.insert(key);
-                    }
-                    if kind == Control::ComboBox {
-                        self.combo_views.insert(key);
-                    }
-                    if kind == Control::Expander {
-                        self.expander_views.insert(key);
-                    }
-                    slot.insert(view);
-                    created = true;
-                }
-                let caption = match kind {
-                    Control::Panel
-                    | Control::Divider
-                    | Control::ScrollView
-                    | Control::SplitPane => String::new(),
-                    Control::Checkbox
-                    | Control::ToggleSwitch
-                    | Control::AggregateCheckbox
-                    | Control::Expander
-                    | Control::InfoBar => node.attr("title").unwrap_or("").into(),
-                    Control::MenuButton => node
-                        .attr("title")
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| tree.caption(key)),
-                    Control::Edit | Control::SearchBox => node.attr("value").unwrap_or("").into(),
-                    Control::RadioGroup
-                    | Control::Tabs
-                    | Control::TreeView
-                    | Control::FileDropTarget => node.attr("label").unwrap_or("").into(),
-                    Control::TextArea => canonical_lines(node.attr("value").unwrap_or("")),
-                    Control::Image | Control::Icon | Control::ShaderView | Control::Toolbar => {
-                        node.attr("label").unwrap_or("").into()
-                    }
-                    _ => tree.caption(key),
-                };
-                let shader_inputs = (kind == Control::ShaderView).then(|| {
-                    ShaderInputs::read(&self.assets, tree, key, |child| self.raster(child))
-                });
-                let view = self.views.get_mut(&key).unwrap();
-                view.reparent(parent);
-                view.tab_owner = tab_owner;
-                if let Some(split) = &view.split_pane {
-                    split.sync(
-                        node.attr("orientation") == Some("vertical"),
-                        number(node, "initial-primary", 260),
-                        number(node, "min-primary", 140),
-                        number(node, "min-secondary", 180),
-                        self.dpi,
-                    );
-                }
-                if kind == Control::Text {
-                    let role = FontRole::read(node.attr("text-style").unwrap_or(""));
-                    let typeface = Typeface::read(node);
-                    if (created && self.ui_fonts.is_some())
-                        || role != view.font_role
-                        || typeface != view.typeface
-                    {
-                        view.font_role = role;
-                        view.typeface = typeface;
-                        view.rebuild_text_font(
-                            &self.fonts,
-                            self.ui_fonts.as_ref(),
-                            &self.font_registry,
-                            &self.assets,
-                            &caption,
-                        );
-                    } else if caption != view.props.caption && view.packaged_font.is_some() {
-                        let font = view.resolve_text_font(
-                            &self.fonts,
-                            view.packaged_font.as_ref(),
-                            &caption,
-                        );
-                        view.set_text_font(font);
-                    }
-                }
-                let icon_size = number(node, "size", 16).clamp(8, 256) as u16;
-                if kind == Control::Icon && (created || icon_size != view.props.icon_size) {
-                    let icon_font = self.fonts.icon(icon_size).unwrap_or(null_mut());
-                    view.set_text_font(icon_font);
-                }
-                view.update(
-                    parent,
-                    self.font,
-                    Props {
-                        caption,
-                        civil: kind
-                            .civil()
-                            .map(|mode| CivilValue::parse(mode, node.attr("value").unwrap_or("")))
-                            .transpose()?,
-                        label: node.attr("label").unwrap_or("").into(),
-                        hide_label: node.attr("label-visibility") == Some("accessible-only"),
-                        placeholder: node.attr("placeholder").unwrap_or("").into(),
-                        enabled: node.attr("enabled").is_none_or(enabled_flag),
-                        check_state: if kind == Control::AggregateCheckbox {
-                            match node.attr("check-state") {
-                                Some("true") => BST_CHECKED,
-                                Some("mixed") => BST_INDETERMINATE,
-                                _ => BST_UNCHECKED,
-                            }
-                        } else {
-                            u32::from(node.attr("checked").is_some_and(enabled_flag))
-                        },
-                        window_default: node.attr("window-default").is_some_and(enabled_flag),
-                        emphasis: ButtonEmphasis::parse(node.attr("emphasis")),
-                        command_icon: node.attr("command-icon").unwrap_or("").into(),
-                        editable: node.attr("editable").is_some_and(enabled_flag),
-                        password: kind == Control::Edit
-                            && node.attr("input-mode") == Some("password"),
-                        feedback: node.attr("feedback").unwrap_or("").into(),
-                        ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
-                        tabular: node.attr("text-numerals") == Some("tabular"),
-                        icon_size,
-                    },
-                )?;
-                if view.props.window_default {
-                    self.default_buttons.insert(key);
-                } else {
-                    self.default_buttons.remove(&key);
-                }
-                self.tooltips
-                    .set(view.handle, node.attr("tooltip").unwrap_or(""));
-                if let Some(bar) = &mut view.info_bar {
-                    let (added, removed) = bar.sync_content(
-                        parent,
-                        self.font,
-                        crate::controls::info_bar::InfoBarContent {
-                            title: node.attr("title").unwrap_or(""),
-                            message: node.attr("message").unwrap_or(""),
-                            has_action: node.attr("has-action").is_some_and(enabled_flag),
-                            action_label: node.attr("action-label").unwrap_or(""),
-                            dismissible: node.attr("dismissible").is_some_and(enabled_flag),
-                        },
-                    )?;
-                    for hwnd in removed {
-                        self.handles.remove(&(hwnd as usize));
-                    }
-                    for hwnd in added {
-                        self.handles.insert(hwnd as usize, key);
-                    }
-                    let semantic = Semantics {
-                        name: bar.announcement(),
-                        details: String::new(),
-                        role: Role::Status { polite: true },
-                    };
-                    if let Some(provider) = &view.semantics {
-                        provider.update(semantic);
-                    } else {
-                        view.semantics = Some(ElementProvider::new(view.handle, semantic)?);
-                        self.poll_views.insert(key);
-                    }
-                }
-                if let Some(expander) = &mut view.expander {
-                    expander.expanded = node.attr("expanded").is_some_and(enabled_flag);
-                    let subtitle = node.attr("subtitle").unwrap_or("");
-                    if expander.subtitle != subtitle {
-                        expander.subtitle.clear();
-                        expander.subtitle.push_str(subtitle);
-                    }
-                }
-                if matches!(kind, Control::Image | Control::Icon | Control::ShaderView)
-                    || tag == "ui-status-text"
-                {
-                    let role = if tag == "ui-status-text" {
-                        Role::Status {
-                            polite: node.attr("announcement") == Some("polite"),
-                        }
-                    } else {
-                        Role::Graphic {
-                            included: node.attr("graphic-kind") != Some("decorative")
-                                && node.attr("graphic-present") != Some("false")
-                                && !view.props.caption.trim().is_empty(),
-                        }
-                    };
-                    let semantic = Semantics {
-                        name: view.props.caption.clone(),
-                        details: node.attr("graphic-details").unwrap_or("").into(),
-                        role,
-                    };
-                    if let Some(provider) = &view.semantics {
-                        provider.update(semantic);
-                    } else {
-                        view.semantics = Some(ElementProvider::new(view.handle, semantic)?);
-                        self.poll_views.insert(key);
-                    }
-                }
-                let keys = node.listens("keydown") || node.listens("keyup");
-                if !view.input_attached && (keys || node.attr("pointer-zone").is_some()) {
-                    surface_input::attach(view.handle, keys)?;
-                    view.input_attached = true;
-                }
-                if kind == Control::Slider {
-                    view.slider.sync(view.handle, node)?;
-                }
-                if let (Some(shader), Some(inputs)) = (&mut view.shader, shader_inputs) {
-                    shader.set_inputs(inputs);
-                    return Ok((Below::Nothing, false));
-                }
-                if kind == Control::ProgressBar {
-                    let requested = Progress::parse(node.attr("progress").unwrap_or("idle"))?;
-                    view.progress
-                        .update(view.handle, requested, self.preferences.animations);
-                }
-                if kind.is_push_button() {
-                    view.button_icon.sync(
-                        view.handle,
-                        &self.assets,
-                        &view.props.command_icon,
-                        self.dpi,
-                        self.fonts.icon(16),
-                    );
-                }
-                if let Some(grid) = &mut view.grid {
-                    grid.mount_automation(view.handle, &view.props.label)?;
-                }
-                if kind == Control::MenuButton {
-                    return Ok((Below::Nothing, false));
-                }
-                if !kind.is_collection() {
-                    return Ok((Below::Children, false));
-                }
-                let below = if kind == Control::Tabs {
-                    Below::Page(tab_panel(tree, node).ok_or("tab strip is missing its page")?)
-                } else {
-                    Below::Nothing
-                };
-                let stamp = (
-                    node.subtree_revision(),
-                    self.font as usize,
-                    self.dpi,
-                    view.props.enabled,
-                );
-                if view.collection_synced == Some(stamp) {
-                    return Ok((below, false));
-                }
-                // A delta holds every change since the last sync, so it
-                // serves only a collection that synced before.
-                let delta = delta.filter(|_| view.collection_synced.is_some());
-                view.collection_synced = None;
-                if kind == Control::TreeView {
-                    view.tree.sync(view.handle, tree, key, delta)?;
-                } else if kind.is_choice() {
-                    if kind == Control::RadioGroup {
-                        for &radio in view.choices.radios() {
-                            self.radio_handles.remove(&(radio as usize));
-                        }
-                    }
-                    let result = view.choices.sync(
-                        crate::controls::choice::ChoiceContext {
-                            hwnd: view.handle,
-                            font: self.font,
-                            icon_font: self.fonts.icon(16),
-                            kind,
-                            assets: &self.assets,
-                            dpi: self.dpi,
-                        },
-                        tree,
-                        key,
-                        delta,
-                    );
-                    if kind == Control::RadioGroup {
-                        for &radio in view.choices.radios() {
-                            self.radio_handles.insert(radio as usize, key);
-                        }
-                    }
-                    result?;
-                } else if let Some(toolbar) = &mut view.toolbar {
-                    toolbar.sync(
-                        view.handle,
-                        tree,
-                        key,
-                        &self.assets,
-                        self.dpi,
-                        self.fonts.icon(16),
-                    )?;
-                } else if let Some(grid) = &mut view.grid {
-                    grid.sync(
-                        tree,
-                        key,
-                        view.handle,
-                        self.font,
-                        self.dpi,
-                        view.props.enabled,
-                        delta,
-                    )?;
-                    grid.report_mut()
-                        .sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
-                } else if let Some(report) = &mut view.list_view {
-                    report.sync_tree(view.handle, self.font, self.dpi, tree, key, delta)?;
-                    report.sync_sort(view.handle, node.attr("sort").unwrap_or(""))?;
-                }
-                view.collection_synced = Some(stamp);
-                return Ok((below, true));
-            }
-            return Ok((Below::Children, false));
-        }
-        Ok((Below::Nothing, false))
-    }
-    pub(super) fn picture_pixels(&self, tree: &Tree, key: Key) -> Option<Arc<Pixels>> {
-        let node = tree.node(key);
-        match &node.kind {
-            Kind::Element(tag) if tag == "ui-asset-image" => self.raster(key),
-            Kind::Element(tag) if tag == "ui-image" => {
-                node.children.iter().find_map(|&child| self.raster(child))
-            }
-            _ => None,
-        }
+        self.focus_key(focus)
+            .or_else(|| self.focus_key(self.window))
+            .filter(|&key| tree.contains(key))
+            .is_some_and(
+                |key| matches!(&tree.node(key).kind, Kind::Element(tag) if tag == "prim-text-edit"),
+            )
     }
 }
 
-/// Decode a `ui-panel`'s surface, border and corner radius in DIPs, keeping
-/// backward compatibility with legacy `accent-tint` and `outline` flags.
-fn panel_style(node: &Node) -> (PanelSurface, PanelBorder, u16) {
-    let surface = PanelSurface::parse(
-        node.attr("surface"),
-        node.attr("accent-tint").is_some_and(enabled_flag),
-    );
-    let border = PanelBorder::parse(
-        node.attr("border"),
-        node.attr("outline").is_some_and(enabled_flag),
-    );
-    let radius = node
-        .attr("radius")
-        .and_then(|text| text.parse::<i32>().ok())
-        .unwrap_or(0)
-        .clamp(0, 256) as u16;
-    (surface, border, radius)
+fn is_scene_image_node(tag: &str, node: &Node) -> bool {
+    tag == "prim-image"
+        && node.attr("spec-kind") != Some("shader-view")
+        && (matches!(node.attr("spec-kind"), Some("image" | "asset-image"))
+            || node.attr("asset").is_some()
+            || node.listens(crate::wire::RASTER_BIND_EVENT)
+            || !node.children.is_empty())
 }
 
-/// Record a control's `WM_CTLCOLOR*` colors and, when they change, switch
-/// its native theme class and list colors to match.
-pub(super) fn apply_colors(
-    view: &mut View,
-    colors: (u32, u32, bool),
-    brush: HBRUSH,
-    chrome: HBRUSH,
-    background: u32,
-    high_contrast: bool,
-    rtl: bool,
+fn is_scene_shader_node(tag: &str, node: &Node) -> bool {
+    if tag == "prim-box" {
+        return node
+            .attr("backdrop")
+            .is_some_and(|raw| raw.starts_with("shader"));
+    }
+    if tag == "prim-image" {
+        return node.attr("spec-kind") == Some("shader-view")
+            || node.attr("shader").is_some_and(|s| !s.is_empty())
+            || node
+                .attr("backdrop")
+                .is_some_and(|raw| raw.starts_with("shader"));
+    }
+    false
+}
+
+/// Single-pass collection of all top-level scene registries (default buttons,
+/// overlays, drop targets, images, shader cards/views, and plain tooltips).
+#[allow(clippy::too_many_arguments)]
+fn collect_scene_registries(
+    tree: &Tree,
+    key: Key,
+    default_buttons: &mut BTreeSet<Key>,
+    overlay_keys: &mut BTreeSet<Key>,
+    drop_targets: &mut BTreeSet<Key>,
+    images: &mut BTreeSet<Key>,
+    shaders: &mut BTreeSet<Key>,
+    overlays: &mut OverlayBridge,
 ) {
-    let (fill, text, dark) = colors;
-    let field = view.kind.is_field();
-    let chooser = view.civil_edit.as_ref().and_then(|editor| editor.chooser);
-    view.chrome = (chrome, background);
-    theme::set_colors(
-        view.handle,
-        brush,
-        fill,
-        text,
-        dark,
-        field,
-        high_contrast,
-        rtl,
-    );
-    if let Some(chooser) = chooser {
-        theme::set_colors(
-            chooser,
-            chrome,
-            background,
-            text,
-            dark,
-            false,
-            high_contrast,
-            rtl,
-        );
-    }
-    // The grid's status line answers WM_CTLCOLORSTATIC from the window
-    // chrome. Restyle it here too: an appearance change may not arrange,
-    // and the next sweep deletes the brush it held.
-    if let Some(status) = view.grid.as_ref().and_then(|grid| grid.status())
-        && !chrome.is_null()
-    {
-        theme::set_colors(
-            status,
-            chrome,
-            background,
-            text,
-            dark,
-            false,
-            high_contrast,
-            rtl,
-        );
-    }
-    let mut combo = COMBOBOXINFO {
-        cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
-        ..COMBOBOXINFO::default()
-    };
-    // SAFETY: The combo box is live and the info struct is writable.
-    let combo = (view.kind == Control::ComboBox
-        && unsafe { GetComboBoxInfo(view.handle, &mut combo) } != 0)
-        .then_some(combo);
-    if let Some(combo) = &combo {
-        for inner in [combo.hwndItem, combo.hwndList] {
-            if !inner.is_null() {
-                theme::set_colors(inner, brush, fill, text, dark, true, high_contrast, rtl);
-            }
-        }
-    }
-    if view.colors == Some(colors) {
+    if !tree.contains(key) {
         return;
     }
-    let themed = view.colors.map(|(_, _, dark)| dark);
-    view.colors = Some(colors);
-    // Light is the native default, so a light first style changes no theme.
-    if themed.unwrap_or(false) != dark {
-        theme::control(view.handle, view.kind.theme(), dark);
-        for &radio in view.choices.radios() {
-            theme::control(radio, ControlTheme::Explorer, dark);
+    let node = tree.node(key);
+    let Kind::Element(tag) = &node.kind else {
+        return;
+    };
+    if tag == "ui-dialog" {
+        return;
+    }
+    if node.attr("window-default").is_some_and(enabled_flag) {
+        default_buttons.insert(key);
+    }
+    if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
+        overlay_keys.insert(key);
+        // Still collect nested overlay keys (e.g. menus inside dialogs).
+        for &child in &node.children {
+            collect_overlay_keys(tree, child, overlay_keys);
         }
-        if let Some(chooser) = chooser {
-            theme::control(chooser, ControlTheme::Explorer, dark);
+        return;
+    }
+    if let Some(tip) = node.attr("tooltip").filter(|t| !t.is_empty()) {
+        overlays.set_attr_tooltip(key, tip);
+    }
+    if crate::scene::is_primitive_tag(tag) {
+        if node.attr("spec-kind") == Some("file-drop-target") {
+            drop_targets.insert(key);
         }
-        if let Some(combo) = &combo {
-            theme::control(combo.hwndList, ControlTheme::Explorer, dark);
-        }
-        if matches!(view.kind, Control::ListView | Control::DataGrid) {
-            // SAFETY: The report view is live on this thread.
-            theme::header(
-                unsafe { SendMessageW(view.handle, LVM_GETHEADER, 0, 0) } as HWND,
-                dark,
-            );
-        }
-        if view.kind == Control::Toolbar {
-            // SAFETY: The toolbar is live on this thread.
-            let tip = unsafe { SendMessageW(view.handle, TB_GETTOOLTIPS, 0, 0) } as HWND;
-            if !tip.is_null() {
-                theme::control(tip, ControlTheme::Explorer, dark);
-            }
+        if is_scene_shader_node(tag, node) {
+            shaders.insert(key);
+        } else if is_scene_image_node(tag, node) {
+            images.insert(key);
         }
     }
-    // SAFETY: The list or tree is live; colors are plain COLORREF values.
+    for &child in &node.children {
+        collect_scene_registries(
+            tree,
+            child,
+            default_buttons,
+            overlay_keys,
+            drop_targets,
+            images,
+            shaders,
+            overlays,
+        );
+    }
+}
+
+/// Decode a packaged image asset (PNG, JPEG, BMP via `crate::raster::decode_asset`,
+/// plus ICO and GIF via WIC) strictly under `root` through `asset_catalog`.
+fn decode_scene_asset(root: &Path, name: &str) -> Result<Arc<Pixels>> {
+    let resolved = crate::asset_catalog::resolve(name)?;
+    let ext = Path::new(resolved)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("ico") || ext.eq_ignore_ascii_case("gif") {
+        return decode_wic_extra_asset(root, resolved, ext.eq_ignore_ascii_case("ico"));
+    }
+    crate::raster::decode_asset(root, name)
+}
+
+fn decode_wic_extra_asset(root: &Path, resolved_name: &str, is_ico: bool) -> Result<Arc<Pixels>> {
+    use std::io::Read;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+
+    let file = crate::rooted::read_asset(root, resolved_name)?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if size > crate::raster::MAX_ENCODED_BYTES as u64 {
+        return Err("encoded image exceeds 32 MiB".into());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take((crate::raster::MAX_ENCODED_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let _com = crate::win32::com::Apartment::ensure_any().map_err(|e| e.to_string())?;
+    // SAFETY: WIC uses this MTA apartment and `bytes` outlives the WIC stream.
     unsafe {
-        match view.kind {
-            Control::ListView | Control::DataGrid => {
-                native::send_repaint(view.handle, LVM_SETBKCOLOR, 0, fill as isize);
-                native::send_repaint(view.handle, LVM_SETTEXTBKCOLOR, 0, fill as isize);
-                native::send_repaint(view.handle, LVM_SETTEXTCOLOR, 0, text as isize);
-            }
-            Control::TreeView => {
-                native::send_repaint(view.handle, TVM_SETBKCOLOR, 0, fill as isize);
-                native::send_repaint(view.handle, TVM_SETTEXTCOLOR, 0, text as isize);
-            }
-            _ => {}
-        }
-        if view.kind == Control::Slider {
-            // Trackbars keep the background brush they last asked for until
-            // their enabled state is reapplied.
-            native::send_repaint(
-                view.handle,
-                WM_ENABLE,
-                usize::from(IsWindowEnabled(view.handle) != 0),
-                0,
-            );
-        }
-        native::invalidate(view.handle, true);
-        for &radio in view.choices.radios() {
-            native::invalidate(radio, true);
-        }
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| e.to_string())?;
+        let decoder_class = if is_ico {
+            &CLSID_WICIcoDecoder
+        } else {
+            &CLSID_WICGifDecoder
+        };
+        let stream = factory.CreateStream().map_err(|e| e.to_string())?;
+        stream
+            .InitializeFromMemory(&bytes)
+            .map_err(|e| e.to_string())?;
+        let decoder: IWICBitmapDecoder =
+            CoCreateInstance(decoder_class, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| e.to_string())?;
+        decoder
+            .Initialize(&stream, WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| e.to_string())?;
+        let frame = decoder.GetFrame(0).map_err(|e| e.to_string())?;
+        let (mut width, mut height) = (0, 0);
+        frame
+            .GetSize(&mut width, &mut height)
+            .map_err(|e| e.to_string())?;
+        let byte_len = crate::raster::byte_count(width, height)
+            .ok_or("image pixel dimensions exceed the supported bounds")?;
+        let converter = factory.CreateFormatConverter().map_err(|e| e.to_string())?;
+        converter
+            .Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None::<&IWICPalette>,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut bgra = vec![0u8; byte_len];
+        converter
+            .CopyPixels(std::ptr::null(), width * 4, &mut bgra)
+            .map_err(|e| e.to_string())?;
+        Ok(Arc::new(Pixels {
+            width,
+            height,
+            bgra,
+        }))
     }
+}
+
+/// Collect all `overlay-kind` wire nodes under `key` (excluding `ui-dialog`
+/// subtrees, which own their own top-level `Surface`).
+fn collect_overlay_keys(tree: &Tree, key: Key, out: &mut BTreeSet<Key>) {
+    if !tree.contains(key) {
+        return;
+    }
+    let node = tree.node(key);
+    let Kind::Element(tag) = &node.kind else {
+        return;
+    };
+    if tag == "ui-dialog" {
+        return;
+    }
+    if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
+        out.insert(key);
+    }
+    for &child in &node.children {
+        collect_overlay_keys(tree, child, out);
+    }
+}
+
+/// True when `key` sits inside `content` without crossing a `ui-dialog` boundary.
+fn belongs_to_content(tree: &Tree, mut key: Key, content: Key) -> bool {
+    loop {
+        if key == content {
+            return true;
+        }
+        let Some(parent) = tree.parent(key) else {
+            return false;
+        };
+        if matches!(&tree.node(parent).kind, Kind::Element(tag) if tag == "ui-dialog") {
+            return false;
+        }
+        key = parent;
+    }
+}
+
+/// True when `key` has an `overlay-kind` ancestor strictly below `content`.
+fn has_overlay_ancestor(tree: &Tree, mut key: Key, content: Key) -> bool {
+    while key != content {
+        let Some(parent) = tree.parent(key) else {
+            return false;
+        };
+        if crate::scene::overlay::bridge::is_overlay_node(tree, parent) {
+            return true;
+        }
+        key = parent;
+    }
+    false
+}
+
+/// Validate that every non-overlay element under `key` is a `prim-*` node,
+/// empty fragment, separate-surface `ui-dialog`, or data-only child projected
+/// by `SceneHost` / `RasterBridge` / `ShaderInputs` (zero legacy child HWNDs).
+fn validate_pure_primitive(tree: &Tree, key: Key) -> Result<()> {
+    if !tree.contains(key) {
+        return Ok(());
+    }
+    let node = tree.node(key);
+    let Kind::Element(tag) = &node.kind else {
+        return Ok(());
+    };
+    if tag == "ui-dialog" {
+        return Ok(());
+    }
+    if tag == "ui-window" {
+        return Err("Ui.window must be the single outermost element".into());
+    }
+    let is_scene_data_tag = matches!(
+        tag.as_str(),
+        "" | "ui-choice"
+            | "ui-list-column"
+            | "ui-list-group"
+            | "ui-list-row"
+            | "ui-list-cell"
+            | "ui-tree-item"
+            | "ui-tree-node"
+            | "ui-grid-column"
+            | "ui-grid-row"
+            | "ui-grid-cell"
+            | "ui-image-raster"
+            | "ui-shader-raster"
+    );
+    if !is_scene_data_tag && !crate::scene::is_primitive_tag(tag) {
+        return Err(format!("unsupported native control {tag}"));
+    }
+    for &child in &node.children {
+        if crate::scene::overlay::bridge::is_overlay_node(tree, child) {
+            continue;
+        }
+        validate_pure_primitive(tree, child)?;
+    }
+    Ok(())
+}
+
+/// Resolve the anchor screen `RECT` for an overlay or plain tooltip `key`.
+fn resolve_overlay_anchor_rect(
+    tree: &Tree,
+    key: Key,
+    scene_host: &Option<crate::scene::SceneHandle>,
+) -> Option<RECT> {
+    if !tree.contains(key) {
+        return None;
+    }
+    let node = tree.node(key);
+    if matches!(
+        node.attr("overlay-placement").map(str::trim),
+        Some("cursor" | "center")
+    ) {
+        return None;
+    }
+    let anchor_key = if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
+        let mut cur = tree.parent(key);
+        while let Some(p) = cur {
+            if !tree.contains(p) {
+                return None;
+            }
+            if matches!(&tree.node(p).kind, Kind::Element(tag) if !tag.is_empty()) {
+                break;
+            }
+            cur = tree.parent(p);
+        }
+        cur?
+    } else {
+        key
+    };
+    let host = scene_host.as_ref()?;
+    let h = host.inner().try_borrow().ok()?;
+    h.node_screen_rect(host_scene::NodeId(anchor_key as u64))
 }

@@ -10,7 +10,7 @@ import WorkerRuntime
 ProgramCore := [].{
 
 	## The shared program plus the platform declarations and worker registrations.
-	Program(st) :: { shared : Shared.Program(st), snapshot_declarations : List(U8), workers : List(WorkerRuntime.Registration), worker_names : List(Str) }.{
+	Program(st) :: { shared : Shared.Program(st), snapshot_declarations : List(U8), workers : List(WorkerRuntime.Registration), worker_names : List(Str), worker_budget_mib : U32 }.{
 
 		## Register the worker tasks the program's requests may use.
 		with_workers : Program(st), List(WorkerRuntime.Registration) -> Program(st)
@@ -18,9 +18,23 @@ ProgramCore := [].{
 			combined = held.workers.concat(registrations)
 			catalogue = match WorkerRuntime.catalogue(combined) {
 				Ok(task_names) => task_names
-				Err(reason) => crash reason
+				Err(err) => crash WorkerRuntime.format_catalogue_error(err)
 			}
 			{ ..held, workers: combined, worker_names: catalogue }
+		}
+
+		## Set the pool-wide worker memory budget (`Auto` derives from free
+		## physical memory; `Mib(n)` sets an explicit budget in MiB).
+		## `ROC_HOST_WORKER_BUDGET_MIB` overrides this declaration, and an OS
+		## low-memory notification still shrinks whichever applies.
+		## `Mib(0)` and values above 1,048,576 (1 TiB) are contract errors.
+		with_worker_budget : Program(st), [Auto, Mib(U32)] -> Program(st)
+		with_worker_budget = |held, budget| {
+			mib = match validate_worker_budget(budget) {
+				Ok(value) => value
+				Err(err) => crash format_worker_budget_error(err)
+			}
+			{ ..held, worker_budget_mib: mib }
 		}
 	}
 
@@ -82,10 +96,15 @@ ProgramCore := [].{
 
 	## Bind the engine driver with platform declarations and service checks.
 	driver : Program(st) -> EngineHost.Driver(st)
-	driver = |Program.({ shared, snapshot_declarations, worker_names, .. })| {
-		checked = EngineHost.with_service_check(
+	driver = |Program.({ shared, snapshot_declarations, worker_names, worker_budget_mib, .. })| {
+		with_budget = EngineHost.with_declaration(
 			shared,
-			|kind, bytes| WorkerRuntime.check(worker_names, kind, bytes),
+			{ section: 15, bytes: ServiceWire.put_u32([], worker_budget_mib), entries: [] },
+		)
+		# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
+		checked = EngineHost.with_service_check(
+			with_budget,
+			|kind, bytes| WorkerRuntime.check(worker_names, kind, bytes).map_err(WorkerRuntime.format_check_error),
 		)
 		plain = EngineHost.driver(checked)
 		do_init = plain.init
@@ -138,28 +157,61 @@ wrap = |props, shared| {
 	}
 	media = match Boot.media_catalogue(props.media) {
 		Ok(queries) => queries
-		Err(reason) => crash reason
+		Err(err) => crash Boot.format_media_catalogue_error(err)
+	}
+	env_vars = match Boot.env_catalogue(props.env_vars) {
+		Ok(vars) => vars
+		Err(err) => crash Boot.format_env_catalogue_error(err)
 	}
 	declarations = [
 		{ section: 2, bytes: names(props.storage_keys), entries: [] },
 		{ section: 6, bytes: names(media), entries: [] },
 		{ section: 10, bytes: [props.zone_days.to_u8_wrap(), props.zone_days.shr_zf_wrap(8).to_u8_wrap()], entries: [] },
 		{ section: 11, bytes: names(props.session_keys), entries: [] },
+		{ section: 12, bytes: names(env_vars), entries: [] },
 	]
 	declared = declarations.fold(shared, EngineHost.with_declaration)
+	# EngineHost.with_service_check requires Try({}, Str) at the engine boundary.
 	checked = EngineHost.with_service_check(
 		declared,
-		|kind, bytes| {
-			if kind == Environment.media_kind {
-				query = Environment.media_query(bytes)?
-				if !media.contains(query) {
-					return Err("media query ${Str.inspect(query)} is not declared")
-				}
-			}
-			Ok({})
-		},
+		|kind, bytes| check_media_service(media, kind, bytes).map_err(format_media_check_error),
 	)
-	ProgramCore.Program.({ shared: checked, snapshot_declarations: Environment.snapshot_declarations(props), workers: [], worker_names: [] })
+	ProgramCore.Program.({ shared: checked, snapshot_declarations: Environment.snapshot_declarations(props), workers: [], worker_names: [], worker_budget_mib: 0 })
+}
+
+MediaCheckError : [InvalidPayload(Environment.MediaQueryError), UndeclaredQuery(Str)]
+
+check_media_service : List(Str), U16, List(U8) -> Try({}, MediaCheckError)
+check_media_service = |media, kind, bytes| {
+	if kind == Environment.media_kind {
+		query = Environment.media_query(bytes) ? |err| InvalidPayload(err)
+		if !media.contains(query) {
+			return Err(UndeclaredQuery(query))
+		}
+	}
+	Ok({})
+}
+
+format_media_check_error : MediaCheckError -> Str
+format_media_check_error = |err| match err {
+	InvalidPayload(query_err) => Environment.format_media_query_error(query_err)
+	UndeclaredQuery(query) => "media query ${Str.inspect(query)} is not declared"
+}
+
+WorkerBudgetError : [ZeroMib, ExceedsLimit(U32)]
+
+format_worker_budget_error : WorkerBudgetError -> Str
+format_worker_budget_error = |err| match err {
+	ZeroMib => "contract: with_worker_budget Mib(0) would be read as Auto; write Auto instead"
+	ExceedsLimit(n) => "contract: with_worker_budget Mib(${n.to_str()}) exceeds 1048576 MiB (1 TiB)"
+}
+
+validate_worker_budget : [Auto, Mib(U32)] -> Try(U32, WorkerBudgetError)
+validate_worker_budget = |budget| match budget {
+	Auto => Ok(0)
+	Mib(0) => Err(ZeroMib)
+	Mib(n) if n > 1048576 => Err(ExceedsLimit(n))
+	Mib(n) => Ok(n)
 }
 
 names : List(Str) -> List(U8)
@@ -169,10 +221,62 @@ boot_facts : Boot.ProgramProps, List(U8) -> Boot.Facts
 boot_facts = |props, bytes| {
 	facts = match Boot.read_environment(bytes, props.media) {
 		Ok(boot) => boot
-		Err(reason) => crash reason
+		Err(err) => crash Boot.format_environment_error(err)
 	}
-	match Boot.check_keys(facts, { local_keys: props.storage_keys, session_keys: props.session_keys }) {
+	match Boot.check_keys(facts, { local_keys: props.storage_keys, session_keys: props.session_keys, env_vars: props.env_vars }) {
 		Ok(_) => facts
-		Err(reason) => crash reason
+		Err(err) => crash Boot.format_key_check_error(err)
 	}
+}
+
+## Worker budget validation rejects Mib(0) and values above 1 TiB.
+expect {
+	[
+		validate_worker_budget(Auto) == Ok(0),
+		validate_worker_budget(Mib(1)) == Ok(1),
+		validate_worker_budget(Mib(512)) == Ok(512),
+		validate_worker_budget(Mib(1048576)) == Ok(1048576),
+		validate_worker_budget(Mib(0)).is_err(),
+		validate_worker_budget(Mib(1048577)).is_err(),
+	]
+		== [True, True, True, True, True, True]
+}
+
+## Declarations carry section 15 (4-byte LE MiB) for both default Auto and explicit budget.
+expect {
+	default_keys = ((ProgramCore.driver(ProgramCore.program(|| Shared.text("")))).keys)()
+	budgeted_keys = ((ProgramCore.driver(ProgramCore.program(|| Shared.text("")).with_worker_budget(Mib(512)))).keys)()
+	tags = |bytes| {
+		var $at = 0.U64
+		var $out = []
+		while $at < bytes.len() {
+			tag = bytes.get($at) ?? 0
+			len = (ServiceWire.get_u32(bytes, $at + 1) ?? 0).to_u64()
+			body = bytes.sublist({ start: $at + 5, len })
+			$out = $out.append((tag, body))
+			$at = $at + 5 + len
+		}
+		$out
+	}
+	default_tags = tags(default_keys)
+	budgeted_tags = tags(budgeted_keys)
+	default_15 = default_tags.find_first(|(tag, _)| tag == 15)
+	budgeted_15 = budgeted_tags.find_first(|(tag, _)| tag == 15)
+	default_tags.map(|(tag, _)| tag) == [2, 6, 10, 11, 12, 14, 15]
+		and default_15 == Ok((15, [0, 0, 0, 0]))
+		and budgeted_15 == Ok((15, [0, 2, 0, 0]))
+}
+
+## Boot section 12 (env) passes cleanly through EngineHost section splitting before root (13).
+expect {
+	env_program = ProgramCore.program_boot(
+		{ env_vars: ["APP_FLAG"] },
+		|boot| Shared.text(Boot.boot_env(boot, "APP_FLAG") ?? "missing"),
+	)
+	driver = ProgramCore.driver(env_program)
+	put_section = |bytes, tag, body| ServiceWire.put_u32(bytes.append(tag), body.len().to_u32_wrap()).concat(body)
+	root_body = ServiceWire.put_str(ServiceWire.put_str([0], ""), "div")
+	boot_bytes = put_section(put_section(Boot.write_environment({ env: [("APP_FLAG", "enabled")] }), 13, root_body), 14, [0])
+	(_, cmds, _) = (driver.init)(boot_bytes)
+	!cmds.is_empty()
 }

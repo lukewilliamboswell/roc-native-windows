@@ -1,0 +1,12 @@
+# A spec binds this transcript to an endpoint. The runner parses it at
+# setup, and a granted connect to it plays this transcript.
+roc-spec-io 1 tcp
+
+connection
+send text "PING\r\n"
+wait 50
+recv text "PONG\r\n"
+end clean
+
+connection
+connect refused

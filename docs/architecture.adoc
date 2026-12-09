@@ -5,21 +5,49 @@
 
 A Roc app describes a view and how events change its state. The
 Roc Signals engine owns the reactive state and emits incremental
-commands. The Rust host applies those commands to a tree of Win32
-controls. It translates native notifications into Roc events on the
-window thread.
+commands. The Rust host applies those commands to a retained scene of
+composable `prim-*` primitives (`SceneHost`) rendered onto the window's
+single DirectComposition surface (with a GDI fallback) and owned popup
+overlays (`OverlayBridge`). It translates Win32 input and UI Automation
+notifications into Roc events on the window thread.
 
 Worker jobs have their own Roc instances. The UI thread receives their
-results from the host event pump. When an app no longer wants a result,
-the host can discard the reply while a pure computation finishes.
-A Roc crash in a worker stops the process.
+results from the host event pump. Jobs run as fibers on a fixed set of
+worker threads. When an app no longer wants a result, the host stops the
+job at its next safe point and tears it down on a reaper thread. A job
+that waits on the outside world parks its fiber and holds no thread
+while it waits. A Roc crash in a job ends that job with
+`Lost(AppCrash)`; the process goes on.
+
+[#clock-preemption]
+=== Stopping a job that never yields
+
+A job yields to the host whenever it allocates, waits or calls an effect.
+To stop or time-slice a job between those points, a ticker thread
+interrupts its worker thread on a clock. On Windows 11 x64 the host
+queues a special user APC that carries the interrupted context
+(`QueueUserAPC2`); where that is missing it suspends the thread and
+redirects it. A startup self-test picks the tier that works.
+
+On Windows ARM64 the host is cooperative by default: it switches jobs
+only at those yield points. Waiting jobs are served as on x64, since every
+wait yields. What it cannot do is interrupt a loop that never allocates,
+waits or calls an effect. Such a job is not stopped or timed out until it
+next yields, and because a job stays on the worker thread it started on,
+it can keep ready jobs on that thread from running. The special-APC
+tier is built for ARM64 but off until the host's preemption tests have
+passed on real ARM64 hardware. Set `ROC_WINDOWS_ARM64_PREEMPT=1` in the
+app's environment to opt in; the startup self-test then probes it and
+falls back to cooperative if it fails. The hosted `windows-11-arm` CI job
+runs the host's unit tests with this set. The suspend-and-redirect tier
+stays x64-only.
 
 Windows Imaging Component decodes bounded images off the window thread.
 The image worker resamples large images to their display size and keeps
 the immutable source available for shader input. A separate Direct3D 11
 worker retains textures and coalesces pending changes for each view.
-It reads back the committed frame for compositing in the native child
-window. Screenshots and recordings use that same frame.
+It reads back the committed frame for compositing in the view surface.
+Screenshots and recordings use that same frame.
 
 [#incremental-sync]
 === Incremental sync
@@ -33,42 +61,42 @@ window leaves the others alone. In a window it changes, `Surface::sync_changed`
 does work in proportion to the change:
 
 * It syncs only the changed and created nodes and the parents whose
-  children changed. A text change syncs the control that shows the text.
-  A change inside a list, grid, tree, option list, toolbar or shader
-  syncs that control, which reads its own rows. A collection whose
-  subtree revision is unchanged since its last read skips its rows.
-* It restyles every control only when the palette changes. Otherwise it
-  restyles the synced controls. A panel whose background changes
-  restyles its subtree too, since its children sit on that colour.
-* It lays the window out again only when a synced node's layout
-  description changes: its text, label, children, visibility, size
-  attributes, font or native metrics. The layout then reuses every
-  measurement and placement except those of the changed nodes and their
-  ancestors. A column places only its changed children, and the children
-  after them only while a height change moves them. A changed leaf outside
-  a row that measures as it did changes nothing above it, so only the leaf
-  is placed. Arrange then moves only the controls whose placement or place
-  in tab order changed. A resize, a DPI or font change, or a change made
-  outside a sync, such as a data grid's status line, lays the window out
-  from scratch.
-* `SetWindowPos` clamps a child's top to 16 bits, so in content taller
-  than about 32,000 pixels a control far from the page is parked at the
-  clamp. The surface records where its layout wants it, and a scroll that
-  brings it within reach moves it there.
-* It saves and restores focus only when a node's children change or the
-  focused control or one of its ancestors changes.
+  children changed. A text change updates only the affected primitive
+  node. A change inside a list, data grid, tree, option list, canvas
+  layer or shader syncs that widget or layer, which reads only its own
+  changed rows or columns. A collection whose subtree revision is
+  unchanged since its last read skips its rows.
+* Semantic `@token` references resolve directly against the window's
+  active Fluent theme tokens inside `host-scene`, so switching Light,
+  Dark, High Contrast or custom palettes repaints the scene without
+  rebuilding controls or re-emitting per-control colour attributes.
+* Inside `SceneHost`, layout (`taffy`), text shaping (`parley`), paint
+  damage tracking, focus and scrolling (`prim-scroll`) operate directly
+  on the retained primitive tree over a single surface with zero
+  per-control child HWNDs and no 16-bit Win32 `SetWindowPos` coordinate
+  clamp. Only dirty subtrees re-layout and only damaged regions
+  re-rasterize.
+* For top-level layout updates and focus transitions, the host saves and
+  restores focus only when a node's children change or the focused node
+  or one of its ancestors changes.
 
 Raster updates land before the batch's one sync. An image whose pixels
 arrive shows them at its laid-out size, and the sync visits nothing else
 in the window.
 
 The full walk, `Surface::sync`, is the reference. It visits every node,
-restyles every control and lays the window out again. A surface's first
-sync uses it, and so do the spec verify mode's fresh twins.
-`ROC_WINDOWS_FULL_SYNC=1` makes every batch use it, to tell an
-incremental sync bug from an app bug or to measure what incremental sync
-saves. The differential test in `host/src/sync_differential.rs` and the
-spec verify mode check that both give the same native state. See
+restyles every control and lays the window out again. On a surface's initial
+mount, `SceneHost` builds the retained primitive scene and runs one-time host
+initialization—creating the Direct3D 11 / DirectComposition device
+(`d3d11-init`), loading system and packaged fonts (`font-load`), and baking
+initial shaders (`shader-bake`). Observatory marks that first sync with
+`is_mount = 1` in `syncs` and records those initialization phases in `spans`
+so cold-mount time stays distinct from steady-state incremental syncs
+(`Surface::sync_changed`). `ROC_WINDOWS_FULL_SYNC=1` forces every batch onto
+the full walk `Surface::sync`, to tell an incremental sync bug from an app
+bug or to measure what incremental sync saves. The differential test in
+`host/src/sync_differential.rs` and the spec verify mode's fresh twins check
+that incremental sync and the full walk produce the same native state. See
 xref:contributing.adoc#host-oracles[Check the host against oracles].
 
 [#event-pump]
@@ -88,14 +116,33 @@ turn, running effect, timer, queued storage write, image or shader job
 keeps it running or starts it again. Effect threads post a wake-up when
 they finish.
 
-Effects run on their own threads, at most 32 admitted at once. More wait
-in a queue, and only a full queue of 1024 refuses one. Specs use the same
-policy, with the pool size from `setup-worker-pool`. Cancelling an effect
-frees its slot at once. A cancelled HTTP request closes its WinHTTP
-request handle, so its thread stops instead of waiting out the timeout.
+Effects other than worker jobs run on their own threads, admitted one
+fewer than the machine's cores at once (at least 1, at most 32). More
+wait in a queue, and only a full queue of 1024 refuses one. Specs use
+the same policy, with the admitted count from `setup-worker-pool`.
+Cancelling an effect frees its admission at once; its thread counts
+toward a limit of 128 until the native call it is in returns. A
+cancelled HTTP request closes its WinHTTP request handle, so its thread
+stops instead of waiting out the timeout.
+
+Worker jobs are admitted by the host's scheduler instead: about one and
+a half per worker thread at once, while memory allows. Up to 10,000 more
+may queue, holding at most 256 MiB of input between them, and up to
+10,000 may wait on the outside world (<<effects-that-wait>>).
 
 A raster update keeps the current picture until the replacement is
 ready, and a shader keeps its last frame while a new texture renders.
+
+When the observatory is recording, a `roc-observe` thread writes the
+capture. The UI thread and each worker thread fill their own buffers of
+detail records without a lock and hand them over at the end of each
+pump tick or job. Summary records go to a separate shared buffer that
+detail cannot fill. The writer runs below normal priority and commits a
+SQLite transaction per batch, summary records first, and a
+`roc-observe-sampler` thread samples the process every 100 ms. No thread
+ever waits for the writer: a record that finds no room is dropped and
+counted. See
+xref:observatory.adoc#observatory-cost[What recording costs].
 
 The image queue never refuses work, so no number of images can fail an
 app. Each image has at most one pending source and one pending resize.
@@ -110,7 +157,7 @@ still makes progress. The bind turns of newly mounted images share one
 sync, like queued answers do, so mounting R images costs a fixed number
 of syncs and O(R) bridge work.
 
-[#local-storage]
+[#storage-thread]
 === Local storage and Save As
 
 Local storage writes and removals run on one background thread. A read
@@ -125,21 +172,477 @@ for the rest of the session.
 Save As shows its picker on the UI thread and copies the file on a
 worker. A failed copy shows its error once the copy ends.
 
+[#effects-that-wait]
+== Effects that wait
+
+Some effects take time because they wait on the outside world: a timer,
+a socket, another program. A worker task calls them, and its job parks
+until the answer comes. Today they are `System.sleep!`, every `Win.Tcp`
+call and every `Win.Cmd` call. A streaming task waits the same way when
+the page falls behind, and so does an open at a handle cap. The rules
+below hold for all of them. Each names the code that enforces it.
+
+=== Waiting belongs to workers
+
+The UI thread has no blocking form of any effect. A page turn asks for
+work and gets the answer in a later turn. A waiting effect called from a
+page turn or a worker preparation does nothing and answers
+`WrongContext` (254). `host_policy::context` says which context may call
+which effect: `Effect::Wait` (`sleep!` and every `Cmd` call) and
+`Effect::Tcp` admit a worker task only. A preparation may not wait
+either, because its state must depend on its input alone. See
+xref:apps.adoc#tcp[Open TCP connections] and
+xref:apps.adoc#run-programs[Run other programs].
+
+=== A waiting job is cheap
+
+A job that waits holds no worker thread and no admission slot. Its
+arena returns its free pages, then its fiber parks. A small waiter costs
+about 40 KiB, measured from 100 to 10,000 waiters at once
+(xref:contributing.adoc#crawl-benchmark[Waiting-job crawl benchmark]).
+Thousands of waiting jobs are ordinary. Up to 10,000 jobs may wait apart
+from a slot; past that, a job waits in its slot, and nothing fails.
+Waiting jobs together hold at most half the worker memory budget, so a
+fresh job always fits beside them. A waiting job is never stopped for
+memory.
+
+Enforced by the wait latch (`host_reactor::latch`) and shared wait types
+(`host_reactor::wait`). The reactor thread in `host/src/effects/reactor.rs`
+waits on one I/O completion port, with the earliest entry of
+`host_reactor::deadline` as its timeout and a high-resolution waitable
+timer for sub-tick wakes. The park is in `host/src/effects/preempt.rs`.
+Admission, the waiting and ready sets and re-admission are in
+`host-scheduler` (`DEFAULT_WAITING_CAP`). Each live job takes a 4 MiB
+segment of one arena region (`host/src/effects/arena.rs`), and the
+region's 64 GiB floor holds 16,384 of them, more than the admitted and
+waiting jobs together.
+
+=== What a job opens belongs to the host
+
+A connection or a process is a host-owned resource in a typed heap. Roc
+holds a box with a token in it; the host keeps the socket or process
+handle. When the last copy of the box is dropped, Roc's reference
+counting tells the host, and the reaper thread destroys the resource.
+Destruction never blocks: a destructor asks Windows to cancel and close,
+and an operation in flight keeps its own reference on its buffers until
+its completion arrives. A stopped job leaves nothing behind: the reaper
+retires every handle on the attempt's ledger, releases its arena and
+deletes its fiber.
+
+Enforced by `host-handles` (slots, tokens, `ledger::OwnerLedger`,
+`slot::Destroy`, the retire stack) and its shell,
+`host/src/effects/handles.rs`, with the `roc_dealloc` hook in
+`host/src/abi.rs`. The reaper thread is in `preempt.rs`. Each operation
+in flight keeps its own reference in `host/src/effects/reactor.rs`
+(`IoOp`) until its completion arrives.
+
+=== A handle sent between page and job moves
+
+A connection or a process moves when a request or an answer carries it.
+The receiver gets a fresh slot on the same resource, and the sender's
+token is dead: a later call on it answers `Closed`. Two holders never use
+one connection at once. A file is different: sending one copies access,
+and the sender keeps its own. One message carries at most 64 handles. A
+connection or process cannot be sent to a preparation, whose state
+outlives the request.
+
+Enforced by `host_handles::slot::Sharing` (`Exclusive` and `Shared`) and
+the transfer in `host_handles::table`, and by the crossing in
+`host/src/effects/workers.rs` (`MAX_MESSAGE_HANDLES`). The Roc side is
+`platform/HandleWire.roc`.
+
+=== External effects happen at most once
+
+A job that has waited on the outside world may have acted there, so the
+host never runs it again from the start. Registering any wait marks the
+run, and so do a streaming task's first update and starting a program.
+If the host must stop a marked job for memory, the job answers
+`Lost(Interrupted)`, and the host stops unmarked jobs first. A job that
+only reads a clock or random bytes is not marked: run again, it reads
+afresh.
+
+Enforced by `preempt::wait_register`, which marks the run, and by
+`host-scheduler`, which never requeues a marked job
+(`EvictOutcome::Interrupted`). The contract is in `platform/Worker.roc`.
+
+=== The host knows where a call comes from
+
+App code runs in the startup pass, a page turn, a worker preparation or
+a worker task (<<call-context>>). Every hosted function checks the
+context before it does anything else. A call out of context answers the
+shared `WrongContext` (254), whatever the feature.
+
+Enforced by `host_policy::context::Effect::permits` and its shell,
+`host/src/context.rs`, which knows the context of the running code.
+
+=== Authority is granted at registration and checked first
+
+A feature's authority comes from its registration in `native`, such as
+`Win.Features.tcp({ endpoints })`. The startup pass checks every grant
+and seals the table, and nothing extends it later (<<native-linking>>).
+Each call checks the grant in the host before it looks up a name, opens
+a socket, starts a process, takes a slot or plays a spec fixture. A
+denied call answers `NotPermitted` (253) and touches nothing.
+
+A feature the app does not register costs nothing and is not linked.
+Its hosted functions are bound in a module of their own (`TcpHost.roc`,
+`CmdHost.roc`, `StreamHost.roc`, `JobInputHost.roc`) that only its API
+module imports. `check_linked_features!` in `scripts/build.roc` checks
+that an optimised app without `Tcp` imports neither `secur32` nor
+`crypt32`, and that one without `Cmd` contains no `CreateProcessW`,
+`CreateJobObjectW` or `CreateNamedPipeW`.
+
+Enforced by `host_policy::grants` and its shell, `host/src/grants.rs`
+(a write-once table). TCP's policy is `host_policy::tcp`. The order of
+the checks is in `host/src/effects/tcp/mod.rs` and
+`host/src/effects/cmd.rs`. A simulated connection or process in
+`host-spec-io` takes an `Admitted` or `CmdAdmitted` proof that only the
+host's policy check makes, so a fixture cannot grant.
+
+=== Some features cannot be confined
+
+`Win.Features.cmd` carries no list. With it, the app and every package
+it depends on can run any program, with any arguments, as the user. The
+author owns what the app runs. The platform promises three things only:
+an app without the registration cannot start a process and does not link
+the code that could; arguments reach the program exactly as written; and
+every program the app started ends when the app does. See
+<<security-cmd>>.
+
+=== Outcomes are typed, and specs simulate them
+
+Every answer is a code byte and a payload, from the feature's range in
+`docs/allocations.adoc`. The feature's Roc module decodes it at
+the door into a typed error (`Tcp.roc`, `Cmd.roc`, `System.roc`), with an
+`expect` for each code. App code matches on the tag and never reads a
+message.
+
+A spec replaces the outside world after the policy check. A connection
+fixture plays an endpoint, a process fixture plays a program, and
+`job-inputs` pins a job's random bytes and clock. A granted target with
+no fixture answers `Unavailable(160)`. The simulators are in
+`host-spec-io`, with their shells in `host/src/effects/tcp/simulated.rs`
+and `host/src/effects/cmd/simulated.rs`. A simulated connection is the
+real `host_net::conn::Connection` and a simulated process the real
+`host_cmd::Pipes`, fed from the fixture, so the read bound, the StartTLS
+guard and the pipe stall are decided by the code that decides them for
+real. A paced reply waits on the spec's virtual clock. A spec opens no
+socket and starts no program unless it names `tcp` or `cmd` in
+`live-effects`. See
+xref:spec-runner.adoc#simulate-connections-and-processes[Simulate
+connections and processes].
+
+=== Not everything that takes time is a job effect
+
+When the host can run a whole exchange itself and no app code acts
+between its steps, a service request from the page is still right. HTTP
+is one: the page asks, the host runs the request on its effect pool,
+follows same-origin redirects and answers with the response. Regional
+settings and timestamp formatting are others. Make an effect a job
+effect when app code must act between steps, as a protocol over TCP
+does, or when the app holds the resource across calls.
+
+[#host-structure]
+== Host structure
+
+`host/` is a Cargo workspace. The host crate, `roc-native-windows`, is
+the root package. It holds every exported function, every feature
+registration and every Win32 call. The parts of the host that are state
+machines live in pure crates under `host/crates/`, so each can be tested
+and model-checked on any operating system. See
+xref:contributing.adoc#host-crates[Host crates] for the commands.
+
+=== Standing rules
+
+* A crate under `host/crates/` has no `windows-sys` in its manifest,
+  starts no thread, reads no clock and owns no global. Time arrives as a
+  number. The operating system sits behind a small trait that the host
+  crate implements. `cargo tree -p <crate>` shows the rule holds. If a
+  state transition cannot be tested without Win32, the seam is in the
+  wrong place.
+* Every exported `roc_*` function and `roc_windows_register_*` entry
+  point stays in the host crate and calls into the others. The Roc ABI
+  types then live in one place, and so does what a feature links.
+* A crate does not import the host's `observe`, `abi` or `wire` modules.
+  It returns typed results and events, and the host crate adapts them.
+* Pure crates do not depend on each other, with one exception:
+  `host-spec-io` uses `host-net`'s connection and `host-cmd`'s pipes, so
+  a simulation runs the same code as the real thing.
+* Moving code into a crate is a commit of its own with no change in
+  behaviour and the existing tests unaltered. The redesign follows in
+  later commits.
+* One model, one crate. A model of a crate names that crate, and its
+  actions share names with the crate's public transitions. A property
+  test in the crate drives the code with those names and asserts the
+  model's invariants. `loom` checks the lock-free protocols at the level
+  of memory ordering, which a model cannot see.
+
+=== The crates
+
+[cols="1,3,2",options="header"]
+|===
+| Crate | What it owns | Its shell, in the host crate
+| `host-policy` | Canonical HTTP origins and TCP endpoints and the match against them; the write-once grant table; which caller context may call which effect | `host/src/grants.rs`, `host/src/context.rs`, `effects/http.rs`, `effects/tcp/mod.rs`
+| `host-scheduler` | Worker admission, memory budget, eviction and slices; the waiting and ready sets and re-admission; a streaming task's delivery queue (`stream`) | `effects/scheduler.rs` (the low-memory notification), `worker_coordinator.rs`, `effects/streams.rs`
+| `host-reactor` | The wait vocabulary and register-against-wake latch; the deadline heap; numeric time | `effects/reactor.rs` (the completion port thread, high-resolution timer, `IoOp`, `CancelIoEx`), `effects/waits.rs`
+| `host-handles` | Slots, tokens and generations; kinds, caps and sharing; owner ledgers; the lock-free drop and the retire stack | `effects/handles.rs` (the reserved range, the reaper's signal), the `roc_dealloc` hook in `abi.rs`
+| `host-net` | Read bound and write chunks; connect and I/O budgets; the StartTLS guard; close states; TLS record framing, handshake phases, `close_notify` and truncation, typed failures, PEM roots | `effects/tcp/` (Winsock, name lookup), `net/tls/` (SChannel, chain building)
+| `host-cmd` | Command-line quoting and the batch-file rule; the `PATH` name; the request wire; the environment block; the two bounded pipe buffers | `effects/cmd.rs`, `effects/cmd/launch.rs`, `effects/cmd/process.rs`
+| `host-spec-io` | Fixture formats; the transcript matcher and pacer; simulated connections and processes; a job's deterministic inputs; the recorder's format | `host/src/spec/`, `effects/tcp/simulated.rs`, `effects/cmd/simulated.rs`
+| `host-scene` | The retained tree of `prim-*` elements (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`, `prim-text-edit`, `prim-image`, `prim-canvas`, `prim-layer`); flexbox/grid layout, text shaping, semantic `@token` resolution, paint, rasterizing and layer caching; pointer capture, move coalescing, viewport gestures, focus and Tab order; text editing and its IME state; property transitions and damage | `host/src/scene/` (see <<composable-ui>>)
+| `host-a11y` | The AccessKit tree built from a scene, text runs for UIA text ranges, and the translation of AccessKit actions back to scene actions | `host/src/scene/a11y.rs`
+|===
+
+=== The traits at the seams
+
+Where a pure crate must call back into the host crate, it defines a small
+trait that the host crate implements:
+
+* `host_handles::memory::SlotMemory` is the reserved address range
+  (`VirtualAlloc`). `guard::DeallocGuard` keeps a fiber switch out of a
+  drop (`preempt.rs`'s depth guard). `reap::ReaperSignal` wakes the
+  reaper, and `reap::CapWake` wakes a job waiting at a cap
+  (`waits::CapWaiters`). `slot::Destroy` is each kind's destructor, which
+  must not block.
+* `host_spec_io::net::Admitted` and `process::CmdAdmitted` are proofs
+  that only the host's policy check makes.
+
+The other pure crates need no callback traits: `host-scheduler` returns
+`ReleaseActions` and decisions that `worker_coordinator.rs` applies;
+`host-reactor` exposes `Latch` and `DeadlineHeap`, driven directly by
+`effects/reactor.rs` and `effects/preempt.rs`; `host-policy`, `host-net`
+and `host-cmd` take bytes and values and return decisions.
+
+=== Models and their checks
+
+[cols="2,2,3,2",options="header"]
+|===
+| Model | Crate | Property test | `loom`
+| `http_policy.qnt` | `host-policy` (`http.rs`) | `tests/http_policy_model.rs` | none
+| `tcp_policy.qnt` | `host-policy` (`tcp.rs`) | `tests/tcp_policy_model.rs` | none
+| `worker_scheduler.qnt` | `host-scheduler` (`scheduler.rs`) | `src/wait_model.rs` | none
+| `stream_delivery.qnt` | `host-scheduler` (`stream.rs`) | `src/stream_model.rs` | none
+| `host_reactor.qnt` | `host-reactor` | `tests/latch_model.rs` | `loom_tests` in `latch.rs`
+| `host_handles.qnt` | `host-handles` | `tests/model.rs` | `tests/loom.rs`
+| `scene_input.qnt` | `host-scene` | `tests/scene_input_model.rs` | none
+| `scene_canvas.qnt` | `host-scene` | `tests/scene_canvas_model.rs` | none
+| none | `host-a11y` | `tests/a11y_tests.rs` | none
+| none | `host-net` | `tests/budget.rs`, `tests/conn.rs`, `tests/io.rs`, and in `tls.rs` | none
+| none | `host-cmd` | `tests/quoting.rs`, `tests/batch.rs`, `tests/pipes.rs` | none
+| none | `host-spec-io` | `tests/transcript.rs`, `tests/process.rs` | none
+|===
+
+`blueprint run test-models` checks the models. The property tests run
+in `cargo test --workspace`, and `blueprint run check` runs both `loom`
+steps. The other models describe code that stays in the host crate and
+name its files; `models/README.md` lists them all.
+
+=== What has not moved
+
+`preempt.rs` and `arena.rs` stay in the host crate. They are bound to
+fibers, virtual memory, the thread environment block and APCs, and
+`models/worker_preempt.qnt` names their files. The wiring between
+crates stays there too: `workers.rs`, `worker_coordinator.rs` and the
+effect pool in `effects.rs`. So do top-level windows, backdrops, shaders, and the thin Win32 shell
+around `host-scene` (`host/src/scene/`), alongside any remaining
+transitional host helpers (`host/src/controls/`, `host/src/theme/`).
+Each moves when it is next rewritten, by the same rules. The scene
+engine behind the composable primitives has already moved: see
+<<composable-ui>>.
+
+[#composable-ui]
+== Composable UI Primitives
+
+Fluent 2 controls and retained vector graphics are built in Roc from
+eight primitive elements and drawn by the host into the window's own
+single DirectComposition surface (with a GDI fallback), instead of
+being Win32 common controls or per-control child HWNDs. The work splits
+into three layers, each testable without the one below it.
+
+=== Roc: tokens, primitives and controls
+
+* `platform/SystemFacts.roc` is the typed record of what the system says
+  about appearance: Light or Dark, the High Contrast palette (the eight
+  `GetSysColor` slots Windows uses under a contrast theme), the accent
+  colour, the DPI scale, reduced motion and the UI font. It also decodes
+  the record from the wire.
+* `platform/FluentTokens.roc` derives the Fluent 2 design tokens from
+  those facts: colours, strokes, radii, type ramp, motion and
+  colour-blind-safe data-visualisation palettes. Its values match
+  `docs/design/fluent/tokens.json`, which records WinUI 3's theme
+  resources.
+* `platform/Primitive.roc` holds the platform-private builders and wire
+  codecs for all eight primitives: `prim-box`, `prim-text`,
+  `prim-shape`, `prim-scroll`, `prim-text-edit`, `prim-image`,
+  `prim-canvas` and `prim-layer` (layout, paint, text, vector marks,
+  input and `a11y-*` attributes). Zero-waste static primitive builders
+  emit only non-default wire attributes and skip reactive signal
+  allocations for static properties, while semantic `@token` colour
+  references let controls resolve against the window's active Fluent
+  theme in the host without per-control `roc-system-facts` churn.
+* Six pure-Roc modules compose the Fluent 2 controls from primitives and
+  tokens, aligned with `docs/design/fluent/`. A control's look in each
+  state, its keyboard handling and its accessibility attributes are pure
+  Roc, and `Ui` exposes them:
+** `platform/FluentControls.roc`: leaf, command, input, status and
+   choice controls (buttons, links, toolbar, text fields, multiline text
+   areas, search box, checkboxes, toggle switches, radio groups, combo
+   box, list box, sliders, tabs, expander, badges, info bars, progress
+   bars/rings, dividers and icons).
+** `platform/FluentPickers.roc`: date and time pickers (`CivilDate`,
+   `CivilTime`, calendar grid and validation).
+** `platform/FluentCollections.roc`: virtualized report-style
+   `ListView` and hierarchical `TreeView` (row projection, column
+   widths, selection and keyboard navigation).
+** `platform/FluentDataGrid.roc`: editable `DataGrid` (active cell,
+   rectangular selection, in-place cell editing, rectangular TSV
+   clipboard paste and column header bar).
+** `platform/FluentLayout.roc`: layout containers (`vstack`, `hstack`,
+   `spacer`, `flex`, `wrap`, `grid`, `panel`, `scroll_view`,
+   `split_pane`) and typography (`text`, `text_with`, `status_text`).
+** `platform/FluentOverlays.roc`: overlay surfaces (menus, cascading
+   submenus, flyouts, tooltips and modal dialogs) marked with
+   `overlay-*` and `tooltip-*` wire attributes.
+
+The host sends the facts as the `roc-system-facts` event when the
+theme, contrast, accent, DPI, motion setting or font changes, so a
+control restyles in the next update without the app doing anything.
+Failures that the codecs report are tag unions such as
+`SystemFacts.RgbaError`, never strings.
+
+=== Pure Rust: the scene and its accessibility tree
+
+`host-scene` owns the retained tree of primitives with no Win32 in it.
+It lays out with `taffy` (flexbox and CSS Grid), shapes and lays out
+text with `parley` (including true single-line ellipsis truncation),
+describes geometry with `kurbo` and brushes with `peniko`, resolves
+semantic `@token` references against the active Fluent palette, and
+rasterizes on the CPU with `vello_cpu`. It also owns retained vector
+graphics canvases (`prim-canvas` and `prim-layer` columnar mark layers,
+binary column buffers, world/screen transforms, pan/zoom/inertia
+viewports and pixel layer caches), retained bitmaps (`prim-image`),
+pointer capture, move coalescing, focus and Tab order, the text editor
+and its IME composition state, property transitions and damage
+tracking. `models/scene_input.qnt` models input, focus and transitions
+(`tests/scene_input_model.rs`), and `models/scene_canvas.qnt` models
+canvases, buffers and viewport gestures (`tests/scene_canvas_model.rs`).
+
+`host-a11y` builds an `accesskit` tree from a scene and translates
+AccessKit actions back into scene actions. Its `ParleyAccessBridge`
+exposes laid-out text runs so screen readers get text ranges, caret
+and selection, and its canvas bridge exposes labelled vector marks as
+graphics symbols. Both crates follow the standing rules above: no
+`windows-sys`, no threads, no clocks, and time arrives as a number.
+
+=== Win32: the thin shell
+
+`host/src/scene/` wraps the two crates for a window:
+
+* `SceneHost` (`mod.rs`) hosts the window's retained `Scene` and
+  `A11yShell` directly on the top-level window's single surface,
+  requiring zero per-control child HWNDs. Scene-native widget modules
+  project complex wire subtrees directly into `host-scene` without Win32
+  common controls: `choice.rs` (combo boxes and list boxes),
+  `collections.rs` (virtualized `ListView`, `TreeView` and `DataGrid`),
+  `split_pane.rs` (draggable splitters), `buffers.rs` (binary
+  `prim-layer` column buffers) and `manipulation.rs` (touch and
+  precision-touchpad gestures for `prim-canvas`).
+* `compositor.rs` presents the CPU-rasterized frame through
+  DirectComposition with premultiplied alpha directly over the window's
+  system material or shader backdrop. It loads `d3d11.dll` and
+  `dcomp.dll` at run time and reaches DXGI through the device it
+  creates, so no app gains a static import of any of them; without them
+  it falls back to GDI `SetDIBitsToDevice`.
+* `a11y.rs` attaches an `accesskit_windows` adapter to the window,
+  answers `WM_GETOBJECT`, and posts UIA action requests back onto the
+  window's message queue so they never re-enter Roc.
+* `ime.rs` routes IMM32 composition messages into the scene and places
+  the composition and candidate windows at the editor's caret.
+* `icu.rs` implements `host_scene::WordBreaker` with Windows' own
+  `icu.dll`, loaded at run time, and falls back to
+  `DefaultWordBreaker` where it is missing.
+* `fonts.rs` loads the system UI fonts once per process (and lazily
+  loads extended CJK/emoji fallbacks); `SceneHost` also loads packaged
+  `.ttf`/`.otf` font assets into `parley`; `system_facts.rs` reads the
+  facts and encodes the `roc-system-facts` event.
+* `OverlayBridge` (`overlay_bridge.rs`) and `OverlayStack`
+  (`overlay.rs`) reconcile `FluentOverlays.roc`'s `overlay-*` and
+  `tooltip-*` wire markers onto owned borderless popup surfaces
+  (`RocSceneOverlay`, each hosting its own scene) for menus, cascading
+  submenus, flyouts, tooltips and modal dialogs, plus `popup.rs` for
+  combo-box dropdowns. A modal dialog disables its owner while it is
+  open, and asynchronous dismissals report back to Roc via
+  `overlay-dismiss`. `models/scene_overlay.qnt` checks the overlay
+  stack: owner disabling, light dismiss, submenu nesting, focus
+  restoration and pointer capture. `models/scene_collections.qnt` checks
+  the virtualized list and tree views: viewport slices, keyboard
+  navigation, collapse and UIA parity.
+* Spec screenshots render the scene offscreen with `vello_cpu`, so a
+  capture does not depend on the desktop session or the GPU.
+
+=== Why text shaping leaves out complex scripts
+
+`parley` is built without its `complex-scripts` feature. That feature
+links ICU4X segmentation dictionaries, about 3 MiB, for word and line
+breaking in scripts written without spaces, such as Thai and Khmer.
+Windows already ships ICU as `icu.dll`, with those dictionaries, so the
+editor's word movement and selection use it instead and every app stays
+smaller.
+
+=== Why the host keeps its own window loop
+
+The host runs its own Win32 window procedure and message loop rather
+than a cross-platform windowing crate such as `winit`. The spec runner
+drives that window procedure directly: it injects input, holds effects
+until the spec releases them, runs on virtual time, and replays a
+scenario the same way on every run. Native modal dialogs and owned popups need the owner
+enabling and focus rules that Win32 defines, which `models/window_ownership.qnt`
+and `models/scene_overlay.qnt` check. And the host depends on one
+version of `windows-sys`; a windowing crate would bring its own.
+
+=== Keeping the binary small
+
+The host links into the app as a static library. The build compiles it
+with `cargo rustc --crate-type=staticlib`, fat LTO, one codegen unit and
+`opt-level = "z"`; `vello_cpu` alone is built at `opt-level = 3`
+because rasterizing is the hot path. `taffy` and `vello_cpu` are built
+with only the features the scene uses.
+
+LTO does not weaken the rule that an app links only the native features
+it registers (see <<native-linking>>). The scene loads DirectComposition,
+Direct3D and ICU at run time, and the size-profile build of each example
+checks its executable's import table: `d3d11.dll` appears only in the
+apps that register Direct3D shaders, and Winsock, SChannel and process
+creation only in the apps that use them.
+
 [#native-linking]
 == Link native features at startup
 
-An app's pure `native` configuration carries the registration functions
-it selects. The platform calls them on the UI thread before it mounts
-the first view. Registrations install function pointers or factories.
+An app's pure `native` configuration lists the features it uses. Each
+entry is an opaque registration that only `Win.Features` builds, and a
+registration that grants access carries its grant, such as the origins of
+`Win.Features.http({ origins })`. Before it creates the effect runtime or
+mounts the first view, the host runs the registrations on the UI thread
+in their own startup pass. Each one installs its feature's function
+pointers or factories and hands the host its grant.
+
+The host checks every grant in that pass: its size, its grammar and its
+canonical form. A malformed grant, or a feature listed twice, stops
+startup with a message naming the entry, so the order of the list never
+decides what is granted. When the pass returns, the host seals what it
+registered in one write-once table for the life of the process. A
+registration called after that, or from any thread other than the one
+running the pass, changes nothing and answers `WrongContext`.
+
 The core calls optional native code through those registrations, so a
 direct reference from the core cannot keep the optional implementation
 in every executable. Worker jobs receive the selected function pointers
-when scheduled. Core control accessibility stays enabled, and an editable
-grid brings its accessibility provider with it.
+when scheduled. Scene accessibility through `host-a11y` stays enabled
+for all controls, including collections and editable data grids.
 
 Use xref:apps.adoc#native-features[the feature configuration] to select
-implementations. Registration only supplies code. File choices and the
-manifest HTTP allowlist still control access to external resources.
+implementations and state their grants. File choices and the grants in
+`native` control access to external resources.
 
 [#capability-boundary]
 == Authority at the application boundary
@@ -190,13 +693,32 @@ mechanism can re-establish the grant.
 
 Start with the workflow and show why platform-provided authority or a
 user grant cannot cover it. Then allow an optional, narrowly scoped
-declaration for access that must occur without a fresh user choice.
-The declaration sets an auditable ceiling for the application. Any
-code able to construct a public app-wide request can use that grant.
-Omitting the declaration grants no unattended external authority.
-Malformed or unsupported declarations fail closed. Launch flags,
-environment variables, and mutable files beside the executable do not
-extend policy in a distributed app.
+grant for access that must occur without a fresh user choice. State it
+in Roc, as an argument to the feature that uses it in the app's
+`native` configuration, such as the origins in
+`Win.Features.http({ origins })`. The grant sets an auditable ceiling
+for the application, reviewed with the code that relies on it. Any code
+able to construct a public app-wide request can use that grant.
+Omitting it grants no unattended external authority.
+
+The host validates the grant in the startup pass and seals it before the
+app runs. A malformed or unsupported grant stops startup. Nothing
+extends it afterwards: launch flags, environment variables (including
+declared `ProgramProps.env_vars`, <<security-boot-env>>), the package
+manifest and mutable files beside the executable carry no policy in a
+distributed app.
+
+[#call-context]
+=== Know where each effect may be called
+
+App code runs in one of four places: the startup pass, a page turn, a
+worker preparation and a worker task. Each effect permits a fixed set of
+them. A registration belongs to the startup pass alone, the job file
+effects to a preparation or a task, and a job's clocks and random bytes,
+`System.sleep!`, `Win.Tcp` and `Win.Cmd` to a task alone, since a
+preparation's state must depend on its input.
+Called anywhere else, an effect does nothing and answers the same typed
+error, `WrongContext`, with the same code across the platform.
 
 [#host-enforcement]
 === Enforce the boundary in the host
@@ -244,6 +766,303 @@ messages and native diagnostics for people. Application code should be
 able to handle a denial, ask for a fresh selection, or report a limit by
 matching on the result, without parsing a string. Limit result payloads
 and diagnostics to details the caller is authorized to see.
+
+[#feature-security]
+== Security of each feature
+
+This chapter holds the lasting security discussion of the features that
+wait (xref:contributing.adoc#review-host-authority[Review each
+feature's security model]). For each it says what the author declares,
+what code can then use it, what happens when untrusted data chooses the
+target, and what bounds exhaustion. The numbers come from the host's
+constants, named in each section.
+
+[#security-tcp]
+=== TCP and TLS
+
+*What the author declares.* `Win.Features.tcp({ endpoints })` lists at
+most 64 endpoints, in three forms:
+
+* `Exact(host, port)` exposes one server.
+* `AnyHostOn(port)` exposes every host the machine can reach on one
+  port, loopback and the local network included.
+* `AnyEndpoint` exposes every host on every port the machine can reach.
+
+The startup pass checks the list and seals it. Nothing extends it later.
+
+*What code can use it.* Any code that runs in a worker task, the app's
+dependencies included, can connect to anything the list admits. The
+grant is the app's, not a package's. A `Connection` carries the
+authority to talk to its endpoint, which was checked at connect, so code
+that is handed one can use it.
+
+*Untrusted targets.* A target may come from data the app does not
+control, such as an LDAP referral, a host name in a server's reply or a
+user's input. With `Exact` grants, a target outside the list answers
+`NotPermitted` before any lookup, socket or slot. With `AnyHostOn` or
+`AnyEndpoint`, the data chooses the host. It can point the app at an
+internal service or at `localhost`. A library that follows a referral
+may also send its bind credentials to the new host. TLS then proves that
+the host owns its name, not that the app should trust it with a
+password. An app that follows referrals under a wildcard grant should
+check the referred host against a list of its own first.
+
+*The check is on the name as written.* The host normalises case, a
+trailing dot and IPv6 brackets, then matches the name the task wrote,
+before any lookup (`host_policy::tcp`, model
+`models/tcp_policy.qnt`). Granting `ldap.example.com` does not grant the
+addresses it resolves to, and granting an address does not grant a name.
+`localhost` means only itself and connects to `::1` then `127.0.0.1`
+with no lookup. The check does not look at where DNS sends a granted
+name: whoever controls the name's DNS controls where a plain connection
+goes. TLS is what binds the connection to the name.
+
+*What TLS verifies.* `connect_tls!` and `start_tls!` use SChannel with
+TLS 1.2 or 1.3 only, and refuse a TLS 1.2 renegotiation. The host builds
+the peer's chain with the current user's chain engine, so it trusts what
+the user's Windows certificate store trusts, machine and organisation
+roots included. It checks the chain with the SSL policy: signatures,
+validity dates, the server-auth usage and the name the task connected
+to, which is also the name sent as SNI. An IP address is matched against
+the certificate's IP names. The client sends nothing after the peer's
+certificate until the chain is accepted. `extra_roots` adds at most 64
+self-signed roots, held in memory and never put in a Windows store. They
+are tried only when the system chain fails for want of a root, and the
+same checks apply. There is no switch that turns checking off. The code
+is `host/src/net/tls/validate.rs`, with framing and phases in
+`host-net`.
+
+*SChannel status mapping.* `host_net::tls::classify` maps SChannel and
+CryptoAPI `HRESULT` statuses to `Tcp.TlsError`:
+
+[cols="1,2,2",options="header"]
+|===
+| Status | Win32 constant | `TlsError`
+| `0x800B0109` | `CERT_E_UNTRUSTEDROOT` | `UnknownIssuer`
+| `0x800B010A` | `CERT_E_CHAINING` | `UnknownIssuer`
+| `0x80090325` | `SEC_E_UNTRUSTED_ROOT` | `UnknownIssuer`
+| `0x800B0101` | `CERT_E_EXPIRED` | `Expired`
+| `0x80090328` | `SEC_E_CERT_EXPIRED` | `Expired`
+| `0x800B010F` | `CERT_E_CN_NO_MATCH` | `NameMismatch`
+| `0x80090322` | `SEC_E_WRONG_PRINCIPAL` | `NameMismatch`
+| anything else | — | `HandshakeFailed(status)`
+|===
+
+Common `HandshakeFailed` statuses include `0x80090331`
+(`SEC_E_ALGORITHM_MISMATCH`, a TLS 1.0 or 1.1 server below the protocol
+floor), `0x80090326` (`SEC_E_ILLEGAL_MESSAGE`, raised by `host-net`'s
+record framing at the first five bytes when the peer replies in plaintext
+instead of TLS), and `0x80092010` (`CRYPT_E_REVOKED`, a certificate
+cached as revoked).
+
+*What TLS does not verify.* Revocation is read from the local cache only
+and soft-fails: a certificate the cache says is revoked is refused
+(`HandshakeFailed(0x80092010)`), and one whose status is not cached
+passes. There is no certificate pinning and no client certificate. A
+root that the user or their organisation installed, such as an
+inspecting proxy's, is trusted like any other. A plain `connect!`
+verifies nothing. After `start_tls!` the session is verified, but an
+attacker can strip the protocol's own offer of StartTLS before it, so an
+app that requires TLS must refuse to go on without it.
+
+*Hosts that validation may contact.* Validation never fetches a CRL or
+asks an OCSP responder. Windows' chain engine may still make two
+fetches, each bounded by 5 seconds (`URL_RETRIEVAL_TIMEOUT_MS`): a
+missing intermediate certificate from the `caIssuers` URL in the peer's
+certificate, a host the peer's CA chose; and a root not yet on the
+machine from Windows' automatic root update,
+`ctldl.windowsupdate.com`. Neither is in the app's grant. A chain built
+only from `extra_roots` fetches nothing.
+
+*Exhaustion.*
+
+* Connections: 16,384 process-wide and 256 per job attempt or request,
+  counting live ones and ones closing (`GLOBAL_CAP`, `PER_OWNER_CAP` in
+  `host/src/effects/tcp/conn.rs`). Past either, a connect answers
+  `TooManyConnections` at once, before any lookup or socket.
+* Time: `connect_timeout` (default 5 s) covers the lookup, every address
+  and the handshake. `io_timeout` (default 30 s, or `Unlimited`) covers
+  each read and write. A timed-out read leaves the connection usable.
+* Memory: one read answers at most 1 MiB (`READ_LIMIT` in `host-net`).
+  An idle connection holds no receive buffer. Writes go out in 64 KiB
+  chunks copied to the host heap. A TLS record is at most 18 KiB.
+* Threads: a waiting connection holds no worker thread. Certificate
+  validation runs on threads of its own, one per connection in its
+  handshake, reused when idle. A connect that times out stops waiting
+  for the verdict, but that thread stays busy until Windows returns.
+
+See xref:apps.adoc#tcp-endpoints[Grant TCP endpoints] and
+xref:apps.adoc#tcp[Open TCP connections].
+
+[#security-cmd]
+=== Other programs
+
+*What the author declares.* `Win.Features.cmd` and nothing else. It
+carries no list and sets no limit.
+
+*Cmd cannot be confined.* With the registration, the app can run any
+program, with any arguments, with the full rights of the user running
+the app. No platform check stands between a granted app and a program.
+The author owns what the app runs.
+
+*What code can use it.* Any code that runs in a worker task, every
+dependency included, can run anything. Review dependencies as you would
+code that starts programs itself. Without the registration every call
+answers `NotPermitted`, nothing starts, and the executable does not
+contain the code that starts processes (`check_linked_features!` in
+`scripts/build.roc`).
+
+*Untrusted targets.* A program name chosen by untrusted data lets that
+data run anything. Arguments are safer, not safe. Each one reaches the
+program exactly as written, quoted for the Microsoft C runtime by
+`host-cmd` (using the Rust standard library's audited `append_arg` rules,
+passing the resolved path as `lpApplicationName`, and refusing any NUL),
+and no shell reads it. The program still reads it by its own rules: an
+argument that starts with `-` may be taken as an option. Put `--` before
+untrusted arguments when the program supports it.
+
+*Batch files are refused (BatBadBut).* `CreateProcessW` implicitly runs
+`.bat` and `.cmd` files through `cmd.exe`, which expands `%VAR%` before
+parsing quotes and treats `&`, `|`, `<`, `>`, `^`, `(`, `)` (and `!VAR!`
+with delayed expansion) as shell syntax. An argument quoted for the C
+runtime can therefore break out and execute commands (the 2024 "BatBadBut"
+class: umbrella CVE-2024-3566, Rust CVE-2024-24576, and the trailing
+dot/space bypass CVE-2024-43402). Even `cmd.exe`-specific escaping cannot
+keep the platform's promise that arguments reach the child unchanged (and
+cannot pass `\r` or `\n`), so `host-cmd` refuses to launch a batch file
+directly (`BatchFile`). Detection inspects the final path component after
+resolution, refuses `:` (alternate data streams such as `a.txt:x.bat`),
+strips trailing `.` and space characters in any mix (CVE-2024-43402), and
+refuses names ending in `.bat` or `.cmd` (ASCII case-insensitive). An
+author who explicitly wants a batch file can invoke
+`Cmd.new("cmd.exe").args(["/d", "/c", path, ...])` and own that choice.
+Never pass untrusted text to `cmd.exe` or to PowerShell's `-Command`.
+
+*The name as written.* A name with a path separator is used as a path.
+A bare name is looked up only in the folders of the `PATH` the app
+started with, as written and then with `.exe` added. `PATHEXT` is never
+read (so a `.bat` or `.cmd` earlier on `PATH` cannot shadow an `.exe`),
+and unlike `CreateProcessW` the app's folder and the current folder are
+not searched. A folder on `PATH` that others can write to can still hold
+a program of the same name, so give a full path, or package the program
+and use `Cmd.asset`, when it matters which file runs. The resolved path
+is the one checked and launched.
+
+*What the child gets.* The user's identity and environment, with the
+`env` changes on top. It inherits no handle but those of its standard
+streams: the launch passes an explicit handle list. Its pipes are named pipes that
+refuse remote clients. Each child runs in a job object nested in the
+app's. Dropping its `Process`, ending its job, or closing the app ends
+it and everything it started (`host/src/effects/cmd/process.rs`).
+
+*Exhaustion.*
+
+* Processes: 1,024 app-wide and 64 per job attempt or request
+  (`APP_CAP`, `JOB_CAP`). Past either, a run answers
+  `TooManyProcesses`.
+* Output: `output!` collects at most 16 MiB per stream (`OUTPUT_LIMIT`
+  in `host/src/effects/cmd.rs`), then ends the program and answers
+  `TooLarge`. A spawned process has a 1 MiB buffer per stream
+  (`host_cmd::pipes`); when it is full the program waits for the task to
+  read.
+* Threads: a job waiting on a program holds no worker thread. A job
+  stopped while its program stalls still stops, and the program ends.
+
+See xref:apps.adoc#run-programs[Run other programs].
+
+[#security-workers]
+=== Workers and streaming tasks
+
+*What the author declares.* `Win.Features.workers`, with each task's
+registration in `with_workers`. Workers carry no external authority of
+their own.
+
+*What code can use it.* A job can use the handles in its input and the
+app's other grants, such as `Tcp` and `Cmd`, which apply to every task.
+A connection or process moves with each send, so one holder uses it at
+a time. A file sent to a job copies access, and a read-only file stays
+read-only in the job. A connection or process cannot be sent to a
+preparation.
+
+*Untrusted input.* A job's input is decoded by the codec the compiler
+derives for the task's input type, so it cannot take a shape the type
+does not allow. A payload nests at most 128 levels and carries at most
+64 handles (`MAX_MESSAGE_HANDLES` in `host/src/effects/workers.rs`). A
+request that carries a handle already moved or closed is refused.
+
+*Exhaustion.*
+
+* Requests: the engine refuses past `max_inflight` requests in flight
+  (32 by default, `ProgramProps`). Each open stream holds one of them
+  until it ends.
+* Jobs: about one and a half per worker thread run at once. Up to 10,000
+  more may queue, with at most 256 MiB of input between them, and up to
+  10,000 may wait (`host-scheduler`). Past those bounds a request answers
+  `Refused`, but never while the queue is empty.
+* Memory: the scheduler admits jobs within the worker memory budget, and
+  waiting jobs hold at most half of it. `memory_limit` bounds one job.
+* Time: `timeout` bounds a job, up to ten minutes, or is `Unlimited`.
+  A cancelled `Finish` job with no timeout is stopped ten minutes after
+  it was asked for.
+* Streams: the host keeps at most eight unread updates or 4 MiB per
+  stream (`host_scheduler::stream`), then the job waits. An update over
+  4 MiB is a contract error in the job.
+* Files: 4,096 open app-wide and 256 per job.
+
+See xref:apps.adoc#streaming-tasks[Stream updates from a worker task]
+and the contract in `platform/Worker.roc`.
+
+[#security-job-inputs]
+=== A job's clocks, random bytes and sleep
+
+*What the author declares.* Nothing. `System.now_ms!`,
+`System.monotonic_ms!`, `System.random_bytes!` and `System.sleep!` read
+the process's own clock and entropy, or wait on a timer, and grant no
+external authority. The caller-context check is their only gate: a
+preparation and the page get `WrongContext`.
+
+*What they change.* A job that reads a clock or random bytes is no
+longer a function of its input alone. Run again, it may answer
+differently. A job that sleeps is marked and never run again
+(<<effects-that-wait>>). In a spec, each job draws from its own
+deterministic stream and reads the spec's virtual time.
+
+*Exhaustion.* One `random_bytes!` call draws at most 65,536 bytes
+(`TooLarge` past it). One sleep lasts at most about 49.7 days
+(`MAX_SLEEP_MS` in `host/src/effects/waits.rs`); the job's `timeout`
+still applies. A sleeping job holds no worker thread and counts toward
+the 10,000 waiting jobs.
+
+See xref:apps.adoc#system-services[Read time and regional settings].
+
+[#security-boot-env]
+=== Declared environment variables
+
+*What the author declares.* An explicit allowlist `ProgramProps.env_vars` in
+`src/main.roc` (`List(Str) ?? []`). Omitting it exposes no environment
+variables to the application.
+
+*Host enforcement and capability boundary.* At startup the host queries only
+the exact names declared in `env_vars` (never enumerating the process
+environment block), using Windows case-insensitive lookup while always
+encoding the declared key spelling on the wire. Invalid UTF-16 values and
+values exceeding the byte cap are omitted rather than repaired or truncated.
+Declared environment variables are read-only application data delivered in
+`Boot.Facts` and `Engine.environment({})` snapshots; they never grant or
+modify `Win.Features` capabilities (`http`, `tcp`, `cmd` or `files`), and
+their values are never written to Observatory `metadata` or `spec_steps`.
+
+*Spec isolation.* Every behaviour spec starts with an empty environment
+completely isolated from the launching shell. `(env "KEY" "VALUE")` in
+`(setup ...)` matches declared names case-insensitively and ignores
+undeclared keys, so a spec cannot widen the app's allowlist.
+
+*Bounds.* At most 64 declared variables (`MAX_ENV_VARS`); each name is 1 to
+256 UTF-8 bytes (`MAX_ENV_KEY_BYTES`) with no `=`, NUL, `ROC_WINDOWS_SPEC`
+prefix (case-insensitive), or ASCII case-insensitive duplicate; each value
+is at most 32,768 UTF-8 bytes (`MAX_ENV_VALUE_BYTES`).
+
+See xref:apps.adoc#boot-env[Read declared environment variables].
 
 [#redistributable-inputs]
 == What the bundle contains

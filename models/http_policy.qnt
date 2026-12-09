@@ -1,11 +1,11 @@
 // -*- mode: Bluespec; -*-
 
 /**
- * Formal state-machine specification of the Windows host HTTP capability
+ * Formal state-machine specification of the Windows host HTTP grant
  * policy, redirect allowlist enforcement, header/body/redirect ceilings,
  * WinHTTP handle lifetime under `Stop::cancel`, and streaming progress /
  * terminal delivery ordering in:
- * - `host/src/effects/http_policy.rs` (`Policy`, `Origin`, `Target`)
+ * - `host/crates/host-policy/src/http.rs` (`Policy`, `Origin`, `Target`)
  * - `host/src/effects/http.rs` (`Request`, `Handle`, `Guarded`, `redirect_target`, `response_headers`)
  * - `host/src/effects.rs` (`Effects::start`, `Effects::cancel`, `Effects::poll`, `Stop`)
  *
@@ -53,18 +53,18 @@ module http_policy {
   /// Response header sizes below, at, and above `MAX_RESP_HEADER_BYTES`.
   pure val RESP_HEADER_SIZES: Set[int] = Set(2, 4, 5)
 
-  /// URL scheme (`Origin.secure` in `host/src/effects/http_policy.rs`).
+  /// URL scheme (`Origin.secure` in `host/crates/host-policy/src/http.rs`).
   type Scheme =
     | Https
     | Http
 
-  /// Normalized ASCII DNS host (`Origin.host` in `host/src/effects/http_policy.rs`).
+  /// Normalized ASCII DNS host (`Origin.host` in `host/crates/host-policy/src/http.rs`).
   type Host =
     | HostApi
     | HostOther
     | HostEvil
 
-  /// Exact HTTP origin tuple (`struct Origin`, `host/src/effects/http_policy.rs`).
+  /// Exact HTTP origin tuple (`struct Origin`, `host/crates/host-policy/src/http.rs`).
   type Origin = {
     scheme: Scheme,
     host: Host,
@@ -95,14 +95,17 @@ module http_policy {
     ORIGIN_EVIL_HTTPS
   )
 
-  /// Embedded capability allowlist (`Policy(Arc<BTreeSet<Origin>>)`,
-  /// `host/src/effects/http_policy.rs`).
+  /// The granted origins (`Policy(Arc<BTreeSet<Origin>>)`,
+  /// `host/crates/host-policy/src/http.rs`), from the app's
+  /// `Win.Features.http({ origins })`. The startup pass validates them and
+  /// seals them before `Effects::new` (`host/src/grants.rs`), and nothing
+  /// changes them afterwards, so the model holds them as a constant.
   pure val ALLOWED_ORIGINS: Set[Origin] = Set(
     ORIGIN_API_HTTPS,
     ORIGIN_OTHER_HTTPS
   )
 
-  /// Initial URL passed to `Target::parse` (`host/src/effects/http_policy.rs`).
+  /// Initial URL passed to `Target::parse` (`host/crates/host-policy/src/http.rs`).
   type InputUrl =
     | UrlValid(Origin)
     | UrlMalformed
@@ -236,7 +239,7 @@ module http_policy {
   )
 
   // =========================================================================
-  // 2. State Variables (grounded in `http_policy.rs`, `http.rs`, `effects.rs`)
+  // 2. State Variables (grounded in `host-policy`'s `http.rs`, the host's `http.rs` and `effects.rs`)
   // =========================================================================
 
   /// Per-ask HTTP request execution state (`Request::fetch` / `Request::hop`).
@@ -316,7 +319,7 @@ module http_policy {
   pure def removeKey(m: a -> b, k: a): a -> b =
     m.keys().exclude(Set(k)).mapBy(x => m.get(x))
 
-  /// Exact origin allowlist predicate (`Policy::admits`, `host/src/effects/http_policy.rs`).
+  /// Exact origin allowlist predicate (`Policy::admits`, `host/crates/host-policy/src/http.rs`).
   pure def policyAdmits(o: Origin): bool =
     o.in(ALLOWED_ORIGINS)
 
@@ -455,7 +458,7 @@ module http_policy {
   // 4. Actions
   // =========================================================================
 
-  /// Initial clean host state (`Effects::new` with embedded `Policy`).
+  /// Initial clean host state (`Effects::new` with the sealed `Policy`).
   action init: bool = all {
     reqState' = REQ_IDS.mapBy(_ => defaultReq),
     usedReqs' = Set(),

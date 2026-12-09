@@ -1,0 +1,12 @@
+[package]
+name = "host-policy"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Grants and caller context for the Windows host: a pure core with no Win32"
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

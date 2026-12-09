@@ -10,11 +10,11 @@ import pf.Win
 main : Engine.Program(_)
 main = Engine.program_store(
 	{ storage_keys: [Bench.scenario_key, Bench.size_key], max_inflight: 1_000_000 },
-	|boot| store.with_initial(cells.items, Bench.items(Bench.from_boot(boot).size)),
+	|boot| store.with_initial(cells.items, Bench.items(Bench.row_count(Bench.from_boot(boot)))),
 	|boot| view(Bench.from_boot(boot)),
 )
 
-native = Win.Features.use([Win.Features.image_codecs!, Win.Features.direct3d!, Win.Features.grid!])
+native = Win.Features.use([Win.Features.image_codecs, Win.Features.direct3d, Win.Features.grid])
 
 store = Engine.store(
 	BenchRoom,
@@ -25,6 +25,7 @@ store = Engine.store(
 		dark: Engine.cell(Bool.False),
 		phase: Engine.cell(0.U64),
 		ticks: Engine.cell(0.U64),
+		viewport: Engine.cell(Win.Ui.viewport_rest),
 	}.Engine.Cells,
 )
 
@@ -256,6 +257,77 @@ scenario = |config| match config.scenario {
 		],
 	)
 	Windows => Win.Ui.text("Each row is its own window.")
+	CanvasFirstFrame => Engine.when(cells.shown.signal(), || line_canvas(config.size, ReadOnly), || Win.Ui.text("Canvas hidden"))
+	CanvasPan => line_canvas(
+		config.size,
+		Interactive({ pan: Pan(Unbounded), inertia: Bool.False, viewport: cells.viewport.signal(), on_viewport: Handle(Engine.handle(commit_viewport)) }),
+	)
+	CanvasRecolour => Win.Ui.vstack(
+		design.rows,
+		[
+			command("Recolour", [cells.phase.update(|phase| phase + 1)]),
+			tile_canvas(config.size, ReadOnly, cells.phase.signal().map(|phase| Bench.tile_colors(config.size, phase))),
+		],
+	)
+	CanvasHoverSweep => tile_canvas(config.size, Interactive({ on_mark: Handle(Engine.handle(|_| [])) }), Engine.const(Bench.tile_colors(config.size, 0)))
+}
+
+## Fixed-size canvases so a sweep at any size draws the same pixels.
+line_canvas = |size, interaction| {
+	{ x, y, runs } = Bench.polylines(size)
+	(width, height) = Bench.polyline_extent(size)
+	Win.Ui.canvas(
+		{
+			description: Described({ label: Engine.const("Bench lines") }),
+			width: Fixed(480),
+			height: Fixed(320),
+			world: Engine.const(Win.Ui.world_rect(0, 0, width, height)),
+			fit: Fill,
+			interaction,
+			test_id: "bench-canvas",
+		},
+		[
+			{
+				key: "lines",
+				kind: Lines({ x: Engine.const(x), y: Engine.const(y), runs: Engine.const(runs) }),
+				stroke: Same(Engine.const(Color(Win.Ui.rgb(0, 103, 192)))),
+			},
+		],
+	)
+}
+
+tile_canvas = |size, interaction, colors| {
+	side = Bench.columns(size).to_f32()
+	geometry = match Win.Ui.geometry(Bench.tiles(size)) {
+		Ok(tiles) => InlineGeometry(tiles)
+		Err(_) => NoGeometry
+	}
+	Win.Ui.canvas(
+		{
+			description: Described({ label: Engine.const("Bench tiles") }),
+			width: Fixed(480),
+			height: Fixed(320),
+			world: Engine.const(Win.Ui.world_rect(0, 0, side, side)),
+			interaction,
+			test_id: "bench-canvas",
+		},
+		[
+			{
+				key: "tiles",
+				kind: Shapes(Engine.const(geometry)),
+				fill: PerMark(colors),
+				hover: Engine.const({ fill: Color(Win.Ui.rgb(0, 0, 0)) }),
+				pick: PickFill,
+			},
+		],
+	)
+}
+
+## Keep the viewport a pan ends on, so the next pan starts there.
+commit_viewport : Try(Win.Ui.ViewportChange, Win.Ui.ViewportDecodeError) -> List(_)
+commit_viewport = |reported| match reported {
+	Ok(change) if change.phase == End => [cells.viewport.update(|_| change.viewport)]
+	_ => []
 }
 
 ## The tree scenarios' tree view, over the List form's nodes or the table's.

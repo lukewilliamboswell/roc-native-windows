@@ -2,7 +2,7 @@ use super::{
     Result,
     files::{self, Entry},
 };
-use crate::wire::Reader;
+use crate::wire::{Reader, service_answer};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -55,16 +55,47 @@ pub(super) struct OpenRequest {
     pub(super) rel_path: String,
 }
 
+/// The error answer of `Folder.files`.
+pub(super) const FILES_ERROR: u16 = 41;
+/// The error answer of `Folder.children`.
+pub(super) const CHILDREN_ERROR: u16 = 52;
+
+/// Why a folder listing produced no page: the code in a `FILES_ERROR` or
+/// `CHILDREN_ERROR` answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListError {
+    /// Windows could not read the folder, or the files feature is absent.
+    Unavailable = 1,
+    /// The listing outlived `TIMEOUT_MS`.
+    TimedOut = 2,
+    /// The host could not run the listing: its work queue was full or the
+    /// listing ended without an answer.
+    Refused = 3,
+}
+
+pub(super) fn list_error(tag: u16, error: ListError) -> Vec<u8> {
+    service_answer(true, tag, 0, &[error as u8])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OpenError {
     NotFound = 1,
     InvalidName = 2,
     Unavailable = 3,
+    /// The open outlived `TIMEOUT_MS`.
+    TimedOut = 4,
+    /// The host could not run the open: its work queue was full or the
+    /// open ended without an answer.
+    Refused = 5,
 }
 
 impl OpenError {
     pub(super) fn code(self) -> u8 {
         self as u8
+    }
+
+    pub(super) fn answer(self, tag: u16) -> Vec<u8> {
+        service_answer(true, tag, 0, &[self.code()])
     }
 }
 

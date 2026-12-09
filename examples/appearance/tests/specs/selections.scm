@@ -17,26 +17,29 @@
     (toggle (toggle-switch "Custom accent"))
     (expect-disabled (slider "Accent hue") false)
     (set-slider (slider "Accent hue") 120)
-    ; A hue tick recolours only the accent controls: nothing moves, the
-    ; frame is not redrawn and only the changed caption colour reaches
-    ; DWM. A new palette restyles every control, but only the slider is
-    ; synced, nothing is laid out and the window plan is reused (before:
-    ; sync-visit=90 layout-visit=65 arrange=1 plan-visit=105 dwm-set=2).
+    ; A hue tick recolours all tokenized controls in place via `SceneTokens`
+    ; on the single DirectComposition surface with zero `roc-system-facts`
+    ; turns (`roc-turn = 1` for the slider change itself), zero legacy child
+    ; sync/style/layout/invalidate work, and one DWM caption colour update
+    ; (before single-surface cutover: sync-visit<=14 style-visit<=127
+    ; invalidate<=24; before incremental sync: sync-visit=90 layout-visit=65
+    ; arrange=1 plan-visit=105 dwm-set=2).
     (expect-work
       (measure-text = 0)
-      (sync-visit <= 1)
-      (style-visit <= 115)
+      (sync-visit = 0)
+      (style-visit = 0)
       (layout-visit = 0)
       (arrange = 0)
       (plan-visit = 0)
-      (invalidate >= 1)
-      (invalidate <= 24)
-      (invalidate-erase <= 3)
+      (invalidate = 0)
+      (invalidate-erase = 0)
       (redraw = 0)
       (frame-changed = 0)
       (set-window-pos = 0)
       (set-scroll-info = 0)
       (set-text = 0)
+      (roc-turn = 1)
+      (scene-upload >= 1)
       (dwm-set <= 1))
     (expect-slider (slider "Accent hue") 120)
     (expect-selection (radio-group "Mode") "dark")

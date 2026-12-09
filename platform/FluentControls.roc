@@ -1,0 +1,9597 @@
+import engine.EngineHost
+import Engine exposing [Attr, Elem, Handler, HandlerOf, Signal]
+import FluentTokens
+import Geometry
+import IconInternal
+import Primitive
+import SystemFacts
+
+## Pure-Roc Fluent 2 controls composed from `Primitive` and `FluentTokens`,
+## aligned 1:1 with `docs/design/fluent/*.md` and decoupled from `Ui` to avoid
+## circular imports.
+FluentControls := [].{
+
+	## Visual emphasis for push buttons.
+	ButtonEmphasis : IconInternal.ButtonEmphasis
+
+	## Semantic tone for badges and progress indicators.
+	SemanticTone : [Primary, Secondary, Accent, Positive, Warning, Critical]
+
+	## Severity level of an inline notification banner.
+	InfoBarSeverity : [Informational, Positive, Warning, Critical]
+
+	## Presentation progress for work with optional measurable counts.
+	Progress : [Idle, Indeterminate, Determinate({ completed : U64, total : U64 })]
+
+	## Inclusive integer bounds for a dual-handle range slider.
+	RangeValue : { low : I32, high : I32 }
+
+	## Validation feedback for a text field.
+	Feedback : [Clear, Invalid(Str)]
+
+	## Active handle of a dual-thumb range slider.
+	SliderThumb : [LowThumb, HighThumb]
+
+	## Normalized slider domain guaranteed to satisfy `min <= max` and `step >= 1`.
+	SliderDomain : { min : I32, max : I32, step : I32 }
+
+	## Tri-state check value for `FluentControls.aggregate_checkbox`.
+	CheckState : [Unchecked, Checked, Mixed]
+
+	## Orientation of a hairline divider.
+	DividerOrientation : [Horizontal, Vertical]
+
+	## Row-counted, fixed-DIP, or available-height-filling sizing for multiline editors.
+	ControlHeight : [AutoRows, Fixed(U32), Fill]
+
+	## Natural, fixed-DIP, or available-space-filling horizontal sizing for controls.
+	SizeSpec : [Natural, Fixed(U32), Fill]
+
+	## Editability mode for `FluentControls.text_area`.
+	TextAreaMode(ctx) : [ReadOnly, Editable(HandlerOf(ctx, Str))]
+
+	## Accessibility description for `FluentControls.icon`.
+	IconDescription(ctx) : [Decorative, Described({ label : Signal(ctx, Str), details : Signal(ctx, Str) })]
+
+	## One radio option for `FluentControls.radio_group`.
+	RadioItem(ctx) : {
+		key : Str,
+		label : Signal(ctx, Str),
+		enabled : Signal(ctx, Bool),
+	}
+
+	## Visibility of a control's header label (`Visible` or `AccessibleOnly`).
+	LabelVisibility : [Visible, AccessibleOnly]
+
+	## Visual style for a Fluent tab strip (`tabs.md`).
+	TabStyle : [Underline, Segmented]
+
+	## Optional pill badge shown beside a tab's label.
+	TabBadge : [NoBadge, Badge(Str)]
+
+	## One tab item for `FluentControls.tab_strip`.
+	TabItem(ctx) : {
+		key : Str,
+		label : Signal(ctx, Str),
+		badge : Signal(ctx, TabBadge),
+		icon : Signal(ctx, IconInternal.CommandIcon),
+	}
+
+	## One command button inside `FluentControls.toolbar`.
+	ToolbarButtonItem(ctx) : {
+		key : Str,
+		title : Signal(ctx, Str),
+		on_press : HandlerOf(ctx, Engine.Click),
+		enabled : Signal(ctx, Bool),
+		icon : Signal(ctx, IconInternal.CommandIcon),
+		tooltip : Signal(ctx, Str),
+	}
+
+	## One item inside `FluentControls.toolbar`.
+	ToolbarItem(ctx) : [ToolbarCommand(ToolbarButtonItem(ctx)), ToolbarSeparator]
+
+	## Selected option key for `list_box` and `combo_box`.
+	Selection : [NoSelection, Selected(Str)]
+
+	## Resolved visual state for interactive controls.
+	ControlVisualState : [Rest, Hover, Pressed, Disabled]
+
+	## Optional action button inside an InfoBar.
+	InfoBarAction(ctx) : [NoAction, Action({ label : Signal(ctx, Str), on_press : HandlerOf(ctx, Engine.Click) })]
+
+	## Props for `FluentControls.button`.
+	ButtonProps(ctx) := {
+		on_press : HandlerOf(ctx, Engine.Click),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enter_action : [Standard, WindowDefault] ?? Standard,
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.copy_button`.
+	CopyButtonProps(ctx) := {
+		text : Signal(ctx, Str),
+		on_result : Handler(ctx),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.hosted_host_button` (host-handled action buttons
+	## such as native file and folder pickers).
+	HostButtonProps(ctx) := {
+		spec_kind : Str,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.link`.
+	LinkProps(ctx) := {
+		on_press : HandlerOf(ctx, Engine.Click),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.badge`.
+	BadgeProps(ctx) := {
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.info_bar`.
+	InfoBarProps(ctx) := {
+		severity : Signal(ctx, InfoBarSeverity) ?? Engine.const(Informational),
+		title : Signal(ctx, Str),
+		message : Signal(ctx, Str) ?? Engine.const(""),
+		dismiss : [NonDismissible, Dismissible(HandlerOf(ctx, {}))] ?? NonDismissible,
+		action : InfoBarAction(ctx) ?? NoAction,
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.expander_header` and `FluentControls.expander`.
+	ExpanderProps(ctx) := {
+		title : Signal(ctx, Str),
+		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		expanded : Signal(ctx, Bool),
+		on_toggle : HandlerOf(ctx, Bool),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.progress`.
+	ProgressBarProps(ctx) := {
+		label : Signal(ctx, Str),
+		height : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.progress_ring`.
+	ProgressRingProps(ctx) := {
+		label : Signal(ctx, Str),
+		size : U32 ?? 32,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.range_slider`.
+	RangeSliderProps(ctx) := {
+		reference : Str ?? "",
+		label : Signal(ctx, Str) ?? Engine.const(""),
+		range : { min : I32, max : I32 } ?? { min: 0, max: 100 },
+		step : I32 ?? 1,
+		bins : Signal(ctx, List(U32)) ?? Engine.const([]),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_change : HandlerOf(ctx, RangeValue),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.text_field`.
+	TextFieldProps(ctx) := {
+		on_input : Handler(ctx),
+		placeholder : Str ?? "",
+		label : Signal(ctx, Str),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		read_only : Bool ?? Bool.False,
+		input_mode : [PlainText, Password] ?? PlainText,
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		width : SizeSpec ?? Fill,
+		reference : Str ?? "",
+		on_blur : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
+		on_focus : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
+		on_focus_change : [Ignore, Handle(HandlerOf(ctx, Bool))] ?? Ignore,
+		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.text_area`.
+	TextAreaProps(ctx) := {
+		label : Signal(ctx, Str),
+		rows : U32 ?? 5,
+		height : ControlHeight ?? AutoRows,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		mode : TextAreaMode(ctx) ?? ReadOnly,
+		reference : Str ?? "",
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.icon`.
+	IconProps(ctx) := {
+		glyph : Signal(ctx, IconInternal.Glyph),
+		size : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
+		description : IconDescription(ctx) ?? Decorative,
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.checkbox`.
+	CheckBoxProps(ctx) := {
+		checked : Signal(ctx, Bool),
+		on_change : HandlerOf(ctx, Bool),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.aggregate_checkbox`.
+	AggregateCheckBoxProps(ctx) := {
+		state : Signal(ctx, CheckState),
+		on_change : HandlerOf(ctx, Bool),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.toggle_switch`.
+	ToggleSwitchProps(ctx) := {
+		checked : Signal(ctx, Bool),
+		on_change : HandlerOf(ctx, Bool),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.radio_group`.
+	RadioGroupProps(ctx) := {
+		label : Signal(ctx, Str),
+		selected : Signal(ctx, Str),
+		on_select : HandlerOf(ctx, Str),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.slider`.
+	SliderProps(ctx) := {
+		label : Signal(ctx, Str),
+		on_change : HandlerOf(ctx, I32),
+		range : { min : I32, max : I32 } ?? { min: 0, max: 100 },
+		step : I32 ?? 1,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		reference : Str ?? "",
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.search_box`.
+	SearchBoxProps(ctx) := {
+		label : Signal(ctx, Str),
+		placeholder : Str ?? "Search...",
+		on_input : HandlerOf(ctx, Str),
+		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
+	}
+
+	## Props for `FluentControls.divider`.
+	DividerProps(ctx) := {
+		orientation : DividerOrientation ?? Horizontal,
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.tab_strip`.
+	TabStripProps(ctx) := {
+		label : Signal(ctx, Str),
+		selected : Signal(ctx, Str),
+		on_select : HandlerOf(ctx, Str),
+		style : TabStyle ?? Underline,
+		label_visibility : LabelVisibility ?? Visible,
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.toolbar`.
+	ToolbarProps(ctx) := {
+		label : Signal(ctx, Str),
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.list_box` and `FluentControls.hosted_list_box`.
+	ListBoxProps(ctx) := {
+		label : Signal(ctx, Str),
+		selected : Signal(ctx, Selection),
+		on_select : HandlerOf(ctx, Selection),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		visible_rows : U32 ?? 6,
+		height : ControlHeight ?? AutoRows,
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Props for `FluentControls.combo_box` and `FluentControls.hosted_combo_box`.
+	ComboBoxProps(ctx) := {
+		label : Signal(ctx, Str),
+		selected : Signal(ctx, Selection),
+		on_select : HandlerOf(ctx, Selection),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		width : SizeSpec ?? Fill,
+		placeholder : Str ?? "",
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		label_visibility : LabelVisibility ?? Visible,
+		extra_attrs : List(Attr(ctx)) ?? [],
+	}
+
+	## Subscribe a `prim-*` root to live `roc-system-facts` updates from the host.
+	## Unchanged payloads short-circuit so downstream signals do not re-derive tokens.
+	with_system_facts : (Signal(Engine.In(ctx, SystemFacts), SystemFacts), Attr(Engine.In(ctx, SystemFacts)) -> Elem(Engine.In(ctx, SystemFacts))) -> Elem(ctx)
+	with_system_facts = |build| Engine.state(
+		SystemFacts.default_light,
+		|local| {
+			facts_attr = Engine.on(
+				"roc-system-facts",
+				local.set_value(
+					|current, payload| match SystemFacts.decode(payload) {
+						Ok(next) if next != current => next
+						_ => current
+					},
+				),
+			)
+			build(local.signal(), facts_attr)
+		},
+	)
+
+	## Subscribe a stateful `prim-*` control to live `roc-system-facts` updates via a liftable handler.
+	## Unchanged payloads short-circuit so downstream signals do not re-derive tokens.
+	with_system_facts_handler : (Signal(Engine.In(ctx, SystemFacts), SystemFacts), Handler(Engine.In(ctx, SystemFacts)) -> Elem(Engine.In(ctx, SystemFacts))) -> Elem(ctx)
+	with_system_facts_handler = |build| Engine.state(
+		SystemFacts.default_light,
+		|local| {
+			on_facts = local.set_value(
+				|current, payload| match SystemFacts.decode(payload) {
+					Ok(next) if next != current => next
+					_ => current
+				},
+			)
+			build(local.signal(), on_facts)
+		},
+	)
+
+	## Subscribe a `prim-*` root to live `roc-system-facts` updates and memoize
+	## `FluentTokens.derive` so tokens are only recomputed when facts actually change.
+	with_tokens : (Signal(Engine.In(ctx, { facts : SystemFacts, tokens : FluentTokens.Tokens }), FluentTokens.Tokens), Attr(Engine.In(ctx, { facts : SystemFacts, tokens : FluentTokens.Tokens })) -> Elem(Engine.In(ctx, { facts : SystemFacts, tokens : FluentTokens.Tokens }))) -> Elem(ctx)
+	with_tokens = |build| Engine.state(
+		{ facts: SystemFacts.default_light, tokens: FluentTokens.default_light },
+		|local| {
+			facts_attr = Engine.on(
+				"roc-system-facts",
+				local.set_value(
+					|current, payload| match SystemFacts.decode(payload) {
+						Ok(next) if next != current.facts => { facts: next, tokens: FluentTokens.derive(next) }
+						_ => current
+					},
+				),
+			)
+			build(local.signal().map(|entry| entry.tokens), facts_attr)
+		},
+	)
+
+	## Subscribe a stateful `prim-*` control to live `roc-system-facts` updates with
+	## memoized `FluentTokens.derive` via a liftable handler.
+	with_tokens_handler : (Signal(Engine.In(ctx, { facts : SystemFacts, tokens : FluentTokens.Tokens }), FluentTokens.Tokens), Handler(Engine.In(ctx, { facts : SystemFacts, tokens : FluentTokens.Tokens })) -> Elem(Engine.In(ctx, { facts : SystemFacts, tokens : FluentTokens.Tokens }))) -> Elem(ctx)
+	with_tokens_handler = |build| Engine.state(
+		{ facts: SystemFacts.default_light, tokens: FluentTokens.default_light },
+		|local| {
+			on_facts = local.set_value(
+				|current, payload| match SystemFacts.decode(payload) {
+					Ok(next) if next != current.facts => { facts: next, tokens: FluentTokens.derive(next) }
+					_ => current
+				},
+			)
+			build(local.signal().map(|entry| entry.tokens), on_facts)
+		},
+	)
+
+	## Pure-Roc Fluent 2 push button (`Standard`, `Accent`, `Subtle`, `Critical`)
+	## with hover/pressed/focus states, 16 DIP Segoe Fluent glyph support, elevation
+	## border, 83 ms fill transition (`button.md`), and `Role::Button`.
+	button : Signal(ctx, Str), ButtonProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	button = |title, props, tokens| button_view(
+		title,
+		Press(props.on_press),
+		props.enabled,
+		props.enter_action,
+		props.icon,
+		props.emphasis,
+		props.tooltip,
+		props.on_system_facts,
+		Bool.True,
+		tokens,
+	)
+
+	## Self-hosted Fluent 2 push button as a single `prim-box` driven by host
+	## `@token` resolution and native state paint (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_button : Signal(ctx, Str), ButtonProps(ctx) -> Elem(ctx)
+	hosted_button = |title, props| hosted_button_view(
+		title,
+		Press(props.on_press),
+		props.enabled,
+		props.enter_action,
+		props.icon,
+		props.emphasis,
+		props.tooltip,
+		"button",
+		[],
+	)
+
+	## Pure-Roc Fluent 2 clipboard copy button using identical `button.md` visuals/states
+	## with `host-copy` and `host-copy-result` wire bindings.
+	copy_button : Signal(ctx, Str), CopyButtonProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	copy_button = |title, props, tokens| button_view(
+		title,
+		HostCopy({ text: props.text, on_result: props.on_result }),
+		props.enabled,
+		Standard,
+		props.icon,
+		props.emphasis,
+		props.tooltip,
+		props.on_system_facts,
+		Bool.True,
+		tokens,
+	)
+
+	## Self-hosted Fluent 2 copy button as a single `prim-box` driven by host
+	## `@token` resolution and native state paint (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_copy_button : Signal(ctx, Str), CopyButtonProps(ctx) -> Elem(ctx)
+	hosted_copy_button = |title, props| hosted_button_view(
+		title,
+		HostCopy({ text: props.text, on_result: props.on_result }),
+		props.enabled,
+		Standard,
+		props.icon,
+		props.emphasis,
+		props.tooltip,
+		"button",
+		[],
+	)
+
+	## Self-hosted Fluent 2 button whose activation is intercepted by the host
+	## (file and folder pickers) via `spec-kind` and caller-supplied `extra_attrs`
+	## (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_host_button : Signal(ctx, Str), HostButtonProps(ctx) -> Elem(ctx)
+	hosted_host_button = |title, props| hosted_button_view(
+		title,
+		HostAction,
+		props.enabled,
+		Standard,
+		props.icon,
+		props.emphasis,
+		props.tooltip,
+		props.spec_kind,
+		props.extra_attrs,
+	)
+
+	## Pure-Roc Fluent 2 accessible HyperlinkButton (`link.md`, `Role::Link`, 83 ms fill transition).
+	link : Signal(ctx, Str), LinkProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	link = |label, props, tokens| Engine.state(
+		{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+		|local| {
+			label_l = label.lift()
+			enabled_l = props.enabled.lift()
+			tooltip_l = props.tooltip.lift()
+			tokens_l = tokens.lift()
+
+			on_hover = local.set_value(|s, hovered| { ..s, hovered })
+			on_focus = local.set_value(|s, focused| { ..s, focused })
+			on_down = local.set_value(|s, ev| if (ev.is_ok()) { ..s, pressed: Bool.True } else s)
+			on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+			visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
+			paint = visual.map(
+				|{ local: s, enabled, tokens: t }| {
+					fill = match control_visual_state(enabled, s.hovered, s.pressed) {
+						Hover => if (t.link.hover_fill.a > 0) Color(t.link.hover_fill) else NoFill
+						Pressed => if (t.link.pressed_fill.a > 0) Color(t.link.pressed_fill) else NoFill
+						_ => NoFill
+					}
+					Primitive.Paint.{
+						fill,
+						border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+						border_width: if (s.focused) Uniform(2.0) else Uniform(0.0),
+						radius: 4.0,
+						cursor: if (enabled) Pointer else Default,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+					}
+				},
+			)
+			text_style = visual.map(
+				|{ local: s, enabled, tokens: t }| {
+					color = match control_visual_state(enabled, s.hovered, s.pressed) {
+						Rest => t.link.text
+						Hover => t.link.hover
+						Pressed => t.link.pressed
+						Disabled => t.link.disabled
+					}
+					text_paint_from_preset(t.typography.body, color, Start, Ellipsis)
+				},
+			)
+			a11y = { label: label_l, enabled: enabled_l, tooltip: tooltip_l }.Engine.Signal.map(
+				|{ label: name, enabled, tooltip }| Primitive.A11y.{
+					role: Role(Link),
+					name,
+					description: tooltip,
+					disabled: !enabled,
+					actions: if (enabled) [Click, Focus] else [],
+				},
+			)
+			Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Row,
+							pad: Primitive.Edges.{ top: 6.0, right: 12.0, bottom: 7.0, left: 12.0 },
+							align: Center,
+							justify: Center,
+							min_h: Px(32.0),
+						},
+					),
+					paint,
+					a11y,
+					input: {
+						focusable: enabled_l,
+						on_click: OnClick(props.on_press.lift()),
+						on_hover_change: Handle(on_hover),
+						on_focus_change: Handle(on_focus),
+						on_pointer_down: Handle(on_down),
+						on_pointer_up: Handle(on_up),
+					},
+					extra_attrs: [Engine.attr("spec-kind", "link")].concat(system_facts_attrs(props.on_system_facts)),
+				},
+				[
+					Primitive.text(label_l, { style: text_style }),
+				],
+			)
+		},
+	)
+
+	## Self-hosted Fluent 2 accessible HyperlinkButton (`link.md`, `Role::Link`)
+	## driven by host `@token` resolution and native state paint (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_link : Signal(ctx, Str), LinkProps(ctx) -> Elem(ctx)
+	hosted_link = |label, props| Primitive.static_box(
+		{
+			layout: {
+				dir: Row,
+				pad: Primitive.Edges.{ top: 6.0, right: 12.0, bottom: 7.0, left: 12.0 },
+				align: Center,
+				justify: Center,
+				shrink: 0.0,
+				min_h: Px(32.0),
+			},
+			paint: {
+				fill_token: "@subtle.transparent",
+				hover_fill: "@subtle.secondary",
+				pressed_fill: "@subtle.tertiary",
+				disabled_fill: "@subtle.disabled",
+				border_token: "@subtle.transparent",
+				focus_border: "@stroke.focus.outer",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				transitions: brush_fill_transitions,
+			},
+			a11y: { role: Role(Link) },
+			input: {
+				focusable: FocusableS(props.enabled),
+				capture_pointer: CaptureOnPress,
+				on_click: OnClick(props.on_press),
+			},
+			extra_attrs: [
+				Engine.attr("spec-kind", "link"),
+				Engine.attr_presence("a11y-name", optional_str_sig(label)),
+				Engine.attr_presence("a11y-description", optional_str_sig(props.tooltip)),
+				Engine.attr_presence("tooltip", optional_str_sig(props.tooltip)),
+				Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+				Engine.attr_presence("a11y-actions", click_focus_actions(props.enabled)),
+				Engine.attr_s("cursor", pointer_cursor_sig(props.enabled)),
+			],
+		},
+		[
+			Primitive.static_text(
+				label,
+				{
+					layout: { shrink: 0.0 },
+					style: {
+						text_style: "body",
+						color_token: "@text.accent",
+						hover_color: "@text.accent.secondary",
+						pressed_color: "@text.accent.tertiary",
+						disabled_color: "@text.disabled",
+						align: Start,
+						wrap: Ellipsis,
+					},
+				},
+			),
+		],
+	)
+
+	## Pure-Roc Fluent 2 pill InfoBadge (`badge.md`), snapped with soft semantic tint fill and 11 DIP text.
+	badge : Signal(ctx, Str), BadgeProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	badge = |label, props, tokens| {
+		tone_tokens = { tone: props.tone, tokens }.Engine.Signal.map(
+			|{ tone, tokens: t }| badge_tone_tokens(t, tone),
+		)
+		paint = { bt: tone_tokens, tokens }.Engine.Signal.map(
+			|{ bt, tokens: t }| Primitive.Paint.{
+				fill: Color(bt.fill),
+				border_color: if (t.high_contrast) Color(t.stroke_strong) else NoBorder,
+				border_width: Uniform(if (t.high_contrast) 1.0 else 0.0),
+				radius: 999.0,
+			},
+		)
+		text_style = { bt: tone_tokens, tokens }.Engine.Signal.map(
+			|{ bt, tokens: t }| text_paint_from_preset(t.typography.badge, bt.text, Center, NoWrap),
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						pad: Primitive.Edges.{ top: 2.0, right: 8.0, bottom: 2.0, left: 8.0 },
+						align: Center,
+						justify: Center,
+						min_w: Px(18.0),
+						min_h: Px(20.0),
+					},
+				),
+				paint,
+				a11y: label.map(|name| Primitive.A11y.{ name }),
+				extra_attrs: [Engine.attr("spec-kind", "badge")].concat(props.extra_attrs),
+			},
+			[
+				Primitive.text(label, { style: text_style }),
+			],
+		)
+	}
+
+	## Self-hosted Fluent 2 pill InfoBadge (`badge.md`) driven by host `@badge.*` tokens
+	## (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_badge : Signal(ctx, Str), BadgeProps(ctx) -> Elem(ctx)
+	hosted_badge = |label, props| Primitive.static_box(
+		{
+			layout: {
+				dir: Row,
+				pad: Primitive.Edges.{ top: 2.0, right: 7.0, bottom: 2.0, left: 7.0 },
+				align: Center,
+				justify: Center,
+				shrink: 0.0,
+				min_w: Px(18.0),
+				min_h: Px(20.0),
+			},
+			paint: {
+				border_width: Uniform(1.0),
+				radius: 999.0,
+			},
+			extra_attrs: [
+				Engine.attr("spec-kind", "badge"),
+				Engine.attr_s("fill", props.tone.map(badge_fill_token)),
+				Engine.attr_s("border-color", props.tone.map(badge_border_token)),
+				Engine.attr_presence("a11y-name", optional_str_sig(label)),
+			].concat(props.extra_attrs),
+		},
+		[
+			Primitive.static_text(
+				label,
+				{
+					style: {
+						text_style: "badge",
+						color: host_default_text_color_rgba,
+						align: Center,
+						wrap: NoWrap,
+					},
+					extra_attrs: [Engine.attr_s("color", props.tone.map(badge_text_token))],
+				},
+			),
+		],
+	)
+
+	## Pure-Roc Fluent 2 inline notification banner (`info-bar.md`) with severity badge,
+	## title + message, optional action button & close button, `Role::Status` + `Polite`.
+	info_bar : InfoBarProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	info_bar = |props, tokens| {
+		sev_tokens = { severity: props.severity, tokens }.Engine.Signal.map(
+			|{ severity, tokens: t }| info_bar_tokens_for(t, severity),
+		)
+		outer_paint = { sev: sev_tokens, tokens }.Engine.Signal.map(
+			|{ sev, tokens: t }| Primitive.Paint.{
+				fill: Color(sev.fill),
+				border_color: Color(sev.border),
+				border_width: Uniform(if (t.high_contrast) 2.0 else 1.0),
+				radius: 4.0,
+			},
+		)
+		outer_a11y = { title: props.title, message: props.message }.Engine.Signal.map(
+			|{ title, message }| Primitive.A11y.{
+				role: Role(Status),
+				name: info_bar_a11y_name(title, message),
+				live: Polite,
+			},
+		)
+
+		icon_badge = Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						align: Center,
+						justify: Center,
+						w: Px(16.0),
+						h: Px(16.0),
+						shrink: 0.0,
+					},
+				),
+				paint: sev_tokens.map(|sev| Primitive.Paint.{ fill: Color(sev.icon_bg), radius: 8.0 }),
+			},
+			[
+				Primitive.shape({
+					layout: Engine.const(Primitive.Layout.{ w: Px(12.0), h: Px(12.0) }),
+					shape: { severity: props.severity, sev: sev_tokens }.Engine.Signal.map(
+						|{ severity, sev }| Primitive.ShapePaint.{
+							kind: Path(info_bar_glyph_path(severity)),
+							stroke_color: Color(sev.icon_fg),
+							stroke_width: 1.5,
+						},
+					),
+				}),
+			],
+		)
+
+		title_style = { sev: sev_tokens, tokens }.Engine.Signal.map(
+			|{ sev, tokens: t }| text_paint_from_preset(t.typography.body_strong, sev.title, Start, Wrap),
+		)
+		message_style = { sev: sev_tokens, tokens }.Engine.Signal.map(
+			|{ sev, tokens: t }| text_paint_from_preset(t.typography.body, sev.message, Start, Wrap),
+		)
+		has_title = props.title.map(|s| !s.is_empty())
+		has_message = props.message.map(|m| !m.is_empty())
+		copy_block = Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Column,
+						gap: 2.0,
+						grow: 1.0,
+						shrink: 1.0,
+					},
+				),
+			},
+			[
+				Engine.when(
+					has_title,
+					|| Primitive.text(props.title, { style: title_style }),
+					|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+				),
+				Engine.when(
+					has_message,
+					|| Primitive.text(props.message, { style: message_style }),
+					|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+				),
+			],
+		)
+
+		action_nodes = match props.action {
+			NoAction => []
+			Action(act) => [
+				FluentControls.button(act.label, { on_press: act.on_press, emphasis: Standard }, tokens),
+			]
+		}
+		dismiss_nodes = match props.dismiss {
+			NonDismissible => []
+			Dismissible(on_dismiss) => [
+				info_bar_dismiss_button(on_dismiss, tokens),
+			]
+		}
+
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						gap: 10.0,
+						pad: Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 },
+						align: Center,
+						w: Pct(100.0),
+						min_h: Px(44.0),
+					},
+				),
+				paint: outer_paint,
+				a11y: outer_a11y,
+				extra_attrs: [Engine.attr("spec-kind", "info-bar")].concat(props.extra_attrs),
+			},
+			[icon_badge, copy_block].concat(action_nodes).concat(dismiss_nodes),
+		)
+	}
+
+	## Self-hosted Fluent 2 inline notification banner (`info-bar.md`) driven by host
+	## `@infobar.{info,success,warning,error}.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_info_bar : InfoBarProps(ctx) -> Elem(ctx)
+	hosted_info_bar = |props| {
+		icon_badge = Primitive.static_box(
+			{
+				layout: {
+					dir: Stack,
+					align: Center,
+					justify: Center,
+					w: Px(16.0),
+					h: Px(16.0),
+					shrink: 0.0,
+				},
+				paint: { radius: 8.0 },
+				extra_attrs: [Engine.attr_s("fill", props.severity.map(infobar_icon_bg_token))],
+			},
+			[
+				Primitive.static_shape({
+					layout: { w: Px(12.0), h: Px(12.0) },
+					shape: {
+						kind: Path(""),
+						stroke_width: 1.5,
+					},
+					extra_attrs: [
+						Engine.attr_s("shape-path", props.severity.map(FluentControls.info_bar_glyph_path)),
+						Engine.attr_s("stroke-color", props.severity.map(infobar_icon_fg_token)),
+					],
+				}),
+			],
+		)
+
+		has_title = props.title.map(|s| !s.is_empty())
+		has_message = props.message.map(|m| !m.is_empty())
+		copy_block = Primitive.static_box(
+			{
+				layout: {
+					dir: Column,
+					gap: 2.0,
+					grow: 1.0,
+					shrink: 1.0,
+				},
+			},
+			[
+				Engine.when(
+					has_title,
+					|| Primitive.static_text(
+						props.title,
+						{
+							style: {
+								text_style: "body-strong",
+								color: host_default_text_color_rgba,
+								align: Start,
+								wrap: Wrap,
+							},
+							extra_attrs: [Engine.attr_s("color", props.severity.map(infobar_title_token))],
+						},
+					),
+					|| empty_static_box(),
+				),
+				Engine.when(
+					has_message,
+					|| Primitive.static_text(
+						props.message,
+						{
+							style: {
+								text_style: "body",
+								color: host_default_text_color_rgba,
+								align: Start,
+								wrap: Wrap,
+							},
+							extra_attrs: [Engine.attr_s("color", props.severity.map(infobar_message_token))],
+						},
+					),
+					|| empty_static_box(),
+				),
+			],
+		)
+
+		action_nodes = match props.action {
+			NoAction => []
+			Action(act) => [
+				FluentControls.hosted_button(act.label, { on_press: act.on_press, emphasis: Standard }),
+			]
+		}
+		dismiss_nodes = match props.dismiss {
+			NonDismissible => []
+			Dismissible(on_dismiss) => [
+				hosted_info_bar_dismiss_button(on_dismiss),
+			]
+		}
+		a11y_name = { title: props.title, message: props.message }.Engine.Signal.map(
+			|{ title, message }| optional_str(FluentControls.info_bar_a11y_name(title, message)),
+		)
+
+		Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					gap: 10.0,
+					pad: Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 },
+					align: Center,
+					w: Pct(100.0),
+					min_h: Px(44.0),
+				},
+				paint: {
+					border_width: Uniform(1.0),
+					radius: 4.0,
+				},
+				a11y: {
+					role: Role(Status),
+					live: Polite,
+				},
+				extra_attrs: [
+					Engine.attr("spec-kind", "info-bar"),
+					Engine.attr_s("fill", props.severity.map(infobar_fill_token)),
+					Engine.attr_s("border-color", props.severity.map(infobar_border_token)),
+					Engine.attr_presence("a11y-name", a11y_name),
+				].concat(props.extra_attrs),
+			},
+			[icon_badge, copy_block].concat(action_nodes).concat(dismiss_nodes),
+		)
+	}
+
+	## Pure-Roc Fluent 2 expander header (`expander.md`), suitable for hosting
+	## arbitrary `Elem(ctx)` bodies (including legacy Win32 controls) in `Ui.expander`.
+	expander_header : ExpanderProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	expander_header = |props, tokens| Engine.state(
+		{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+		|local| {
+			title_l = props.title.lift()
+			subtitle_l = props.subtitle.lift()
+			expanded_l = props.expanded.lift()
+			enabled_l = props.enabled.lift()
+			tokens_l = tokens.lift()
+
+			on_hover = local.set_value(|s, hovered| { ..s, hovered })
+			on_focus = local.set_value(|s, focused| { ..s, focused })
+			on_down = local.set_value(|s, ev| if (ev.is_ok()) { ..s, pressed: Bool.True } else s)
+			on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+			toggle_ctx = { expanded: expanded_l, enabled: enabled_l }.Engine.Signal
+			on_toggle_l = props.on_toggle.lift()
+			on_click_raw = on_toggle_l.from_payload_by(toggle_ctx, |{ expanded, enabled }, _| if (enabled) !expanded else expanded)
+			on_key = on_toggle_l.from_payload_by(
+				toggle_ctx,
+				|{ expanded, enabled }, ev|
+					match ev {
+						Ok(key_ev) if enabled and is_activation_key(key_ev.key) => !expanded
+						_ => expanded
+					},
+			)
+			on_a11y = on_toggle_l.from_payload_by(
+				toggle_ctx,
+				|{ expanded, enabled }, ev|
+					match ev {
+						Ok(Click) if enabled => !expanded
+						Ok(Expand) if enabled => Bool.True
+						Ok(Collapse) if enabled => Bool.False
+						_ => expanded
+					},
+			)
+
+			visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
+			header_paint = visual.map(
+				|{ local: s, enabled, tokens: t }| {
+					vs = control_visual_state(enabled, s.hovered, s.pressed)
+					border_color = if s.focused {
+						Color(t.focus_outer)
+					} else {
+						match vs {
+							Disabled => Color(t.expander.disabled_border)
+							Hover => Color(t.expander.hover_border)
+							Pressed => Color(t.expander.pressed_border)
+							Rest => Color(t.expander.border)
+						}
+					}
+					border_width = Uniform(if (s.focused or t.high_contrast) 2.0 else 1.0)
+					Primitive.Paint.{
+						fill: Color(t.expander.fill),
+						border_color,
+						border_width,
+						radius: 4.0,
+						cursor: if (enabled) Pointer else Default,
+					}
+				},
+			)
+			title_style = visual.map(
+				|{ local: s, enabled, tokens: t }| {
+					color = match control_visual_state(enabled, s.hovered, s.pressed) {
+						Disabled => t.expander.disabled_text
+						Hover | Pressed => t.expander.hover_title
+						Rest => t.expander.title
+					}
+					text_paint_from_preset(t.typography.body, color, Start, Wrap)
+				},
+			)
+			subtitle_style = { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+				|{ enabled, tokens: t }|
+					text_paint_from_preset(
+						t.typography.caption,
+						if (enabled) t.expander.subtitle else t.expander.disabled_text,
+						Start,
+						Wrap,
+					),
+			)
+			chevron_box_paint = visual.map(
+				|{ local: s, enabled, tokens: t }| {
+					vs = control_visual_state(enabled, s.hovered, s.pressed)
+					fill_rgba = match vs {
+						Hover => t.expander.chevron_hover_fill
+						Pressed => t.expander.chevron_pressed_fill
+						_ => t.expander.chevron_fill
+					}
+					border_color = if !t.high_contrast {
+						NoBorder
+					} else {
+						match vs {
+							Disabled => Color(t.expander.disabled_border)
+							Hover | Pressed => Color(t.expander.chevron_hover_border)
+							Rest => Color(t.expander.chevron_border)
+						}
+					}
+					Primitive.Paint.{
+						fill: if (fill_rgba.a > 0) Color(fill_rgba) else NoFill,
+						border_color,
+						border_width: Uniform(if (t.high_contrast) 2.0 else 0.0),
+						radius: 4.0,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+					}
+				},
+			)
+			chevron_shape = { local: local.signal(), expanded: expanded_l, enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+				|{ local: s, expanded, enabled, tokens: t }| {
+					color = match control_visual_state(enabled, s.hovered, s.pressed) {
+						Disabled => t.expander.disabled_text
+						Hover | Pressed => t.expander.hover_chevron
+						Rest => t.expander.chevron
+					}
+					Primitive.ShapePaint.{
+						kind: Path(expander_chevron_path(expanded)),
+						stroke_color: Color(color),
+						stroke_width: 1.5,
+					}
+				},
+			)
+			header_a11y = { title: title_l, subtitle: subtitle_l, expanded: expanded_l, enabled: enabled_l }.Engine.Signal.map(
+				|{ title, subtitle, expanded, enabled }| Primitive.A11y.{
+					role: Role(Button),
+					name: title,
+					description: subtitle,
+					expanded: Expanded(expanded),
+					disabled: !enabled,
+					actions: if (enabled) [Click, Focus] else [],
+				},
+			)
+			has_subtitle = subtitle_l.map(|s| !s.is_empty())
+			Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Row,
+							gap: 20.0,
+							pad: Primitive.Edges.{ top: 5.0, right: 8.0, bottom: 5.0, left: 16.0 },
+							align: Center,
+							justify: Between,
+							w: Pct(100.0),
+							min_h: Px(42.0),
+						},
+					),
+					paint: header_paint,
+					a11y: header_a11y,
+					input: {
+						focusable: enabled_l,
+						on_click: OnClickRaw(on_click_raw),
+						on_hover_change: Handle(on_hover),
+						on_focus_change: Handle(on_focus),
+						on_pointer_down: Handle(on_down),
+						on_pointer_up: Handle(on_up),
+						on_key_down: Handle(on_key),
+						on_a11y_action: Handle(on_a11y),
+					},
+					extra_attrs: [Engine.attr("spec-kind", "expander")].concat(system_facts_attrs(props.on_system_facts)),
+				},
+				[
+					Primitive.box(
+						{
+							layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 2.0, grow: 1.0, shrink: 1.0 }),
+						},
+						[
+							Primitive.text(title_l, { style: title_style }),
+							Engine.when(
+								has_subtitle,
+								|| Primitive.text(subtitle_l, { style: subtitle_style }),
+								|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+							),
+						],
+					),
+					Primitive.box(
+						{
+							layout: Engine.const(
+								Primitive.Layout.{
+									dir: Stack,
+									align: Center,
+									justify: Center,
+									w: Px(32.0),
+									h: Px(32.0),
+									shrink: 0.0,
+								},
+							),
+							paint: chevron_box_paint,
+						},
+						[
+							Primitive.shape({
+								layout: Engine.const(Primitive.Layout.{ w: Px(12.0), h: Px(12.0), shrink: 0.0 }),
+								shape: chevron_shape,
+							}),
+						],
+					),
+				],
+			)
+		},
+	)
+
+	## Self-hosted Fluent 2 expander header (`expander.md`) driven by host `@card.*`,
+	## `@stroke.*`, and `@subtle.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_expander_header : ExpanderProps(ctx) -> Elem(ctx)
+	hosted_expander_header = |props| {
+		toggle_ctx = { expanded: props.expanded, enabled: props.enabled }.Engine.Signal
+		on_click_raw = props.on_toggle.from_payload_by(toggle_ctx, |{ expanded, enabled }, _| if (enabled) !expanded else expanded)
+		on_key = props.on_toggle.from_payload_by(
+			toggle_ctx,
+			|{ expanded, enabled }, ev|
+				match ev {
+					Ok(key_ev) if enabled and is_activation_key(key_ev.key) => !expanded
+					_ => expanded
+				},
+		)
+		on_a11y = props.on_toggle.from_payload_by(
+			toggle_ctx,
+			|{ expanded, enabled }, ev|
+				match ev {
+					Ok(Click) if enabled => !expanded
+					Ok(Expand) if enabled => Bool.True
+					Ok(Collapse) if enabled => Bool.False
+					_ => expanded
+				},
+		)
+		has_subtitle = props.subtitle.map(|s| !s.is_empty())
+		Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					gap: 20.0,
+					pad: Primitive.Edges.{ top: 5.0, right: 8.0, bottom: 5.0, left: 16.0 },
+					align: Center,
+					justify: Between,
+					w: Pct(100.0),
+					min_h: Px(42.0),
+				},
+				paint: {
+					fill_token: "@card.default",
+					border_token: "@stroke.card.default",
+					hover_border: "@stroke.card.default",
+					pressed_border: "@stroke.card.default",
+					disabled_border: "@stroke.card.default",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+				},
+				a11y: { role: Role(Button) },
+				input: {
+					focusable: FocusableS(props.enabled),
+					capture_pointer: CaptureOnPress,
+					on_click: OnClickRaw(on_click_raw),
+					on_key_down: Handle(on_key),
+					on_a11y_action: Handle(on_a11y),
+				},
+				extra_attrs: [
+					Engine.attr("spec-kind", "expander"),
+					Engine.attr_presence("a11y-name", optional_str_sig(props.title)),
+					Engine.attr_presence("a11y-description", optional_str_sig(props.subtitle)),
+					Engine.attr_s("a11y-expanded", props.expanded.map(bool_word)),
+					Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+					Engine.attr_presence("a11y-actions", click_focus_actions(props.enabled)),
+					Engine.attr_s("cursor", pointer_cursor_sig(props.enabled)),
+				],
+			},
+			[
+				Primitive.static_box(
+					{
+						layout: { dir: Column, gap: 2.0, grow: 1.0, shrink: 1.0 },
+						extra_attrs: [Engine.attr("state-inherit", "parent")],
+					},
+					[
+						Primitive.static_text(
+							props.title,
+							{
+								style: {
+									text_style: "body",
+									color_token: "@text.primary",
+									disabled_color: "@text.disabled",
+									align: Start,
+									wrap: Wrap,
+								},
+							},
+						),
+						Engine.when(
+							has_subtitle,
+							|| Primitive.static_text(
+								props.subtitle,
+								{
+									style: {
+										text_style: "caption",
+										color_token: "@text.secondary",
+										disabled_color: "@text.disabled",
+										align: Start,
+										wrap: Wrap,
+									},
+								},
+							),
+							|| empty_static_box(),
+						),
+					],
+				),
+				Primitive.static_box(
+					{
+						layout: {
+							dir: Stack,
+							align: Center,
+							justify: Center,
+							w: Px(32.0),
+							h: Px(32.0),
+							shrink: 0.0,
+						},
+						paint: {
+							fill_token: "@subtle.transparent",
+							hover_fill: "@subtle.secondary",
+							pressed_fill: "@subtle.tertiary",
+							disabled_fill: "@subtle.disabled",
+							radius: 4.0,
+							transitions: brush_fill_transitions,
+						},
+						extra_attrs: [Engine.attr("state-inherit", "parent")],
+					},
+					[
+						Primitive.static_shape({
+							layout: { w: Px(12.0), h: Px(12.0), shrink: 0.0 },
+							shape: {
+								kind: Path(""),
+								stroke_width: 1.5,
+							},
+							extra_attrs: [
+								Engine.attr_s("shape-path", props.expanded.map(FluentControls.expander_chevron_path)),
+								Engine.attr_s("stroke-color", props.enabled.map(|en| if (en) "@text.primary" else "@text.disabled")),
+							],
+						}),
+					],
+				),
+			],
+		)
+	}
+
+	## Pure-Roc Fluent 2 settings accordion card (`expander.md`) for pure `prim-*` body trees.
+	expander : ExpanderProps(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	expander = |props, body, tokens| {
+		header = FluentControls.expander_header(props, tokens)
+		collapsible = Engine.when(
+			props.expanded,
+			|| Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Column,
+							pad: Primitive.Edges.{ top: 12.0, right: 16.0, bottom: 12.0, left: 16.0 },
+							w: Pct(100.0),
+							min_h: Px(42.0),
+						},
+					),
+					paint: tokens.map(
+						|t| {
+							bw = if (t.high_contrast) 2.0 else 1.0
+							Primitive.Paint.{
+								fill: Color(t.expander.content_fill),
+								border_color: Color(t.expander.content_border),
+								border_width: PerEdge(Primitive.Edges.{ top: 0.0, right: bw, bottom: bw, left: bw }),
+								radius: 4.0,
+							}
+						},
+					),
+				},
+				[body],
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+			},
+			[header, collapsible],
+		)
+	}
+
+	## Pure-Roc Fluent 2 determinate & indeterminate progress bar (`progress.md`),
+	## preserving slot height when Idle and exposing steady `(busy)` caption in reduced motion.
+	progress : Signal(ctx, Progress), ProgressBarProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	progress = |state, props, tokens| {
+		slot_h = props.height.max(3).to_f32()
+		is_indeterminate = state.map(
+			|p| match p {
+				Indeterminate => Bool.True
+				_ => Bool.False
+			},
+		)
+		is_reduced_busy = { state, tokens }.Engine.Signal.map(
+			|{ state: p, tokens: t }| match p {
+				Indeterminate => t.reduced_motion
+				_ => Bool.False
+			},
+		)
+		busy_caption = props.label.map(|label| if (label.is_empty()) "(busy)" else "${label} (busy)")
+
+		a11y = { state, label: props.label, tokens }.Engine.Signal.map(
+			|{ state: p, label, tokens: t }| progress_a11y(p, label, t.reduced_motion),
+		)
+
+		bar_container_paint = { state, tokens }.Engine.Signal.map(
+			|{ state: p, tokens: t }| {
+				visible = progress_fraction(p) != Hidden
+				if t.high_contrast and visible {
+					Primitive.Paint.{
+						fill: Color(t.progress.track),
+						border_color: Color(t.progress.border),
+						border_width: Uniform(1.0),
+						radius: 1.5,
+						opacity: 1.0,
+						clip: Bool.True,
+					}
+				} else {
+					Primitive.Paint.{
+						radius: 1.5,
+						opacity: if (visible) 1.0 else 0.0,
+						clip: Bool.True,
+					}
+				}
+			},
+		)
+		track_line_paint = { state, tokens }.Engine.Signal.map(
+			|{ state: p, tokens: t }| {
+				show_track = match progress_fraction(p) {
+					Fraction(_) => !t.high_contrast
+					_ => Bool.False
+				}
+				Primitive.Paint.{
+					fill: Color(t.progress.track),
+					radius: 0.5,
+					opacity: if (show_track) 1.0 else 0.0,
+				}
+			},
+		)
+		fill_color = { tone: props.tone, tokens }.Engine.Signal.map(
+			|{ tone, tokens: t }| progress_tone_color(t, tone),
+		)
+		determinate_bar = Primitive.box(
+			{
+				layout: state.map(
+					|p| {
+						pct = match progress_fraction(p) {
+							Fraction(f) => f * 100.0
+							_ => 0.0
+						}
+						Primitive.Layout.{
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(0.0), left: Px(0.0) },
+							w: Pct(pct),
+							h: Pct(100.0),
+						}
+					},
+				),
+				paint: { color: fill_color, tokens }.Engine.Signal.map(
+					|{ color, tokens: t }| Primitive.Paint.{
+						fill: Color(color),
+						radius: 1.5,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "width", duration_ms: FluentTokens.control_fast_ms, ease: EaseOut }]),
+					},
+				),
+			},
+			[],
+		)
+		indeterminate_shape = Primitive.shape({
+			layout: Engine.const(
+				Primitive.Layout.{
+					pos: Absolute,
+					inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
+					w: Pct(100.0),
+					h: Pct(100.0),
+				},
+			),
+			shape: fill_color.map(
+				|color| Primitive.ShapePaint.{
+					kind: Bars(indeterminate_progress_bars(color, 1.5)),
+				},
+			),
+		})
+		bar_box = Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						align: Center,
+						w: Pct(100.0),
+						h: Px(3.0),
+					},
+				),
+				paint: bar_container_paint,
+			},
+			[
+				Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								pos: Absolute,
+								inset: Primitive.Insets.{ top: Px(1.0), right: Px(0.0), left: Px(0.0) },
+								h: Px(1.0),
+							},
+						),
+						paint: track_line_paint,
+					},
+					[],
+				),
+				Engine.when(
+					is_indeterminate,
+					|| indeterminate_shape,
+					|| determinate_bar,
+				),
+			],
+		)
+		caption_style = tokens.map(|t| text_paint_from_preset(t.typography.caption, t.text_secondary, Start, NoWrap))
+		busy_label = Primitive.text(
+			busy_caption,
+			{
+				style: caption_style,
+				a11y: busy_caption.map(|name| Primitive.A11y.{ name }),
+			},
+		)
+
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						align: Center,
+						w: Pct(100.0),
+						min_h: Px(slot_h),
+					},
+				),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "progress-bar"),
+					Engine.attr_s("spec-progress", state.map(progress_word)),
+				].concat(props.extra_attrs),
+			},
+			[
+				Engine.when(
+					is_reduced_busy,
+					|| busy_label,
+					|| bar_box,
+				),
+			],
+		)
+	}
+
+	## Self-hosted Fluent 2 progress bar (`progress.md`) driven by host `@progress.*`
+	## and semantic `@text.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_progress_bar : Signal(ctx, Progress), ProgressBarProps(ctx) -> Elem(ctx)
+	hosted_progress_bar = |state, props| {
+		slot_h = props.height.max(3).to_f32()
+		is_indeterminate = state.map(
+			|p| match p {
+				Indeterminate => Bool.True
+				_ => Bool.False
+			},
+		)
+		fill_token = props.tone.map(progress_tone_token)
+		bar_visible_opacity = state.map(|p| if (FluentControls.progress_fraction(p) != Hidden) "1" else "0")
+		track_visible_opacity = state.map(
+			|p| match FluentControls.progress_fraction(p) {
+				Fraction(_) => "1"
+				_ => "0"
+			},
+		)
+		determinate_width = state.map(
+			|p| {
+				pct = match FluentControls.progress_fraction(p) {
+					Fraction(f) => f * 100.0
+					_ => 0.0
+				}
+				"${pct.to_str()}%"
+			},
+		)
+		determinate_bar = Primitive.static_box(
+			{
+				layout: {
+					pos: Absolute,
+					inset: Primitive.Insets.{ top: Px(0.0), left: Px(0.0) },
+					h: Pct(100.0),
+				},
+				paint: {
+					radius: 1.5,
+					transitions: [{ prop: "width", duration_ms: FluentTokens.control_fast_ms, ease: EaseOut }],
+				},
+				extra_attrs: [
+					Engine.attr_s("layout-w", determinate_width),
+					Engine.attr_s("fill", fill_token),
+				],
+			},
+			[],
+		)
+		indeterminate_bars = Primitive.static_box(
+			{
+				layout: {
+					dir: Stack,
+					pos: Absolute,
+					inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
+					w: Pct(100.0),
+					h: Pct(100.0),
+				},
+			},
+			[
+				Primitive.static_box(
+					{
+						layout: {
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(0.0), left: Pct(8.0) },
+							w: Pct(40.0),
+							h: Pct(100.0),
+						},
+						paint: { radius: 1.5 },
+						extra_attrs: [Engine.attr_s("fill", fill_token)],
+					},
+					[],
+				),
+				Primitive.static_box(
+					{
+						layout: {
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(0.0), left: Pct(58.0) },
+							w: Pct(28.0),
+							h: Pct(100.0),
+						},
+						paint: { radius: 1.5 },
+						extra_attrs: [Engine.attr_s("fill", fill_token)],
+					},
+					[],
+				),
+			],
+		)
+		bar_box = Primitive.static_box(
+			{
+				layout: {
+					dir: Stack,
+					align: Center,
+					w: Pct(100.0),
+					h: Px(3.0),
+				},
+				paint: {
+					radius: 1.5,
+					clip: Bool.True,
+				},
+				extra_attrs: [Engine.attr_s("opacity", bar_visible_opacity)],
+			},
+			[
+				Primitive.static_box(
+					{
+						layout: {
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(1.0), right: Px(0.0), left: Px(0.0) },
+							h: Px(1.0),
+						},
+						paint: {
+							fill_token: "@progress.track",
+							radius: 0.5,
+						},
+						extra_attrs: [Engine.attr_s("opacity", track_visible_opacity)],
+					},
+					[],
+				),
+				Engine.when(
+					is_indeterminate,
+					|| indeterminate_bars,
+					|| determinate_bar,
+				),
+			],
+		)
+
+		Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					align: Center,
+					w: Pct(100.0),
+					min_h: Px(slot_h),
+				},
+				extra_attrs: [
+					Engine.attr("spec-kind", "progress-bar"),
+					Engine.attr_s("spec-progress", state.map(FluentControls.progress_word)),
+				]
+					.concat(hosted_progress_a11y_attrs(state, props.label))
+					.concat(props.extra_attrs),
+			},
+			[bar_box],
+		)
+	}
+
+	## Pure-Roc Fluent 2 progress ring (`progress.md`): a round-capped arc that
+	## sweeps clockwise from 12 o'clock for determinate progress, and a quarter
+	## arc spun by a host-side looping `transform` transition when
+	## indeterminate, so no frame re-sends geometry. Reduced motion holds the
+	## arc still and names it `(busy)`; Idle keeps the box and hides the ring.
+	progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	progress_ring = |state, props, tokens| {
+		size = props.size.max(16).to_f32()
+		a11y = { state, label: props.label, tokens }.Engine.Signal.map(
+			|{ state: p, label, tokens: t }| progress_a11y(p, label, t.reduced_motion),
+		)
+		ring = { state, tone: props.tone, tokens }.Engine.Signal.map(
+			|{ state: p, tone, tokens: t }| progress_ring_paint(p, size, progress_tone_color(t, tone), t.reduced_motion),
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ w: Px(size), h: Px(size) }),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "progress-ring"),
+					Engine.attr_s("spec-progress", state.map(progress_word)),
+				].concat(props.extra_attrs),
+			},
+			[
+				Primitive.shape({
+					layout: Engine.const(Primitive.Layout.{ w: Pct(100.0), h: Pct(100.0) }),
+					shape: ring,
+					input: { pick: Pick(NotPickable) },
+				}),
+			],
+		)
+	}
+
+	## Self-hosted Fluent 2 progress ring (`progress.md`) driven by host `@progress.*`
+	## tokens and looping host-side transform animation (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx) -> Elem(ctx)
+	hosted_progress_ring = |state, props| {
+		size = props.size.max(16).to_f32()
+		stroke_w = (size * 0.09375).max(3.0)
+		ring_radius = (size - stroke_w) / 2.0
+		ring_path = state.map(
+			|p| match FluentControls.progress_fraction(p) {
+				Hidden => Absent
+				Fraction(fraction) => optional_str(progress_ring_path(size, ring_radius, fraction))
+				Indeterminate => Present(progress_ring_path(size, ring_radius, 0.25))
+			},
+		)
+		ring_stroke_width = state.map(
+			|p| match FluentControls.progress_fraction(p) {
+				Hidden => Absent
+				Fraction(_) => Present(stroke_w.to_str())
+				Indeterminate => Present(stroke_w.to_str())
+			},
+		)
+		ring_opacity = state.map(|p| if (FluentControls.progress_fraction(p) == Hidden) Present("0") else Absent)
+		spin_transform = Primitive.encode_transform(Primitive.Transform2D.{ rotate_deg: 720.0 })
+		spin_transition = Primitive.encode_transitions([{ prop: "transform", duration_ms: ring_spin_ms, ease: Linear, repeat: Loop }])
+		ring_transform = state.map(|p| if (p == Indeterminate) Present(spin_transform) else Absent)
+		ring_transition = state.map(|p| if (p == Indeterminate) Present(spin_transition) else Absent)
+
+		Primitive.static_box(
+			{
+				layout: { w: Px(size), h: Px(size) },
+				extra_attrs: [
+					Engine.attr("spec-kind", "progress-ring"),
+					Engine.attr_s("spec-progress", state.map(FluentControls.progress_word)),
+				]
+					.concat(hosted_progress_a11y_attrs(state, props.label))
+					.concat(props.extra_attrs),
+			},
+			[
+				Primitive.static_shape({
+					layout: { w: Pct(100.0), h: Pct(100.0) },
+					shape: {
+						kind: Path(""),
+						stroke_cap: Round,
+					},
+					input: { pick: Pick(NotPickable) },
+					extra_attrs: [
+						Engine.attr_presence("shape-path", ring_path),
+						Engine.attr_s("stroke-color", props.tone.map(progress_tone_token)),
+						Engine.attr_presence("stroke-width", ring_stroke_width),
+						Engine.attr_presence("opacity", ring_opacity),
+						Engine.attr_presence("transform", ring_transform),
+						Engine.attr_presence("transition", ring_transition),
+					],
+				}),
+			],
+		)
+	}
+
+	## Pure-Roc Fluent 2 dual-handle range slider (`range-slider.md`) with optional
+	## inline normalized histogram (`shape-bars`), centered 22 DIP thumbs over a
+	## `9..(W-9)` travel span, WinUI inner-thumb scale transitions (167/250 ms),
+	## keyboard stepping, and UIA `Role::Group` + dual `Role::Slider` thumbs.
+	range_slider : Signal(ctx, RangeValue), RangeSliderProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	range_slider = |value, props, tokens| {
+		domain = normalize_range(props.range, props.step)
+		Engine.state(
+			{
+				dragging: NotDragging,
+				hovered_track: Bool.False,
+				hovered_low: Bool.False,
+				hovered_high: Bool.False,
+				focused_low: Bool.False,
+				focused_high: Bool.False,
+			},
+			|local| {
+				value_l = value.lift()
+				label_l = props.label.lift()
+				bins_l = props.bins.lift()
+				enabled_l = props.enabled.lift()
+				tokens_l = tokens.lift()
+				on_change_l = props.on_change.lift()
+
+				clamped = value_l.map(|v| clamp_range_value(v, domain))
+				drag_ctx = { value: clamped, local: local.signal(), enabled: enabled_l }.Engine.Signal
+
+				on_track_hover = local.set_value(|s, hovered_track| { ..s, hovered_track })
+				on_track_down =
+					local.set_value_by(
+						{ value: clamped, enabled: enabled_l }.Engine.Signal,
+						|state, { value: current, enabled }, ev|
+							match ev {
+								Ok(ptr) if enabled =>
+									match choose_drag_thumb(ptr.x_frac, current, domain) {
+										LowThumb => { ..state, dragging: DragLow }
+										HighThumb => { ..state, dragging: DragHigh }
+									}
+								_ => state
+							},
+					)
+						.also(
+							on_change_l.from_payload_by(
+								drag_ctx,
+								|{ value: current, local: s, enabled }, ev|
+									match (ev, s.dragging) {
+										(Ok(ptr), DragLow) if enabled =>
+											apply_thumb_value(current, LowThumb, value_from_frac(ptr.x_frac, domain), domain)
+										(Ok(ptr), DragHigh) if enabled =>
+											apply_thumb_value(current, HighThumb, value_from_frac(ptr.x_frac, domain), domain)
+										_ => current
+									},
+							),
+						)
+				on_track_move = on_change_l.from_payload_by(
+					drag_ctx,
+					|{ value: current, local: s, enabled }, ev|
+						match (ev, s.dragging) {
+							(Ok(ptr), DragLow) if enabled =>
+								apply_thumb_value(current, LowThumb, value_from_frac(ptr.x_frac, domain), domain)
+							(Ok(ptr), DragHigh) if enabled =>
+								apply_thumb_value(current, HighThumb, value_from_frac(ptr.x_frac, domain), domain)
+							_ => current
+						},
+				)
+				on_track_up = local.set_value(|s, _| { ..s, dragging: NotDragging })
+
+				thumb_key_handler = |thumb| on_change_l.from_payload_by(
+					{ value: clamped, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev|
+						match ev {
+							Ok(key_ev) if enabled => step_range_key(current, thumb, key_ev, domain) ?? current
+							_ => current
+						},
+				)
+				thumb_a11y_handler = |thumb| on_change_l.from_payload_by(
+					{ value: clamped, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev|
+						match ev {
+							Ok(act) if enabled => apply_a11y_slider_action(current, thumb, act, domain) ?? current
+							_ => current
+						},
+				)
+
+				has_label = label_l.map(|s| !s.is_empty())
+				has_bins = bins_l.map(|b| !b.is_empty())
+
+				label_elem = Engine.when(
+					has_label,
+					|| Primitive.text(
+						label_l,
+						{
+							layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } }),
+							style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+								|{ enabled, tokens: t }|
+									text_paint_from_preset(
+										t.typography.body,
+										if (enabled) t.slider.label else t.slider.disabled_label,
+										Start,
+										Wrap,
+									),
+							),
+						},
+					),
+					|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+				)
+
+				histogram_elem = Engine.when(
+					has_bins,
+					|| Primitive.canvas(
+						{
+							layout: Engine.const(
+								Primitive.Layout.{
+									layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 },
+									w: Pct(100.0),
+									h: Px(44.0),
+								},
+							),
+							paint: Engine.const(Primitive.Paint.{ fill: NoFill }),
+							a11y: Engine.const(Primitive.A11y.{ hidden: Bool.True }),
+							world: bins_l.map(histogram_world),
+							fit: Fill,
+							y_axis: YUp,
+						},
+						[
+							Primitive.layer({
+								key: "histogram",
+								kind: Rects({
+									x: bins_l.map(|bins| histogram_x(bins.len())),
+									y: Same(Engine.const(0.0)),
+									w: Same(Engine.const(histogram_bar_width)),
+									h: PerMark(bins_l.map(histogram_heights)),
+								}),
+								fill: PerMark(
+									{ count: bins_l.map(|bins| bins.len()), value: clamped, enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+										|{ count, value: current, enabled, tokens: t }| {
+											active_color = if (enabled) t.slider.histogram_active else t.slider.disabled_active
+											muted_color = if (enabled) t.slider.histogram_muted else t.slider.disabled_track
+											histogram_fills(count, current, domain, active_color, muted_color)
+										},
+									),
+								),
+								rect_radius: histogram_bar_radius,
+							}),
+						],
+					),
+					|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+				)
+
+				rail_layout = tokens_l.map(
+					|t| Primitive.Layout.{
+						pos: Absolute,
+						inset: Primitive.Insets.{ top: Px(if (t.high_contrast) 15.0 else 14.0), right: Px(0.0), left: Px(0.0) },
+						h: Px(if (t.high_contrast) 2.0 else 4.0),
+					},
+				)
+				rail_paint = { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+					|{ enabled, tokens: t }| Primitive.Paint.{
+						fill: Color(if (enabled) t.slider.track else t.slider.disabled_track),
+						radius: if (t.high_contrast) 1.0 else 2.0,
+					},
+				)
+
+				active_rail_layout = clamped.map(
+					|current| {
+						low_pct = frac_from_value(current.low, domain) * 100.0
+						high_pct = frac_from_value(current.high, domain) * 100.0
+						Primitive.Layout.{
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(14.0), left: Pct(low_pct) },
+							w: Pct((high_pct - low_pct).max(0.0)),
+							h: Px(4.0),
+						}
+					},
+				)
+				active_rail_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+					|{ local: s, enabled, tokens: t }| {
+						is_pressed = s.dragging != NotDragging
+						is_hovered = s.hovered_track or s.hovered_low or s.hovered_high
+						color = if !enabled {
+							t.slider.disabled_active
+						} else if is_pressed {
+							t.slider.active_pressed
+						} else if is_hovered {
+							t.slider.active_hover
+						} else {
+							t.slider.active
+						}
+						Primitive.Paint.{ fill: Color(color) }
+					},
+				)
+
+				make_thumb = |thumb| {
+					thumb_layout = clamped.map(
+						|current| {
+							v = match thumb {
+								LowThumb => current.low
+								HighThumb => current.high
+							}
+							pct = frac_from_value(v, domain) * 100.0
+							Primitive.Layout.{
+								dir: Stack,
+								align: Center,
+								justify: Center,
+								pos: Absolute,
+								inset: Primitive.Insets.{ top: Px(0.0), left: Pct(pct) },
+								layout_margin: Primitive.Edges.{ top: 5.0, right: 0.0, bottom: 0.0, left: -11.0 },
+								w: Px(22.0),
+								h: Px(22.0),
+							}
+						},
+					)
+					thumb_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+						|{ local: s, enabled, tokens: t }| {
+							is_focused = match thumb {
+								LowThumb => s.focused_low
+								HighThumb => s.focused_high
+							}
+							Primitive.Paint.{
+								fill: Color(if (enabled) t.slider.thumb_outer else t.slider.disabled_thumb),
+								border_color: Color(if (is_focused) t.focus_outer else if (enabled) t.slider.thumb_border else t.slider.disabled_thumb),
+								border_width: Uniform(if (is_focused) 2.0 else 1.0),
+								radius: 11.0,
+								cursor: if (enabled) EwResize else Default,
+							}
+						},
+					)
+					thumb_a11y = { value: clamped, label: label_l, enabled: enabled_l }.Engine.Signal.map(
+						|{ value: current, label, enabled }| {
+							(v, prefix, min_v, max_v) = match thumb {
+								LowThumb => (current.low, "Minimum", domain.min, current.high)
+								HighThumb => (current.high, "Maximum", current.low, domain.max)
+							}
+							name = if (label.is_empty()) prefix else "${prefix} ${label}"
+							Primitive.A11y.{
+								role: Role(Slider),
+								name,
+								disabled: !enabled,
+								value_now: Val(v.to_f64()),
+								value_min: Val(min_v.to_f64()),
+								value_max: Val(max_v.to_f64()),
+								value_step: Val(domain.step.to_f64()),
+								value_text: v.to_str(),
+								actions: if (enabled) [Focus, SetValue, Increment, Decrement] else [],
+							}
+						},
+					)
+					hover_h = match thumb {
+						LowThumb => local.set_value(|s, hovered_low| { ..s, hovered_low })
+						HighThumb => local.set_value(|s, hovered_high| { ..s, hovered_high })
+					}
+					focus_h = match thumb {
+						LowThumb => local.set_value(|s, focused_low| { ..s, focused_low })
+						HighThumb => local.set_value(|s, focused_high| { ..s, focused_high })
+					}
+					# WinUI 12 DIP inner ellipse scaled: 0.86 (10.32) rest, 1.167 (14) hover/focused/disabled, 0.71 (8.52) pressed.
+					inner_dot = Primitive.shape({
+						layout: Engine.const(Primitive.Layout.{ w: Px(12.0), h: Px(12.0) }),
+						shape: { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+							|{ local: s, enabled, tokens: t }| {
+								is_dragging = match (thumb, s.dragging) {
+									(LowThumb, DragLow) => Bool.True
+									(HighThumb, DragHigh) => Bool.True
+									_ => Bool.False
+								}
+								is_hovered = match thumb {
+									LowThumb => s.hovered_low or s.focused_low
+									HighThumb => s.hovered_high or s.focused_high
+								}
+								(scale, duration_ms, color) = if !enabled {
+									(1.167, FluentTokens.control_fast_ms, t.slider.disabled_active)
+								} else if is_dragging {
+									(0.71, FluentTokens.control_normal_ms, t.slider.thumb_inner_pressed)
+								} else if is_hovered {
+									(1.167, FluentTokens.control_normal_ms, t.slider.thumb_inner_hover)
+								} else {
+									(0.86, FluentTokens.control_fast_ms, t.slider.thumb_inner)
+								}
+								Primitive.ShapePaint.{
+									kind: Circle,
+									fill: Color(color),
+									scale,
+									transitions: motion_transitions(t.reduced_motion, [{ prop: "scale", duration_ms, ease: EaseOut }]),
+								}
+							},
+						),
+					})
+					Primitive.box(
+						{
+							layout: thumb_layout,
+							paint: thumb_paint,
+							a11y: thumb_a11y,
+							input: {
+								focusable: enabled_l,
+								on_hover_change: Handle(hover_h),
+								on_focus_change: Handle(focus_h),
+								on_key_down: Handle(thumb_key_handler(thumb)),
+								on_a11y_action: Handle(thumb_a11y_handler(thumb)),
+							},
+						},
+						[inner_dot],
+					)
+				}
+
+				# Overlay box inset 9 DIP on left/right so `left: pct%` + `margin-left: -11`
+				# centers each 22 DIP thumb at `9 + ratio * (W - 18)` even when `low == high`.
+				travel_overlay = Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								dir: Stack,
+								pos: Absolute,
+								inset: Primitive.Insets.{ top: Px(0.0), right: Px(9.0), bottom: Px(0.0), left: Px(9.0) },
+							},
+						),
+					},
+					[
+						Primitive.box(
+							{
+								layout: active_rail_layout,
+								paint: active_rail_paint,
+							},
+							[],
+						),
+						make_thumb(LowThumb),
+						make_thumb(HighThumb),
+					],
+				)
+
+				track = Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								dir: Stack,
+								w: Pct(100.0),
+								h: Px(32.0),
+							},
+						),
+						paint: enabled_l.map(|enabled| Primitive.Paint.{ cursor: if (enabled) Pointer else Default }),
+						input: {
+							capture_pointer: CaptureOnPress,
+							on_hover_change: Handle(on_track_hover),
+							on_pointer_down: Handle(on_track_down),
+							on_pointer_move: Handle(on_track_move),
+							on_pointer_up: Handle(on_track_up),
+						},
+					},
+					[
+						Primitive.box({ layout: rail_layout, paint: rail_paint }, []),
+						travel_overlay,
+					],
+				)
+
+				Primitive.box(
+					{
+						reference: props.reference,
+						layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 0.0, w: Pct(100.0) }),
+						a11y: { label: label_l, enabled: enabled_l }.Engine.Signal.map(
+							|{ label: name, enabled }| Primitive.A11y.{
+								role: Role(Group),
+								name,
+								disabled: !enabled,
+							},
+						),
+						extra_attrs: [Engine.attr("spec-kind", "range-slider")].concat(system_facts_attrs(props.on_system_facts)),
+					},
+					[label_elem, histogram_elem, track],
+				)
+			},
+		)
+	}
+
+	## Self-hosted Fluent 2 dual-handle range slider (`range-slider.md`) with token-colored
+	## histogram preview and native state paint (0 `with_system_facts`, drag-only `Engine.state`).
+	hosted_range_slider : Signal(ctx, RangeValue), RangeSliderProps(ctx) -> Elem(ctx)
+	hosted_range_slider = |value, props| {
+		domain = normalize_range(props.range, props.step)
+		Engine.state(
+			NotDragging,
+			|dragging| {
+				value_l = value.lift()
+				label_l = props.label.lift()
+				bins_l = props.bins.lift()
+				enabled_l = props.enabled.lift()
+				on_change_l = props.on_change.lift()
+
+				clamped = value_l.map(|v| clamp_range_value(v, domain))
+				drag_ctx = { value: clamped, dragging: dragging.signal(), enabled: enabled_l }.Engine.Signal
+
+				on_track_down =
+					dragging.set_value_by(
+						{ value: clamped, enabled: enabled_l }.Engine.Signal,
+						|state, { value: current, enabled }, ev|
+							match ev {
+								Ok(ptr) if enabled =>
+									match choose_drag_thumb(ptr.x_frac, current, domain) {
+										LowThumb => DragLow
+										HighThumb => DragHigh
+									}
+								_ => state
+							},
+					)
+						.also(
+							on_change_l.from_payload_by(
+								drag_ctx,
+								|{ value: current, dragging: mode, enabled }, ev|
+									match (ev, mode) {
+										(Ok(ptr), DragLow) if enabled =>
+											apply_thumb_value(current, LowThumb, value_from_frac(ptr.x_frac, domain), domain)
+										(Ok(ptr), DragHigh) if enabled =>
+											apply_thumb_value(current, HighThumb, value_from_frac(ptr.x_frac, domain), domain)
+										_ => current
+									},
+							),
+						)
+				on_track_move = on_change_l.from_payload_by(
+					drag_ctx,
+					|{ value: current, dragging: mode, enabled }, ev|
+						match (ev, mode) {
+							(Ok(ptr), DragLow) if enabled =>
+								apply_thumb_value(current, LowThumb, value_from_frac(ptr.x_frac, domain), domain)
+							(Ok(ptr), DragHigh) if enabled =>
+								apply_thumb_value(current, HighThumb, value_from_frac(ptr.x_frac, domain), domain)
+							_ => current
+						},
+				)
+				on_track_up = dragging.set_value(|_, _| NotDragging)
+
+				thumb_key_handler = |thumb| on_change_l.from_payload_by(
+					{ value: clamped, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev|
+						match ev {
+							Ok(key_ev) if enabled => step_range_key(current, thumb, key_ev, domain) ?? current
+							_ => current
+						},
+				)
+				thumb_a11y_handler = |thumb| on_change_l.from_payload_by(
+					{ value: clamped, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev|
+						match ev {
+							Ok(act) if enabled => apply_a11y_slider_action(current, thumb, act, domain) ?? current
+							_ => current
+						},
+				)
+
+				has_label = label_l.map(|s| !s.is_empty())
+				has_bins = bins_l.map(|b| !b.is_empty())
+
+				label_elem = Engine.when(
+					has_label,
+					|| Primitive.static_text(
+						label_l,
+						{
+							layout: { layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } },
+							style: {
+								text_style: "body",
+								color_token: "@text.primary",
+								disabled_color: "@text.disabled",
+								align: Start,
+								wrap: Wrap,
+							},
+						},
+					),
+					|| empty_static_box(),
+				)
+
+				bar_items = { bins: bins_l, value: clamped, enabled: enabled_l }.Engine.Signal.map(
+					|{ bins, value: current, enabled }| hosted_histogram_bars(bins, current, domain, enabled),
+				)
+				histogram_elem = Engine.when(
+					has_bins,
+					|| Primitive.static_box(
+						{
+							layout: {
+								dir: Row,
+								gap: 2.0,
+								align: End,
+								layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 },
+								w: Pct(100.0),
+								h: Px(44.0),
+							},
+							a11y: { hidden: Bool.True },
+						},
+						[
+							Engine.each(
+								bar_items,
+								|bar| bar.key,
+								|row| {
+									bar = row.item()
+									Primitive.static_box(
+										{
+											layout: { grow: 1.0, shrink: 1.0 },
+											paint: { radius: 2.0 },
+											extra_attrs: [
+												Engine.attr_s("layout-h", bar.map(|b| b.height_pct)),
+												Engine.attr_s("fill", bar.map(|b| b.fill_token)),
+											],
+										},
+										[],
+									)
+								},
+							),
+						],
+					),
+					|| empty_static_box(),
+				)
+
+				active_rail_inset = clamped.map(
+					|current| {
+						low_pct = frac_from_value(current.low, domain) * 100.0
+						"14,,,${low_pct.to_str()}%"
+					},
+				)
+				active_rail_width = clamped.map(
+					|current| {
+						low_pct = frac_from_value(current.low, domain) * 100.0
+						high_pct = frac_from_value(current.high, domain) * 100.0
+						"${(high_pct - low_pct).max(0.0).to_str()}%"
+					},
+				)
+
+				make_thumb = |thumb| {
+					thumb_inset = clamped.map(
+						|current| {
+							v = match thumb {
+								LowThumb => current.low
+								HighThumb => current.high
+							}
+							pct = frac_from_value(v, domain) * 100.0
+							"0,,,${pct.to_str()}%"
+						},
+					)
+					thumb_name = label_l.map(
+						|label| {
+							prefix = match thumb {
+								LowThumb => "Minimum"
+								HighThumb => "Maximum"
+							}
+							if (label.is_empty()) prefix else "${prefix} ${label}"
+						},
+					)
+					thumb_val = clamped.map(
+						|current| match thumb {
+							LowThumb => current.low
+							HighThumb => current.high
+						},
+					)
+					thumb_min = clamped.map(
+						|current| match thumb {
+							LowThumb => domain.min.to_str()
+							HighThumb => current.low.to_str()
+						},
+					)
+					thumb_max = clamped.map(
+						|current| match thumb {
+							LowThumb => current.high.to_str()
+							HighThumb => domain.max.to_str()
+						},
+					)
+					dot_scale = { dragging: dragging.signal(), enabled: enabled_l }.Engine.Signal.map(
+						|{ dragging: mode, enabled }|
+							if !enabled {
+								"1.167"
+							} else {
+								is_dragging = match (thumb, mode) {
+									(LowThumb, DragLow) => Bool.True
+									(HighThumb, DragHigh) => Bool.True
+									_ => Bool.False
+								}
+								if (is_dragging) "0.71" else "0.86"
+							},
+					)
+					inner_dot = Primitive.static_shape({
+						layout: { w: Px(12.0), h: Px(12.0) },
+						shape: {
+							kind: Circle,
+							fill_token: "@slider.thumb.inner",
+							hover_fill: "@slider.thumb.inner.hover",
+							pressed_fill: "@slider.thumb.inner.pressed",
+							disabled_fill: "@slider.disabled.fill",
+							transitions: [{ prop: "scale", duration_ms: FluentTokens.control_fast_ms, ease: EaseOut }],
+						},
+						extra_attrs: [
+							Engine.attr("state-inherit", "parent"),
+							Engine.attr_s("scale", dot_scale),
+						],
+					})
+					Primitive.static_box(
+						{
+							layout: {
+								dir: Stack,
+								align: Center,
+								justify: Center,
+								pos: Absolute,
+								layout_margin: Primitive.Edges.{ top: 5.0, right: 0.0, bottom: 0.0, left: -11.0 },
+								w: Px(22.0),
+								h: Px(22.0),
+							},
+							paint: {
+								fill_token: "@slider.thumb.fill",
+								disabled_fill: "@slider.thumb.fill",
+								border_token: "@slider.thumb.border",
+								disabled_border: "@slider.thumb.fill",
+								focus_border: "@stroke.focus.outer",
+								border_width: Uniform(1.0),
+								radius: 11.0,
+							},
+							a11y: {
+								role: Role(Slider),
+								value_step: Val(domain.step.to_f64()),
+							},
+							input: {
+								focusable: FocusableS(enabled_l),
+								on_key_down: Handle(thumb_key_handler(thumb)),
+								on_a11y_action: Handle(thumb_a11y_handler(thumb)),
+							},
+							extra_attrs: [
+								Engine.attr_s("layout-inset", thumb_inset),
+								Engine.attr_s("cursor", enabled_l.map(|en| if (en) "ew-resize" else "default")),
+								Engine.attr_s("a11y-name", thumb_name),
+								Engine.attr_presence("a11y-disabled", disabled_presence(enabled_l)),
+								Engine.attr_s("a11y-value-now", thumb_val.map(|v| v.to_str())),
+								Engine.attr_s("a11y-value-min", thumb_min),
+								Engine.attr_s("a11y-value-max", thumb_max),
+								Engine.attr_s("a11y-value-text", thumb_val.map(|v| v.to_str())),
+								Engine.attr_presence("a11y-actions", slider_a11y_actions(enabled_l)),
+							],
+						},
+						[inner_dot],
+					)
+				}
+
+				travel_overlay = Primitive.static_box(
+					{
+						layout: {
+							dir: Stack,
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(0.0), right: Px(9.0), bottom: Px(0.0), left: Px(9.0) },
+						},
+						extra_attrs: [Engine.attr("state-inherit", "parent")],
+					},
+					[
+						Primitive.static_box(
+							{
+								layout: {
+									pos: Absolute,
+									h: Px(4.0),
+								},
+								paint: {
+									fill_token: "@slider.fill",
+									hover_fill: "@slider.fill.hover",
+									pressed_fill: "@slider.fill.pressed",
+									disabled_fill: "@slider.disabled.fill",
+								},
+								extra_attrs: [
+									Engine.attr("state-inherit", "parent"),
+									Engine.attr_s("layout-inset", active_rail_inset),
+									Engine.attr_s("layout-w", active_rail_width),
+								],
+							},
+							[],
+						),
+						make_thumb(LowThumb),
+						make_thumb(HighThumb),
+					],
+				)
+
+				track = Primitive.static_box(
+					{
+						layout: {
+							dir: Stack,
+							w: Pct(100.0),
+							h: Px(32.0),
+						},
+						input: {
+							capture_pointer: CaptureOnPress,
+							on_pointer_down: Handle(on_track_down),
+							on_pointer_move: Handle(on_track_move),
+							on_pointer_up: Handle(on_track_up),
+						},
+						extra_attrs: [
+							Engine.attr("state-inherit", "parent"),
+							Engine.attr_s("cursor", pointer_cursor_sig(enabled_l)),
+						],
+					},
+					[
+						Primitive.static_box(
+							{
+								layout: {
+									pos: Absolute,
+									inset: Primitive.Insets.{ top: Px(14.0), right: Px(0.0), left: Px(0.0) },
+									h: Px(4.0),
+								},
+								paint: {
+									fill_token: "@slider.track",
+									hover_fill: "@slider.track.hover",
+									disabled_fill: "@slider.disabled.track",
+									radius: 2.0,
+								},
+								extra_attrs: [Engine.attr("state-inherit", "parent")],
+							},
+							[],
+						),
+						travel_overlay,
+					],
+				)
+
+				Primitive.static_box(
+					{
+						reference: props.reference,
+						layout: { dir: Column, w: Pct(100.0) },
+						a11y: { role: Role(Group) },
+						extra_attrs: [
+							Engine.attr("spec-kind", "range-slider"),
+							Engine.attr_presence("a11y-name", optional_str_sig(label_l)),
+							Engine.attr_presence("a11y-disabled", disabled_presence(enabled_l)),
+						],
+					},
+					[label_elem, histogram_elem, track],
+				)
+			},
+		)
+	}
+
+	## Pure-Roc Fluent 2 single-line text field (`text-field.md`) with optional header
+	## (4 DIP gap), 32 DIP box, 2 DIP focus/error bottom underline (2 DIP all sides in HC),
+	## snapped transitions, focused clear button (`U+E894`), and validation feedback.
+	text_field : Signal(ctx, Str), TextFieldProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	text_field = |value, props, tokens| text_field_view(value, props, Bool.True, tokens)
+
+	## Self-hosted Fluent 2 single-line text field wrapped in a single outer `prim-box`
+	## element, driven by host `@field.*` and `@text.*` tokens (0 `with_system_facts`, focus-only `Engine.state`).
+	hosted_text_field : Signal(ctx, Str), TextFieldProps(ctx) -> Elem(ctx)
+	hosted_text_field = |value, props| {
+		is_invalid = props.feedback.map(is_feedback_invalid)
+		Primitive.static_box(
+			{
+				reference: props.reference,
+				layout: FluentControls.control_width_layout(props.width),
+				a11y: { read_only: props.read_only },
+				extra_attrs: [
+					Engine.attr("spec-kind", "text-field"),
+					Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
+					Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+					Engine.attr_presence("a11y-invalid", true_presence(is_invalid)),
+				],
+			},
+			[hosted_text_field_body(value, props)],
+		)
+	}
+
+	## Pure-Roc Fluent 2 multiline text area (`text-field.md`) supporting `ReadOnly`
+	## and `Editable` modes, `AutoRows` / `Fixed` / `Fill` height sizing, optional
+	## header label, validation feedback, and `reference` forwarding.
+	text_area : Signal(ctx, Str), TextAreaProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	text_area = |value, props, tokens| text_area_view(value, props, Bool.True, tokens)
+
+	## Self-hosted Fluent 2 multiline text area wrapped in a single outer `prim-box`
+	## element, driven by host `@field.*` and `@text.*` tokens (0 `with_system_facts`, focus-only `Engine.state`).
+	hosted_text_area : Signal(ctx, Str), TextAreaProps(ctx) -> Elem(ctx)
+	hosted_text_area = |value, props| {
+		editable = match props.mode {
+			ReadOnly => Bool.False
+			Editable(_) => Bool.True
+		}
+		outer_layout = match props.height {
+			Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_h: Px(60.0) }
+			AutoRows | Fixed(_) => Primitive.Layout.{ dir: Column, w: Pct(100.0) }
+		}
+		is_invalid = props.feedback.map(is_feedback_invalid)
+		Primitive.static_box(
+			{
+				reference: props.reference,
+				layout: outer_layout,
+				a11y: { read_only: !editable },
+				extra_attrs: [
+					Engine.attr("spec-kind", "text-area"),
+					Engine.attr("editable", bool_word(editable)),
+					Engine.attr("height", FluentControls.control_height_word(props.height)),
+					Engine.attr("rows", props.rows.to_str()),
+					Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
+					Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+					Engine.attr_presence("a11y-invalid", true_presence(is_invalid)),
+				],
+			},
+			[hosted_text_area_body(value, props)],
+		)
+	}
+
+	## Pure-Roc Fluent 2 standalone Segoe Fluent Icons vector glyph colored by semantic tone.
+	icon : IconProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	icon = |props, tokens| {
+		clamped_size = props.size.max(8).min(256).to_f32()
+		a11y = match props.description {
+			Decorative => Engine.const(Primitive.A11y.{})
+			Described({ label, details }) => { label, details }.Engine.Signal.map(
+				|{ label: name, details: description }| Primitive.A11y.{
+					role: Role(Image),
+					name,
+					description,
+				},
+			)
+		}
+		glyph_style = { tone: props.tone, tokens }.Engine.Signal.map(
+			|{ tone, tokens: t }| Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: clamped_size,
+				font_weight: 400,
+				color: icon_tone_color(t, tone),
+				align: Center,
+				wrap: NoWrap,
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						align: Center,
+						justify: Center,
+						w: Px(clamped_size),
+						h: Px(clamped_size),
+						shrink: 0.0,
+					},
+				),
+				a11y,
+				extra_attrs: [Engine.attr("spec-kind", "icon")].concat(props.extra_attrs),
+			},
+			[
+				Primitive.text(props.glyph.map(glyph_to_str), { style: glyph_style }),
+			],
+		)
+	}
+
+	## Self-hosted Fluent 2 standalone icon as a single `prim-box` driven by host
+	## `@text.*` semantic tokens (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_icon : IconProps(ctx) -> Elem(ctx)
+	hosted_icon = |props| {
+		clamped_size = props.size.max(8).min(256).to_f32()
+		a11y_attrs = match props.description {
+			Decorative => []
+			Described({ label, details }) => [
+				Engine.attr("a11y-role", "image"),
+				Engine.attr_presence("a11y-name", optional_str_sig(label)),
+				Engine.attr_presence("a11y-description", optional_str_sig(details)),
+			]
+		}
+		Primitive.static_box(
+			{
+				layout: {
+					dir: Stack,
+					align: Center,
+					justify: Center,
+					w: Px(clamped_size),
+					h: Px(clamped_size),
+					shrink: 0.0,
+				},
+				extra_attrs: [Engine.attr("spec-kind", "icon")]
+					.concat(a11y_attrs)
+					.concat(props.extra_attrs),
+			},
+			[
+				Primitive.static_text(
+					props.glyph.map(FluentControls.glyph_to_str),
+					{
+						style: {
+							font_family: "Segoe Fluent Icons",
+							font_size: clamped_size,
+							color: host_default_text_color_rgba,
+							align: Center,
+							wrap: NoWrap,
+						},
+						extra_attrs: [Engine.attr_s("color", props.tone.map(semantic_text_token))],
+					},
+				),
+			],
+		)
+	}
+
+	## Pure-Roc Fluent 2 two-state checkbox (`checkbox.md`) with 20x20 box, radius 4,
+	## 1 DIP stroke, accent check SVG path, 8 DIP gap, 32 DIP min-height, and `Role::CheckBox`.
+	checkbox : Signal(ctx, Str), CheckBoxProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	checkbox = |title, props, tokens| checkbox_view(
+		title,
+		props.checked.map(|c| if (c) Checked else Unchecked),
+		props.on_change,
+		props.enabled,
+		props.on_system_facts,
+		tokens,
+	)
+
+	## Self-hosted Fluent 2 two-state checkbox (`checkbox.md`) driven by host `@checkbox.*`
+	## and `@accent.*` tokens with native state inheritance (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_checkbox : Signal(ctx, Str), CheckBoxProps(ctx) -> Elem(ctx)
+	hosted_checkbox = |title, props| hosted_checkbox_view(
+		title,
+		props.checked.map(|c| if (c) Checked else Unchecked),
+		props.on_change,
+		props.enabled,
+	)
+
+	## Pure-Roc Fluent 2 tri-state aggregate checkbox (`checkbox.md`) sending `False`
+	## from `Checked` and `True` from `Unchecked` or `Mixed`.
+	aggregate_checkbox : Signal(ctx, Str), AggregateCheckBoxProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	aggregate_checkbox = |title, props, tokens| checkbox_view(
+		title,
+		props.state,
+		props.on_change,
+		props.enabled,
+		props.on_system_facts,
+		tokens,
+	)
+
+	## Self-hosted Fluent 2 tri-state aggregate checkbox (`checkbox.md`) driven by host
+	## `@checkbox.*` and `@accent.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_aggregate_checkbox : Signal(ctx, Str), AggregateCheckBoxProps(ctx) -> Elem(ctx)
+	hosted_aggregate_checkbox = |title, props| hosted_checkbox_view(
+		title,
+		props.state,
+		props.on_change,
+		props.enabled,
+	)
+
+	## Pure-Roc Fluent 2 toggle switch (`toggle-switch.md`) with 40x20 pill track,
+	## 12/14/17x14 animated knob, 12 DIP gap, 32 DIP min-height, and `Role::CheckBox`.
+	toggle_switch : Signal(ctx, Str), ToggleSwitchProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	toggle_switch = |title, props, tokens| Engine.state(
+		{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+		|local| {
+			title_l = title.lift()
+			checked_l = props.checked.lift()
+			enabled_l = props.enabled.lift()
+			tokens_l = tokens.lift()
+			on_change_l = props.on_change.lift()
+
+			on_hover = local.set_value(|s, hovered| { ..s, hovered })
+			on_focus = local.set_value(|s, focused| { ..s, focused })
+			on_down = local.set_value(|s, ev| if (ev.is_ok()) { ..s, pressed: Bool.True } else s)
+			on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+			on_click_raw = on_change_l.from_payload_by(
+				{ checked: checked_l, enabled: enabled_l }.Engine.Signal,
+				|{ checked, enabled }, _| if (enabled) !checked else checked,
+			)
+
+			visual = { local: local.signal(), checked: checked_l, enabled: enabled_l, tokens: tokens_l }.Engine.Signal
+			root_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+				|{ local: s, enabled, tokens: t }| Primitive.Paint.{
+					border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+					border_width: if (s.focused) Uniform(2.0) else Uniform(0.0),
+					radius: 7.0,
+					cursor: if (enabled) Pointer else Default,
+				},
+			)
+			track_layout = visual.map(
+				|{ local: s, checked, enabled, tokens: t }| {
+					vs = control_visual_state(enabled, s.hovered, s.pressed)
+					has_border = !checked or t.high_contrast
+					base_pad = match vs {
+						Pressed => 2.0
+						Hover => 2.0
+						Rest | Disabled => 3.0
+					}
+					pad_x = if (has_border) base_pad else base_pad + 1.0
+					Primitive.Layout.{
+						dir: Row,
+						align: Center,
+						justify: if (checked) End else Start,
+						pad: Primitive.Edges.{ top: 0.0, right: pad_x, bottom: 0.0, left: pad_x },
+						w: Px(40.0),
+						h: Px(20.0),
+						shrink: 0.0,
+					}
+				},
+			)
+			track_paint = visual.map(
+				|{ local: s, checked, enabled, tokens: t }| {
+					vs = control_visual_state(enabled, s.hovered, s.pressed)
+					st = toggle_switch_state_tokens(t, checked, vs)
+					has_border = !checked or t.high_contrast
+					Primitive.Paint.{
+						fill: if (st.track_fill.a > 0) Color(st.track_fill) else NoFill,
+						border_color: if (has_border and st.track_border.a > 0) Color(st.track_border) else NoBorder,
+						border_width: Uniform(if (has_border) 1.0 else 0.0),
+						radius: 10.0,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.control_faster_ms, ease: Linear }]),
+					}
+				},
+			)
+			knob_layout = { local: local.signal(), enabled: enabled_l }.Engine.Signal.map(
+				|{ local: s, enabled }| {
+					(kw, kh) = match control_visual_state(enabled, s.hovered, s.pressed) {
+						Pressed => (17.0, 14.0)
+						Hover => (14.0, 14.0)
+						Rest | Disabled => (12.0, 12.0)
+					}
+					Primitive.Layout.{
+						w: Px(kw),
+						h: Px(kh),
+						shrink: 0.0,
+					}
+				},
+			)
+			knob_paint = visual.map(
+				|{ local: s, checked, enabled, tokens: t }| {
+					vs = control_visual_state(enabled, s.hovered, s.pressed)
+					st = toggle_switch_state_tokens(t, checked, vs)
+					Primitive.Paint.{
+						fill: Color(st.knob),
+						radius: 7.0,
+						transitions: motion_transitions(
+							t.reduced_motion,
+							[
+								{ prop: "width", duration_ms: FluentTokens.control_faster_ms, ease: EaseOut },
+								{ prop: "height", duration_ms: FluentTokens.control_faster_ms, ease: EaseOut },
+							],
+						),
+					}
+				},
+			)
+			label_style = visual.map(
+				|{ local: s, checked, enabled, tokens: t }| {
+					vs = control_visual_state(enabled, s.hovered, s.pressed)
+					st = toggle_switch_state_tokens(t, checked, vs)
+					text_paint_from_preset(t.typography.body, st.label, Start, Wrap)
+				},
+			)
+			a11y = { title: title_l, checked: checked_l, enabled: enabled_l }.Engine.Signal.map(
+				|{ title: name, checked, enabled }| Primitive.A11y.{
+					role: Role(CheckBox),
+					name,
+					checked: Checked(if (checked) Checked else Unchecked),
+					disabled: !enabled,
+					actions: if (enabled) [Click, Focus] else [],
+				},
+			)
+			Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Row,
+							gap: 12.0,
+							align: Center,
+							min_h: Px(32.0),
+						},
+					),
+					paint: root_paint,
+					a11y,
+					input: {
+						focusable: enabled_l,
+						on_click: OnClickRaw(on_click_raw),
+						on_hover_change: Handle(on_hover),
+						on_focus_change: Handle(on_focus),
+						on_pointer_down: Handle(on_down),
+						on_pointer_up: Handle(on_up),
+					},
+					extra_attrs: [Engine.attr("spec-kind", "toggle-switch")].concat(system_facts_attrs(props.on_system_facts)),
+				},
+				[
+					Primitive.box(
+						{ layout: track_layout, paint: track_paint },
+						[Primitive.box({ layout: knob_layout, paint: knob_paint }, [])],
+					),
+					Primitive.text(title_l, { layout: Engine.const(Primitive.Layout.{ shrink: 1.0 }), style: label_style }),
+				],
+			)
+		},
+	)
+
+	## Self-hosted Fluent 2 toggle switch (`toggle-switch.md`) driven by host `@toggle.*`
+	## and `@accent.*` tokens with native state inheritance (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_toggle_switch : Signal(ctx, Str), ToggleSwitchProps(ctx) -> Elem(ctx)
+	hosted_toggle_switch = |title, props| {
+		on_click_raw = props.on_change.from_payload_by(
+			{ checked: props.checked, enabled: props.enabled }.Engine.Signal,
+			|{ checked, enabled }, _| if (enabled) !checked else checked,
+		)
+		off_track = Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					align: Center,
+					justify: Start,
+					pad: Primitive.Edges.{ top: 0.0, right: 3.0, bottom: 0.0, left: 3.0 },
+					w: Px(40.0),
+					h: Px(20.0),
+					shrink: 0.0,
+				},
+				paint: {
+					fill_token: "@toggle.off.fill",
+					hover_fill: "@control.alt.tertiary",
+					pressed_fill: "@control.alt.quaternary",
+					disabled_fill: "@subtle.disabled",
+					border_token: "@toggle.off.border",
+					hover_border: "@toggle.off.border",
+					pressed_border: "@toggle.off.border",
+					disabled_border: "@stroke.control.strong.disabled",
+					border_width: Uniform(1.0),
+					radius: 10.0,
+				},
+				extra_attrs: [Engine.attr("state-inherit", "parent")],
+			},
+			[
+				Primitive.static_box(
+					{
+						layout: { w: Px(12.0), h: Px(12.0), shrink: 0.0 },
+						paint: {
+							fill_token: "@toggle.off.knob",
+							disabled_fill: "@text.disabled",
+							radius: 6.0,
+						},
+						extra_attrs: [Engine.attr("state-inherit", "parent")],
+					},
+					[],
+				),
+			],
+		)
+		on_track = Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					align: Center,
+					justify: End,
+					pad: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 0.0, left: 4.0 },
+					w: Px(40.0),
+					h: Px(20.0),
+					shrink: 0.0,
+				},
+				paint: {
+					fill_token: "@toggle.on.fill",
+					hover_fill: "@accent.secondary",
+					pressed_fill: "@accent.tertiary",
+					disabled_fill: "@accent.disabled",
+					border_token: "@toggle.on.fill",
+					hover_border: "@accent.secondary",
+					pressed_border: "@accent.tertiary",
+					disabled_border: "@accent.disabled",
+					border_width: Uniform(1.0),
+					radius: 10.0,
+				},
+				extra_attrs: [Engine.attr("state-inherit", "parent")],
+			},
+			[
+				Primitive.static_box(
+					{
+						layout: { w: Px(12.0), h: Px(12.0), shrink: 0.0 },
+						paint: {
+							fill_token: "@toggle.on.knob",
+							disabled_fill: "@text.on-accent.disabled",
+							radius: 6.0,
+						},
+						extra_attrs: [Engine.attr("state-inherit", "parent")],
+					},
+					[],
+				),
+			],
+		)
+		Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					gap: 12.0,
+					align: Center,
+					shrink: 0.0,
+					min_h: Px(32.0),
+				},
+				paint: {
+					border_token: "@subtle.transparent",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
+					radius: 7.0,
+				},
+				a11y: { role: Role(CheckBox) },
+				input: {
+					focusable: FocusableS(props.enabled),
+					capture_pointer: CaptureOnPress,
+					on_click: OnClickRaw(on_click_raw),
+				},
+				extra_attrs: [
+					Engine.attr("spec-kind", "toggle-switch"),
+					Engine.attr_presence("a11y-name", optional_str_sig(title)),
+					Engine.attr_s("a11y-checked", props.checked.map(bool_word)),
+					Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+					Engine.attr_presence("a11y-actions", click_focus_actions(props.enabled)),
+					Engine.attr_s("cursor", pointer_cursor_sig(props.enabled)),
+				],
+			},
+			[
+				Engine.when(props.checked, || on_track, || off_track),
+				Primitive.static_text(
+					title,
+					{
+						layout: { shrink: 1.0 },
+						style: {
+							text_style: "body",
+							color_token: "@text.primary",
+							disabled_color: "@text.disabled",
+							align: Start,
+							wrap: Wrap,
+						},
+					},
+				),
+			],
+		)
+	}
+
+	## Pure-Roc Fluent 2 radio button group (`radio-group.md`) with optional header,
+	## 20x20 circles, 8 DIP label gap, wrapping arrow-key navigation, and `Role::Group` + `Role::Radio`.
+	radio_group : RadioGroupProps(ctx), List(RadioItem(ctx)), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	radio_group = |props, items, tokens| {
+		items_enabled = items.fold(
+			Engine.const([]),
+			|acc, item| { list: acc, enabled: item.enabled }.Engine.Signal.map(
+				|{ list, enabled }| list.append({ key: item.key, enabled }),
+			),
+		)
+		has_label = props.label.map(|s| !s.is_empty())
+		header_elem = Engine.when(
+			has_label,
+			|| Primitive.text(
+				props.label,
+				{
+					style: { enabled: props.enabled, tokens }.Engine.Signal.map(
+						|{ enabled, tokens: t }|
+							text_paint_from_preset(
+								t.typography.body,
+								if (enabled) t.radio.header else t.radio.header_disabled,
+								Start,
+								Wrap,
+							),
+					),
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		radio_nodes = fresh_map(
+			items,
+			|item| radio_item_view(
+				item,
+				props.selected,
+				props.enabled,
+				items_enabled,
+				props.on_select,
+				tokens,
+			),
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 8.0 }),
+				a11y: { label: props.label, enabled: props.enabled }.Engine.Signal.map(
+					|{ label: name, enabled }| Primitive.A11y.{
+						role: Role(Group),
+						name,
+						disabled: !enabled,
+					},
+				),
+				extra_attrs: [
+					Engine.attr("spec-kind", "radio-group"),
+					Engine.attr_s("spec-selected", props.selected),
+				].concat(props.extra_attrs),
+			},
+			[header_elem].concat(radio_nodes),
+		)
+	}
+
+	## Self-hosted Fluent 2 radio button group (`radio-group.md`) driven by host `@accent.*`
+	## and `@control.alt.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_radio_group : RadioGroupProps(ctx), List(RadioItem(ctx)) -> Elem(ctx)
+	hosted_radio_group = |props, items| {
+		items_enabled = items.fold(
+			Engine.const([]),
+			|acc, item| { list: acc, enabled: item.enabled }.Engine.Signal.map(
+				|{ list, enabled }| list.append({ key: item.key, enabled }),
+			),
+		)
+		has_label = props.label.map(|s| !s.is_empty())
+		header_elem = Engine.when(
+			has_label,
+			|| Primitive.static_text(
+				props.label,
+				{
+					style: {
+						text_style: "body",
+						color_token: "@text.primary",
+						disabled_color: "@text.disabled",
+						align: Start,
+						wrap: Wrap,
+					},
+				},
+			),
+			|| empty_static_box(),
+		)
+		radio_nodes = fresh_map(
+			items,
+			|item| hosted_radio_item_view(
+				item,
+				props.selected,
+				props.enabled,
+				items_enabled,
+				props.on_select,
+			),
+		)
+		Primitive.static_box(
+			{
+				layout: { dir: Column, gap: 8.0, fill_w: Bool.True },
+				a11y: { role: Role(Group) },
+				extra_attrs: [
+					Engine.attr("spec-kind", "radio-group"),
+					Engine.attr_s("spec-selected", props.selected),
+					Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
+					Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+				].concat(props.extra_attrs),
+			},
+			[header_elem].concat(radio_nodes),
+		)
+	}
+
+	## Pure-Roc Fluent 2 single-thumb slider (`range-slider.md`) with optional header,
+	## 4 DIP rail (2 DIP HC), active track, centered 22 DIP thumb over `9..(W-9)`,
+	## pointer drag, keyboard stepping, and UIA `Role::Slider` actions.
+	slider : Signal(ctx, I32), SliderProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	slider = |value, props, tokens| {
+		domain = normalize_range(props.range, props.step)
+		Engine.state(
+			{
+				dragging: Bool.False,
+				hovered_track: Bool.False,
+				hovered_thumb: Bool.False,
+				focused: Bool.False,
+			},
+			|local| {
+				value_l = value.lift()
+				label_l = props.label.lift()
+				enabled_l = props.enabled.lift()
+				tokens_l = tokens.lift()
+				on_change_l = props.on_change.lift()
+
+				clamped = value_l.map(|v| v.max(domain.min).min(domain.max))
+				drag_ctx = { value: clamped, local: local.signal(), enabled: enabled_l }.Engine.Signal
+
+				on_focus = local.set_value(|s, focused| { ..s, focused })
+				on_track_hover = local.set_value(|s, hovered_track| { ..s, hovered_track })
+				on_thumb_hover = local.set_value(|s, hovered_thumb| { ..s, hovered_thumb })
+				on_track_down =
+					local.set_value_by(
+						enabled_l,
+						|s, enabled, ev| match ev {
+							Ok(ptr) if enabled and ptr.button == 0 => { ..s, dragging: Bool.True }
+							_ => s
+						},
+					)
+						.also(
+							on_change_l.from_payload_by(
+								{ value: clamped, enabled: enabled_l }.Engine.Signal,
+								|{ value: current, enabled }, ev| match ev {
+									Ok(ptr) if enabled and ptr.button == 0 => value_from_frac(ptr.x_frac, domain)
+									_ => current
+								},
+							),
+						)
+				on_track_move = on_change_l.from_payload_by(
+					drag_ctx,
+					|{ value: current, local: s, enabled }, ev| match ev {
+						Ok(ptr) if enabled and s.dragging => value_from_frac(ptr.x_frac, domain)
+						_ => current
+					},
+				)
+				on_track_up = local.set_value(|s, _| { ..s, dragging: Bool.False })
+
+				on_key = on_change_l.from_payload_by(
+					{ value: clamped, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev| match ev {
+						Ok(key_ev) if enabled => step_slider_key(current, key_ev, domain) ?? current
+						_ => current
+					},
+				)
+				on_a11y = on_change_l.from_payload_by(
+					{ value: clamped, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev| match ev {
+						Ok(act) if enabled => apply_a11y_single_slider_action(current, act, domain) ?? current
+						_ => current
+					},
+				)
+
+				has_label = label_l.map(|s| !s.is_empty())
+				label_elem = Engine.when(
+					has_label,
+					|| Primitive.text(
+						label_l,
+						{
+							style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+								|{ enabled, tokens: t }|
+									text_paint_from_preset(
+										t.typography.body,
+										if (enabled) t.slider.label else t.slider.disabled_label,
+										Start,
+										Wrap,
+									),
+							),
+						},
+					),
+					|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+				)
+
+				rail_layout = tokens_l.map(
+					|t| Primitive.Layout.{
+						pos: Absolute,
+						inset: Primitive.Insets.{ top: Px(if (t.high_contrast) 15.0 else 14.0), right: Px(0.0), left: Px(0.0) },
+						h: Px(if (t.high_contrast) 2.0 else 4.0),
+					},
+				)
+				rail_paint = { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+					|{ enabled, tokens: t }| Primitive.Paint.{
+						fill: Color(if (enabled) t.slider.track else t.slider.disabled_track),
+						radius: if (t.high_contrast) 1.0 else 2.0,
+					},
+				)
+
+				active_rail_layout = clamped.map(
+					|current| {
+						pct = frac_from_value(current, domain) * 100.0
+						Primitive.Layout.{
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(14.0), left: Px(0.0) },
+							layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: -9.0 },
+							w: Pct(pct),
+							h: Px(4.0),
+						}
+					},
+				)
+				active_rail_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+					|{ local: s, enabled, tokens: t }| {
+						color = if !enabled {
+							t.slider.disabled_active
+						} else if s.dragging {
+							t.slider.active_pressed
+						} else if s.hovered_track or s.hovered_thumb {
+							t.slider.active_hover
+						} else {
+							t.slider.active
+						}
+						Primitive.Paint.{ fill: Color(color), radius: 2.0 }
+					},
+				)
+
+				thumb_layout = clamped.map(
+					|current| {
+						pct = frac_from_value(current, domain) * 100.0
+						Primitive.Layout.{
+							dir: Stack,
+							align: Center,
+							justify: Center,
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(0.0), left: Pct(pct) },
+							layout_margin: Primitive.Edges.{ top: 5.0, right: 0.0, bottom: 0.0, left: -11.0 },
+							w: Px(22.0),
+							h: Px(22.0),
+						}
+					},
+				)
+				thumb_paint = { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+					|{ enabled, tokens: t }| Primitive.Paint.{
+						fill: Color(if (enabled) t.slider.thumb_outer else t.slider.disabled_thumb),
+						border_color: Color(if (enabled) t.slider.thumb_border else t.slider.disabled_thumb),
+						border_width: Uniform(1.0),
+						radius: 11.0,
+						cursor: if (enabled) EwResize else Default,
+					},
+				)
+				inner_dot = Primitive.shape({
+					layout: Engine.const(Primitive.Layout.{ w: Px(12.0), h: Px(12.0) }),
+					shape: { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+						|{ local: s, enabled, tokens: t }| {
+							(scale, duration_ms, color) = if !enabled {
+								(1.167, FluentTokens.control_fast_ms, t.slider.disabled_active)
+							} else if s.dragging {
+								(0.71, FluentTokens.control_normal_ms, t.slider.thumb_inner_pressed)
+							} else if s.hovered_thumb or s.focused {
+								(1.167, FluentTokens.control_normal_ms, t.slider.thumb_inner_hover)
+							} else {
+								(0.86, FluentTokens.control_fast_ms, t.slider.thumb_inner)
+							}
+							Primitive.ShapePaint.{
+								kind: Circle,
+								fill: Color(color),
+								scale,
+								transitions: motion_transitions(t.reduced_motion, [{ prop: "scale", duration_ms, ease: EaseOut }]),
+							}
+						},
+					),
+				})
+				thumb = Primitive.box(
+					{
+						layout: thumb_layout,
+						paint: thumb_paint,
+						input: {
+							on_hover_change: Handle(on_thumb_hover),
+						},
+					},
+					[inner_dot],
+				)
+
+				travel_overlay = Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								dir: Stack,
+								pos: Absolute,
+								inset: Primitive.Insets.{ top: Px(0.0), right: Px(9.0), bottom: Px(0.0), left: Px(9.0) },
+							},
+						),
+						input: {
+							capture_pointer: CaptureOnPress,
+							on_pointer_down: Handle(on_track_down),
+							on_pointer_move: Handle(on_track_move),
+							on_pointer_up: Handle(on_track_up),
+						},
+					},
+					[
+						Primitive.box({ layout: active_rail_layout, paint: active_rail_paint }, []),
+						thumb,
+					],
+				)
+
+				track_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+					|{ local: s, enabled, tokens: t }| Primitive.Paint.{
+						border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+						border_width: if (s.focused) Uniform(2.0) else Uniform(0.0),
+						radius: 4.0,
+						cursor: if (enabled) Pointer else Default,
+					},
+				)
+				track = Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								dir: Stack,
+								w: Pct(100.0),
+								h: Px(32.0),
+							},
+						),
+						paint: track_paint,
+						input: {
+							capture_pointer: CaptureOnPress,
+							on_hover_change: Handle(on_track_hover),
+							on_pointer_down: Handle(on_track_down),
+							on_pointer_move: Handle(on_track_move),
+							on_pointer_up: Handle(on_track_up),
+						},
+					},
+					[
+						Primitive.box({ layout: rail_layout, paint: rail_paint }, []),
+						travel_overlay,
+					],
+				)
+
+				root_a11y = { value: clamped, label: label_l, enabled: enabled_l }.Engine.Signal.map(
+					|{ value: current, label: name, enabled }| Primitive.A11y.{
+						role: Role(Slider),
+						name,
+						disabled: !enabled,
+						value_now: Val(current.to_f64()),
+						value_min: Val(domain.min.to_f64()),
+						value_max: Val(domain.max.to_f64()),
+						value_step: Val(domain.step.to_f64()),
+						value_text: current.to_str(),
+						actions: if (enabled) [Focus, SetValue, Increment, Decrement] else [],
+					},
+				)
+
+				Primitive.box(
+					{
+						reference: props.reference,
+						layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 4.0, w: Pct(100.0) }),
+						a11y: root_a11y,
+						input: {
+							focusable: enabled_l,
+							on_focus_change: Handle(on_focus),
+							on_key_down: Handle(on_key),
+							on_a11y_action: Handle(on_a11y),
+						},
+						extra_attrs: [Engine.attr("spec-kind", "slider")].concat(system_facts_attrs(props.on_system_facts)),
+					},
+					[label_elem, track],
+				)
+			},
+		)
+	}
+
+	## Self-hosted Fluent 2 single-thumb slider (`range-slider.md`) driven by host `@slider.*`
+	## tokens and native state paint (0 `with_system_facts`, drag-only `Engine.state`).
+	hosted_slider : Signal(ctx, I32), SliderProps(ctx) -> Elem(ctx)
+	hosted_slider = |value, props| {
+		domain = normalize_range(props.range, props.step)
+		Engine.state(
+			Bool.False,
+			|dragging| {
+				value_l = value.lift()
+				label_l = props.label.lift()
+				enabled_l = props.enabled.lift()
+				on_change_l = props.on_change.lift()
+
+				clamped = value_l.map(|v| v.max(domain.min).min(domain.max))
+				drag_ctx = { value: clamped, dragging: dragging.signal(), enabled: enabled_l }.Engine.Signal
+
+				on_track_down =
+					dragging.set_value_by(
+						enabled_l,
+						|is_drag, enabled, ev| match ev {
+							Ok(ptr) if enabled and ptr.button == 0 => Bool.True
+							_ => is_drag
+						},
+					)
+						.also(
+							on_change_l.from_payload_by(
+								{ value: clamped, enabled: enabled_l }.Engine.Signal,
+								|{ value: current, enabled }, ev| match ev {
+									Ok(ptr) if enabled and ptr.button == 0 => value_from_frac(ptr.x_frac, domain)
+									_ => current
+								},
+							),
+						)
+				on_track_move = on_change_l.from_payload_by(
+					drag_ctx,
+					|{ value: current, dragging: is_drag, enabled }, ev| match ev {
+						Ok(ptr) if enabled and is_drag => value_from_frac(ptr.x_frac, domain)
+						_ => current
+					},
+				)
+				on_track_up = dragging.set_value(|_, _| Bool.False)
+
+				on_key = on_change_l.from_payload_by(
+					{ value: clamped, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev| match ev {
+						Ok(key_ev) if enabled => step_slider_key(current, key_ev, domain) ?? current
+						_ => current
+					},
+				)
+				on_a11y = on_change_l.from_payload_by(
+					{ value: clamped, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev| match ev {
+						Ok(act) if enabled => apply_a11y_single_slider_action(current, act, domain) ?? current
+						_ => current
+					},
+				)
+
+				has_label = label_l.map(|s| !s.is_empty())
+				label_elem = Engine.when(
+					has_label,
+					|| Primitive.static_text(
+						label_l,
+						{
+							style: {
+								text_style: "body",
+								color_token: "@text.primary",
+								disabled_color: "@text.disabled",
+								align: Start,
+								wrap: Wrap,
+							},
+						},
+					),
+					|| empty_static_box(),
+				)
+
+				pct_str = clamped.map(|current| "${(frac_from_value(current, domain) * 100.0).to_str()}%")
+				thumb_inset = clamped.map(|current| "0,,,${(frac_from_value(current, domain) * 100.0).to_str()}%")
+				dot_scale = { dragging: dragging.signal(), enabled: enabled_l }.Engine.Signal.map(
+					|{ dragging: is_drag, enabled }| if (!enabled) "1.167" else if (is_drag) "0.71" else "0.86",
+				)
+
+				inner_dot = Primitive.static_shape({
+					layout: { w: Px(12.0), h: Px(12.0) },
+					shape: {
+						kind: Circle,
+						fill_token: "@slider.thumb.inner",
+						hover_fill: "@slider.thumb.inner.hover",
+						pressed_fill: "@slider.thumb.inner.pressed",
+						disabled_fill: "@slider.disabled.fill",
+						transitions: [{ prop: "scale", duration_ms: FluentTokens.control_fast_ms, ease: EaseOut }],
+					},
+					extra_attrs: [
+						Engine.attr("state-inherit", "parent"),
+						Engine.attr_s("scale", dot_scale),
+					],
+				})
+				thumb = Primitive.static_box(
+					{
+						layout: {
+							dir: Stack,
+							align: Center,
+							justify: Center,
+							pos: Absolute,
+							layout_margin: Primitive.Edges.{ top: 5.0, right: 0.0, bottom: 0.0, left: -11.0 },
+							w: Px(22.0),
+							h: Px(22.0),
+						},
+						paint: {
+							fill_token: "@slider.thumb.fill",
+							disabled_fill: "@slider.thumb.fill",
+							border_token: "@slider.thumb.border",
+							disabled_border: "@slider.thumb.fill",
+							border_width: Uniform(1.0),
+							radius: 11.0,
+						},
+						extra_attrs: [
+							Engine.attr("state-inherit", "parent"),
+							Engine.attr_s("layout-inset", thumb_inset),
+							Engine.attr_s("cursor", enabled_l.map(|en| if (en) "ew-resize" else "default")),
+						],
+					},
+					[inner_dot],
+				)
+
+				travel_overlay = Primitive.static_box(
+					{
+						layout: {
+							dir: Stack,
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(0.0), right: Px(9.0), bottom: Px(0.0), left: Px(9.0) },
+						},
+						input: {
+							capture_pointer: CaptureOnPress,
+							on_pointer_down: Handle(on_track_down),
+							on_pointer_move: Handle(on_track_move),
+							on_pointer_up: Handle(on_track_up),
+						},
+						extra_attrs: [Engine.attr("state-inherit", "parent")],
+					},
+					[
+						Primitive.static_box(
+							{
+								layout: {
+									pos: Absolute,
+									inset: Primitive.Insets.{ top: Px(14.0), left: Px(0.0) },
+									layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: -9.0 },
+									h: Px(4.0),
+								},
+								paint: {
+									fill_token: "@slider.fill",
+									hover_fill: "@slider.fill.hover",
+									pressed_fill: "@slider.fill.pressed",
+									disabled_fill: "@slider.disabled.fill",
+									radius: 2.0,
+								},
+								extra_attrs: [
+									Engine.attr("state-inherit", "parent"),
+									Engine.attr_s("layout-w", pct_str),
+								],
+							},
+							[],
+						),
+						thumb,
+					],
+				)
+
+				track = Primitive.static_box(
+					{
+						layout: {
+							dir: Stack,
+							w: Pct(100.0),
+							h: Px(32.0),
+						},
+						paint: {
+							border_token: "@subtle.transparent",
+							focus_border: "@stroke.focus.outer",
+							border_width: Uniform(1.0),
+							radius: 4.0,
+						},
+						input: {
+							capture_pointer: CaptureOnPress,
+							on_pointer_down: Handle(on_track_down),
+							on_pointer_move: Handle(on_track_move),
+							on_pointer_up: Handle(on_track_up),
+						},
+						extra_attrs: [
+							Engine.attr("state-inherit", "parent"),
+							Engine.attr_s("cursor", pointer_cursor_sig(enabled_l)),
+						],
+					},
+					[
+						Primitive.static_box(
+							{
+								layout: {
+									pos: Absolute,
+									inset: Primitive.Insets.{ top: Px(14.0), right: Px(0.0), left: Px(0.0) },
+									h: Px(4.0),
+								},
+								paint: {
+									fill_token: "@slider.track",
+									hover_fill: "@slider.track.hover",
+									disabled_fill: "@slider.disabled.track",
+									radius: 2.0,
+								},
+								extra_attrs: [Engine.attr("state-inherit", "parent")],
+							},
+							[],
+						),
+						travel_overlay,
+					],
+				)
+
+				Primitive.static_box(
+					{
+						reference: props.reference,
+						layout: { dir: Column, gap: 4.0, w: Pct(100.0) },
+						a11y: {
+							role: Role(Slider),
+							value_min: Val(domain.min.to_f64()),
+							value_max: Val(domain.max.to_f64()),
+							value_step: Val(domain.step.to_f64()),
+						},
+						input: {
+							focusable: FocusableS(enabled_l),
+							on_key_down: Handle(on_key),
+							on_a11y_action: Handle(on_a11y),
+						},
+						extra_attrs: [
+							Engine.attr("spec-kind", "slider"),
+							Engine.attr_presence("a11y-name", optional_str_sig(label_l)),
+							Engine.attr_presence("a11y-disabled", disabled_presence(enabled_l)),
+							Engine.attr_s("a11y-value-now", clamped.map(|v| v.to_str())),
+							Engine.attr_s("a11y-value-text", clamped.map(|v| v.to_str())),
+							Engine.attr_presence("a11y-actions", slider_a11y_actions(enabled_l)),
+						],
+					},
+					[label_elem, track],
+				)
+			},
+		)
+	}
+
+	## Pure-Roc Fluent 2 search box (`search-box.md`) with 32 DIP frame, 2 DIP accent
+	## focus underline (2 DIP all sides in HC), Escape-to-clear, Enter-to-submit,
+	## focused non-empty clear button (`U+E894`), and search button (`U+E721`).
+	search_box : Signal(ctx, Str), SearchBoxProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	search_box = |value, props, tokens| Engine.state(
+		{
+			hovered: Bool.False,
+			focused: Bool.False,
+			clear_hovered: Bool.False,
+			clear_pressed: Bool.False,
+			query_hovered: Bool.False,
+			query_pressed: Bool.False,
+		},
+		|local| {
+			value_l = value.lift()
+			label_l = props.label.lift()
+			enabled_l = props.enabled.lift()
+			tokens_l = tokens.lift()
+			on_input_l = props.on_input.lift()
+
+			on_hover = local.set_value(|s, hovered| { ..s, hovered })
+			on_focus = local.set_value(|s, focused| { ..s, focused })
+			on_clear_hover = local.set_value(|s, clear_hovered| { ..s, clear_hovered })
+			on_clear_down = local.set_value(|s, ev| if (ev.is_ok()) { ..s, clear_pressed: Bool.True } else s)
+			on_clear_up = local.set_value(|s, _| { ..s, clear_pressed: Bool.False })
+			on_query_hover = local.set_value(|s, query_hovered| { ..s, query_hovered })
+			on_query_down = local.set_value(|s, ev| if (ev.is_ok()) { ..s, query_pressed: Bool.True } else s)
+			on_query_up = local.set_value(|s, _| { ..s, query_pressed: Bool.False })
+
+			label_id = label_l.map(|l| text_field_a11y_id(l, "search-label"))
+			has_label = label_l.map(|l| !l.is_empty())
+
+			on_escape = on_input_l.from_payload_by(
+				{ value: value_l, enabled: enabled_l }.Engine.Signal,
+				|{ value: current, enabled }, ev| match ev {
+					Ok(key_ev) if enabled =>
+						match search_box_key_action(current, key_ev) {
+							ClearInput => ""
+							_ => current
+						}
+					_ => current
+				},
+			)
+			key_handler = match props.on_submit {
+				Ignore => on_escape
+				Handle(submit_h) => {
+					on_enter = submit_h.lift().from_payload_by(
+						{ value: value_l, enabled: enabled_l }.Engine.Signal,
+						|{ value: current, enabled }, ev| match ev {
+							Ok(key_ev) if enabled =>
+								match search_box_key_action(current, key_ev) {
+									Submit(query) => query
+									_ => current
+								}
+							_ => current
+						},
+					)
+					on_escape.also(on_enter)
+				}
+			}
+			on_clear_raw = on_input_l.from_payload_by(
+				{ value: value_l, enabled: enabled_l }.Engine.Signal,
+				|{ value: current, enabled }, _| if (enabled) "" else current,
+			)
+			query_click = match props.on_submit {
+				Ignore => NoHandler
+				Handle(submit_h) => OnClickRaw(
+					submit_h.lift().from_payload_by(
+						value_l,
+						|current, _| current,
+					),
+				)
+			}
+
+			field_state = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+				|{ local: s, enabled, tokens: t }| field_state_tokens(t, enabled, s.hovered, s.focused, Bool.False),
+			)
+			box_paint = { local: local.signal(), state: field_state, tokens: tokens_l }.Engine.Signal.map(
+				|{ local: s, state, tokens: t }| Primitive.Paint.{
+					fill: Color(state.fill),
+					border_color: Color(state.border),
+					border_width: Uniform(if (t.high_contrast and s.focused) 2.0 else 1.0),
+					radius: 4.0,
+					clip: Bool.True,
+				},
+			)
+			bottom_bar_layout = { local: local.signal(), tokens: tokens_l }.Engine.Signal.map(
+				|{ local: s, tokens: t }| Primitive.Layout.{
+					pos: Absolute,
+					inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
+					h: Px(if (t.high_contrast) 0.0 else if (s.focused) 2.0 else 1.0),
+				},
+			)
+			bottom_bar_paint = field_state.map(|state| Primitive.Paint.{ fill: Color(state.bottom_border) })
+			edit_style = { state: field_state, tokens: tokens_l }.Engine.Signal.map(
+				|{ state, tokens: t }| Primitive.TextEditStyle.{
+					font_family: t.typography.body.font_family,
+					font_size: t.typography.body.font_size,
+					color: state.text,
+					placeholder_color: state.placeholder,
+					selection_color: state.selection,
+					caret_color: state.caret,
+				},
+			)
+			edit_a11y = { label: label_l, label_id, enabled: enabled_l }.Engine.Signal.map(
+				|{ label: name, label_id: lid, enabled }| Primitive.A11y.{
+					role: Role(TextInput),
+					name,
+					disabled: !enabled,
+					labelled_by: if (name.is_empty()) "" else lid,
+				},
+			)
+
+			show_clear = { value: value_l, enabled: enabled_l }.Engine.Signal.map(
+				|{ value: v, enabled }| enabled and !v.is_empty(),
+			)
+			clear_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+				|{ local: s, enabled, tokens: t }| {
+					st = variant_state_tokens(t.inline_button, control_visual_state(enabled, s.clear_hovered, s.clear_pressed))
+					Primitive.Paint.{
+						fill: if (st.fill.a > 0) Color(st.fill) else NoFill,
+						radius: 4.0,
+						cursor: if (enabled) Pointer else Default,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.control_faster_ms, ease: EaseOut }]),
+					}
+				},
+			)
+			clear_icon_style = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+				|{ local: s, enabled, tokens: t }| {
+					st = variant_state_tokens(t.inline_button, control_visual_state(enabled, s.clear_hovered, s.clear_pressed))
+					Primitive.TextPaint.{
+						font_family: "Segoe Fluent Icons",
+						font_size: 12.0,
+						font_weight: 400,
+						color: st.text,
+						align: Center,
+						wrap: NoWrap,
+					}
+				},
+			)
+			clear_btn = Engine.when(
+				show_clear,
+				|| Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								dir: Stack,
+								align: Center,
+								justify: Center,
+								w: Px(28.0),
+								h: Px(24.0),
+								shrink: 0.0,
+							},
+						),
+						paint: clear_paint,
+						input: {
+							focusable: Engine.const(Bool.False),
+							on_click: OnClickRaw(on_clear_raw),
+							on_hover_change: Handle(on_clear_hover),
+							on_pointer_down: Handle(on_clear_down),
+							on_pointer_up: Handle(on_clear_up),
+						},
+					},
+					[Primitive.text(Engine.const("\u(E894)"), { style: clear_icon_style })],
+				),
+				|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+			)
+
+			can_submit = match props.on_submit {
+				Ignore => Bool.False
+				Handle(_) => Bool.True
+			}
+			query_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+				|{ local: s, enabled, tokens: t }| {
+					interactive = enabled and can_submit
+					st = variant_state_tokens(t.inline_button, control_visual_state(interactive, s.query_hovered, s.query_pressed))
+					Primitive.Paint.{
+						fill: if (interactive and st.fill.a > 0) Color(st.fill) else NoFill,
+						radius: 4.0,
+						cursor: if (interactive) Pointer else Default,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.control_faster_ms, ease: EaseOut }]),
+					}
+				},
+			)
+			query_icon_style = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+				|{ local: s, enabled, tokens: t }| {
+					vs = if (can_submit) control_visual_state(enabled, s.query_hovered, s.query_pressed) else if (enabled) Rest else Disabled
+					st = variant_state_tokens(t.inline_button, vs)
+					Primitive.TextPaint.{
+						font_family: "Segoe Fluent Icons",
+						font_size: 12.0,
+						font_weight: 400,
+						color: st.text,
+						align: Center,
+						wrap: NoWrap,
+					}
+				},
+			)
+			query_btn = Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Stack,
+							align: Center,
+							justify: Center,
+							w: Px(28.0),
+							h: Px(24.0),
+							shrink: 0.0,
+						},
+					),
+					paint: query_paint,
+					input: {
+						focusable: Engine.const(Bool.False),
+						on_click: query_click,
+						on_hover_change: Handle(on_query_hover),
+						on_pointer_down: Handle(on_query_down),
+						on_pointer_up: Handle(on_query_up),
+					},
+				},
+				[Primitive.text(Engine.const("\u(E721)"), { style: query_icon_style })],
+			)
+
+			label_elem = Engine.when(
+				has_label,
+				|| Primitive.text(
+					label_l,
+					{
+						layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } }),
+						style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+							|{ enabled, tokens: t }|
+								text_paint_from_preset(
+									t.typography.body,
+									if (enabled) t.field.label_text else t.text_disabled,
+									Start,
+									Wrap,
+								),
+						),
+						a11y: label_id.map(|id| Primitive.A11y.{ id }),
+					},
+				),
+				|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+			)
+
+			field_box = Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Stack,
+							w: Pct(100.0),
+							min_w: Px(64.0),
+							h: Px(32.0),
+							min_h: Px(32.0),
+						},
+					),
+					paint: box_paint,
+					input: {
+						on_hover_change: Handle(on_hover),
+					},
+				},
+				[
+					Primitive.box(
+						{
+							layout: Engine.const(
+								Primitive.Layout.{
+									dir: Row,
+									align: Center,
+									pad: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 0.0, left: 4.0 },
+									w: Pct(100.0),
+									h: Pct(100.0),
+								},
+							),
+						},
+						[
+							query_btn,
+							Primitive.text_edit({
+								value: value_l,
+								placeholder: props.placeholder,
+								input_mode: Plain,
+								multiline: Bool.False,
+								enabled: enabled_l,
+								layout: Engine.const(
+									Primitive.Layout.{
+										pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 4.0 },
+										grow: 1.0,
+										shrink: 1.0,
+										min_h: Px(30.0),
+									},
+								),
+								style: edit_style,
+								a11y: edit_a11y,
+								on_input: on_input_l,
+								on_focus_change: Handle(on_focus),
+								on_key_down: Handle(key_handler),
+							}),
+							clear_btn,
+						],
+					),
+					Primitive.box(
+						{
+							layout: bottom_bar_layout,
+							paint: bottom_bar_paint,
+						},
+						[],
+					),
+				],
+			)
+
+			Primitive.box(
+				{
+					layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 0.0, w: Pct(100.0) }),
+					a11y: { label: label_l, enabled: enabled_l }.Engine.Signal.map(
+						|{ label: name, enabled }| Primitive.A11y.{
+							name,
+							disabled: !enabled,
+						},
+					),
+					extra_attrs: [Engine.attr("spec-kind", "search-box")].concat(system_facts_attrs(props.on_system_facts)),
+				},
+				[label_elem, field_box],
+			)
+		},
+	)
+
+	## Self-hosted Fluent 2 search box (`search-box.md`) with leading-left magnifying glass
+	## (`U+E721`), trailing clear button (`U+E894`), Escape-to-clear, Enter-to-submit,
+	## and host `@field.*` / `@subtle.*` tokens (0 `with_system_facts`, focus-only `Engine.state`).
+	hosted_search_box : Signal(ctx, Str), SearchBoxProps(ctx) -> Elem(ctx)
+	hosted_search_box = |value, props| Primitive.static_box(
+		{
+			layout: { dir: Column, w: Pct(100.0) },
+			extra_attrs: [
+				Engine.attr("spec-kind", "search-box"),
+				Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
+				Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+			],
+		},
+		[hosted_search_box_body(value, props)],
+	)
+
+	## Pure-Roc Fluent 2 1 DIP hairline divider (`Horizontal` or `Vertical`).
+	divider : DividerProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	divider = |props, tokens| {
+		layout = match props.orientation {
+			Horizontal => Primitive.Layout.{
+				w: Pct(100.0),
+				h: Px(1.0),
+				min_h: Px(1.0),
+			}
+			Vertical => Primitive.Layout.{
+				w: Px(1.0),
+				min_w: Px(1.0),
+				h: Pct(100.0),
+			}
+		}
+		Primitive.box(
+			{
+				layout: Engine.const(layout),
+				paint: tokens.map(|t| Primitive.Paint.{ fill: Color(t.divider) }),
+				extra_attrs: [Engine.attr("spec-kind", "divider")].concat(props.extra_attrs),
+			},
+			[],
+		)
+	}
+
+	## Self-hosted Fluent 2 1 DIP hairline divider (`Horizontal` or `Vertical`) using
+	## host `@stroke.divider` (0 `with_system_facts`, 0 `Engine.state`, 0 signal holes).
+	hosted_divider : DividerProps(ctx) -> Elem(ctx)
+	hosted_divider = |props| {
+		layout = match props.orientation {
+			Horizontal => Primitive.Layout.{
+				w: Pct(100.0),
+				h: Px(1.0),
+				min_h: Px(1.0),
+			}
+			Vertical => Primitive.Layout.{
+				w: Px(1.0),
+				min_w: Px(1.0),
+				h: Pct(100.0),
+			}
+		}
+		Primitive.static_box(
+			{
+				layout,
+				paint: { fill_token: "@stroke.divider" },
+				extra_attrs: [Engine.attr("spec-kind", "divider")].concat(props.extra_attrs),
+			},
+			[],
+		)
+	}
+
+	## Pure-Roc Fluent 2 tab strip (`tabs.md`) supporting `Underline` (SelectorBar
+	## accent indicator) and `Segmented` (raised pill in `controlAlt.secondary` track),
+	## optional 16 DIP Fluent glyph icon, optional count badge pill, wrapping arrow +
+	## Home/End keyboard navigation, and `Role::TabList` + `Role::Tab`.
+	tab_strip : TabStripProps(ctx), List(TabItem(ctx)), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	tab_strip = |props, items, tokens| {
+		tab_keys = fresh_map(items, |item| item.key)
+		header_nodes = match props.label_visibility {
+			AccessibleOnly => []
+			Visible => {
+				has_label = props.label.map(|s| !s.is_empty())
+				[
+					Engine.when(
+						has_label,
+						|| Primitive.text(
+							props.label,
+							{
+								layout: Engine.const(
+									Primitive.Layout.{
+										layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 },
+									},
+								),
+								style: tokens.map(|t| text_paint_from_preset(t.typography.body, t.tab.header, Start, Wrap)),
+							},
+						),
+						|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+					),
+				]
+			}
+		}
+		tab_nodes = fresh_map(
+			items,
+			|item| tab_item_view(
+				item,
+				props.selected,
+				props.on_select,
+				props.style,
+				tab_keys,
+				tokens,
+			),
+		)
+		(row_layout, row_paint) = match props.style {
+			Underline => (
+				Engine.const(tab_strip_row_layout(Underline)),
+				Engine.const(Primitive.Paint.{}),
+			)
+			Segmented => (
+				Engine.const(tab_strip_row_layout(Segmented)),
+				tokens.map(
+					|t| Primitive.Paint.{
+						fill: Color(t.tab.track_fill),
+						border_color: Color(t.tab.track_border),
+						border_width: Uniform(1.0),
+						radius: 6.0,
+					},
+				),
+			)
+		}
+		tab_row = Primitive.box(
+			{
+				layout: row_layout,
+				paint: row_paint,
+			},
+			tab_nodes,
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(tab_strip_root_layout),
+				a11y: props.label.map(|name| Primitive.A11y.{ role: Role(TabList), name }),
+				extra_attrs: [Engine.attr("spec-kind", "tabs-strip")].concat(props.extra_attrs),
+			},
+			header_nodes.append(tab_row),
+		)
+	}
+
+	## Self-hosted Fluent 2 tab strip (`tabs.md`) supporting `Underline` and `Segmented`
+	## styles, `tab_with` icons & badges, and Dark Mode `text_secondary` inactive tabs via
+	## host `@tab.*` / `@badge.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_tabs_strip : TabStripProps(ctx), List(TabItem(ctx)) -> Elem(ctx)
+	hosted_tabs_strip = |props, items| {
+		tab_keys = fresh_map(items, |item| item.key)
+		header_nodes = match props.label_visibility {
+			AccessibleOnly => []
+			Visible => {
+				has_label = props.label.map(|s| !s.is_empty())
+				[
+					Engine.when(
+						has_label,
+						|| Primitive.static_text(
+							props.label,
+							{
+								layout: {
+									layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 },
+								},
+								style: {
+									text_style: "body",
+									text_tone: "primary",
+									align: Start,
+									wrap: Wrap,
+								},
+							},
+						),
+						|| empty_static_box(),
+					),
+				]
+			}
+		}
+		tab_nodes = fresh_map(
+			items,
+			|item| hosted_tab_item_view(
+				item,
+				props.selected,
+				props.on_select,
+				props.style,
+				tab_keys,
+			),
+		)
+		row_paint = match props.style {
+			Underline => Primitive.Paint.{}
+			Segmented => Primitive.Paint.{
+				fill_token: "@tab.track.fill",
+				border_token: "@tab.track.border",
+				border_width: Uniform(1.0),
+				radius: 6.0,
+			}
+		}
+		tab_row = Primitive.static_box(
+			{
+				layout: tab_strip_row_layout(props.style),
+				paint: row_paint,
+			},
+			tab_nodes,
+		)
+		Primitive.static_box(
+			{
+				layout: tab_strip_root_layout,
+				a11y: { role: Role(TabList) },
+				extra_attrs: [
+					Engine.attr("spec-kind", "tabs-strip"),
+					Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
+				].concat(props.extra_attrs),
+			},
+			header_nodes.append(tab_row),
+		)
+	}
+
+	## Pure-Roc Fluent 2 horizontal command toolbar (`toolbar.md`) with subtle
+	## buttons (`Role::Button`), 16 DIP Fluent glyphs, 1x20 hairline dividers,
+	## and `Role::Toolbar`.
+	toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	toolbar = |props, items, tokens| {
+		children = fresh_map(
+			items,
+			|item| match item {
+				ToolbarCommand(btn) => toolbar_button_view(btn, tokens)
+				ToolbarSeparator => Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								layout_margin: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 0.0, left: 4.0 },
+								w: Px(1.0),
+								min_w: Px(1.0),
+								h: Px(20.0),
+								shrink: 0.0,
+							},
+						),
+						paint: tokens.map(|t| Primitive.Paint.{ fill: Color(t.divider), radius: 0.5 }),
+					},
+					[],
+				)
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						gap: 4.0,
+						pad: Primitive.edges_all(4.0),
+						align: Center,
+						min_h: Px(40.0),
+					},
+				),
+				a11y: props.label.map(|name| Primitive.A11y.{ role: Role(Toolbar), name }),
+				extra_attrs: [Engine.attr("spec-kind", "toolbar")].concat(props.extra_attrs),
+			},
+			children,
+		)
+	}
+
+	## Self-hosted Fluent 2 horizontal command toolbar (`toolbar.md`) driven by host
+	## `@subtle.*`, `@stroke.divider`, and `@text.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
+	hosted_toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)) -> Elem(ctx)
+	hosted_toolbar = |props, items| {
+		children = fresh_map(
+			items,
+			|item| match item {
+				ToolbarCommand(btn) => hosted_toolbar_button_view(btn)
+				ToolbarSeparator => Primitive.static_box(
+					{
+						layout: {
+							layout_margin: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 0.0, left: 4.0 },
+							w: Px(1.0),
+							min_w: Px(1.0),
+							h: Px(20.0),
+							shrink: 0.0,
+						},
+						paint: {
+							fill_token: "@stroke.divider",
+							radius: 0.5,
+						},
+					},
+					[],
+				)
+			},
+		)
+		Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					gap: 4.0,
+					pad: Primitive.edges_all(4.0),
+					align: Center,
+					fill_w: Bool.True,
+					min_w: Px(0.0),
+					min_h: Px(40.0),
+					wrap: Bool.True,
+				},
+				a11y: { role: Role(Toolbar) },
+				extra_attrs: [
+					Engine.attr("spec-kind", "toolbar"),
+					Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
+				].concat(props.extra_attrs),
+			},
+			children,
+		)
+	}
+
+	## Pure-Roc Fluent 2 ListBox (`list-view.md`) hosting O(1) incremental
+	## `"ui-choice"` child nodes and passing resolved [FluentTokens] wire colors.
+	list_box : ListBoxProps(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	list_box = |props, choices, tokens| {
+		a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
+			|{ label: name, enabled }| Primitive.A11y.{
+				role: Role(ListBox),
+				name,
+				disabled: !enabled,
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "list-box"),
+					Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+					Engine.attr("visible-rows", props.visible_rows.to_str()),
+					Engine.attr("height", FluentControls.control_height_word(props.height)),
+					Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
+				]
+					.concat(list_box_theme_attrs(tokens))
+					.concat(props.extra_attrs),
+			},
+			[choices],
+		)
+	}
+
+	## Self-hosted Fluent 2 ListBox for `Ui.list_box`. `ChoiceWidget` resolves its
+	## full Light / Dark / custom-accent / High Contrast palette directly from host
+	## `SceneTokens` (0 `with_system_facts`, 0 `Engine.state`, no `choice-theme` carrier).
+	hosted_list_box : ListBoxProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_list_box = |props, choices| Primitive.static_box(
+		{
+			layout: { dir: Column, w: Pct(100.0) },
+			a11y: { role: Role(ListBox) },
+			extra_attrs: [
+				Engine.attr("spec-kind", "list-box"),
+				Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+				Engine.attr("visible-rows", props.visible_rows.to_str()),
+				Engine.attr("height", FluentControls.control_height_word(props.height)),
+				Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
+				Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+				Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
+			].concat(props.extra_attrs),
+		},
+		[choices],
+	)
+
+	## Pure-Roc Fluent 2 ComboBox (`combo-box.md`) hosting O(1) incremental
+	## `"ui-choice"` child nodes and passing resolved [FluentTokens] wire colors.
+	combo_box : ComboBoxProps(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+	combo_box = |props, choices, tokens| {
+		is_invalid = props.feedback.map(is_feedback_invalid)
+		feedback_msg = props.feedback.map(feedback_message)
+		placeholder_attrs = if (props.placeholder.is_empty()) [] else [Engine.attr("placeholder", props.placeholder)]
+		label_vis_attrs = match props.label_visibility {
+			Visible => []
+			AccessibleOnly => [Engine.attr("label-visibility", "accessible-only")]
+		}
+		a11y = { label: props.label, enabled: props.enabled, invalid: is_invalid, tooltip: props.tooltip }.Engine.Signal.map(
+			|{ label: name, enabled, invalid, tooltip }| Primitive.A11y.{
+				role: Role(ComboBox),
+				name,
+				description: tooltip,
+				disabled: !enabled,
+				invalid,
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(FluentControls.control_width_layout(props.width)),
+				a11y,
+				extra_attrs: [
+					Engine.attr("spec-kind", "combo-box"),
+					Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+					Engine.attr_presence("tooltip", optional_str_sig(props.tooltip)),
+					Engine.attr_presence("feedback", optional_str_sig(feedback_msg)),
+					Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
+				]
+					.concat(placeholder_attrs)
+					.concat(label_vis_attrs)
+					.concat(combo_box_theme_attrs(tokens))
+					.concat(props.extra_attrs),
+			},
+			[choices],
+		)
+	}
+
+	## Self-hosted Fluent 2 ComboBox for `Ui.combo_box`. `ChoiceWidget` resolves its
+	## full Light / Dark / custom-accent / High Contrast palette directly from host
+	## `SceneTokens` (0 `with_system_facts`, 0 `Engine.state`, no `choice-theme` carrier).
+	hosted_combo_box : ComboBoxProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_combo_box = |props, choices| {
+		is_invalid = props.feedback.map(is_feedback_invalid)
+		feedback_msg = props.feedback.map(feedback_message)
+		feedback_id = props.label.map(|l| FluentControls.text_field_a11y_id(l, "combo-feedback"))
+		described_by = { invalid: is_invalid, feedback_id }.Engine.Signal.map(
+			|{ invalid, feedback_id: fid }| if (invalid) Present(fid) else Absent,
+		)
+		placeholder_attrs = if (props.placeholder.is_empty()) [] else [Engine.attr("placeholder", props.placeholder)]
+		label_vis_attrs = match props.label_visibility {
+			Visible => []
+			AccessibleOnly => [Engine.attr("label-visibility", "accessible-only")]
+		}
+		combo_node = Primitive.static_box(
+			{
+				a11y: { role: Role(ComboBox) },
+				extra_attrs: [
+					Engine.attr("spec-kind", "combo-box"),
+					Engine.attr_s("spec-selected", props.selected.map(FluentControls.selection_word)),
+					Engine.attr_presence("a11y-name", optional_str_sig(props.label)),
+					Engine.attr_presence("a11y-disabled", disabled_presence(props.enabled)),
+					Engine.attr_presence("a11y-invalid", true_presence(is_invalid)),
+					Engine.attr_presence("a11y-description", optional_str_sig(props.tooltip)),
+					Engine.attr_presence("a11y-described-by", described_by),
+					Engine.attr_presence("tooltip", optional_str_sig(props.tooltip)),
+					Engine.attr_presence("feedback", optional_str_sig(feedback_msg)),
+					Engine.on("select", props.on_select.from_payload_by(Engine.const({}), |_, key| FluentControls.selection_from_key(key))),
+				]
+					.concat(placeholder_attrs)
+					.concat(label_vis_attrs)
+					.concat(props.extra_attrs),
+			},
+			[choices],
+		)
+		feedback_elem = Engine.when(
+			is_invalid,
+			|| Primitive.static_text(
+				feedback_msg,
+				{
+					layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
+					style: {
+						text_style: "caption",
+						color_token: "@text.critical",
+						align: Start,
+						wrap: Wrap,
+					},
+					a11y: {
+						role: Role(Status),
+						live: Polite,
+					},
+					extra_attrs: [Engine.attr_s("a11y-id", feedback_id)],
+				},
+			),
+			|| Engine.text(""),
+		)
+		Primitive.static_box(
+			{ layout: FluentControls.control_width_layout(props.width) },
+			[combo_node, feedback_elem],
+		)
+	}
+
+	# --- Pure helpers (exported for unit testing) ---
+
+	## Map a horizontal `SizeSpec` onto an outer control `prim-box` column layout.
+	control_width_layout : SizeSpec -> Primitive.Layout
+	control_width_layout = |width| match width {
+		Natural => Primitive.Layout.{ dir: Column, w: Auto }
+		Fixed(px) => Primitive.Layout.{ dir: Column, w: Px(px.to_f32()), shrink: 0.0 }
+		Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0) }
+	}
+
+	## Resolve visual interaction state with precedence Disabled > Pressed > Hover > Rest.
+	control_visual_state : Bool, Bool, Bool -> ControlVisualState
+	control_visual_state = |enabled, hovered, pressed|
+		if !enabled {
+			Disabled
+		} else if pressed {
+			Pressed
+		} else if hovered {
+			Hover
+		} else {
+			Rest
+		}
+
+	## Normalize a range slider's `{ min, max }` and `step` so `min <= max` and `step >= 1`.
+	normalize_range : { min : I32, max : I32 }, I32 -> SliderDomain
+	normalize_range = |range, step| {
+		min_v = range.min.min(range.max)
+		max_v = range.min.max(range.max)
+		{ min: min_v, max: max_v, step: step.max(1) }
+	}
+
+	## Snap an integer value to the nearest `min + k * step` grid point and clamp to `[min, max]`.
+	clamp_and_snap : I32, SliderDomain -> I32
+	clamp_and_snap = |raw, domain| {
+		if domain.max <= domain.min {
+			return domain.min
+		}
+		clamped = raw.max(domain.min).min(domain.max)
+		offset = clamped.to_i64() - domain.min.to_i64()
+		step = domain.step.to_i64()
+		snapped_steps = (offset + step // 2) // step
+		snapped = domain.min.to_i64() + snapped_steps * step
+		snapped.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
+	}
+
+	## Map a normalized track fraction (`0.0..=1.0`) to a snapped integer value in `domain`.
+	value_from_frac : F64, SliderDomain -> I32
+	value_from_frac = |x_frac, domain| {
+		if domain.max <= domain.min {
+			return domain.min
+		}
+		f = x_frac.max(0.0).min(1.0)
+		span = (domain.max.to_i64() - domain.min.to_i64()).to_f64()
+		raw = (domain.min.to_f64() + f * span).round_to_i64_try() ?? domain.min.to_i64()
+		clamped = raw.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
+		clamp_and_snap(clamped, domain)
+	}
+
+	## Map an integer value in `domain` to a normalized `0.0..=1.0` track fraction.
+	frac_from_value : I32, SliderDomain -> F32
+	frac_from_value = |v, domain| {
+		span = domain.max.to_i64() - domain.min.to_i64()
+		if span <= 0 {
+			return 0.0
+		}
+		clamped = v.max(domain.min).min(domain.max)
+		(clamped.to_i64() - domain.min.to_i64()).to_f32() / span.to_f32()
+	}
+
+	## Clamp and snap a `RangeValue` so `min <= low <= high <= max`.
+	clamp_range_value : RangeValue, SliderDomain -> RangeValue
+	clamp_range_value = |value, domain| {
+		low = clamp_and_snap(value.low, domain)
+		high = clamp_and_snap(value.high, domain).max(low)
+		{ low, high }
+	}
+
+	## Choose which thumb a pointer press at `x_frac` should grab (nearest thumb; ties break toward direction of travel).
+	choose_drag_thumb : F64, RangeValue, SliderDomain -> SliderThumb
+	choose_drag_thumb = |x_frac, value, domain| {
+		f = x_frac.max(0.0).min(1.0)
+		low_f = frac_from_value(value.low, domain).to_f64()
+		high_f = frac_from_value(value.high, domain).to_f64()
+		dist_low = (f - low_f).abs()
+		dist_high = (f - high_f).abs()
+		if dist_low < dist_high {
+			LowThumb
+		} else if dist_high < dist_low {
+			HighThumb
+		} else if f >= high_f {
+			HighThumb
+		} else {
+			LowThumb
+		}
+	}
+
+	## Move one thumb to `target`, preserving `low <= high` and snapping to `domain`.
+	apply_thumb_value : RangeValue, SliderThumb, I32, SliderDomain -> RangeValue
+	apply_thumb_value = |current, thumb, target, domain| {
+		base = clamp_range_value(current, domain)
+		snapped = clamp_and_snap(target, domain)
+		match thumb {
+			LowThumb => { low: snapped.min(base.high), high: base.high }
+			HighThumb => { low: base.low, high: snapped.max(base.low) }
+		}
+	}
+
+	## Apply keyboard stepping (`ArrowLeft`/`Right`/`Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`) to one thumb.
+	step_range_key : RangeValue, SliderThumb, Primitive.KeyEvent, SliderDomain -> Try(RangeValue, [Ignored])
+	step_range_key = |current, thumb, key_ev, domain| {
+		base = clamp_range_value(current, domain)
+		span = (domain.max.to_i64() - domain.min.to_i64()).max(0)
+		raw_page = (span // 10).max(domain.step.to_i64())
+		page_steps = ((raw_page + domain.step.to_i64() - 1) // domain.step.to_i64()) * domain.step.to_i64()
+		cur = match thumb {
+			LowThumb => base.low.to_i64()
+			HighThumb => base.high.to_i64()
+		}
+		target = match key_ev.key {
+			"ArrowLeft" | "ArrowDown" => cur - domain.step.to_i64()
+			"ArrowRight" | "ArrowUp" => cur + domain.step.to_i64()
+			"PageDown" => cur - page_steps
+			"PageUp" => cur + page_steps
+			"Home" =>
+				match thumb {
+					LowThumb => domain.min.to_i64()
+					HighThumb => base.low.to_i64()
+				}
+			"End" =>
+				match thumb {
+					LowThumb => base.high.to_i64()
+					HighThumb => domain.max.to_i64()
+				}
+			_ => return Err(Ignored)
+		}
+		clamped = target.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
+		Ok(apply_thumb_value(base, thumb, clamped, domain))
+	}
+
+	## Apply a UIA `a11y-action` (`Increment`, `Decrement`, `SetValue`) to one slider thumb.
+	apply_a11y_slider_action : RangeValue, SliderThumb, Primitive.A11yActionEvent, SliderDomain -> Try(RangeValue, [Ignored])
+	apply_a11y_slider_action = |current, thumb, action, domain| {
+		base = clamp_range_value(current, domain)
+		cur = match thumb {
+			LowThumb => base.low.to_i64()
+			HighThumb => base.high.to_i64()
+		}
+		match action {
+			Increment => {
+				next = (cur + domain.step.to_i64()).max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
+				Ok(apply_thumb_value(base, thumb, next, domain))
+			}
+			Decrement => {
+				next = (cur - domain.step.to_i64()).max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
+				Ok(apply_thumb_value(base, thumb, next, domain))
+			}
+			SetValue(val) => {
+				rounded = val.round_to_i64_try() ?? cur
+				clamped = rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap()
+				Ok(apply_thumb_value(base, thumb, clamped, domain))
+			}
+			Click | Expand | Collapse | MarkClick(_) | MarkFocus(_) => Err(Ignored)
+		}
+	}
+
+	## World rectangle of a range-slider histogram: one unit per bin across
+	## and bin counts up (at least `1 x 1`).
+	histogram_world : List(U32) -> Geometry.WorldRect
+	histogram_world = |bins| Geometry.WorldRect.{
+		x: 0.0,
+		y: 0.0,
+		w: bins.len().max(1).to_f32(),
+		h: bins.fold(1.U32, U32.max).to_f32(),
+	}
+
+	## Left edge of each histogram bar: bars span the middle 78% of their bin.
+	histogram_x : U64 -> List(F32)
+	histogram_x = |count| {
+		var $xs = List.with_capacity(count)
+		var $idx = 0.U64
+		while $idx < count {
+			$xs = $xs.append($idx.to_f32() + histogram_bar_inset)
+			$idx = $idx + 1
+		}
+		$xs
+	}
+
+	## Bar heights in bin counts; a non-empty bin stays at least 8% of the
+	## tallest so it remains visible.
+	histogram_heights : List(U32) -> List(F32)
+	histogram_heights = |bins| {
+		max_bin = bins.fold(0.U32, U32.max).to_f32()
+		bins.map(|bin| if (bin == 0) 0.0 else bin.to_f32().max(max_bin * 0.08))
+	}
+
+	## Per-bin fill: bins whose centre lies inside `[low, high]` use
+	## `active_color`, the rest `muted_color`. Depends on the bin count only,
+	## so dragging a thumb recolours without touching bar geometry.
+	histogram_fills : U64, RangeValue, SliderDomain, FluentTokens.Rgba, FluentTokens.Rgba -> List(Primitive.MarkColor)
+	histogram_fills = |count, value, domain, active_color, muted_color| {
+		low_f = frac_from_value(value.low, domain)
+		high_f = frac_from_value(value.high, domain)
+		var $fills = List.with_capacity(count)
+		var $idx = 0.U64
+		while $idx < count {
+			center : F32
+			center = ($idx.to_f32() + 0.5) / count.to_f32()
+			in_range = center >= low_f and center <= high_f
+			$fills = $fills.append(Color(if (in_range) active_color else muted_color))
+			$idx = $idx + 1
+		}
+		$fills
+	}
+
+	## Convert `Progress` into `Hidden`, `Indeterminate`, or clamped `Fraction(0.0..=1.0)`.
+	progress_fraction : Progress -> [Hidden, Indeterminate, Fraction(F32)]
+	progress_fraction = |p| match p {
+		Idle => Hidden
+		Indeterminate => Indeterminate
+		Determinate({ total: 0, .. }) => Hidden
+		Determinate({ completed, total }) => {
+			clamped = completed.min(total)
+			Fraction(clamped.to_f32() / total.to_f32())
+		}
+	}
+
+	## Encode `Progress` to the spec introspection word (`idle`, `indeterminate`, or `<completed>/<total>`).
+	progress_word : Progress -> Str
+	progress_word = |state| match state {
+		Idle => "idle"
+		Indeterminate => "indeterminate"
+		Determinate({ total: 0, .. }) => "idle"
+		Determinate({ completed, total }) => "${completed.min(total).to_str()}/${total.to_str()}"
+	}
+
+	## Combine InfoBar `title` and `message` into the `a11y-name` contract string.
+	info_bar_a11y_name : Str, Str -> Str
+	info_bar_a11y_name = |title, message|
+		if !title.is_empty() and !message.is_empty() {
+			"${title}: ${message}"
+		} else if !title.is_empty() {
+			title
+		} else {
+			message
+		}
+
+	## SVG glyph path for each `InfoBarSeverity` badge (12x12 viewBox coordinates).
+	info_bar_glyph_path : InfoBarSeverity -> Str
+	info_bar_glyph_path = |severity| match severity {
+		Informational => "M6 2.5 L6 3.5 M6 5.5 L6 9.5"
+		Positive => "M2.5 6.2 L5.0 8.8 L9.5 3.5"
+		Warning => "M6 2.5 L6 6.8 M6 8.8 L6 9.6"
+		Critical => "M3.2 3.2 L8.8 8.8 M8.8 3.2 L3.2 8.8"
+	}
+
+	## SVG chevron path for `expander` (`expanded == True` points up; `False` points down).
+	expander_chevron_path : Bool -> Str
+	expander_chevron_path = |expanded|
+		if (expanded) "M2.5 7.5 L6 4 L9.5 7.5" else "M2.5 4.5 L6 8 L9.5 4.5"
+
+	## Derive deterministic `a11y-id` values for text field label and feedback linkage.
+	text_field_a11y_id : Str, Str -> Str
+	text_field_a11y_id = |label, suffix| {
+		slug = slugify_id(label)
+		if (slug.is_empty()) "field-${suffix}" else "field-${slug}-${suffix}"
+	}
+
+	## Next requested Boolean when toggling a checkbox or aggregate checkbox (`checkbox.md` §3).
+	next_check_value : CheckState -> Bool
+	next_check_value = |state| match state {
+		Checked => Bool.False
+		Unchecked | Mixed => Bool.True
+	}
+
+	## SVG glyph path for checkbox checked/mixed states (12x12 viewBox coordinates).
+	checkbox_glyph_path : CheckState -> Str
+	checkbox_glyph_path = |state| match state {
+		Checked => "M1.8 6.4 L4.8 9.4 L10.2 3.2"
+		Mixed => "M2.2 6.0 L9.8 6.0"
+		Unchecked => ""
+	}
+
+	## Step radio group selection with wrapping across enabled items (Up/Left previous, Down/Right next).
+	step_radio_selection : List({ key : Str, enabled : Bool }), Str, Primitive.KeyEvent -> Try(Str, [Ignored])
+	step_radio_selection = |items, selected, key_ev| {
+		dir = match key_ev.key {
+			"ArrowUp" | "ArrowLeft" => Prev
+			"ArrowDown" | "ArrowRight" => Next
+			_ => return Err(Ignored)
+		}
+		var $enabled_keys = List.with_capacity(items.len())
+		var $current_idx = Missing
+		for item in items {
+			if item.enabled {
+				if item.key == selected {
+					$current_idx = At($enabled_keys.len())
+				}
+				$enabled_keys = $enabled_keys.append(item.key)
+			}
+		}
+		count = $enabled_keys.len()
+		if count == 0 {
+			return Err(Ignored)
+		}
+		next_idx = match ($current_idx, dir) {
+			(At(idx), Next) => (idx + 1) % count
+			(At(idx), Prev) => if (idx == 0) count - 1 else idx - 1
+			(Missing, Next) => 0
+			(Missing, Prev) => count - 1
+		}
+		match $enabled_keys.get(next_idx) {
+			Ok(key) => Ok(key)
+			Err(_) => Err(Ignored)
+		}
+	}
+
+	## Apply keyboard stepping (`ArrowLeft`/`Right`/`Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`)
+	## to a single-thumb slider (`range-slider.md` §3).
+	step_slider_key : I32, Primitive.KeyEvent, SliderDomain -> Try(I32, [Ignored])
+	step_slider_key = |current, key_ev, domain| {
+		base = current.max(domain.min).min(domain.max).to_i64()
+		span = (domain.max.to_i64() - domain.min.to_i64()).max(0)
+		raw_page = (span // 10).max(domain.step.to_i64())
+		page_steps = ((raw_page + domain.step.to_i64() - 1) // domain.step.to_i64()) * domain.step.to_i64()
+		target = match key_ev.key {
+			"ArrowLeft" | "ArrowDown" => base - domain.step.to_i64()
+			"ArrowRight" | "ArrowUp" => base + domain.step.to_i64()
+			"PageDown" => base - page_steps
+			"PageUp" => base + page_steps
+			"Home" => domain.min.to_i64()
+			"End" => domain.max.to_i64()
+			_ => return Err(Ignored)
+		}
+		Ok(target.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
+	}
+
+	## Apply a UIA `a11y-action` (`Increment`, `Decrement`, `SetValue`) to a single-thumb slider.
+	apply_a11y_single_slider_action : I32, Primitive.A11yActionEvent, SliderDomain -> Try(I32, [Ignored])
+	apply_a11y_single_slider_action = |current, action, domain| {
+		base = current.max(domain.min).min(domain.max).to_i64()
+		match action {
+			Increment => Ok((base + domain.step.to_i64()).max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
+			Decrement => Ok((base - domain.step.to_i64()).max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
+			SetValue(val) => {
+				rounded = val.round_to_i64_try() ?? base
+				Ok(rounded.max(domain.min.to_i64()).min(domain.max.to_i64()).to_i32_wrap())
+			}
+			Click | Expand | Collapse | MarkClick(_) | MarkFocus(_) => Err(Ignored)
+		}
+	}
+
+	## Classify a key press inside `FluentControls.search_box` (`Escape` clears non-empty text, `Enter` submits).
+	search_box_key_action : Str, Primitive.KeyEvent -> [ClearInput, Submit(Str), Ignored]
+	search_box_key_action = |current, key_ev|
+		if key_ev.mods.ctrl or key_ev.mods.alt or key_ev.mods.meta {
+			Ignored
+		} else if key_ev.key == "Escape" and !current.is_empty() {
+			ClearInput
+		} else if key_ev.key == "Enter" {
+			Submit(current)
+		} else {
+			Ignored
+		}
+
+	## Convert a Segoe Fluent Icons `Glyph` into its single-character UTF-8 string.
+	glyph_to_str : IconInternal.Glyph -> Str
+	glyph_to_str = |glyph|
+		hex_to_u32(IconInternal.glyph_code_hex(glyph))
+			.map_ok(codepoint_to_utf8)
+			?? ""
+
+	## Encode a Unicode scalar value (`0..=0x10FFFF`, excluding UTF-16 surrogates) as UTF-8.
+	codepoint_to_utf8 : U32 -> Str
+	codepoint_to_utf8 = |cp|
+		if cp == 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) {
+			""
+		} else if cp <= 0x7F {
+			Str.from_utf8([cp.to_u8_wrap()]) ?? ""
+		} else if cp <= 0x7FF {
+			b0 = (0xC0 + (cp // 64)).to_u8_wrap()
+			b1 = (0x80 + (cp % 64)).to_u8_wrap()
+			Str.from_utf8([b0, b1]) ?? ""
+		} else if cp <= 0xFFFF {
+			b0 = (0xE0 + (cp // 4096)).to_u8_wrap()
+			b1 = (0x80 + ((cp // 64) % 64)).to_u8_wrap()
+			b2 = (0x80 + (cp % 64)).to_u8_wrap()
+			Str.from_utf8([b0, b1, b2]) ?? ""
+		} else {
+			b0 = (0xF0 + (cp // 262144)).to_u8_wrap()
+			b1 = (0x80 + ((cp // 4096) % 64)).to_u8_wrap()
+			b2 = (0x80 + ((cp // 64) % 64)).to_u8_wrap()
+			b3 = (0x80 + (cp % 64)).to_u8_wrap()
+			Str.from_utf8([b0, b1, b2, b3]) ?? ""
+		}
+
+	## Encode `ControlHeight` to the wire word expected by the Win32 layout bridge (`auto`, `<dip>`, or `fill`).
+	control_height_word : ControlHeight -> Str
+	control_height_word = |height| match height {
+		AutoRows => "auto"
+		Fixed(dip) => dip.to_str()
+		Fill => "fill"
+	}
+
+	## Resolve the HC-aware foreground color for a standalone `icon` semantic tone.
+	icon_tone_color : FluentTokens.Tokens, SemanticTone -> FluentTokens.Rgba
+	icon_tone_color = |tokens, tone|
+		if tokens.high_contrast {
+			match tone {
+				Accent => tokens.accent_text
+				_ => tokens.text_primary
+			}
+		} else {
+			match tone {
+				Primary => tokens.text_primary
+				Secondary => tokens.text_secondary
+				Accent => tokens.accent_text
+				Positive => tokens.progress.positive
+				Warning => tokens.progress.warning
+				Critical => tokens.progress.critical
+			}
+		}
+
+	## Encode a `Selection` to its wire string (`""` for `NoSelection`, key for `Selected(key)`).
+	selection_word : Selection -> Str
+	selection_word = |selection| match selection {
+		NoSelection => ""
+		Selected(key) => key
+	}
+
+	## Decode a wire key string into a `Selection` (`""` -> `NoSelection`, else `Selected(key)`).
+	selection_from_key : Str -> Selection
+	selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
+
+	## Step tab strip selection with wrapping (`ArrowLeft`/`ArrowRight`) and `Home`/`End` jumps.
+	step_tab_selection : List(Str), Str, Primitive.KeyEvent -> Try(Str, [Ignored])
+	step_tab_selection = |keys, selected, key_ev| {
+		if key_ev.mods.alt or key_ev.mods.meta {
+			return Err(Ignored)
+		}
+		count = keys.len()
+		if count == 0 {
+			return Err(Ignored)
+		}
+		var $current_idx = Missing
+		var $i = 0.U64
+		for key in keys {
+			if key == selected {
+				$current_idx = At($i)
+			}
+			$i = $i + 1
+		}
+		next_idx = match key_ev.key {
+			"ArrowRight" =>
+				match $current_idx {
+					At(idx) => (idx + 1) % count
+					Missing => 0
+				}
+			"ArrowLeft" =>
+				match $current_idx {
+					At(idx) => if (idx == 0) count - 1 else idx - 1
+					Missing => count - 1
+				}
+			"Home" => 0
+			"End" => count - 1
+			_ => return Err(Ignored)
+		}
+		match keys.get(next_idx) {
+			Ok(key) => Ok(key)
+			Err(_) => Err(Ignored)
+		}
+	}
+}
+
+hex_to_u32 : Str -> Try(U32, [InvalidHex])
+hex_to_u32 = |raw| {
+	bytes = raw.to_utf8()
+	if bytes.is_empty() or bytes.len() > 8 {
+		return Err(InvalidHex)
+	}
+	var $acc = 0.U32
+	for byte in bytes {
+		digit =
+			if byte >= '0' and byte <= '9' {
+				(byte - '0').to_u32()
+			} else if byte >= 'A' and byte <= 'F' {
+				(byte - 'A' + 10).to_u32()
+			} else if byte >= 'a' and byte <= 'f' {
+				(byte - 'a' + 10).to_u32()
+			} else {
+				return Err(InvalidHex)
+			}
+		$acc = ($acc * 16) + digit
+	}
+	Ok($acc)
+}
+
+button_view : Signal(ctx, Str), [Press(HandlerOf(ctx, Engine.Click)), HostCopy({ text : Signal(ctx, Str), on_result : Handler(ctx) }), HostAction], Signal(ctx, Bool), [Standard, WindowDefault], Signal(ctx, IconInternal.CommandIcon), FluentControls.ButtonEmphasis, Signal(ctx, Str), [NoHandler, Handle(Handler(ctx))], Bool, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+button_view = |title, action, enabled, enter_action, icon, emphasis, tooltip, on_system_facts, emit_spec_root, tokens| Engine.state(
+	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+	|local| {
+		title_l = title.lift()
+		enabled_l = enabled.lift()
+		icon_l = icon.lift()
+		tooltip_l = tooltip.lift()
+		tokens_l = tokens.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered, pressed: if (hovered) s.pressed else Bool.False })
+		on_focus = local.set_value(|s, focused| { ..s, focused, pressed: if (focused) s.pressed else Bool.False })
+		on_down = local.set_value(
+			|s, ev| match ev {
+				Ok(ptr) if ptr.button == 0 => { ..s, pressed: Bool.True }
+				_ => s
+			},
+		)
+		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+		glyph_text = icon_l.map(
+			|ic| match ic {
+				IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+				_ => ""
+			},
+		)
+		has_glyph = glyph_text.map(|s| !s.is_empty())
+		has_title = title_l.map(|s| !s.is_empty())
+
+		visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
+		paint = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				visual_state = FluentControls.control_visual_state(en, s.hovered, s.pressed)
+				surface = button_surface_paint(t, emphasis, enter_action, visual_state, s.focused)
+				border_width = Uniform(if (s.focused) 2.0 else 1.0)
+				Primitive.Paint.{
+					fill: surface.fill,
+					border_color: surface.border_color,
+					border_width,
+					radius: 4.0,
+					clip: Bool.True,
+					cursor: if (en) Pointer else Default,
+					transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+				}
+			},
+		)
+		elev_layout = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				show_elev = !t.high_contrast and !s.focused and state.bottom_border != state.border and state.bottom_border.a > 0
+				if !show_elev {
+					Primitive.Layout.{ pos: Absolute, h: Px(0.0) }
+				} else if t.dark and emphasis == Standard {
+					Primitive.Layout.{
+						pos: Absolute,
+						inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), left: Px(0.0) },
+						h: Px(1.0),
+					}
+				} else {
+					Primitive.Layout.{
+						pos: Absolute,
+						inset: Primitive.Insets.{ right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
+						h: Px(1.0),
+					}
+				}
+			},
+		)
+		elev_paint = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				show_elev = !t.high_contrast and !s.focused and state.bottom_border != state.border and state.bottom_border.a > 0
+				Primitive.Paint.{
+					fill: if (show_elev) Color(state.bottom_border) else NoFill,
+				}
+			},
+		)
+		layout = { has_glyph, has_title }.Engine.Signal.map(
+			|{ has_glyph: g, has_title: t }|
+				if g and !t {
+					Primitive.Layout.{
+						dir: Row,
+						gap: 0.0,
+						pad: Primitive.Edges.{ top: 7.0, right: 7.0, bottom: 7.0, left: 7.0 },
+						align: Center,
+						justify: Center,
+						min_w: Px(32.0),
+						min_h: Px(32.0),
+					}
+				} else {
+					Primitive.Layout.{
+						dir: Row,
+						gap: if (g and t) 8.0 else 0.0,
+						pad: Primitive.Edges.{ top: 5.0, right: 11.0, bottom: 6.0, left: 11.0 },
+						align: Center,
+						justify: Center,
+						min_h: Px(32.0),
+					}
+				},
+		)
+		text_style = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				text_paint_from_preset(t.typography.body, state.text, Center, Ellipsis)
+			},
+		)
+		icon_style = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				state = button_state_tokens(t, emphasis, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				Primitive.TextPaint.{
+					font_family: "Segoe Fluent Icons",
+					font_size: 16.0,
+					font_weight: 400,
+					color: state.text,
+					align: Center,
+					wrap: NoWrap,
+				}
+			},
+		)
+		a11y = { title: title_l, enabled: enabled_l, tooltip: tooltip_l }.Engine.Signal.map(
+			|{ title: name, enabled: en, tooltip: desc }| Primitive.A11y.{
+				role: Role(Button),
+				name: if (name.is_empty()) desc else name,
+				description: desc,
+				disabled: !en,
+				actions: if (en) [Click, Focus] else [],
+			},
+		)
+		(click_binding, action_attrs) = match action {
+			Press(on_press) => (OnClick(on_press.lift()), [])
+			HostCopy({ text, on_result }) => (
+				OnClickRaw(local.set_value(|s, _| s)),
+				[
+					Engine.attr_s("host-copy", text.lift()),
+					Engine.on("host-copy-result", on_result.lift()),
+				],
+			)
+			HostAction => (OnClickRaw(local.set_value(|s, _| s)), [])
+		}
+		spec_root_attrs = if emit_spec_root {
+			default_attrs = if (enter_action == WindowDefault) [Engine.attr("window-default", "true")] else []
+			[Engine.attr("spec-kind", "button")].concat(default_attrs)
+		} else {
+			[]
+		}
+		asset_icon_attr = Engine.attr_presence(
+			"command-icon",
+			icon_l.map(
+				|ic| match ic {
+					IconAsset(path) if !path.is_empty() => Present(path)
+					_ => Absent
+				},
+			),
+		)
+		icon_elem = Engine.when(
+			has_glyph,
+			|| Primitive.text(glyph_text, { layout: Engine.const(Primitive.Layout.{ shrink: 0.0 }), style: icon_style }),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		label_elem = Engine.when(
+			has_title,
+			|| Primitive.text(title_l, { style: text_style }),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		elev_elem = Primitive.box({ layout: elev_layout, paint: elev_paint }, [])
+
+		Primitive.box(
+			{
+				layout,
+				paint,
+				a11y,
+				input: {
+					focusable: enabled_l,
+					capture_pointer: CaptureOnPress,
+					on_click: click_binding,
+					on_hover_change: Handle(on_hover),
+					on_focus_change: Handle(on_focus),
+					on_pointer_down: Handle(on_down),
+					on_pointer_up: Handle(on_up),
+				},
+				extra_attrs: spec_root_attrs
+					.append(asset_icon_attr)
+					.concat(action_attrs)
+					.concat(system_facts_attrs(on_system_facts)),
+			},
+			[icon_elem, label_elem, elev_elem],
+		)
+	},
+)
+
+text_field_view : Signal(ctx, Str), FluentControls.TextFieldProps(ctx), Bool, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+text_field_view = |value, props, emit_spec_root, tokens| Engine.state(
+	{ hovered: Bool.False, focused: Bool.False, clear_hovered: Bool.False, clear_pressed: Bool.False },
+	|local| {
+		value_l = value.lift()
+		label_l = props.label.lift()
+		enabled_l = props.enabled.lift()
+		feedback_l = props.feedback.lift()
+		tooltip_l = props.tooltip.lift()
+		tokens_l = tokens.lift()
+		on_input_l = props.on_input.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered })
+		on_focus_local = local.set_value(|s, focused| { ..s, focused })
+		on_focus = match props.on_focus_change {
+			Ignore => on_focus_local
+			Handle(handler) => on_focus_local.also(handler.lift())
+		}
+		on_key_down = match props.on_submit {
+			Ignore => NoHandler
+			Handle(submit_h) => Handle(
+				submit_h.lift().from_payload_by(
+					{ value: value_l, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev| match ev {
+						Ok(key_ev) if enabled and !props.read_only and key_ev.key == "Enter" and !key_ev.mods.ctrl and !key_ev.mods.alt and !key_ev.mods.meta => current
+						_ => current
+					},
+				),
+			)
+		}
+		focus_event_attrs = (
+			match props.on_focus {
+				Ignore => []
+				Handle(handler) => [Engine.on("focus", handler.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+			}
+		).concat(
+			match props.on_blur {
+				Ignore => []
+				Handle(handler) => [Engine.on("blur", handler.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+			},
+		)
+		on_clear_hover = local.set_value(|s, clear_hovered| { ..s, clear_hovered, clear_pressed: if (clear_hovered) s.clear_pressed else Bool.False })
+		on_clear_down = local.set_value(
+			|s, ev| match ev {
+				Ok(ptr) if ptr.button == 0 => { ..s, clear_pressed: Bool.True }
+				_ => s
+			},
+		)
+		on_clear_up = local.set_value(|s, _| { ..s, clear_pressed: Bool.False })
+		on_clear_raw = on_input_l.from_payload_by(
+			{ value: value_l, enabled: enabled_l }.Engine.Signal,
+			|{ value: current, enabled }, _| if (enabled) "" else current,
+		)
+
+		has_label = label_l.map(|l| !l.is_empty())
+		label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "label"))
+		feedback_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "feedback"))
+		is_invalid = feedback_l.map(
+			|f| match f {
+				Clear => Bool.False
+				Invalid(_) => Bool.True
+			},
+		)
+		feedback_msg = feedback_l.map(
+			|f| match f {
+				Clear => ""
+				Invalid(msg) => msg
+			},
+		)
+
+		field_state = { local: local.signal(), enabled: enabled_l, invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled, invalid, tokens: t }| field_state_tokens(t, enabled, s.hovered, s.focused, invalid),
+		)
+		field_box_paint = { local: local.signal(), invalid: is_invalid, state: field_state, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, invalid, state, tokens: t }| {
+				bw = if (t.high_contrast and (s.focused or invalid)) 2.0 else 1.0
+				Primitive.Paint.{
+					fill: Color(state.fill),
+					border_color: Color(state.border),
+					border_width: Uniform(bw),
+					radius: 4.0,
+					clip: Bool.True,
+				}
+			},
+		)
+		bottom_bar_layout = { local: local.signal(), invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, invalid, tokens: t }| Primitive.Layout.{
+				pos: Absolute,
+				inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
+				h: Px(if (t.high_contrast) 0.0 else if (s.focused or invalid) 2.0 else 1.0),
+			},
+		)
+		bottom_bar_paint = field_state.map(|state| Primitive.Paint.{ fill: Color(state.bottom_border) })
+		edit_style = { state: field_state, tokens: tokens_l }.Engine.Signal.map(
+			|{ state, tokens: t }| Primitive.TextEditStyle.{
+				font_family: t.typography.body.font_family,
+				font_size: t.typography.body.font_size,
+				color: state.text,
+				placeholder_color: state.placeholder,
+				selection_color: state.selection,
+				caret_color: state.caret,
+			},
+		)
+		edit_a11y = { label: label_l, label_id, feedback_id, invalid: is_invalid, enabled: enabled_l, tooltip: tooltip_l }.Engine.Signal.map(
+			|{ label: name, label_id: lid, feedback_id: fid, invalid, enabled, tooltip }| Primitive.A11y.{
+				role: Role(TextInput),
+				name,
+				description: tooltip,
+				disabled: !enabled,
+				invalid,
+				labelled_by: if (name.is_empty()) "" else lid,
+				described_by: if (invalid) fid else "",
+			},
+		)
+		root_a11y = if emit_spec_root {
+			{ label: label_l, enabled: enabled_l, invalid: is_invalid }.Engine.Signal.map(
+				|{ label: name, enabled, invalid }| Primitive.A11y.{
+					name,
+					disabled: !enabled,
+					invalid,
+				},
+			)
+		} else {
+			Engine.const(Primitive.A11y.{})
+		}
+
+		show_clear = { value: value_l, local: local.signal(), enabled: enabled_l }.Engine.Signal.map(
+			|{ value: v, local: s, enabled }| props.input_mode == PlainText and !props.read_only and enabled and s.focused and !v.is_empty(),
+		)
+		clear_visual_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled, tokens: t }| {
+				st = variant_state_tokens(t.inline_button, FluentControls.control_visual_state(enabled, s.clear_hovered, s.clear_pressed))
+				Primitive.Paint.{
+					fill: if (st.fill.a > 0) Color(st.fill) else NoFill,
+					radius: 4.0,
+				}
+			},
+		)
+		clear_icon_style = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled, tokens: t }| {
+				st = variant_state_tokens(t.inline_button, FluentControls.control_visual_state(enabled, s.clear_hovered, s.clear_pressed))
+				Primitive.TextPaint.{
+					font_family: "Segoe Fluent Icons",
+					font_size: 12.0,
+					font_weight: 400,
+					color: st.text,
+					align: Center,
+					wrap: NoWrap,
+				}
+			},
+		)
+		clear_btn = Engine.when(
+			show_clear,
+			|| Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Stack,
+							align: Center,
+							justify: Center,
+							pad: Primitive.Edges.{ top: 3.0, right: 3.0, bottom: 3.0, left: 0.0 },
+							w: Px(31.0),
+							h: Px(30.0),
+							shrink: 0.0,
+						},
+					),
+					paint: Engine.const(Primitive.Paint.{ cursor: Default }),
+					input: {
+						focusable: Engine.const(Bool.False),
+						capture_pointer: CaptureOnPress,
+						on_click: OnClickRaw(on_clear_raw),
+						on_hover_change: Handle(on_clear_hover),
+						on_pointer_down: Handle(on_clear_down),
+						on_pointer_up: Handle(on_clear_up),
+					},
+				},
+				[
+					Primitive.box(
+						{
+							layout: Engine.const(
+								Primitive.Layout.{
+									dir: Stack,
+									align: Center,
+									justify: Center,
+									w: Px(28.0),
+									h: Px(24.0),
+									shrink: 0.0,
+								},
+							),
+							paint: clear_visual_paint,
+						},
+						[Primitive.text(Engine.const("\u(E894)"), { style: clear_icon_style })],
+					),
+				],
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+
+		label_elem = Engine.when(
+			has_label,
+			|| Primitive.text(
+				label_l,
+				{
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } }),
+					style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+						|{ enabled, tokens: t }|
+							text_paint_from_preset(
+								t.typography.body,
+								if (enabled) t.field.label_text else t.text_disabled,
+								Start,
+								Wrap,
+							),
+					),
+					a11y: label_id.map(|id| Primitive.A11y.{ id }),
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		edit_mode : Primitive.TextEditMode
+		edit_mode = match props.input_mode {
+			PlainText => Plain
+			Password => Password
+		}
+		field_box = Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						w: Pct(100.0),
+						min_w: Px(64.0),
+						h: Px(32.0),
+						min_h: Px(32.0),
+					},
+				),
+				paint: field_box_paint,
+				input: {
+					on_hover_change: Handle(on_hover),
+				},
+			},
+			[
+				Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								dir: Row,
+								align: Center,
+								w: Pct(100.0),
+								h: Pct(100.0),
+							},
+						),
+					},
+					[
+						Primitive.text_edit({
+							value: value_l,
+							placeholder: props.placeholder,
+							input_mode: edit_mode,
+							multiline: Bool.False,
+							read_only: props.read_only,
+							enabled: enabled_l,
+							layout: Engine.const(
+								Primitive.Layout.{
+									pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 10.0 },
+									grow: 1.0,
+									shrink: 1.0,
+									min_h: Px(30.0),
+								},
+							),
+							style: edit_style,
+							a11y: edit_a11y,
+							on_input: on_input_l,
+							on_focus_change: Handle(on_focus),
+							on_key_down,
+							extra_attrs: focus_event_attrs,
+						}),
+						clear_btn,
+					],
+				),
+				Primitive.box(
+					{
+						layout: bottom_bar_layout,
+						paint: bottom_bar_paint,
+					},
+					[],
+				),
+			],
+		)
+		feedback_elem = Engine.when(
+			is_invalid,
+			|| Primitive.text(
+				feedback_msg,
+				{
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }),
+					style: tokens_l.map(|t| text_paint_from_preset(t.typography.caption, t.field.error_text, Start, Wrap)),
+					a11y: feedback_id.map(
+						|id| Primitive.A11y.{
+							id,
+							role: Role(Status),
+							live: Polite,
+						},
+					),
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+
+		spec_attrs = if (emit_spec_root) [Engine.attr("spec-kind", "text-field")] else []
+		Primitive.box(
+			{
+				reference: if (emit_spec_root) props.reference else "",
+				layout: Engine.const(FluentControls.control_width_layout(props.width)),
+				a11y: root_a11y,
+				extra_attrs: spec_attrs.concat(system_facts_attrs(props.on_system_facts)),
+			},
+			[label_elem, field_box, feedback_elem],
+		)
+	},
+)
+
+text_area_view : Signal(ctx, Str), FluentControls.TextAreaProps(ctx), Bool, Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+text_area_view = |value, props, emit_spec_root, tokens| Engine.state(
+	{ hovered: Bool.False, focused: Bool.False },
+	|local| {
+		value_l = value.lift()
+		label_l = props.label.lift()
+		enabled_l = props.enabled.lift()
+		feedback_l = props.feedback.lift()
+		tokens_l = tokens.lift()
+
+		editable = match props.mode {
+			ReadOnly => Bool.False
+			Editable(_) => Bool.True
+		}
+		on_input_l = match props.mode {
+			ReadOnly => local.set_value(|s, _| s)
+			Editable(handler) => handler.lift()
+		}
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered })
+		on_focus = local.set_value(|s, focused| { ..s, focused })
+
+		has_label = label_l.map(|l| !l.is_empty())
+		label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "area-label"))
+		feedback_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "area-feedback"))
+		is_invalid = feedback_l.map(
+			|f| match f {
+				Clear => Bool.False
+				Invalid(_) => Bool.True
+			},
+		)
+		feedback_msg = feedback_l.map(
+			|f| match f {
+				Clear => ""
+				Invalid(msg) => msg
+			},
+		)
+
+		field_state = { local: local.signal(), enabled: enabled_l, invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled, invalid, tokens: t }| field_state_tokens(t, enabled, s.hovered, s.focused, invalid),
+		)
+		field_box_paint = { local: local.signal(), invalid: is_invalid, state: field_state, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, invalid, state, tokens: t }| {
+				bw = if (t.high_contrast and (s.focused or invalid)) 2.0 else 1.0
+				Primitive.Paint.{
+					fill: Color(state.fill),
+					border_color: Color(state.border),
+					border_width: Uniform(bw),
+					radius: 4.0,
+					clip: Bool.True,
+				}
+			},
+		)
+		bottom_bar_layout = { local: local.signal(), invalid: is_invalid, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, invalid, tokens: t }| Primitive.Layout.{
+				pos: Absolute,
+				inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
+				h: Px(if (t.high_contrast) 0.0 else if (s.focused or invalid) 2.0 else 1.0),
+			},
+		)
+		bottom_bar_paint = field_state.map(|state| Primitive.Paint.{ fill: Color(state.bottom_border) })
+		edit_style = { state: field_state, tokens: tokens_l }.Engine.Signal.map(
+			|{ state, tokens: t }| Primitive.TextEditStyle.{
+				font_family: t.typography.body.font_family,
+				font_size: t.typography.body.font_size,
+				color: state.text,
+				placeholder_color: state.placeholder,
+				selection_color: state.selection,
+				caret_color: state.caret,
+			},
+		)
+		edit_a11y = { label: label_l, label_id, feedback_id, invalid: is_invalid, enabled: enabled_l }.Engine.Signal.map(
+			|{ label: name, label_id: lid, feedback_id: fid, invalid, enabled }| Primitive.A11y.{
+				role: Role(TextInput),
+				name,
+				disabled: !enabled,
+				invalid,
+				read_only: !editable,
+				labelled_by: if (name.is_empty()) "" else lid,
+				described_by: if (invalid) fid else "",
+			},
+		)
+		root_a11y = if emit_spec_root {
+			{ label: label_l, enabled: enabled_l, invalid: is_invalid }.Engine.Signal.map(
+				|{ label: name, enabled, invalid }| Primitive.A11y.{
+					name,
+					disabled: !enabled,
+					invalid,
+					read_only: !editable,
+				},
+			)
+		} else {
+			Engine.const(Primitive.A11y.{})
+		}
+
+		auto_min_h = (props.rows.max(1).to_f32() * 20.0) + 14.0
+		(outer_layout, box_layout, edit_layout) = match props.height {
+			AutoRows => (
+				Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), min_h: Px(auto_min_h) },
+				Primitive.Layout.{ pad: Primitive.Edges.{ top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 }, w: Pct(100.0), min_h: Px(auto_min_h) },
+			)
+			Fixed(h) => {
+				fixed_h = h.max(1).to_f32()
+				(
+					Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+					Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), h: Px(fixed_h) },
+					Primitive.Layout.{ pad: Primitive.Edges.{ top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 }, w: Pct(100.0), h: Pct(100.0) },
+				)
+			}
+			Fill => (
+				Primitive.Layout.{ dir: Column, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_h: Px(60.0) },
+				Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), grow: 1.0, min_h: Px(60.0) },
+				Primitive.Layout.{ pad: Primitive.Edges.{ top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 }, w: Pct(100.0), h: Pct(100.0), min_h: Px(60.0) },
+			)
+		}
+
+		label_elem = Engine.when(
+			has_label,
+			|| Primitive.text(
+				label_l,
+				{
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } }),
+					style: { enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+						|{ enabled, tokens: t }|
+							text_paint_from_preset(
+								t.typography.body,
+								if (enabled) t.field.label_text else t.text_disabled,
+								Start,
+								Wrap,
+							),
+					),
+					a11y: label_id.map(|id| Primitive.A11y.{ id }),
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		field_box = Primitive.box(
+			{
+				layout: Engine.const(box_layout),
+				paint: field_box_paint,
+				input: {
+					on_hover_change: Handle(on_hover),
+				},
+			},
+			[
+				Primitive.text_edit({
+					value: value_l,
+					input_mode: Plain,
+					multiline: Bool.True,
+					read_only: !editable,
+					enabled: enabled_l,
+					layout: Engine.const(edit_layout),
+					style: edit_style,
+					a11y: edit_a11y,
+					on_input: on_input_l,
+					on_focus_change: Handle(on_focus),
+				}),
+				Primitive.box(
+					{
+						layout: bottom_bar_layout,
+						paint: bottom_bar_paint,
+					},
+					[],
+				),
+			],
+		)
+		feedback_elem = Engine.when(
+			is_invalid,
+			|| Primitive.text(
+				feedback_msg,
+				{
+					layout: Engine.const(Primitive.Layout.{ layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } }),
+					style: tokens_l.map(|t| text_paint_from_preset(t.typography.caption, t.field.error_text, Start, Wrap)),
+					a11y: feedback_id.map(
+						|id| Primitive.A11y.{
+							id,
+							role: Role(Status),
+							live: Polite,
+						},
+					),
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+
+		spec_attrs = if emit_spec_root {
+			[
+				Engine.attr("spec-kind", "text-area"),
+				Engine.attr("editable", if (editable) "true" else "false"),
+				Engine.attr("height", FluentControls.control_height_word(props.height)),
+				Engine.attr("rows", props.rows.to_str()),
+			]
+		} else {
+			[]
+		}
+		Primitive.box(
+			{
+				reference: if (emit_spec_root) props.reference else "",
+				layout: Engine.const(outer_layout),
+				a11y: root_a11y,
+				extra_attrs: spec_attrs.concat(system_facts_attrs(props.on_system_facts)),
+			},
+			[label_elem, field_box, feedback_elem],
+		)
+	},
+)
+
+system_facts_attrs : [NoHandler, Handle(Handler(ctx))] -> List(Attr(Engine.In(ctx, local)))
+system_facts_attrs = |binding| match binding {
+	NoHandler => []
+	Handle(handler) => [Engine.on("roc-system-facts", handler.lift())]
+}
+
+motion_transitions : Bool, List(Primitive.Transition) -> List(Primitive.Transition)
+motion_transitions = |reduced_motion, items| if (reduced_motion) [] else items
+
+text_paint_from_preset : FluentTokens.TextStyle, FluentTokens.Rgba, Primitive.TextAlign, Primitive.TextWrap -> Primitive.TextPaint
+text_paint_from_preset = |preset, color, align, wrap| Primitive.TextPaint.{
+	font_family: preset.font_family,
+	font_size: preset.font_size,
+	font_weight: preset.font_weight,
+	color,
+	align,
+	wrap,
+}
+
+button_state_tokens : FluentTokens.Tokens, FluentControls.ButtonEmphasis, FluentControls.ControlVisualState -> FluentTokens.ButtonStateTokens
+button_state_tokens = |tokens, emphasis, state| {
+	variant = match emphasis {
+		Standard => tokens.button.standard
+		Accent => tokens.button.accent
+		Subtle => tokens.button.subtle
+		Critical => tokens.button.critical
+	}
+	variant_state_tokens(variant, state)
+}
+
+disabled_standard_button_border : FluentTokens.Tokens -> SystemFacts.Rgba
+disabled_standard_button_border = |t|
+	if t.dark {
+		SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x24)
+	} else {
+		SystemFacts.rgba(0x00, 0x00, 0x00, 0x24)
+	}
+
+disabled_standard_button_fill : FluentTokens.Tokens -> SystemFacts.Rgba
+disabled_standard_button_fill = |t|
+	if t.dark {
+		t.button.standard.disabled.fill
+	} else {
+		SystemFacts.rgba(0x00, 0x00, 0x00, 0x08)
+	}
+
+button_surface_paint : FluentTokens.Tokens, FluentControls.ButtonEmphasis, [Standard, WindowDefault], FluentControls.ControlVisualState, Bool -> { fill : [NoFill, Color(SystemFacts.Rgba)], border_color : [NoBorder, Color(SystemFacts.Rgba)] }
+button_surface_paint = |t, emphasis, enter_action, visual_state, focused| {
+	state = button_state_tokens(t, emphasis, visual_state)
+	enabled = visual_state != Disabled
+	is_default_std = emphasis == Standard and enter_action == WindowDefault and enabled
+	is_disabled_std = emphasis == Standard and !enabled and !t.high_contrast
+	border_color = if focused {
+		Color(t.focus_outer)
+	} else if t.high_contrast {
+		Color(state.border)
+	} else if is_default_std {
+		Color(t.accent_fill)
+	} else if is_disabled_std {
+		Color(disabled_standard_button_border(t))
+	} else if state.border.a > 0 {
+		Color(state.border)
+	} else {
+		NoBorder
+	}
+	fill = if is_disabled_std {
+		Color(disabled_standard_button_fill(t))
+	} else if state.fill.a > 0 {
+		Color(state.fill)
+	} else {
+		NoFill
+	}
+	{ fill, border_color }
+}
+
+variant_state_tokens : FluentTokens.ButtonVariantTokens, FluentControls.ControlVisualState -> FluentTokens.ButtonStateTokens
+variant_state_tokens = |variant, state| match state {
+	Rest => variant.rest
+	Hover => variant.hover
+	Pressed => variant.pressed
+	Disabled => variant.disabled
+}
+
+info_bar_tokens_for : FluentTokens.Tokens, FluentControls.InfoBarSeverity -> FluentTokens.InfoBarSeverityTokens
+info_bar_tokens_for = |tokens, severity| match severity {
+	Informational => tokens.info_bar.informational
+	Positive => tokens.info_bar.success
+	Warning => tokens.info_bar.warning
+	Critical => tokens.info_bar.error
+}
+
+## Progress semantics shared by the bar and the ring: hidden when Idle, a
+## read-only range when determinate, and `(busy)` text under reduced motion.
+progress_a11y : FluentControls.Progress, Str, Bool -> Primitive.A11y
+progress_a11y = |progress, label, reduced_motion| match progress {
+	Idle | Determinate({ total: 0, .. }) => Primitive.A11y.{
+		role: NoRole,
+		name: label,
+	}
+	Determinate({ completed, total }) => {
+		clamped = completed.min(total)
+		Primitive.A11y.{
+			role: Role(Progress),
+			name: label,
+			value_now: Val(clamped.to_f64()),
+			value_min: Val(0.0),
+			value_max: Val(total.to_f64()),
+			read_only: Bool.True,
+		}
+	}
+	Indeterminate =>
+		if reduced_motion {
+			Primitive.A11y.{
+				role: Role(Label),
+				name: if (label.is_empty()) "(busy)" else "${label} (busy)",
+			}
+		} else {
+			Primitive.A11y.{
+				role: Role(Progress),
+				name: label,
+			}
+		}
+}
+
+## One loop of the indeterminate ring, in ms: two turns per 1.6 s, the
+## Lottie's average 450 degrees per second.
+ring_spin_ms : U32
+ring_spin_ms = 1600
+
+## Ring paint for `size` DIPs (`progress.md` geometry): determinate radius
+## 0.4425 S and stroke 0.083125 S; indeterminate radius 0.4375 S and stroke
+## 0.09375 S, a quarter arc spinning unless motion is reduced.
+progress_ring_paint : FluentControls.Progress, F32, FluentTokens.Rgba, Bool -> Primitive.ShapePaint
+progress_ring_paint = |progress, size, color, reduced_motion| {
+	stroke_w = (size * 0.09375).max(3.0)
+	ring_radius = (size - stroke_w) / 2.0
+	match FluentControls.progress_fraction(progress) {
+		Hidden => Primitive.ShapePaint.{ kind: Path(""), opacity: 0.0 }
+		Fraction(fraction) => Primitive.ShapePaint.{
+			kind: Path(progress_ring_path(size, ring_radius, fraction)),
+			stroke_color: Color(color),
+			stroke_width: stroke_w,
+			stroke_cap: Round,
+		}
+		Indeterminate => Primitive.ShapePaint.{
+			kind: Path(progress_ring_path(size, ring_radius, 0.25)),
+			stroke_color: Color(color),
+			stroke_width: stroke_w,
+			stroke_cap: Round,
+			transform: Primitive.Transform2D.{ rotate_deg: if (reduced_motion) 0.0 else 720.0 },
+			transitions: motion_transitions(reduced_motion, [{ prop: "transform", duration_ms: ring_spin_ms, ease: Linear, repeat: Loop }]),
+		}
+	}
+}
+
+## SVG path of a ring arc in a `size` box: radius `radius`, starting at 12
+## o'clock and sweeping `fraction` of a turn clockwise. A full turn is two
+## half arcs (an SVG arc cannot end where it starts); zero draws nothing.
+progress_ring_path : F32, F32, F32 -> Str
+progress_ring_path = |size, radius, fraction| {
+	c = size.to_f64() / 2.0
+	r = radius.to_f64()
+	start = "M ${c.to_str()} ${(c - r).to_str()}"
+	arc = |large, x, y| "A ${r.to_str()} ${r.to_str()} 0 ${large} 1 ${x.to_str()} ${y.to_str()}"
+	if fraction <= 0.0 {
+		""
+	} else if fraction >= 1.0 {
+		"${start} ${arc("1", c, c + r)} ${arc("1", c, c - r)}"
+	} else {
+		radians = fraction.to_f64() * F64.tau
+		"${start} ${arc(if (fraction > 0.5) "1" else "0", c + r * radians.sin(), c - r * radians.cos())}"
+	}
+}
+
+progress_tone_color : FluentTokens.Tokens, FluentControls.SemanticTone -> FluentTokens.Rgba
+progress_tone_color = |tokens, tone| match tone {
+	Accent => tokens.progress.accent
+	Primary => tokens.progress.primary
+	Secondary => tokens.progress.secondary
+	Positive => tokens.progress.positive
+	Warning => tokens.progress.warning
+	Critical => tokens.progress.critical
+}
+
+badge_tone_tokens : FluentTokens.Tokens, FluentControls.SemanticTone -> FluentTokens.BadgeToneTokens
+badge_tone_tokens = |tokens, tone| match tone {
+	Accent => tokens.badge.accent
+	Primary => tokens.badge.primary
+	Secondary => tokens.badge.secondary
+	Positive => tokens.badge.positive
+	Warning => tokens.badge.warning
+	Critical => tokens.badge.critical
+}
+
+field_state_tokens : FluentTokens.Tokens, Bool, Bool, Bool, Bool -> FluentTokens.FieldStateTokens
+field_state_tokens = |tokens, enabled, hovered, focused, invalid|
+	if !enabled {
+		tokens.field.disabled
+	} else if invalid {
+		tokens.field.error
+	} else if focused {
+		tokens.field.focused
+	} else if hovered {
+		tokens.field.hover
+	} else {
+		tokens.field.rest
+	}
+
+checkbox_state_tokens : FluentTokens.Tokens, FluentControls.CheckState, FluentControls.ControlVisualState -> FluentTokens.CheckBoxStateTokens
+checkbox_state_tokens = |tokens, check_state, visual| {
+	variant = match check_state {
+		Unchecked => tokens.checkbox.unchecked
+		Checked => tokens.checkbox.checked
+		Mixed => tokens.checkbox.indeterminate
+	}
+	match visual {
+		Rest => variant.rest
+		Hover => variant.hover
+		Pressed => variant.pressed
+		Disabled => variant.disabled
+	}
+}
+
+toggle_switch_state_tokens : FluentTokens.Tokens, Bool, FluentControls.ControlVisualState -> FluentTokens.ToggleSwitchStateTokens
+toggle_switch_state_tokens = |tokens, on, visual| {
+	variant = if (on) tokens.toggle_switch.on else tokens.toggle_switch.off
+	match visual {
+		Rest => variant.rest
+		Hover => variant.hover
+		Pressed => variant.pressed
+		Disabled => variant.disabled
+	}
+}
+
+radio_state_tokens : FluentTokens.Tokens, Bool, FluentControls.ControlVisualState -> FluentTokens.RadioStateTokens
+radio_state_tokens = |tokens, selected, visual| {
+	variant = if (selected) tokens.radio.checked else tokens.radio.unchecked
+	match visual {
+		Rest => variant.rest
+		Hover => variant.hover
+		Pressed => variant.pressed
+		Disabled => variant.disabled
+	}
+}
+
+fresh_map : List(item), (item -> out) -> List(out)
+fresh_map = |items, make| items.fold(List.with_capacity(items.len()), |built, item| built.append(make(item)))
+
+checkbox_view : Signal(ctx, Str), Signal(ctx, FluentControls.CheckState), HandlerOf(ctx, Bool), Signal(ctx, Bool), [NoHandler, Handle(Handler(ctx))], Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+checkbox_view = |title, state, on_change, enabled, on_system_facts, tokens| Engine.state(
+	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+	|local| {
+		title_l = title.lift()
+		state_l = state.lift()
+		enabled_l = enabled.lift()
+		tokens_l = tokens.lift()
+		on_change_l = on_change.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered })
+		on_focus = local.set_value(|s, focused| { ..s, focused })
+		on_down = local.set_value(|s, ev| if (ev.is_ok()) { ..s, pressed: Bool.True } else s)
+		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+		on_click_raw = on_change_l.from_payload_by(
+			{ state: state_l, enabled: enabled_l }.Engine.Signal,
+			|{ state: st, enabled: en }, _| if (en) FluentControls.next_check_value(st) else (st == Checked),
+		)
+
+		visual = { local: local.signal(), state: state_l, enabled: enabled_l, tokens: tokens_l }.Engine.Signal
+		root_paint = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled: en, tokens: t }| Primitive.Paint.{
+				border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+				border_width: if (s.focused) Uniform(2.0) else Uniform(0.0),
+				radius: 7.0,
+				cursor: if (en) Pointer else Default,
+			},
+		)
+		box_paint = visual.map(
+			|{ local: s, state: st, enabled: en, tokens: t }| {
+				cb = checkbox_state_tokens(t, st, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				Primitive.Paint.{
+					fill: if (cb.fill.a > 0) Color(cb.fill) else NoFill,
+					border_color: if (cb.border.a > 0) Color(cb.border) else NoBorder,
+					border_width: Uniform(1.0),
+					radius: 4.0,
+				}
+			},
+		)
+		glyph_shape = visual.map(
+			|{ local: s, state: st, enabled: en, tokens: t }| {
+				cb = checkbox_state_tokens(t, st, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				Primitive.ShapePaint.{
+					kind: Path(FluentControls.checkbox_glyph_path(st)),
+					stroke_color: Color(cb.glyph),
+					stroke_width: 1.6,
+				}
+			},
+		)
+		label_style = visual.map(
+			|{ local: s, state: st, enabled: en, tokens: t }| {
+				cb = checkbox_state_tokens(t, st, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				text_paint_from_preset(t.typography.body, cb.label, Start, Wrap)
+			},
+		)
+		a11y = { title: title_l, state: state_l, enabled: enabled_l }.Engine.Signal.map(
+			|{ title: name, state: st, enabled: en }| {
+				a11y_checked : Primitive.CheckedState
+				a11y_checked = match st {
+					Unchecked => Unchecked
+					Checked => Checked
+					Mixed => Mixed
+				}
+				Primitive.A11y.{
+					role: Role(CheckBox),
+					name,
+					checked: Checked(a11y_checked),
+					disabled: !en,
+					actions: if (en) [Click, Focus] else [],
+				}
+			},
+		)
+		has_glyph = state_l.map(|st| st != Unchecked)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						gap: 8.0,
+						align: Center,
+						min_h: Px(32.0),
+					},
+				),
+				paint: root_paint,
+				a11y,
+				input: {
+					focusable: enabled_l,
+					on_click: OnClickRaw(on_click_raw),
+					on_hover_change: Handle(on_hover),
+					on_focus_change: Handle(on_focus),
+					on_pointer_down: Handle(on_down),
+					on_pointer_up: Handle(on_up),
+				},
+				extra_attrs: [Engine.attr("spec-kind", "checkbox")].concat(system_facts_attrs(on_system_facts)),
+			},
+			[
+				Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								dir: Stack,
+								align: Center,
+								justify: Center,
+								w: Px(20.0),
+								h: Px(20.0),
+								shrink: 0.0,
+							},
+						),
+						paint: box_paint,
+					},
+					[
+						Engine.when(
+							has_glyph,
+							|| Primitive.shape({
+								layout: Engine.const(Primitive.Layout.{ w: Px(12.0), h: Px(12.0) }),
+								shape: glyph_shape,
+							}),
+							|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+						),
+					],
+				),
+				Primitive.text(title_l, { layout: Engine.const(Primitive.Layout.{ shrink: 1.0 }), style: label_style }),
+			],
+		)
+	},
+)
+
+radio_item_view : FluentControls.RadioItem(ctx), Signal(ctx, Str), Signal(ctx, Bool), Signal(ctx, List({ key : Str, enabled : Bool })), HandlerOf(ctx, Str), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+radio_item_view = |item, selected, group_enabled, items_enabled, on_select, tokens| Engine.state(
+	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+	|local| {
+		label_l = item.label.lift()
+		item_enabled_l = { group: group_enabled.lift(), own: item.enabled.lift() }.Engine.Signal.map(|{ group, own }| group and own)
+		group_enabled_l = group_enabled.lift()
+		selected_l = selected.lift()
+		items_enabled_l = items_enabled.lift()
+		tokens_l = tokens.lift()
+		on_select_l = on_select.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered })
+		on_focus = local.set_value(|s, focused| { ..s, focused })
+		on_down = local.set_value(|s, ev| if (ev.is_ok()) { ..s, pressed: Bool.True } else s)
+		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+		is_selected = selected_l.map(|sel| sel == item.key)
+		on_click_raw = on_select_l.from_payload_by(
+			{ selected: selected_l, enabled: item_enabled_l }.Engine.Signal,
+			|{ selected: cur, enabled }, _| if (enabled) item.key else cur,
+		)
+		on_key = on_select_l.from_payload_by(
+			{ items: items_enabled_l, selected: selected_l, enabled: group_enabled_l }.Engine.Signal,
+			|{ items, selected: cur, enabled }, ev| match ev {
+				Ok(key_ev) if enabled => FluentControls.step_radio_selection(items, cur, key_ev) ?? cur
+				_ => cur
+			},
+		)
+
+		visual = { local: local.signal(), selected: is_selected, enabled: item_enabled_l, tokens: tokens_l }.Engine.Signal
+		row_paint = { local: local.signal(), enabled: item_enabled_l, tokens: tokens_l }.Engine.Signal.map(
+			|{ local: s, enabled, tokens: t }| Primitive.Paint.{
+				border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+				border_width: if (s.focused) Uniform(2.0) else Uniform(0.0),
+				radius: 7.0,
+				cursor: if (enabled) Pointer else Default,
+			},
+		)
+		outer_paint = visual.map(
+			|{ local: s, selected: sel, enabled, tokens: t }| {
+				rs = radio_state_tokens(t, sel, FluentControls.control_visual_state(enabled, s.hovered, s.pressed))
+				Primitive.Paint.{
+					fill: if (rs.outer_fill.a > 0) Color(rs.outer_fill) else NoFill,
+					border_color: if (rs.outer_border.a > 0) Color(rs.outer_border) else NoBorder,
+					border_width: Uniform(1.0),
+					radius: 10.0,
+				}
+			},
+		)
+		show_dot = { local: local.signal(), selected: is_selected, enabled: item_enabled_l }.Engine.Signal.map(
+			|{ local: s, selected: sel, enabled }| sel or (enabled and s.pressed),
+		)
+		dot_layout = { local: local.signal(), selected: is_selected, enabled: item_enabled_l }.Engine.Signal.map(
+			|{ local: s, selected: sel, enabled }| {
+				sz = if !sel {
+					8.0
+				} else {
+					match FluentControls.control_visual_state(enabled, s.hovered, s.pressed) {
+						Hover => 12.0
+						Pressed => 8.0
+						Rest | Disabled => 10.0
+					}
+				}
+				Primitive.Layout.{
+					w: Px(sz),
+					h: Px(sz),
+					shrink: 0.0,
+				}
+			},
+		)
+		dot_paint = visual.map(
+			|{ local: s, selected: sel, enabled, tokens: t }| {
+				rs = radio_state_tokens(t, sel, FluentControls.control_visual_state(enabled, s.hovered, s.pressed))
+				Primitive.Paint.{
+					fill: if (rs.dot_fill.a > 0) Color(rs.dot_fill) else NoFill,
+					border_color: if (rs.dot_border.a > 0) Color(rs.dot_border) else NoBorder,
+					border_width: Uniform(if (rs.dot_border.a > 0) 1.0 else 0.0),
+					radius: 7.0,
+				}
+			},
+		)
+		label_style = visual.map(
+			|{ local: s, selected: sel, enabled, tokens: t }| {
+				rs = radio_state_tokens(t, sel, FluentControls.control_visual_state(enabled, s.hovered, s.pressed))
+				text_paint_from_preset(t.typography.body, rs.label, Start, Wrap)
+			},
+		)
+		a11y = { label: label_l, selected: is_selected, enabled: item_enabled_l }.Engine.Signal.map(
+			|{ label: name, selected: sel, enabled }| Primitive.A11y.{
+				role: Role(Radio),
+				name,
+				checked: Checked(if (sel) Checked else Unchecked),
+				disabled: !enabled,
+				actions: if (enabled) [Click, Focus] else [],
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						gap: 8.0,
+						align: Center,
+						min_h: Px(32.0),
+					},
+				),
+				paint: row_paint,
+				a11y,
+				input: {
+					focusable: item_enabled_l,
+					on_click: OnClickRaw(on_click_raw),
+					on_hover_change: Handle(on_hover),
+					on_focus_change: Handle(on_focus),
+					on_pointer_down: Handle(on_down),
+					on_pointer_up: Handle(on_up),
+					on_key_down: Handle(on_key),
+				},
+				extra_attrs: [Engine.attr("spec-choice-key", item.key)],
+			},
+			[
+				Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								dir: Stack,
+								align: Center,
+								justify: Center,
+								w: Px(20.0),
+								h: Px(20.0),
+								shrink: 0.0,
+							},
+						),
+						paint: outer_paint,
+					},
+					[
+						Engine.when(
+							show_dot,
+							|| Primitive.box({ layout: dot_layout, paint: dot_paint }, []),
+							|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+						),
+					],
+				),
+				Primitive.text(label_l, { layout: Engine.const(Primitive.Layout.{ shrink: 1.0 }), style: label_style }),
+			],
+		)
+	},
+)
+
+## Gap before each histogram bar, in bins (5% each side of a 90% bar for crisp ~1-2px spacing).
+histogram_bar_inset : F32
+histogram_bar_inset = 0.05
+
+## Width of each histogram bar, in bins.
+histogram_bar_width : F32
+histogram_bar_width = 0.90
+
+## Histogram bar corner radius (`layer-rect-radius`). The host applies it in
+## world units, where it is clamped to half the bar width.
+histogram_bar_radius : F32
+histogram_bar_radius = 2.0
+
+indeterminate_progress_bars : FluentTokens.Rgba, F32 -> List(Primitive.ShapeBar)
+indeterminate_progress_bars = |color, radius| [
+	Primitive.ShapeBar.{ x: 0.08, y: 0.0, w: 0.4, h: 1.0, r: radius, color },
+	Primitive.ShapeBar.{ x: 0.58, y: 0.0, w: 0.28, h: 1.0, r: radius, color },
+]
+
+is_activation_key : Str -> Bool
+is_activation_key = |key| key == "Enter" or key == " " or key == "Space"
+
+info_bar_dismiss_button : HandlerOf(ctx, {}), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+info_bar_dismiss_button = |on_dismiss, tokens| Engine.state(
+	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+	|local| {
+		tokens_l = tokens.lift()
+		on_dismiss_l = on_dismiss.lift()
+		on_hover = local.set_value(|s, hovered| { ..s, hovered })
+		on_focus = local.set_value(|s, focused| { ..s, focused })
+		on_down = local.set_value(|s, ev| if (ev.is_ok()) { ..s, pressed: Bool.True } else s)
+		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+		on_click_raw = on_dismiss_l.from_payload_by(Engine.const({}), |_, _| {})
+
+		visual = { local: local.signal(), tokens: tokens_l }.Engine.Signal
+		paint = visual.map(
+			|{ local: s, tokens: t }| {
+				state = variant_state_tokens(t.info_bar.close, FluentControls.control_visual_state(Bool.True, s.hovered, s.pressed))
+				Primitive.Paint.{
+					fill: if (state.fill.a > 0) Color(state.fill) else NoFill,
+					border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+					border_width: if (s.focused) Uniform(2.0) else Uniform(0.0),
+					radius: 4.0,
+					cursor: Pointer,
+					transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+				}
+			},
+		)
+		glyph_shape = visual.map(
+			|{ local: s, tokens: t }| {
+				state = variant_state_tokens(t.info_bar.close, FluentControls.control_visual_state(Bool.True, s.hovered, s.pressed))
+				Primitive.ShapePaint.{
+					kind: Path("M2 2 L14 14 M14 2 L2 14"),
+					stroke_color: Color(state.text),
+					stroke_width: 1.5,
+				}
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						align: Center,
+						justify: Center,
+						w: Px(38.0),
+						h: Px(38.0),
+						shrink: 0.0,
+					},
+				),
+				paint,
+				a11y: Engine.const(
+					Primitive.A11y.{
+						role: Role(Button),
+						name: "Close",
+						actions: [Click, Focus],
+					},
+				),
+				input: {
+					focusable: Engine.const(Bool.True),
+					on_click: OnClickRaw(on_click_raw),
+					on_hover_change: Handle(on_hover),
+					on_focus_change: Handle(on_focus),
+					on_pointer_down: Handle(on_down),
+					on_pointer_up: Handle(on_up),
+				},
+			},
+			[
+				Primitive.shape({
+					layout: Engine.const(Primitive.Layout.{ w: Px(16.0), h: Px(16.0) }),
+					shape: glyph_shape,
+				}),
+			],
+		)
+	},
+)
+
+slugify_id : Str -> Str
+slugify_id = |text| {
+	var $out = List.with_capacity(text.count_utf8_bytes())
+	var $last_dash = Bool.True
+	for byte in text.to_utf8() {
+		if (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') {
+			$out = $out.append(byte)
+			$last_dash = Bool.False
+		} else if byte >= 'A' and byte <= 'Z' {
+			$out = $out.append(byte + 32)
+			$last_dash = Bool.False
+		} else if !$last_dash {
+			$out = $out.append('-')
+			$last_dash = Bool.True
+		}
+	}
+	raw = Str.from_utf8($out) ?? ""
+	raw.drop_suffix("-")
+}
+
+bool_word : Bool -> Str
+bool_word = |value| if (value) "true" else "false"
+
+tab_strip_root_layout : Primitive.Layout
+tab_strip_root_layout = Primitive.Layout.{
+	dir: Column,
+	gap: 0.0,
+	align: Start,
+	justify: Start,
+	w: Auto,
+}
+
+tab_strip_row_layout : FluentControls.TabStyle -> Primitive.Layout
+tab_strip_row_layout = |style| match style {
+	Underline => Primitive.Layout.{
+		dir: Row,
+		gap: 0.0,
+		pad: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 4.0, left: 0.0 },
+		align: Center,
+		justify: Start,
+		w: Auto,
+	}
+	Segmented => Primitive.Layout.{
+		dir: Row,
+		gap: 2.0,
+		pad: Primitive.edges_all(3.0),
+		align: Center,
+		justify: Start,
+		w: Auto,
+	}
+}
+
+list_box_theme_specs : List((Engine.AttrName, (FluentTokens.Tokens -> Str)))
+list_box_theme_specs = [
+	("choice-bg", |t| FluentTokens.format_rgba(t.choice_list.list_bg)),
+	("choice-border", |t| FluentTokens.format_rgba(t.choice_list.list_border)),
+	("choice-focus-border", |t| FluentTokens.format_rgba(t.choice_list.combo_focus_border)),
+	("choice-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.hover_fill)),
+	("choice-item-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.hover_fill)),
+	("choice-pressed-fill", |t| FluentTokens.format_rgba(t.choice_list.pressed_fill)),
+	("choice-selected-fill", |t| FluentTokens.format_rgba(t.choice_list.selected_fill)),
+	("choice-selected-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.selected_hover_fill)),
+	("choice-pill", |t| FluentTokens.format_rgba(t.choice_list.pill)),
+	("choice-text", |t| FluentTokens.format_rgba(t.choice_list.text)),
+	("choice-selected-text", |t| FluentTokens.format_rgba(t.choice_list.selected_text)),
+	("choice-disabled-text", |t| FluentTokens.format_rgba(t.choice_list.disabled_text)),
+	("choice-hc", |t| bool_word(t.high_contrast)),
+	("choice-font-family", |t| t.typography.body.font_family),
+	("choice-label-color", |t| FluentTokens.format_rgba(t.choice_list.label)),
+]
+
+combo_box_theme_specs : List((Engine.AttrName, (FluentTokens.Tokens -> Str)))
+combo_box_theme_specs = [
+	("choice-bg", |t| FluentTokens.format_rgba(t.choice_list.combo_bg)),
+	("choice-hover-bg", |t| FluentTokens.format_rgba(t.choice_list.combo_hover_bg)),
+	("choice-pressed-bg", |t| FluentTokens.format_rgba(t.choice_list.combo_pressed_bg)),
+	("choice-disabled-bg", |t| FluentTokens.format_rgba(t.choice_list.combo_disabled_bg)),
+	("choice-border", |t| FluentTokens.format_rgba(t.choice_list.combo_border)),
+	("choice-hover-border", |t| FluentTokens.format_rgba(t.choice_list.combo_hover_border)),
+	("choice-focus-border", |t| FluentTokens.format_rgba(t.choice_list.combo_focus_border)),
+	("choice-text", |t| FluentTokens.format_rgba(t.choice_list.text)),
+	("choice-disabled-text", |t| FluentTokens.format_rgba(t.choice_list.disabled_text)),
+	("choice-chevron", |t| FluentTokens.format_rgba(t.choice_list.chevron)),
+	("choice-popup-bg", |t| FluentTokens.format_rgba(t.choice_list.popup_bg)),
+	("choice-popup-border", |t| FluentTokens.format_rgba(t.choice_list.popup_border)),
+	("choice-item-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.hover_fill)),
+	("choice-selected-fill", |t| FluentTokens.format_rgba(t.choice_list.selected_fill)),
+	("choice-selected-hover-fill", |t| FluentTokens.format_rgba(t.choice_list.selected_hover_fill)),
+	("choice-pill", |t| FluentTokens.format_rgba(t.choice_list.pill)),
+	("choice-selected-text", |t| FluentTokens.format_rgba(t.choice_list.selected_text)),
+	("choice-hc", |t| bool_word(t.high_contrast)),
+	("choice-font-family", |t| t.typography.body.font_family),
+	("choice-label-color", |t| FluentTokens.format_rgba(t.choice_list.label)),
+]
+
+list_box_theme_pairs : FluentTokens.Tokens -> List((Engine.AttrName, Str))
+list_box_theme_pairs = |t| fresh_map(list_box_theme_specs, |(name, read)| (name, read(t)))
+
+combo_box_theme_pairs : FluentTokens.Tokens -> List((Engine.AttrName, Str))
+combo_box_theme_pairs = |t| fresh_map(combo_box_theme_specs, |(name, read)| (name, read(t)))
+
+list_box_theme_attrs : Signal(ctx, FluentTokens.Tokens) -> List(Attr(ctx))
+list_box_theme_attrs = |tokens| fresh_map(list_box_theme_specs, |(name, read)| Engine.attr_s(name, tokens.map(read)))
+
+combo_box_theme_attrs : Signal(ctx, FluentTokens.Tokens) -> List(Attr(ctx))
+combo_box_theme_attrs = |tokens| fresh_map(combo_box_theme_specs, |(name, read)| Engine.attr_s(name, tokens.map(read)))
+
+tab_item_view : FluentControls.TabItem(ctx), Signal(ctx, Str), HandlerOf(ctx, Str), FluentControls.TabStyle, List(Str), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.state(
+	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+	|local| {
+		label_l = item.label.lift()
+		badge_l = item.badge.lift()
+		icon_l = item.icon.lift()
+		selected_l = selected.lift()
+		tokens_l = tokens.lift()
+		on_select_l = on_select.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered, pressed: if (hovered) s.pressed else Bool.False })
+		on_focus = local.set_value(|s, focused| { ..s, focused, pressed: if (focused) s.pressed else Bool.False })
+		on_down = local.set_value(
+			|s, ev| match ev {
+				Ok(ptr) if ptr.button == 0 => { ..s, pressed: Bool.True }
+				_ => s
+			},
+		)
+		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+		is_selected = selected_l.map(|sel| sel == item.key)
+		on_click_raw = on_select_l.from_payload_by(Engine.const({}), |_, _| item.key)
+		on_key = on_select_l.from_payload_by(
+			selected_l,
+			|cur, ev| match ev {
+				Ok(key_ev) =>
+					if is_activation_key(key_ev.key) {
+						item.key
+					} else {
+						FluentControls.step_tab_selection(tab_keys, cur, key_ev) ?? cur
+					}
+				_ => cur
+			},
+		)
+		on_a11y = on_select_l.from_payload_by(
+			selected_l,
+			|cur, ev| match ev {
+				Ok(Click) => item.key
+				_ => cur
+			},
+		)
+
+		glyph_text = icon_l.map(
+			|ic| match ic {
+				IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+				_ => ""
+			},
+		)
+		has_glyph = glyph_text.map(|s| !s.is_empty())
+		badge_text = badge_l.map(
+			|b| match b {
+				NoBadge => ""
+				Badge(text) => text
+			},
+		)
+		has_badge = badge_text.map(|s| !s.is_empty())
+
+		visual = { local: local.signal(), selected: is_selected, tokens: tokens_l }.Engine.Signal
+		tab_text_color = |s, sel, t| match style {
+			Segmented =>
+				if sel {
+					t.tab.pill_text
+				} else if s.pressed {
+					t.tab.pressed_text
+				} else if s.hovered {
+					t.tab.hover_text
+				} else {
+					t.tab.text
+				}
+			Underline =>
+				if sel {
+					if s.pressed {
+						t.tab.selected_pressed_text
+					} else if s.hovered {
+						t.tab.selected_hover_text
+					} else {
+						t.tab.selected_text
+					}
+				} else if s.pressed {
+					t.tab.pressed_text
+				} else if s.hovered {
+					t.tab.hover_text
+				} else {
+					t.tab.text
+				}
+		}
+		item_paint = visual.map(
+			|{ local: s, selected: sel, tokens: t }| match style {
+				Segmented => {
+					fill = if sel {
+						Color(t.tab.pill_fill)
+					} else if s.pressed {
+						if (t.tab.pressed_fill.a > 0) Color(t.tab.pressed_fill) else NoFill
+					} else if s.hovered {
+						if (t.tab.hover_fill.a > 0) Color(t.tab.hover_fill) else NoFill
+					} else {
+						NoFill
+					}
+					border_color = if s.focused {
+						Color(t.focus_outer)
+					} else if sel {
+						Color(t.tab.pill_border)
+					} else {
+						NoBorder
+					}
+					Primitive.Paint.{
+						fill,
+						border_color,
+						border_width: Uniform(if (s.focused) 2.0 else if (sel) 1.0 else 0.0),
+						radius: 4.0,
+						cursor: Pointer,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+					}
+				}
+				Underline => {
+					fill = if s.pressed {
+						if (t.tab.pressed_fill.a > 0) Color(t.tab.pressed_fill) else NoFill
+					} else if s.hovered {
+						if (t.tab.hover_fill.a > 0) Color(t.tab.hover_fill) else NoFill
+					} else {
+						NoFill
+					}
+					Primitive.Paint.{
+						fill,
+						border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+						border_width: Uniform(if (s.focused) 2.0 else 0.0),
+						radius: 4.0,
+						cursor: Pointer,
+						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+					}
+				}
+			},
+		)
+		label_style = visual.map(
+			|{ local: s, selected: sel, tokens: t }|
+				text_paint_from_preset(t.typography.body, tab_text_color(s, sel, t), Center, NoWrap),
+		)
+		icon_style = visual.map(
+			|{ local: s, selected: sel, tokens: t }| Primitive.TextPaint.{
+				font_family: "Segoe Fluent Icons",
+				font_size: 16.0,
+				font_weight: 400,
+				color: tab_text_color(s, sel, t),
+				align: Center,
+				wrap: NoWrap,
+			},
+		)
+		badge_paint = { selected: is_selected, tokens: tokens_l }.Engine.Signal.map(
+			|{ selected: sel, tokens: t }| {
+				bt = if (sel) t.badge.accent else t.badge.secondary
+				Primitive.Paint.{
+					fill: Color(bt.fill),
+					border_color: if (t.high_contrast) Color(t.stroke_strong) else NoBorder,
+					border_width: Uniform(if (t.high_contrast) 1.0 else 0.0),
+					radius: 999.0,
+				}
+			},
+		)
+		badge_text_style = { selected: is_selected, tokens: tokens_l }.Engine.Signal.map(
+			|{ selected: sel, tokens: t }| {
+				bt = if (sel) t.badge.accent else t.badge.secondary
+				text_paint_from_preset(t.typography.badge, bt.text, Center, NoWrap)
+			},
+		)
+		icon_elem = Engine.when(
+			has_glyph,
+			|| Primitive.text(
+				glyph_text,
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							layout_margin: Primitive.Edges.{ top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 },
+							shrink: 0.0,
+						},
+					),
+					style: icon_style,
+				},
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		badge_elem = Engine.when(
+			has_badge,
+			|| Primitive.box(
+				{
+					layout: Engine.const(
+						Primitive.Layout.{
+							dir: Row,
+							pad: Primitive.Edges.{ top: 1.0, right: 6.0, bottom: 1.0, left: 6.0 },
+							layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 6.0 },
+							align: Center,
+							justify: Center,
+							min_w: Px(18.0),
+							min_h: Px(18.0),
+							shrink: 0.0,
+						},
+					),
+					paint: badge_paint,
+				},
+				[Primitive.text(badge_text, { style: badge_text_style })],
+			),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		content_pad = match style {
+			Underline => Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 }
+			Segmented => Primitive.Edges.{ top: 5.0, right: 10.0, bottom: 5.0, left: 10.0 }
+		}
+		content_row = Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Row,
+						gap: 0.0,
+						pad: content_pad,
+						align: Center,
+						justify: Center,
+					},
+				),
+			},
+			[
+				icon_elem,
+				Primitive.text(label_l, { style: label_style }),
+				badge_elem,
+			],
+		)
+		indicator_nodes = match style {
+			Segmented => []
+			Underline => [
+				Primitive.box(
+					{
+						layout: Engine.const(
+							Primitive.Layout.{
+								pos: Absolute,
+								inset: Primitive.Insets.{ bottom: Px(0.0), right: Px(12.0), left: Px(12.0) },
+								h: Px(3.0),
+							},
+						),
+						paint: { selected: is_selected, tokens: tokens_l }.Engine.Signal.map(
+							|{ selected: sel, tokens: t }| Primitive.Paint.{
+								fill: if (sel) Color(t.tab.indicator) else NoFill,
+								radius: 1.5,
+								opacity: if (sel) 1.0 else 0.0,
+								transitions: motion_transitions(t.reduced_motion, [{ prop: "opacity", duration_ms: FluentTokens.control_fast_ms, ease: EaseOut }]),
+							},
+						),
+					},
+					[],
+				),
+			]
+		}
+		asset_icon_attr = Engine.attr_presence(
+			"command-icon",
+			icon_l.map(
+				|ic| match ic {
+					IconAsset(path) if !path.is_empty() => Present(path)
+					_ => Absent
+				},
+			),
+		)
+		a11y = { label: label_l, selected: is_selected }.Engine.Signal.map(
+			|{ label: name, selected: sel }| Primitive.A11y.{
+				role: Role(Tab),
+				name,
+				selected: Selected(sel),
+				actions: [Click, Focus],
+			},
+		)
+		Primitive.box(
+			{
+				layout: Engine.const(
+					Primitive.Layout.{
+						dir: Stack,
+						align: Stretch,
+						justify: Center,
+						shrink: 0.0,
+						min_h: Px(if (style == Underline) 40.0 else 28.0),
+					},
+				),
+				paint: item_paint,
+				a11y,
+				input: {
+					focusable: Engine.const(Bool.True),
+					capture_pointer: CaptureOnPress,
+					on_click: OnClickRaw(on_click_raw),
+					on_hover_change: Handle(on_hover),
+					on_focus_change: Handle(on_focus),
+					on_pointer_down: Handle(on_down),
+					on_pointer_up: Handle(on_up),
+					on_key_down: Handle(on_key),
+					on_a11y_action: Handle(on_a11y),
+				},
+				extra_attrs: [
+					Engine.attr("spec-choice-key", item.key),
+					asset_icon_attr,
+				],
+			},
+			[content_row].concat(indicator_nodes),
+		)
+	},
+)
+
+toolbar_button_view : FluentControls.ToolbarButtonItem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
+toolbar_button_view = |btn, tokens| Engine.state(
+	{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
+	|local| {
+		title_l = btn.title.lift()
+		enabled_l = btn.enabled.lift()
+		icon_l = btn.icon.lift()
+		tooltip_l = btn.tooltip.lift()
+		tokens_l = tokens.lift()
+
+		on_hover = local.set_value(|s, hovered| { ..s, hovered, pressed: if (hovered) s.pressed else Bool.False })
+		on_focus = local.set_value(|s, focused| { ..s, focused, pressed: if (focused) s.pressed else Bool.False })
+		on_down = local.set_value(
+			|s, ev| match ev {
+				Ok(ptr) if ptr.button == 0 => { ..s, pressed: Bool.True }
+				_ => s
+			},
+		)
+		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
+
+		glyph_text = icon_l.map(
+			|ic| match ic {
+				IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+				_ => ""
+			},
+		)
+		has_glyph = glyph_text.map(|s| !s.is_empty())
+		has_title = title_l.map(|s| !s.is_empty())
+
+		visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
+		paint = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				st = variant_state_tokens(t.toolbar_button, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				Primitive.Paint.{
+					fill: if (st.fill.a > 0) Color(st.fill) else NoFill,
+					border_color: if (s.focused) Color(t.focus_outer) else NoBorder,
+					border_width: Uniform(if (s.focused) 2.0 else 0.0),
+					radius: 4.0,
+					clip: Bool.True,
+					cursor: if (en) Pointer else Default,
+					transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
+				}
+			},
+		)
+		layout = { has_glyph, has_title }.Engine.Signal.map(
+			|{ has_glyph: g, has_title: t }|
+				if g and !t {
+					Primitive.Layout.{
+						dir: Row,
+						gap: 0.0,
+						pad: Primitive.edges_all(7.0),
+						align: Center,
+						justify: Center,
+						min_w: Px(32.0),
+						min_h: Px(32.0),
+					}
+				} else {
+					Primitive.Layout.{
+						dir: Row,
+						gap: if (g and t) 8.0 else 0.0,
+						pad: Primitive.Edges.{ top: 5.0, right: 10.0, bottom: 6.0, left: 10.0 },
+						align: Center,
+						justify: Center,
+						min_h: Px(32.0),
+					}
+				},
+		)
+		text_style = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				st = variant_state_tokens(t.toolbar_button, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				text_paint_from_preset(t.typography.body, st.text, Center, Ellipsis)
+			},
+		)
+		icon_style = visual.map(
+			|{ local: s, enabled: en, tokens: t }| {
+				st = variant_state_tokens(t.toolbar_button, FluentControls.control_visual_state(en, s.hovered, s.pressed))
+				Primitive.TextPaint.{
+					font_family: "Segoe Fluent Icons",
+					font_size: 16.0,
+					font_weight: 400,
+					color: st.text,
+					align: Center,
+					wrap: NoWrap,
+				}
+			},
+		)
+		a11y = { title: title_l, enabled: enabled_l, tooltip: tooltip_l }.Engine.Signal.map(
+			|{ title: name, enabled: en, tooltip: desc }| Primitive.A11y.{
+				role: Role(Button),
+				name: if (name.is_empty()) desc else name,
+				description: desc,
+				disabled: !en,
+				actions: if (en) [Click, Focus] else [],
+			},
+		)
+		asset_icon_attr = Engine.attr_presence(
+			"command-icon",
+			icon_l.map(
+				|ic| match ic {
+					IconAsset(path) if !path.is_empty() => Present(path)
+					_ => Absent
+				},
+			),
+		)
+		icon_elem = Engine.when(
+			has_glyph,
+			|| Primitive.text(glyph_text, { layout: Engine.const(Primitive.Layout.{ shrink: 0.0 }), style: icon_style }),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		label_elem = Engine.when(
+			has_title,
+			|| Primitive.text(title_l, { style: text_style }),
+			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
+		)
+		Primitive.box(
+			{
+				layout,
+				paint,
+				a11y,
+				input: {
+					focusable: enabled_l,
+					capture_pointer: CaptureOnPress,
+					on_click: OnClick(btn.on_press.lift()),
+					on_hover_change: Handle(on_hover),
+					on_focus_change: Handle(on_focus),
+					on_pointer_down: Handle(on_down),
+					on_pointer_up: Handle(on_up),
+				},
+				extra_attrs: [
+					Engine.attr("spec-kind", "toolbar-button"),
+					Engine.attr("command-key", btn.key),
+					asset_icon_attr,
+				],
+			},
+			[icon_elem, label_elem],
+		)
+	},
+)
+
+# --- Zero-facts host-tokenized helpers (`@token` + native state paint) ---
+
+host_default_text_color_rgba : SystemFacts.Rgba
+host_default_text_color_rgba = SystemFacts.rgb(0xFF, 0xFF, 0xFF)
+
+host_default_placeholder_color_rgba : SystemFacts.Rgba
+host_default_placeholder_color_rgba = SystemFacts.rgba(0xFF, 0xFF, 0xFF, 138)
+
+empty_static_box : () -> Elem(ctx)
+empty_static_box = || Primitive.static_box({ layout: { w: Px(0.0), h: Px(0.0) } }, [])
+
+# Hosted `@token` controls re-resolve fills directly on Light/Dark/accent theme
+# changes; skipping `fill` transitions prevents stale cross-theme fill/text mismatches.
+brush_fill_transitions : List(Primitive.Transition)
+brush_fill_transitions = []
+
+faster_fill_transitions : List(Primitive.Transition)
+faster_fill_transitions = []
+
+optional_str : Str -> [Absent, Present(Str)]
+optional_str = |s| if (s.is_empty()) Absent else Present(s)
+
+optional_str_sig : Signal(ctx, Str) -> Signal(ctx, [Absent, Present(Str)])
+optional_str_sig = |sig| sig.map(optional_str)
+
+disabled_presence : Signal(ctx, Bool) -> Signal(ctx, [Absent, Present(Str)])
+disabled_presence = |enabled| enabled.map(|en| if (en) Absent else Present("true"))
+
+true_presence : Signal(ctx, Bool) -> Signal(ctx, [Absent, Present(Str)])
+true_presence = |flag| flag.map(|v| if (v) Present("true") else Absent)
+
+click_focus_actions : Signal(ctx, Bool) -> Signal(ctx, [Absent, Present(Str)])
+click_focus_actions = |enabled| enabled.map(|en| if (en) Present("click,focus") else Absent)
+
+slider_a11y_actions : Signal(ctx, Bool) -> Signal(ctx, [Absent, Present(Str)])
+slider_a11y_actions = |enabled| enabled.map(|en| if (en) Present("focus,set-value,increment,decrement") else Absent)
+
+pointer_cursor_sig : Signal(ctx, Bool) -> Signal(ctx, Str)
+pointer_cursor_sig = |enabled| enabled.map(|en| if (en) "pointer" else "default")
+
+is_feedback_invalid : FluentControls.Feedback -> Bool
+is_feedback_invalid = |f| match f {
+	Clear => Bool.False
+	Invalid(_) => Bool.True
+}
+
+feedback_message : FluentControls.Feedback -> Str
+feedback_message = |f| match f {
+	Clear => ""
+	Invalid(msg) => msg
+}
+
+semantic_text_token : FluentControls.SemanticTone -> Str
+semantic_text_token = |tone| match tone {
+	Primary => "@text.primary"
+	Secondary => "@text.secondary"
+	Accent => "@text.accent"
+	Positive => "@text.success"
+	Warning => "@text.warning"
+	Critical => "@text.critical"
+}
+
+progress_tone_token : FluentControls.SemanticTone -> Str
+progress_tone_token = |tone| match tone {
+	Accent => "@progress.fill"
+	Primary => "@text.primary"
+	Secondary => "@text.secondary"
+	Positive => "@text.success"
+	Warning => "@text.warning"
+	Critical => "@text.critical"
+}
+
+badge_fill_token : FluentControls.SemanticTone -> Str
+badge_fill_token = |tone| match tone {
+	Accent => "@badge.accent.fill"
+	Primary => "@badge.primary.fill"
+	Secondary => "@badge.secondary.fill"
+	Positive => "@badge.success.fill"
+	Warning => "@badge.warning.fill"
+	Critical => "@badge.critical.fill"
+}
+
+badge_border_token : FluentControls.SemanticTone -> Str
+badge_border_token = |tone| match tone {
+	Accent => "@badge.accent.border"
+	Primary => "@badge.primary.border"
+	Secondary => "@badge.secondary.border"
+	Positive => "@badge.success.border"
+	Warning => "@badge.warning.border"
+	Critical => "@badge.critical.border"
+}
+
+badge_text_token : FluentControls.SemanticTone -> Str
+badge_text_token = |tone| match tone {
+	Accent => "@badge.accent.text"
+	Primary => "@badge.primary.text"
+	Secondary => "@badge.secondary.text"
+	Positive => "@badge.success.text"
+	Warning => "@badge.warning.text"
+	Critical => "@badge.critical.text"
+}
+
+infobar_fill_token : FluentControls.InfoBarSeverity -> Str
+infobar_fill_token = |severity| match severity {
+	Informational => "@infobar.info.fill"
+	Positive => "@infobar.success.fill"
+	Warning => "@infobar.warning.fill"
+	Critical => "@infobar.error.fill"
+}
+
+infobar_border_token : FluentControls.InfoBarSeverity -> Str
+infobar_border_token = |severity| match severity {
+	Informational => "@infobar.info.border"
+	Positive => "@infobar.success.border"
+	Warning => "@infobar.warning.border"
+	Critical => "@infobar.error.border"
+}
+
+infobar_icon_bg_token : FluentControls.InfoBarSeverity -> Str
+infobar_icon_bg_token = |severity| match severity {
+	Informational => "@infobar.info.icon-bg"
+	Positive => "@infobar.success.icon-bg"
+	Warning => "@infobar.warning.icon-bg"
+	Critical => "@infobar.error.icon-bg"
+}
+
+infobar_icon_fg_token : FluentControls.InfoBarSeverity -> Str
+infobar_icon_fg_token = |severity| match severity {
+	Informational => "@infobar.info.icon-fg"
+	Positive => "@infobar.success.icon-fg"
+	Warning => "@infobar.warning.icon-fg"
+	Critical => "@infobar.error.icon-fg"
+}
+
+infobar_title_token : FluentControls.InfoBarSeverity -> Str
+infobar_title_token = |severity| match severity {
+	Informational => "@infobar.info.title"
+	Positive => "@infobar.success.title"
+	Warning => "@infobar.warning.title"
+	Critical => "@infobar.error.title"
+}
+
+infobar_message_token : FluentControls.InfoBarSeverity -> Str
+infobar_message_token = |severity| match severity {
+	Informational => "@infobar.info.message"
+	Positive => "@infobar.success.message"
+	Warning => "@infobar.warning.message"
+	Critical => "@infobar.error.message"
+}
+
+hosted_button_view : Signal(ctx, Str), [Press(HandlerOf(ctx, Engine.Click)), HostCopy({ text : Signal(ctx, Str), on_result : Handler(ctx) }), HostAction], Signal(ctx, Bool), [Standard, WindowDefault], Signal(ctx, IconInternal.CommandIcon), FluentControls.ButtonEmphasis, Signal(ctx, Str), Str, List(Attr(ctx)) -> Elem(ctx)
+hosted_button_view = |title, action, enabled, enter_action, icon, emphasis, tooltip, spec_kind, extra_attrs| {
+	glyph_text = icon.map(
+		|ic| match ic {
+			IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+			_ => ""
+		},
+	)
+	has_glyph = glyph_text.map(|s| !s.is_empty())
+	has_title = title.map(|s| !s.is_empty())
+
+	(box_paint, fg_rest, fg_hover, fg_pressed, fg_disabled) = match emphasis {
+		Standard => {
+			rest_border = if (enter_action == WindowDefault) "@accent.default" else "@stroke.control.default"
+			(
+				Primitive.Paint.{
+					fill_token: "@control.default",
+					hover_fill: "@control.secondary",
+					pressed_fill: "@control.tertiary",
+					disabled_fill: "@control.disabled",
+					border_token: rest_border,
+					hover_border: rest_border,
+					pressed_border: "@stroke.control.default",
+					disabled_border: "@stroke.control.disabled",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+					clip: Bool.True,
+					transitions: brush_fill_transitions,
+				},
+				"@text.primary",
+				"@text.primary",
+				"@text.secondary",
+				"@text.disabled",
+			)
+		}
+		Accent => (
+			Primitive.Paint.{
+				fill_token: "@accent.default",
+				hover_fill: "@accent.secondary",
+				pressed_fill: "@accent.tertiary",
+				disabled_fill: "@accent.disabled",
+				border_token: "@stroke.control.on-accent.default",
+				hover_border: "@stroke.control.on-accent.default",
+				pressed_border: "@subtle.transparent",
+				disabled_border: "@subtle.transparent",
+				focus_border: "@stroke.focus.outer",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				clip: Bool.True,
+				transitions: brush_fill_transitions,
+			},
+			"@text.on-accent",
+			"@text.on-accent",
+			"@text.on-accent.secondary",
+			"@text.on-accent.disabled",
+		)
+		Subtle => (
+			Primitive.Paint.{
+				fill_token: "@subtle.transparent",
+				hover_fill: "@subtle.secondary",
+				pressed_fill: "@subtle.tertiary",
+				disabled_fill: "@subtle.disabled",
+				border_token: "@subtle.transparent",
+				hover_border: "@subtle.secondary",
+				pressed_border: "@subtle.tertiary",
+				disabled_border: "@subtle.disabled",
+				focus_border: "@stroke.focus.outer",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				clip: Bool.True,
+				transitions: brush_fill_transitions,
+			},
+			"@text.primary",
+			"@text.primary",
+			"@text.secondary",
+			"@text.disabled",
+		)
+		Critical => (
+			Primitive.Paint.{
+				fill_token: "@critical.default",
+				hover_fill: "@critical.secondary",
+				pressed_fill: "@critical.tertiary",
+				disabled_fill: "@critical.disabled",
+				border_token: "@stroke.control.on-accent.default",
+				hover_border: "@stroke.control.on-accent.default",
+				pressed_border: "@subtle.transparent",
+				disabled_border: "@subtle.transparent",
+				focus_border: "@stroke.focus.outer",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				clip: Bool.True,
+				transitions: brush_fill_transitions,
+			},
+			"@critical.text",
+			"@critical.text",
+			"@critical.text.secondary",
+			"@text.on-accent.disabled",
+		)
+	}
+
+	shape_pair = { has_glyph, has_title }.Engine.Signal
+	pad_str = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) "7,7,7,7" else "5,11,6,11")
+	gap_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and t) Present("8") else Absent)
+	min_w_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) Present("32") else Absent)
+
+	a11y_name = { title, tooltip }.Engine.Signal.map(
+		|{ title: name, tooltip: desc }| optional_str(if (name.is_empty()) desc else name),
+	)
+	(click_binding, action_attrs) = match action {
+		Press(on_press) => (OnClick(on_press), [])
+		HostCopy({ text, on_result }) => (
+			NoHandler,
+			[
+				Engine.attr_s("host-copy", text),
+				Engine.on("host-copy-result", on_result),
+			],
+		)
+		HostAction => (NoHandler, [])
+	}
+	default_attrs = if (enter_action == WindowDefault) [Engine.attr("window-default", "true")] else []
+	asset_icon_attr = Engine.attr_presence(
+		"command-icon",
+		icon.map(
+			|ic| match ic {
+				IconAsset(path) if !path.is_empty() => Present(path)
+				_ => Absent
+			},
+		),
+	)
+
+	icon_elem = Engine.when(
+		has_glyph,
+		|| Primitive.static_text(
+			glyph_text,
+			{
+				layout: { shrink: 0.0 },
+				style: {
+					font_family: "Segoe Fluent Icons",
+					font_size: 16.0,
+					color_token: fg_rest,
+					hover_color: fg_hover,
+					pressed_color: fg_pressed,
+					disabled_color: fg_disabled,
+					align: Center,
+					wrap: NoWrap,
+				},
+			},
+		),
+		|| empty_static_box(),
+	)
+	label_elem = Engine.when(
+		has_title,
+		|| Primitive.static_text(
+			title,
+			{
+				layout: { shrink: 0.0 },
+				style: {
+					text_style: "body",
+					color_token: fg_rest,
+					hover_color: fg_hover,
+					pressed_color: fg_pressed,
+					disabled_color: fg_disabled,
+					align: Center,
+					wrap: Ellipsis,
+				},
+			},
+		),
+		|| empty_static_box(),
+	)
+
+	Primitive.static_box(
+		{
+			layout: {
+				dir: Row,
+				align: Center,
+				justify: Center,
+				shrink: 0.0,
+				min_h: Px(32.0),
+			},
+			paint: box_paint,
+			a11y: { role: Role(Button) },
+			input: {
+				focusable: FocusableS(enabled),
+				capture_pointer: CaptureOnPress,
+				on_click: click_binding,
+			},
+			extra_attrs: [
+				Engine.attr("spec-kind", spec_kind),
+				Engine.attr_s("layout-pad", pad_str),
+				Engine.attr_presence("layout-gap", gap_presence),
+				Engine.attr_presence("layout-min-w", min_w_presence),
+				Engine.attr_s("cursor", pointer_cursor_sig(enabled)),
+				Engine.attr_presence("a11y-name", a11y_name),
+				Engine.attr_presence("a11y-description", optional_str_sig(tooltip)),
+				Engine.attr_presence("tooltip", optional_str_sig(tooltip)),
+				Engine.attr_presence("a11y-disabled", disabled_presence(enabled)),
+				Engine.attr_presence("a11y-actions", click_focus_actions(enabled)),
+				asset_icon_attr,
+			]
+				.concat(default_attrs)
+				.concat(action_attrs)
+				.concat(extra_attrs),
+		},
+		[icon_elem, label_elem],
+	)
+}
+
+hosted_info_bar_dismiss_button : HandlerOf(ctx, {}) -> Elem(ctx)
+hosted_info_bar_dismiss_button = |on_dismiss| Primitive.static_box(
+	{
+		layout: {
+			dir: Stack,
+			align: Center,
+			justify: Center,
+			w: Px(38.0),
+			h: Px(38.0),
+			shrink: 0.0,
+		},
+		paint: {
+			fill_token: "@subtle.transparent",
+			hover_fill: "@subtle.secondary",
+			pressed_fill: "@subtle.tertiary",
+			border_token: "@subtle.transparent",
+			focus_border: "@stroke.focus.outer",
+			border_width: Uniform(1.0),
+			radius: 4.0,
+			cursor: Pointer,
+			transitions: brush_fill_transitions,
+		},
+		a11y: {
+			role: Role(Button),
+			name: "Close",
+			actions: [Click, Focus],
+		},
+		input: {
+			focusable: Focusable,
+			capture_pointer: CaptureOnPress,
+			on_click: OnClickRaw(on_dismiss.from_payload_by(Engine.const({}), |_, _| {})),
+		},
+	},
+	[
+		Primitive.static_shape({
+			layout: { w: Px(16.0), h: Px(16.0) },
+			shape: {
+				kind: Path("M2 2 L14 14 M14 2 L2 14"),
+				stroke_token: "@text.primary",
+				stroke_width: 1.5,
+			},
+		}),
+	],
+)
+
+hosted_progress_a11y_attrs : Signal(ctx, FluentControls.Progress), Signal(ctx, Str) -> List(Attr(ctx))
+hosted_progress_a11y_attrs = |state, label| {
+	role = state.map(
+		|p| match p {
+			Idle | Determinate({ total: 0, .. }) => Absent
+			Determinate(_) | Indeterminate => Present("progress")
+		},
+	)
+	val_now = state.map(
+		|p| match p {
+			Determinate({ completed, total }) if total > 0 => Present(completed.min(total).to_str())
+			_ => Absent
+		},
+	)
+	val_min = state.map(
+		|p| match p {
+			Determinate({ total, .. }) if total > 0 => Present("0")
+			_ => Absent
+		},
+	)
+	val_max = state.map(
+		|p| match p {
+			Determinate({ total, .. }) if total > 0 => Present(total.to_str())
+			_ => Absent
+		},
+	)
+	read_only = state.map(
+		|p| match p {
+			Determinate({ total, .. }) if total > 0 => Present("true")
+			_ => Absent
+		},
+	)
+	[
+		Engine.attr_presence("a11y-role", role),
+		Engine.attr_presence("a11y-name", optional_str_sig(label)),
+		Engine.attr_presence("a11y-value-now", val_now),
+		Engine.attr_presence("a11y-value-min", val_min),
+		Engine.attr_presence("a11y-value-max", val_max),
+		Engine.attr_presence("a11y-read-only", read_only),
+	]
+}
+
+hosted_histogram_bars : List(U32), FluentControls.RangeValue, FluentControls.SliderDomain, Bool -> List({ key : Str, height_pct : Str, fill_token : Str })
+hosted_histogram_bars = |bins, value, domain, enabled| {
+	count = bins.len()
+	if count == 0 {
+		return []
+	}
+	max_bin = bins.fold(0.U32, U32.max).to_f32()
+	low_f = FluentControls.frac_from_value(value.low, domain)
+	high_f = FluentControls.frac_from_value(value.high, domain)
+	active_tok = if (enabled) "@slider.fill" else "@slider.disabled.fill"
+	muted_tok = "@slider.disabled.track"
+	var $out = List.with_capacity(count)
+	var $idx = 0.U64
+	for bin in bins {
+		pct = if (bin == 0 or max_bin <= 0.0) 0.0 else (bin.to_f32() / max_bin * 100.0).max(8.0)
+		center : F32
+		center = ($idx.to_f32() + 0.5) / count.to_f32()
+		in_range = center >= low_f and center <= high_f
+		$out = $out.append({
+			key: $idx.to_str(),
+			height_pct: "${pct.to_str()}%",
+			fill_token: if (in_range) active_tok else muted_tok,
+		})
+		$idx = $idx + 1
+	}
+	$out
+}
+
+hosted_text_field_body : Signal(ctx, Str), FluentControls.TextFieldProps(ctx) -> Elem(ctx)
+hosted_text_field_body = |value, props| Engine.state(
+	Bool.False,
+	|focused| {
+		value_l = value.lift()
+		label_l = props.label.lift()
+		enabled_l = props.enabled.lift()
+		feedback_l = props.feedback.lift()
+		tooltip_l = props.tooltip.lift()
+		on_input_l = props.on_input.lift()
+
+		on_focus_local = focused.set_value(|_, f| f)
+		on_focus = match props.on_focus_change {
+			Ignore => on_focus_local
+			Handle(handler) => on_focus_local.also(handler.lift())
+		}
+		on_key_down = match props.on_submit {
+			Ignore => NoHandler
+			Handle(submit_h) => Handle(
+				submit_h.lift().from_payload_by(
+					{ value: value_l, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev| match ev {
+						Ok(key_ev) if enabled and !props.read_only and key_ev.key == "Enter" and !key_ev.mods.ctrl and !key_ev.mods.alt and !key_ev.mods.meta => current
+						_ => current
+					},
+				),
+			)
+		}
+		focus_event_attrs = (
+			match props.on_focus {
+				Ignore => []
+				Handle(handler) => [Engine.on("focus", handler.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+			}
+		).concat(
+			match props.on_blur {
+				Ignore => []
+				Handle(handler) => [Engine.on("blur", handler.lift().from_payload_by(Engine.const({}), |_, _| {}))]
+			},
+		)
+		on_clear_raw = on_input_l.from_payload_by(
+			{ value: value_l, enabled: enabled_l }.Engine.Signal,
+			|{ value: current, enabled }, _| if (enabled) "" else current,
+		)
+
+		has_label = label_l.map(|l| !l.is_empty())
+		label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "label"))
+		feedback_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "feedback"))
+		is_invalid = feedback_l.map(is_feedback_invalid)
+		feedback_msg = feedback_l.map(feedback_message)
+
+		field_ctx = { focused: focused.signal(), enabled: enabled_l, invalid: is_invalid }.Engine.Signal
+		box_fill = field_ctx.map(
+			|{ focused: f, enabled, invalid }|
+				if !enabled {
+					"@field.disabled.fill"
+				} else if invalid {
+					"@field.rest.fill"
+				} else if f {
+					"@field.focused.fill"
+				} else {
+					"@field.rest.fill"
+				},
+		)
+		box_hover_fill = field_ctx.map(
+			|{ focused: f, enabled, invalid }|
+				if !enabled {
+					"@field.disabled.fill"
+				} else if f {
+					"@field.focused.fill"
+				} else if invalid {
+					"@field.hover.fill"
+				} else {
+					"@field.hover.fill"
+				},
+		)
+		box_border = field_ctx.map(
+			|{ focused: f, enabled, invalid }|
+				if !enabled {
+					"@field.disabled.border"
+				} else if invalid {
+					"@field.error.border"
+				} else if f {
+					"@field.focused.border"
+				} else {
+					"@field.rest.border"
+				},
+		)
+		bottom_h = field_ctx.map(|{ focused: f, invalid, .. }| if (f or invalid) "2" else "1")
+		bottom_fill = field_ctx.map(
+			|{ focused: f, enabled, invalid }|
+				if !enabled {
+					"@field.disabled.border"
+				} else if invalid {
+					"@field.error.border"
+				} else if f {
+					"@field.focused.bottom"
+				} else {
+					"@field.rest.bottom"
+				},
+		)
+
+		edit_mode : Primitive.TextEditMode
+		edit_mode = match props.input_mode {
+			PlainText => Plain
+			Password => Password
+		}
+		labelled_by = { label: label_l, label_id }.Engine.Signal.map(
+			|{ label: name, label_id: lid }| if (name.is_empty()) Absent else Present(lid),
+		)
+		described_by = { invalid: is_invalid, feedback_id }.Engine.Signal.map(
+			|{ invalid, feedback_id: fid }| if (invalid) Present(fid) else Absent,
+		)
+
+		show_clear = { value: value_l, focused: focused.signal(), enabled: enabled_l }.Engine.Signal.map(
+			|{ value: v, focused: f, enabled }| props.input_mode == PlainText and !props.read_only and enabled and f and !v.is_empty(),
+		)
+		clear_btn = Engine.when(
+			show_clear,
+			|| Primitive.static_box(
+				{
+					layout: {
+						dir: Stack,
+						align: Center,
+						justify: Center,
+						pad: Primitive.Edges.{ top: 3.0, right: 3.0, bottom: 3.0, left: 0.0 },
+						w: Px(31.0),
+						h: Px(30.0),
+						shrink: 0.0,
+					},
+					paint: { cursor: Default },
+					input: {
+						capture_pointer: CaptureOnPress,
+						on_click: OnClickRaw(on_clear_raw),
+					},
+				},
+				[
+					Primitive.static_box(
+						{
+							layout: {
+								dir: Stack,
+								align: Center,
+								justify: Center,
+								w: Px(28.0),
+								h: Px(24.0),
+								shrink: 0.0,
+							},
+							paint: {
+								fill_token: "@subtle.transparent",
+								hover_fill: "@subtle.secondary",
+								pressed_fill: "@subtle.tertiary",
+								radius: 4.0,
+								cursor: Pointer,
+								transitions: faster_fill_transitions,
+							},
+							extra_attrs: [Engine.attr("state-inherit", "parent")],
+						},
+						[
+							Primitive.static_text_literal(
+								"\u(E894)",
+								{
+									style: {
+										font_family: "Segoe Fluent Icons",
+										font_size: 12.0,
+										color_token: "@text.secondary",
+										hover_color: "@text.secondary",
+										pressed_color: "@text.tertiary",
+										disabled_color: "@text.disabled",
+										align: Center,
+										wrap: NoWrap,
+									},
+								},
+							),
+						],
+					),
+				],
+			),
+			|| empty_static_box(),
+		)
+
+		label_elem = Engine.when(
+			has_label,
+			|| Primitive.static_text(
+				label_l,
+				{
+					layout: { layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } },
+					style: {
+						text_style: "body",
+						color: host_default_text_color_rgba,
+						align: Start,
+						wrap: Wrap,
+					},
+					extra_attrs: [
+						Engine.attr_s("color", enabled_l.map(|en| if (en) "@text.primary" else "@text.disabled")),
+						Engine.attr_s("a11y-id", label_id),
+					],
+				},
+			),
+			|| empty_static_box(),
+		)
+
+		field_box = Primitive.static_box(
+			{
+				layout: {
+					dir: Stack,
+					w: Pct(100.0),
+					min_w: Px(64.0),
+					h: Px(32.0),
+					min_h: Px(32.0),
+				},
+				paint: {
+					disabled_fill: "@field.disabled.fill",
+					hover_border: "@field.hover.border",
+					disabled_border: "@field.disabled.border",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+					clip: Bool.True,
+				},
+				extra_attrs: [
+					Engine.attr_s("fill", box_fill),
+					Engine.attr_s("hover-fill", box_hover_fill),
+					Engine.attr_s("border-color", box_border),
+				],
+			},
+			[
+				Primitive.static_box(
+					{
+						layout: {
+							dir: Row,
+							align: Center,
+							w: Pct(100.0),
+							h: Pct(100.0),
+						},
+					},
+					[
+						Primitive.static_text_edit({
+							value: value_l,
+							placeholder: props.placeholder,
+							input_mode: edit_mode,
+							multiline: Bool.False,
+							read_only: props.read_only,
+							enabled: EnabledS(enabled_l),
+							layout: {
+								pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 10.0 },
+								grow: 1.0,
+								shrink: 1.0,
+								min_h: Px(30.0),
+							},
+							style: {
+								color: host_default_text_color_rgba,
+								placeholder_color: host_default_placeholder_color_rgba,
+								selection_color_token: "@field.selection",
+								caret_color: host_default_text_color_rgba,
+							},
+							a11y: { role: Role(TextInput) },
+							on_input: on_input_l,
+							on_focus_change: Handle(on_focus),
+							on_key_down,
+							extra_attrs: [
+								Engine.attr_s("color", enabled_l.map(|en| if (en) "@text.primary" else "@text.disabled")),
+								Engine.attr_s("placeholder-color", enabled_l.map(|en| if (en) "@field.placeholder" else "@text.disabled")),
+								Engine.attr_s("caret-color", enabled_l.map(|en| if (en) "@field.caret" else "@text.disabled")),
+								Engine.attr_presence("a11y-name", optional_str_sig(label_l)),
+								Engine.attr_presence("a11y-description", optional_str_sig(tooltip_l)),
+								Engine.attr_presence("a11y-disabled", disabled_presence(enabled_l)),
+								Engine.attr_presence("a11y-invalid", true_presence(is_invalid)),
+								Engine.attr_presence("a11y-labelled-by", labelled_by),
+								Engine.attr_presence("a11y-described-by", described_by),
+							].concat(focus_event_attrs),
+						}),
+						clear_btn,
+					],
+				),
+				Primitive.static_box(
+					{
+						layout: {
+							pos: Absolute,
+							inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
+						},
+						extra_attrs: [
+							Engine.attr_s("layout-h", bottom_h),
+							Engine.attr_s("fill", bottom_fill),
+						],
+					},
+					[],
+				),
+			],
+		)
+
+		feedback_elem = Engine.when(
+			is_invalid,
+			|| Primitive.static_text(
+				feedback_msg,
+				{
+					layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
+					style: {
+						text_style: "caption",
+						color_token: "@text.critical",
+						align: Start,
+						wrap: Wrap,
+					},
+					a11y: {
+						role: Role(Status),
+						live: Polite,
+					},
+					extra_attrs: [Engine.attr_s("a11y-id", feedback_id)],
+				},
+			),
+			|| empty_static_box(),
+		)
+
+		body_width : Primitive.Dim
+		body_width = match props.width {
+			Natural => Auto
+			Fixed(_) | Fill => Pct(100.0)
+		}
+		Primitive.static_box(
+			{ layout: { dir: Column, w: body_width } },
+			[label_elem, field_box, feedback_elem],
+		)
+	},
+)
+
+hosted_text_area_body : Signal(ctx, Str), FluentControls.TextAreaProps(ctx) -> Elem(ctx)
+hosted_text_area_body = |value, props| Engine.state(
+	Bool.False,
+	|focused| {
+		value_l = value.lift()
+		label_l = props.label.lift()
+		enabled_l = props.enabled.lift()
+		feedback_l = props.feedback.lift()
+
+		editable = match props.mode {
+			ReadOnly => Bool.False
+			Editable(_) => Bool.True
+		}
+		on_input_l = match props.mode {
+			ReadOnly => focused.set_value(|f, _| f)
+			Editable(handler) => handler.lift()
+		}
+		on_focus = focused.set_value(|_, f| f)
+
+		has_label = label_l.map(|l| !l.is_empty())
+		label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "area-label"))
+		feedback_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "area-feedback"))
+		is_invalid = feedback_l.map(is_feedback_invalid)
+		feedback_msg = feedback_l.map(feedback_message)
+
+		field_ctx = { focused: focused.signal(), enabled: enabled_l, invalid: is_invalid }.Engine.Signal
+		box_fill = field_ctx.map(
+			|{ focused: f, enabled, invalid }|
+				if !enabled {
+					"@field.disabled.fill"
+				} else if invalid {
+					"@field.rest.fill"
+				} else if f {
+					"@field.focused.fill"
+				} else {
+					"@field.rest.fill"
+				},
+		)
+		box_hover_fill = field_ctx.map(
+			|{ focused: f, enabled, .. }|
+				if !enabled {
+					"@field.disabled.fill"
+				} else if f {
+					"@field.focused.fill"
+				} else {
+					"@field.hover.fill"
+				},
+		)
+		box_border = field_ctx.map(
+			|{ focused: f, enabled, invalid }|
+				if !enabled {
+					"@field.disabled.border"
+				} else if invalid {
+					"@field.error.border"
+				} else if f {
+					"@field.focused.border"
+				} else {
+					"@field.rest.border"
+				},
+		)
+		bottom_h = field_ctx.map(|{ focused: f, invalid, .. }| if (f or invalid) "2" else "1")
+		bottom_fill = field_ctx.map(
+			|{ focused: f, enabled, invalid }|
+				if !enabled {
+					"@field.disabled.border"
+				} else if invalid {
+					"@field.error.border"
+				} else if f {
+					"@field.focused.bottom"
+				} else {
+					"@field.rest.bottom"
+				},
+		)
+
+		labelled_by = { label: label_l, label_id }.Engine.Signal.map(
+			|{ label: name, label_id: lid }| if (name.is_empty()) Absent else Present(lid),
+		)
+		described_by = { invalid: is_invalid, feedback_id }.Engine.Signal.map(
+			|{ invalid, feedback_id: fid }| if (invalid) Present(fid) else Absent,
+		)
+
+		auto_min_h = (props.rows.max(1).to_f32() * 20.0) + 14.0
+		(outer_layout, box_layout, edit_layout) = match props.height {
+			AutoRows => (
+				Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+				Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), min_h: Px(auto_min_h) },
+				Primitive.Layout.{ pad: Primitive.Edges.{ top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 }, w: Pct(100.0), min_h: Px(auto_min_h) },
+			)
+			Fixed(h) => {
+				fixed_h = h.max(1).to_f32()
+				(
+					Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+					Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), h: Px(fixed_h) },
+					Primitive.Layout.{ pad: Primitive.Edges.{ top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 }, w: Pct(100.0), h: Pct(100.0) },
+				)
+			}
+			Fill => (
+				Primitive.Layout.{ dir: Column, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_h: Px(60.0) },
+				Primitive.Layout.{ dir: Stack, w: Pct(100.0), min_w: Px(64.0), grow: 1.0, min_h: Px(60.0) },
+				Primitive.Layout.{ pad: Primitive.Edges.{ top: 6.0, right: 10.0, bottom: 6.0, left: 10.0 }, w: Pct(100.0), h: Pct(100.0), min_h: Px(60.0) },
+			)
+		}
+
+		label_elem = Engine.when(
+			has_label,
+			|| Primitive.static_text(
+				label_l,
+				{
+					layout: { layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } },
+					style: {
+						text_style: "body",
+						color: host_default_text_color_rgba,
+						align: Start,
+						wrap: Wrap,
+					},
+					extra_attrs: [
+						Engine.attr_s("color", enabled_l.map(|en| if (en) "@text.primary" else "@text.disabled")),
+						Engine.attr_s("a11y-id", label_id),
+					],
+				},
+			),
+			|| empty_static_box(),
+		)
+
+		field_box = Primitive.static_box(
+			{
+				layout: box_layout,
+				paint: {
+					disabled_fill: "@field.disabled.fill",
+					hover_border: "@field.hover.border",
+					disabled_border: "@field.disabled.border",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+					clip: Bool.True,
+				},
+				extra_attrs: [
+					Engine.attr_s("fill", box_fill),
+					Engine.attr_s("hover-fill", box_hover_fill),
+					Engine.attr_s("border-color", box_border),
+				],
+			},
+			[
+				Primitive.static_text_edit({
+					value: value_l,
+					input_mode: Plain,
+					multiline: Bool.True,
+					read_only: !editable,
+					enabled: EnabledS(enabled_l),
+					layout: edit_layout,
+					style: {
+						color: host_default_text_color_rgba,
+						placeholder_color: host_default_placeholder_color_rgba,
+						selection_color_token: "@field.selection",
+						caret_color: host_default_text_color_rgba,
+					},
+					a11y: { role: Role(TextInput) },
+					on_input: on_input_l,
+					on_focus_change: Handle(on_focus),
+					extra_attrs: [
+						Engine.attr_s("color", enabled_l.map(|en| if (en) "@text.primary" else "@text.disabled")),
+						Engine.attr_s("placeholder-color", enabled_l.map(|en| if (en) "@field.placeholder" else "@text.disabled")),
+						Engine.attr_s("caret-color", enabled_l.map(|en| if (en) "@field.caret" else "@text.disabled")),
+						Engine.attr_presence("a11y-name", optional_str_sig(label_l)),
+						Engine.attr_presence("a11y-disabled", disabled_presence(enabled_l)),
+						Engine.attr_presence("a11y-invalid", true_presence(is_invalid)),
+						Engine.attr_presence("a11y-labelled-by", labelled_by),
+						Engine.attr_presence("a11y-described-by", described_by),
+					],
+				}),
+				Primitive.static_box(
+					{
+						layout: {
+							pos: Absolute,
+							inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
+						},
+						extra_attrs: [
+							Engine.attr_s("layout-h", bottom_h),
+							Engine.attr_s("fill", bottom_fill),
+						],
+					},
+					[],
+				),
+			],
+		)
+
+		feedback_elem = Engine.when(
+			is_invalid,
+			|| Primitive.static_text(
+				feedback_msg,
+				{
+					layout: { layout_margin: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 } },
+					style: {
+						text_style: "caption",
+						color_token: "@text.critical",
+						align: Start,
+						wrap: Wrap,
+					},
+					a11y: {
+						role: Role(Status),
+						live: Polite,
+					},
+					extra_attrs: [Engine.attr_s("a11y-id", feedback_id)],
+				},
+			),
+			|| empty_static_box(),
+		)
+
+		Primitive.static_box(
+			{ layout: outer_layout },
+			[label_elem, field_box, feedback_elem],
+		)
+	},
+)
+
+hosted_checkbox_view : Signal(ctx, Str), Signal(ctx, FluentControls.CheckState), HandlerOf(ctx, Bool), Signal(ctx, Bool) -> Elem(ctx)
+hosted_checkbox_view = |title, state, on_change, enabled| {
+	on_click_raw = on_change.from_payload_by(
+		{ state, enabled }.Engine.Signal,
+		|{ state: st, enabled: en }, _| if (en) FluentControls.next_check_value(st) else (st == Checked),
+	)
+	has_glyph = state.map(|st| st != Unchecked)
+	a11y_checked = state.map(
+		|st| match st {
+			Unchecked => "false"
+			Checked => "true"
+			Mixed => "mixed"
+		},
+	)
+	unchecked_box = Primitive.static_box(
+		{
+			layout: {
+				dir: Stack,
+				align: Center,
+				justify: Center,
+				w: Px(20.0),
+				h: Px(20.0),
+				shrink: 0.0,
+			},
+			paint: {
+				fill_token: "@checkbox.unchecked.fill",
+				hover_fill: "@control.alt.tertiary",
+				pressed_fill: "@control.alt.quaternary",
+				disabled_fill: "@subtle.disabled",
+				border_token: "@checkbox.unchecked.border",
+				hover_border: "@stroke.control.strong",
+				pressed_border: "@stroke.control.strong.disabled",
+				disabled_border: "@stroke.control.strong.disabled",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+			},
+			extra_attrs: [Engine.attr("state-inherit", "parent")],
+		},
+		[],
+	)
+	checked_box = Primitive.static_box(
+		{
+			layout: {
+				dir: Stack,
+				align: Center,
+				justify: Center,
+				w: Px(20.0),
+				h: Px(20.0),
+				shrink: 0.0,
+			},
+			paint: {
+				fill_token: "@checkbox.checked.fill",
+				hover_fill: "@accent.secondary",
+				pressed_fill: "@accent.tertiary",
+				disabled_fill: "@accent.disabled",
+				border_token: "@checkbox.checked.fill",
+				hover_border: "@accent.secondary",
+				pressed_border: "@accent.tertiary",
+				disabled_border: "@stroke.control.strong.disabled",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+			},
+			extra_attrs: [Engine.attr("state-inherit", "parent")],
+		},
+		[
+			Primitive.static_shape({
+				layout: { w: Px(12.0), h: Px(12.0) },
+				shape: {
+					kind: Path(""),
+					stroke_width: 1.6,
+				},
+				extra_attrs: [
+					Engine.attr_s("shape-path", state.map(FluentControls.checkbox_glyph_path)),
+					Engine.attr_s("stroke-color", enabled.map(|en| if (en) "@checkbox.checked.fg" else "@text.on-accent.disabled")),
+				],
+			}),
+		],
+	)
+	Primitive.static_box(
+		{
+			layout: {
+				dir: Row,
+				gap: 8.0,
+				align: Center,
+				shrink: 0.0,
+				min_h: Px(32.0),
+			},
+			paint: {
+				border_token: "@subtle.transparent",
+				focus_border: "@stroke.focus.outer",
+				border_width: Uniform(1.0),
+				radius: 7.0,
+			},
+			a11y: { role: Role(CheckBox) },
+			input: {
+				focusable: FocusableS(enabled),
+				capture_pointer: CaptureOnPress,
+				on_click: OnClickRaw(on_click_raw),
+			},
+			extra_attrs: [
+				Engine.attr("spec-kind", "checkbox"),
+				Engine.attr_presence("a11y-name", optional_str_sig(title)),
+				Engine.attr_s("a11y-checked", a11y_checked),
+				Engine.attr_presence("a11y-disabled", disabled_presence(enabled)),
+				Engine.attr_presence("a11y-actions", click_focus_actions(enabled)),
+				Engine.attr_s("cursor", pointer_cursor_sig(enabled)),
+			],
+		},
+		[
+			Engine.when(has_glyph, || checked_box, || unchecked_box),
+			Primitive.static_text(
+				title,
+				{
+					layout: { shrink: 1.0 },
+					style: {
+						text_style: "body",
+						color_token: "@text.primary",
+						disabled_color: "@text.disabled",
+						align: Start,
+						wrap: Wrap,
+					},
+				},
+			),
+		],
+	)
+}
+
+hosted_radio_item_view : FluentControls.RadioItem(ctx), Signal(ctx, Str), Signal(ctx, Bool), Signal(ctx, List({ key : Str, enabled : Bool })), HandlerOf(ctx, Str) -> Elem(ctx)
+hosted_radio_item_view = |item, selected, group_enabled, items_enabled, on_select| {
+	item_enabled = { group: group_enabled, own: item.enabled }.Engine.Signal.map(|{ group, own }| group and own)
+	is_selected = selected.map(|sel| sel == item.key)
+	on_click_raw = on_select.from_payload_by(
+		{ selected, enabled: item_enabled }.Engine.Signal,
+		|{ selected: cur, enabled }, _| if (enabled) item.key else cur,
+	)
+	on_key = on_select.from_payload_by(
+		{ items: items_enabled, selected, enabled: group_enabled }.Engine.Signal,
+		|{ items, selected: cur, enabled }, ev| match ev {
+			Ok(key_ev) if enabled => FluentControls.step_radio_selection(items, cur, key_ev) ?? cur
+			_ => cur
+		},
+	)
+	unselected_circle = Primitive.static_box(
+		{
+			layout: {
+				dir: Stack,
+				align: Center,
+				justify: Center,
+				w: Px(20.0),
+				h: Px(20.0),
+				shrink: 0.0,
+			},
+			paint: {
+				fill_token: "@control.alt.secondary",
+				hover_fill: "@control.alt.tertiary",
+				pressed_fill: "@control.alt.quaternary",
+				disabled_fill: "@subtle.disabled",
+				border_token: "@stroke.control.strong",
+				hover_border: "@stroke.control.strong",
+				pressed_border: "@stroke.control.strong.disabled",
+				disabled_border: "@stroke.control.strong.disabled",
+				border_width: Uniform(1.0),
+				radius: 10.0,
+			},
+			extra_attrs: [Engine.attr("state-inherit", "parent")],
+		},
+		[],
+	)
+	selected_circle = Primitive.static_box(
+		{
+			layout: {
+				dir: Stack,
+				align: Center,
+				justify: Center,
+				w: Px(20.0),
+				h: Px(20.0),
+				shrink: 0.0,
+			},
+			paint: {
+				fill_token: "@accent.default",
+				hover_fill: "@accent.secondary",
+				pressed_fill: "@accent.tertiary",
+				disabled_fill: "@accent.disabled",
+				border_token: "@accent.default",
+				hover_border: "@accent.secondary",
+				pressed_border: "@accent.tertiary",
+				disabled_border: "@accent.disabled",
+				border_width: Uniform(1.0),
+				radius: 10.0,
+			},
+			extra_attrs: [Engine.attr("state-inherit", "parent")],
+		},
+		[
+			Primitive.static_box(
+				{
+					layout: { w: Px(10.0), h: Px(10.0), shrink: 0.0 },
+					paint: {
+						fill_token: "@text.on-accent",
+						border_token: "@stroke.control.secondary",
+						disabled_border: "@stroke.control.default",
+						border_width: Uniform(1.0),
+						radius: 5.0,
+					},
+					extra_attrs: [Engine.attr("state-inherit", "parent")],
+				},
+				[],
+			),
+		],
+	)
+	Primitive.static_box(
+		{
+			layout: {
+				dir: Row,
+				gap: 8.0,
+				align: Center,
+				min_h: Px(32.0),
+			},
+			paint: {
+				border_token: "@subtle.transparent",
+				focus_border: "@stroke.focus.outer",
+				border_width: Uniform(1.0),
+				radius: 7.0,
+			},
+			a11y: { role: Role(Radio) },
+			input: {
+				focusable: FocusableS(item_enabled),
+				capture_pointer: CaptureOnPress,
+				on_click: OnClickRaw(on_click_raw),
+				on_key_down: Handle(on_key),
+			},
+			extra_attrs: [
+				Engine.attr("spec-choice-key", item.key),
+				Engine.attr_presence("a11y-name", optional_str_sig(item.label)),
+				Engine.attr_s("a11y-checked", is_selected.map(bool_word)),
+				Engine.attr_presence("a11y-disabled", disabled_presence(item_enabled)),
+				Engine.attr_presence("a11y-actions", click_focus_actions(item_enabled)),
+				Engine.attr_s("cursor", pointer_cursor_sig(item_enabled)),
+			],
+		},
+		[
+			Engine.when(is_selected, || selected_circle, || unselected_circle),
+			Primitive.static_text(
+				item.label,
+				{
+					layout: { shrink: 1.0 },
+					style: {
+						text_style: "body",
+						color_token: "@text.primary",
+						disabled_color: "@text.disabled",
+						align: Start,
+						wrap: Wrap,
+					},
+				},
+			),
+		],
+	)
+}
+
+hosted_search_box_body : Signal(ctx, Str), FluentControls.SearchBoxProps(ctx) -> Elem(ctx)
+hosted_search_box_body = |value, props| Engine.state(
+	Bool.False,
+	|focused| {
+		value_l = value.lift()
+		label_l = props.label.lift()
+		enabled_l = props.enabled.lift()
+		on_input_l = props.on_input.lift()
+
+		on_focus = focused.set_value(|_, f| f)
+		label_id = label_l.map(|l| FluentControls.text_field_a11y_id(l, "search-label"))
+		has_label = label_l.map(|l| !l.is_empty())
+
+		on_escape = on_input_l.from_payload_by(
+			{ value: value_l, enabled: enabled_l }.Engine.Signal,
+			|{ value: current, enabled }, ev| match ev {
+				Ok(key_ev) if enabled =>
+					match FluentControls.search_box_key_action(current, key_ev) {
+						ClearInput => ""
+						_ => current
+					}
+				_ => current
+			},
+		)
+		key_handler = match props.on_submit {
+			Ignore => on_escape
+			Handle(submit_h) => {
+				on_enter = submit_h.lift().from_payload_by(
+					{ value: value_l, enabled: enabled_l }.Engine.Signal,
+					|{ value: current, enabled }, ev| match ev {
+						Ok(key_ev) if enabled =>
+							match FluentControls.search_box_key_action(current, key_ev) {
+								Submit(query) => query
+								_ => current
+							}
+						_ => current
+					},
+				)
+				on_escape.also(on_enter)
+			}
+		}
+		on_clear_raw = on_input_l.from_payload_by(
+			{ value: value_l, enabled: enabled_l }.Engine.Signal,
+			|{ value: current, enabled }, _| if (enabled) "" else current,
+		)
+		(can_submit, query_click) = match props.on_submit {
+			Ignore => (Bool.False, NoHandler)
+			Handle(submit_h) => (
+				Bool.True,
+				OnClickRaw(submit_h.lift().from_payload_by(value_l, |current, _| current)),
+			)
+		}
+
+		field_ctx = { focused: focused.signal(), enabled: enabled_l }.Engine.Signal
+		box_fill = field_ctx.map(
+			|{ focused: f, enabled }|
+				if !enabled {
+					"@field.disabled.fill"
+				} else if f {
+					"@field.focused.fill"
+				} else {
+					"@field.rest.fill"
+				},
+		)
+		box_hover_fill = field_ctx.map(
+			|{ focused: f, enabled }|
+				if !enabled {
+					"@field.disabled.fill"
+				} else if f {
+					"@field.focused.fill"
+				} else {
+					"@field.hover.fill"
+				},
+		)
+		box_border = field_ctx.map(
+			|{ focused: f, enabled }|
+				if !enabled {
+					"@field.disabled.border"
+				} else if f {
+					"@field.focused.border"
+				} else {
+					"@field.rest.border"
+				},
+		)
+		bottom_h = focused.signal().map(|f| if (f) "2" else "1")
+		bottom_fill = field_ctx.map(
+			|{ focused: f, enabled }|
+				if !enabled {
+					"@field.disabled.border"
+				} else if f {
+					"@field.focused.bottom"
+				} else {
+					"@field.rest.bottom"
+				},
+		)
+
+		labelled_by = { label: label_l, label_id }.Engine.Signal.map(
+			|{ label: name, label_id: lid }| if (name.is_empty()) Absent else Present(lid),
+		)
+
+		query_paint = if can_submit {
+			Primitive.Paint.{
+				fill_token: "@subtle.transparent",
+				hover_fill: "@subtle.secondary",
+				pressed_fill: "@subtle.tertiary",
+				disabled_fill: "@subtle.disabled",
+				radius: 4.0,
+				transitions: faster_fill_transitions,
+			}
+		} else {
+			Primitive.Paint.{ radius: 4.0 }
+		}
+		query_btn = Primitive.static_box(
+			{
+				layout: {
+					dir: Stack,
+					align: Center,
+					justify: Center,
+					w: Px(28.0),
+					h: Px(24.0),
+					shrink: 0.0,
+				},
+				paint: query_paint,
+				input: {
+					on_click: query_click,
+				},
+				extra_attrs: [
+					Engine.attr_presence("a11y-disabled", disabled_presence(enabled_l)),
+					Engine.attr_s("cursor", enabled_l.map(|en| if (en and can_submit) "pointer" else "default")),
+				],
+			},
+			[
+				Primitive.static_text_literal(
+					"\u(E721)",
+					{
+						style: {
+							font_family: "Segoe Fluent Icons",
+							font_size: 12.0,
+							color_token: "@text.secondary",
+							hover_color: "@text.secondary",
+							pressed_color: if (can_submit) "@text.tertiary" else "@text.secondary",
+							disabled_color: "@text.disabled",
+							align: Center,
+							wrap: NoWrap,
+						},
+					},
+				),
+			],
+		)
+
+		show_clear = { value: value_l, enabled: enabled_l }.Engine.Signal.map(
+			|{ value: v, enabled }| enabled and !v.is_empty(),
+		)
+		clear_btn = Engine.when(
+			show_clear,
+			|| Primitive.static_box(
+				{
+					layout: {
+						dir: Stack,
+						align: Center,
+						justify: Center,
+						w: Px(28.0),
+						h: Px(24.0),
+						shrink: 0.0,
+					},
+					paint: {
+						fill_token: "@subtle.transparent",
+						hover_fill: "@subtle.secondary",
+						pressed_fill: "@subtle.tertiary",
+						disabled_fill: "@subtle.disabled",
+						radius: 4.0,
+						cursor: Pointer,
+						transitions: faster_fill_transitions,
+					},
+					input: {
+						capture_pointer: CaptureOnPress,
+						on_click: OnClickRaw(on_clear_raw),
+					},
+				},
+				[
+					Primitive.static_text_literal(
+						"\u(E894)",
+						{
+							style: {
+								font_family: "Segoe Fluent Icons",
+								font_size: 12.0,
+								color_token: "@text.secondary",
+								hover_color: "@text.secondary",
+								pressed_color: "@text.tertiary",
+								disabled_color: "@text.disabled",
+								align: Center,
+								wrap: NoWrap,
+							},
+						},
+					),
+				],
+			),
+			|| empty_static_box(),
+		)
+
+		label_elem = Engine.when(
+			has_label,
+			|| Primitive.static_text(
+				label_l,
+				{
+					layout: { layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 4.0, left: 0.0 } },
+					style: {
+						text_style: "body",
+						color: host_default_text_color_rgba,
+						align: Start,
+						wrap: Wrap,
+					},
+					extra_attrs: [
+						Engine.attr_s("color", enabled_l.map(|en| if (en) "@text.primary" else "@text.disabled")),
+						Engine.attr_s("a11y-id", label_id),
+					],
+				},
+			),
+			|| empty_static_box(),
+		)
+
+		field_box = Primitive.static_box(
+			{
+				layout: {
+					dir: Stack,
+					w: Pct(100.0),
+					min_w: Px(64.0),
+					h: Px(32.0),
+					min_h: Px(32.0),
+				},
+				paint: {
+					disabled_fill: "@field.disabled.fill",
+					hover_border: "@field.hover.border",
+					disabled_border: "@field.disabled.border",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+					clip: Bool.True,
+				},
+				extra_attrs: [
+					Engine.attr_s("fill", box_fill),
+					Engine.attr_s("hover-fill", box_hover_fill),
+					Engine.attr_s("border-color", box_border),
+				],
+			},
+			[
+				Primitive.static_box(
+					{
+						layout: {
+							dir: Row,
+							align: Center,
+							pad: Primitive.Edges.{ top: 0.0, right: 4.0, bottom: 0.0, left: 4.0 },
+							w: Pct(100.0),
+							h: Pct(100.0),
+						},
+					},
+					[
+						query_btn,
+						Primitive.static_text_edit({
+							value: value_l,
+							placeholder: props.placeholder,
+							input_mode: Plain,
+							multiline: Bool.False,
+							enabled: EnabledS(enabled_l),
+							layout: {
+								pad: Primitive.Edges.{ top: 5.0, right: 6.0, bottom: 6.0, left: 4.0 },
+								grow: 1.0,
+								shrink: 1.0,
+								min_h: Px(30.0),
+							},
+							style: {
+								color: host_default_text_color_rgba,
+								placeholder_color: host_default_placeholder_color_rgba,
+								selection_color_token: "@field.selection",
+								caret_color: host_default_text_color_rgba,
+							},
+							a11y: { role: Role(TextInput) },
+							on_input: on_input_l,
+							on_focus_change: Handle(on_focus),
+							on_key_down: Handle(key_handler),
+							extra_attrs: [
+								Engine.attr_s("color", enabled_l.map(|en| if (en) "@text.primary" else "@text.disabled")),
+								Engine.attr_s("placeholder-color", enabled_l.map(|en| if (en) "@field.placeholder" else "@text.disabled")),
+								Engine.attr_s("caret-color", enabled_l.map(|en| if (en) "@field.caret" else "@text.disabled")),
+								Engine.attr_presence("a11y-name", optional_str_sig(label_l)),
+								Engine.attr_presence("a11y-disabled", disabled_presence(enabled_l)),
+								Engine.attr_presence("a11y-labelled-by", labelled_by),
+							],
+						}),
+						clear_btn,
+					],
+				),
+				Primitive.static_box(
+					{
+						layout: {
+							pos: Absolute,
+							inset: Primitive.Insets.{ bottom: Px(0.0), left: Px(0.0), right: Px(0.0) },
+						},
+						extra_attrs: [
+							Engine.attr_s("layout-h", bottom_h),
+							Engine.attr_s("fill", bottom_fill),
+						],
+					},
+					[],
+				),
+			],
+		)
+
+		Primitive.static_box(
+			{ layout: { dir: Column, w: Pct(100.0) } },
+			[label_elem, field_box],
+		)
+	},
+)
+
+hosted_tab_item_view : FluentControls.TabItem(ctx), Signal(ctx, Str), HandlerOf(ctx, Str), FluentControls.TabStyle, List(Str) -> Elem(ctx)
+hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
+	is_selected = selected.map(|sel| sel == item.key)
+	on_click_raw = on_select.from_payload_by(Engine.const({}), |_, _| item.key)
+	on_key = on_select.from_payload_by(
+		selected,
+		|cur, ev| match ev {
+			Ok(key_ev) =>
+				if is_activation_key(key_ev.key) {
+					item.key
+				} else {
+					FluentControls.step_tab_selection(tab_keys, cur, key_ev) ?? cur
+				}
+			_ => cur
+		},
+	)
+	on_a11y = on_select.from_payload_by(
+		selected,
+		|cur, ev| match ev {
+			Ok(Click) => item.key
+			_ => cur
+		},
+	)
+
+	glyph_text = item.icon.map(
+		|ic| match ic {
+			IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+			_ => ""
+		},
+	)
+	has_glyph = glyph_text.map(|s| !s.is_empty())
+	badge_text = item.badge.map(
+		|b| match b {
+			NoBadge => ""
+			Badge(text) => text
+		},
+	)
+	has_badge = badge_text.map(|s| !s.is_empty())
+
+	fg_rest = is_selected.map(|sel| if (sel) "@tab.selected.text" else "@tab.text")
+	fg_hover = is_selected.map(|sel| if (sel) "@tab.selected.text" else "@text.primary")
+	fg_pressed = is_selected.map(
+		|sel| match style {
+			Segmented => if (sel) "@tab.selected.text" else "@text.tertiary"
+			Underline => if (sel) "@text.secondary" else "@text.tertiary"
+		},
+	)
+
+	icon_elem = Engine.when(
+		has_glyph,
+		|| Primitive.static_text(
+			glyph_text,
+			{
+				layout: {
+					layout_margin: Primitive.Edges.{ top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 },
+					shrink: 0.0,
+				},
+				style: {
+					font_family: "Segoe Fluent Icons",
+					font_size: 16.0,
+					color: host_default_text_color_rgba,
+					align: Center,
+					wrap: NoWrap,
+				},
+				extra_attrs: [
+					Engine.attr_s("color", fg_rest),
+					Engine.attr_s("hover-color", fg_hover),
+					Engine.attr_s("pressed-color", fg_pressed),
+				],
+			},
+		),
+		|| empty_static_box(),
+	)
+	badge_elem = Engine.when(
+		has_badge,
+		|| Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					pad: Primitive.Edges.{ top: 1.0, right: 6.0, bottom: 1.0, left: 6.0 },
+					layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 6.0 },
+					align: Center,
+					justify: Center,
+					min_w: Px(18.0),
+					min_h: Px(18.0),
+					shrink: 0.0,
+				},
+				paint: {
+					border_width: Uniform(1.0),
+					radius: 999.0,
+				},
+				extra_attrs: [
+					Engine.attr_s("fill", is_selected.map(|sel| if (sel) "@badge.accent.fill" else "@badge.secondary.fill")),
+					Engine.attr_s("border-color", is_selected.map(|sel| if (sel) "@badge.accent.border" else "@badge.secondary.border")),
+				],
+			},
+			[
+				Primitive.static_text(
+					badge_text,
+					{
+						style: {
+							text_style: "badge",
+							color: host_default_text_color_rgba,
+							align: Center,
+							wrap: NoWrap,
+						},
+						extra_attrs: [
+							Engine.attr_s("color", is_selected.map(|sel| if (sel) "@badge.accent.text" else "@badge.secondary.text")),
+						],
+					},
+				),
+			],
+		),
+		|| empty_static_box(),
+	)
+
+	content_pad = match style {
+		Underline => Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 }
+		Segmented => Primitive.Edges.{ top: 5.0, right: 10.0, bottom: 5.0, left: 10.0 }
+	}
+	content_row = Primitive.static_box(
+		{
+			layout: {
+				dir: Row,
+				pad: content_pad,
+				align: Center,
+				justify: Center,
+			},
+			extra_attrs: [Engine.attr("state-inherit", "parent")],
+		},
+		[
+			icon_elem,
+			Primitive.static_text(
+				item.label,
+				{
+					style: {
+						text_style: "body",
+						color: host_default_text_color_rgba,
+						align: Center,
+						wrap: NoWrap,
+					},
+					extra_attrs: [
+						Engine.attr_s("color", fg_rest),
+						Engine.attr_s("hover-color", fg_hover),
+						Engine.attr_s("pressed-color", fg_pressed),
+					],
+				},
+			),
+			badge_elem,
+		],
+	)
+
+	indicator_nodes = match style {
+		Segmented => []
+		Underline => [
+			Primitive.static_box(
+				{
+					layout: {
+						pos: Absolute,
+						inset: Primitive.Insets.{ bottom: Px(0.0), right: Px(12.0), left: Px(12.0) },
+						h: Px(3.0),
+					},
+					paint: {
+						fill_token: "@tab.selected.indicator",
+						radius: 1.5,
+						transitions: [{ prop: "opacity", duration_ms: FluentTokens.control_fast_ms, ease: EaseOut }],
+					},
+					extra_attrs: [
+						Engine.attr_s("opacity", is_selected.map(|sel| if (sel) "1" else "0")),
+					],
+				},
+				[],
+			),
+		]
+	}
+
+	(item_paint, style_attrs) = match style {
+		Underline => (
+			Primitive.Paint.{
+				fill_token: "@subtle.transparent",
+				hover_fill: "@tab.hover.fill",
+				pressed_fill: "@tab.pressed.fill",
+				border_token: "@subtle.transparent",
+				focus_border: "@stroke.focus.outer",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				cursor: Pointer,
+				transitions: brush_fill_transitions,
+			},
+			[],
+		)
+		Segmented => (
+			Primitive.Paint.{
+				focus_border: "@stroke.focus.outer",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				cursor: Pointer,
+				transitions: brush_fill_transitions,
+			},
+			[
+				Engine.attr_s("fill", is_selected.map(|sel| if (sel) "@tab.selected.fill" else "@subtle.transparent")),
+				Engine.attr_s("hover-fill", is_selected.map(|sel| if (sel) "@tab.selected.fill" else "@tab.hover.fill")),
+				Engine.attr_s("pressed-fill", is_selected.map(|sel| if (sel) "@tab.selected.fill" else "@tab.pressed.fill")),
+				Engine.attr_s("border-color", is_selected.map(|sel| if (sel) "@stroke.control.default" else "@subtle.transparent")),
+			],
+		)
+	}
+
+	asset_icon_attr = Engine.attr_presence(
+		"command-icon",
+		item.icon.map(
+			|ic| match ic {
+				IconAsset(path) if !path.is_empty() => Present(path)
+				_ => Absent
+			},
+		),
+	)
+
+	Primitive.static_box(
+		{
+			layout: {
+				dir: Stack,
+				align: Stretch,
+				justify: Center,
+				shrink: 0.0,
+				min_h: Px(if (style == Underline) 40.0 else 28.0),
+			},
+			paint: item_paint,
+			a11y: {
+				role: Role(Tab),
+				actions: [Click, Focus],
+			},
+			input: {
+				focusable: Focusable,
+				capture_pointer: CaptureOnPress,
+				on_click: OnClickRaw(on_click_raw),
+				on_key_down: Handle(on_key),
+				on_a11y_action: Handle(on_a11y),
+			},
+			extra_attrs: [
+				Engine.attr("spec-choice-key", item.key),
+				Engine.attr_presence("a11y-name", optional_str_sig(item.label)),
+				Engine.attr_s("a11y-selected", is_selected.map(bool_word)),
+				asset_icon_attr,
+			].concat(style_attrs),
+		},
+		[content_row].concat(indicator_nodes),
+	)
+}
+
+hosted_toolbar_button_view : FluentControls.ToolbarButtonItem(ctx) -> Elem(ctx)
+hosted_toolbar_button_view = |btn| {
+	glyph_text = btn.icon.map(
+		|ic| match ic {
+			IconGlyph(glyph) => FluentControls.glyph_to_str(glyph)
+			_ => ""
+		},
+	)
+	has_glyph = glyph_text.map(|s| !s.is_empty())
+	has_title = btn.title.map(|s| !s.is_empty())
+	shape_pair = { has_glyph, has_title }.Engine.Signal
+	pad_str = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) "7,7,7,7" else "5,10,6,10")
+	gap_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and t) Present("8") else Absent)
+	min_w_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) Present("32") else Absent)
+	a11y_name = { title: btn.title, tooltip: btn.tooltip }.Engine.Signal.map(
+		|{ title: name, tooltip: desc }| optional_str(if (name.is_empty()) desc else name),
+	)
+	asset_icon_attr = Engine.attr_presence(
+		"command-icon",
+		btn.icon.map(
+			|ic| match ic {
+				IconAsset(path) if !path.is_empty() => Present(path)
+				_ => Absent
+			},
+		),
+	)
+	icon_elem = Engine.when(
+		has_glyph,
+		|| Primitive.static_text(
+			glyph_text,
+			{
+				layout: { shrink: 0.0 },
+				style: {
+					font_family: "Segoe Fluent Icons",
+					font_size: 16.0,
+					color_token: "@text.primary",
+					hover_color: "@text.primary",
+					pressed_color: "@text.secondary",
+					disabled_color: "@text.disabled",
+					align: Center,
+					wrap: NoWrap,
+				},
+			},
+		),
+		|| empty_static_box(),
+	)
+	label_elem = Engine.when(
+		has_title,
+		|| Primitive.static_text(
+			btn.title,
+			{
+				layout: { shrink: 0.0 },
+				style: {
+					text_style: "body",
+					color_token: "@text.primary",
+					hover_color: "@text.primary",
+					pressed_color: "@text.secondary",
+					disabled_color: "@text.disabled",
+					align: Center,
+					wrap: Ellipsis,
+				},
+			},
+		),
+		|| empty_static_box(),
+	)
+	Primitive.static_box(
+		{
+			layout: {
+				dir: Row,
+				align: Center,
+				justify: Center,
+				shrink: 0.0,
+				min_h: Px(32.0),
+			},
+			paint: {
+				fill_token: "@subtle.transparent",
+				hover_fill: "@subtle.secondary",
+				pressed_fill: "@subtle.tertiary",
+				disabled_fill: "@subtle.disabled",
+				border_token: "@subtle.transparent",
+				focus_border: "@stroke.focus.outer",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+				clip: Bool.True,
+				transitions: brush_fill_transitions,
+			},
+			a11y: { role: Role(Button) },
+			input: {
+				focusable: FocusableS(btn.enabled),
+				capture_pointer: CaptureOnPress,
+				on_click: OnClick(btn.on_press),
+			},
+			extra_attrs: [
+				Engine.attr("spec-kind", "toolbar-button"),
+				Engine.attr("command-key", btn.key),
+				Engine.attr_s("layout-pad", pad_str),
+				Engine.attr_presence("layout-gap", gap_presence),
+				Engine.attr_presence("layout-min-w", min_w_presence),
+				Engine.attr_s("cursor", pointer_cursor_sig(btn.enabled)),
+				Engine.attr_presence("a11y-name", a11y_name),
+				Engine.attr_presence("a11y-description", optional_str_sig(btn.tooltip)),
+				Engine.attr_presence("tooltip", optional_str_sig(btn.tooltip)),
+				Engine.attr_presence("a11y-disabled", disabled_presence(btn.enabled)),
+				Engine.attr_presence("a11y-actions", click_focus_actions(btn.enabled)),
+				asset_icon_attr,
+			],
+		},
+		[icon_elem, label_elem],
+	)
+}
+
+## Range slider domain normalization, step snapping, and fraction mapping clamp cleanly.
+expect {
+	d = FluentControls.normalize_range({ min: 0, max: 100 }, 5)
+	rev = FluentControls.normalize_range({ min: 50, max: 10 }, 0)
+	neg = FluentControls.normalize_range({ min: -50, max: 50 }, 5)
+	d == { min: 0, max: 100, step: 5 }
+		and rev == { min: 10, max: 50, step: 1 }
+		and FluentControls.clamp_and_snap(13, d) == 15
+		and FluentControls.clamp_and_snap(12, d) == 10
+		and FluentControls.clamp_and_snap(-20, d) == 0
+		and FluentControls.clamp_and_snap(250, d) == 100
+		and FluentControls.clamp_and_snap(-23, neg) == -25
+		and FluentControls.value_from_frac(0.5, neg) == 0
+		and FluentControls.value_from_frac(0.0, neg) == -50
+		and FluentControls.value_from_frac(0.0, d) == 0
+		and FluentControls.value_from_frac(0.5, d) == 50
+		and FluentControls.value_from_frac(1.0, d) == 100
+		and FluentControls.value_from_frac(-0.5, d) == 0
+		and FluentControls.value_from_frac(1.5, d) == 100
+}
+
+## Dual-thumb dragging, low/high clamping, keyboard stepping, and UIA a11y-actions keep low <= high.
+expect {
+	d = FluentControls.normalize_range({ min: 0, max: 100 }, 5)
+	start = { low: 20, high: 80 }
+	pick_low = FluentControls.choose_drag_thumb(0.15, start, d)
+	pick_high = FluentControls.choose_drag_thumb(0.85, start, d)
+	overlap = { low: 50, high: 50 }
+	tie_right = FluentControls.choose_drag_thumb(0.55, overlap, d)
+	tie_left = FluentControls.choose_drag_thumb(0.45, overlap, d)
+
+	low_clamped = FluentControls.apply_thumb_value(start, LowThumb, 95, d)
+	high_clamped = FluentControls.apply_thumb_value(start, HighThumb, 5, d)
+
+	key = |k| Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} }
+	k_right = FluentControls.step_range_key(start, LowThumb, key("ArrowRight"), d)
+	k_left = FluentControls.step_range_key(start, HighThumb, key("ArrowLeft"), d)
+	k_page_up = FluentControls.step_range_key(start, LowThumb, key("PageUp"), d)
+	k_home = FluentControls.step_range_key(start, LowThumb, key("Home"), d)
+	k_end = FluentControls.step_range_key(start, LowThumb, key("End"), d)
+	k_high_home = FluentControls.step_range_key(start, HighThumb, key("Home"), d)
+	k_ignored = FluentControls.step_range_key(start, LowThumb, key("Tab"), d)
+
+	a_inc = FluentControls.apply_a11y_slider_action(start, LowThumb, Increment, d)
+	a_dec = FluentControls.apply_a11y_slider_action(start, HighThumb, Decrement, d)
+	a_set = FluentControls.apply_a11y_slider_action(start, LowThumb, SetValue(37.0), d)
+	a_click = FluentControls.apply_a11y_slider_action(start, LowThumb, Click, d)
+
+	pick_low == LowThumb
+		and pick_high == HighThumb
+		and tie_right == HighThumb
+		and tie_left == LowThumb
+		and low_clamped == { low: 80, high: 80 }
+		and high_clamped == { low: 20, high: 20 }
+		and k_right == Ok({ low: 25, high: 80 })
+		and k_left == Ok({ low: 20, high: 75 })
+		and k_page_up == Ok({ low: 30, high: 80 })
+		and k_home == Ok({ low: 0, high: 80 })
+		and k_end == Ok({ low: 80, high: 80 })
+		and k_high_home == Ok({ low: 20, high: 20 })
+		and k_ignored == Err(Ignored)
+		and a_inc == Ok({ low: 25, high: 80 })
+		and a_dec == Ok({ low: 20, high: 75 })
+		and a_set == Ok({ low: 35, high: 80 })
+		and a_click == Err(Ignored)
+}
+
+## Histogram columns: bins become unit-wide bars from the baseline, heights in bin counts with an 8% floor, colours by range.
+expect {
+	d = FluentControls.normalize_range({ min: 0, max: 100 }, 1)
+	active = SystemFacts.rgb(0, 95, 184)
+	muted = SystemFacts.rgb(180, 180, 180)
+	world = FluentControls.histogram_world([10, 40, 20, 0])
+	fills = FluentControls.histogram_fills(4, { low: 25, high: 75 }, d, active, muted)
+	world == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 4.0, h: 40.0 }
+		and FluentControls.histogram_world([]) == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 1.0, h: 1.0 }
+		and FluentControls.histogram_world([0, 0]) == Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 2.0, h: 1.0 }
+		and FluentControls.histogram_x(3) == [0.05, 1.05, 2.05]
+		and FluentControls.histogram_x(0) == []
+		and FluentControls.histogram_heights([10, 40, 20, 0]) == [10.0, 40.0, 20.0, 0.0]
+		and FluentControls.histogram_heights([1, 100]) == [8.0, 100.0]
+		and FluentControls.histogram_heights([0, 0, 0]) == [0.0, 0.0, 0.0]
+		and fills == [Color(muted), Color(active), Color(active), Color(muted)]
+		and FluentControls.histogram_fills(0, { low: 0, high: 100 }, d, active, muted) == []
+		and Primitive.encode_f32_list(FluentControls.histogram_x(3)) == "0.05,1.05,2.05"
+}
+
+## Control helper functions map Progress, InfoBar a11y names, Expander chevron, visual state, and field a11y IDs.
+expect {
+	prog = [
+		FluentControls.progress_fraction(Idle),
+		FluentControls.progress_fraction(Indeterminate),
+		FluentControls.progress_fraction(Determinate({ completed: 0, total: 0 })),
+		FluentControls.progress_fraction(Determinate({ completed: 3, total: 4 })),
+		FluentControls.progress_fraction(Determinate({ completed: 9, total: 4 })),
+	]
+	words = [
+		FluentControls.progress_word(Idle),
+		FluentControls.progress_word(Indeterminate),
+		FluentControls.progress_word(Determinate({ completed: 0, total: 0 })),
+		FluentControls.progress_word(Determinate({ completed: 3, total: 4 })),
+		FluentControls.progress_word(Determinate({ completed: 9, total: 4 })),
+	]
+	names = [
+		FluentControls.info_bar_a11y_name("Title", "Body"),
+		FluentControls.info_bar_a11y_name("Title", ""),
+		FluentControls.info_bar_a11y_name("", "Body"),
+		FluentControls.info_bar_a11y_name("", ""),
+	]
+	states = [
+		FluentControls.control_visual_state(Bool.False, Bool.True, Bool.True),
+		FluentControls.control_visual_state(Bool.True, Bool.True, Bool.True),
+		FluentControls.control_visual_state(Bool.True, Bool.True, Bool.False),
+		FluentControls.control_visual_state(Bool.True, Bool.False, Bool.False),
+	]
+	prog == [Hidden, Indeterminate, Hidden, Fraction(0.75), Fraction(1.0)]
+		and words == ["idle", "indeterminate", "idle", "3/4", "4/4"]
+		and names == ["Title: Body", "Title", "Body", ""]
+		and states == [Disabled, Pressed, Hover, Rest]
+		and FluentControls.expander_chevron_path(Bool.True) != FluentControls.expander_chevron_path(Bool.False)
+		and FluentControls.text_field_a11y_id("Email Address", "label") == "field-email-address-label"
+		and FluentControls.text_field_a11y_id("  ", "feedback") == "field-feedback"
+}
+
+## Wave 2A pure helpers handle checkbox toggling, wrapping radio keys, single-thumb slider stepping/a11y, and search box keys.
+expect {
+	checks = [
+		FluentControls.next_check_value(Unchecked),
+		FluentControls.next_check_value(Mixed),
+		FluentControls.next_check_value(Checked),
+	]
+	glyphs_ok = !FluentControls.checkbox_glyph_path(Checked).is_empty()
+		and !FluentControls.checkbox_glyph_path(Mixed).is_empty()
+		and FluentControls.checkbox_glyph_path(Unchecked).is_empty()
+
+	radios = [
+		{ key: "light", enabled: Bool.True },
+		{ key: "dark", enabled: Bool.False },
+		{ key: "system", enabled: Bool.True },
+	]
+	key = |k| Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} }
+	r_next = FluentControls.step_radio_selection(radios, "light", key("ArrowDown"))
+	r_wrap_next = FluentControls.step_radio_selection(radios, "system", key("ArrowRight"))
+	r_wrap_prev = FluentControls.step_radio_selection(radios, "light", key("ArrowUp"))
+	r_skip_prev = FluentControls.step_radio_selection(radios, "system", key("ArrowLeft"))
+	r_none = FluentControls.step_radio_selection([{ key: "only", enabled: Bool.False }], "only", key("ArrowDown"))
+	r_ignored = FluentControls.step_radio_selection(radios, "light", key("Enter"))
+
+	d = FluentControls.normalize_range({ min: 0, max: 100 }, 5)
+	s_right = FluentControls.step_slider_key(20, key("ArrowRight"), d)
+	s_left = FluentControls.step_slider_key(20, key("ArrowLeft"), d)
+	s_pgup = FluentControls.step_slider_key(20, key("PageUp"), d)
+	s_pgdn = FluentControls.step_slider_key(20, key("PageDown"), d)
+	s_home = FluentControls.step_slider_key(20, key("Home"), d)
+	s_end = FluentControls.step_slider_key(20, key("End"), d)
+	s_ign = FluentControls.step_slider_key(20, key("Tab"), d)
+	sa_inc = FluentControls.apply_a11y_single_slider_action(20, Increment, d)
+	sa_dec = FluentControls.apply_a11y_single_slider_action(20, Decrement, d)
+	sa_set = FluentControls.apply_a11y_single_slider_action(20, SetValue(37.0), d)
+	sa_clk = FluentControls.apply_a11y_single_slider_action(20, Click, d)
+
+	sb_esc_nonempty = FluentControls.search_box_key_action("hello", key("Escape"))
+	sb_esc_empty = FluentControls.search_box_key_action("", key("Escape"))
+	sb_enter = FluentControls.search_box_key_action("hello", key("Enter"))
+	sb_other = FluentControls.search_box_key_action("hello", key("a"))
+
+	checks == [Bool.True, Bool.True, Bool.False]
+		and glyphs_ok
+		and r_next == Ok("system")
+		and r_wrap_next == Ok("light")
+		and r_wrap_prev == Ok("system")
+		and r_skip_prev == Ok("light")
+		and r_none == Err(Ignored)
+		and r_ignored == Err(Ignored)
+		and s_right == Ok(25)
+		and s_left == Ok(15)
+		and s_pgup == Ok(30)
+		and s_pgdn == Ok(10)
+		and s_home == Ok(0)
+		and s_end == Ok(100)
+		and s_ign == Err(Ignored)
+		and sa_inc == Ok(25)
+		and sa_dec == Ok(15)
+		and sa_set == Ok(37)
+		and sa_clk == Err(Ignored)
+		and sb_esc_nonempty == ClearInput
+		and sb_esc_empty == Ignored
+		and sb_enter == Submit("hello")
+		and sb_other == Ignored
+}
+
+## Every Fluent control (including Wave 2A controls and with_system_facts) composes and mounts cleanly via Engine.mounts.
+expect {
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				{ text: "hello", open: Bool.True, checked: Bool.True, choice: "a", level: 50.I32, range: { low: 20, high: 80 } },
+				|local| {
+					tokens = Engine.const(FluentTokens.default_light)
+					on_press = local.set_value(|s, _| s)
+					on_unit = local.set_value(|s, _| s)
+					on_toggle = local.set_value(|s, open| { ..s, open })
+					on_checked = local.set_value(|s, checked| { ..s, checked })
+					on_choice = local.set_value(|s, choice| { ..s, choice })
+					on_level = local.set_value(|s, level| { ..s, level })
+					on_input = local.set_value(|s, text| { ..s, text })
+					on_range = local.set_value(|s, range| { ..s, range })
+					Primitive.box(
+						{ layout: Engine.const(Primitive.Layout.{ dir: Column, gap: 12.0 }) },
+						[
+							FluentControls.with_system_facts(
+								|facts, facts_attr| FluentControls.badge(
+									Engine.const("Beta"),
+									{ tone: Engine.const(Positive), extra_attrs: [facts_attr] },
+									facts.map(FluentTokens.derive),
+								),
+							),
+							FluentControls.info_bar(
+								{
+									severity: Engine.const(Warning),
+									title: Engine.const("Update ready"),
+									message: Engine.const("Restart to apply."),
+									dismiss: Dismissible(on_unit),
+									action: Action({ label: Engine.const("Restart"), on_press }),
+								},
+								tokens,
+							),
+							FluentControls.expander(
+								{
+									title: Engine.const("Advanced"),
+									subtitle: Engine.const("Proxy settings"),
+									expanded: local.signal().map(|s| s.open),
+									on_toggle,
+								},
+								Primitive.text(Engine.const("Body content"), {}),
+								tokens,
+							),
+							FluentControls.expander_header(
+								{
+									title: Engine.const("Header only"),
+									expanded: local.signal().map(|s| s.open),
+									on_toggle,
+								},
+								tokens,
+							),
+							FluentControls.progress(
+								Engine.const(Determinate({ completed: 3, total: 4 })),
+								{ label: Engine.const("Upload"), tone: Engine.const(Positive) },
+								tokens,
+							),
+							FluentControls.progress(
+								Engine.const(Indeterminate),
+								{ label: Engine.const("Syncing") },
+								Engine.const(FluentTokens.derive({ ..SystemFacts.default_light, reduced_motion: Bool.True })),
+							),
+							FluentControls.range_slider(
+								local.signal().map(|s| s.range),
+								{
+									reference: "price-slider",
+									label: Engine.const("Price"),
+									range: { min: 0, max: 100 },
+									step: 5,
+									bins: Engine.const([4, 18, 42, 31, 9]),
+									on_change: on_range,
+								},
+								tokens,
+							),
+							FluentControls.text_field(
+								local.signal().map(|s| s.text),
+								{
+									label: Engine.const("Display Name"),
+									placeholder: "Enter name",
+									on_input,
+									feedback: Engine.const(Invalid("Too short")),
+								},
+								tokens,
+							),
+							FluentControls.checkbox(
+								Engine.const("Show previews"),
+								{ checked: local.signal().map(|s| s.checked), on_change: on_checked },
+								tokens,
+							),
+							FluentControls.aggregate_checkbox(
+								Engine.const("Select all"),
+								{ state: Engine.const(Mixed), on_change: on_checked },
+								tokens,
+							),
+							FluentControls.toggle_switch(
+								Engine.const("Notifications"),
+								{ checked: local.signal().map(|s| s.checked), on_change: on_checked },
+								tokens,
+							),
+							FluentControls.radio_group(
+								{
+									label: Engine.const("Theme mode"),
+									selected: local.signal().map(|s| s.choice),
+									on_select: on_choice,
+								},
+								[
+									{ key: "a", label: Engine.const("Light"), enabled: Engine.const(Bool.True) },
+									{ key: "b", label: Engine.const("Dark"), enabled: Engine.const(Bool.True) },
+								],
+								tokens,
+							),
+							FluentControls.slider(
+								local.signal().map(|s| s.level),
+								{
+									reference: "volume-slider",
+									label: Engine.const("Volume"),
+									range: { min: 0, max: 100 },
+									step: 5,
+									on_change: on_level,
+								},
+								tokens,
+							),
+							FluentControls.search_box(
+								local.signal().map(|s| s.text),
+								{
+									label: Engine.const("Filter"),
+									placeholder: "Search...",
+									on_input,
+									on_submit: Handle(on_input),
+								},
+								tokens,
+							),
+							FluentControls.divider({}, tokens),
+							FluentControls.divider({ orientation: Vertical }, tokens),
+							FluentControls.button(Engine.const("Save"), { on_press, emphasis: Accent, enter_action: WindowDefault, icon: Engine.const(IconGlyph(Save)) }, tokens),
+							FluentControls.button(Engine.const("Cancel"), { on_press, emphasis: Subtle }, tokens),
+							FluentControls.copy_button(
+								Engine.const("Copy"),
+								{ text: local.signal().map(|s| s.text), on_result: on_input, icon: Engine.const(IconGlyph(Copy)) },
+								tokens,
+							),
+							FluentControls.text_area(
+								local.signal().map(|s| s.text),
+								{
+									label: Engine.const("Notes"),
+									rows: 4,
+									height: AutoRows,
+									mode: Editable(on_input),
+									reference: "notes-area",
+								},
+								tokens,
+							),
+							FluentControls.text_area(
+								local.signal().map(|s| s.text),
+								{
+									label: Engine.const("Preview"),
+									height: Fill,
+									mode: ReadOnly,
+									feedback: Engine.const(Invalid("Check text")),
+								},
+								tokens,
+							),
+							FluentControls.icon({ glyph: Engine.const(Settings) }, tokens),
+							FluentControls.icon(
+								{
+									glyph: Engine.const(Warning),
+									size: 24,
+									tone: Engine.const(Warning),
+									description: Described({ label: Engine.const("Warning"), details: Engine.const("Disk low") }),
+								},
+								tokens,
+							),
+							FluentControls.link(Engine.const("Learn more"), { on_press: on_press }, tokens),
+							FluentControls.tab_strip(
+								{
+									label: Engine.const("Views"),
+									selected: local.signal().map(|s| s.choice),
+									on_select: on_choice,
+									style: Underline,
+								},
+								[
+									{ key: "a", label: Engine.const("Overview"), badge: Engine.const(Badge("3")), icon: Engine.const(IconGlyph(Home)) },
+									{ key: "b", label: Engine.const("Details"), badge: Engine.const(NoBadge), icon: Engine.const(NoIcon) },
+								],
+								tokens,
+							),
+							FluentControls.tab_strip(
+								{
+									label: Engine.const("Mode"),
+									selected: local.signal().map(|s| s.choice),
+									on_select: on_choice,
+									style: Segmented,
+									label_visibility: AccessibleOnly,
+								},
+								[
+									{ key: "a", label: Engine.const("List"), badge: Engine.const(NoBadge), icon: Engine.const(NoIcon) },
+									{ key: "b", label: Engine.const("Grid"), badge: Engine.const(NoBadge), icon: Engine.const(NoIcon) },
+								],
+								tokens,
+							),
+							FluentControls.toolbar(
+								{ label: Engine.const("Actions") },
+								[
+									ToolbarCommand({
+										key: "add",
+										title: Engine.const("Add"),
+										on_press,
+										enabled: Engine.const(Bool.True),
+										icon: Engine.const(IconGlyph(Add)),
+										tooltip: Engine.const("Add item"),
+									}),
+									ToolbarSeparator,
+									ToolbarCommand({
+										key: "del",
+										title: Engine.const("Delete"),
+										on_press,
+										enabled: Engine.const(Bool.False),
+										icon: Engine.const(IconGlyph(Delete)),
+										tooltip: Engine.const("Delete item"),
+									}),
+								],
+								tokens,
+							),
+							FluentControls.list_box(
+								{
+									label: Engine.const("Files"),
+									selected: Engine.const(Selected("a")),
+									on_select: local.set_value(|s, _| s),
+									visible_rows: 5,
+									height: AutoRows,
+								},
+								Engine.element("ui-choice", [Engine.attr("key", "a"), Engine.attr("label", "Alpha")], []),
+								tokens,
+							),
+							FluentControls.combo_box(
+								{
+									label: Engine.const("Filter"),
+									selected: Engine.const(NoSelection),
+									on_select: local.set_value(|s, _| s),
+								},
+								Engine.element("ui-choice", [Engine.attr("key", "all"), Engine.attr("label", "All")], []),
+								tokens,
+							),
+						],
+					)
+				},
+			),
+		),
+	)
+	bytes > 0
+}
+
+## Wave 2B pure helpers convert Segoe Fluent glyphs to UTF-8, encode ControlHeight, and resolve HC-aware icon tones.
+expect {
+	aquatic = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x20, 0x20, 0x20),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
+		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
+		button: SystemFacts.rgb(0x20, 0x20, 0x20),
+		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	}
+	light = FluentTokens.default_light
+	hc = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(aquatic) })
+	FluentControls.glyph_to_str(Add) == "\u(E710)"
+		and FluentControls.glyph_to_str(Close) == "\u(E711)"
+		and FluentControls.glyph_to_str(Refresh) == "\u(E72C)"
+		and FluentControls.glyph_to_str(Codepoint(0xE894)) == "\u(E894)"
+		and FluentControls.codepoint_to_utf8(0x41) == "A"
+		and FluentControls.codepoint_to_utf8(0x00E9) == "\u(00E9)"
+		and FluentControls.codepoint_to_utf8(0x1F600) == "\u(1F600)"
+		and FluentControls.codepoint_to_utf8(0xD800) == ""
+		and FluentControls.codepoint_to_utf8(0x110000) == ""
+		and [AutoRows, Fixed(120), Fill].map(FluentControls.control_height_word) == ["auto", "120", "fill"]
+		and FluentControls.icon_tone_color(light, Primary) == light.text_primary
+		and FluentControls.icon_tone_color(light, Secondary) == light.text_secondary
+		and FluentControls.icon_tone_color(light, Accent) == light.accent_text
+		and FluentControls.icon_tone_color(light, Critical) == light.progress.critical
+		and FluentControls.icon_tone_color(hc, Primary) == aquatic.window_text
+		and FluentControls.icon_tone_color(hc, Critical) == aquatic.window_text
+		and FluentControls.icon_tone_color(hc, Accent) == aquatic.hotlight
+}
+
+## Wave 2C pure helpers handle tab wrapping/Home/End keyboard stepping and selection wire encoding.
+expect {
+	key = |k| Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} }
+	alt_right = Primitive.KeyEvent.{ key: "ArrowRight", mods: Primitive.KeyMods.{ alt: Bool.True } }
+	tabs = ["recent", "shared", "favorites"]
+	FluentControls.step_tab_selection(tabs, "recent", key("ArrowRight")) == Ok("shared")
+		and FluentControls.step_tab_selection(tabs, "favorites", key("ArrowRight")) == Ok("recent")
+		and FluentControls.step_tab_selection(tabs, "recent", key("ArrowLeft")) == Ok("favorites")
+		and FluentControls.step_tab_selection(tabs, "shared", key("Home")) == Ok("recent")
+		and FluentControls.step_tab_selection(tabs, "recent", key("End")) == Ok("favorites")
+		and FluentControls.step_tab_selection(tabs, "missing", key("ArrowRight")) == Ok("recent")
+		and FluentControls.step_tab_selection(tabs, "missing", key("ArrowLeft")) == Ok("favorites")
+		and FluentControls.step_tab_selection(tabs, "recent", alt_right) == Err(Ignored)
+		and FluentControls.step_tab_selection([], "recent", key("ArrowRight")) == Err(Ignored)
+		and FluentControls.step_tab_selection(tabs, "recent", key("Tab")) == Err(Ignored)
+		and FluentControls.selection_word(NoSelection) == ""
+		and FluentControls.selection_word(Selected("alpha")) == "alpha"
+		and FluentControls.selection_from_key("") == NoSelection
+		and FluentControls.selection_from_key("alpha") == Selected("alpha")
+}
+
+## Progress rings draw nothing at zero, split a full turn into two arcs and
+## pick the large-arc flag past half a turn.
+expect {
+	empty = progress_ring_path(32.0, 14.0, 0.0)
+	full = progress_ring_path(32.0, 14.0, 1.0)
+	half = progress_ring_path(32.0, 14.0, 0.5)
+	most = progress_ring_path(32.0, 14.0, 0.75)
+	empty == ""
+		and full == "M 16 2 A 14 14 0 1 1 16 30 A 14 14 0 1 1 16 2"
+		and half.starts_with("M 16 2 A 14 14 0 0 1 ")
+		and most.starts_with("M 16 2 A 14 14 0 1 1 ")
+}
+
+## The indeterminate ring spins via a looping transform unless motion is
+## reduced; Idle hides the ring and its semantics.
+expect {
+	color = SystemFacts.rgb(0, 103, 192)
+	spinning = progress_ring_paint(Indeterminate, 32.0, color, Bool.False)
+	still = progress_ring_paint(Indeterminate, 32.0, color, Bool.True)
+	idle = progress_ring_paint(Idle, 32.0, color, Bool.False)
+	spinning.transform.rotate_deg == 720.0
+		and spinning.transitions == [{ prop: "transform", duration_ms: ring_spin_ms, ease: Linear, repeat: Loop }]
+		and spinning.stroke_width == 3.0
+		and still.transform.rotate_deg == 0.0
+		and still.transitions.is_empty()
+		and idle.opacity == 0.0
+		and progress_a11y(Indeterminate, "Sync", Bool.True).name == "Sync (busy)"
+		and progress_a11y(Idle, "Sync", Bool.False).role == NoRole
+}
+
+## Segmented tab strip hugs its content (w: Auto, align: Start, justify: Start) and choice-pill wire attrs follow custom app accents.
+expect {
+	iris_accent = SystemFacts.rgb(0x5B, 0x4A, 0xE0)
+	dark_iris = FluentTokens.derive({ ..SystemFacts.default_dark, accent: iris_accent })
+	light_iris = FluentTokens.derive({ ..SystemFacts.default_light, accent: iris_accent })
+	dark_pill_hex = FluentTokens.format_rgba(dark_iris.choice_list.pill)
+	light_pill_hex = FluentTokens.format_rgba(light_iris.choice_list.pill)
+
+	find_attr = |pairs, wanted| pairs.fold(
+		"",
+		|found, (k, v)| if (k == wanted) v else found,
+	)
+
+	seg_row = tab_strip_row_layout(Segmented)
+	und_row = tab_strip_row_layout(Underline)
+
+	lb_dark_pairs = list_box_theme_pairs(dark_iris)
+	cb_dark_pairs = combo_box_theme_pairs(dark_iris)
+	lb_light_pairs = list_box_theme_pairs(light_iris)
+
+	tab_strip_root_layout.w == Auto
+		and tab_strip_root_layout.align == Start
+		and tab_strip_root_layout.justify == Start
+		and seg_row.w == Auto
+		and seg_row.justify == Start
+		and seg_row.gap == 2.0
+		and und_row.w == Auto
+		and und_row.justify == Start
+		and find_attr(lb_dark_pairs, "choice-pill") == dark_pill_hex
+		and find_attr(cb_dark_pairs, "choice-pill") == dark_pill_hex
+		and dark_pill_hex != "#005FB8FF"
+		and dark_pill_hex != "#60CDFFFF"
+		and find_attr(lb_light_pairs, "choice-pill") == light_pill_hex
+		and light_pill_hex != "#005FB8FF"
+		and find_attr(cb_dark_pairs, "choice-hover-fill") == ""
+		and find_attr(cb_dark_pairs, "choice-item-hover-fill") == FluentTokens.format_rgba(dark_iris.choice_list.hover_fill)
+}
+
+## Disabled Standard buttons retain a visible subtle border and fill (light & dark), while disabled Subtle buttons stay borderless and HC uses system palette.
+expect {
+	aquatic = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x20, 0x20, 0x20),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
+		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
+		button: SystemFacts.rgb(0x20, 0x20, 0x20),
+		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	}
+	light = FluentTokens.default_light
+	dark = FluentTokens.default_dark
+	hc = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(aquatic) })
+
+	std_light = button_surface_paint(light, Standard, Standard, Disabled, Bool.False)
+	std_dark = button_surface_paint(dark, Standard, Standard, Disabled, Bool.False)
+	subtle_light = button_surface_paint(light, Subtle, Standard, Disabled, Bool.False)
+	subtle_dark = button_surface_paint(dark, Subtle, Standard, Disabled, Bool.False)
+	std_hc = button_surface_paint(hc, Standard, Standard, Disabled, Bool.False)
+
+	std_light.border_color == Color(SystemFacts.rgba(0x00, 0x00, 0x00, 0x24))
+		and std_light.fill == Color(SystemFacts.rgba(0x00, 0x00, 0x00, 0x08))
+		and std_dark.border_color == Color(SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x24))
+		and std_dark.fill == Color(dark.button.standard.disabled.fill)
+		and subtle_light.border_color == NoBorder
+		and subtle_light.fill == NoFill
+		and subtle_dark.border_color == NoBorder
+		and subtle_dark.fill == NoFill
+		and std_hc.border_color == Color(aquatic.gray_text)
+}
+
+mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
+mount_wire_bytes = |view| {
+	(_, commands, _) = (EngineHost.driver(EngineHost.program_raw({ max_inflight: 0 }, |_| view())).init)([])
+	commands
+}
+
+wire_contains : List(U8), Str -> Bool
+wire_contains = |haystack, needle_str| {
+	needle = needle_str.to_utf8()
+	n_len = needle.len()
+	h_len = haystack.len()
+	if n_len == 0 {
+		return Bool.True
+	}
+	if n_len > h_len {
+		return Bool.False
+	}
+	limit = h_len - n_len
+	var $i = 0.U64
+	while $i <= limit {
+		var $j = 0.U64
+		var $matched = Bool.True
+		while $j < n_len and $matched {
+			if (haystack.get($i + $j) ?? 0) != (needle.get($j) ?? 1) {
+				$matched = Bool.False
+			}
+			$j = $j + 1
+		}
+		if $matched {
+			return Bool.True
+		}
+		$i = $i + 1
+	}
+	Bool.False
+}
+
+## Zero-facts `hosted_button`, `hosted_copy_button`, and `hosted_host_button` emit `@token` + native state paint with 0 `roc-system-facts`.
+expect {
+	btn_bytes = mount_wire_bytes(
+		|| Engine.state(
+			{},
+			|local| {
+				on_press = local.set_value(|s, _| s)
+				on_res = local.set_value(|s, _| s)
+				Primitive.static_box(
+					{},
+					[
+						FluentControls.hosted_button(Engine.const("Save"), { on_press, emphasis: Accent, enter_action: WindowDefault, icon: Engine.const(IconGlyph(Save)) }),
+						FluentControls.hosted_button(Engine.const("Normal"), { on_press, emphasis: Standard }),
+						FluentControls.hosted_button(Engine.const("Quiet"), { on_press, emphasis: Subtle }),
+						FluentControls.hosted_button(Engine.const("Remove"), { on_press, emphasis: Critical }),
+						FluentControls.hosted_copy_button(Engine.const("Copy"), { text: Engine.const("abc"), on_result: on_res }),
+						FluentControls.hosted_host_button(Engine.const("Open"), { spec_kind: "file-button", tooltip: Engine.const("Pick file") }),
+					],
+				)
+			},
+		),
+	)
+	wire_contains(btn_bytes, "@accent.default")
+		and wire_contains(btn_bytes, "@accent.secondary")
+		and wire_contains(btn_bytes, "@accent.tertiary")
+		and wire_contains(btn_bytes, "@accent.disabled")
+		and wire_contains(btn_bytes, "@control.default")
+		and wire_contains(btn_bytes, "@control.secondary")
+		and wire_contains(btn_bytes, "@subtle.secondary")
+		and wire_contains(btn_bytes, "@critical.default")
+		and wire_contains(btn_bytes, "@stroke.focus.outer")
+		and wire_contains(btn_bytes, "hover-fill")
+		and wire_contains(btn_bytes, "pressed-fill")
+		and wire_contains(btn_bytes, "disabled-fill")
+		and wire_contains(btn_bytes, "focus-border-color")
+		and wire_contains(btn_bytes, "window-default")
+		and wire_contains(btn_bytes, "host-copy")
+		and wire_contains(btn_bytes, "file-button")
+		and !wire_contains(btn_bytes, "roc-system-facts")
+}
+
+## Zero-facts `hosted_badge`, `hosted_info_bar`, and `hosted_divider` emit `@badge.*`, `@infobar.*`, and `@stroke.divider` with 0 `roc-system-facts`.
+expect {
+	badge_bytes = mount_wire_bytes(|| FluentControls.hosted_badge(Engine.const("Ready"), { tone: Engine.const(Positive) }))
+	bar_bytes = mount_wire_bytes(
+		|| Engine.state(
+			{},
+			|local| FluentControls.hosted_info_bar({
+				severity: Engine.const(Warning),
+				title: Engine.const("Notice"),
+				message: Engine.const("Check settings."),
+				dismiss: Dismissible(local.set_value(|s, _| s)),
+				action: Action({ label: Engine.const("Fix"), on_press: local.set_value(|s, _| s) }),
+			}),
+		),
+	)
+	div_h_bytes = mount_wire_bytes(|| FluentControls.hosted_divider({}))
+	div_v_bytes = mount_wire_bytes(|| FluentControls.hosted_divider({ orientation: Vertical }))
+	expected_div_h = mount_wire_bytes(
+		|| Engine.element(
+			"prim-box",
+			[
+				Engine.attr("layout-w", "100%"),
+				Engine.attr("layout-h", "1"),
+				Engine.attr("layout-min-h", "1"),
+				Engine.attr("fill", "@stroke.divider"),
+				Engine.attr("spec-kind", "divider"),
+			],
+			[],
+		),
+	)
+	wire_contains(badge_bytes, "@badge.success.fill")
+		and wire_contains(badge_bytes, "@badge.success.border")
+		and wire_contains(badge_bytes, "@badge.success.text")
+		and !wire_contains(badge_bytes, "roc-system-facts")
+		and wire_contains(bar_bytes, "@infobar.warning.fill")
+		and wire_contains(bar_bytes, "@infobar.warning.border")
+		and wire_contains(bar_bytes, "@infobar.warning.icon-bg")
+		and wire_contains(bar_bytes, "@infobar.warning.icon-fg")
+		and wire_contains(bar_bytes, "@infobar.warning.title")
+		and wire_contains(bar_bytes, "@infobar.warning.message")
+		and !wire_contains(bar_bytes, "roc-system-facts")
+		and div_h_bytes == expected_div_h
+		and wire_contains(div_v_bytes, "@stroke.divider")
+		and !wire_contains(div_h_bytes, "roc-system-facts")
+}
+
+## Zero-facts `hosted_checkbox`, `hosted_aggregate_checkbox`, `hosted_toggle_switch`, and `hosted_tabs_strip` emit semantic `@token` attrs and 0 `roc-system-facts`.
+expect {
+	controls_bytes = mount_wire_bytes(
+		|| Engine.state(
+			{ checked: Bool.False, on: Bool.True, tab: "overview" },
+			|local| {
+				on_bool = local.set_value(|s, checked| { ..s, checked })
+				on_tab = local.set_value(|s, tab| { ..s, tab })
+				Primitive.static_box(
+					{},
+					[
+						FluentControls.hosted_checkbox(Engine.const("Auto-save"), { checked: local.signal().map(|s| s.checked), on_change: on_bool }),
+						FluentControls.hosted_aggregate_checkbox(Engine.const("Select all"), { state: Engine.const(Mixed), on_change: on_bool }),
+						FluentControls.hosted_toggle_switch(Engine.const("Dark mode"), { checked: local.signal().map(|s| s.on), on_change: on_bool }),
+						FluentControls.hosted_tabs_strip(
+							{ label: Engine.const("Sections"), selected: local.signal().map(|s| s.tab), on_select: on_tab, style: Underline },
+							[
+								{ key: "overview", label: Engine.const("Overview"), badge: Engine.const(Badge("3")), icon: Engine.const(IconGlyph(Home)) },
+								{ key: "details", label: Engine.const("Details"), badge: Engine.const(NoBadge), icon: Engine.const(NoIcon) },
+							],
+						),
+						FluentControls.hosted_tabs_strip(
+							{ label: Engine.const("Mode"), selected: local.signal().map(|s| s.tab), on_select: on_tab, style: Segmented, label_visibility: AccessibleOnly },
+							[
+								{ key: "overview", label: Engine.const("List"), badge: Engine.const(NoBadge), icon: Engine.const(NoIcon) },
+								{ key: "details", label: Engine.const("Grid"), badge: Engine.const(NoBadge), icon: Engine.const(NoIcon) },
+							],
+						),
+					],
+				)
+			},
+		),
+	)
+	wire_contains(controls_bytes, "@checkbox.unchecked.fill")
+		and wire_contains(controls_bytes, "@checkbox.checked.fill")
+		and wire_contains(controls_bytes, "@toggle.on.fill")
+		and wire_contains(controls_bytes, "@toggle.on.knob")
+		and wire_contains(controls_bytes, "@tab.text")
+		and wire_contains(controls_bytes, "@tab.selected.text")
+		and wire_contains(controls_bytes, "@tab.selected.indicator")
+		and wire_contains(controls_bytes, "@tab.track.fill")
+		and wire_contains(controls_bytes, "@tab.selected.fill")
+		and wire_contains(controls_bytes, "@badge.accent.fill")
+		and wire_contains(controls_bytes, "state-inherit")
+		and !wire_contains(controls_bytes, "roc-system-facts")
+}
+
+## Zero-facts `hosted_search_box`, `hosted_range_slider`, `hosted_list_box`, and `hosted_combo_box` emit `@token` attrs, preserve histogram bars, and drop `choice-theme` / `roc-system-facts`.
+expect {
+	sb_bytes = mount_wire_bytes(
+		|| Engine.state(
+			"query",
+			|local| FluentControls.hosted_search_box(
+				local.signal(),
+				{
+					label: Engine.const("Filter"),
+					on_input: local.set_value(|_, v| v),
+					on_submit: Handle(local.set_value(|_, v| v)),
+				},
+			),
+		),
+	)
+	rs_bytes = mount_wire_bytes(
+		|| Engine.state(
+			{ low: 20.I32, high: 80.I32 },
+			|local| FluentControls.hosted_range_slider(
+				local.signal(),
+				{
+					reference: "price-range",
+					label: Engine.const("Price"),
+					range: { min: 0, max: 100 },
+					step: 5,
+					bins: Engine.const([4, 20, 40, 12]),
+					on_change: local.set_value(|_, v| v),
+				},
+			),
+		),
+	)
+	lb_bytes = mount_wire_bytes(
+		|| Engine.state(
+			Selected("a"),
+			|local| FluentControls.hosted_list_box(
+				{
+					label: Engine.const("Files"),
+					selected: local.signal(),
+					on_select: local.set_value(|_, v| v),
+				},
+				Engine.element("ui-choice", [Engine.attr("key", "a"), Engine.attr("label", "Alpha")], []),
+			),
+		),
+	)
+	cb_bytes = mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|local| FluentControls.hosted_combo_box(
+				{
+					label: Engine.const("Status"),
+					selected: local.signal(),
+					on_select: local.set_value(|_, v| v),
+				},
+				Engine.element("ui-choice", [Engine.attr("key", "open"), Engine.attr("label", "Open")], []),
+			),
+		),
+	)
+	bars = hosted_histogram_bars([1, 100, 0, 50], { low: 25, high: 75 }, FluentControls.normalize_range({ min: 0, max: 100 }, 1), Bool.True)
+	wire_contains(sb_bytes, "@field.rest.fill")
+		and wire_contains(sb_bytes, "@field.selection")
+		and wire_contains(sb_bytes, "\u(E721)")
+		and wire_contains(sb_bytes, "\u(E894)")
+		and !wire_contains(sb_bytes, "roc-system-facts")
+		and wire_contains(rs_bytes, "@slider.track")
+		and wire_contains(rs_bytes, "@slider.fill")
+		and wire_contains(rs_bytes, "@slider.thumb.fill")
+		and wire_contains(rs_bytes, "@slider.thumb.inner")
+		and wire_contains(rs_bytes, "@slider.disabled.track")
+		and !wire_contains(rs_bytes, "roc-system-facts")
+		and bars.len() == 4
+		and (bars.get(0).map_ok(|b| (b.height_pct, b.fill_token)) == Ok(("8%", "@slider.disabled.track")))
+		and (bars.get(1).map_ok(|b| (b.height_pct, b.fill_token)) == Ok(("100%", "@slider.fill")))
+		and (bars.get(2).map_ok(|b| (b.height_pct, b.fill_token)) == Ok(("0%", "@slider.fill")))
+		and (bars.get(3).map_ok(|b| (b.height_pct, b.fill_token)) == Ok(("50%", "@slider.disabled.track")))
+		and wire_contains(lb_bytes, "list-box")
+		and !wire_contains(lb_bytes, "choice-theme")
+		and !wire_contains(lb_bytes, "choice-pill")
+		and !wire_contains(lb_bytes, "roc-system-facts")
+		and wire_contains(cb_bytes, "combo-box")
+		and !wire_contains(cb_bytes, "choice-theme")
+		and !wire_contains(cb_bytes, "choice-pill")
+		and !wire_contains(cb_bytes, "roc-system-facts")
+}
+
+## Remaining zero-facts hosted controls (`hosted_text_field`, `hosted_text_area`, `hosted_icon`, `hosted_slider`, `hosted_radio_group`, `hosted_toolbar`, `hosted_link`, `hosted_expander_header`, `hosted_progress_bar`, `hosted_progress_ring`) emit `@token` attrs and 0 `roc-system-facts`.
+expect {
+	rest_bytes = mount_wire_bytes(
+		|| Engine.state(
+			{ text: "hello", open: Bool.True, choice: "a", level: 40.I32 },
+			|local| {
+				on_press = local.set_value(|s, _| s)
+				on_input = local.set_value(|s, text| { ..s, text })
+				on_toggle = local.set_value(|s, open| { ..s, open })
+				on_choice = local.set_value(|s, choice| { ..s, choice })
+				on_level = local.set_value(|s, level| { ..s, level })
+				Primitive.static_box(
+					{},
+					[
+						FluentControls.hosted_text_field(local.signal().map(|s| s.text), { label: Engine.const("Name"), on_input, feedback: Engine.const(Invalid("Required")) }),
+						FluentControls.hosted_text_area(local.signal().map(|s| s.text), { label: Engine.const("Notes"), mode: Editable(on_input) }),
+						FluentControls.hosted_icon({ glyph: Engine.const(Settings), tone: Engine.const(Accent) }),
+						FluentControls.hosted_slider(local.signal().map(|s| s.level), { label: Engine.const("Volume"), on_change: on_level }),
+						FluentControls.hosted_radio_group(
+							{ label: Engine.const("Theme"), selected: local.signal().map(|s| s.choice), on_select: on_choice },
+							[
+								{ key: "a", label: Engine.const("Light"), enabled: Engine.const(Bool.True) },
+								{ key: "b", label: Engine.const("Dark"), enabled: Engine.const(Bool.True) },
+							],
+						),
+						FluentControls.hosted_toolbar(
+							{ label: Engine.const("Actions") },
+							[
+								ToolbarCommand({ key: "add", title: Engine.const("Add"), on_press, enabled: Engine.const(Bool.True), icon: Engine.const(IconGlyph(Add)), tooltip: Engine.const("Add") }),
+								ToolbarSeparator,
+							],
+						),
+						FluentControls.hosted_link(Engine.const("Docs"), { on_press: on_press }),
+						FluentControls.hosted_expander_header({ title: Engine.const("Advanced"), subtitle: Engine.const("Proxy"), expanded: local.signal().map(|s| s.open), on_toggle }),
+						FluentControls.hosted_progress_bar(Engine.const(Determinate({ completed: 3, total: 4 })), { label: Engine.const("Upload") }),
+						FluentControls.hosted_progress_ring(Engine.const(Indeterminate), { label: Engine.const("Sync") }),
+					],
+				)
+			},
+		),
+	)
+	wire_contains(rest_bytes, "@field.error.border")
+		and wire_contains(rest_bytes, "@text.accent")
+		and wire_contains(rest_bytes, "@slider.track")
+		and wire_contains(rest_bytes, "@control.alt.secondary")
+		and wire_contains(rest_bytes, "@card.default")
+		and wire_contains(rest_bytes, "@progress.track")
+		and wire_contains(rest_bytes, "@progress.fill")
+		and wire_contains(rest_bytes, "@stroke.divider")
+		and !wire_contains(rest_bytes, "roc-system-facts")
+}
+
+## Memoized `with_tokens` and `with_tokens_handler` compose cleanly for backwards-compatible callers.
+expect {
+	tok_bytes = mount_wire_bytes(
+		|| Primitive.static_box(
+			{},
+			[
+				FluentControls.with_tokens(|tokens, facts_attr| FluentControls.divider({ extra_attrs: [facts_attr] }, tokens)),
+				FluentControls.with_tokens_handler(|tokens, on_facts| FluentControls.button(Engine.const("Ok"), { on_press: on_facts.from_payload_by(Engine.const({}), |_, _| ""), on_system_facts: Handle(on_facts) }, tokens)),
+			],
+		),
+	)
+	wire_contains(tok_bytes, "roc-system-facts")
+}
+
+## Horizontal `SizeSpec` maps cleanly onto outer control layouts (`Fixed` pins shrink to 0, `Natural` uses `Auto`, `Fill` uses `100%`).
+expect {
+	fixed = FluentControls.control_width_layout(Fixed(240))
+	natural = FluentControls.control_width_layout(Natural)
+	fill = FluentControls.control_width_layout(Fill)
+	fixed.w == Px(240.0)
+		and fixed.shrink == 0.0
+		and natural.w == Auto
+		and natural.shrink == 1.0
+		and fill.w == Pct(100.0)
+		and fill.shrink == 1.0
+}

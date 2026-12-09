@@ -10,8 +10,8 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		native : Features.Config
 	}
-	exposes [Clipboard, Engine, Files, Layout, System, Ui, Win, Wire, Worker]
-	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.8.0/engine-AEVCB1CEes94BPmRU1bhqgPThmYHVZ1HUziniyVwbXLU.tar.zst" }
+	exposes [Advanced, Clipboard, Cmd, Engine, Features, Files, Geometry, Layout, System, Tcp, Ui, Win, Wire, Worker]
+	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.9.0/engine-89c4j6jKR5nMdnByvNgPPwJN8QZZJx22PJq2TpicHTcf.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
 		"roc_engine_drop": drop_for_host,
@@ -21,10 +21,23 @@ platform ""
 		"roc_engine_init": init_for_host!,
 		"roc_engine_keys": keys_for_host,
 		"roc_engine_prepare": prepare_for_host!,
+		"roc_engine_register": register_for_host!,
 		"roc_engine_version": version_for_host,
 		"roc_engine_work": work_for_host!,
 	}
 	hosted {
+		"roc_cmd_close_input": CmdHost.close_input!,
+		"roc_cmd_kill": CmdHost.kill!,
+		"roc_cmd_mint": CmdHost.mint!,
+		"roc_cmd_output": CmdHost.output!,
+		"roc_cmd_read": CmdHost.read!,
+		"roc_cmd_spawn": CmdHost.spawn!,
+		"roc_cmd_wait": CmdHost.wait!,
+		"roc_cmd_write": CmdHost.write!,
+		"roc_job_clock_monotonic": JobInputHost.monotonic!,
+		"roc_job_clock_now": JobInputHost.now!,
+		"roc_job_random_bytes": JobInputHost.random!,
+		"roc_stream_emit": StreamHost.emit!,
 		"roc_task_append": Hosted.append!,
 		"roc_task_append_file": Hosted.append_file!,
 		"roc_task_finish": Hosted.finish!,
@@ -32,14 +45,24 @@ platform ""
 		"roc_task_open": Hosted.open!,
 		"roc_task_read": Hosted.read!,
 		"roc_task_size": Hosted.size!,
-		"roc_windows_register_clipboard": Features.clipboard!,
-		"roc_windows_register_direct3d": Features.direct3d!,
-		"roc_windows_register_files": Features.files!,
-		"roc_windows_register_grid": Features.grid!,
-		"roc_windows_register_http": Features.http!,
-		"roc_windows_register_image_codecs": Features.image_codecs!,
-		"roc_windows_register_taskbar": Features.taskbar!,
-		"roc_windows_register_workers": Features.workers!,
+		"roc_tcp_box": TcpHost.boxed!,
+		"roc_tcp_close": TcpHost.close!,
+		"roc_tcp_connect": TcpHost.connect!,
+		"roc_tcp_read": TcpHost.read!,
+		"roc_tcp_read_line": TcpHost.read_line!,
+		"roc_tcp_start_tls": TcpHost.start_tls!,
+		"roc_tcp_write": TcpHost.write!,
+		"roc_wait_sleep": WaitHost.sleep!,
+		"roc_windows_register_clipboard": FeatureHost.clipboard!,
+		"roc_windows_register_cmd": FeatureHost.cmd!,
+		"roc_windows_register_direct3d": FeatureHost.direct3d!,
+		"roc_windows_register_files": FeatureHost.files!,
+		"roc_windows_register_grid": FeatureHost.grid!,
+		"roc_windows_register_http": FeatureHost.http!,
+		"roc_windows_register_image_codecs": FeatureHost.image_codecs!,
+		"roc_windows_register_taskbar": FeatureHost.taskbar!,
+		"roc_windows_register_tcp": FeatureHost.tcp!,
+		"roc_windows_register_workers": FeatureHost.workers!,
 	}
 	targets: {
 		inputs_dir: "targets/",
@@ -48,16 +71,32 @@ platform ""
 	}
 
 import engine.EngineHost
+import Advanced
 import Clipboard
+import Cmd
+import CmdHost
 import Effects
 import Engine
+import FeatureHost
 import Features
 import Files
+import FluentCollections
+import FluentControls
+import FluentDataGrid
+import FluentLayout
+import FluentOverlays
+import FluentPickers
+import Geometry
 import Hosted
+import JobInputHost
 import Layout
 import ProgramCore
+import StreamHost
 import System
+import Tcp
+import TcpHost
 import Ui
+import WaitHost
 import Win
 import Wire
 import Worker
@@ -76,18 +115,22 @@ Handle : Box(EngineHost.App(Store))
 version_for_host : () -> U32
 version_for_host = || (ProgramCore.driver(main)).version
 
-## The program's declaration sections (2, 6, 10, 11 and 14), which tell the
-## host what to read before mount: storage keys, media queries, the zone span
-## and the startup profile.
+## The program's declaration sections (2, 6, 10, 11, 12, 14 and 15), which tell
+## the host what to read before mount: storage keys, media queries, the zone
+## span, session keys, declared environment variables, the startup profile and
+## the worker memory budget.
 keys_for_host : () -> List(U8)
 keys_for_host = || ((ProgramCore.driver(main)).keys)()
+
+## The startup pass: run the app's `native` registrations in list order and
+## answer each one's result byte. The host calls this once, on the window
+## thread, before any other Roc code runs and before it mounts the app.
+register_for_host! : () => List(U8)
+register_for_host! = || FeatureHost.run_all!(native)
 
 ## Mount with the boot bytes the host read for those declarations.
 init_for_host! : List(U8) => Step
 init_for_host! = |boot| {
-	for register! in native.register {
-		_ = register!()
-	}
 	(state, cmds, work) = ((ProgramCore.driver(main)).init)(boot)
 	{ cmds, state: Box.box(state), work }
 }

@@ -55,6 +55,18 @@ impl DisplaySettings {
             animations: animations != 0,
         }
     }
+
+    /// Snapshot live OS `SystemFacts` (scheme, High Contrast palette, accent,
+    /// DPI scale, reduced motion, and UI font) for `platform/SystemFacts.roc`.
+    pub(crate) fn system_facts(&self, dpi: u32) -> crate::scene::system_facts::SystemFacts {
+        crate::scene::system_facts::SystemFacts::read_live(self, dpi)
+    }
+
+    /// Encode live OS `SystemFacts` into the `platform/SystemFacts.roc` wire string.
+    #[cfg(test)]
+    pub(crate) fn encode_system_facts(&self, dpi: u32) -> String {
+        self.system_facts(dpi).encode()
+    }
 }
 
 struct Subscription {

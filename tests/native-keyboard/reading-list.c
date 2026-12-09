@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <stdio.h>
+#include "keys.h"
 
 static HWND find_window(void) {
     for (int i = 0; i < 150; ++i) {
@@ -13,11 +14,7 @@ static HWND find_window(void) {
 }
 
 static void key(WORD code, int shift) {
-    if (shift) keybd_event(VK_SHIFT, 0, 0, 0);
-    keybd_event(code, 0, 0, 0);
-    keybd_event(code, 0, KEYEVENTF_KEYUP, 0);
-    if (shift) keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
-    Sleep(80);
+    press(code, shift, 80);
 }
 
 static HWND focus(HWND hwnd) {
@@ -45,7 +42,7 @@ static int verify(HWND hw) {
         return 2;
     }
 
-    SetForegroundWindow(hw);
+    bring_to_front(hw);
     SetWindowPos(hw, NULL, 0, 0, 205, 205, SWP_NOMOVE | SWP_NOZORDER);
     for (int i = 0; focus(hw) != edit && i < 8; ++i)
         key(VK_TAB, 0);

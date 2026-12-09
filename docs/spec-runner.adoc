@@ -28,6 +28,22 @@ process can test an ARM64 build with `test --target arm64mingw`. Add
 `--skip-expects` when Roc expects run on another machine. Source checks and
 the Win32 scenarios still run. Hosted Windows ARM64 uses this option.
 
+`test` runs the specs in `tests/specs/`. `test --specs DIR` runs those in
+another folder instead. Keep specs that need a live server, such as
+`(live-effects tcp)` against a loopback test server, in `tests/live/`, so
+`test` and CI run only the ones that need nothing but the app:
+
+[source,sh]
+----
+roc windows.roc -- test --specs tests/live
+----
+
+In an app with build variants, `test`, `record` and `record-fixtures` take
+`--config <name>` as `build` does, and build the spec's app with that
+variant: `release` unless you name one. A spec that needs a grant only a
+dev variant has, such as a loopback test server's, names it:
+`record-fixtures --config dev tests/live/echo.scm`.
+
 Keyboard and mouse actions use the named controls on the scenario's UI
 thread. Scenario windows ignore queued desktop keyboard and mouse messages,
 including while shown for recording. Use a normal app build for manual
@@ -36,8 +52,9 @@ keyboard traversal and physical mouse capture checks.
 Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `text`,
 `file-button`, `folder-button`, `file-drop-target`, `image`, `combo-box`, `list-box`, `radio-group`, `list-view`,
 `date-field`, `time-field`, `data-grid`, `tabs`, `toolbar`, `toolbar-button`,
-`progress-bar`, and `tree-view`.
-Use `(within OUTER INNER)` to narrow a
+`progress-bar`, `progress-ring`, `tree-view`, `slider`, `range-slider`, and `shader-view`.
+`(test-id "chart")` finds the element that the app marks with
+`Engine.test_id("chart")`. Use `(within OUTER INNER)` to narrow a
 selector to a row or container. An action needs a unique match. Use
 `expect-text`, `expect-visible`, `expect-absent`, `expect-disabled` and
 `expect-checked` to inspect the current control state. Keep control
@@ -109,7 +126,9 @@ Custom surfaces accept `pointer-down`, `pointer-move`, `pointer-up` and
 normalized to 0–10000 per axis. Use `outside` for a move or release
 outside the zone. Send several positions in one move step to exercise
 latest-only delivery. A native slider accepts `set-slider`,
-`expect-slider` and navigation via `key-press`.
+`expect-slider` and navigation via `key-press`. A dual-handle range slider
+uses the `(range-slider "Label")` locator with `(set-range LOCATOR LOW HIGH)`
+and `(expect-range LOCATOR LOW HIGH)`:
 
 [source,scheme]
 ----
@@ -118,6 +137,8 @@ latest-only delivery. A native slider accepts `set-slider`,
 (pointer-up (shader-view "Image comparison") outside)
 (expect-slider (slider "Comparison divider") 70)
 (key-press (slider "Comparison divider") "ArrowLeft")
+(set-range (range-slider "Weight band (kg)") 50 250)
+(expect-range (range-slider "Weight band (kg)") 50 250)
 (await-work)
 (expect-shader (shader-view "Image comparison") "rendered")
 ----
@@ -127,9 +148,60 @@ work before checking a frame or capturing it with `screenshot`.
 Use `(expect-shader-pixel LOCATOR X Y "RRGGBB" TOLERANCE)` to check a
 committed frame at an integer pixel coordinate from the upper left.
 
+Primitive scenes, such as a canvas, take wheel, pinch and drag gestures.
+They go through the same normalization as real input, with no OS
+in between. The locator names the primitive, usually with
+`(test-id ...)` matching `Ui.canvas`'s `test_id` or `Engine.test_id`.
+Positions are permille of its box, 0–1000 per axis. Note that this
+differs from the 0–10000 used by the pointer steps above.
+
+* `(wheel LOCATOR X Y DX DY)` scrolls by whole DIPs. Positive values
+scroll right and down, and 48 DIPs is one notch.
+* `(ctrl-wheel LOCATOR X Y NOTCHES)` holds `Ctrl` and turns the wheel.
+Positive notches turn it away from the user, which zooms in.
+* `(pinch LOCATOR X Y SCALE)` places two touch contacts on either side
+of the position, spreads them by `SCALE` in one frame, then lifts them.
+`SCALE` is a decimal from 0.05 through 20. The position must be on an
+interactive canvas.
+* `(drag LOCATOR X0 Y0 X1 Y1 STEPS)` presses the primary button, makes
+`STEPS` equal moves (1–1000) and releases.
+* `(key-press LOCATOR KEY)` focuses the primitive, then presses and
+releases `KEY` through its scene. Focus already inside the primitive
+stays where it is. Otherwise it goes to the node inside that listens
+for keys, or else to the first node inside that Tab would reach. The
+scene's own keys therefore run as they do on the desktop: arrows, `Home`
+and `End` move between a canvas's marks, `Enter` and `Space` click the
+focused mark, button or toggle, and `Escape` leaves the marks. On an
+interactive canvas, `+`, `-` and `0` zoom and reset the view, and
+`Ctrl+` with an arrow pans it. `KEY` is one of `ArrowLeft`, `ArrowRight`,
+`ArrowUp`, `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown`, `Enter`,
+`Space`, `Escape`, `+`, `-` or `0`. It can have `Ctrl+`, `Shift+` and
+`Alt+` prefixes, as in `"Ctrl+ArrowUp"`. Custom surfaces take only the
+navigation keys, without prefixes.
+
+The runner holds the clock still for the whole of each gesture, so the
+results never depend on its speed: a pinch or drag leaves no inertia.
+The app receives what the scene reports, such as `viewport-change`,
+`pointer-*` and `click`, as it would from the desktop.
+`(expect-canvas-pixel LOCATOR X Y "#RRGGBB" TOLERANCE)` checks the
+deterministic offscreen render of the primitive's window. `X` and `Y`
+are device pixels from the upper-left corner of the primitive's box,
+and follow its transforms.
+
+[source,scheme]
+----
+(ctrl-wheel (test-id "chart") 500 500 2)
+(pinch (test-id "chart") 250 500 1.5)
+(drag (test-id "chart") 200 500 800 500 10)
+(wheel (test-id "chart") 500 500 0 48)
+(key-press (test-id "chart") "ArrowRight")
+(key-press (test-id "chart") "Enter")
+(expect-canvas-pixel (test-id "chart") 12 40 "#2266CC" 8)
+----
+
 Use `(expect-progress (progress-bar "Request progress") indeterminate)`
-while a request is held. An assertion can also check `idle` or
-`(determinate COMPLETED TOTAL)`. It reads the native bar's visibility,
+while a request is held. `(progress-ring LABEL)` works the same way. An
+assertion can also check `idle` or `(determinate COMPLETED TOTAL)`. It reads the native bar's visibility,
 mode and determinate position. `(expect-taskbar-progress indeterminate)`
 checks the requested window progress. It works without a Windows
 taskbar button.
@@ -137,6 +209,9 @@ taskbar button.
 Use `(expect-status "2 visible" "1 unread")` to check the native
 status panes in order. Narrow windows may have fewer trailing panes.
 An empty `(expect-status)` asserts that the app has no status bar.
+`(text "...")` also finds an info bar, by its title, its message, or
+both as a screen reader announces them (`Title: message`). `expect-text`
+on an info bar reads that announcement.
 
 To exercise file-drop routing with app fixtures, drop a batch over the
 labeled target and outside every target in the window.
@@ -175,10 +250,34 @@ Omitting the assertion makes an early application exit a failed scenario.
 
 == Simulate and run effects
 
-Tests start with isolated storage and hold HTTP requests, timers and
-intervals by default. An optional `setup` form can seed
-`local-storage` or `session-storage`, set `initial-time` in milliseconds,
-or set a `worker-pool` limit. The HTTP example checks a submitted request
+Tests start with isolated storage, an empty declared environment, and held
+HTTP requests, timers and intervals by default. An optional `setup` form can
+seed `local-storage` or `session-storage`, seed declared environment variables
+with `(env "KEY" "VALUE")`, pin `System.machine_id({})` with
+`(machine-id "VALUE")` (any nonempty string), set `initial-time` in
+milliseconds, or set a `worker-pool` limit.
+
+Because every spec starts with an empty environment completely isolated from
+the developer's shell or CI runner, environment variables set in your
+terminal never leak into tests. `(env "KEY" "VALUE")` matches ASCII
+case-insensitively against the app's declared `ProgramProps.env_vars`
+allowlist and delivers the value under the declared key spelling; undeclared
+keys are ignored and cannot widen the allowlist, and `(env "KEY" "")`
+delivers `Ok("")` as distinct from unset `Err(Missing)`. Duplicate `(env ...)`
+entries for the same variable (case-insensitive) in one `setup` block are
+rejected.
+
+[source,scheme]
+----
+(test "experimental panel appears when declared env flag is enabled"
+  (setup
+    (env "APP_EXPERIMENTAL_FEATURES" "1")
+    (machine-id "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+  (steps
+    (expect-visible (button "Experimental"))))
+----
+
+The HTTP example checks a submitted request
 and answers it explicitly.
 
 [source,scheme]
@@ -227,10 +326,32 @@ first argument:
 ----
 
 Fixture paths are relative to the app.
-`(await-work)` waits for file, Roc worker, image and shader work to settle with a
-real-time bound. Use `(setup (live-effects http))` to exercise the real
-HTTP adapter or `(setup (live-effects time))` for real timers. Use a
-loopback HTTP fixture for an integration test that can run independently.
+`(await-work)` waits for currently queued or running file, Roc worker, image
+and shader work to settle with a real-time bound (returning once every
+remaining job is either finished or parked on virtual time / external input).
+When a single user action triggers a multi-stage chain of effects—for example
+a folder pick whose answer queues file reads, whose answers then dispatch
+worker jobs—`(await-work)` can settle between stages if the event pump drains
+before the follow-up outbox command is queued on a subsequent tick. For demos
+or multi-stage async workflows that need a real-time pause between stages,
+`(wait MS)` pauses the runner for `0` through `30000` milliseconds while
+continuing to pump messages; pair `(wait MS)` with `(await-work)` and keep
+waits short so specs remain fast. Use `(setup (live-effects http))` to
+exercise the real HTTP adapter or `(setup (live-effects time))` for real
+timers. Use a loopback HTTP fixture for an integration test that can run
+independently.
+
+In spec mode, worker scheduling and UI turns stay deterministic:
+
+* Worker memory budgets default to a fixed 4 GiB when `Program.with_worker_budget`
+  is `Auto` (unless overridden by `ROC_HOST_WORKER_BUDGET_MIB`).
+* Asynchronous clock-based preemption is disabled in spec runs; yields and
+  cancellations are honoured at host-call tails instead, so a pure
+  non-allocating worker job in a spec runs to completion without asynchronous
+  interruption.
+* UI turns run synchronously on the inline turn executor rather than on the
+  live `roc-engine` thread, keeping `(expect-work ...)` step attribution and
+  native sync ordering repeatable across runs.
 
 Clipboard requests in a scenario use a private test clipboard.
 `(expect-clipboard N "value")` checks the successful write count and last
@@ -261,6 +382,262 @@ injects a CNG failure. The other failure modes are `unavailable` and
 retired a request. Cancelled requests cannot receive fixture bytes.
 The native caps on timestamps and entropy also apply under simulation.
 
+[#simulate-connections-and-processes]
+== Simulate connections and processes
+
+A spec opens no real socket and starts no real process. A worker job's
+`Tcp` connections and `Cmd` processes are served from fixtures you
+name in `setup`. Unlike HTTP, time and entropy, they stay simulated in
+a `demo` and under a bare `(live-effects)`.
+
+[source,scheme]
+----
+(test "bind and list"
+  (setup
+    (tcp-fixture "ldap.test" 389 "tests/fixtures/bind.tcp")
+    (process-fixture "git" "tests/fixtures/git-status.run")
+    (process-fixture (asset "tool") "tests/fixtures/tool.run")
+    (job-inputs "tests/fixtures/ntlm.inputs"))
+  (steps
+    (click (button "Connect"))
+    (await-work)
+    (expect-visible (text "Bound as admin"))))
+----
+
+`tcp-fixture` serves an endpoint, by the host and port the app connects
+to. The host is compared in the same form as the app's grant: case and a
+trailing dot do not matter, and `[::1]` is `::1`. `process-fixture` serves a program, by the name the app passes to
+`Cmd.new`, or by `(asset "alias")` for `Cmd.asset`. Each target takes one
+fixture, which can serve several connections or runs in order. Fixture
+paths are relative to the app.
+
+The app's grants still apply first. A spec that scripts an endpoint the
+app was not granted still gets `NotPermitted`, because a fixture cannot
+grant anything. A granted endpoint or program with no fixture fails
+with `Unavailable(160)`, and one asked for more connections or runs than
+its fixture holds fails with `Unavailable(161)`. Nothing real is opened.
+
+Use `(live-effects tcp)` or `(live-effects cmd)` to use real sockets or
+processes, for example against a loopback test server. A spec that makes
+an effect live cannot also script a fixture for it.
+
+A simulated connection is a `Connection` like any other. A task can
+return it, the page can keep it in state, and the next task that is sent
+it carries on mid-transcript, as a real one carries on mid-conversation.
+Its reads have the real bounds, `start_tls!` has the real StartTLS guard,
+and `close!`, a stop or the last reference dropped closes it. A read
+that the transcript answers later waits on the spec's virtual time, or
+until the connection's `io_timeout` in virtual time, whichever comes
+first; `await-work` returns once every job left is waiting so. A demo,
+or a spec with `(live-effects time)`, waits in real time instead.
+
+=== Write a connection fixture
+
+A fixture is UTF-8 text, one fact per line. Lines starting with `#` are
+comments. Write bytes as `text "..."` with `\r`, `\n`, `\t`, `\\`, `\"`
+and `\xHH` escapes, or as `hex` digit pairs.
+
+[source,text]
+----
+roc-spec-io 1 tcp
+
+connection
+send text "EHLO app\r\n"
+wait 250
+recv text "250-mail.test\r\n250 STARTTLS\r\n"
+send text "STARTTLS\r\n"
+recv text "220 go ahead\r\n"
+starttls ok
+send hex 0001 0203
+recv hex 0405
+end clean
+
+connection
+connect refused after 30
+----
+
+Each `connection` block serves the next connect, in order. `send` is what
+the client must write next, and `recv` is what the server delivers. The
+transcript is plaintext: on a TLS connection it holds what passed inside
+TLS. The client's bytes are compared as one stream, however the app splits
+its writes. The first byte that differs fails the spec, naming the
+fixture, the connection, the byte offset and the fixture line.
+
+The server delivers each `recv` once the client has written everything
+before it. `wait 250` pauses the server for 250 ms of virtual time,
+counted from the client's request, not from when the app reads. Use
+`advance-time` to move past it. A frame is split only when the app reads
+fewer bytes than it holds.
+
+Optional facts at the start of a connection:
+
+* `connect ok`, `refused`, `unreachable`, `name-not-found`, `timed-out` or
+`unavailable CODE`. Add `after MS` to delay the answer. A `timed-out`
+connect is never answered, so the app's `connect_timeout` decides.
+* `tls OUTCOME` for a connection opened with `connect_tls!`. The outcome
+is `ok`, `unknown-issuer`, `expired`, `name-mismatch` or
+`handshake-failed STATUS`. A connection fixture opened the other way fails
+the spec.
+
+`starttls OUTCOME` marks where the app calls `start_tls!`. The client may
+not write past it before upgrading. The StartTLS guard applies as for a
+real connection: unread plaintext refuses the upgrade. `end clean`,
+`end reset` or, for TLS, `end truncated` closes the server's side. A
+truncated end is one without `close_notify`, and reads report `Truncated`.
+
+=== Write a process fixture
+
+[source,text]
+----
+roc-spec-io 1 process
+
+process
+arg text "status"
+arg text "--short"
+stdout text " M src/main.roc\n"
+wait 100
+stderr text "warning: slow disk\n"
+exit 0
+
+process
+start not-found
+----
+
+Each `process` block serves the next launch, in order. With `arg` lines
+the app must pass exactly those arguments. `no-args` requires none, and
+with neither, any arguments are accepted. `arg text "..."` is an argument
+from `args`. `arg asset "alias"` is an `arg_asset`, by its catalog alias,
+and `arg file "name"` is an `arg_file`, by the file's name. The real paths
+differ from machine to machine, so a fixture names them this way. `start` may be `not-found`,
+`too-many` or `unavailable CODE`.
+
+`stdout` and `stderr` write output, and `wait` pauses the child in
+virtual time. `stdin` is input the child reads, compared byte for byte
+with what the app writes, and `stdin-closed` waits for `close_input!`. A
+run that lists neither discards any input. `exit` ends the run. Without
+it, the child runs until it is killed.
+
+Output goes through the same bounded buffers and `stderr` setting as a
+real child. A child that writes more error output than the buffer holds
+to an app reading only stdout stalls in the spec as it would for real.
+
+A simulated program is checked as a real launch is, in the same order:
+the caller must be a worker task, the app must register
+`Win.Features.cmd`, and the shell's own refusals still apply (a batch
+file, a NUL in an argument, a slice of a file passed to `arg_file`, a
+packaged file the catalog does not declare). Only then is the fixture
+asked. Its process is a `Process` like any other: it moves when a task
+sends it, and a stop, `kill!` or the last reference dropped ends it with
+exit code 1.
+
+A `wait` pauses the child on the spec's virtual time, which only
+`advance-time` moves. `await-work` returns once every job still running
+is waiting on that time, or on something only a stop ends, such as a
+child that waits for input. The next step can then advance the clock.
+A `demo`, or a spec with `(live-effects time)`, runs the `wait` in real
+time instead.
+
+[source,scheme]
+----
+(click (button "Follow"))
+(await-work)
+(expect-visible (text "one"))
+(advance-time 100)
+(await-work)
+(expect-visible (text "two"))
+----
+
+=== Pin a job's random bytes and clock
+
+A worker job's `System.random_bytes!`, `System.now_ms!` and
+`System.monotonic_ms!` are deterministic in a spec. Random bytes come
+from a fixed generator, separate for each job. The first worker job the
+spec starts is job 1, in the order the page issued its requests, and a
+job the host runs again draws the same values. The clocks read the
+spec's virtual time: `initial-time`, `set-wall-time` and `advance-time`.
+`(live-effects time)` and `(live-effects entropy)` make them read
+Windows, as they do for the page. To replay a recorded exchange that
+depends on them, such as an NTLM authenticate message, pin them with a
+`job-inputs` fixture:
+
+[source,text]
+----
+roc-spec-io 1 job-inputs
+
+job 1
+random hex 8f2a11d04c3be790
+now 1733650000000
+----
+
+A listed job draws exactly these bytes. Drawing more answers the job
+`Unavailable` and fails the spec at the end of the current step, naming
+the job. Its clock readings take the `now` and `monotonic` lines in
+order, then virtual time.
+
+=== Record a fixture
+
+`record-fixtures` runs a test or demo spec on Windows with the programs
+its `process-fixture` forms name started for real, and the endpoints its
+`tcp-fixture` forms name connected to for real, and writes what each did
+to that form's fixture path. A `job-inputs` form names where the jobs'
+random bytes and clock readings are written:
+
+[source,powershell]
+----
+roc windows.roc -- record-fixtures tests/specs/cmd-tool.scm
+roc windows.roc -- record-fixtures --target arm64mingw tests/specs/cmd-tool.scm
+roc windows.roc -- record-fixtures tests/live/bind.scm
+----
+
+Only the named programs run and only the named endpoints are reached. Any
+other program or endpoint stays simulated and, with no fixture, answers
+`Unavailable(160)`. The spec's steps and assertions run as in `test`,
+against the real output, and the fixtures are written only if the whole
+spec passes. A named program or endpoint the run never used keeps its
+fixture, and the command says so.
+
+A recorded fixture has one `process` block for each time the program
+started, in order: its arguments (`arg asset` and `arg file` for packaged
+and picked files), the input the job wrote, each stream's output as it
+was read, and its exit code. A program that failed to start records
+`start not-found` or `start unavailable CODE`. A program the app killed,
+or that was still running at the end, records no `exit`, so a replay
+runs until it is killed. The time between output is not recorded: add
+`wait` lines by hand to pace a replay. Comments are not kept, so add
+them again after recording over a commented fixture.
+
+A recorded connection fixture has one `connection` block for each
+connect to the endpoint, in order. It is written above TLS: the plaintext
+the job wrote, merged into one `send` until the server spoke, and each
+read's plaintext as a `recv`, so a replay needs no keys. `connect_tls!`
+records `tls ok`, or the handshake's failure; `start_tls!` records a
+`starttls` line where the job upgraded; and the server's end records
+`end clean`, `end truncated` (TLS with no `close_notify`) or `end reset`.
+A connect that failed records `connect refused` and the like. No `wait`
+is written: add one by hand where a replay should pause.
+
+A recording holds everything that crossed the wire, passwords included.
+So the recorder connects only to loopback endpoints (`localhost`,
+`127.0.0.0/8` and `::1`), and refuses at setup a `tcp-fixture` for any
+other host unless you name it with `--allow-host`:
+
+[source,powershell]
+----
+roc windows.roc -- record-fixtures --allow-host dc.test.example tests/live/bind.scm
+----
+
+The TCP example's `tests/dev/` specs were recorded this way, against its
+loopback test server. Record against the test containers, and keep only
+their seeded test accounts in a fixture. The recorder cannot tell a seeded password from a
+real one: that part is yours.
+
+A `job-inputs` form in a recorded spec is written, not read: every random
+byte and clock reading each job took, live or simulated, under its job
+number. Replayed, the jobs draw exactly those values, so an exchange
+built from them, such as an NTLM authenticate message with its client
+challenge and timestamp, replays byte for byte against its connection
+fixture.
+
 [#expect-work]
 == Assert native work
 
@@ -281,7 +658,8 @@ input and all the work it started. `BOUND` is
 
 The host names the counters. Use `set-window-pos`, `frame-changed`,
 `invalidate`, `invalidate-erase`, `redraw`, `redraw-erase`,
-`redraw-frame`, `redraw-all`, `set-text`, `repaint-message`, `set-font`,
+`redraw-frame`, `redraw-all`, `redraw-bulk`, `set-redraw`, `set-text`,
+`repaint-message`, `set-font`,
 `create-brush`, `create-font`, `delete-object`, `dwm-set`, `set-theme`,
 `set-prop`, `set-scroll-info`, `scroll-window` and `measure-text` for
 native calls. Use
@@ -289,10 +667,15 @@ native calls. Use
 `sync-visit`, `style-visit`, `layout-visit` and `arrange` for the host's
 tree walks. Use `tree-scan` and `tree-shift` for the wire tree's own
 child-list searches and moves, `plan-visit` for window plan rebuilds and
-`bridge-visit` for the nodes the raster bridge checks. Use `roc-turn` for
-Roc turns, `command-bytes` for the view command bytes they returned, and
-`raster-queued`, `raster-dropped` and `raster-backlog` for image jobs and
-queue pressure. Use
+`bridge-visit` for the nodes the raster and buffer bridges check. Use
+`roc-turn` for Roc turns, `command-bytes` for the view command bytes
+they returned, and `raster-queued`, `raster-dropped` and
+`raster-backlog` for image jobs and queue pressure, and `scene-raster`
+and `scene-upload` for the pixels the primitive scene rasterized and the
+bytes it uploaded. Use `buffer-prepare` and `geometry-prepare` for the
+`prim-layer` buffers and the geometry the buffer worker decoded, and
+`layer-cache-hit` and `layer-cache-miss` for canvas frames that reused
+or redrew their cached world layers. Use
 `invalidate-rect` for partial invalidations, and the `list-*`,
 `choice-*`, `tree-*`, `uia-*` and `collection-scan` counters for list
 views, data grids, option lists, tab strips and tree views. The
@@ -310,32 +693,38 @@ large the window grows.
 [#work-report]
 === Read the work report
 
-Set `ROC_HOST_WORK_REPORT=1` and each `expect-work` step appends one JSON
-object, on one line, to `work.txt` in the spec's artifacts directory. The
-line describes the step the `expect-work` checks:
+Run `roc windows.roc -- test --observe` and each spec run records to
+`observatory.db` in its artifacts directory under `build/specs/`. A
+scenario run records whenever `ROC_HOST_OBSERVE` is set. Each
+`expect-work` step, and the mount, adds one row to the capture's
+`spec_steps` table for the step the `expect-work` checks. See
+xref:observatory.adoc#observatory[Record and read performance] for the
+rest of the capture. From the repository root, list an example's steps
+with the query pack:
 
-[source,json]
+[source,powershell]
 ----
-{"v": 1, "work": {"set-window-pos": 0, "set-text": 6, ...}, "spans_us": {"turn": 234, "apply": 3, "sync": 181, "layout": 0, "arrange": 0, "paint": 0, "pump": 421}, "span_calls": {"turn": 6, ...}, "gdi_before": 10, "gdi_after": 10, "user_before": 21, "user_after": 21, "peak_working_set": 17211392, "roc_turns": 6, "command_bytes": 120, "raster_queued": 0, "raster_dropped": 0, "line": 11, "column": 5, "spec": "tests/specs/effects.scm", "test": "effects", "step": "tick-interval", "args": ["1000", "coalesced"]}
+sqlite3 -readonly -header -column examples/workers/build/specs/effects-1a2b/observatory.db ".read observatory/queries/spec_steps.sql"
 ----
 
 [cols="1,3",options="header"]
 |===
-|Field |Holds
+|Column |Holds
 
-|`v` |The format version, 1. A new field keeps the version; a changed one bumps it.
-|`work` |Every counter, including those at zero, by its `expect-work` name.
-|`spans_us`, `span_calls` |Microseconds in, and entries into, each timed span. See xref:contributing.adoc#time-the-host[Time the host's phases].
+|`spec`, `test` |The spec file (`ROC_WINDOWS_SPEC_FILE`, which `windows.roc test` sets) and the test's name.
+|`step`, `args`, `line`, `column` |The measured step's command, its plan arguments as a JSON array of strings, and its source position. The mount, before the first step, is step `mount` at line 0.
+|`start_ns`, `end_ns` |When the step began and when the `expect-work` checked it.
 |`gdi_before`, `gdi_after`, `user_before`, `user_after` |The process's GDI and USER handle counts from `GetGuiResources` as the step began and at the `expect-work`.
 |`peak_working_set` |The process's peak working set in bytes so far.
-|`roc_turns`, `command_bytes`, `raster_queued`, `raster_dropped` |Copies of the `roc-turn`, `command-bytes`, `raster-queued` and `raster-dropped` counters.
-|`line`, `column`, `step`, `args` |The measured step's source position, command and plan arguments. The mount, before the first step, is `"step": "mount"` at line 0.
-|`spec`, `test` |The spec file (`ROC_WINDOWS_SPEC_FILE`, which `windows.roc test` sets) and the test's name.
+|`expectation`, `passed` |The `expect-work` bounds and whether they held.
 |===
 
-Identity fields come last, so a reader can take the numbers without a
-JSON parser. The verify mode's work and time are left out, as they are
-from `expect-work`.
+`spec_step_work` holds the step's non-zero counters, one row per
+`(step_id, op)` with the `expect-work` name and count, including
+`roc-turn`, `command-bytes`, `raster-queued` and `raster-dropped`.
+`spec_step_spans` holds each timed span's `total_ns` and `calls`. See
+xref:contributing.adoc#time-the-host[Time the host's phases]. The verify
+mode's work and time are left out, as they are from `expect-work`.
 
 Set `ROC_WINDOWS_SPEC_VERIFY=fresh` to compare every step's windows with a
 fresh mount of the same tree. See

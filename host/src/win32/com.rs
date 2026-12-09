@@ -1,17 +1,11 @@
-//! Shared COM/WinRT apartment guards and SAFEARRAY helpers.
+//! Shared COM/WinRT apartment guards.
 
-use std::ffi::c_void;
-use std::ptr::null_mut;
-use windows::Win32::Foundation::E_OUTOFMEMORY;
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, SAFEARRAY,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::System::Ole::{
-    OleInitialize, OleUninitialize, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement,
-};
-use windows::Win32::System::Variant::{VARENUM, VT_UNKNOWN};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize};
-use windows::core::{Error, IUnknown, Interface};
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -42,6 +36,22 @@ impl Apartment {
         Ok(Self(Mode::Com))
     }
 
+    /// Ensure COM is initialized on this thread in *some* apartment (MTA if
+    /// uninitialized, or reusing an already-initialized STA/OLE apartment on
+    /// the UI thread without failing with `RPC_E_CHANGED_MODE`).
+    pub(crate) fn ensure_any() -> windows::core::Result<Option<Self>> {
+        // SAFETY: Balanced by `CoUninitialize` in `Drop` only when `CoInitializeEx`
+        // succeeded (`S_OK` / `S_FALSE`). On `RPC_E_CHANGED_MODE`, an apartment is
+        // already active on this thread and must NOT be uninitialized by us.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == RPC_E_CHANGED_MODE {
+            Ok(None)
+        } else {
+            hr.ok()?;
+            Ok(Some(Self(Mode::Com)))
+        }
+    }
+
     pub(crate) fn winrt_sta() -> Option<Self> {
         // SAFETY: Balanced by `RoUninitialize` in `Drop` on the same thread.
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }
@@ -60,40 +70,5 @@ impl Drop for Apartment {
                 Mode::WinRt => RoUninitialize(),
             }
         }
-    }
-}
-
-/// Build a 1D `SAFEARRAY` of `VT_UNKNOWN` interfaces, or null when empty.
-pub(crate) fn safe_array_unknown(
-    values: impl IntoIterator<Item = IUnknown>,
-) -> windows::core::Result<*mut SAFEARRAY> {
-    let values = values.into_iter().collect::<Vec<_>>();
-    safe_array(VT_UNKNOWN, values.len(), |at| {
-        values[at].as_raw().cast_const()
-    })
-}
-
-/// Build a 1D `SAFEARRAY` of `ty`, or null when `len == 0`.
-pub(crate) fn safe_array(
-    ty: VARENUM,
-    len: usize,
-    value: impl Fn(usize) -> *const c_void,
-) -> windows::core::Result<*mut SAFEARRAY> {
-    if len == 0 {
-        return Ok(null_mut());
-    }
-    // SAFETY: Each element pointer matches the SAFEARRAY's type for the synchronous call.
-    unsafe {
-        let array = SafeArrayCreateVector(ty, 0, len as u32);
-        if array.is_null() {
-            return Err(Error::from_hresult(E_OUTOFMEMORY));
-        }
-        for index in 0..len {
-            if let Err(error) = SafeArrayPutElement(array, &(index as i32), value(index)) {
-                let _ = SafeArrayDestroy(array);
-                return Err(error);
-            }
-        }
-        Ok(array)
     }
 }

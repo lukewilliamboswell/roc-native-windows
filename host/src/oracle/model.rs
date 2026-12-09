@@ -600,7 +600,11 @@ fn tree_changes(tree: &Tree) -> (BTreeSet<Vec<usize>>, BTreeSet<Vec<usize>>) {
 /// compared from here on.
 /// `Ok(None)` when the model cannot predict the edit, else whether the
 /// edit applied.
-fn check_step(tree: &mut Tree, model: &mut ModelTree, edit: &Edit) -> Result<Option<bool>, String> {
+pub(super) fn check_step(
+    tree: &mut Tree,
+    model: &mut ModelTree,
+    edit: &Edit,
+) -> Result<Option<bool>, String> {
     let expected = model.apply(edit);
     if expected == Err(Outcome::Unmodelled) {
         return Ok(None);
@@ -984,7 +988,7 @@ fn tree_matches_the_reference_model() {
             }
         }
     }
-    if std::env::var_os("ROC_HOST_WORK_REPORT").is_some() {
+    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
         eprintln!(
             "model: {cases} cases, {} edits: {applied} applied, {rejected} rejected; largest tree {largest} nodes",
             applied + rejected
@@ -1044,7 +1048,7 @@ fn subtree_revisions_follow_changes_below_a_node() {
     let mut build = Commands::new();
     build
         .element(1, 0, 0, "ui-list-view")
-        .element(2, 0, 0, "ui-slider");
+        .element(2, 0, 0, "ui-text-field");
     for row in 0..10 {
         build
             .element(10 + row, 1, 0, "ui-list-row")

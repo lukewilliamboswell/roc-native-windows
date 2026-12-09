@@ -102,6 +102,7 @@ impl Queue {
 
 /// Normalize against the live client pixels. The last drawable pixel reaches
 /// the endpoint while the first pixel beyond the client remains outside.
+#[cfg(test)]
 pub(crate) fn normalized(x: i32, y: i32, width: i32, height: i32) -> Option<(u16, u16)> {
     if x < 0 || y < 0 || x >= width || y >= height {
         return None;
@@ -162,23 +163,33 @@ pub(crate) fn key_payload(
     }
     while !map.is_empty() {
         if matches!(map, "a*" | "o*") {
-            return Some((false, encode_key(key, key, modifiers, repeat)));
+            return Some((false, encode_key(key, key, modifiers, modifiers, repeat)));
         }
-        let (header, rest) = map.split_at_checked(6)?;
-        let [prevent, site, ctrl, alt, shift, meta] = *header.as_bytes() else {
+        let (header, rest) = map.split_at_checked(7)?;
+        let [prevent, site, ctrl, alt, shift, meta, primary] = *header.as_bytes() else {
             return None;
         };
         if !matches!(prevent, b'p' | b'k') || !matches!(site, b'a' | b'o') {
             return None;
         }
-        let mask = [(ctrl, b'C'), (alt, b'A'), (shift, b'S'), (meta, b'M')]
-            .into_iter()
-            .enumerate()
-            .try_fold(0, |bits, (bit, (mark, expected))| match mark {
-                b'-' => Some(bits),
-                actual if actual == expected => Some(bits | 1 << bit),
-                _ => None,
-            })?;
+        // The declared chord: Ctrl, Alt, Shift, Meta, then primary (16), as
+        // the key payload's `heard` byte carries it.
+        let declared = [
+            (ctrl, b'C'),
+            (alt, b'A'),
+            (shift, b'S'),
+            (meta, b'M'),
+            (primary, b'P'),
+        ]
+        .into_iter()
+        .enumerate()
+        .try_fold(0u8, |bits, (bit, (mark, expected))| match mark {
+            b'-' => Some(bits),
+            actual if actual == expected => Some(bits | 1 << bit),
+            _ => None,
+        })?;
+        // Windows' shortcut modifier is Ctrl, so primary requires Ctrl.
+        let mask = (declared & 15) | (declared & 16) >> 4;
         let colon = rest.find(':')?;
         let length = rest[..colon]
             .parse::<usize>()
@@ -186,94 +197,30 @@ pub(crate) fn key_payload(
             .filter(|&len| len != 0)?;
         let (chord, following) = rest[colon + 1..].split_at_checked(length)?;
         if (chord == key || chord.strip_prefix("code:") == Some(key)) && mask == modifiers {
-            return Some((prevent == b'p', encode_key(key, chord, modifiers, repeat)));
+            return Some((
+                prevent == b'p',
+                encode_key(key, chord, modifiers, declared, repeat),
+            ));
         }
         map = following;
     }
     None
 }
 
-fn encode_key(key: &str, chord: &str, modifiers: u8, repeat: bool) -> Vec<u8> {
+fn encode_key(key: &str, chord: &str, modifiers: u8, heard: u8, repeat: bool) -> Vec<u8> {
     let mut payload = vec![modifiers | u8::from(repeat) << 4];
     put_str(&mut payload, key);
     put_str(&mut payload, key); // Navigation key code and key have the same name.
-    payload.push(modifiers);
+    payload.push(heard);
     put_str(&mut payload, chord);
     payload
 }
 
 #[cfg(windows)]
 pub(crate) mod native {
-    use super::Phase;
-    use crate::Result;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::{
-        ClientToScreen, DrawFocusRect, GetDC, ReleaseDC, ScreenToClient,
-    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetFocus, GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-    const SUBCLASS: usize = 0x5243_494e;
-
-    pub(crate) fn attach(hwnd: HWND, keys: bool) -> Result<()> {
-        // SAFETY: The custom surface HWND and subclass live on the app UI thread.
-        unsafe {
-            if SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, usize::from(keys)) == 0 {
-                return Err("could not attach native surface input".into());
-            }
-            if keys {
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_TABSTOP as isize);
-            }
-        }
-        Ok(())
-    }
-
-    unsafe extern "system" fn subclass(
-        hwnd: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-        id: usize,
-        keys: usize,
-    ) -> LRESULT {
-        // SAFETY: The window and all messages refer to this UI thread's subclass.
-        unsafe {
-            match message {
-                WM_NCHITTEST => return HTCLIENT as isize,
-                WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CAPTURECHANGED
-                | WM_CANCELMODE => {
-                    crate::window::queue_surface_mouse(hwnd, message, wparam, lparam);
-                }
-                WM_SETFOCUS | WM_KILLFOCUS if keys != 0 => {
-                    crate::native::invalidate(hwnd, false);
-                }
-                WM_NCDESTROY => {
-                    RemoveWindowSubclass(hwnd, Some(subclass), id);
-                }
-                _ => {}
-            }
-            let result = DefSubclassProc(hwnd, message, wparam, lparam);
-            if message == WM_PAINT && keys != 0 && GetFocus() == hwnd {
-                let dc = GetDC(hwnd);
-                if !dc.is_null() {
-                    let mut rect = RECT::default();
-                    if GetClientRect(hwnd, &mut rect) != 0 && rect.right > 4 && rect.bottom > 4 {
-                        rect.left += 2;
-                        rect.top += 2;
-                        rect.right -= 2;
-                        rect.bottom -= 2;
-                        DrawFocusRect(dc, &rect);
-                    }
-                    ReleaseDC(hwnd, dc);
-                }
-            }
-            result
-        }
-    }
 
     pub(crate) fn modifiers() -> u8 {
         // SAFETY: Read thread-message modifier state using documented key codes.
@@ -286,59 +233,23 @@ pub(crate) mod native {
         }
     }
 
-    pub(crate) fn phase(message: u32) -> Phase {
+    #[cfg(test)]
+    pub(crate) fn phase(message: u32) -> super::Phase {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        };
         match message {
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => Phase::Down,
-            WM_LBUTTONUP => Phase::Up,
-            WM_MOUSEMOVE => Phase::Move,
-            _ => Phase::Cancel,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => super::Phase::Down,
+            WM_LBUTTONUP => super::Phase::Up,
+            WM_MOUSEMOVE => super::Phase::Move,
+            _ => super::Phase::Cancel,
         }
     }
 
-    pub(crate) fn mouse_buttons(wparam: WPARAM) -> u16 {
+    #[cfg(test)]
+    pub(crate) fn mouse_buttons(wparam: windows_sys::Win32::Foundation::WPARAM) -> u16 {
         let state = wparam as u16;
         (state & 3) | (state & 0x70) >> 2
-    }
-
-    pub(crate) fn hit(hwnd: HWND, lparam: LPARAM) -> Option<(HWND, u16, u16)> {
-        let mut point = POINT {
-            x: i32::from(lparam as i16),
-            y: i32::from((lparam >> 16) as i16),
-        };
-        // SAFETY: The source HWND is live; points and rectangle are writable.
-        unsafe {
-            if ClientToScreen(hwnd, &mut point) == 0 {
-                return None;
-            }
-            let mut target = WindowFromPoint(point);
-            if target.is_null() {
-                return None;
-            }
-            // A static child can be skipped by WindowFromPoint. Use its
-            // top-level window to find the deepest visible client child.
-            target = GetAncestor(target, GA_ROOT);
-            for _ in 0..32 {
-                let mut client = point;
-                if ScreenToClient(target, &mut client) == 0 {
-                    return None;
-                }
-                let child = ChildWindowFromPointEx(
-                    target,
-                    client,
-                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
-                );
-                if child == target || child.is_null() {
-                    let mut rect = RECT::default();
-                    if GetClientRect(target, &mut rect) == 0 {
-                        return None;
-                    }
-                    let (x, y) = super::normalized(client.x, client.y, rect.right, rect.bottom)?;
-                    return Some((target, x, y));
-                }
-                target = child;
-            }
-            None
-        }
     }
 }
 
@@ -394,7 +305,7 @@ mod tests {
 
     #[test]
     fn matches_exact_navigation_chords_and_respects_keep() {
-        let map = "paC---9:ArrowLeftka--S-4:Homea*";
+        let map = "paC----9:ArrowLeftka--S--4:Homea*";
         let (prevent, payload) = key_payload(map, "ArrowLeft", 1, true).unwrap();
         assert!(prevent);
         assert_eq!(payload[0], 17);
@@ -407,7 +318,26 @@ mod tests {
             Some(false)
         );
         assert!(key_payload(map, "Tab", 0, false).is_none());
+        assert!(key_payload("ka---M-4:Home", "Home", 1, false).is_none());
         assert_eq!(Phase::KeyDown.event(), "keydown");
         assert_eq!(Phase::KeyUp.event(), "keyup");
+    }
+
+    #[test]
+    fn primary_chords_hear_ctrl_and_report_the_declared_chord() {
+        let map = "pa----P4:Home";
+        assert!(key_payload(map, "Home", 0, false).is_none());
+        assert!(key_payload(map, "Home", 8, false).is_none()); // Windows key is not primary.
+        let (prevent, payload) = key_payload(map, "Home", 1, false).unwrap();
+        assert!(prevent);
+        // flags, key, code, heard, heard_key: heard is primary alone, not Ctrl.
+        let heard = payload[1 + 8 + 8];
+        assert_eq!((payload[0], heard), (1, 16));
+        // Primary with explicit Ctrl is still Ctrl on Windows and heard as both.
+        let (_, payload) = key_payload("kaC---P4:Home", "Home", 1, false).unwrap();
+        assert_eq!(payload[1 + 8 + 8], 17);
+        // `every` reports the event's chord, never primary.
+        let (_, payload) = key_payload("a*", "Home", 1, false).unwrap();
+        assert_eq!(payload[1 + 8 + 8], 1);
     }
 }

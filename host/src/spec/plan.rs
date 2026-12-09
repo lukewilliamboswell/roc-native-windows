@@ -237,6 +237,21 @@ mod tests {
     }
 
     #[test]
+    fn canvas_gestures_carry_a_locator_then_positions() {
+        let source = plan(&[
+            PROTOCOL, "test", "chart", "1", "2", "7", "pinch", "1", "test-id", "chart", "500",
+            "250", "1.5", "2", "2", "9", "drag", "1", "test-id", "chart", "100", "500", "900",
+            "500", "10",
+        ]);
+        let parsed = Plan::read(&source).unwrap();
+        let (locator, args) = Locator::read(&parsed.steps[0].args).unwrap();
+        assert_eq!(locator.controls, [("test-id", "chart")]);
+        assert_eq!(args, ["500", "250", "1.5"]);
+        let (_, args) = Locator::read(&parsed.steps[1].args).unwrap();
+        assert_eq!(args, ["100", "500", "900", "500", "10"]);
+    }
+
+    #[test]
     fn accepts_exit_only_as_a_final_argument_free_step() {
         let terminal = plan(&[PROTOCOL, "test", "close", "1", "2", "1", "expect-exit"]);
         assert!(Plan::read(&terminal).is_ok());
