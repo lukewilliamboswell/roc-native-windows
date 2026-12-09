@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use host_scene::{
-    Key as SceneKey, Modifiers, NodeId, NodeKind, PickMode, Scene, SceneEvent, TextAlign, TextWrap,
-    parse_color,
+    A11yRole, Key as SceneKey, Modifiers, NodeId, NodeKind, PickMode, Scene, SceneEvent, TextAlign,
+    TextWrap, parse_color,
 };
 use windows::Win32::Foundation::HWND as WinRsHwnd;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -28,9 +28,9 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationGridPattern,
     IUIAutomationSelectionItemPattern, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_ControlTypePropertyId, UIA_DataGridControlTypeId, UIA_ExpandCollapsePatternId,
-    UIA_GridPatternId, UIA_NamePropertyId, UIA_SelectionItemPatternId, UIA_TreeControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIA_ControlTypePropertyId, UIA_DataGridControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapsePatternId, UIA_GridPatternId, UIA_NamePropertyId, UIA_SelectionItemPatternId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -50,13 +50,14 @@ use crate::wire::Tree as WireTree;
 use crate::wire_builder::Commands;
 
 use super::collections::{
-    COLLECTION_ROW_HEIGHT_DIP, CollectionHeightMode, CollectionKind, ColumnAlign, ColumnSort,
-    ColumnWidth, DEFAULT_OVERSCAN_ROWS, DataGridPalette, DataGridWidget, GRID_HEADER_HEIGHT_DIP,
-    GridCommitError, GridCoord, GridEditError, GridEditorState, GridPasteError, GridSelection,
-    LIST_HEADER_HEIGHT_DIP, ListItem, ListViewPalette, ListViewWidget, RowDensity,
-    TREE_CHEVRON_SIZE_DIP, TREE_INDENT_DIP, TreeNodeEntry, TreeViewPalette, TreeViewWidget,
-    ViewportWindow, collection_synth_id, flatten_visible_tree, is_synth_collection_node,
-    parse_dg_columns, parse_lv_columns, parse_tsv_matrix,
+    COLLECTION_ROW_HEIGHT_DIP, CollectionHeightMode, CollectionKind, CollectionTarget, ColumnAlign,
+    ColumnSort, ColumnWidth, DEFAULT_OVERSCAN_ROWS, DataGridPalette, DataGridWidget,
+    GRID_HEADER_HEIGHT_DIP, GridCommitError, GridCoord, GridEditError, GridEditorState,
+    GridPasteError, GridSelectMode, GridSelection, LIST_HEADER_HEIGHT_DIP, ListItem,
+    ListViewPalette, ListViewWidget, RowDensity, TREE_CHEVRON_SIZE_DIP, TREE_INDENT_DIP,
+    TreeNodeEntry, TreeViewPalette, TreeViewWidget, ViewportWindow, collection_synth_id,
+    flatten_visible_tree, is_synth_collection_node, parse_dg_columns, parse_lv_columns,
+    parse_tsv_matrix,
 };
 use super::{SceneHandle, SceneHost, SceneWireEvent, handle_wm_getobject, lookup_host};
 
@@ -1507,7 +1508,22 @@ fn live_uia_tree_expand_collapse_selection_and_grid_value_patterns() {
                 .expect("editable grid cell must expose ValuePattern");
             assert_eq!(ed_val.CurrentValue().expect("ed value").to_string(), "60");
 
-            let inline_ed = find_uia_by_name(&uia, &root, "Edit Value, Row 2");
+            let inline_ed = {
+                let name_cond = uia
+                    .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("Value"))
+                    .expect("CreatePropertyCondition(Name)");
+                let type_cond = uia
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_EditControlTypeId.0),
+                    )
+                    .expect("CreatePropertyCondition(Edit)");
+                let both = uia
+                    .CreateAndCondition(&name_cond, &type_cond)
+                    .expect("CreateAndCondition");
+                root.FindFirst(TreeScope_Descendants, &both)
+                    .expect("FindFirst(Value Edit)")
+            };
             let inline_val: IUIAutomationValuePattern = inline_ed
                 .GetCurrentPatternAs(UIA_ValuePatternId)
                 .expect("inline grid cell editor must expose ValuePattern");
@@ -2955,4 +2971,799 @@ fn datagrid_horizontal_scrollbar_reserves_track_below_rows_on_compact_viewport()
         vthumb_node.abs_rect.y1,
         htrack_node.abs_rect.y0
     );
+}
+
+// =============================================================================
+// 8. Phase 4a: Stable RuntimeIds, Header/Cell/Editor UIA, Multi-Cell Select,
+//    TreeGrid, RealizeRow, and Lock-Free VirtualCollectionSnapshot
+// =============================================================================
+
+#[test]
+fn data_grid_and_list_view_preserve_stable_node_ids_and_keys_across_sort_and_retire_without_reuse()
+{
+    // --- DataGrid ---
+    let initial_rows = [
+        GridRowSpec {
+            key: "paper",
+            cells: [("Paper", false, ""), ("5", false, ""), ("4", true, "")],
+        },
+        GridRowSpec {
+            key: "labels",
+            cells: [("Labels", false, ""), ("3", false, ""), ("2", true, "")],
+        },
+        GridRowSpec {
+            key: "tape",
+            cells: [("Tape", false, ""), ("8", false, ""), ("8", true, "")],
+        },
+    ];
+    let (tree0, owner) = build_grid_wire(true, &initial_rows);
+    let mut scene = make_scene_with_owner(owner);
+    let mut targets = HashMap::new();
+    let mut grid = DataGridWidget::new(owner, DataGridPalette::from_wire(tree0.node(owner), None));
+    grid.sync_from_wire(&tree0, &mut scene, &mut targets)
+        .expect("initial grid sync");
+
+    let paper_slot = grid.row_slot("paper").expect("paper slot");
+    let labels_slot = grid.row_slot("labels").expect("labels slot");
+    let tape_slot = grid.row_slot("tape").expect("tape slot");
+    assert_eq!((paper_slot, labels_slot, tape_slot), (0, 1, 2));
+
+    let labels_row_id = grid.row_node_id("labels").unwrap();
+    let labels_cell_id = grid.cell_node_id("labels", 2).unwrap();
+    let paper_row_id = grid.row_node_id("paper").unwrap();
+    let paper_cell_id = grid.cell_node_id("paper", 2).unwrap();
+    assert_eq!(
+        scene
+            .node(labels_row_id)
+            .unwrap()
+            .a11y
+            .stable_key
+            .as_deref(),
+        Some("r:1")
+    );
+    assert_eq!(
+        scene
+            .node(labels_cell_id)
+            .unwrap()
+            .a11y
+            .stable_key
+            .as_deref(),
+        Some("c:1:2")
+    );
+    assert_eq!(scene.node(labels_row_id).unwrap().a11y.row_index, Some(1));
+
+    // Reorder / reverse rows -> surviving rows keep exact NodeId & a11y-stable-key while row_index updates!
+    let reversed = [
+        initial_rows[2].clone_spec(),
+        initial_rows[0].clone_spec(),
+        initial_rows[1].clone_spec(),
+    ];
+    let (tree_rev, _) = build_grid_wire(true, &reversed);
+    grid.sync_from_wire(&tree_rev, &mut scene, &mut targets)
+        .expect("reversed grid sync");
+    assert_eq!(grid.row_slot("labels"), Some(labels_slot));
+    assert_eq!(grid.row_node_id("labels"), Some(labels_row_id));
+    assert_eq!(grid.cell_node_id("labels", 2), Some(labels_cell_id));
+    assert_eq!(
+        scene
+            .node(labels_row_id)
+            .unwrap()
+            .a11y
+            .stable_key
+            .as_deref(),
+        Some("r:1")
+    );
+    assert_eq!(scene.node(labels_row_id).unwrap().a11y.row_index, Some(2));
+    assert_eq!(scene.node(labels_cell_id).unwrap().a11y.row_index, Some(2));
+
+    // Retire `"paper"` -> its old NodeIds are removed from Scene, and re-adding or adding a new row
+    // NEVER reuses slot 0!
+    let without_paper = [initial_rows[2].clone_spec(), initial_rows[1].clone_spec()];
+    let (tree_no_paper, _) = build_grid_wire(true, &without_paper);
+    grid.sync_from_wire(&tree_no_paper, &mut scene, &mut targets)
+        .expect("retired paper sync");
+    assert_eq!(grid.row_slot("paper"), None);
+    assert!(scene.node(paper_row_id).is_none());
+    assert!(scene.node(paper_cell_id).is_none());
+
+    let readded_paper = [
+        initial_rows[2].clone_spec(),
+        initial_rows[1].clone_spec(),
+        initial_rows[0].clone_spec(),
+    ];
+    let (tree_readded, _) = build_grid_wire(true, &readded_paper);
+    grid.sync_from_wire(&tree_readded, &mut scene, &mut targets)
+        .expect("readded paper sync");
+    let new_paper_slot = grid.row_slot("paper").expect("new paper slot");
+    assert_ne!(
+        new_paper_slot, paper_slot,
+        "retired slot must never be reused"
+    );
+    assert!(new_paper_slot > tape_slot);
+    assert!(scene.node(paper_row_id).is_none());
+    assert!(scene.node(grid.row_node_id("paper").unwrap()).is_some());
+
+    // --- ListView ---
+    let build_lv = |keys: &[(&str, &str)]| -> (WireTree, usize) {
+        let mut wt = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "spec-kind", Some("list-view"))
+            .attr(1, "a11y-name", Some("Report"))
+            .attr(
+                1,
+                "lv-columns",
+                Some(
+                    "title,fill,80,start,proportional,Title;status,80,40,start,proportional,Status",
+                ),
+            )
+            .attr(1, "visible-rows", Some("5"));
+        for (i, &(k, title)) in keys.iter().enumerate() {
+            let rid = 10 + (i as u32) * 5;
+            c.element(rid, 1, 0, "ui-list-row")
+                .attr(rid, "list-key", Some(k))
+                .element(rid + 1, rid, 0, "ui-list-cell")
+                .attr(rid + 1, "list-key", Some("title"))
+                .text(rid + 2, rid + 1, 0, title)
+                .element(rid + 3, rid, 0, "ui-list-cell")
+                .attr(rid + 3, "list-key", Some("status"))
+                .text(rid + 4, rid + 3, 0, "Open");
+        }
+        c.apply(&mut wt).unwrap();
+        let o = wt.key(1).unwrap();
+        (wt, o)
+    };
+    let (lv_tree0, lv_owner) = build_lv(&[("a", "Alpha"), ("b", "Beta")]);
+    let mut lv_scene = make_scene_with_owner(lv_owner);
+    let mut lv_targets = HashMap::new();
+    let mut lv = ListViewWidget::new(
+        lv_owner,
+        ListViewPalette::from_wire(lv_tree0.node(lv_owner), None),
+    );
+    lv.sync_from_wire(&lv_tree0, &mut lv_scene, &mut lv_targets)
+        .unwrap();
+    let slot_a = lv.row_slot("a").unwrap();
+    let slot_b = lv.row_slot("b").unwrap();
+    let row_b_id = collection_synth_id(lv_owner, 4096 + u64::from(slot_b) * 128);
+    let cell_b0_id = collection_synth_id(lv_owner, 4096 + u64::from(slot_b) * 128 + 2);
+    assert_eq!(
+        lv_scene.node(row_b_id).unwrap().a11y.stable_key.as_deref(),
+        Some("r:1")
+    );
+    assert_eq!(
+        lv_scene
+            .node(cell_b0_id)
+            .unwrap()
+            .a11y
+            .stable_key
+            .as_deref(),
+        Some("c:1:0")
+    );
+
+    // Reverse ListView -> `"b"` keeps exact slot & NodeId, `"a"` retires cleanly without reuse.
+    let (lv_tree1, _) = build_lv(&[("b", "Beta"), ("a", "Alpha")]);
+    lv.sync_from_wire(&lv_tree1, &mut lv_scene, &mut lv_targets)
+        .unwrap();
+    assert_eq!(lv.row_slot("b"), Some(slot_b));
+    assert_eq!(lv.row_slot("a"), Some(slot_a));
+    assert_eq!(lv_scene.node(row_b_id).unwrap().a11y.row_index, Some(0));
+
+    let (lv_tree2, _) = build_lv(&[("b", "Beta")]);
+    lv.sync_from_wire(&lv_tree2, &mut lv_scene, &mut lv_targets)
+        .unwrap();
+    assert_eq!(lv.row_slot("a"), None);
+    let old_a_id = collection_synth_id(lv_owner, 4096 + u64::from(slot_a) * 128);
+    assert!(lv_scene.node(old_a_id).is_none());
+
+    let (lv_tree3, _) = build_lv(&[("b", "Beta"), ("a", "Alpha")]);
+    lv.sync_from_wire(&lv_tree3, &mut lv_scene, &mut lv_targets)
+        .unwrap();
+    assert_ne!(lv.row_slot("a"), Some(slot_a));
+}
+
+#[test]
+fn header_role_row_names_multiselectable_cell_focus_and_inline_editor_uia_fidelity() {
+    // 1. ListView header bar exposes `a11y-role="header"`.
+    let mut lv_tree = WireTree::new();
+    let mut lc = Commands::new();
+    lc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("list-view"))
+        .attr(1, "a11y-name", Some("Titles"))
+        .attr(
+            1,
+            "lv-columns",
+            Some("title,fill,80,start,proportional,Title;status,80,40,start,proportional,Status"),
+        )
+        .element(10, 1, 0, "ui-list-row")
+        .attr(10, "list-key", Some("t1"))
+        .attr(10, "label", Some("Dune"));
+    lc.apply(&mut lv_tree).unwrap();
+    let lv_owner = lv_tree.key(1).unwrap();
+    let mut lv_scene = make_scene_with_owner(lv_owner);
+    let mut lv_targets = HashMap::new();
+    let mut lv = ListViewWidget::new(
+        lv_owner,
+        ListViewPalette::from_wire(lv_tree.node(lv_owner), None),
+    );
+    lv.sync_from_wire(&lv_tree, &mut lv_scene, &mut lv_targets)
+        .unwrap();
+    let lv_header = lv_scene.node(collection_synth_id(lv_owner, 1)).unwrap();
+    assert_eq!(lv_header.a11y.role, Some(A11yRole::Header));
+
+    // 2. DataGrid header bar, multiselectable container, row a11y-name (+ fallback),
+    //    focusable cells, F2 editor a11y-name/description/invalid, and Escape focus restore!
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("data-grid"))
+        .attr(1, "a11y-name", Some("Stock counts"))
+        .attr(
+            1,
+            "dg-columns",
+            Some(
+                "item\u{001F}100\u{001F}start\u{001F}fixed\u{001F}Item\u{001E}expected\u{001F}80\u{001F}end\u{001F}fixed\u{001F}Expected\u{001E}counted\u{001F}80\u{001F}end\u{001F}sortable\u{001F}Counted",
+            ),
+        )
+        .attr(1, "visible-rows", Some("4"))
+        .element(10, 1, 0, "ui-grid-row")
+        .attr(10, "list-key", Some("paper"))
+        .element(11, 10, 0, "ui-grid-cell")
+        .attr(11, "list-key", Some("item"))
+        .attr(11, "value", Some("Paper"))
+        .attr(11, "editable", Some("false"))
+        .element(12, 10, 0, "ui-grid-cell")
+        .attr(12, "list-key", Some("expected"))
+        .attr(12, "value", Some("5"))
+        .attr(12, "editable", Some("false"))
+        .element(13, 10, 0, "ui-grid-cell")
+        .attr(13, "list-key", Some("counted"))
+        .attr(13, "value", Some("7"))
+        .attr(13, "editable", Some("true"))
+        .attr(13, "feedback", Some("Enter a whole number."))
+        .element(20, 1, 0, "ui-grid-row")
+        .attr(20, "list-key", Some("blank"))
+        .element(21, 20, 0, "ui-grid-cell")
+        .attr(21, "list-key", Some("item"))
+        .attr(21, "value", Some(""))
+        .element(22, 20, 0, "ui-grid-cell")
+        .attr(22, "list-key", Some("expected"))
+        .attr(22, "value", Some(""))
+        .element(23, 20, 0, "ui-grid-cell")
+        .attr(23, "list-key", Some("counted"))
+        .attr(23, "value", Some(""));
+    c.apply(&mut tree).unwrap();
+
+    let owner = tree.key(1).unwrap();
+    let mut scene = make_scene_with_owner(owner);
+    let mut targets = HashMap::new();
+    let mut grid = DataGridWidget::new(owner, DataGridPalette::from_wire(tree.node(owner), None));
+    grid.sync_from_wire(&tree, &mut scene, &mut targets)
+        .unwrap();
+
+    let grid_node = scene.node(NodeId(owner as u64)).unwrap();
+    assert!(grid_node.a11y.multiselectable);
+    let dg_header = scene.node(collection_synth_id(owner, 1)).unwrap();
+    assert_eq!(dg_header.a11y.role, Some(A11yRole::Header));
+
+    let paper_row = scene.node(grid.row_node_id("paper").unwrap()).unwrap();
+    assert_eq!(paper_row.a11y.name.as_deref(), Some("Paper"));
+    let blank_row = scene.node(grid.row_node_id("blank").unwrap()).unwrap();
+    assert_eq!(blank_row.a11y.name.as_deref(), Some("Row 2"));
+
+    let counted_cell_id = grid.cell_node_id("paper", 2).unwrap();
+    let counted_cell = scene.node(counted_cell_id).unwrap();
+    assert!(counted_cell.input_props.focusable);
+    assert!(counted_cell.a11y.actions.select);
+    assert!(counted_cell.a11y.actions.add_to_selection);
+    assert!(counted_cell.a11y.actions.remove_from_selection);
+    assert!(counted_cell.a11y.actions.focus);
+    assert!(counted_cell.a11y.actions.click);
+    assert!(counted_cell.a11y.actions.set_value);
+
+    // Focus `counted_cell_id` directly, press F2 -> editor opens as child of `counted_cell_id`.
+    assert!(scene.set_focus(Some(counted_cell_id)));
+    assert_eq!(scene.focused(), Some(counted_cell_id));
+    let _ = grid.handle_key_down(
+        &SceneKey::Named("F2".to_owned()),
+        Modifiers::default(),
+        &mut scene,
+        &mut targets,
+    );
+    let editor_id = grid.inline_editor_node_id();
+    assert_eq!(scene.focused(), Some(editor_id));
+    let editor = scene.node(editor_id).unwrap();
+    assert_eq!(editor.parent, Some(counted_cell_id));
+    assert_eq!(editor.a11y.name.as_deref(), Some("Counted"));
+    assert_eq!(
+        editor.a11y.description.as_deref(),
+        Some("Enter a whole number.")
+    );
+    assert!(editor.a11y.invalid);
+
+    // Updating editor draft keeps cell's committed `a11y-value-text` untouched (`"7"`).
+    assert!(grid.update_editor_draft("9", &mut scene));
+    assert_eq!(scene.node(editor_id).unwrap().text_edit_props.value, "9");
+    assert_eq!(
+        scene
+            .node(counted_cell_id)
+            .unwrap()
+            .a11y
+            .value_text
+            .as_deref(),
+        Some("7")
+    );
+
+    // Escape cancels draft and restores focus directly to `counted_cell_id`.
+    let _ = grid.handle_key_down(
+        &SceneKey::Escape,
+        Modifiers::default(),
+        &mut scene,
+        &mut targets,
+    );
+    assert!(scene.node(editor_id).is_none());
+    assert_eq!(scene.focused(), Some(counted_cell_id));
+}
+
+#[test]
+fn data_grid_and_list_view_handle_a11y_select_single_multi_and_remove() {
+    let rows = [
+        GridRowSpec {
+            key: "paper",
+            cells: [("Paper", false, ""), ("5", false, ""), ("4", true, "")],
+        },
+        GridRowSpec {
+            key: "labels",
+            cells: [("Labels", false, ""), ("3", false, ""), ("2", true, "")],
+        },
+        GridRowSpec {
+            key: "tape",
+            cells: [("Tape", false, ""), ("8", false, ""), ("8", true, "")],
+        },
+    ];
+    let (tree, owner) = build_grid_wire(true, &rows);
+    let mut scene = make_scene_with_owner(owner);
+    let mut targets = HashMap::new();
+    let mut grid = DataGridWidget::new(owner, DataGridPalette::from_wire(tree.node(owner), None));
+    grid.sync_from_wire(&tree, &mut scene, &mut targets)
+        .unwrap();
+
+    let paper_c2 = grid.cell_node_id("paper", 2).unwrap();
+    let labels_c2 = grid.cell_node_id("labels", 2).unwrap();
+    let tape_c0 = grid.cell_node_id("tape", 0).unwrap();
+
+    // 1. Select `(0, 2)` (`paper`).
+    let ev1 = grid.handle_a11y_select(0, 2, GridSelectMode::Select, &mut scene, &mut targets);
+    assert_eq!(ev1.len(), 1);
+    assert_eq!(ev1[0].event, "select");
+    assert_eq!(scene.node(paper_c2).unwrap().a11y.selected, Some(true));
+    assert_eq!(scene.node(labels_c2).unwrap().a11y.selected, Some(false));
+
+    // 2. AddToSelection `(1, 2)` (`labels`) -> contiguous 2-cell range.
+    let ev2 = grid.handle_a11y_select(
+        1,
+        2,
+        GridSelectMode::AddToSelection,
+        &mut scene,
+        &mut targets,
+    );
+    assert_eq!(ev2.len(), 1);
+    assert_eq!(scene.node(paper_c2).unwrap().a11y.selected, Some(true));
+    assert_eq!(scene.node(labels_c2).unwrap().a11y.selected, Some(true));
+    assert_eq!(scene.node(tape_c0).unwrap().a11y.selected, Some(false));
+
+    // 3. AddToSelection non-contiguous `(2, 0)` (`tape`) -> only the 3 chosen cells selected!
+    let _ = grid.handle_a11y_select(
+        2,
+        0,
+        GridSelectMode::AddToSelection,
+        &mut scene,
+        &mut targets,
+    );
+    assert_eq!(scene.node(paper_c2).unwrap().a11y.selected, Some(true));
+    assert_eq!(scene.node(labels_c2).unwrap().a11y.selected, Some(true));
+    assert_eq!(scene.node(tape_c0).unwrap().a11y.selected, Some(true));
+    let labels_c0 = grid.cell_node_id("labels", 0).unwrap();
+    assert_eq!(scene.node(labels_c0).unwrap().a11y.selected, Some(false));
+
+    // 4. RemoveFromSelection `(0, 2)` -> `paper` deselected, `labels` & `tape` remain selected.
+    let ev4 = grid.handle_a11y_select(
+        0,
+        2,
+        GridSelectMode::RemoveFromSelection,
+        &mut scene,
+        &mut targets,
+    );
+    assert_eq!(ev4.len(), 1);
+    assert_eq!(scene.node(paper_c2).unwrap().a11y.selected, Some(false));
+    assert_eq!(scene.node(labels_c2).unwrap().a11y.selected, Some(true));
+    assert_eq!(scene.node(tape_c0).unwrap().a11y.selected, Some(true));
+
+    // Removing an already-unselected cell is a no-op.
+    assert!(
+        grid.handle_a11y_select(
+            0,
+            2,
+            GridSelectMode::RemoveFromSelection,
+            &mut scene,
+            &mut targets,
+        )
+        .is_empty()
+    );
+
+    // 5. ListView `handle_a11y_select`.
+    let mut lv_tree = WireTree::new();
+    let mut lc = Commands::new();
+    lc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("list-view"))
+        .attr(
+            1,
+            "lv-columns",
+            Some("name,fill,80,start,proportional,Name"),
+        )
+        .element(10, 1, 0, "ui-list-row")
+        .attr(10, "list-key", Some("first"))
+        .attr(10, "label", Some("First"))
+        .element(11, 1, 0, "ui-list-row")
+        .attr(11, "list-key", Some("second"))
+        .attr(11, "label", Some("Second"));
+    lc.apply(&mut lv_tree).unwrap();
+    let lv_owner = lv_tree.key(1).unwrap();
+    let mut lv_scene = make_scene_with_owner(lv_owner);
+    let mut lv_targets = HashMap::new();
+    let mut lv = ListViewWidget::new(
+        lv_owner,
+        ListViewPalette::from_wire(lv_tree.node(lv_owner), None),
+    );
+    lv.sync_from_wire(&lv_tree, &mut lv_scene, &mut lv_targets)
+        .unwrap();
+    let lv_evs = lv.handle_a11y_select(1, &mut lv_scene, &mut lv_targets);
+    assert_eq!(
+        lv_evs,
+        vec![SceneWireEvent {
+            node: lv_owner,
+            event: "select",
+            payload: "second".to_owned(),
+        }]
+    );
+    assert_eq!(lv.selected_key, "second");
+}
+
+#[test]
+fn data_grid_tree_grid_hierarchy_chevrons_apg_keys_and_a11y_expand_collapse() {
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("data-grid"))
+        .attr(1, "a11y-name", Some("Cost Breakdown"))
+        .attr(
+            1,
+            "dg-columns",
+            Some(
+                "name\u{001F}160\u{001F}start\u{001F}fixed\u{001F}Category\u{001E}total\u{001F}80\u{001F}end\u{001F}fixed\u{001F}Total",
+            ),
+        )
+        .attr(1, "visible-rows", Some("6"))
+        // Row 0: depth=0, expanded branch
+        .element(10, 1, 0, "ui-grid-row")
+        .attr(10, "list-key", Some("ops"))
+        .attr(10, "row-depth", Some("0"))
+        .attr(10, "row-has-children", Some("true"))
+        .attr(10, "row-expanded", Some("true"))
+        .element(11, 10, 0, "ui-grid-cell")
+        .attr(11, "list-key", Some("name"))
+        .attr(11, "value", Some("Operations"))
+        .element(12, 10, 0, "ui-grid-cell")
+        .attr(12, "list-key", Some("total"))
+        .attr(12, "value", Some("$500"))
+        // Row 1: depth=1, leaf child under ops
+        .element(20, 1, 0, "ui-grid-row")
+        .attr(20, "list-key", Some("cloud"))
+        .attr(20, "row-depth", Some("1"))
+        .attr(20, "row-has-children", Some("false"))
+        .attr(20, "row-expanded", Some("false"))
+        .element(21, 20, 0, "ui-grid-cell")
+        .attr(21, "list-key", Some("name"))
+        .attr(21, "value", Some("Cloud"))
+        .element(22, 20, 0, "ui-grid-cell")
+        .attr(22, "list-key", Some("total"))
+        .attr(22, "value", Some("$300"))
+        // Row 2: depth=0, collapsed branch
+        .element(30, 1, 0, "ui-grid-row")
+        .attr(30, "list-key", Some("sales"))
+        .attr(30, "row-depth", Some("0"))
+        .attr(30, "row-has-children", Some("true"))
+        .attr(30, "row-expanded", Some("false"))
+        .element(31, 30, 0, "ui-grid-cell")
+        .attr(31, "list-key", Some("name"))
+        .attr(31, "value", Some("Sales"))
+        .element(32, 30, 0, "ui-grid-cell")
+        .attr(32, "list-key", Some("total"))
+        .attr(32, "value", Some("$200"));
+    c.apply(&mut tree).unwrap();
+
+    let owner = tree.key(1).unwrap();
+    let owner_id = NodeId(owner as u64);
+    let mut scene = make_scene_with_owner(owner);
+    let mut targets = HashMap::new();
+    let mut grid = DataGridWidget::new(owner, DataGridPalette::from_wire(tree.node(owner), None));
+    grid.sync_from_wire(&tree, &mut scene, &mut targets)
+        .expect("sync tree-grid");
+
+    assert!(grid.is_tree_grid());
+    assert_eq!(
+        scene.node(owner_id).unwrap().a11y.role,
+        Some(A11yRole::TreeGrid)
+    );
+
+    // Row 0 (`ops`): level 1, expanded = true, expand+collapse+focus actions, chevron U+E70D + target.
+    let ops_row = scene.node(grid.row_node_id("ops").unwrap()).unwrap();
+    assert_eq!(ops_row.a11y.level, Some(1));
+    assert_eq!(ops_row.a11y.expanded, Some(true));
+    assert!(ops_row.a11y.actions.expand);
+    assert!(ops_row.a11y.actions.collapse);
+    assert!(ops_row.a11y.actions.focus);
+
+    let ops_c0_id = grid.cell_node_id("ops", 0).unwrap();
+    let ops_c0 = scene.node(ops_c0_id).unwrap();
+    assert_eq!(ops_c0.layout_props.pad.left, 6.0);
+    let ops_chev_id = ops_c0.children[0];
+    assert_eq!(
+        targets.get(&ops_chev_id),
+        Some(&CollectionTarget::GridRowChevron {
+            owner: owner_id,
+            row_index: 0,
+        })
+    );
+    let ops_chev_text_id = scene.node(ops_chev_id).unwrap().children[0];
+    assert_eq!(
+        scene.node(ops_chev_text_id).unwrap().text_content,
+        "\u{E70D}"
+    );
+
+    // Row 1 (`cloud`): level 2, leaf (no expanded state), indented by 16 DIPs!
+    let cloud_row = scene.node(grid.row_node_id("cloud").unwrap()).unwrap();
+    assert_eq!(cloud_row.a11y.level, Some(2));
+    assert_eq!(cloud_row.a11y.expanded, None);
+    let cloud_c0 = scene.node(grid.cell_node_id("cloud", 0).unwrap()).unwrap();
+    assert_eq!(cloud_c0.layout_props.pad.left, 6.0 + TREE_INDENT_DIP);
+    assert!(!targets.contains_key(&cloud_c0.children[0]));
+
+    // Row 2 (`sales`): level 1, collapsed = false, chevron U+E76C + target.
+    let sales_row = scene.node(grid.row_node_id("sales").unwrap()).unwrap();
+    assert_eq!(sales_row.a11y.level, Some(1));
+    assert_eq!(sales_row.a11y.expanded, Some(false));
+    let sales_c0 = scene.node(grid.cell_node_id("sales", 0).unwrap()).unwrap();
+    let sales_chev_id = sales_c0.children[0];
+    assert_eq!(
+        targets.get(&sales_chev_id),
+        Some(&CollectionTarget::GridRowChevron {
+            owner: owner_id,
+            row_index: 2,
+        })
+    );
+    let sales_chev_text_id = scene.node(sales_chev_id).unwrap().children[0];
+    assert_eq!(
+        scene.node(sales_chev_text_id).unwrap().text_content,
+        "\u{E76C}"
+    );
+
+    // WAI-ARIA APG keyboard navigation:
+    // 1. On expanded row 0 col 0: Right moves to column 1.
+    let _ = grid.handle_cell_click(0, 0, &mut scene, &mut targets);
+    let r_exp = grid.handle_key_down(
+        &SceneKey::ArrowRight,
+        Modifiers::default(),
+        &mut scene,
+        &mut targets,
+    );
+    assert_eq!(r_exp[0].event, "select");
+    assert!(grid.is_active_cell(0, 1));
+
+    // 2. Left from col 1 returns to col 0; Left again on expanded branch emits `"toggle"` (`"ops"`).
+    let _ = grid.handle_key_down(
+        &SceneKey::ArrowLeft,
+        Modifiers::default(),
+        &mut scene,
+        &mut targets,
+    );
+    assert!(grid.is_active_cell(0, 0));
+    let l_collapse = grid.handle_key_down(
+        &SceneKey::ArrowLeft,
+        Modifiers::default(),
+        &mut scene,
+        &mut targets,
+    );
+    assert_eq!(
+        l_collapse,
+        vec![SceneWireEvent {
+            node: owner,
+            event: "toggle",
+            payload: "ops".to_owned(),
+        }]
+    );
+
+    // 3. On leaf child row 1 (`cloud`, depth 1) col 0: Left moves focus to nearest preceding parent row 0 (`ops`).
+    let _ = grid.handle_cell_click(1, 0, &mut scene, &mut targets);
+    let l_parent = grid.handle_key_down(
+        &SceneKey::ArrowLeft,
+        Modifiers::default(),
+        &mut scene,
+        &mut targets,
+    );
+    assert_eq!(l_parent[0].event, "select");
+    assert!(grid.is_active_cell(0, 0));
+
+    // 4. On collapsed branch row 2 (`sales`) col 0: Right emits `"toggle"` (`"sales"`).
+    let _ = grid.handle_cell_click(2, 0, &mut scene, &mut targets);
+    let r_expand = grid.handle_key_down(
+        &SceneKey::ArrowRight,
+        Modifiers::default(),
+        &mut scene,
+        &mut targets,
+    );
+    assert_eq!(
+        r_expand,
+        vec![SceneWireEvent {
+            node: owner,
+            event: "toggle",
+            payload: "sales".to_owned(),
+        }]
+    );
+
+    // 5. `handle_a11y_expand_collapse`: emits `"toggle"` only when state differs; no-op on leaf or matching state.
+    assert!(grid.handle_a11y_expand_collapse(0, true).is_empty());
+    assert_eq!(
+        grid.handle_a11y_expand_collapse(0, false),
+        vec![SceneWireEvent {
+            node: owner,
+            event: "toggle",
+            payload: "ops".to_owned(),
+        }]
+    );
+    assert!(grid.handle_a11y_expand_collapse(1, true).is_empty());
+    assert_eq!(
+        grid.handle_a11y_expand_collapse(2, true),
+        vec![SceneWireEvent {
+            node: owner,
+            event: "toggle",
+            payload: "sales".to_owned(),
+        }]
+    );
+    assert!(grid.handle_a11y_expand_collapse(2, false).is_empty());
+}
+
+#[test]
+fn collections_realize_row_and_lock_free_virtual_snapshot_over_10000_rows() {
+    // --- 1. DataGrid (10,000 rows) ---
+    let mut dg_tree = WireTree::new();
+    let mut dc = Commands::new();
+    dc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("data-grid"))
+        .attr(1, "a11y-name", Some("Big Grid"))
+        .attr(
+            1,
+            "dg-columns",
+            Some("name\u{001F}100\u{001F}start\u{001F}fixed\u{001F}Name\u{001E}val\u{001F}80\u{001F}end\u{001F}fixed\u{001F}Val"),
+        )
+        .attr(1, "visible-rows", Some("10"));
+    for i in 0..10_000u32 {
+        let rid = 10 + i * 3;
+        dc.element(rid, 1, 0, "ui-grid-row")
+            .attr(rid, "list-key", Some(&format!("g{i}")))
+            .element(rid + 1, rid, 0, "ui-grid-cell")
+            .attr(rid + 1, "list-key", Some("name"))
+            .attr(rid + 1, "value", Some(&format!("Row {i}")))
+            .element(rid + 2, rid, 0, "ui-grid-cell")
+            .attr(rid + 2, "list-key", Some("val"))
+            .attr(rid + 2, "value", Some(&format!("{}", i * 2)));
+    }
+    dc.apply(&mut dg_tree).unwrap();
+    let dg_owner = dg_tree.key(1).unwrap();
+    let mut dg_scene = make_scene_with_owner(dg_owner);
+    let mut dg_targets = HashMap::new();
+    let mut dg = DataGridWidget::new(
+        dg_owner,
+        DataGridPalette::from_wire(dg_tree.node(dg_owner), None),
+    );
+    dg.sync_from_wire(&dg_tree, &mut dg_scene, &mut dg_targets)
+        .unwrap();
+
+    let snap0 = dg.virtual_snapshot();
+    assert_eq!(snap0.total_rows, 10_000);
+    assert_eq!(snap0.column_count, 2);
+    assert_eq!(snap0.rows.len(), 10_000);
+    assert_eq!(snap0.rows[7_500].key, "g7500");
+    assert_eq!(snap0.rows[7_500].name, "Row 7500");
+    assert_eq!(snap0.rows[7_500].cell_values, vec!["Row 7500", "15000"]);
+    assert_eq!(snap0.rows[7_500].stable_slot, 7_500);
+
+    // Row 7,500 is initially unmounted; `realize_row(7_500)` brings it into Scene without cloning snapshot!
+    let row_7500_id = dg.row_node_id("g7500").unwrap();
+    assert!(dg_scene.node(row_7500_id).is_none());
+    assert!(dg.realize_row(7_500, &mut dg_scene, &mut dg_targets));
+    assert!(dg_scene.node(row_7500_id).is_some());
+    assert!(dg_scene.node_count() < 150);
+    assert!(!dg.realize_row(10_000, &mut dg_scene, &mut dg_targets));
+
+    let snap_after_scroll = dg.virtual_snapshot();
+    assert!(
+        Arc::ptr_eq(&snap0, &snap_after_scroll),
+        "DataGrid virtual_snapshot must NEVER rebuild/clone on scroll or realize_row"
+    );
+
+    // Selection change updates snapshot generation and `selected` flag.
+    let _ = dg.handle_a11y_select(
+        7_500,
+        1,
+        GridSelectMode::Select,
+        &mut dg_scene,
+        &mut dg_targets,
+    );
+    let snap_after_sel = dg.virtual_snapshot();
+    assert!(!Arc::ptr_eq(&snap0, &snap_after_sel));
+    assert!(snap_after_sel.generation > snap0.generation);
+    assert!(snap_after_sel.rows[7_500].selected);
+
+    // --- 2. ListView (10,000 rows) ---
+    let mut lv_tree = WireTree::new();
+    let mut lc = Commands::new();
+    lc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("list-view"))
+        .attr(1, "lv-columns", Some("k,fill,80,start,proportional,Item"))
+        .attr(1, "visible-rows", Some("10"));
+    for i in 0..10_000u32 {
+        lc.element(10 + i, 1, 0, "ui-list-row")
+            .attr(10 + i, "list-key", Some(&format!("l{i}")))
+            .attr(10 + i, "label", Some(&format!("Item {i}")));
+    }
+    lc.apply(&mut lv_tree).unwrap();
+    let lv_owner = lv_tree.key(1).unwrap();
+    let mut lv_scene = make_scene_with_owner(lv_owner);
+    let mut lv_targets = HashMap::new();
+    let mut lv = ListViewWidget::new(
+        lv_owner,
+        ListViewPalette::from_wire(lv_tree.node(lv_owner), None),
+    );
+    lv.sync_from_wire(&lv_tree, &mut lv_scene, &mut lv_targets)
+        .unwrap();
+
+    let lv_snap0 = lv.virtual_snapshot();
+    assert_eq!(lv_snap0.total_rows, 10_000);
+    assert_eq!(lv_snap0.rows[8_000].name, "Item 8000");
+    assert!(lv.realize_row(8_000, &mut lv_scene, &mut lv_targets));
+    assert!(lv.viewport_window().visible_range().contains(&8_000));
+    assert!(Arc::ptr_eq(&lv_snap0, &lv.virtual_snapshot()));
+    assert!(!lv.realize_row(10_000, &mut lv_scene, &mut lv_targets));
+
+    // --- 3. TreeView (10,000 rows) ---
+    let mut tv_tree = WireTree::new();
+    let mut tc = Commands::new();
+    tc.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("tree-view"))
+        .attr(1, "visible-rows", Some("10"));
+    for i in 0..10_000u32 {
+        tc.element(10 + i, 1, 0, "ui-tree-node")
+            .attr(10 + i, "key", Some(&format!("t{i}")))
+            .attr(10 + i, "label", Some(&format!("Node {i}")))
+            .attr(10 + i, "parent", Some(""));
+    }
+    tc.apply(&mut tv_tree).unwrap();
+    let tv_owner = tv_tree.key(1).unwrap();
+    let mut tv_scene = make_scene_with_owner(tv_owner);
+    let mut tv_targets = HashMap::new();
+    let mut tv = TreeViewWidget::new(
+        tv_owner,
+        TreeViewPalette::from_wire(tv_tree.node(tv_owner), None),
+    );
+    tv.sync_from_wire(&tv_tree, &mut tv_scene, &mut tv_targets)
+        .unwrap();
+
+    let tv_snap0 = tv.virtual_snapshot();
+    assert_eq!(tv_snap0.total_rows, 10_000);
+    assert_eq!(tv_snap0.column_count, 1);
+    assert_eq!(tv_snap0.rows[9_000].name, "Node 9000");
+    assert!(tv.realize_row(9_000, &mut tv_scene, &mut tv_targets));
+    assert!(tv.viewport_window().visible_range().contains(&9_000));
+    assert!(Arc::ptr_eq(&tv_snap0, &tv.virtual_snapshot()));
+    assert!(!tv.realize_row(10_000, &mut tv_scene, &mut tv_targets));
 }

@@ -1423,6 +1423,7 @@ impl SceneHost {
                 | CollectionTarget::GridScroll { owner }
                 | CollectionTarget::GridHeader { owner, .. }
                 | CollectionTarget::GridCell { owner, .. }
+                | CollectionTarget::GridRowChevron { owner, .. }
                 | CollectionTarget::GridEditor { owner } => owner,
             }
         } else if let Some(target) = self.resolve_split_target(node) {
@@ -4043,6 +4044,7 @@ impl SceneHost {
                 }
                 CollectionTarget::GridScroll { owner }
                 | CollectionTarget::GridCell { owner, .. }
+                | CollectionTarget::GridRowChevron { owner, .. }
                 | CollectionTarget::GridHeader { owner, .. }
                 | CollectionTarget::GridEditor { owner } => {
                     let SceneHost {
@@ -4393,6 +4395,15 @@ impl SceneHost {
                     {
                         pending_wire_events.push(ev);
                     }
+                    (!dg.disabled).then(|| dg.scroll_node_id())
+                } else {
+                    None
+                }
+            }
+            CollectionTarget::GridRowChevron { owner, row_index } => {
+                if let Some(CollectionWidget::DataGrid(dg)) = self.collections.get_mut(&owner) {
+                    self.pending_wire_events
+                        .extend(dg.handle_row_chevron_click(row_index));
                     (!dg.disabled).then(|| dg.scroll_node_id())
                 } else {
                     None

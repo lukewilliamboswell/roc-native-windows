@@ -674,6 +674,7 @@ impl SceneHost {
                 | CollectionTarget::GridScroll { owner }
                 | CollectionTarget::GridHeader { owner, .. }
                 | CollectionTarget::GridCell { owner, .. }
+                | CollectionTarget::GridRowChevron { owner, .. }
                 | CollectionTarget::GridEditor { owner } => owner,
             };
         }
