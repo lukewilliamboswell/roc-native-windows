@@ -49,6 +49,9 @@ use std::ptr::{null, null_mut};
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
+use host_scene::{A11yRole, NodeId};
+use windows::Win32::Foundation::HWND as WinRsHwnd;
+use windows::Win32::UI::Accessibility::{IRawElementProviderSimple, UiaHostProviderFromHwnd};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -72,23 +75,27 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWPSTRUCT, CallNextHookEx, CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW,
-    DestroyWindow, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetWindowRect, HC_ACTION, HHOOK,
-    HTTRANSPARENT, HWND_TOP, IDC_ARROW, IsChild, IsWindow, LoadCursorW, MA_NOACTIVATE,
-    MOUSEHOOKSTRUCT, PostMessageW, RegisterClassExW, SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME,
-    SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, UnhookWindowsHookEx, WA_INACTIVE, WH_CALLWNDPROC,
-    WH_KEYBOARD, WH_MOUSE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETDLGCODE, WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN, WM_NCXBUTTONDOWN, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN, WM_XBUTTONDOWN, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    DestroyWindow, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowRect,
+    GetWindowThreadProcessId, HC_ACTION, HHOOK, HTTRANSPARENT, HWND_TOP, IDC_ARROW, IsChild,
+    IsWindow, LoadCursorW, MA_NOACTIVATE, MOUSEHOOKSTRUCT, PostMessageW, RegisterClassExW,
+    SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+    UnhookWindowsHookEx, WA_INACTIVE, WH_CALLWNDPROC, WH_KEYBOARD, WH_MOUSE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETDLGCODE,
+    WM_GETOBJECT, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN, WM_NCRBUTTONDOWN,
+    WM_NCXBUTTONDOWN, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::{PCWSTR, w};
 
-use super::{
-    SCENE_CHILD_EVENTS, SceneHandle, SceneHost, SceneWireEvent, handle_wm_getobject, lookup_host,
+use crate::win32::SCENE_A11Y_ACTION;
+
+use super::a11y::{
+    A11yShell, handle_wm_getobject_for_hwnd, is_placeholder, root_provider_for_hwnd,
 };
+use super::uia_ext;
+use super::{SCENE_CHILD_EVENTS, SceneHandle, SceneHost, SceneWireEvent, lookup_host};
 
 // =============================================================================
 // Geometry (pure)
@@ -1459,6 +1466,18 @@ impl<W: OwnerWindow> OwnerDisableGuard<W> {
         self.owner.restore_focus();
     }
 
+    /// Re-enable the owner without moving focus yet (used when `FocusBookmark`
+    /// restores focus and re-announces UIA focus after destroying the overlay HWND).
+    fn release_enable_only(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if self.re_enable {
+            self.owner.set_enabled(true);
+        }
+    }
+
     pub(crate) const fn is_released(&self) -> bool {
         self.released
     }
@@ -1491,6 +1510,183 @@ const OVERLAY_DEACTIVATE: u32 = WM_APP + 121;
 
 fn last_win32_error() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Saved owner focus state captured before opening a focusable overlay
+/// (modal dialog, menu, flyout, or command palette) so dismissal restores
+/// both Win32 HWND focus and exact `SceneHost` `NodeId` focus (or the nearest
+/// surviving focusable control if the opener was unmounted).
+#[derive(Clone, Copy, Debug)]
+struct FocusBookmark {
+    owner_hwnd: HWND,
+    owner_scene_node: Option<NodeId>,
+    owner_focus_index: Option<usize>,
+}
+
+const fn should_restore_owner_focus(reason: DismissReason) -> bool {
+    matches!(
+        reason,
+        DismissReason::Escape | DismissReason::CloseRequest | DismissReason::Programmatic
+    )
+}
+
+fn capture_focus_bookmark(owner_hwnd: HWND) -> Option<FocusBookmark> {
+    if owner_hwnd.is_null() {
+        return None;
+    }
+    let (owner_scene_node, owner_focus_index) = lookup_host(owner_hwnd)
+        .and_then(|host| {
+            let h = host.try_borrow().ok()?;
+            let focused = h.scene().focused();
+            let idx =
+                focused.and_then(|f| h.scene().focusable_order().iter().position(|&id| id == f));
+            Some((focused, idx))
+        })
+        .unwrap_or((None, None));
+    Some(FocusBookmark {
+        owner_hwnd,
+        owner_scene_node,
+        owner_focus_index,
+    })
+}
+
+fn restore_focus_bookmark(bookmark: FocusBookmark) {
+    let owner = bookmark.owner_hwnd;
+    if owner.is_null() {
+        return;
+    }
+    // SAFETY: Check window validity and enabled state before restoring focus.
+    let ok = unsafe { IsWindow(owner) != 0 && IsWindowEnabled(owner) != 0 };
+    if !ok {
+        return;
+    }
+    // SAFETY: Claim Win32 keyboard focus on `owner` outside all borrows.
+    unsafe {
+        SetFocus(owner);
+    }
+    let (a11y_events, announcements) = lookup_host(owner)
+        .and_then(|host| {
+            let mut h = host.try_borrow_mut().ok()?;
+            let restored = bookmark.owner_scene_node.is_some_and(|node| {
+                h.scene().is_live_in_tree(node) && h.scene_mut().set_focus(Some(node))
+            });
+            if !restored {
+                let order = h.scene().focusable_order();
+                if !order.is_empty() {
+                    let idx = bookmark
+                        .owner_focus_index
+                        .map_or(0, |i| i.min(order.len() - 1));
+                    let _ = h.scene_mut().set_focus(Some(order[idx]));
+                }
+            }
+            let _ = h.present_if_dirty();
+            let a11y = h.force_reannounce_focus();
+            let anns = h.take_pending_announcements();
+            Some((a11y, anns))
+        })
+        .unwrap_or((None, Vec::new()));
+    if let Some(events) = a11y_events {
+        events.raise();
+    }
+    A11yShell::raise_pending_announcements(announcements);
+}
+
+fn reannounce_owner_scene_focus(owner: HWND) {
+    if owner.is_null() {
+        return;
+    }
+    let (a11y_events, announcements) = lookup_host(owner)
+        .and_then(|host| {
+            let mut h = host.try_borrow_mut().ok()?;
+            let _ = h.present_if_dirty();
+            let a11y = h.force_reannounce_focus();
+            let anns = h.take_pending_announcements();
+            Some((a11y, anns))
+        })
+        .unwrap_or((None, Vec::new()));
+    if let Some(events) = a11y_events {
+        events.raise();
+    }
+    A11yShell::raise_pending_announcements(announcements);
+}
+
+fn set_controller_for_link(anchor_hwnd: HWND, anchor_node: NodeId, overlay_hwnds: Vec<HWND>) {
+    if anchor_hwnd.is_null() {
+        return;
+    }
+    if let Some(host) = lookup_host(anchor_hwnd)
+        && let Ok(mut h) = host.try_borrow_mut()
+    {
+        h.set_controller_for(anchor_node, overlay_hwnds);
+    }
+}
+
+fn overlay_a11y_provider(hwnd: HWND) -> Option<IRawElementProviderSimple> {
+    if hwnd.is_null() {
+        return None;
+    }
+    // SAFETY: `IsWindow` safely validates any HWND value.
+    if unsafe { IsWindow(hwnd) == 0 } {
+        return None;
+    }
+    root_provider_for_hwnd(hwnd).or_else(|| {
+        // SAFETY: `hwnd` was just validated with `IsWindow` on this UI thread.
+        unsafe { UiaHostProviderFromHwnd(WinRsHwnd(hwnd)).ok() }
+    })
+}
+
+fn raise_overlay_opened_events(
+    hwnd: HWND,
+    kind: OverlayKind,
+    is_menu_role: bool,
+    first_menu_in_stack: bool,
+) {
+    let Some(provider) = overlay_a11y_provider(hwnd) else {
+        return;
+    };
+    match kind {
+        OverlayKind::Tooltip => uia_ext::raise_tooltip_opened(&provider),
+        OverlayKind::Menu => {
+            if first_menu_in_stack {
+                uia_ext::raise_menu_mode_start(&provider);
+            }
+            uia_ext::raise_menu_opened(&provider);
+        }
+        OverlayKind::Flyout if is_menu_role => {
+            if first_menu_in_stack {
+                uia_ext::raise_menu_mode_start(&provider);
+            }
+            uia_ext::raise_menu_opened(&provider);
+        }
+        OverlayKind::Dialog | OverlayKind::Flyout => uia_ext::raise_window_opened(&provider),
+    }
+}
+
+fn raise_overlay_closed_events(
+    hwnd: HWND,
+    kind: OverlayKind,
+    is_menu_role: bool,
+    last_menu_in_stack: bool,
+) {
+    let Some(provider) = overlay_a11y_provider(hwnd) else {
+        return;
+    };
+    match kind {
+        OverlayKind::Tooltip => uia_ext::raise_tooltip_closed(&provider),
+        OverlayKind::Menu => {
+            uia_ext::raise_menu_closed(&provider);
+            if last_menu_in_stack {
+                uia_ext::raise_menu_mode_end(&provider);
+            }
+        }
+        OverlayKind::Flyout if is_menu_role => {
+            uia_ext::raise_menu_closed(&provider);
+            if last_menu_in_stack {
+                uia_ext::raise_menu_mode_end(&provider);
+            }
+        }
+        OverlayKind::Dialog | OverlayKind::Flyout => uia_ext::raise_window_closed(&provider),
+    }
 }
 
 /// The owner window behind `OwnerDisableGuard` for a real dialog.
@@ -1582,6 +1778,11 @@ pub(crate) struct OverlayRequest {
     pub(crate) transient_backdrop: bool,
     /// Disable the owner window while this overlay is open (true for modal dialogs).
     pub(crate) modal: bool,
+    /// Owner or parent overlay HWND hosting `anchor_node` for
+    /// `UIA_ControllerForPropertyId` (defaults to the stack's owner HWND when null).
+    pub(crate) anchor_host_hwnd: HWND,
+    /// Scene `NodeId` of the opener/anchor control exposing `UIA_ControllerForPropertyId`.
+    pub(crate) anchor_node: Option<NodeId>,
 }
 
 impl OverlayRequest {
@@ -1606,6 +1807,8 @@ impl OverlayRequest {
             dark: false,
             transient_backdrop: kind != OverlayKind::Dialog,
             modal: kind == OverlayKind::Dialog,
+            anchor_host_hwnd: null_mut(),
+            anchor_node: None,
         }
     }
 
@@ -1664,6 +1867,30 @@ pub(crate) fn is_overlay_window(hwnd: HWND) -> bool {
     !hwnd.is_null() && window_info(hwnd, |_| ()).is_some()
 }
 
+/// Return the live standalone `ScenePopup` HWND currently owned by `owner`, if any.
+pub(crate) fn active_popup_hwnd_for_owner(owner: HWND) -> Option<HWND> {
+    if owner.is_null() {
+        return None;
+    }
+    OVERLAY_WINDOWS.with(|map| {
+        let map = map.try_borrow().ok()?;
+        map.iter().find_map(|(&raw_hwnd, info)| {
+            if info.owner != owner {
+                return None;
+            }
+            let OverlayBinding::Popup(popup) = &info.binding else {
+                return None;
+            };
+            if popup.dismissed {
+                return None;
+            }
+            let hwnd = raw_hwnd as HWND;
+            // SAFETY: `IsWindow` safely validates any HWND value.
+            (unsafe { IsWindow(hwnd) != 0 }).then_some(hwnd)
+        })
+    })
+}
+
 fn is_popup_overlay(hwnd: HWND) -> bool {
     window_info(hwnd, |info| {
         matches!(info.binding, OverlayBinding::Popup(_))
@@ -1720,6 +1947,7 @@ fn trigger_popup_dismiss(hwnd: HWND, reason: DismissReason, restore_owner_focus:
     });
 
     if let Some((owner, callback)) = taken {
+        raise_overlay_closed_events(hwnd, OverlayKind::Menu, true, true);
         // SAFETY: Hide the popup window before restoring focus / notifying the owner.
         unsafe {
             if IsWindow(hwnd) != 0 {
@@ -1728,6 +1956,9 @@ fn trigger_popup_dismiss(hwnd: HWND, reason: DismissReason, restore_owner_focus:
             if restore_owner_focus && !owner.is_null() && IsWindow(owner) != 0 {
                 SetFocus(owner);
             }
+        }
+        if restore_owner_focus {
+            reannounce_owner_scene_focus(owner);
         }
         if let Some(mut cb) = callback {
             cb(reason);
@@ -1944,6 +2175,7 @@ pub(crate) struct OverlaySurface {
     placed: Option<PlacedOverlay>,
     scene: Option<SceneHandle>,
     owner_guard: Option<OwnerDisableGuard<Win32Owner>>,
+    controller_link: Option<(HWND, NodeId)>,
 }
 
 impl OverlaySurface {
@@ -2016,6 +2248,7 @@ impl OverlaySurface {
             placed: None,
             scene: Some(scene),
             owner_guard: None,
+            controller_link: None,
         })
     }
 
@@ -2086,6 +2319,23 @@ impl OverlaySurface {
 
     pub(crate) fn scene_handle(&self) -> Option<&SceneHandle> {
         self.scene.as_ref()
+    }
+
+    fn is_menu_role(&self) -> bool {
+        if self.kind == OverlayKind::Menu {
+            return true;
+        }
+        if self.kind != OverlayKind::Flyout {
+            return false;
+        }
+        self.scene
+            .as_ref()
+            .and_then(|s| s.inner().try_borrow().ok())
+            .and_then(|h| {
+                let root = h.scene().root()?;
+                Some(h.scene().node(root)?.a11y.role == Some(A11yRole::Menu))
+            })
+            .unwrap_or(false)
     }
 
     fn with_host<R>(&self, f: impl FnOnce(&mut SceneHost) -> R) -> Option<R> {
@@ -2162,21 +2412,30 @@ impl OverlaySurface {
             host.layout_to_client();
         });
         // SAFETY: `self.hwnd` is a live window of this thread; no borrow on
-        // the stack or the scene host is held across these calls.
+        // the stack or the scene host is held across these calls. Only
+        // activate when this thread currently owns foreground activation so
+        // programmatic UIA `Expand()` calls while an external inspector or
+        // automation client is foreground do not trigger an immediate Win32
+        // foreground-lock bounce (`WM_ACTIVATE(WA_INACTIVE)` / `WM_KILLFOCUS`).
         unsafe {
+            let fg = GetForegroundWindow();
+            let thread_is_foreground =
+                !fg.is_null() && GetWindowThreadProcessId(fg, null_mut()) == GetCurrentThreadId();
+            let activate =
+                self.activating && (!is_popup_overlay(self.hwnd) || thread_is_foreground);
             ShowWindow(
                 self.hwnd,
-                if self.activating {
-                    SW_SHOW
-                } else {
-                    SW_SHOWNOACTIVATE
-                },
+                if activate { SW_SHOW } else { SW_SHOWNOACTIVATE },
             );
-            if self.activating {
+            if activate {
                 SetFocus(self.hwnd);
             }
         }
-        self.present()
+        let result = self.present();
+        if result.is_ok() && is_popup_overlay(self.hwnd) {
+            raise_overlay_opened_events(self.hwnd, OverlayKind::Menu, true, true);
+        }
+        result
     }
 
     /// Show the window (disabling a modal overlay's owner first) and present.
@@ -2210,6 +2469,7 @@ impl OverlaySurface {
             }
         });
         if !already_dismissed {
+            raise_overlay_closed_events(self.hwnd, OverlayKind::Menu, true, true);
             // SAFETY: Hide the popup before restoring focus so the owner activates cleanly.
             unsafe {
                 if IsWindow(self.hwnd) != 0 {
@@ -2219,16 +2479,22 @@ impl OverlaySurface {
                     SetFocus(self.owner);
                 }
             }
+            if restore_owner_focus {
+                reannounce_owner_scene_focus(self.owner);
+            }
         }
     }
 
     /// Hide and destroy the window. A dialog's owner is re-enabled first;
     /// if this window is active, activation moves to `successor` (the
     /// next overlay down, or the owner).
-    fn close(&mut self, successor: HWND) {
+    fn close(&mut self, successor: HWND, defer_focus_restore: bool) {
         let hwnd = std::mem::replace(&mut self.hwnd, null_mut());
         if hwnd.is_null() {
             return;
+        }
+        if let Some((anchor_hwnd, anchor_node)) = self.controller_link.take() {
+            set_controller_for_link(anchor_hwnd, anchor_node, Vec::new());
         }
         OVERLAY_WINDOWS.with(|map| {
             if let Ok(mut map) = map.try_borrow_mut() {
@@ -2236,7 +2502,11 @@ impl OverlaySurface {
             }
         });
         if let Some(mut guard) = self.owner_guard.take() {
-            guard.release();
+            if defer_focus_restore {
+                guard.release_enable_only();
+            } else {
+                guard.release();
+            }
         }
         // SAFETY: Window validity is checked first; every call runs on the UI
         // thread that owns `hwnd`, outside any stack or scene borrow.
@@ -2263,7 +2533,7 @@ impl OverlaySurface {
 
 impl Drop for OverlaySurface {
     fn drop(&mut self) {
-        self.close(null_mut());
+        self.close(null_mut(), false);
     }
 }
 
@@ -2272,16 +2542,19 @@ struct StackInner {
     manager: OverlayManager,
     surfaces: HashMap<OverlayId, OverlaySurface>,
     events: Vec<OverlayEvent>,
+    focus_bookmark: Option<FocusBookmark>,
 }
 
 impl StackInner {
     /// Queue `events` and take the surfaces they dismissed, topmost first.
-    fn take_dismissed(&mut self, events: &[OverlayEvent]) -> Vec<OverlaySurface> {
+    fn take_dismissed(&mut self, events: &[OverlayEvent]) -> Vec<(OverlaySurface, DismissReason)> {
         self.events.extend_from_slice(events);
         events
             .iter()
             .filter_map(|event| match *event {
-                OverlayEvent::Dismissed { id, .. } => self.surfaces.remove(&id),
+                OverlayEvent::Dismissed { id, reason, .. } => {
+                    self.surfaces.remove(&id).map(|surface| (surface, reason))
+                }
                 OverlayEvent::Opened { .. } => None,
             })
             .collect()
@@ -2297,23 +2570,97 @@ impl StackInner {
             .find(|surface| surface.activating && !surface.hwnd.is_null())
             .map_or(self.owner, |surface| surface.hwnd)
     }
+
+    fn has_activating_surface(&self) -> bool {
+        self.surfaces
+            .values()
+            .any(|surface| surface.activating && !surface.hwnd.is_null())
+    }
+
+    fn menu_surface_count(&self) -> usize {
+        self.surfaces
+            .values()
+            .filter(|surface| !surface.hwnd.is_null() && surface.is_menu_role())
+            .count()
+    }
 }
 
-/// Run a manager mutation, then close the dismissed windows and notify the
+/// Run a manager mutation, then close the dismissed windows, raise UIA
+/// lifecycle events, restore owner focus when appropriate, and notify the
 /// owner outside every borrow. `None` if the stack is already borrowed.
 fn stack_op<R>(
     stack: &Rc<RefCell<StackInner>>,
     op: impl FnOnce(&mut OverlayManager) -> (Vec<OverlayEvent>, R),
 ) -> Option<(Vec<OverlayEvent>, R)> {
-    let (events, result, closing, successor, owner) = {
+    stack_op_with_focus_policy(stack, true, op)
+}
+
+fn stack_op_with_focus_policy<R>(
+    stack: &Rc<RefCell<StackInner>>,
+    allow_focus_restore: bool,
+    op: impl FnOnce(&mut OverlayManager) -> (Vec<OverlayEvent>, R),
+) -> Option<(Vec<OverlayEvent>, R)> {
+    let (
+        events,
+        result,
+        closing,
+        successor,
+        owner,
+        remaining_menus,
+        restore_bookmark,
+        defer_modal_guard_focus,
+    ) = {
         let mut inner = stack.try_borrow_mut().ok()?;
         let (events, result) = op(&mut inner.manager);
         let closing = inner.take_dismissed(&events);
         let successor = inner.successor();
-        (events, result, closing, successor, inner.owner)
+        let remaining_menus = inner.menu_surface_count();
+        let has_opened = events
+            .iter()
+            .any(|e| matches!(e, OverlayEvent::Opened { .. }));
+        let had_activating_closing = closing.iter().any(|(s, _)| s.activating);
+        let wants_restore = closing
+            .iter()
+            .any(|(s, reason)| s.activating && should_restore_owner_focus(*reason));
+        let restore_bookmark =
+            if !has_opened && had_activating_closing && !inner.has_activating_surface() {
+                let bm = inner.focus_bookmark.take();
+                if allow_focus_restore && wants_restore {
+                    bm
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let defer_modal_guard_focus =
+            restore_bookmark.is_some() && lookup_host(inner.owner).is_some();
+        (
+            events,
+            result,
+            closing,
+            successor,
+            inner.owner,
+            remaining_menus,
+            restore_bookmark,
+            defer_modal_guard_focus,
+        )
     };
-    for mut surface in closing {
-        surface.close(successor);
+    let last_menu_closing_idx = closing
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (s, _))| s.is_menu_role())
+        .map(|(idx, _)| idx);
+    for (idx, (mut surface, _reason)) in closing.into_iter().enumerate() {
+        let is_menu = surface.is_menu_role();
+        let last_menu_in_stack =
+            is_menu && remaining_menus == 0 && last_menu_closing_idx == Some(idx);
+        raise_overlay_closed_events(surface.hwnd, surface.kind, is_menu, last_menu_in_stack);
+        surface.close(successor, defer_modal_guard_focus);
+    }
+    if let Some(bookmark) = restore_bookmark {
+        restore_focus_bookmark(bookmark);
     }
     if !events.is_empty() {
         notify_owner(owner);
@@ -2347,6 +2694,7 @@ impl OverlayStack {
             manager: OverlayManager::new(),
             surfaces: HashMap::new(),
             events: Vec::new(),
+            focus_bookmark: None,
         }));
         STACKS.with(|stacks| stacks.borrow_mut().push(Rc::downgrade(&inner)));
         Self { inner }
@@ -2381,19 +2729,44 @@ impl OverlayStack {
             String,
         >,
     ) -> Result<OverlayId, OverlayError> {
-        let owner = self
-            .inner
-            .try_borrow()
-            .map_err(|_| OverlayError::StackBusy)?
-            .owner;
+        let (owner, needs_bookmark) = {
+            let inner = self
+                .inner
+                .try_borrow()
+                .map_err(|_| OverlayError::StackBusy)?;
+            (
+                inner.owner,
+                request.activating() && inner.focus_bookmark.is_none(),
+            )
+        };
+        if needs_bookmark
+            && let Some(bookmark) = capture_focus_bookmark(owner)
+            && let Ok(mut inner) = self.inner.try_borrow_mut()
+            && inner.focus_bookmark.is_none()
+        {
+            inner.focus_bookmark = Some(bookmark);
+        }
         let mut surface = OverlaySurface::create(request, owner, Rc::downgrade(&self.inner))?;
         let built = surface
-            .with_host(build_and_measure)
+            .with_host(|host| {
+                let res = build_and_measure(host);
+                if res.is_ok() && request.activating() && host.scene().focused().is_none() {
+                    let _ = host.focus_first_eligible();
+                }
+                let post_a11y = if res.is_ok() { host.sync_a11y() } else { None };
+                let announcements = host.take_pending_announcements();
+                (res, post_a11y, announcements)
+            })
             .ok_or(OverlayError::StackBusy)?;
-        let (size_dip, a11y_events) = built.map_err(|detail| OverlayError::Present { detail })?;
+        let (res, post_a11y, announcements) = built;
+        let (size_dip, a11y_events) = res.map_err(|detail| OverlayError::Present { detail })?;
         if let Some(events) = a11y_events {
             events.raise();
         }
+        if let Some(events) = post_a11y {
+            events.raise();
+        }
+        A11yShell::raise_pending_announcements(announcements);
         let placed = surface.place(request.anchor, size_dip, request.placement, request.metrics)?;
 
         let (id, _) = stack_op(&self.inner, |manager| {
@@ -2410,6 +2783,11 @@ impl OverlayStack {
         .ok_or(OverlayError::StackBusy)
         .and_then(|(events, id)| id.map(|id| (id, events)))?;
 
+        let prior_menu_count = self
+            .inner
+            .try_borrow()
+            .map_or(0, |inner| inner.menu_surface_count());
+
         if let Err(error) = surface.show() {
             drop(surface);
             let _ = stack_op(&self.inner, |manager| {
@@ -2418,19 +2796,41 @@ impl OverlayStack {
             return Err(error);
         }
 
-        let leftover = {
+        let overlay_hwnd = surface.hwnd();
+        let is_menu_role = surface.is_menu_role();
+        if let Some(anchor_node) = request.anchor_node {
+            let anchor_hwnd = if !request.anchor_host_hwnd.is_null() {
+                request.anchor_host_hwnd
+            } else {
+                owner
+            };
+            if !anchor_hwnd.is_null() && !overlay_hwnd.is_null() {
+                set_controller_for_link(anchor_hwnd, anchor_node, vec![overlay_hwnd]);
+                surface.controller_link = Some((anchor_hwnd, anchor_node));
+            }
+        }
+
+        let (leftover, installed) = {
             let mut inner = self
                 .inner
                 .try_borrow_mut()
                 .map_err(|_| OverlayError::StackBusy)?;
             if inner.manager.contains(id) {
                 inner.surfaces.insert(id, surface);
-                None
+                (None, true)
             } else {
-                Some(surface)
+                (Some(surface), false)
             }
         };
         drop(leftover);
+        if installed {
+            raise_overlay_opened_events(
+                overlay_hwnd,
+                request.kind,
+                is_menu_role,
+                prior_menu_count == 0,
+            );
+        }
         sync_hooks();
         Ok(id)
     }
@@ -2595,7 +2995,7 @@ impl OverlayStack {
 
 impl Drop for OverlayStack {
     fn drop(&mut self) {
-        let _ = stack_op(&self.inner, |manager| {
+        let _ = stack_op_with_focus_policy(&self.inner, false, |manager| {
             (manager.dismiss_all(DismissReason::Programmatic), ())
         });
         let leftovers: Vec<OverlaySurface> = self
@@ -2836,7 +3236,7 @@ unsafe extern "system" fn overlay_proc(
 ) -> LRESULT {
     match message {
         WM_GETOBJECT => {
-            if let Some(deferred) = handle_wm_getobject(hwnd, wparam, lparam) {
+            if let Some(deferred) = handle_wm_getobject_for_hwnd(hwnd, wparam, lparam) {
                 return deferred.into_lresult();
             }
             // SAFETY: Default handling for unclaimed object IDs.
@@ -2852,11 +3252,27 @@ unsafe extern "system" fn overlay_proc(
         }
         WM_GETDLGCODE => return DLGC_WANTALLKEYS as LRESULT,
         WM_PAINT => {
-            if let Some(host) = lookup_host(hwnd)
-                && let Ok(mut host) = host.try_borrow_mut()
-            {
-                let _ = host.handle_wm_paint();
-                return 0;
+            if let Some(host) = lookup_host(hwnd) {
+                let (painted, a11y_events, announcements) = match host.try_borrow_mut() {
+                    Ok(mut host) => {
+                        let _ = host.handle_wm_paint();
+                        if is_placeholder(hwnd) {
+                            let a11y = host.sync_a11y();
+                            let anns = host.take_pending_announcements();
+                            (true, a11y, anns)
+                        } else {
+                            (true, None, Vec::new())
+                        }
+                    }
+                    Err(_) => (false, None, Vec::new()),
+                };
+                if let Some(events) = a11y_events {
+                    events.raise();
+                }
+                A11yShell::raise_pending_announcements(announcements);
+                if painted {
+                    return 0;
+                }
             }
         }
         WM_PRINTCLIENT => {
@@ -2880,14 +3296,25 @@ unsafe extern "system" fn overlay_proc(
             }
         }
         WM_ACTIVATE if (wparam & 0xFFFF) as u32 == WA_INACTIVE => {
+            let other = lparam as HWND;
             if is_popup_overlay(hwnd) {
-                trigger_popup_dismiss(hwnd, DismissReason::Deactivated, false);
+                let owner = window_info(hwnd, |info| info.owner).unwrap_or(null_mut());
+                // Dismiss when activation leaves the owner+popup pair (another
+                // app or sibling window). Returning activation to `owner`
+                // itself is handled by `SceneHost` clicks / `WM_ENTERSIZEMOVE`
+                // and must NOT preempt UIA `ExpandCollapse.Collapse()`, which
+                // may reactivate `owner` before invoking `Collapse()`.
+                if other != owner {
+                    // SAFETY: Posting to our own live window.
+                    unsafe {
+                        PostMessageW(hwnd, OVERLAY_DEACTIVATE, 0, 0);
+                    }
+                }
                 return 0;
             }
             // Activation left the overlay chain (another app, or the owner
             // activated programmatically): light-dismiss after this sent
             // message returns.
-            let other = lparam as HWND;
             if !is_overlay_window(other) && is_overlay_window(hwnd) {
                 // SAFETY: Posting to our own live window.
                 unsafe {
@@ -2897,10 +3324,14 @@ unsafe extern "system" fn overlay_proc(
         }
         WM_KILLFOCUS => {
             if is_popup_overlay(hwnd) {
-                trigger_popup_dismiss(hwnd, DismissReason::Deactivated, false);
-                // SAFETY: Stop processing if the dismiss callback destroyed `hwnd`.
-                if unsafe { IsWindow(hwnd) } == 0 {
-                    return 0;
+                let next_focus = wparam as HWND;
+                let owner = window_info(hwnd, |info| info.owner).unwrap_or(null_mut());
+                if !next_focus.is_null() && next_focus != owner {
+                    // SAFETY: Posting to our own live window; defers dismissal
+                    // out of the sent `WM_KILLFOCUS`.
+                    unsafe {
+                        PostMessageW(hwnd, OVERLAY_DEACTIVATE, 0, 0);
+                    }
                 }
             }
         }
@@ -2950,6 +3381,8 @@ unsafe extern "system" fn overlay_proc(
                     DismissReason::Deactivated
                 };
                 let _ = stack_deactivate(&stack, reason);
+            } else if is_popup_overlay(hwnd) {
+                trigger_popup_dismiss(hwnd, DismissReason::Deactivated, false);
             }
             return 0;
         }
@@ -2986,20 +3419,30 @@ unsafe extern "system" fn overlay_proc(
 
     if let Some(host) = lookup_host(hwnd) {
         let is_popup = is_popup_overlay(hwnd);
-        let (handled, a11y_events, has_wire_events, popup_wire_events, needs_focus) =
+        let (handled, a11y_events, announcements, has_wire_events, popup_wire_events, needs_focus) =
             match host.try_borrow_mut() {
                 Ok(mut host) => {
                     let (handled, a11y) = host.handle_message(message, wparam, lparam);
+                    let anns = host.take_pending_announcements();
                     let focus = host.take_pending_hwnd_focus();
                     if is_popup {
                         let events = host.drain_wire_events();
-                        (handled, a11y, false, events, focus)
+                        (handled, a11y, anns, false, events, focus)
                     } else {
                         let has_events = !host.pending_wire_events.is_empty();
-                        (handled, a11y, has_events, Vec::new(), focus)
+                        (handled, a11y, anns, has_events, Vec::new(), focus)
                     }
                 }
-                Err(_) => (false, None, false, Vec::new(), false),
+                Err(_) => {
+                    if message == SCENE_A11Y_ACTION {
+                        // SAFETY: Re-post so queued UIA actions are never dropped while busy.
+                        unsafe {
+                            PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0);
+                        }
+                        return 0;
+                    }
+                    (false, None, Vec::new(), false, Vec::new(), false)
+                }
             };
         if needs_focus && window_info(hwnd, |info| info.activating) == Some(true) {
             // SAFETY: Claim keyboard focus for this overlay outside borrows.
@@ -3010,6 +3453,7 @@ unsafe extern "system" fn overlay_proc(
         if let Some(events) = a11y_events {
             events.raise();
         }
+        A11yShell::raise_pending_announcements(announcements);
         if is_popup {
             if !popup_wire_events.is_empty() {
                 // Temporarily take the event callback out of `OVERLAY_WINDOWS` so

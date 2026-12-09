@@ -24,7 +24,8 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
-use host_scene::NodeId;
+use host_scene::{A11yAnnouncement, NodeId};
+use windows::Win32::UI::Accessibility::IRawElementProviderSimple;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
@@ -38,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::Result;
 use crate::wire::{Key as WireKey, Kind as WireKind, Node as WireNode, Tree as WireTree};
 
+use super::super::a11y::A11yShell;
 use super::super::system_facts::SystemFacts;
 use super::super::tokens::SceneTokens;
 use super::super::{SceneHost, SceneWireEvent};
@@ -528,6 +530,57 @@ fn overlay_ancestor_depth(tree: &WireTree, key: WireKey, open_set: &HashSet<Wire
     depth
 }
 
+fn find_anchor_wire_key(tree: &WireTree, key: WireKey) -> Option<WireKey> {
+    if !tree.contains(key) {
+        return None;
+    }
+    if is_overlay_node(tree, key) {
+        let mut cur = tree.parent(key);
+        while let Some(p) = cur {
+            if !tree.contains(p) {
+                return None;
+            }
+            if matches!(&tree.node(p).kind, WireKind::Element(tag) if !tag.is_empty()) {
+                return Some(p);
+            }
+            cur = tree.parent(p);
+        }
+        None
+    } else {
+        Some(key)
+    }
+}
+
+fn find_autofocus_wire_key(tree: &WireTree, root_key: WireKey) -> Option<WireKey> {
+    let mut stack = vec![root_key];
+    while let Some(k) = stack.pop() {
+        if !tree.contains(k) {
+            continue;
+        }
+        if k != root_key && is_overlay_node(tree, k) {
+            continue;
+        }
+        let node = tree.node(k);
+        if parse_bool_attr(node.attr("autofocus")) == Some(true) {
+            return Some(k);
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+fn focus_initial_overlay_node(host: &mut SceneHost, tree: &WireTree, root_key: WireKey) {
+    if let Some(af_key) = find_autofocus_wire_key(tree, root_key) {
+        let _ = host.focus_node_or_first(NodeId(af_key as u64));
+        if host.scene().focused().is_some() {
+            return;
+        }
+    }
+    let _ = host.focus_first_eligible();
+}
+
 fn lparam_point(lparam: LPARAM) -> POINT {
     POINT {
         x: i32::from((lparam as u32 & 0xFFFF) as i16),
@@ -863,7 +916,7 @@ impl OverlayBridge {
                 .map(|a| a.id)
             {
                 let host_rc = self.active[&key].host.clone();
-                let (size_dip, a11y_events) = {
+                let (size_dip, a11y_events, announcements) = {
                     let mut host = host_rc
                         .try_borrow_mut()
                         .map_err(|_| "overlay scene host is busy".to_owned())?;
@@ -871,12 +924,14 @@ impl OverlayBridge {
                     host.set_title(&spec.title);
                     host.set_tokens(self.tokens.clone());
                     let a11y = host.sync_wire_tree(tree, key)?;
+                    let anns = host.take_pending_announcements();
                     let size = measure_overlay_dip(&mut host, wire_node, &spec, metrics);
-                    (size, a11y)
+                    (size, a11y, anns)
                 };
                 if let Some(events) = a11y_events {
                     events.raise();
                 }
+                A11yShell::raise_pending_announcements(announcements);
                 self.stack
                     .reposition(existing_id, anchor, size_dip, spec.placement, Some(metrics))
                     .map_err(|err| err.to_string())?;
@@ -917,6 +972,10 @@ impl OverlayBridge {
             request.transient_backdrop =
                 spec.backdrop == WireOverlayBackdrop::Acrylic && spec.kind != OverlayKind::Dialog;
             request.modal = spec.modal;
+            request.anchor_host_hwnd = parent_id
+                .and_then(|pid| self.stack.hwnd(pid))
+                .unwrap_or(self.owner_hwnd);
+            request.anchor_node = find_anchor_wire_key(tree, key).map(|k| NodeId(k as u64));
 
             let id = self
                 .stack
@@ -925,6 +984,9 @@ impl OverlayBridge {
                     host.set_title(&spec.title);
                     host.set_tokens(self.tokens.clone());
                     let a11y = host.sync_wire_tree(tree, key)?;
+                    if request.focusable {
+                        focus_initial_overlay_node(host, tree, key);
+                    }
                     let size = measure_overlay_dip(host, wire_node, &spec, metrics);
                     Ok((size, a11y))
                 })
@@ -977,17 +1039,20 @@ impl OverlayBridge {
                 .map(|a| a.id)
             {
                 let host_rc = self.active[&tip_key].host.clone();
-                let (size_dip, a11y_events) = {
+                let (size_dip, a11y_events, announcements) = {
                     let mut host = host_rc
                         .try_borrow_mut()
                         .map_err(|_| "overlay scene host is busy".to_owned())?;
                     host.set_dpi(dpi);
                     host.set_tokens(self.tokens.clone());
-                    host.sync_plain_tooltip(&tip_text, dark)
+                    let (size, a11y) = host.sync_plain_tooltip(&tip_text, dark);
+                    let anns = host.take_pending_announcements();
+                    (size, a11y, anns)
                 };
                 if let Some(events) = a11y_events {
                     events.raise();
                 }
+                A11yShell::raise_pending_announcements(announcements);
                 self.stack
                     .reposition(existing_id, anchor, size_dip, spec.placement, Some(metrics))
                     .map_err(|err| err.to_string())?;
@@ -1008,6 +1073,8 @@ impl OverlayBridge {
                 request.dark = dark;
                 request.transient_backdrop = true;
                 request.modal = false;
+                request.anchor_host_hwnd = self.owner_hwnd;
+                request.anchor_node = Some(NodeId(tip_key as u64));
 
                 let id = self
                     .stack
@@ -1049,6 +1116,20 @@ impl OverlayBridge {
         }
 
         std::mem::take(&mut self.pending_events)
+    }
+
+    /// Drain queued imperative UIA announcements (`a11y-announce`) from all
+    /// currently live overlay `SceneHost`s.
+    pub(crate) fn take_pending_announcements(
+        &mut self,
+    ) -> Vec<(Option<IRawElementProviderSimple>, A11yAnnouncement)> {
+        let mut out = Vec::new();
+        for entry in self.active.values() {
+            if let Ok(mut host) = entry.host.try_borrow_mut() {
+                out.extend(host.take_pending_announcements());
+            }
+        }
+        out
     }
 
     /// Forward owner window messages (move, resize, deactivate, cancel-mode,

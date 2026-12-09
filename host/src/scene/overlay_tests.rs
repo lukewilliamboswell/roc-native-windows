@@ -2313,3 +2313,528 @@ fn bridge_live_uia_menu_item_invoke() {
         std::panic::resume_unwind(payload);
     }
 }
+
+#[test]
+fn bridge_live_uia_focus_bookmark_controller_for_and_lifecycle_events() {
+    use super::SceneHandle;
+    use super::a11y::{A11yShell, handle_wm_getobject_for_hwnd, is_placeholder};
+    use super::overlay::bridge::OverlayBridge;
+    use crate::win32::SCENE_A11Y_ACTION;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationEventHandler, IUIAutomationEventHandler_Impl, TreeScope_Subtree, UIA_EVENT_ID,
+        UIA_MenuClosedEventId, UIA_MenuOpenedEventId, UIA_Window_WindowClosedEventId,
+        UIA_Window_WindowOpenedEventId,
+    };
+    use windows::core::{Ref, Result as WinResult, implement};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_APP, WM_GETOBJECT, WM_KEYDOWN, WM_PAINT};
+
+    const WM_RUN_OVERLAY_CMD: u32 = WM_APP + 193;
+    const OWNER_SCENE_CLASS: *const u16 = w!("RocOverlayUiaContinuityOwner");
+
+    #[implement(IUIAutomationEventHandler)]
+    struct LifecycleCollector {
+        events: Arc<Mutex<Vec<UIA_EVENT_ID>>>,
+    }
+
+    #[allow(non_snake_case)]
+    impl IUIAutomationEventHandler_Impl for LifecycleCollector_Impl {
+        fn HandleAutomationEvent(
+            &self,
+            _sender: Ref<IUIAutomationElement>,
+            eventid: UIA_EVENT_ID,
+        ) -> WinResult<()> {
+            if let Ok(mut guard) = self.events.lock() {
+                guard.push(eventid);
+            }
+            Ok(())
+        }
+    }
+
+    type OverlayCmdFn = Box<dyn FnOnce(&SceneHandle, &mut OverlayBridge, &mut WireTree) + Send>;
+    type OverlayCmd = (OverlayCmdFn, mpsc::Sender<()>);
+    type OwnerTestState = (
+        SceneHandle,
+        OverlayBridge,
+        WireTree,
+        Arc<Mutex<Vec<OverlayCmd>>>,
+    );
+
+    thread_local! {
+        static TEST_OWNER_STATE: RefCell<Option<OwnerTestState>> =
+            const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn owner_scene_wndproc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_GETOBJECT
+            && let Some(deferred) = handle_wm_getobject_for_hwnd(hwnd, wparam, lparam)
+        {
+            return deferred.into_lresult();
+        }
+        if message == WM_PAINT
+            && let Some(host) = lookup_host(hwnd)
+        {
+            let (a11y, anns) = match host.try_borrow_mut() {
+                Ok(mut h) => {
+                    let _ = h.handle_wm_paint();
+                    if is_placeholder(hwnd) {
+                        (h.sync_a11y(), h.take_pending_announcements())
+                    } else {
+                        (None, Vec::new())
+                    }
+                }
+                Err(_) => (None, Vec::new()),
+            };
+            if let Some(ev) = a11y {
+                ev.raise();
+            }
+            A11yShell::raise_pending_announcements(anns);
+            return 0;
+        }
+        if message == SCENE_A11Y_ACTION
+            && let Some(host) = lookup_host(hwnd)
+        {
+            let (a11y, anns) = match host.try_borrow_mut() {
+                Ok(mut h) => {
+                    let (_, a11y) = h.handle_message(message, wparam, lparam);
+                    (a11y, h.take_pending_announcements())
+                }
+                Err(_) => {
+                    // SAFETY: Re-post while busy.
+                    unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
+                    return 0;
+                }
+            };
+            if let Some(ev) = a11y {
+                ev.raise();
+            }
+            A11yShell::raise_pending_announcements(anns);
+            return 0;
+        }
+        if message == WM_RUN_OVERLAY_CMD {
+            let cmds: Vec<OverlayCmd> = TEST_OWNER_STATE.with(|slot| {
+                let borrow = slot.borrow();
+                let Some((_, _, _, queue)) = borrow.as_ref() else {
+                    return Vec::new();
+                };
+                queue
+                    .lock()
+                    .map(|mut g| g.drain(..).collect())
+                    .unwrap_or_default()
+            });
+            for (cmd, done) in cmds {
+                let mut entry = TEST_OWNER_STATE.with(|slot| slot.borrow_mut().take());
+                if let Some((ref handle, ref mut bridge, ref mut tree, _)) = entry {
+                    cmd(handle, bridge, tree);
+                }
+                TEST_OWNER_STATE.with(|slot| {
+                    *slot.borrow_mut() = entry;
+                });
+                let _ = done.send(());
+            }
+            return 0;
+        }
+        if message == WM_CLOSE {
+            TEST_OWNER_STATE.with(|slot| {
+                if let Some((_, ref mut bridge, _, _)) = *slot.borrow_mut() {
+                    bridge.dismiss_all();
+                }
+            });
+            // SAFETY: Destroy our own test owner window.
+            unsafe { DestroyWindow(hwnd) };
+            return 0;
+        }
+        if message == WM_DESTROY {
+            TEST_OWNER_STATE.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            // SAFETY: Exit this test thread's message loop.
+            unsafe { PostQuitMessage(0) };
+            return 0;
+        }
+        // SAFETY: Standard default window procedure.
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    let cmds: Arc<Mutex<Vec<OverlayCmd>>> = Arc::new(Mutex::new(Vec::new()));
+    let ui_cmds = Arc::clone(&cmds);
+    let (ready_tx, ready_rx) = mpsc::channel::<(usize, usize, usize, usize, usize, usize)>();
+
+    let ui_thread = std::thread::spawn(move || {
+        // SAFETY: Create a live owner window backed by `SceneHandle` + `OverlayBridge`.
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(owner_scene_wndproc),
+                hInstance: instance,
+                lpszClassName: OWNER_SCENE_CLASS,
+                ..WNDCLASSEXW::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let owner = CreateWindowExW(
+                0,
+                OWNER_SCENE_CLASS,
+                w!("Overlay UIA Continuity Owner"),
+                WS_OVERLAPPEDWINDOW,
+                60,
+                60,
+                640,
+                480,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!owner.is_null(), "CreateWindowExW failed");
+
+            let mut tree = WireTree::new();
+            let mut c = Commands::new();
+            c.element(1, 0, 0, "prim-box")
+                .attr(1, "layout-dir", Some("column"))
+                .attr(1, "layout-w", Some("100%"))
+                .attr(1, "layout-h", Some("100%"))
+                // Opener 1: Menu button hosting a child menu overlay
+                .element(2, 1, 0, "prim-box")
+                .attr(2, "layout-w", Some("160"))
+                .attr(2, "layout-h", Some("32"))
+                .attr(2, "focusable", Some("true"))
+                .attr(2, "a11y-role", Some("button"))
+                .attr(2, "a11y-name", Some("Theme actions"))
+                .attr(2, "a11y-actions", Some("click,focus"))
+                .element(3, 2, 0, "prim-box")
+                .attr(3, "overlay-kind", Some("menu"))
+                .attr(3, "overlay-open", Some("false"))
+                .attr(3, "overlay-placement", Some("bottom-start"))
+                .attr(3, "a11y-role", Some("menu"))
+                .attr(3, "a11y-name", Some("Theme menu"))
+                .attr(3, "layout-dir", Some("column"))
+                .attr(3, "layout-w", Some("180"))
+                .attr(3, "fill", Some("#F9F9F9FF"))
+                .element(4, 3, 0, "prim-box")
+                .attr(4, "layout-w", Some("100%"))
+                .attr(4, "layout-h", Some("32"))
+                .attr(4, "focusable", Some("true"))
+                .attr(4, "a11y-role", Some("menu-item"))
+                .attr(4, "a11y-name", Some("Light mode"))
+                .attr(4, "a11y-actions", Some("click,focus"))
+                // Opener 2: Dialog opener hosting a modal dialog with an autofocus second button
+                .element(5, 1, 0, "prim-box")
+                .attr(5, "layout-w", Some("160"))
+                .attr(5, "layout-h", Some("32"))
+                .attr(5, "focusable", Some("true"))
+                .attr(5, "a11y-role", Some("button"))
+                .attr(5, "a11y-name", Some("Open dialog"))
+                .attr(5, "a11y-actions", Some("click,focus"))
+                .element(6, 5, 0, "prim-box")
+                .attr(6, "overlay-kind", Some("dialog"))
+                .attr(6, "overlay-open", Some("false"))
+                .attr(6, "overlay-placement", Some("center"))
+                .attr(6, "overlay-modal", Some("true"))
+                .attr(6, "a11y-role", Some("dialog"))
+                .attr(6, "a11y-modal", Some("true"))
+                .attr(6, "a11y-name", Some("Settings dialog"))
+                .attr(6, "layout-dir", Some("column"))
+                .attr(6, "layout-w", Some("320"))
+                .attr(6, "layout-h", Some("180"))
+                .attr(6, "fill", Some("#FFFFFFFF"))
+                .element(7, 6, 0, "prim-box")
+                .attr(7, "layout-w", Some("120"))
+                .attr(7, "layout-h", Some("32"))
+                .attr(7, "focusable", Some("true"))
+                .attr(7, "a11y-role", Some("button"))
+                .attr(7, "a11y-name", Some("Cancel"))
+                .element(8, 6, 0, "prim-box")
+                .attr(8, "layout-w", Some("120"))
+                .attr(8, "layout-h", Some("32"))
+                .attr(8, "focusable", Some("true"))
+                .attr(8, "autofocus", Some("true"))
+                .attr(8, "a11y-role", Some("button"))
+                .attr(8, "a11y-name", Some("Confirm"));
+            c.apply(&mut tree).expect("apply owner tree");
+
+            let root_key = tree.key(1).unwrap();
+            let menu_btn_key = tree.key(2).unwrap();
+            let menu_key = tree.key(3).unwrap();
+            let menu_item_key = tree.key(4).unwrap();
+            let dialog_key = tree.key(6).unwrap();
+            let confirm_key = tree.key(8).unwrap();
+
+            let handle = SceneHandle::new(owner, false, "Overlay UIA Continuity Owner".to_owned());
+            {
+                let mut host = handle.borrow_mut();
+                let _ = host.sync_wire_tree(&tree, root_key).expect("sync owner");
+                let _ = host
+                    .scene_mut()
+                    .set_focus(Some(NodeId(menu_btn_key as u64)));
+                let _ = host.present();
+            }
+            let mut bridge = OverlayBridge::new(owner);
+            bridge.set_allow_dcomp(false);
+
+            TEST_OWNER_STATE.with(|slot| {
+                *slot.borrow_mut() = Some((handle, bridge, tree, ui_cmds));
+            });
+
+            ShowWindow(owner, SW_SHOWNOACTIVATE);
+            ready_tx
+                .send((
+                    owner as usize,
+                    menu_btn_key,
+                    menu_key,
+                    menu_item_key,
+                    dialog_key,
+                    confirm_key,
+                ))
+                .expect("send ready");
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+
+    let (owner_raw, menu_btn_key, menu_key, menu_item_key, dialog_key, confirm_key) = ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("UI thread ready");
+    let owner = owner_raw as HWND;
+
+    let run_ui = |f: OverlayCmdFn| {
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut guard) = cmds.lock() {
+            guard.push((f, tx));
+        }
+        // SAFETY: Post command message to live owner window.
+        unsafe { PostMessageW(owner, WM_RUN_OVERLAY_CMD, 0, 0) };
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for UI command");
+    };
+
+    let lifecycle_events: Arc<Mutex<Vec<UIA_EVENT_ID>>> = Arc::new(Mutex::new(Vec::new()));
+    let _apartment = crate::win32::com::Apartment::mta().expect("MTA COM apartment");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).expect("CUIAutomation");
+        let desktop_root = uia.GetRootElement().expect("GetRootElement");
+        let handler: IUIAutomationEventHandler = LifecycleCollector {
+            events: Arc::clone(&lifecycle_events),
+        }
+        .into();
+        for ev_id in [
+            UIA_MenuOpenedEventId,
+            UIA_MenuClosedEventId,
+            UIA_Window_WindowOpenedEventId,
+            UIA_Window_WindowClosedEventId,
+        ] {
+            uia.AddAutomationEventHandler(ev_id, &desktop_root, TreeScope_Subtree, None, &handler)
+                .expect("AddAutomationEventHandler");
+        }
+
+        let owner_el = uia
+            .ElementFromHandle(WinRsHwnd(owner))
+            .expect("ElementFromHandle(owner)");
+        let menu_btn = find_by_name(&uia, &owner_el, "Theme actions");
+
+        // 1. Open menu overlay -> deterministic initial focus, ControllerFor, MenuOpened.
+        let initial_menu_focus = Arc::new(Mutex::new(None));
+        let focus_capture = Arc::clone(&initial_menu_focus);
+        run_ui(Box::new(move |handle, bridge, tree| {
+            let mut c = Commands::new();
+            c.attr(3, "overlay-open", Some("true"));
+            c.apply(tree).unwrap();
+            let rect = handle
+                .borrow_mut()
+                .node_screen_rect(NodeId(menu_btn_key as u64));
+            bridge
+                .sync_from_wire(tree, &[menu_key, dialog_key], |_| rect, 1.0)
+                .expect("open menu");
+            let focused = bridge
+                .active_overlay_host(menu_key)
+                .and_then(|h| h.scene().focused());
+            *focus_capture.lock().unwrap() = focused;
+        }));
+        assert_eq!(
+            *initial_menu_focus.lock().unwrap(),
+            Some(NodeId(menu_item_key as u64)),
+            "opening menu overlay must deterministically focus first focusable item"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_controller = false;
+        while Instant::now() < deadline {
+            if let Ok(ctrl) = menu_btn.CurrentControllerFor()
+                && ctrl.Length().unwrap_or(0) == 1
+            {
+                saw_controller = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            saw_controller,
+            "open menu anchor button must expose ControllerFor pointing to menu HWND"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if lifecycle_events
+                .lock()
+                .is_ok_and(|g| g.contains(&UIA_MenuOpenedEventId))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lifecycle_events
+                .lock()
+                .unwrap()
+                .contains(&UIA_MenuOpenedEventId),
+            "opening Menu overlay must raise UIA_MenuOpenedEventId"
+        );
+
+        // 2. Dismiss menu via Escape -> MenuClosed, ControllerFor cleared, FocusBookmark restored!
+        let restored_focus = Arc::new(Mutex::new(None));
+        let restored_capture = Arc::clone(&restored_focus);
+        run_ui(Box::new(move |handle, bridge, _tree| {
+            // Mutate owner scene focus away while menu is open to verify FocusBookmark restores exact node.
+            {
+                let mut host = handle.borrow_mut();
+                let _ = host.scene_mut().set_focus(None);
+            }
+            assert!(bridge.handle_owner_message(WM_KEYDOWN, VK_ESCAPE as WPARAM, 0));
+            *restored_capture.lock().unwrap() = handle.borrow_mut().scene().focused();
+        }));
+        assert_eq!(
+            *restored_focus.lock().unwrap(),
+            Some(NodeId(menu_btn_key as u64)),
+            "dismissing menu via Escape must restore FocusBookmark to exact opener node"
+        );
+        let ctrl_after = menu_btn
+            .CurrentControllerFor()
+            .map(|a| a.Length().unwrap_or(0))
+            .unwrap_or(0);
+        assert_eq!(
+            ctrl_after, 0,
+            "ControllerFor must be cleared when menu closes"
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if lifecycle_events
+                .lock()
+                .is_ok_and(|g| g.contains(&UIA_MenuClosedEventId))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lifecycle_events
+                .lock()
+                .unwrap()
+                .contains(&UIA_MenuClosedEventId),
+            "closing Menu overlay must raise UIA_MenuClosedEventId"
+        );
+
+        // 3. Open modal Dialog -> autofocus="true" picks Confirm button, WindowOpened & WindowClosed fire.
+        let dialog_focus = Arc::new(Mutex::new(None));
+        let df_capture = Arc::clone(&dialog_focus);
+        run_ui(Box::new(move |_handle, bridge, tree| {
+            let mut c = Commands::new();
+            c.attr(3, "overlay-open", Some("false"))
+                .attr(6, "overlay-open", Some("true"));
+            c.apply(tree).unwrap();
+            bridge
+                .sync_from_wire(tree, &[menu_key, dialog_key], |_| None, 1.0)
+                .expect("open dialog");
+            let focused = bridge
+                .active_overlay_host(dialog_key)
+                .and_then(|h| h.scene().focused());
+            *df_capture.lock().unwrap() = focused;
+        }));
+        assert_eq!(
+            *dialog_focus.lock().unwrap(),
+            Some(NodeId(confirm_key as u64)),
+            "opening dialog must honor autofocus=\"true\" before ShowWindow"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if lifecycle_events
+                .lock()
+                .is_ok_and(|g| g.contains(&UIA_Window_WindowOpenedEventId))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lifecycle_events
+                .lock()
+                .unwrap()
+                .contains(&UIA_Window_WindowOpenedEventId),
+            "opening Dialog overlay must raise UIA_Window_WindowOpenedEventId"
+        );
+
+        let dialog_restored = Arc::new(Mutex::new(None));
+        let dr_capture = Arc::clone(&dialog_restored);
+        run_ui(Box::new(move |handle, bridge, tree| {
+            let mut c = Commands::new();
+            c.attr(6, "overlay-open", Some("false"));
+            c.apply(tree).unwrap();
+            bridge
+                .sync_from_wire(tree, &[menu_key, dialog_key], |_| None, 1.0)
+                .expect("close dialog");
+            *dr_capture.lock().unwrap() = handle.borrow_mut().scene().focused();
+        }));
+        assert_eq!(
+            *dialog_restored.lock().unwrap(),
+            Some(NodeId(menu_btn_key as u64)),
+            "closing modal dialog must restore FocusBookmark on owner"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if lifecycle_events
+                .lock()
+                .is_ok_and(|g| g.contains(&UIA_Window_WindowClosedEventId))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            lifecycle_events
+                .lock()
+                .unwrap()
+                .contains(&UIA_Window_WindowClosedEventId),
+            "closing Dialog overlay must raise UIA_Window_WindowClosedEventId"
+        );
+
+        for ev_id in [
+            UIA_MenuOpenedEventId,
+            UIA_MenuClosedEventId,
+            UIA_Window_WindowOpenedEventId,
+            UIA_Window_WindowClosedEventId,
+        ] {
+            let _ = uia.RemoveAutomationEventHandler(ev_id, &desktop_root, &handler);
+        }
+    }));
+
+    // SAFETY: Ask the UI thread to close its owner window and exit.
+    unsafe {
+        PostMessageW(owner, WM_CLOSE, 0, 0);
+    }
+    let _ = ui_thread.join();
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}

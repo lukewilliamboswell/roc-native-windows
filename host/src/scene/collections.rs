@@ -168,7 +168,6 @@ pub(crate) enum CollectionTarget {
 
 /// Selection mode for UIA `ISelectionItemProvider` actions on `DataGridWidget` cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum GridSelectMode {
     Select,
     AddToSelection,
@@ -1036,8 +1035,18 @@ impl ListViewWidget {
         self.row_key_slots.get(&format!("r:{row_key}")).copied()
     }
 
+    /// Return the `NodeId` exposing this `ListView`'s UIA collection role
+    /// (`table` / `list-box`) and owning its `VirtualCollectionSnapshot`.
+    #[must_use]
+    pub(crate) fn a11y_container_node_id(&self) -> NodeId {
+        if self.visible_label.is_empty() {
+            self.owner
+        } else {
+            collection_synth_id(self.owner_wire_key, SLOT_FRAME)
+        }
+    }
+
     /// Return the lock-free cached virtual collection snapshot (never cloned on scroll).
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn virtual_snapshot(&self) -> Arc<VirtualCollectionSnapshot> {
         Arc::clone(&self.virtual_snapshot)
@@ -2081,7 +2090,11 @@ impl ListViewWidget {
                     );
                     scene.set_attr(row_id, "a11y-row-index", &row_ordinal.to_string());
                     scene.set_attr(row_id, "a11y-row-count", &total_data_rows.to_string());
-                    scene.set_attr(row_id, "a11y-stable-key", &format!("r:{slot}"));
+                    scene.set_attr(
+                        row_id,
+                        "a11y-stable-key",
+                        &crate::scene::uia_ext::virtual_row_stable_key(container_id, slot),
+                    );
                     scene.set_attr(
                         row_id,
                         "a11y-disabled",
@@ -2200,7 +2213,11 @@ impl ListViewWidget {
                             scene.set_attr(
                                 cell_box_id,
                                 "a11y-stable-key",
-                                &format!("c:{slot}:{col_idx}"),
+                                &crate::scene::uia_ext::virtual_cell_stable_key(
+                                    container_id,
+                                    slot,
+                                    col_idx,
+                                ),
                             );
                         } else {
                             scene.set_attr(cell_box_id, "a11y-role", "generic");
@@ -2712,8 +2729,18 @@ impl TreeViewWidget {
         }
     }
 
+    /// Return the `NodeId` exposing this `TreeView`'s UIA collection role
+    /// (`tree`) and owning its `VirtualCollectionSnapshot`.
+    #[must_use]
+    pub(crate) fn a11y_container_node_id(&self) -> NodeId {
+        if self.visible_label.is_empty() {
+            self.owner
+        } else {
+            collection_synth_id(self.owner_wire_key, SLOT_FRAME)
+        }
+    }
+
     /// Return the lock-free cached virtual collection snapshot (never cloned on scroll).
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn virtual_snapshot(&self) -> Arc<VirtualCollectionSnapshot> {
         Arc::clone(&self.virtual_snapshot)
@@ -3640,7 +3667,12 @@ impl TreeViewWidget {
                 },
             );
             scene.set_attr(row_id, "a11y-level", &(row.depth + 1).to_string());
-            scene.set_attr(row_id, "a11y-stable-key", &format!("r:{slot}"));
+            scene.set_attr(row_id, "a11y-row-index", &vis_idx.to_string());
+            scene.set_attr(
+                row_id,
+                "a11y-stable-key",
+                &crate::scene::uia_ext::virtual_row_stable_key(container_id, slot),
+            );
             scene.set_attr(
                 row_id,
                 "a11y-selected",
@@ -4500,8 +4532,35 @@ impl DataGridWidget {
         ))
     }
 
+    /// Return the `NodeId` exposing this `DataGrid`'s UIA collection role
+    /// (`grid` / `tree-grid`) and owning its `VirtualCollectionSnapshot`.
+    #[must_use]
+    pub(crate) fn a11y_container_node_id(&self) -> NodeId {
+        if self.visible_label.is_empty() {
+            self.owner
+        } else {
+            collection_synth_id(self.owner_wire_key, SLOT_FRAME)
+        }
+    }
+
+    /// Resolve a materialized synthetic row `NodeId` to its current logical row index.
+    #[must_use]
+    pub(crate) fn row_index_for_node(&self, node: NodeId) -> Option<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| {
+                self.row_key_slots.get(&row.key).is_some_and(|&slot| {
+                    collection_synth_id(
+                        self.owner_wire_key,
+                        SLOT_ROW_BASE + u64::from(slot) * SLOT_ROW_STRIDE,
+                    ) == node
+                })
+            })
+            .map(|(idx, _)| idx)
+    }
+
     /// Return the lock-free cached virtual collection snapshot (never cloned on scroll).
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn virtual_snapshot(&self) -> Arc<VirtualCollectionSnapshot> {
         Arc::clone(&self.virtual_snapshot)
@@ -6322,7 +6381,11 @@ impl DataGridWidget {
             scene.set_attr(row_id, "a11y-name", &row_a11y_name);
             scene.set_attr(row_id, "a11y-row-index", &row_idx.to_string());
             scene.set_attr(row_id, "a11y-row-count", &total_rows.to_string());
-            scene.set_attr(row_id, "a11y-stable-key", &format!("r:{slot}"));
+            scene.set_attr(
+                row_id,
+                "a11y-stable-key",
+                &crate::scene::uia_ext::virtual_row_stable_key(container_id, slot),
+            );
             scene.set_attr(
                 row_id,
                 "a11y-disabled",
@@ -6491,7 +6554,11 @@ impl DataGridWidget {
                 scene.set_attr(cell_id, "a11y-col-index", &col_idx.to_string());
                 scene.set_attr(cell_id, "a11y-row-count", &total_rows.to_string());
                 scene.set_attr(cell_id, "a11y-col-count", &total_cols.to_string());
-                scene.set_attr(cell_id, "a11y-stable-key", &format!("c:{slot}:{col_idx}"));
+                scene.set_attr(
+                    cell_id,
+                    "a11y-stable-key",
+                    &crate::scene::uia_ext::virtual_cell_stable_key(container_id, slot, col_idx),
+                );
                 scene.set_attr(
                     cell_id,
                     "a11y-selected",

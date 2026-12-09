@@ -37,10 +37,12 @@ use std::rc::{Rc, Weak};
 use std::time::Instant;
 
 use accesskit_windows::QueuedEvents;
+use host_a11y::{ScrollAmount as HostScrollAmount, VirtualCollectionSnapshot};
 use host_scene::{
-    A11yRole, CursorKind, GestureSource, Key as SceneKey, Modifiers, NodeId, NodeKind,
-    PointerButton, PointerKind, Scene, SceneEvent, ViewportGesture, ViewportPhase,
+    A11yAnnouncement, A11yRole, CursorKind, GestureSource, Key as SceneKey, Modifiers, NodeId,
+    NodeKind, PointerButton, PointerKind, Scene, SceneEvent, ViewportGesture, ViewportPhase,
 };
+use windows::Win32::UI::Accessibility::IRawElementProviderSimple;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, HDC, PAINTSTRUCT, ScreenToClient,
@@ -78,8 +80,9 @@ use self::choice::{
     ChoiceKind, ChoicePalette, ChoiceTarget, ChoiceWidget, OpenComboPopup, is_synth_choice_node,
 };
 use self::collections::{
-    CollectionKind, CollectionTarget, DataGridPalette, DataGridWidget, GridEditorState, ListItem,
-    ListViewPalette, ListViewWidget, TreeViewPalette, TreeViewWidget, is_synth_collection_node,
+    CollectionKind, CollectionTarget, DataGridPalette, DataGridWidget, GridEditorState,
+    GridSelectMode, ListItem, ListViewPalette, ListViewWidget, TreeViewPalette, TreeViewWidget,
+    is_synth_collection_node,
 };
 use self::compositor::Compositor;
 use self::icu::IcuWordBreaker;
@@ -188,27 +191,38 @@ pub(crate) fn enqueue_external_wire_event(owner_hwnd: HWND, event: SceneWireEven
 /// Called by a `ScenePopup` dismiss callback to clear the owning `combo-box`'s
 /// open popup state and update `a11y-expanded="false"`.
 pub(crate) fn on_combo_popup_dismissed(owner_hwnd: HWND, owner_node: NodeId) {
-    let a11y_events = lookup_host(owner_hwnd).and_then(|host| {
-        let Ok(mut h) = host.try_borrow_mut() else {
-            return None;
-        };
-        if h.open_combo_popup
-            .as_ref()
-            .is_some_and(|p| p.owner_node == owner_node)
-        {
-            h.open_combo_popup = None;
-        }
-        let SceneHost { choices, scene, .. } = &mut *h;
-        if let Some(widget) = choices.get_mut(&owner_node) {
-            widget.popup_open = false;
-            widget.refresh_combo_header_visual(scene);
-        }
-        let _ = h.present_if_dirty();
-        h.sync_a11y()
-    });
+    let (a11y_events, announcements) = lookup_host(owner_hwnd)
+        .and_then(|host| {
+            let Ok(mut h) = host.try_borrow_mut() else {
+                return None;
+            };
+            if h.open_combo_popup
+                .as_ref()
+                .is_some_and(|p| p.owner_node == owner_node)
+            {
+                h.open_combo_popup = None;
+            }
+            let header_id = {
+                let SceneHost { choices, scene, .. } = &mut *h;
+                choices.get_mut(&owner_node).map(|widget| {
+                    widget.popup_open = false;
+                    widget.refresh_combo_header_visual(scene);
+                    widget.control_node_id()
+                })
+            };
+            if let Some(header_id) = header_id {
+                h.a11y.set_controller_for(header_id, Vec::new());
+            }
+            let _ = h.present_if_dirty();
+            let a11y = h.sync_a11y();
+            let anns = h.take_pending_announcements();
+            Some((a11y, anns))
+        })
+        .unwrap_or((None, Vec::new()));
     if let Some(events) = a11y_events {
         events.raise();
     }
+    A11yShell::raise_pending_announcements(announcements);
 }
 
 /// Look up a live `SceneHost` registered for `hwnd` on the current UI thread.
@@ -306,6 +320,57 @@ impl CollectionWidget {
             Self::ListView(w) => w.scroll_node_id(),
             Self::TreeView(w) => w.scroll_node_id(),
             Self::DataGrid(w) => w.focus_node_id(),
+        }
+    }
+
+    const fn scroll_node_id(&self) -> NodeId {
+        match self {
+            Self::ListView(w) => w.scroll_node_id(),
+            Self::TreeView(w) => w.scroll_node_id(),
+            Self::DataGrid(w) => w.scroll_node_id(),
+        }
+    }
+
+    fn a11y_container_node_id(&self) -> NodeId {
+        match self {
+            Self::ListView(w) => w.a11y_container_node_id(),
+            Self::TreeView(w) => w.a11y_container_node_id(),
+            Self::DataGrid(w) => w.a11y_container_node_id(),
+        }
+    }
+
+    fn virtual_snapshot(&self) -> std::sync::Arc<VirtualCollectionSnapshot> {
+        match self {
+            Self::ListView(w) => w.virtual_snapshot(),
+            Self::TreeView(w) => w.virtual_snapshot(),
+            Self::DataGrid(w) => w.virtual_snapshot(),
+        }
+    }
+
+    fn realize_row(
+        &mut self,
+        row_index: usize,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        match self {
+            Self::ListView(w) => w.realize_row(row_index, scene, targets),
+            Self::TreeView(w) => w.realize_row(row_index, scene, targets),
+            Self::DataGrid(w) => w.realize_row(row_index, scene, targets),
+        }
+    }
+
+    fn set_viewport(
+        &mut self,
+        scroll_y: f32,
+        viewport_h: f32,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        match self {
+            Self::ListView(w) => w.set_viewport(scroll_y, viewport_h, scene, targets),
+            Self::TreeView(w) => w.set_viewport(scroll_y, viewport_h, scene, targets),
+            Self::DataGrid(w) => w.set_viewport(scroll_y, viewport_h, scene, targets),
         }
     }
 
@@ -460,6 +525,12 @@ pub(crate) struct SceneHost {
     choice_targets: HashMap<NodeId, ChoiceTarget>,
     collections: HashMap<NodeId, CollectionWidget>,
     collection_targets: HashMap<NodeId, CollectionTarget>,
+    /// Tracks the currently registered UIA container `NodeId` per collection
+    /// owner so `A11yShell::set_virtual_collection` stays exact across label changes and removals.
+    collection_a11y_containers: HashMap<NodeId, NodeId>,
+    /// `(container_node, row_index)` realizations waiting to signal
+    /// `A11yShell::notify_realize_complete` once layout + `a11y.sync` complete.
+    pending_realize_completions: Vec<(NodeId, usize)>,
     split_panes: HashMap<NodeId, SplitPaneWidget>,
     split_targets: HashMap<NodeId, SplitTarget>,
     /// Maps synced scene nodes inside a `spec-kind="context-menu"` subtree to
@@ -522,6 +593,8 @@ impl SceneHost {
             choice_targets: HashMap::new(),
             collections: HashMap::new(),
             collection_targets: HashMap::new(),
+            collection_a11y_containers: HashMap::new(),
+            pending_realize_completions: Vec::new(),
             split_panes: HashMap::new(),
             split_targets: HashMap::new(),
             context_menu_targets: HashMap::new(),
@@ -535,13 +608,11 @@ impl SceneHost {
     }
 
     /// Borrow the underlying `host_scene::Scene`.
-    #[cfg(test)]
     pub(crate) fn scene(&self) -> &Scene {
         &self.scene
     }
 
     /// Mutably borrow the underlying `host_scene::Scene`.
-    #[cfg(test)]
     pub(crate) fn scene_mut(&mut self) -> &mut Scene {
         &mut self.scene
     }
@@ -850,6 +921,7 @@ impl SceneHost {
             }
             if let Some(mut widget) = self.collections.remove(&id) {
                 widget.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+                self.clear_collection_virtual_snapshot(id);
             }
             if let Some(mut widget) = self.split_panes.remove(&id) {
                 widget.remove_from_scene(&mut self.scene, &mut self.split_targets);
@@ -937,6 +1009,7 @@ impl SceneHost {
             }
             if let Some(mut prev_coll) = self.collections.remove(&id) {
                 prev_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+                self.clear_collection_virtual_snapshot(id);
             }
             if let Some(mut prev_split) = self.split_panes.remove(&id) {
                 prev_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
@@ -952,6 +1025,7 @@ impl SceneHost {
         {
             if let Some(mut old_coll) = self.collections.remove(&id) {
                 old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+                self.clear_collection_virtual_snapshot(id);
             }
             if let Some(mut old_split) = self.split_panes.remove(&id) {
                 old_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
@@ -1061,6 +1135,7 @@ impl SceneHost {
                 self.ensure_fonts_for_collection(&widget);
             }
             self.collections.insert(id, widget);
+            self.sync_collection_virtual_snapshot(id);
             sync_res?;
             return Ok(Some(id));
         }
@@ -1085,6 +1160,7 @@ impl SceneHost {
             }
             if let Some(mut old_coll) = self.collections.remove(&id) {
                 old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+                self.clear_collection_virtual_snapshot(id);
             }
 
             // Preserve explicit outer container sizing/positioning attrs if specified on wire.
@@ -1152,6 +1228,7 @@ impl SceneHost {
         }
         if let Some(mut old_coll) = self.collections.remove(&id) {
             old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+            self.clear_collection_virtual_snapshot(id);
         }
         if let Some(mut old_split) = self.split_panes.remove(&id) {
             old_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
@@ -1448,10 +1525,51 @@ impl SceneHost {
     pub(crate) fn close_combo_popup(&mut self, restore_owner_focus: bool) {
         if let Some(mut popup) = self.open_combo_popup.take() {
             let owner_node = popup.owner_node;
+            let header_id = self
+                .choices
+                .get(&owner_node)
+                .map(ChoiceWidget::control_node_id);
+            if let Some(header_id) = header_id {
+                self.a11y.set_controller_for(header_id, Vec::new());
+            }
             popup.close(restore_owner_focus);
             if let Some(widget) = self.choices.get_mut(&owner_node) {
                 widget.popup_open = false;
                 widget.refresh_combo_header_visual(&mut self.scene);
+            }
+            if restore_owner_focus && let Some(header_id) = header_id {
+                let _ = self.scene.set_focus(Some(header_id));
+            }
+        }
+    }
+
+    fn open_combo_popup(&mut self, owner: NodeId) {
+        if self
+            .open_combo_popup
+            .as_ref()
+            .is_some_and(|p| p.owner_node == owner)
+        {
+            return;
+        }
+        self.close_combo_popup(false);
+        let scale = self.scale();
+        let allow_dcomp = self.allow_dcomp;
+        let Some(widget) = self.choices.get(&owner) else {
+            return;
+        };
+        if widget.kind != ChoiceKind::ComboBox || widget.disabled || widget.options.is_empty() {
+            return;
+        }
+        let header_id = widget.control_node_id();
+        if let Ok(popup) = OpenComboPopup::open(self.hwnd, &self.scene, scale, widget, allow_dcomp)
+        {
+            self.open_combo_popup = Some(popup);
+            if let Some(widget) = self.choices.get_mut(&owner) {
+                widget.popup_open = true;
+                widget.refresh_combo_header_visual(&mut self.scene);
+            }
+            if let Some(popup_hwnd) = overlay::active_popup_hwnd_for_owner(self.hwnd) {
+                self.a11y.set_controller_for(header_id, vec![popup_hwnd]);
             }
         }
     }
@@ -1465,22 +1583,30 @@ impl SceneHost {
             self.close_combo_popup(true);
             return;
         }
-        self.close_combo_popup(false);
-        let scale = self.scale();
-        let allow_dcomp = self.allow_dcomp;
-        let Some(widget) = self.choices.get(&owner) else {
-            return;
-        };
-        if widget.kind != ChoiceKind::ComboBox || widget.disabled || widget.options.is_empty() {
-            return;
-        }
-        if let Ok(popup) = OpenComboPopup::open(self.hwnd, &self.scene, scale, widget, allow_dcomp)
+        self.open_combo_popup(owner);
+    }
+
+    fn sync_collection_virtual_snapshot(&mut self, owner: NodeId) {
+        let next = self
+            .collections
+            .get(&owner)
+            .map(|w| (w.a11y_container_node_id(), w.virtual_snapshot()));
+        if let Some(prev_container) = self.collection_a11y_containers.get(&owner).copied()
+            && next.as_ref().is_none_or(|(c, _)| *c != prev_container)
         {
-            self.open_combo_popup = Some(popup);
-            if let Some(widget) = self.choices.get_mut(&owner) {
-                widget.popup_open = true;
-                widget.refresh_combo_header_visual(&mut self.scene);
-            }
+            self.a11y.set_virtual_collection(prev_container, None);
+            self.collection_a11y_containers.remove(&owner);
+        }
+        if let Some((container_id, snapshot)) = next {
+            self.collection_a11y_containers.insert(owner, container_id);
+            self.a11y
+                .set_virtual_collection(container_id, Some(snapshot));
+        }
+    }
+
+    fn clear_collection_virtual_snapshot(&mut self, owner: NodeId) {
+        if let Some(container_id) = self.collection_a11y_containers.remove(&owner) {
+            self.a11y.set_virtual_collection(container_id, None);
         }
     }
 
@@ -1613,6 +1739,7 @@ impl SceneHost {
         }
         let events = dg.handle_key_down(&SceneKey::Tab, mods, scene, collection_targets);
         pending_wire_events.extend(events);
+        self.sync_collection_virtual_snapshot(owner);
         true
     }
 
@@ -1825,6 +1952,33 @@ impl SceneHost {
     /// raise outside borrows.
     pub(crate) fn sync_a11y(&mut self) -> Option<QueuedEvents> {
         self.a11y.sync(&mut self.scene, &self.title)
+    }
+
+    /// Sync `self.scene` and force a UIA `AutomationFocusChanged` event on the
+    /// currently focused node even if focus did not change (used when restoring
+    /// owner focus after dismissing an overlay HWND).
+    pub(crate) fn force_reannounce_focus(&mut self) -> Option<QueuedEvents> {
+        self.a11y
+            .force_reannounce_focus(&mut self.scene, &self.title)
+    }
+
+    /// Drain queued imperative UIA announcements (`a11y-announce`) ready to be
+    /// raised via `A11yShell::raise_pending_announcements` outside all borrows.
+    pub(crate) fn take_pending_announcements(
+        &mut self,
+    ) -> Vec<(Option<IRawElementProviderSimple>, A11yAnnouncement)> {
+        self.a11y.take_pending_announcements()
+    }
+
+    /// Associate `anchor_node` with live overlay HWNDs for `UIA_ControllerForPropertyId`.
+    pub(crate) fn set_controller_for(&mut self, anchor_node: NodeId, overlay_hwnds: Vec<HWND>) {
+        self.a11y.set_controller_for(anchor_node, overlay_hwnds);
+    }
+
+    /// Focus the first focus-eligible node in `self.scene`, returning it if found.
+    pub(crate) fn focus_first_eligible(&mut self) -> Option<NodeId> {
+        let first = self.scene.focusable_order().first().copied()?;
+        self.scene.set_focus(Some(first)).then_some(first)
     }
 
     /// Drain all accumulated wire events ready for `App::deliver_control_event`.
@@ -2783,6 +2937,16 @@ impl SceneHost {
                     }
                 }
                 let (x_dip, y_dip) = self.lparam_to_dip(lparam);
+                if let Some(open_owner) = self.open_combo_popup.as_ref().map(|p| p.owner_node) {
+                    let hit_open_header = self
+                        .scene
+                        .hit_test(x_dip, y_dip)
+                        .and_then(|hit| self.resolve_choice_target(hit))
+                        .is_some_and(|t| matches!(t, ChoiceTarget::ComboHeader { owner } if owner == open_owner));
+                    if !hit_open_header {
+                        self.close_combo_popup(false);
+                    }
+                }
                 if message == WM_LBUTTONDBLCLK
                     && let Some(hit) = self.scene.hit_test(x_dip, y_dip)
                     && let Some(target) = self.resolve_collection_target(hit)
@@ -3225,6 +3389,7 @@ impl SceneHost {
                 (false, None)
             }
             WM_ENTERMENULOOP => {
+                self.close_combo_popup(false);
                 self.scene.cancel_capture();
                 self.collect_scene_events();
                 let a11y = self.a11y.set_menu_loop(true);
@@ -3235,6 +3400,7 @@ impl SceneHost {
                 (false, a11y)
             }
             WM_ENTERSIZEMOVE => {
+                self.close_combo_popup(false);
                 self.scene.cancel_capture();
                 self.collect_scene_events();
                 let a11y = self.a11y.set_size_move(true);
@@ -3251,8 +3417,15 @@ impl SceneHost {
                 }
                 if applied {
                     self.collect_scene_events();
+                    if !self.pending_realize_completions.is_empty() {
+                        self.layout_to_client();
+                    }
                     let _ = self.present_if_dirty();
                     let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                    let completions = std::mem::take(&mut self.pending_realize_completions);
+                    for (container_node, row_index) in completions {
+                        self.a11y.notify_realize_complete(container_node, row_index);
+                    }
                     return (true, a11y);
                 }
                 (true, None)
@@ -3518,9 +3691,10 @@ impl SceneHost {
             crate::work::add(crate::work::Op::Pick, picks);
         }
         let raw_events = self.scene.drain_events();
+        let mut clicked_choice_nodes: HashSet<NodeId> = HashSet::new();
         let mut clicked_collection_nodes: HashSet<NodeId> = HashSet::new();
         for ev in raw_events {
-            if self.handle_choice_scene_event(&ev) {
+            if self.handle_choice_scene_event(&ev, &mut clicked_choice_nodes) {
                 continue;
             }
             if self.handle_collection_scene_event(&ev, &mut clicked_collection_nodes) {
@@ -3749,6 +3923,7 @@ impl SceneHost {
                 SceneEvent::A11yAction { node, payload } => {
                     // `platform/Primitive.roc::decode_a11y_action` accepts
                     // `click`, `increment`, `decrement`, `expand`, `collapse`,
+                    // `select`, `add-to-selection`, `remove-from-selection`,
                     // and `set-value:<f64>`; canvases take
                     // `mark:<layer_key>:<mark_id>:<click|focus>`.
                     let valid_wire_action = payload == "click"
@@ -3756,6 +3931,9 @@ impl SceneHost {
                         || payload == "decrement"
                         || payload == "expand"
                         || payload == "collapse"
+                        || payload == "select"
+                        || payload == "add-to-selection"
+                        || payload == "remove-from-selection"
                         || payload.starts_with("set-value:")
                         || payload.starts_with("mark:");
                     if valid_wire_action && !is_effectively_disabled(&self.scene, node) {
@@ -3770,9 +3948,36 @@ impl SceneHost {
         }
     }
 
+    fn select_choice_list_row(&mut self, owner: NodeId, index: usize) {
+        let action = self.choices.get(&owner).and_then(|widget| {
+            if widget.disabled {
+                return None;
+            }
+            let ctrl = widget.control_node_id();
+            let opt = widget.options.get(index)?;
+            let emit =
+                (opt.key != widget.selected_key).then(|| (widget.owner_wire_key, opt.key.clone()));
+            Some((ctrl, emit))
+        });
+        if let Some((ctrl, emit)) = action {
+            let _ = self.scene.set_focus(Some(ctrl));
+            if let Some((wire_key, chosen)) = emit {
+                self.pending_wire_events.push(SceneWireEvent {
+                    node: wire_key,
+                    event: "select",
+                    payload: chosen,
+                });
+            }
+        }
+    }
+
     /// Intercept events originating from synthetic projected `combo-box` /
     /// `list-box` nodes so synthetic `NodeId`s never leak onto the wire.
-    fn handle_choice_scene_event(&mut self, ev: &SceneEvent) -> bool {
+    fn handle_choice_scene_event(
+        &mut self,
+        ev: &SceneEvent,
+        clicked_choice_nodes: &mut HashSet<NodeId>,
+    ) -> bool {
         let node = match ev {
             SceneEvent::Click { node }
             | SceneEvent::PointerDown { node, .. }
@@ -3799,36 +4004,63 @@ impl SceneHost {
         };
 
         match ev {
-            SceneEvent::Click { .. } => match target {
-                ChoiceTarget::ComboHeader { owner } => {
-                    if let Some(widget) = self.choices.get(&owner)
-                        && !widget.disabled
-                    {
-                        let ctrl = widget.control_node_id();
-                        let _ = self.scene.set_focus(Some(ctrl));
-                        self.toggle_combo_popup(owner);
+            SceneEvent::Click { .. } => {
+                clicked_choice_nodes.insert(node);
+                match target {
+                    ChoiceTarget::ComboHeader { owner } => {
+                        if let Some(widget) = self.choices.get(&owner)
+                            && !widget.disabled
+                        {
+                            let ctrl = widget.control_node_id();
+                            let _ = self.scene.set_focus(Some(ctrl));
+                            self.toggle_combo_popup(owner);
+                        }
                     }
+                    ChoiceTarget::ListRow { owner, index } => {
+                        self.select_choice_list_row(owner, index);
+                    }
+                    ChoiceTarget::ListScroll { .. } => {}
                 }
+            }
+            SceneEvent::A11yAction { payload, .. } => match target {
+                ChoiceTarget::ComboHeader { owner } => match payload.as_str() {
+                    "expand" => {
+                        let ctrl = self
+                            .choices
+                            .get(&owner)
+                            .filter(|w| !w.disabled && !w.popup_open)
+                            .map(ChoiceWidget::control_node_id);
+                        if let Some(ctrl) = ctrl {
+                            let _ = self.scene.set_focus(Some(ctrl));
+                            self.open_combo_popup(owner);
+                        }
+                    }
+                    "collapse" => {
+                        let is_open = self.choices.get(&owner).is_some_and(|w| w.popup_open)
+                            || self
+                                .open_combo_popup
+                                .as_ref()
+                                .is_some_and(|p| p.owner_node == owner);
+                        if is_open {
+                            self.close_combo_popup(true);
+                        }
+                    }
+                    "click" if !clicked_choice_nodes.contains(&node) => {
+                        if let Some(widget) = self.choices.get(&owner)
+                            && !widget.disabled
+                        {
+                            let ctrl = widget.control_node_id();
+                            let _ = self.scene.set_focus(Some(ctrl));
+                            self.toggle_combo_popup(owner);
+                        }
+                    }
+                    _ => {}
+                },
                 ChoiceTarget::ListRow { owner, index } => {
-                    let action = self.choices.get(&owner).and_then(|widget| {
-                        if widget.disabled {
-                            return None;
-                        }
-                        let ctrl = widget.control_node_id();
-                        let opt = widget.options.get(index)?;
-                        let emit = (opt.key != widget.selected_key)
-                            .then(|| (widget.owner_wire_key, opt.key.clone()));
-                        Some((ctrl, emit))
-                    });
-                    if let Some((ctrl, emit)) = action {
-                        let _ = self.scene.set_focus(Some(ctrl));
-                        if let Some((wire_key, chosen)) = emit {
-                            self.pending_wire_events.push(SceneWireEvent {
-                                node: wire_key,
-                                event: "select",
-                                payload: chosen,
-                            });
-                        }
+                    if payload == "select"
+                        || (payload == "click" && !clicked_choice_nodes.contains(&node))
+                    {
+                        self.select_choice_list_row(owner, index);
                     }
                 }
                 ChoiceTarget::ListScroll { .. } => {}
@@ -3948,10 +4180,26 @@ impl SceneHost {
             | SceneEvent::ViewportChange { node, .. }
             | SceneEvent::Size { node, .. } => *node,
         };
-        if !is_synth_collection_node(node) {
+        let container_owner = self
+            .collection_a11y_containers
+            .iter()
+            .find(|&(_, &cid)| cid == node)
+            .map(|(&owner, _)| owner)
+            .or_else(|| self.collections.contains_key(&node).then_some(node));
+        if !is_synth_collection_node(node) && container_owner.is_none() {
             return false;
         }
-        let Some(target) = self.resolve_collection_target(node) else {
+        let target = if let Some(t) = self.resolve_collection_target(node) {
+            t
+        } else if let Some(owner) = container_owner
+            && let Some(widget) = self.collections.get(&owner)
+        {
+            match widget.kind() {
+                CollectionKind::ListView => CollectionTarget::ListScroll { owner },
+                CollectionKind::TreeView => CollectionTarget::TreeScroll { owner },
+                CollectionKind::DataGrid => CollectionTarget::GridScroll { owner },
+            }
+        } else {
             return true;
         };
 
@@ -4023,6 +4271,7 @@ impl SceneHost {
                             collection_targets,
                         ));
                     }
+                    self.sync_collection_virtual_snapshot(owner);
                 }
                 CollectionTarget::TreeScroll { owner }
                 | CollectionTarget::TreeRow { owner, .. }
@@ -4042,6 +4291,7 @@ impl SceneHost {
                             collection_targets,
                         ));
                     }
+                    self.sync_collection_virtual_snapshot(owner);
                 }
                 CollectionTarget::GridScroll { owner }
                 | CollectionTarget::GridCell { owner, .. }
@@ -4063,6 +4313,7 @@ impl SceneHost {
                             collection_targets,
                         ));
                     }
+                    self.sync_collection_virtual_snapshot(owner);
                 }
             },
             SceneEvent::TextInput { text, .. } => match target {
@@ -4094,81 +4345,228 @@ impl SceneHost {
                 }
                 _ => {}
             },
-            SceneEvent::A11yAction { payload, .. } => match target {
-                CollectionTarget::TreeRow {
-                    owner,
-                    visible_index,
-                }
-                | CollectionTarget::TreeChevron {
-                    owner,
-                    visible_index,
-                } => match payload.as_str() {
-                    "expand" | "collapse" => {
-                        let expand = payload == "expand";
+            SceneEvent::A11yAction { payload, .. } => {
+                if let Some(row_str) = payload.strip_prefix("realize-row:")
+                    && let Ok(row_index) = row_str.parse::<usize>()
+                    && let Some(owner) = collection_target_owner(target)
+                {
+                    let container_id = {
                         let SceneHost {
                             collections,
                             scene,
                             collection_targets,
-                            pending_wire_events,
                             ..
                         } = self;
-                        if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
-                            pending_wire_events.extend(tv.handle_a11y_expand_collapse(
-                                visible_index,
-                                expand,
+                        collections.get_mut(&owner).map(|widget| {
+                            let _ = widget.realize_row(row_index, scene, collection_targets);
+                            widget.a11y_container_node_id()
+                        })
+                    };
+                    if let Some(container_id) = container_id {
+                        self.ensure_fonts_for_collection_owner(owner);
+                        self.sync_collection_virtual_snapshot(owner);
+                        self.pending_realize_completions
+                            .push((container_id, row_index));
+                        if node != container_id {
+                            self.pending_realize_completions.push((node, row_index));
+                        }
+                    }
+                    return true;
+                }
+                if let Some(rest) = payload.strip_prefix("scroll-to-percent:")
+                    && let Some(owner) = collection_target_owner(target)
+                {
+                    self.apply_collection_scroll_to_percent(owner, rest);
+                    return true;
+                }
+                if let Some(rest) = payload.strip_prefix("scroll-by-amount:")
+                    && let Some(owner) = collection_target_owner(target)
+                {
+                    self.apply_collection_scroll_by_amount(owner, rest);
+                    return true;
+                }
+                match target {
+                    CollectionTarget::TreeRow {
+                        owner,
+                        visible_index,
+                    }
+                    | CollectionTarget::TreeChevron {
+                        owner,
+                        visible_index,
+                    } => match payload.as_str() {
+                        "expand" | "collapse" => {
+                            let expand = payload == "expand";
+                            let SceneHost {
+                                collections,
                                 scene,
                                 collection_targets,
-                            ));
+                                pending_wire_events,
+                                ..
+                            } = self;
+                            if let Some(CollectionWidget::TreeView(tv)) =
+                                collections.get_mut(&owner)
+                            {
+                                pending_wire_events.extend(tv.handle_a11y_expand_collapse(
+                                    visible_index,
+                                    expand,
+                                    scene,
+                                    collection_targets,
+                                ));
+                            }
+                            self.ensure_fonts_for_collection_owner(owner);
+                            self.sync_collection_virtual_snapshot(owner);
                         }
-                        self.ensure_fonts_for_collection_owner(owner);
+                        "select" => {
+                            let SceneHost {
+                                collections,
+                                scene,
+                                collection_targets,
+                                pending_wire_events,
+                                ..
+                            } = self;
+                            if let Some(CollectionWidget::TreeView(tv)) =
+                                collections.get_mut(&owner)
+                                && let Some(ev) =
+                                    tv.handle_row_click(visible_index, scene, collection_targets)
+                            {
+                                pending_wire_events.push(ev);
+                            }
+                            self.sync_collection_virtual_snapshot(owner);
+                        }
+                        "click" if !clicked_collection_nodes.contains(&node) => {
+                            self.dispatch_collection_click(target);
+                        }
+                        _ => {}
+                    },
+                    CollectionTarget::GridScroll { owner } => match payload.as_str() {
+                        "expand" | "collapse" => {
+                            let expand = payload == "expand";
+                            if let Some(CollectionWidget::DataGrid(dg)) =
+                                self.collections.get_mut(&owner)
+                                && let Some(row_index) = dg.row_index_for_node(node)
+                            {
+                                self.pending_wire_events
+                                    .extend(dg.handle_a11y_expand_collapse(row_index, expand));
+                            }
+                        }
+                        _ => {}
+                    },
+                    CollectionTarget::GridRowChevron { owner, row_index } => {
+                        match payload.as_str() {
+                            "expand" | "collapse" => {
+                                let expand = payload == "expand";
+                                if let Some(CollectionWidget::DataGrid(dg)) =
+                                    self.collections.get_mut(&owner)
+                                {
+                                    self.pending_wire_events
+                                        .extend(dg.handle_a11y_expand_collapse(row_index, expand));
+                                }
+                            }
+                            "click" if !clicked_collection_nodes.contains(&node) => {
+                                self.dispatch_collection_click(target);
+                            }
+                            _ => {}
+                        }
                     }
-                    "click" if !clicked_collection_nodes.contains(&node) => {
+                    CollectionTarget::GridCell {
+                        owner,
+                        row_index,
+                        col_index,
+                    } => match payload.as_str() {
+                        "select" | "add-to-selection" | "remove-from-selection" => {
+                            let mode = match payload.as_str() {
+                                "add-to-selection" => GridSelectMode::AddToSelection,
+                                "remove-from-selection" => GridSelectMode::RemoveFromSelection,
+                                _ => GridSelectMode::Select,
+                            };
+                            let SceneHost {
+                                collections,
+                                scene,
+                                collection_targets,
+                                pending_wire_events,
+                                ..
+                            } = self;
+                            if let Some(CollectionWidget::DataGrid(dg)) =
+                                collections.get_mut(&owner)
+                            {
+                                pending_wire_events.extend(dg.handle_a11y_select(
+                                    row_index,
+                                    col_index,
+                                    mode,
+                                    scene,
+                                    collection_targets,
+                                ));
+                            }
+                            self.sync_collection_virtual_snapshot(owner);
+                        }
+                        "click" if !clicked_collection_nodes.contains(&node) => {
+                            self.dispatch_collection_click(target);
+                        }
+                        _ => {
+                            if let Some(val) = payload.strip_prefix("set-value:") {
+                                self.ensure_fonts_for_text(val);
+                                let SceneHost {
+                                    collections,
+                                    scene,
+                                    collection_targets,
+                                    pending_wire_events,
+                                    ..
+                                } = self;
+                                if let Some(CollectionWidget::DataGrid(dg)) =
+                                    collections.get_mut(&owner)
+                                {
+                                    if let Some(sel_ev) = dg.handle_cell_click(
+                                        row_index,
+                                        col_index,
+                                        scene,
+                                        collection_targets,
+                                    ) {
+                                        pending_wire_events.push(sel_ev);
+                                    }
+                                    if dg.begin_edit(Some(val), scene, collection_targets).is_ok()
+                                        && let Ok(edit_ev) =
+                                            dg.commit_edit(scene, collection_targets)
+                                    {
+                                        pending_wire_events.push(edit_ev);
+                                    }
+                                }
+                                self.sync_collection_virtual_snapshot(owner);
+                            }
+                        }
+                    },
+                    CollectionTarget::ListRow { owner, item_index } => match payload.as_str() {
+                        "select" => {
+                            let SceneHost {
+                                collections,
+                                scene,
+                                collection_targets,
+                                pending_wire_events,
+                                ..
+                            } = self;
+                            if let Some(CollectionWidget::ListView(lv)) =
+                                collections.get_mut(&owner)
+                            {
+                                pending_wire_events.extend(lv.handle_a11y_select(
+                                    item_index,
+                                    scene,
+                                    collection_targets,
+                                ));
+                            }
+                            self.sync_collection_virtual_snapshot(owner);
+                        }
+                        "click" if !clicked_collection_nodes.contains(&node) => {
+                            self.dispatch_collection_click(target);
+                        }
+                        _ => {}
+                    },
+                    CollectionTarget::ListHeader { .. } | CollectionTarget::GridHeader { .. }
+                        if payload == "click" && !clicked_collection_nodes.contains(&node) =>
+                    {
                         self.dispatch_collection_click(target);
                     }
                     _ => {}
-                },
-                CollectionTarget::GridCell {
-                    owner,
-                    row_index,
-                    col_index,
-                } => {
-                    if payload == "click" && !clicked_collection_nodes.contains(&node) {
-                        self.dispatch_collection_click(target);
-                    } else if let Some(val) = payload.strip_prefix("set-value:") {
-                        self.ensure_fonts_for_text(val);
-                        let SceneHost {
-                            collections,
-                            scene,
-                            collection_targets,
-                            pending_wire_events,
-                            ..
-                        } = self;
-                        if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                            if let Some(sel_ev) = dg.handle_cell_click(
-                                row_index,
-                                col_index,
-                                scene,
-                                collection_targets,
-                            ) {
-                                pending_wire_events.push(sel_ev);
-                            }
-                            if dg.begin_edit(Some(val), scene, collection_targets).is_ok()
-                                && let Ok(edit_ev) = dg.commit_edit(scene, collection_targets)
-                            {
-                                pending_wire_events.push(edit_ev);
-                            }
-                        }
-                    }
                 }
-                CollectionTarget::ListHeader { .. }
-                | CollectionTarget::ListRow { .. }
-                | CollectionTarget::GridHeader { .. }
-                    if payload == "click" && !clicked_collection_nodes.contains(&node) =>
-                {
-                    self.dispatch_collection_click(target);
-                }
-                _ => {}
-            },
+            }
             SceneEvent::HoverChange { hovered, .. } => match target {
                 CollectionTarget::ListHeader { owner, col_index } => {
                     let SceneHost {
@@ -4415,8 +4813,119 @@ impl SceneHost {
             | CollectionTarget::GridScroll { .. }
             | CollectionTarget::GridEditor { .. } => None,
         };
+        if let Some(owner) = collection_target_owner(target) {
+            self.sync_collection_virtual_snapshot(owner);
+        }
         if let Some(focus) = focus_id {
             let _ = self.scene.set_focus(Some(focus));
+        }
+    }
+
+    fn apply_collection_scroll_to_percent(&mut self, owner: NodeId, spec: &str) {
+        let Some((h_str, v_str)) = spec.split_once(',') else {
+            return;
+        };
+        let parse_pct = |s: &str| -> Option<f64> {
+            let t = s.trim();
+            if t == "none" {
+                None
+            } else {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 100.0))
+            }
+        };
+        let horizontal = parse_pct(h_str);
+        let vertical = parse_pct(v_str);
+        let Some(scroll_id) = self
+            .collections
+            .get(&owner)
+            .map(CollectionWidget::scroll_node_id)
+        else {
+            return;
+        };
+        if let Some((cur_x, cur_y, content_w, content_h, view_w, view_h)) =
+            self.scene.node(scroll_id).map(|n| {
+                (
+                    n.scroll_x,
+                    n.scroll_y,
+                    n.content_w,
+                    n.content_h,
+                    n.abs_rect.width().max(0.0) as f32,
+                    n.abs_rect.height().max(0.0) as f32,
+                )
+            })
+        {
+            let max_x = (content_w - view_w).max(0.0);
+            let max_y = (content_h - view_h).max(0.0);
+            let next_x = horizontal.map_or(cur_x, |pct| ((pct / 100.0) as f32) * max_x);
+            let next_y = vertical.map_or(cur_y, |pct| ((pct / 100.0) as f32) * max_y);
+            self.scene.scroll_to(scroll_id, next_x, next_y);
+            let (y, vh) = self.scene.node(scroll_id).map_or((next_y, view_h), |n| {
+                (n.scroll_y, n.abs_rect.height() as f32)
+            });
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            if let Some(widget) = collections.get_mut(&owner) {
+                widget.set_viewport(y, vh, scene, collection_targets);
+            }
+            self.ensure_fonts_for_collection_owner(owner);
+        }
+    }
+
+    fn apply_collection_scroll_by_amount(&mut self, owner: NodeId, spec: &str) {
+        let Some((h_str, v_str)) = spec.split_once(',') else {
+            return;
+        };
+        let horizontal = HostScrollAmount::from_wire(h_str).unwrap_or(HostScrollAmount::NoAmount);
+        let vertical = HostScrollAmount::from_wire(v_str).unwrap_or(HostScrollAmount::NoAmount);
+        let Some(scroll_id) = self
+            .collections
+            .get(&owner)
+            .map(CollectionWidget::scroll_node_id)
+        else {
+            return;
+        };
+        if let Some((cur_x, cur_y, view_w, view_h)) = self.scene.node(scroll_id).map(|n| {
+            (
+                n.scroll_x,
+                n.scroll_y,
+                n.abs_rect.width().max(0.0) as f32,
+                n.abs_rect.height().max(0.0) as f32,
+            )
+        }) {
+            let delta = |amount: HostScrollAmount, view: f32| -> f32 {
+                let small = 48.0_f32;
+                let large = (view * 0.85).max(small);
+                match amount {
+                    HostScrollAmount::LargeDecrement => -large,
+                    HostScrollAmount::SmallDecrement => -small,
+                    HostScrollAmount::NoAmount => 0.0,
+                    HostScrollAmount::SmallIncrement => small,
+                    HostScrollAmount::LargeIncrement => large,
+                }
+            };
+            let next_x = (cur_x + delta(horizontal, view_w)).max(0.0);
+            let next_y = (cur_y + delta(vertical, view_h)).max(0.0);
+            self.scene.scroll_to(scroll_id, next_x, next_y);
+            let (y, vh) = self.scene.node(scroll_id).map_or((next_y, view_h), |n| {
+                (n.scroll_y, n.abs_rect.height() as f32)
+            });
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            if let Some(widget) = collections.get_mut(&owner) {
+                widget.set_viewport(y, vh, scene, collection_targets);
+            }
+            self.ensure_fonts_for_collection_owner(owner);
         }
     }
 
@@ -4685,6 +5194,22 @@ fn client_area_animation() -> bool {
         )
     };
     animations != 0
+}
+
+const fn collection_target_owner(target: CollectionTarget) -> Option<NodeId> {
+    match target {
+        CollectionTarget::ListHeader { owner, .. }
+        | CollectionTarget::ListScroll { owner }
+        | CollectionTarget::ListRow { owner, .. }
+        | CollectionTarget::TreeScroll { owner }
+        | CollectionTarget::TreeRow { owner, .. }
+        | CollectionTarget::TreeChevron { owner, .. }
+        | CollectionTarget::GridHeader { owner, .. }
+        | CollectionTarget::GridScroll { owner }
+        | CollectionTarget::GridCell { owner, .. }
+        | CollectionTarget::GridRowChevron { owner, .. }
+        | CollectionTarget::GridEditor { owner } => Some(owner),
+    }
 }
 
 fn vk_to_key(vk: u16) -> Option<SceneKey> {
@@ -5399,5 +5924,662 @@ mod token_engine_tests {
         ));
         assert!(super::fonts::needs_extended_fonts("Freight 貨物"));
         assert!(super::fonts::needs_extended_fonts("Status 🚀"));
+    }
+
+    #[test]
+    fn live_uia_combobox_expand_collapse_and_treegrid_toggle_actions() {
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::{Duration, Instant};
+
+        use windows::Win32::Foundation::HWND as WinRsHwnd;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+            IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
+            TreeScope_Descendants, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+            UIA_ExpandCollapsePatternId, UIA_NamePropertyId,
+        };
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
+            TranslateMessage, WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_PAINT, WNDCLASSEXW,
+            WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
+        };
+        use windows_sys::core::w;
+
+        use std::cell::RefCell;
+
+        use super::a11y::{A11yShell, handle_wm_getobject_for_hwnd, is_placeholder};
+        use super::{SceneHandle, SceneWireEvent, lookup_host};
+        use crate::win32::SCENE_A11Y_ACTION;
+
+        const TEST_CLASS: *const u16 = w!("RocSceneHostComboTreeGridUiaTest");
+
+        thread_local! {
+            static EVENTS_LOG: RefCell<Option<Arc<Mutex<Vec<SceneWireEvent>>>>> =
+                const { RefCell::new(None) };
+        }
+
+        unsafe extern "system" fn wndproc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_GETOBJECT
+                && let Some(deferred) = handle_wm_getobject_for_hwnd(hwnd, wparam, lparam)
+            {
+                return deferred.into_lresult();
+            }
+            if message == WM_PAINT
+                && let Some(host) = lookup_host(hwnd)
+            {
+                let (a11y, anns) = match host.try_borrow_mut() {
+                    Ok(mut h) => {
+                        let _ = h.handle_wm_paint();
+                        if is_placeholder(hwnd) {
+                            (h.sync_a11y(), h.take_pending_announcements())
+                        } else {
+                            (None, Vec::new())
+                        }
+                    }
+                    Err(_) => (None, Vec::new()),
+                };
+                if let Some(ev) = a11y {
+                    ev.raise();
+                }
+                A11yShell::raise_pending_announcements(anns);
+                return 0;
+            }
+            if message == SCENE_A11Y_ACTION
+                && let Some(host) = lookup_host(hwnd)
+            {
+                let (a11y, anns, wire) = match host.try_borrow_mut() {
+                    Ok(mut h) => {
+                        let (_, a11y) = h.handle_message(message, wparam, lparam);
+                        (a11y, h.take_pending_announcements(), h.drain_wire_events())
+                    }
+                    Err(_) => {
+                        // SAFETY: Re-post while busy.
+                        unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
+                        return 0;
+                    }
+                };
+                if let Some(ev) = a11y {
+                    ev.raise();
+                }
+                A11yShell::raise_pending_announcements(anns);
+                if !wire.is_empty() {
+                    EVENTS_LOG.with(|slot| {
+                        if let Some(log) = slot.borrow().as_ref()
+                            && let Ok(mut g) = log.lock()
+                        {
+                            g.extend(wire);
+                        }
+                    });
+                }
+                return 0;
+            }
+            if message == WM_CLOSE {
+                // SAFETY: Destroy our own test window.
+                unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
+            if message == WM_DESTROY {
+                // SAFETY: Exit test UI message loop.
+                unsafe { PostQuitMessage(0) };
+                return 0;
+            }
+            // SAFETY: Default window proc.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+
+        let log: Arc<Mutex<Vec<SceneWireEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ui_log = Arc::clone(&log);
+        let (ready_tx, ready_rx) = mpsc::channel::<(usize, usize)>();
+
+        let ui_thread = std::thread::spawn(move || {
+            EVENTS_LOG.with(|slot| *slot.borrow_mut() = Some(ui_log));
+            // SAFETY: Create live test window hosting ComboBox + TreeGrid.
+            unsafe {
+                let instance = GetModuleHandleW(null());
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: instance,
+                    lpszClassName: TEST_CLASS,
+                    ..WNDCLASSEXW::default()
+                };
+                let _ = RegisterClassExW(&wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_CONTROLPARENT,
+                    TEST_CLASS,
+                    w!("Combo & TreeGrid UIA Test"),
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                    80,
+                    80,
+                    680,
+                    480,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                );
+                assert!(!hwnd.is_null());
+
+                let mut tree = Tree::new();
+                let mut c = Commands::new();
+                c.element(1, 0, 0, "prim-box")
+                    .attr(1, "layout-dir", Some("column"))
+                    .attr(1, "layout-gap", Some("12"))
+                    .attr(1, "layout-w", Some("100%"))
+                    .attr(1, "layout-h", Some("100%"))
+                    // 1. ComboBox
+                    .element(2, 1, 0, "prim-box")
+                    .attr(2, "spec-kind", Some("combo-box"))
+                    .attr(2, "a11y-name", Some("Theme"))
+                    .attr(2, "selected", Some("light"))
+                    .element(3, 2, 0, "ui-choice")
+                    .attr(3, "key", Some("light"))
+                    .attr(3, "label", Some("Light"))
+                    .element(5, 2, 0, "ui-choice")
+                    .attr(5, "key", Some("dark"))
+                    .attr(5, "label", Some("Dark"))
+                    // 2. TreeGrid
+                    .element(10, 1, 0, "prim-box")
+                    .attr(10, "spec-kind", Some("data-grid"))
+                    .attr(10, "a11y-name", Some("Departments"))
+                    .attr(
+                        10,
+                        "dg-columns",
+                        Some("dept\u{001F}160\u{001F}start\u{001F}fixed\u{001F}Department\u{001E}headcount\u{001F}80\u{001F}end\u{001F}fixed\u{001F}Headcount"),
+                    )
+                    .attr(10, "visible-rows", Some("6"))
+                    .element(11, 10, 0, "ui-grid-row")
+                    .attr(11, "list-key", Some("eng"))
+                    .attr(11, "row-depth", Some("0"))
+                    .attr(11, "row-has-children", Some("true"))
+                    .attr(11, "row-expanded", Some("false"))
+                    .element(12, 11, 0, "ui-grid-cell")
+                    .attr(12, "list-key", Some("dept"))
+                    .attr(12, "value", Some("Engineering"))
+                    .element(14, 11, 0, "ui-grid-cell")
+                    .attr(14, "list-key", Some("headcount"))
+                    .attr(14, "value", Some("42"))
+                    .element(16, 10, 0, "ui-grid-row")
+                    .attr(16, "list-key", Some("ops"))
+                    .attr(16, "row-depth", Some("0"))
+                    .attr(16, "row-has-children", Some("true"))
+                    .attr(16, "row-expanded", Some("true"))
+                    .element(17, 16, 0, "ui-grid-cell")
+                    .attr(17, "list-key", Some("dept"))
+                    .attr(17, "value", Some("Operations"))
+                    .element(19, 16, 0, "ui-grid-cell")
+                    .attr(19, "list-key", Some("headcount"))
+                    .attr(19, "value", Some("18"));
+                c.apply(&mut tree).expect("apply combo+treegrid tree");
+
+                let root_key = tree.key(1).unwrap();
+                let grid_key = tree.key(10).unwrap();
+                let handle = SceneHandle::new(hwnd, false, "Combo & TreeGrid UIA Test".to_owned());
+                {
+                    let mut host = handle.borrow_mut();
+                    let _ = host.sync_wire_tree(&tree, root_key).expect("sync");
+                    let _ = host.present();
+                }
+
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                ready_tx.send((hwnd as usize, grid_key)).unwrap();
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                drop(handle);
+            }
+            EVENTS_LOG.with(|slot| *slot.borrow_mut() = None);
+        });
+
+        let (hwnd_raw, grid_key) = ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("UI thread ready");
+
+        let _com = crate::win32::com::Apartment::mta().expect("MTA COM");
+        let client_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .expect("CUIAutomation");
+            let root = uia
+                .ElementFromHandle(WinRsHwnd(hwnd_raw as *mut c_void))
+                .expect("ElementFromHandle");
+
+            let wait_el = |name: &str, ctrl_type: Option<i32>| -> IUIAutomationElement {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    let cond = if let Some(ct) = ctrl_type {
+                        let nc = uia
+                            .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(name))
+                            .unwrap();
+                        let tc = uia
+                            .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct))
+                            .unwrap();
+                        uia.CreateAndCondition(&nc, &tc).unwrap()
+                    } else {
+                        uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(name))
+                            .unwrap()
+                    };
+                    if let Ok(el) = root.FindFirst(TreeScope_Descendants, &cond) {
+                        return el;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out finding UIA element {name:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+
+            // 1. ComboBox Expand/Collapse + ControllerFor.
+            let combo = wait_el("Theme", Some(UIA_ComboBoxControlTypeId.0));
+            let combo_ec: IUIAutomationExpandCollapsePattern = combo
+                .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                .expect("ComboBox ExpandCollapsePattern");
+            assert_eq!(
+                combo_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Collapsed
+            );
+            combo_ec.Expand().expect("ComboBox Expand()");
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if combo_ec.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Expanded)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                combo_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Expanded,
+                "ComboBox Expand() must open popup and report Expanded"
+            );
+            let controllers = combo.CurrentControllerFor().expect("CurrentControllerFor");
+            assert_eq!(
+                controllers.Length().expect("ControllerFor.Length"),
+                1,
+                "Expanded ComboBox must expose popup HWND via ControllerFor"
+            );
+
+            combo_ec.Collapse().expect("ComboBox Collapse()");
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if combo_ec.CurrentExpandCollapseState().ok() == Some(ExpandCollapseState_Collapsed)
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                combo_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Collapsed,
+                "ComboBox Collapse() must close popup and report Collapsed"
+            );
+            let ctrl_after = combo
+                .CurrentControllerFor()
+                .map(|a| a.Length().unwrap_or(0))
+                .unwrap_or(0);
+            assert_eq!(ctrl_after, 0, "Collapsed ComboBox must clear ControllerFor");
+
+            // 2. TreeGrid Row Expand & Collapse emit `"toggle"` wire events.
+            let eng_row = wait_el("Engineering", None);
+            let eng_ec: IUIAutomationExpandCollapsePattern = eng_row
+                .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                .expect("TreeGrid branch row ExpandCollapsePattern");
+            assert_eq!(
+                eng_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Collapsed
+            );
+            eng_ec.Expand().expect("TreeGrid row Expand()");
+
+            let ops_row = wait_el("Operations", None);
+            let ops_ec: IUIAutomationExpandCollapsePattern = ops_row
+                .GetCurrentPatternAs(UIA_ExpandCollapsePatternId)
+                .expect("TreeGrid expanded branch row ExpandCollapsePattern");
+            assert_eq!(
+                ops_ec.CurrentExpandCollapseState().unwrap(),
+                ExpandCollapseState_Expanded
+            );
+            ops_ec.Collapse().expect("TreeGrid row Collapse()");
+
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if let Ok(guard) = log.lock() {
+                    let saw_eng = guard
+                        .iter()
+                        .any(|e| e.node == grid_key && e.event == "toggle" && e.payload == "eng");
+                    let saw_ops = guard
+                        .iter()
+                        .any(|e| e.node == grid_key && e.event == "toggle" && e.payload == "ops");
+                    if saw_eng && saw_ops {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let drained = log.lock().unwrap().clone();
+            assert!(
+                drained
+                    .iter()
+                    .any(|e| e.node == grid_key && e.event == "toggle" && e.payload == "eng"),
+                "TreeGrid Expand() must emit toggle for 'eng', got {drained:?}"
+            );
+            assert!(
+                drained
+                    .iter()
+                    .any(|e| e.node == grid_key && e.event == "toggle" && e.payload == "ops"),
+                "TreeGrid Collapse() must emit toggle for 'ops', got {drained:?}"
+            );
+        }));
+
+        // SAFETY: Shut down test window cleanly.
+        unsafe { PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0) };
+        let _ = ui_thread.join();
+        if let Err(payload) = client_res {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
+    fn live_uia_scene_host_100k_datagrid_realize_preserves_runtime_id() {
+        use std::ffi::c_void;
+        use std::ptr::{null, null_mut};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use windows::Win32::Foundation::HWND as WinRsHwnd;
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY};
+        use windows::Win32::System::Ole::{
+            SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+            SafeArrayUnaccessData,
+        };
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationGridPattern,
+            IUIAutomationItemContainerPattern, IUIAutomationVirtualizedItemPattern,
+            TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DataGridControlTypeId,
+            UIA_GridPatternId, UIA_ItemContainerPatternId, UIA_NamePropertyId,
+            UIA_VirtualizedItemPatternId,
+        };
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
+            TranslateMessage, WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_PAINT, WNDCLASSEXW,
+            WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPEDWINDOW,
+        };
+        use windows_sys::core::w;
+
+        use super::a11y::{A11yShell, handle_wm_getobject_for_hwnd, is_placeholder};
+        use super::{SceneHandle, lookup_host};
+        use crate::win32::SCENE_A11Y_ACTION;
+
+        const TOTAL_ROWS: usize = 100_000;
+        const TARGET_ROW: usize = 75_000;
+        const TEST_CLASS: *const u16 = w!("RocSceneHost100kGridUiaTest");
+
+        unsafe extern "system" fn wndproc(
+            hwnd: HWND,
+            message: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if message == WM_GETOBJECT
+                && let Some(deferred) = handle_wm_getobject_for_hwnd(hwnd, wparam, lparam)
+            {
+                return deferred.into_lresult();
+            }
+            if message == WM_PAINT
+                && let Some(host) = lookup_host(hwnd)
+            {
+                let (a11y, anns) = match host.try_borrow_mut() {
+                    Ok(mut h) => {
+                        let _ = h.handle_wm_paint();
+                        if is_placeholder(hwnd) {
+                            (h.sync_a11y(), h.take_pending_announcements())
+                        } else {
+                            (None, Vec::new())
+                        }
+                    }
+                    Err(_) => (None, Vec::new()),
+                };
+                if let Some(ev) = a11y {
+                    ev.raise();
+                }
+                A11yShell::raise_pending_announcements(anns);
+                return 0;
+            }
+            if message == SCENE_A11Y_ACTION
+                && let Some(host) = lookup_host(hwnd)
+            {
+                let (a11y, anns) = match host.try_borrow_mut() {
+                    Ok(mut h) => {
+                        let (_, a11y) = h.handle_message(message, wparam, lparam);
+                        (a11y, h.take_pending_announcements())
+                    }
+                    Err(_) => {
+                        // SAFETY: Re-post while busy.
+                        unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
+                        return 0;
+                    }
+                };
+                if let Some(ev) = a11y {
+                    ev.raise();
+                }
+                A11yShell::raise_pending_announcements(anns);
+                return 0;
+            }
+            if message == WM_CLOSE {
+                // SAFETY: Destroy our own test window.
+                unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
+            if message == WM_DESTROY {
+                // SAFETY: Exit test UI message loop.
+                unsafe { PostQuitMessage(0) };
+                return 0;
+            }
+            // SAFETY: Default window proc.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+
+        let read_runtime_id = |el: &IUIAutomationElement| -> Vec<i32> {
+            // SAFETY: `GetRuntimeId` returns an owned 1D `VT_I4` SAFEARRAY.
+            unsafe {
+                let sa: *mut SAFEARRAY = el.GetRuntimeId().expect("GetRuntimeId");
+                assert!(!sa.is_null());
+                let lb = SafeArrayGetLBound(sa, 1).unwrap();
+                let ub = SafeArrayGetUBound(sa, 1).unwrap();
+                let count = (ub - lb + 1) as usize;
+                let mut data: *mut c_void = null_mut();
+                SafeArrayAccessData(sa, &mut data).unwrap();
+                let slice = std::slice::from_raw_parts(data.cast::<i32>(), count).to_vec();
+                let _ = SafeArrayUnaccessData(sa);
+                let _ = SafeArrayDestroy(sa);
+                slice
+            }
+        };
+
+        let (ready_tx, ready_rx) = mpsc::channel::<usize>();
+        let ui_thread = std::thread::spawn(move || {
+            // SAFETY: Create a live test window hosting a real 100k-row DataGridWidget via SceneHost.
+            unsafe {
+                let instance = GetModuleHandleW(null());
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: instance,
+                    lpszClassName: TEST_CLASS,
+                    ..WNDCLASSEXW::default()
+                };
+                let _ = RegisterClassExW(&wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_CONTROLPARENT,
+                    TEST_CLASS,
+                    w!("100k Virtual DataGrid SceneHost UIA Test"),
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                    80,
+                    80,
+                    720,
+                    480,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                );
+                assert!(!hwnd.is_null());
+
+                let mut tree = Tree::new();
+                let mut c = Commands::new();
+                c.element(1, 0, 0, "prim-box")
+                    .attr(1, "spec-kind", Some("data-grid"))
+                    .attr(1, "spec-label", Some("Virtual grid"))
+                    .attr(1, "a11y-name", Some("Virtual grid"))
+                    .attr(
+                        1,
+                        "dg-columns",
+                        Some("row\u{001F}140\u{001F}start\u{001F}fixed\u{001F}Row\u{001E}code\u{001F}140\u{001F}start\u{001F}fixed\u{001F}Code"),
+                    )
+                    .attr(1, "visible-rows", Some("12"));
+                for i in 0..TOTAL_ROWS {
+                    let base = 10 + (i as u32) * 3;
+                    c.element(base, 1, 0, "ui-grid-row")
+                        .attr(base, "list-key", Some(&format!("r-{i}")))
+                        .element(base + 1, base, 0, "ui-grid-cell")
+                        .attr(base + 1, "list-key", Some("row"))
+                        .attr(base + 1, "value", Some(&format!("Row {i}")))
+                        .element(base + 2, base, 0, "ui-grid-cell")
+                        .attr(base + 2, "list-key", Some("code"))
+                        .attr(base + 2, "value", Some(&format!("VG-{i}")));
+                }
+                c.apply(&mut tree).expect("apply 100k grid wire tree");
+
+                let root_key = tree.key(1).unwrap();
+                let handle = SceneHandle::new(hwnd, false, "100k Virtual Grid".to_owned());
+                {
+                    let mut host = handle.borrow_mut();
+                    let _ = host
+                        .sync_wire_tree(&tree, root_key)
+                        .expect("sync 100k grid");
+                    let _ = host.present();
+                }
+
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                ready_tx.send(hwnd as usize).unwrap();
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                drop(handle);
+            }
+        });
+
+        let hwnd_raw = ready_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("100k grid UI thread ready");
+
+        let _com = crate::win32::com::Apartment::mta().expect("MTA COM");
+        let client_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .expect("CUIAutomation");
+            let root = uia
+                .ElementFromHandle(WinRsHwnd(hwnd_raw as *mut c_void))
+                .expect("ElementFromHandle");
+
+            let grid_el = {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let nc = uia
+                        .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("Virtual grid"))
+                        .unwrap();
+                    let tc = uia
+                        .CreatePropertyCondition(
+                            UIA_ControlTypePropertyId,
+                            &VARIANT::from(UIA_DataGridControlTypeId.0),
+                        )
+                        .unwrap();
+                    let cond = uia.CreateAndCondition(&nc, &tc).unwrap();
+                    if let Ok(el) = root.FindFirst(TreeScope_Descendants, &cond) {
+                        break el;
+                    }
+                    assert!(Instant::now() < deadline, "timed out finding Virtual grid");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+
+            let grid_pat: IUIAutomationGridPattern = grid_el
+                .GetCurrentPatternAs(UIA_GridPatternId)
+                .expect("Virtual grid GridPattern");
+            assert_eq!(grid_pat.CurrentRowCount().unwrap(), TOTAL_ROWS as i32);
+            assert_eq!(grid_pat.CurrentColumnCount().unwrap(), 2);
+
+            let ic_pat: IUIAutomationItemContainerPattern = grid_el
+                .GetCurrentPatternAs(UIA_ItemContainerPatternId)
+                .expect("Virtual grid ItemContainerPattern");
+            let virtual_row = ic_pat
+                .FindItemByProperty(None, UIA_NamePropertyId, &VARIANT::from("Row 75000"))
+                .expect("FindItemByProperty(Row 75000)");
+            assert!(
+                virtual_row.CurrentIsOffscreen().unwrap().as_bool(),
+                "unmaterialized Row 75000 must report IsOffscreen == true"
+            );
+            let virtual_row_rid = read_runtime_id(&virtual_row);
+
+            let virtual_cell = grid_pat
+                .GetItem(TARGET_ROW as i32, 1)
+                .expect("GetItem(75000, 1) before Realize");
+            assert!(virtual_cell.CurrentIsOffscreen().unwrap().as_bool());
+            let virtual_cell_rid = read_runtime_id(&virtual_cell);
+
+            let virt_pat: IUIAutomationVirtualizedItemPattern = virtual_row
+                .GetCurrentPatternAs(UIA_VirtualizedItemPatternId)
+                .expect("VirtualizedItemPattern on Row 75000");
+            virt_pat.Realize().expect("Realize(75000)");
+
+            let realized_row = ic_pat
+                .FindItemByProperty(None, UIA_NamePropertyId, &VARIANT::from("Row 75000"))
+                .expect("FindItemByProperty(Row 75000) after Realize");
+            assert_eq!(
+                read_runtime_id(&realized_row),
+                virtual_row_rid,
+                "Row 75000 RuntimeId must match bit-for-bit across VirtualizedItem -> live PlatformNode"
+            );
+
+            let realized_cell = grid_pat
+                .GetItem(TARGET_ROW as i32, 1)
+                .expect("GetItem(75000, 1) after Realize");
+            assert_eq!(
+                read_runtime_id(&realized_cell),
+                virtual_cell_rid,
+                "Cell (75000, 1) RuntimeId must match bit-for-bit across VirtualizedItem -> live PlatformNode"
+            );
+            assert!(
+                !realized_cell.CurrentIsOffscreen().unwrap().as_bool(),
+                "realized cell (75000, 1) must be on-screen after Realize()"
+            );
+        }));
+
+        // SAFETY: Shut down test window cleanly.
+        unsafe { PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0) };
+        let _ = ui_thread.join();
+        if let Err(payload) = client_res {
+            std::panic::resume_unwind(payload);
+        }
     }
 }

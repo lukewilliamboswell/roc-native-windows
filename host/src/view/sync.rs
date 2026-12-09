@@ -808,6 +808,24 @@ impl Surface {
         )
     }
 
+    /// Drain queued imperative UIA announcements (`a11y-announce`) from this
+    /// surface's `SceneHost` and any open overlay surfaces.
+    pub(crate) fn take_pending_announcements(
+        &mut self,
+    ) -> Vec<(
+        Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple>,
+        host_scene::A11yAnnouncement,
+    )> {
+        let mut out = Vec::new();
+        if let Some(host) = &self.scene_host
+            && let Ok(mut host) = host.inner().try_borrow_mut()
+        {
+            out.extend(host.take_pending_announcements());
+        }
+        out.extend(self.overlays.take_pending_announcements());
+        out
+    }
+
     /// Whether this surface currently has an open modal overlay.
     pub(crate) fn has_modal_overlay(&self, tree: &Tree) -> bool {
         self.overlays.open_count() > 0

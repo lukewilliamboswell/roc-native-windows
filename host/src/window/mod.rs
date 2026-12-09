@@ -1354,6 +1354,22 @@ impl App {
         out
     }
 
+    fn take_pending_announcements(
+        &mut self,
+    ) -> Vec<(
+        Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple>,
+        host_scene::A11yAnnouncement,
+    )> {
+        let mut out = Vec::new();
+        let ids: Vec<_> = self.surface.all().into_iter().map(|s| s.id).collect();
+        for id in ids {
+            if let Some(surface) = self.surface.at_mut(id) {
+                out.extend(surface.take_pending_announcements());
+            }
+        }
+        out
+    }
+
     fn enter(&mut self, focus: HWND, message: Option<&MSG>) -> Result<bool> {
         let Some(target) = self
             .surface
@@ -2141,17 +2157,19 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
 }
 
 fn mount(window: OwnedWindow, options: Option<SpecOptions>) -> Result<()> {
-    let pending_a11y = APP.with(|state| {
+    let (pending_a11y, pending_announcements) = APP.with(|state| {
         // The borrow suppresses synchronous notifications during mount.
         let mut state = state.borrow_mut();
         let mut app = App::start(window, options)?;
         let a11y = app.take_pending_a11y();
+        let announcements = app.take_pending_announcements();
         *state = Some(app);
-        Ok::<_, String>(a11y)
+        Ok::<_, String>((a11y, announcements))
     })?;
     for events in pending_a11y {
         events.raise();
     }
+    crate::scene::a11y::A11yShell::raise_pending_announcements(pending_announcements);
     Ok(())
 }
 
@@ -2210,29 +2228,31 @@ pub(crate) unsafe extern "system" fn window_proc(
             None => Vec::new(),
         };
         if !wire_events.is_empty() {
-            let (result, pending_a11y) = APP.with(|state| {
+            let (result, pending_a11y, pending_announcements) = APP.with(|state| {
                 let Ok(mut state) = state.try_borrow_mut() else {
-                    return (Ok(()), Vec::new());
+                    return (Ok(()), Vec::new(), Vec::new());
                 };
                 let Some(app) = state.as_mut() else {
-                    return (Ok(()), Vec::new());
+                    return (Ok(()), Vec::new(), Vec::new());
                 };
                 if app.driven {
-                    return (Ok(()), Vec::new());
+                    return (Ok(()), Vec::new(), Vec::new());
                 }
                 if let Some(id) = app.surface.for_handle(hwnd) {
                     if app.window_blocked(id) {
-                        return (Ok(()), Vec::new());
+                        return (Ok(()), Vec::new(), Vec::new());
                     }
                     let _ = app.select_surface(id);
                 }
                 let res = app.deliver_scene_events(wire_events);
                 let a11y = app.take_pending_a11y();
-                (res, a11y)
+                let announcements = app.take_pending_announcements();
+                (res, a11y, announcements)
             });
             for events in pending_a11y {
                 events.raise();
             }
+            crate::scene::a11y::A11yShell::raise_pending_announcements(pending_announcements);
             if let Err(error) = result {
                 fail_thread(error);
             }
@@ -2275,10 +2295,12 @@ pub(crate) unsafe extern "system" fn window_proc(
         match message {
             WM_PAINT => {
                 let mut a11y_events = None;
+                let mut pending_announcements = Vec::new();
                 let painted = if let Ok(mut host) = scene_host.try_borrow_mut() {
                     let _ = host.handle_wm_paint();
                     if crate::scene::a11y::is_placeholder(hwnd) {
                         a11y_events = host.sync_a11y();
+                        pending_announcements = host.take_pending_announcements();
                     }
                     true
                 } else {
@@ -2287,6 +2309,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                 if let Some(events) = a11y_events {
                     events.raise();
                 }
+                crate::scene::a11y::A11yShell::raise_pending_announcements(pending_announcements);
                 if painted {
                     return 0;
                 }
@@ -2354,13 +2377,14 @@ pub(crate) unsafe extern "system" fn window_proc(
                     unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
                     return 0;
                 }
-                let (handled, a11y_events, wire_events, needs_hwnd_focus) =
+                let (handled, a11y_events, direct_announcements, wire_events, needs_hwnd_focus) =
                     match scene_host.try_borrow_mut() {
                         Ok(mut host) => {
                             let (handled, a11y) = host.handle_message(message, wparam, lparam);
+                            let announcements = host.take_pending_announcements();
                             let wire = host.drain_wire_events();
                             let focus_req = host.take_pending_hwnd_focus();
-                            (handled, a11y, wire, focus_req)
+                            (handled, a11y, announcements, wire, focus_req)
                         }
                         Err(_) => {
                             if message == SCENE_A11Y_ACTION {
@@ -2368,7 +2392,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 unsafe { PostMessageW(hwnd, SCENE_A11Y_ACTION, 0, 0) };
                                 return 0;
                             }
-                            (false, None, Vec::new(), false)
+                            (false, None, Vec::new(), Vec::new(), false)
                         }
                     };
                 if needs_hwnd_focus {
@@ -2380,30 +2404,35 @@ pub(crate) unsafe extern "system" fn window_proc(
                 if let Some(events) = a11y_events {
                     events.raise();
                 }
+                crate::scene::a11y::A11yShell::raise_pending_announcements(direct_announcements);
                 if !wire_events.is_empty() {
-                    let (res, pending_a11y) = APP.with(|state| {
+                    let (res, pending_a11y, pending_announcements) = APP.with(|state| {
                         let Ok(mut state) = state.try_borrow_mut() else {
-                            return (Ok(()), Vec::new());
+                            return (Ok(()), Vec::new(), Vec::new());
                         };
                         let Some(app) = state.as_mut() else {
-                            return (Ok(()), Vec::new());
+                            return (Ok(()), Vec::new(), Vec::new());
                         };
                         if app.driven {
-                            return (Ok(()), Vec::new());
+                            return (Ok(()), Vec::new(), Vec::new());
                         }
                         if let Some(id) = app.surface.for_handle(hwnd) {
                             if app.window_blocked(id) {
-                                return (Ok(()), Vec::new());
+                                return (Ok(()), Vec::new(), Vec::new());
                             }
                             let _ = app.select_surface(id);
                         }
                         let res = app.deliver_scene_events(wire_events);
                         let a11y = app.take_pending_a11y();
-                        (res, a11y)
+                        let announcements = app.take_pending_announcements();
+                        (res, a11y, announcements)
                     });
                     for events in pending_a11y {
                         events.raise();
                     }
+                    crate::scene::a11y::A11yShell::raise_pending_announcements(
+                        pending_announcements,
+                    );
                     if let Err(error) = res {
                         fail_thread(error);
                     }
@@ -2487,12 +2516,12 @@ pub(crate) unsafe extern "system" fn window_proc(
                 let paths = (message == WM_DROPFILES)
                     .then(|| crate::effects::take_drop(wparam as HDROP))
                     .flatten();
-                let (handled, pending_a11y) = APP.with(|state| {
+                let (handled, pending_a11y, pending_announcements) = APP.with(|state| {
                     let Ok(mut state) = state.try_borrow_mut() else {
-                        return (Ok(false), Vec::new());
+                        return (Ok(false), Vec::new(), Vec::new());
                     };
                     let Some(app) = &mut *state else {
-                        return (Ok(false), Vec::new());
+                        return (Ok(false), Vec::new(), Vec::new());
                     };
                     let res = (|| -> Result<bool> {
                         if hwnd == app.pump.0 {
@@ -2618,11 +2647,13 @@ pub(crate) unsafe extern "system" fn window_proc(
                         Ok(true)
                     })();
                     let a11y = app.take_pending_a11y();
-                    (res, a11y)
+                    let announcements = app.take_pending_announcements();
+                    (res, a11y, announcements)
                 });
                 for events in pending_a11y {
                     events.raise();
                 }
+                crate::scene::a11y::A11yShell::raise_pending_announcements(pending_announcements);
                 match handled {
                     Ok(true) => return 0,
                     Ok(false) if message == WM_CLOSE => return 0,
@@ -2665,33 +2696,35 @@ pub(crate) unsafe extern "system" fn window_proc(
 }
 
 fn handle_turn_complete(hwnd: HWND) {
-    let (outcome, pending_a11y) = APP.with(|state| {
+    let (outcome, pending_a11y, pending_announcements) = APP.with(|state| {
         let Ok(mut state) = state.try_borrow_mut() else {
             // Re-post when APP is mutably borrowed (e.g. inside a synchronous
             // Win32 send or nested callback) so the completion is never lost.
             // SAFETY: `hwnd` is the pump window receiving `TURN_COMPLETE`.
             unsafe { PostMessageW(hwnd, TURN_COMPLETE, 0, 0) };
-            return (Ok(()), Vec::new());
+            return (Ok(()), Vec::new(), Vec::new());
         };
         let Some(app) = state.as_mut() else {
-            return (Ok(()), Vec::new());
+            return (Ok(()), Vec::new(), Vec::new());
         };
         if app.pump.0 != hwnd {
-            return (Ok(()), Vec::new());
+            return (Ok(()), Vec::new(), Vec::new());
         }
         if app.pump_state == PumpState::Applying {
             // Never nest `apply` inside an active apply (e.g. modal loop).
             // SAFETY: `hwnd` is the pump window receiving `TURN_COMPLETE`.
             unsafe { PostMessageW(hwnd, TURN_COMPLETE, 0, 0) };
-            return (Ok(()), Vec::new());
+            return (Ok(()), Vec::new(), Vec::new());
         }
         let res = app.on_turn_complete();
         let a11y = app.take_pending_a11y();
-        (res, a11y)
+        let announcements = app.take_pending_announcements();
+        (res, a11y, announcements)
     });
     for events in pending_a11y {
         events.raise();
     }
+    crate::scene::a11y::A11yShell::raise_pending_announcements(pending_announcements);
     if let Err(error) = outcome {
         fail_thread(error);
     }
@@ -2836,15 +2869,15 @@ fn forward_overlay_owner_message(
     lparam: LPARAM,
     sync_after: bool,
 ) -> bool {
-    let (consumed, result, pending_a11y) = APP.with(|state| {
+    let (consumed, result, pending_a11y, pending_announcements) = APP.with(|state| {
         let Ok(mut state) = state.try_borrow_mut() else {
-            return (false, Ok(()), Vec::new());
+            return (false, Ok(()), Vec::new(), Vec::new());
         };
         let Some(app) = state.as_mut() else {
-            return (false, Ok(()), Vec::new());
+            return (false, Ok(()), Vec::new(), Vec::new());
         };
         let Some(id) = app.surface.for_handle(hwnd) else {
-            return (false, Ok(()), Vec::new());
+            return (false, Ok(()), Vec::new(), Vec::new());
         };
         let (consumed, events, sync_res) = if let Some(surface) = app.surface.at_mut(id) {
             let consumed = surface
@@ -2862,7 +2895,8 @@ fn forward_overlay_owner_message(
         };
         if let Err(error) = sync_res {
             let a11y = app.take_pending_a11y();
-            return (consumed, Err(error), a11y);
+            let announcements = app.take_pending_announcements();
+            return (consumed, Err(error), a11y, announcements);
         }
         let deliver_res = if !events.is_empty() && !app.driven {
             if !app.window_blocked(id) {
@@ -2875,11 +2909,13 @@ fn forward_overlay_owner_message(
             Ok(())
         };
         let a11y = app.take_pending_a11y();
-        (consumed, deliver_res, a11y)
+        let announcements = app.take_pending_announcements();
+        (consumed, deliver_res, a11y, announcements)
     });
     for events in pending_a11y {
         events.raise();
     }
+    crate::scene::a11y::A11yShell::raise_pending_announcements(pending_announcements);
     if let Err(error) = result {
         fail_thread(error);
     }

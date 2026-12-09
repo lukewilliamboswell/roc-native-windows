@@ -3012,6 +3012,11 @@ fn data_grid_and_list_view_preserve_stable_node_ids_and_keys_across_sort_and_ret
     let labels_cell_id = grid.cell_node_id("labels", 2).unwrap();
     let paper_row_id = grid.row_node_id("paper").unwrap();
     let paper_cell_id = grid.cell_node_id("paper", 2).unwrap();
+    let grid_container = grid.a11y_container_node_id();
+    let expected_labels_row_key =
+        crate::scene::uia_ext::virtual_row_stable_key(grid_container, labels_slot);
+    let expected_labels_cell_key =
+        crate::scene::uia_ext::virtual_cell_stable_key(grid_container, labels_slot, 2);
     assert_eq!(
         scene
             .node(labels_row_id)
@@ -3019,7 +3024,7 @@ fn data_grid_and_list_view_preserve_stable_node_ids_and_keys_across_sort_and_ret
             .a11y
             .stable_key
             .as_deref(),
-        Some("r:1")
+        Some(expected_labels_row_key.as_str())
     );
     assert_eq!(
         scene
@@ -3028,7 +3033,7 @@ fn data_grid_and_list_view_preserve_stable_node_ids_and_keys_across_sort_and_ret
             .a11y
             .stable_key
             .as_deref(),
-        Some("c:1:2")
+        Some(expected_labels_cell_key.as_str())
     );
     assert_eq!(scene.node(labels_row_id).unwrap().a11y.row_index, Some(1));
 
@@ -3051,7 +3056,7 @@ fn data_grid_and_list_view_preserve_stable_node_ids_and_keys_across_sort_and_ret
             .a11y
             .stable_key
             .as_deref(),
-        Some("r:1")
+        Some(expected_labels_row_key.as_str())
     );
     assert_eq!(scene.node(labels_row_id).unwrap().a11y.row_index, Some(2));
     assert_eq!(scene.node(labels_cell_id).unwrap().a11y.row_index, Some(2));
@@ -3126,9 +3131,13 @@ fn data_grid_and_list_view_preserve_stable_node_ids_and_keys_across_sort_and_ret
     let slot_b = lv.row_slot("b").unwrap();
     let row_b_id = collection_synth_id(lv_owner, 4096 + u64::from(slot_b) * 128);
     let cell_b0_id = collection_synth_id(lv_owner, 4096 + u64::from(slot_b) * 128 + 2);
+    let lv_container = lv.a11y_container_node_id();
+    let expected_lv_row_b_key = crate::scene::uia_ext::virtual_row_stable_key(lv_container, slot_b);
+    let expected_lv_cell_b0_key =
+        crate::scene::uia_ext::virtual_cell_stable_key(lv_container, slot_b, 0);
     assert_eq!(
         lv_scene.node(row_b_id).unwrap().a11y.stable_key.as_deref(),
-        Some("r:1")
+        Some(expected_lv_row_b_key.as_str())
     );
     assert_eq!(
         lv_scene
@@ -3137,7 +3146,7 @@ fn data_grid_and_list_view_preserve_stable_node_ids_and_keys_across_sort_and_ret
             .a11y
             .stable_key
             .as_deref(),
-        Some("c:1:0")
+        Some(expected_lv_cell_b0_key.as_str())
     );
 
     // Reverse ListView -> `"b"` keeps exact slot & NodeId, `"a"` retires cleanly without reuse.
