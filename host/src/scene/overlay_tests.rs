@@ -1391,3 +1391,124 @@ fn live_uia_overlay_button_invoke_and_status() {
         std::panic::resume_unwind(payload);
     }
 }
+
+#[test]
+fn unified_scene_popup_shares_overlay_class_and_non_activating_discipline() {
+    use super::popup::{PopupConfig, ScenePopup};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
+
+    fn class_name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 64];
+        // SAFETY: `hwnd` is a live window on this thread and `buf` is writable.
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        String::from_utf16_lossy(&buf[..len.max(0) as usize])
+    }
+
+    let owner = create_owner(w!("Unified Overlay/Popup Test"));
+    let owner_rect = window_rect(owner);
+    let stack = OverlayStack::new(owner);
+
+    // 1. Tooltip & non-focusable Flyout on OverlayStack mark SceneHost non-activating.
+    let tip_req = OverlayRequest::new(
+        OverlayKind::Tooltip,
+        "Hint",
+        OverlayRect::point(owner_rect.left + 30, owner_rect.top + 30),
+        OverlayPlacement::Top,
+        (120.0, 28.0),
+    );
+    let tip = stack
+        .open(&tip_req, build_fill("#202020FF"))
+        .expect("open tooltip");
+    let tip_hwnd = stack.hwnd(tip).expect("tip hwnd");
+    assert_eq!(class_name(tip_hwnd), "RocSceneOverlay");
+    assert_eq!(
+        stack.with_host(tip, |host| host.is_non_activating()),
+        Some(true),
+        "Tooltip overlay must set SceneHost::non_activating"
+    );
+
+    // 2. Standalone ScenePopup uses the exact same `RocSceneOverlay` class,
+    //    registers with `is_overlay_window`, honors `focusable` -> `non_activating`,
+    //    and routes wire-event + dismiss callbacks through `overlay_proc`.
+    let clicked = Rc::new(Cell::new(false));
+    let clicked_cb = Rc::clone(&clicked);
+    let dismissed = Rc::new(Cell::new(None));
+    let dismissed_cb = Rc::clone(&dismissed);
+    let mut popup = ScenePopup::new(
+        PopupConfig {
+            owner,
+            anchor_screen_rect: RECT {
+                left: owner_rect.left + 20,
+                top: owner_rect.top + 40,
+                right: owner_rect.left + 180,
+                bottom: owner_rect.top + 72,
+            },
+            desired_width_px: 160,
+            desired_height_px: 80,
+            gap_px: 2,
+            title: "Unified Combo Popup".to_owned(),
+            focusable: false,
+            dark_mode: false,
+            transient_backdrop: true,
+            allow_dcomp: false,
+        },
+        Some(Box::new(move |_hwnd, _host, events| {
+            if events.iter().any(|e| e.node == 2 && e.event == "click") {
+                clicked_cb.set(true);
+                return true;
+            }
+            false
+        })),
+        Some(Box::new(move |reason| {
+            dismissed_cb.set(Some(reason));
+        })),
+    )
+    .expect("ScenePopup::new");
+
+    let popup_hwnd = popup.hwnd();
+    assert_eq!(class_name(popup_hwnd), "RocSceneOverlay");
+    assert!(is_overlay_window(popup_hwnd));
+    assert!(
+        popup.scene_handle().borrow_mut().is_non_activating(),
+        "non-focusable ScenePopup must set SceneHost::non_activating"
+    );
+
+    {
+        let mut host = popup.scene_handle().borrow_mut();
+        let s = host.scene_mut();
+        s.create_node(NodeId(1), NodeKind::Box);
+        s.set_attr(NodeId(1), "layout-w", "100%");
+        s.set_attr(NodeId(1), "layout-h", "100%");
+        s.create_node(NodeId(2), NodeKind::Box);
+        s.set_attr(NodeId(2), "layout-w", "100%");
+        s.set_attr(NodeId(2), "layout-h", "40");
+        s.set_children(NodeId(1), &[NodeId(2)]);
+        s.set_root(Some(NodeId(1)));
+    }
+    popup.show().expect("popup.show");
+
+    let pos = ((16u32) << 16) | 16u32;
+    // SAFETY: Synchronous pointer messages to our own popup window on this UI thread.
+    unsafe {
+        SendMessageW(popup_hwnd, WM_LBUTTONDOWN, 1, pos as LPARAM);
+        SendMessageW(popup_hwnd, WM_LBUTTONUP, 0, pos as LPARAM);
+    }
+    assert!(clicked.get(), "popup on_events callback must receive click");
+    assert_eq!(
+        dismissed.get(),
+        Some(DismissReason::Programmatic),
+        "returning true from on_events must dismiss popup programmatically"
+    );
+
+    popup.close(false);
+    drop(popup);
+    assert!(!is_overlay_window(popup_hwnd));
+
+    drop(stack);
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
+    }
+}

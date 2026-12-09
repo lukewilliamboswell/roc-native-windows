@@ -268,6 +268,7 @@ pub(crate) struct SceneHost {
     open_combo_popup: Option<OpenComboPopup>,
     pending_wire_events: Vec<SceneWireEvent>,
     pending_hwnd_focus: bool,
+    non_activating: bool,
 }
 
 impl SceneHost {
@@ -310,6 +311,7 @@ impl SceneHost {
             open_combo_popup: None,
             pending_wire_events: Vec::new(),
             pending_hwnd_focus: false,
+            non_activating: false,
         }
     }
 
@@ -340,6 +342,19 @@ impl SceneHost {
     /// Update DPI (e.g. on `WM_DPICHANGED`).
     pub(crate) fn set_dpi(&mut self, dpi: u32) {
         self.dpi = dpi.max(96);
+    }
+
+    /// Suppress Win32 `SetFocus(hwnd)` on pointer-down and UIA focus actions
+    /// for non-activating overlay surfaces (such as Tooltips and
+    /// `WS_EX_NOACTIVATE` popups).
+    pub(crate) fn set_non_activating(&mut self, non_activating: bool) {
+        self.non_activating = non_activating;
+    }
+
+    /// Returns `true` when Win32 `SetFocus(hwnd)` is suppressed for this host.
+    #[cfg(test)]
+    pub(crate) fn is_non_activating(&self) -> bool {
+        self.non_activating
     }
 
     /// Current DPI scale factor (`dpi / 96.0`).
@@ -843,6 +858,7 @@ impl SceneHost {
                     | A11yRole::Disclosure
                     | A11yRole::ComboBox
                     | A11yRole::Tab
+                    | A11yRole::MenuItem
             )
         ) {
             return true;
@@ -1131,8 +1147,9 @@ impl SceneHost {
             // of a pair arrives as `*BUTTONDBLCLK`: treat it as a press.
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK
             | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK => {
-                // SAFETY: Claim keyboard focus on click so key/IME routing activates.
-                if !self.hwnd.is_null() {
+                // SAFETY: Claim keyboard focus on click so key/IME routing activates
+                // unless this host serves a non-activating overlay (e.g. Tooltip).
+                if !self.non_activating && !self.hwnd.is_null() {
                     unsafe {
                         SetFocus(self.hwnd);
                     }
@@ -1396,7 +1413,7 @@ impl SceneHost {
             }
             SCENE_A11Y_ACTION => {
                 let (applied, focus_requested) = self.a11y.apply_pending_actions(&mut self.scene);
-                if focus_requested {
+                if focus_requested && !self.non_activating {
                     self.pending_hwnd_focus = true;
                 }
                 if applied {
@@ -1760,7 +1777,7 @@ impl SceneHost {
                     });
                     // Platform Primitive contract:
                     // - Enter or Space (unmodified) on an enabled `button`, `link`, `tab`,
-                    //   or `disclosure` synthesizes `click`.
+                    //   `disclosure`, or `menu-item` synthesizes `click`.
                     // - Space (unmodified) on an enabled `checkbox`, `switch`, or `radio`
                     //   synthesizes `click` (required by Windows UIA / ToggleSwitch Space
                     //   interaction).
@@ -1776,6 +1793,7 @@ impl SceneHost {
                                         | A11yRole::Link
                                         | A11yRole::Disclosure
                                         | A11yRole::Tab
+                                        | A11yRole::MenuItem
                                 )
                             ),
                             SceneKey::Space => matches!(
@@ -1785,6 +1803,7 @@ impl SceneHost {
                                         | A11yRole::Link
                                         | A11yRole::Disclosure
                                         | A11yRole::Tab
+                                        | A11yRole::MenuItem
                                         | A11yRole::CheckBox
                                         | A11yRole::Switch
                                         | A11yRole::Radio
