@@ -2297,3 +2297,368 @@ fn scene_host_non_activating_suppresses_set_focus_while_handling_pointer_events(
         DestroyWindow(owner);
     }
 }
+
+#[test]
+fn scene_host_split_pane_sync_drag_keys_uia_and_removal_without_synth_leaks() {
+    use crate::wire::Tree;
+    use crate::wire_builder::Commands;
+    use host_scene::parse_color;
+
+    let mut tree = Tree::new();
+    let mut c = Commands::new();
+    // Root 600x400 container holding an uncontrolled split-pane with a live split-theme
+    // carrier and two real prim-box panes.
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-align", Some("stretch"))
+        .attr(1, "layout-w", Some("600"))
+        .attr(1, "layout-h", Some("400"))
+        .element(2, 1, 0, "prim-box")
+        .attr(2, "spec-kind", Some("split-pane"))
+        .attr(2, "split-orientation", Some("horizontal"))
+        .attr(2, "split-initial-primary", Some("260"))
+        .attr(2, "split-min-primary", Some("140"))
+        .attr(2, "split-min-secondary", Some("180"))
+        .attr(2, "split-height", Some("fill"))
+        .element(3, 2, 0, "prim-box")
+        .attr(3, "spec-kind", Some("split-theme"))
+        .attr(3, "split-grip", Some("#112233FF"))
+        .attr(3, "split-reduced-motion", Some("true"))
+        .element(4, 2, 0, "prim-box")
+        .attr(4, "fill", Some("#224466FF"))
+        .element(5, 2, 0, "prim-box")
+        .attr(5, "fill", Some("#664422FF"));
+    c.apply(&mut tree).unwrap();
+
+    let root_key = tree.key(1).unwrap();
+    let split_key = tree.key(2).unwrap();
+    let primary_key = tree.key(4).unwrap();
+    let secondary_key = tree.key(5).unwrap();
+    let split_id = NodeId(split_key as u64);
+    let primary_id = NodeId(primary_key as u64);
+    let secondary_id = NodeId(secondary_key as u64);
+
+    let mut host = SceneHost::new(null_mut(), false, "SplitPane Integration");
+    host.sync_wire_tree(&tree, root_key)
+        .expect("sync split-pane tree");
+    host.layout_scene_with_splits(600.0, 400.0, 1.0);
+
+    // Initial layout: primary = 260, bar = 16 at x=260..276, secondary = 324.
+    assert_eq!(host.split_pane_primary_size(split_id), Some(260.0));
+    assert_eq!(
+        host.scene().node(primary_id).unwrap().abs_rect.width(),
+        260.0
+    );
+    assert_eq!(
+        host.scene().node(secondary_id).unwrap().abs_rect.width(),
+        324.0
+    );
+
+    let bar_id = host.split_panes.get(&split_id).unwrap().bar_node_id();
+    let grip_id = host.split_panes.get(&split_id).unwrap().grip_node_id();
+    assert_eq!(
+        host.scene().node(grip_id).unwrap().paint_props.fill,
+        parse_color("#112233FF")
+    );
+    assert_eq!(
+        host.scene().node(bar_id).unwrap().a11y.value_max,
+        Some(404.0)
+    );
+
+    let assert_no_synth_split_leak = |events: &[SceneWireEvent]| {
+        for ev in events {
+            assert!(
+                ev.node == root_key
+                    || ev.node == split_key
+                    || ev.node == primary_key
+                    || ev.node == secondary_key,
+                "synthetic split-pane NodeId leaked onto the wire: {ev:?}"
+            );
+            assert!(
+                !matches!(
+                    ev.event,
+                    "pointer-down"
+                        | "pointer-move"
+                        | "pointer-up"
+                        | "click"
+                        | "focus-change"
+                        | "key-down"
+                        | "a11y-action"
+                ),
+                "unexpected interactive split event leaked onto the wire: {ev:?}"
+            );
+        }
+    };
+
+    // 1. Pointer drag +40 DIP right (from x=268 to x=308) -> primary becomes 300 DIP.
+    host.scene_mut()
+        .pointer_down(268.0, 200.0, PointerButton::Primary);
+    host.scene_mut()
+        .pointer_move(308.0, 200.0, PointerButton::Primary);
+    let mid_events = host.drain_wire_events();
+    assert_no_synth_split_leak(&mid_events);
+    assert_eq!(host.split_pane_primary_size(split_id), Some(300.0));
+    // Re-layout before release (matching `present_if_dirty` on real WM_MOUSEMOVE) so the
+    // bar moves to 300..316 under x=308.
+    host.layout_scene_with_splits(600.0, 400.0, 1.0);
+    assert_eq!(
+        host.scene().node(primary_id).unwrap().abs_rect.width(),
+        300.0
+    );
+    host.scene_mut()
+        .pointer_up(308.0, 200.0, PointerButton::Primary);
+    let up_events = host.drain_wire_events();
+    assert_no_synth_split_leak(&up_events);
+
+    // 2. Keyboard ArrowRight (+8 DIP -> 308) and ArrowLeft (-8 DIP -> 300) on focused bar.
+    let _ = host.focus_node_or_first(split_id);
+    assert_eq!(host.scene().focused(), Some(bar_id));
+    host.scene_mut()
+        .key_down(SceneKey::ArrowRight, Modifiers::default());
+    let right_events = host.drain_wire_events();
+    assert!(
+        right_events.is_empty(),
+        "synthetic split-pane key events must never leak onto the wire: {right_events:?}"
+    );
+    assert_eq!(host.split_pane_primary_size(split_id), Some(308.0));
+
+    host.scene_mut()
+        .key_down(SceneKey::ArrowLeft, Modifiers::default());
+    assert!(host.drain_wire_events().is_empty());
+    assert_eq!(host.split_pane_primary_size(split_id), Some(300.0));
+
+    // 3. UIA set-value action updates primary size cleanly without wire leaks.
+    host.scene_mut()
+        .push_a11y_action(bar_id, "set-value:210".to_owned());
+    assert!(host.drain_wire_events().is_empty());
+    assert_eq!(host.split_pane_primary_size(split_id), Some(210.0));
+    assert_eq!(
+        host.scene().node(bar_id).unwrap().a11y.value_now,
+        Some(210.0)
+    );
+
+    // Direct spec runner helper `set_split_pane_primary_size` clamps to [140, 404].
+    assert_eq!(
+        host.set_split_pane_primary_size(split_id, 500.0),
+        Some(404.0)
+    );
+    assert_eq!(host.split_pane_primary_size(split_id), Some(404.0));
+
+    // 4. Shrinking the container re-clamps primary automatically on layout.
+    let mut shrink = Commands::new();
+    shrink.attr(1, "layout-w", Some("380"));
+    shrink.apply(&mut tree).unwrap();
+    host.sync_wire_tree(&tree, root_key).unwrap();
+    host.layout_scene_with_splits(380.0, 400.0, 1.0);
+    assert_eq!(host.split_pane_primary_size(split_id), Some(184.0)); // 380 - 16 - 180
+    assert_eq!(
+        host.scene().node(primary_id).unwrap().abs_rect.width(),
+        184.0
+    );
+
+    // 5. Removing the split-pane cleans up all synthetic nodes and targets.
+    let mut remove = Commands::new();
+    remove.remove(2);
+    remove.apply(&mut tree).unwrap();
+    host.sync_wire_tree(&tree, root_key).unwrap();
+    assert!(host.split_panes.is_empty());
+    assert!(host.split_targets.is_empty());
+    assert!(host.scene().node(bar_id).is_none());
+    assert!(host.scene().node(grip_id).is_none());
+    assert_eq!(host.split_pane_primary_size(split_id), None);
+}
+
+#[test]
+fn scene_host_prim_image_sync_and_capture_rgba_renders_pixels() {
+    use crate::wire::Tree;
+    use crate::wire_builder::Commands;
+
+    assert!(super::is_primitive_tag("prim-image"));
+    assert!(super::is_primitive_tag("prim-box"));
+    assert!(super::is_primitive_tag("prim-layer"));
+    assert!(!super::is_primitive_tag("ui-unknown"));
+
+    let mut tree = Tree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "layout-w", Some("64"))
+        .attr(1, "layout-h", Some("64"))
+        .element(2, 1, 0, "prim-image")
+        .attr(2, "layout-w", Some("32"))
+        .attr(2, "layout-h", Some("32"))
+        .attr(2, "image-fit", Some("fill"));
+    c.apply(&mut tree).unwrap();
+
+    let root_key = tree.key(1).unwrap();
+    let img_id = NodeId(tree.key(2).unwrap() as u64);
+
+    let mut host = SceneHost::new(null_mut(), false, "Image Integration");
+    host.sync_wire_tree(&tree, root_key)
+        .expect("sync prim-image tree");
+    assert_eq!(host.image_natural_size(img_id), None);
+
+    // Upload a 4x4 opaque red premultiplied RGBA8 bitmap.
+    let pixels: Vec<u8> = [255u8, 0, 0, 255].repeat(16);
+    assert!(host.set_image_premul_rgba(img_id, 4, 4, pixels));
+    assert_eq!(host.image_natural_size(img_id), Some((4, 4)));
+
+    let mut comp = Compositor::new(false);
+    let frame = comp
+        .capture_rgba(host.scene_mut(), 64, 64, 1.0)
+        .expect("capture prim-image");
+    // Sample pixel (10, 10) inside the 32x32 image box: must be non-zero red.
+    let idx = (10 * 64 + 10) * 4;
+    assert_eq!(frame.pixels[idx], 255);
+    assert_eq!(frame.pixels[idx + 1], 0);
+    assert_eq!(frame.pixels[idx + 2], 0);
+    assert_eq!(frame.pixels[idx + 3], 255);
+
+    // Clear image resets natural size and produces transparent pixels.
+    host.clear_image(img_id);
+    assert_eq!(host.image_natural_size(img_id), None);
+    let cleared = comp
+        .capture_rgba(host.scene_mut(), 64, 64, 1.0)
+        .expect("capture cleared prim-image");
+    assert_eq!(cleared.pixels[idx + 3], 0);
+}
+
+#[test]
+fn scene_host_forwards_panel_theme_and_scroll_view_theme_carriers_live() {
+    use crate::wire::Tree;
+    use crate::wire_builder::Commands;
+    use host_scene::parse_color;
+
+    let mut tree = Tree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "spec-kind", Some("panel"))
+        .attr(1, "layout-w", Some("200"))
+        .attr(1, "layout-h", Some("100"))
+        // Live panel-theme carrier child (Light mode).
+        .element(2, 1, 0, "prim-box")
+        .attr(2, "spec-kind", Some("panel-theme"))
+        .attr(2, "fill", Some("#FFFFFF80"))
+        .attr(2, "border-color", Some("#0000000F"))
+        .attr(2, "border-width", Some("1"))
+        .attr(2, "radius", Some("8"))
+        // Real panel content: a hosted scroll view with a scroll-view-theme carrier.
+        .element(3, 1, 0, "prim-scroll")
+        .attr(3, "spec-kind", Some("scroll-view"))
+        .attr(3, "sv-thumb", Some("#00000072"))
+        .element(4, 3, 0, "prim-box")
+        .attr(4, "spec-kind", Some("scroll-view-theme"))
+        .attr(4, "sv-thumb", Some("#FFFFFF8B"))
+        .attr(4, "sv-track", Some("#2C2C2CFF"))
+        .element(5, 3, 0, "prim-text")
+        .text(6, 5, 0, "Panel body");
+    c.apply(&mut tree).unwrap();
+
+    let panel_key = tree.key(1).unwrap();
+    let scroll_key = tree.key(3).unwrap();
+    let text_key = tree.key(5).unwrap();
+    let panel_id = NodeId(panel_key as u64);
+    let scroll_id = NodeId(scroll_key as u64);
+    let text_id = NodeId(text_key as u64);
+
+    let mut host = SceneHost::new(null_mut(), false, "Theme Carriers");
+    host.sync_wire_tree(&tree, panel_key)
+        .expect("sync panel with theme carrier");
+
+    // Parent panel picks up live paint from panel-theme without mounting the carrier child.
+    let panel_node = host.scene().node(panel_id).unwrap();
+    assert_eq!(panel_node.paint_props.fill, parse_color("#FFFFFF80"));
+    assert_eq!(
+        panel_node.paint_props.border_color,
+        parse_color("#0000000F")
+    );
+    assert_eq!(panel_node.paint_props.border_width.top, 1.0);
+    assert_eq!(panel_node.paint_props.radius, 8.0);
+    assert_eq!(panel_node.children, vec![scroll_id]);
+
+    // Scroll view picks up live sv-* attrs from scroll-view-theme without mounting the carrier.
+    let scroll_node = host.scene().node(scroll_id).unwrap();
+    assert_eq!(scroll_node.children, vec![text_id]);
+    assert_eq!(
+        host.synced_attrs
+            .get(&scroll_id)
+            .and_then(|m| m.get("sv-thumb"))
+            .map(String::as_str),
+        Some("#FFFFFF8B")
+    );
+    assert_eq!(
+        host.synced_attrs
+            .get(&scroll_id)
+            .and_then(|m| m.get("sv-track"))
+            .map(String::as_str),
+        Some("#2C2C2CFF")
+    );
+
+    // Switch panel-theme live to High Contrast Outline (2px border) and verify update.
+    let mut hc = Commands::new();
+    hc.attr(2, "fill", Some("#202020FF"))
+        .attr(2, "border-color", Some("#FFFFFFFF"))
+        .attr(2, "border-width", Some("2"));
+    hc.apply(&mut tree).unwrap();
+    host.sync_wire_tree(&tree, panel_key).unwrap();
+    let panel_hc = host.scene().node(panel_id).unwrap();
+    assert_eq!(panel_hc.paint_props.fill, parse_color("#202020FF"));
+    assert_eq!(panel_hc.paint_props.border_color, parse_color("#FFFFFFFF"));
+    assert_eq!(panel_hc.paint_props.border_width.top, 2.0);
+
+    // Switch panel-theme to Transparent / NoBorder (attrs removed) -> parent clears fill/border.
+    let mut clear = Commands::new();
+    clear
+        .attr(2, "fill", None)
+        .attr(2, "border-color", None)
+        .attr(2, "border-width", None);
+    clear.apply(&mut tree).unwrap();
+    host.sync_wire_tree(&tree, panel_key).unwrap();
+    let panel_clear = host.scene().node(panel_id).unwrap();
+    assert_eq!(panel_clear.paint_props.fill, None);
+    assert_eq!(panel_clear.paint_props.border_color, None);
+    assert_eq!(panel_clear.paint_props.border_width.top, 0.0);
+}
+
+#[test]
+fn scene_host_loads_packaged_font_asset_safely_and_rejects_traversal() {
+    use crate::wire::Tree;
+    use crate::wire_builder::Commands;
+
+    const FONT_BYTES: &[u8] = include_bytes!("../../tests/fixtures/fonts/IBMPlexSans-Bold.ttf");
+
+    let scratch = crate::test_host::Scratch::new("scene-font-asset");
+    let assets_dir = scratch.path().join("assets");
+    let fonts_subdir = assets_dir.join("fonts");
+    std::fs::create_dir_all(&fonts_subdir).unwrap();
+    std::fs::write(fonts_subdir.join("IBMPlexSans-Bold.ttf"), FONT_BYTES).unwrap();
+    // Place a decoy font outside `assets/` to verify path traversal is rejected.
+    std::fs::write(scratch.path().join("outside.ttf"), FONT_BYTES).unwrap();
+
+    let mut tree = Tree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .element(2, 1, 0, "prim-text")
+        .attr(2, "font-asset", Some("fonts/IBMPlexSans-Bold.ttf"))
+        .attr(2, "font-family", Some("IBM Plex Sans"))
+        .attr(2, "font-weight", Some("700"))
+        .text(3, 2, 0, "Packaged Font")
+        .element(4, 1, 0, "prim-text")
+        .attr(4, "font-asset", Some("../outside.ttf"))
+        .text(5, 4, 0, "Traversal Rejected");
+    c.apply(&mut tree).unwrap();
+
+    let root_key = tree.key(1).unwrap();
+    let mut host = SceneHost::new(null_mut(), false, "Font Asset");
+    host.set_assets_dir(assets_dir);
+    host.sync_wire_tree(&tree, root_key)
+        .expect("sync packaged font tree");
+
+    assert!(
+        host.loaded_font_assets
+            .contains("fonts/IBMPlexSans-Bold.ttf")
+    );
+    assert!(!host.loaded_font_assets.contains("../outside.ttf"));
+    assert_eq!(host.loaded_font_assets.len(), 1);
+
+    scratch.remove();
+}

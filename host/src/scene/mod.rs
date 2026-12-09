@@ -27,6 +27,8 @@ mod tests;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
+use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::rc::{Rc, Weak};
 use std::time::Instant;
@@ -83,6 +85,13 @@ use self::collections::{
 };
 use self::compositor::Compositor;
 use self::icu::IcuWordBreaker;
+use self::split_pane::{
+    SplitOrientation, SplitPanePalette, SplitPaneWidget, SplitTarget, is_synth_split_node,
+};
+
+/// Maximum packaged `.ttf`/`.otf` font file size loaded into `Scene` (16 MiB,
+/// matching `host/src/typeface.rs`).
+const MAX_FONT_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Timer ID driving active `host_scene` property transitions (killed when settled).
 pub(crate) const SCENE_ANIM_TIMER: usize = 0x5343_4E45;
@@ -95,8 +104,9 @@ pub(crate) const SCENE_CHILD_EVENTS: u32 = WM_APP + 14;
 /// Window class name for embedded `prim-*` child subtrees (`Control::Scene`).
 const CHILD_SCENE_CLASS: PCWSTR = w!("RocSceneHost");
 
-/// Returns `true` if `tag` is one of the five composable UI primitive elements
-/// (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`, `prim-text-edit`).
+/// Returns `true` if `tag` is one of the composable UI primitive elements
+/// (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`, `prim-text-edit`,
+/// `prim-canvas`, `prim-layer`, `prim-image`).
 pub(crate) fn is_primitive_tag(tag: &str) -> bool {
     NodeKind::from_tag(tag).is_some()
 }
@@ -410,12 +420,16 @@ pub(crate) struct SceneHost {
     anim_timer_active: bool,
     start_instant: Instant,
     extended_fonts_loaded: bool,
+    assets_dir: Option<PathBuf>,
+    loaded_font_assets: HashSet<String>,
     synced_nodes: HashMap<NodeId, NodeKind>,
     synced_attrs: HashMap<NodeId, BTreeMap<String, String>>,
     choices: HashMap<NodeId, ChoiceWidget>,
     choice_targets: HashMap<NodeId, ChoiceTarget>,
     collections: HashMap<NodeId, CollectionWidget>,
     collection_targets: HashMap<NodeId, CollectionTarget>,
+    split_panes: HashMap<NodeId, SplitPaneWidget>,
+    split_targets: HashMap<NodeId, SplitTarget>,
     /// Maps synced scene nodes inside a `spec-kind="context-menu"` subtree to
     /// their enclosing cursor-placed menu overlay `WireKey`.
     context_menu_targets: HashMap<NodeId, WireKey>,
@@ -462,12 +476,18 @@ impl SceneHost {
             anim_timer_active: false,
             start_instant: Instant::now(),
             extended_fonts_loaded: false,
+            assets_dir: std::env::current_exe()
+                .ok()
+                .map(|exe| exe.with_file_name("assets")),
+            loaded_font_assets: HashSet::new(),
             synced_nodes: HashMap::new(),
             synced_attrs: HashMap::new(),
             choices: HashMap::new(),
             choice_targets: HashMap::new(),
             collections: HashMap::new(),
             collection_targets: HashMap::new(),
+            split_panes: HashMap::new(),
+            split_targets: HashMap::new(),
             context_menu_targets: HashMap::new(),
             grid_opened_by_keydown_char: None,
             open_combo_popup: None,
@@ -542,6 +562,96 @@ impl SceneHost {
         }
     }
 
+    /// Override the root directory used to resolve packaged `font-asset` files
+    /// (defaults to `<exe_dir>/assets`).
+    #[allow(dead_code)]
+    pub(crate) fn set_assets_dir(&mut self, dir: PathBuf) {
+        self.assets_dir = Some(dir);
+    }
+
+    /// Load and register a packaged `.ttf`/`.otf` font file from `<exe_dir>/assets/`
+    /// (resolved through `asset_catalog` and opened strictly under `assets_dir`
+    /// without path traversal) at most once per `SceneHost`.
+    fn ensure_font_asset(&mut self, asset: &str) {
+        let trimmed = asset.trim();
+        if trimmed.is_empty() || self.loaded_font_assets.contains(trimmed) {
+            return;
+        }
+        let Some(assets_dir) = self.assets_dir.as_deref() else {
+            return;
+        };
+        let Ok(resolved) = crate::asset_catalog::resolve(trimmed) else {
+            return;
+        };
+        let Ok(file) = crate::rooted::read_asset(assets_dir, resolved) else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_FONT_ASSET_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return;
+        }
+        if bytes.is_empty() || bytes.len() as u64 > MAX_FONT_ASSET_BYTES {
+            return;
+        }
+        self.scene.register_font_data(bytes);
+        self.loaded_font_assets.insert(trimmed.to_owned());
+    }
+
+    /// Attach a premultiplied RGBA8 bitmap to a `prim-image` node and present if dirty.
+    #[allow(dead_code)]
+    pub(crate) fn set_image_premul_rgba(
+        &mut self,
+        id: NodeId,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> bool {
+        let ok = self.scene.set_image_premul_rgba(id, width, height, pixels);
+        if ok {
+            let _ = self.present_if_dirty();
+        }
+        ok
+    }
+
+    /// Clear any retained bitmap attached to a `prim-image` node and present if dirty.
+    #[allow(dead_code)]
+    pub(crate) fn clear_image(&mut self, id: NodeId) {
+        self.scene.clear_image(id);
+        let _ = self.present_if_dirty();
+    }
+
+    /// Return the natural pixel dimensions `(width, height)` of a `prim-image` node's bitmap.
+    #[allow(dead_code)]
+    pub(crate) fn image_natural_size(&self, id: NodeId) -> Option<(u32, u32)> {
+        self.scene.image_natural_size(id)
+    }
+
+    /// Return the current primary pane size in DIPs for an uncontrolled `split-pane`.
+    #[allow(dead_code)]
+    pub(crate) fn split_pane_primary_size(&self, owner: NodeId) -> Option<f32> {
+        self.split_panes
+            .get(&owner)
+            .map(SplitPaneWidget::primary_size)
+    }
+
+    /// Directly set the primary pane size in DIPs for an uncontrolled `split-pane`
+    /// (clamped to current bounds) and present if dirty.
+    #[allow(dead_code)]
+    pub(crate) fn set_split_pane_primary_size(&mut self, owner: NodeId, dip: f32) -> Option<f32> {
+        let clamped = {
+            let SceneHost {
+                split_panes, scene, ..
+            } = self;
+            split_panes.get_mut(&owner)?.set_primary_size(dip, scene)
+        };
+        let _ = self.present_if_dirty();
+        Some(clamped)
+    }
+
     /// Reconcile a wire `Tree` subtree rooted at `root_key` into `self.scene`.
     ///
     /// Returns any queued UIA events that MUST be raised outside every `RefCell` borrow.
@@ -574,6 +684,7 @@ impl SceneHost {
                 !live_ids.contains(id)
                     && !is_synth_choice_node(*id)
                     && !is_synth_collection_node(*id)
+                    && !is_synth_split_node(*id)
             })
             .collect();
         for id in stale {
@@ -589,6 +700,9 @@ impl SceneHost {
             }
             if let Some(mut widget) = self.collections.remove(&id) {
                 widget.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+            }
+            if let Some(mut widget) = self.split_panes.remove(&id) {
+                widget.remove_from_scene(&mut self.scene, &mut self.split_targets);
             }
             self.scene.remove_node(id);
             self.synced_nodes.remove(&id);
@@ -673,6 +787,9 @@ impl SceneHost {
             if let Some(mut prev_coll) = self.collections.remove(&id) {
                 prev_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
             }
+            if let Some(mut prev_split) = self.split_panes.remove(&id) {
+                prev_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
+            }
             self.scene.create_node(id, kind);
             self.synced_nodes.insert(id, kind);
             self.synced_attrs.insert(id, BTreeMap::new());
@@ -684,6 +801,9 @@ impl SceneHost {
         {
             if let Some(mut old_coll) = self.collections.remove(&id) {
                 old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+            }
+            if let Some(mut old_split) = self.split_panes.remove(&id) {
+                old_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
             }
             let mut widget = match self.choices.remove(&id) {
                 Some(mut existing) if existing.kind == choice_kind => {
@@ -751,6 +871,9 @@ impl SceneHost {
                 }
                 old_choice.remove_from_scene(&mut self.scene, &mut self.choice_targets);
             }
+            if let Some(mut old_split) = self.split_panes.remove(&id) {
+                old_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
+            }
             let mut widget = match self.collections.remove(&id) {
                 Some(mut existing) if existing.kind() == coll_kind => {
                     existing.set_owner_wire_key(key);
@@ -773,7 +896,75 @@ impl SceneHost {
             return Ok(Some(id));
         }
 
-        // If this node used to be a projected choice or collection widget and changed spec-kind, clean up.
+        // Scene-backed uncontrolled `split-pane` (`FluentLayout.hosted_uncontrolled_split_pane`
+        // / `Ui.split_pane`): sync the two real wire child panes recursively first, then
+        // project the synthetic splitter bar and grip pill between them.
+        if kind == NodeKind::Box
+            && node.attr("spec-kind") == Some("split-pane")
+            && !node.listens("size")
+            && let Some(pane_keys) = collect_split_pane_wire_children(tree, key)
+        {
+            if let Some(mut old_choice) = self.choices.remove(&id) {
+                if self
+                    .open_combo_popup
+                    .as_ref()
+                    .is_some_and(|p| p.owner_node == id)
+                {
+                    self.close_combo_popup(false);
+                }
+                old_choice.remove_from_scene(&mut self.scene, &mut self.choice_targets);
+            }
+            if let Some(mut old_coll) = self.collections.remove(&id) {
+                old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+            }
+
+            // Preserve explicit outer container sizing/positioning attrs if specified on wire.
+            for &attr_key in &[
+                "layout-w",
+                "layout-max-w",
+                "layout-max-h",
+                "layout-margin",
+                "layout-pos",
+                "layout-inset",
+            ] {
+                let val = node
+                    .attr(attr_key)
+                    .unwrap_or_else(|| default_attr_value(attr_key));
+                self.scene.set_attr(id, attr_key, val);
+            }
+
+            let primary = if let Some(&p_key) = pane_keys.first() {
+                self.sync_wire_node(tree, p_key, root_key, active_ctx_menu, live_ids)?
+            } else {
+                None
+            };
+            let secondary = if let Some(&s_key) = pane_keys.get(1) {
+                self.sync_wire_node(tree, s_key, root_key, active_ctx_menu, live_ids)?
+            } else {
+                None
+            };
+
+            let mut widget = match self.split_panes.remove(&id) {
+                Some(mut existing) => {
+                    existing.owner_wire_key = key;
+                    existing
+                }
+                None => SplitPaneWidget::new(key, SplitPanePalette::from_wire(node, None)),
+            };
+            widget.sync_from_wire(
+                tree,
+                primary,
+                secondary,
+                &mut self.scene,
+                &mut self.split_targets,
+            );
+            self.ensure_fonts_for_text(&widget.a11y_name);
+            self.split_panes.insert(id, widget);
+            return Ok(Some(id));
+        }
+
+        // If this node used to be a projected choice, collection, or split-pane widget and
+        // changed spec-kind, clean up its synthetic nodes.
         if let Some(mut old_widget) = self.choices.remove(&id) {
             if self
                 .open_combo_popup
@@ -787,13 +978,43 @@ impl SceneHost {
         if let Some(mut old_coll) = self.collections.remove(&id) {
             old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
         }
+        if let Some(mut old_split) = self.split_panes.remove(&id) {
+            old_split.remove_from_scene(&mut self.scene, &mut self.split_targets);
+        }
 
         self.scene.set_observes_size(id, node.listens("size"));
 
-        // Apply attribute additions/updates and reset any removed attributes.
+        // Apply attribute additions/updates and reset any removed attributes,
+        // overlaying live `panel-theme` / `scroll-view-theme` carriers when present.
         let prev_attrs = self.synced_attrs.remove(&id).unwrap_or_default();
+        let mut effective_attrs: BTreeMap<String, String> = node.attrs.clone();
+        if kind == NodeKind::Box
+            && node.attr("spec-kind") == Some("panel")
+            && let Some(theme_node) = find_theme_carrier_child(tree, key, "panel-theme")
+        {
+            for &paint_key in &["fill", "border-color", "border-width", "radius"] {
+                if let Some(val) = theme_node.attr(paint_key) {
+                    effective_attrs.insert(paint_key.to_owned(), val.to_owned());
+                } else {
+                    effective_attrs.remove(paint_key);
+                }
+            }
+        } else if kind == NodeKind::Scroll
+            && node.attr("spec-kind") == Some("scroll-view")
+            && let Some(theme_node) = find_theme_carrier_child(tree, key, "scroll-view-theme")
+        {
+            for (k, v) in &theme_node.attrs {
+                if k.starts_with("sv-") {
+                    effective_attrs.insert(k.clone(), v.clone());
+                }
+            }
+        }
+
         let mut next_attrs = BTreeMap::new();
-        for (k, v) in &node.attrs {
+        for (k, v) in &effective_attrs {
+            if k == "font-asset" && !v.is_empty() && prev_attrs.get(k) != Some(v) {
+                self.ensure_font_asset(v);
+            }
             if matches!(
                 k.as_str(),
                 "value"
@@ -835,6 +1056,14 @@ impl SceneHost {
         } else if kind != NodeKind::TextEdit {
             let mut child_ids = Vec::new();
             for &child_key in &node.children {
+                if tree.contains(child_key)
+                    && matches!(
+                        tree.node(child_key).attr("spec-kind"),
+                        Some("panel-theme" | "scroll-view-theme")
+                    )
+                {
+                    continue;
+                }
                 if let Some(child_id) =
                     self.sync_wire_node(tree, child_key, root_key, active_ctx_menu, live_ids)?
                 {
@@ -945,6 +1174,10 @@ impl SceneHost {
                 | CollectionTarget::GridCell { owner, .. }
                 | CollectionTarget::GridEditor { owner } => owner,
             }
+        } else if let Some(target) = self.resolve_split_target(node) {
+            match target {
+                SplitTarget::Bar { owner } => owner,
+            }
         } else {
             node
         };
@@ -1036,6 +1269,25 @@ impl SceneHost {
         None
     }
 
+    fn resolve_split_target(&self, mut id: NodeId) -> Option<SplitTarget> {
+        if !is_synth_split_node(id) {
+            return None;
+        }
+        let mut depth = 0usize;
+        while depth < 16 {
+            if let Some(&target) = self.split_targets.get(&id) {
+                return Some(target);
+            }
+            let parent = self.scene.node(id)?.parent?;
+            if !is_synth_split_node(parent) {
+                return None;
+            }
+            id = parent;
+            depth += 1;
+        }
+        None
+    }
+
     fn ensure_fonts_for_collection(&mut self, widget: &CollectionWidget) {
         if !self.extended_fonts_loaded && widget.needs_extended_fonts() {
             fonts::register_extended_fallback_fonts(&mut self.scene);
@@ -1111,11 +1363,56 @@ impl SceneHost {
         true
     }
 
+    /// Run `self.scene.layout(...)` and propagate measured container extents to
+    /// all active `SplitPaneWidget`s, re-running layout cleanly when clamping
+    /// adjusts any primary pane size.
+    pub(crate) fn layout_scene_with_splits(&mut self, logical_w: f32, logical_h: f32, scale: f32) {
+        self.scene.layout(logical_w, logical_h, scale);
+        for _ in 0..2 {
+            if !self.sync_split_pane_extents() {
+                break;
+            }
+            self.scene.layout(logical_w, logical_h, scale);
+        }
+    }
+
+    fn sync_split_pane_extents(&mut self) -> bool {
+        if self.split_panes.is_empty() {
+            return false;
+        }
+        let mut needs_relayout = false;
+        let SceneHost {
+            split_panes, scene, ..
+        } = self;
+        for (&owner, widget) in split_panes.iter_mut() {
+            let Some(rect) = scene.node(owner).map(|n| n.abs_rect) else {
+                continue;
+            };
+            let extent = match widget.orientation {
+                SplitOrientation::Horizontal => rect.width() as f32,
+                SplitOrientation::Vertical => rect.height() as f32,
+            };
+            if extent.is_finite() && extent > 0.0 {
+                let extent_changed = widget
+                    .container_extent_dip
+                    .is_none_or(|prev| (prev - extent).abs() > f32::EPSILON);
+                if extent_changed {
+                    let prev_primary = widget.primary_size();
+                    widget.update_container_extent(extent, scene);
+                    if (widget.primary_size() - prev_primary).abs() > f32::EPSILON {
+                        needs_relayout = true;
+                    }
+                }
+            }
+        }
+        needs_relayout
+    }
+
     /// Measure intrinsic size of the scene root in logical DIPs (for embedded
     /// `Control::Scene` inside legacy Win32 layout containers).
     pub(crate) fn measure_preferred_dip(&mut self, avail_w: f32, avail_h: f32) -> (f32, f32) {
         let scale = self.scale();
-        self.scene.layout(avail_w.max(1.0), avail_h.max(1.0), scale);
+        self.layout_scene_with_splits(avail_w.max(1.0), avail_h.max(1.0), scale);
         self.scene
             .root()
             .and_then(|id| self.scene.node(id))
@@ -1132,7 +1429,7 @@ impl SceneHost {
         let (w, h) = self.client_size_px();
         if w > 0 && h > 0 {
             let scale = self.scale();
-            self.scene.layout(w as f32 / scale, h as f32 / scale, scale);
+            self.layout_scene_with_splits(w as f32 / scale, h as f32 / scale, scale);
         }
         (w, h)
     }
@@ -1145,6 +1442,7 @@ impl SceneHost {
             return Ok(());
         }
         let scale = self.scale();
+        self.layout_scene_with_splits(w as f32 / scale, h as f32 / scale, scale);
         self.compositor
             .present(self.hwnd, &mut self.scene, w, h, scale)?;
         self.collect_scene_events();
@@ -1176,6 +1474,7 @@ impl SceneHost {
                 let _ = self.present_if_dirty();
             } else if !hdc.is_null() {
                 let scale = self.scale();
+                self.layout_scene_with_splits(w as f32 / scale, h as f32 / scale, scale);
                 self.compositor
                     .paint_cached_or_render(hdc, &mut self.scene, w, h, scale);
             }
@@ -1192,6 +1491,7 @@ impl SceneHost {
         let (w, h) = self.client_size_px();
         if w > 0 && h > 0 {
             let scale = self.scale();
+            self.layout_scene_with_splits(w as f32 / scale, h as f32 / scale, scale);
             self.compositor
                 .paint_to_dc(hdc, &mut self.scene, w, h, scale);
         }
@@ -1204,6 +1504,9 @@ impl SceneHost {
         height_px: u32,
     ) -> Result<(u32, u32, Vec<u8>)> {
         let scale = self.scale();
+        if width_px > 0 && height_px > 0 {
+            self.layout_scene_with_splits(width_px as f32 / scale, height_px as f32 / scale, scale);
+        }
         self.compositor.capture_bgra(
             &mut self.scene,
             width_px,
@@ -1253,6 +1556,11 @@ impl SceneHost {
                 self.collections
                     .get(&target)
                     .map(CollectionWidget::focus_node_id)
+            })
+            .or_else(|| {
+                self.split_panes
+                    .get(&target)
+                    .map(SplitPaneWidget::bar_node_id)
             })
             .unwrap_or(target);
         if !self.scene.set_focus(Some(effective)) {
@@ -1382,6 +1690,11 @@ impl SceneHost {
                 self.collections
                     .get(&node)
                     .map(CollectionWidget::focus_node_id)
+            })
+            .or_else(|| {
+                self.split_panes
+                    .get(&node)
+                    .map(SplitPaneWidget::bar_node_id)
             })
             .unwrap_or(node);
         let inside = |scene: &Scene, mut at: NodeId| loop {
@@ -2918,6 +3231,9 @@ impl SceneHost {
             if self.handle_collection_scene_event(&ev, &mut clicked_collection_nodes) {
                 continue;
             }
+            if self.handle_split_scene_event(&ev) {
+                continue;
+            }
             match ev {
                 SceneEvent::Click { node } => {
                     if !is_effectively_disabled(&self.scene, node) {
@@ -3793,6 +4109,132 @@ impl SceneHost {
             let _ = self.scene.set_focus(Some(focus));
         }
     }
+
+    /// Intercept events originating from synthetic projected `split-pane` nodes
+    /// so synthetic `NodeId`s never leak onto the wire.
+    fn handle_split_scene_event(&mut self, ev: &SceneEvent) -> bool {
+        let node = match ev {
+            SceneEvent::Click { node }
+            | SceneEvent::PointerDown { node, .. }
+            | SceneEvent::PointerMove { node, .. }
+            | SceneEvent::PointerUp { node, .. }
+            | SceneEvent::PointerCancel { node }
+            | SceneEvent::HoverChange { node, .. }
+            | SceneEvent::FocusChange { node, .. }
+            | SceneEvent::KeyDown { node, .. }
+            | SceneEvent::KeyUp { node, .. }
+            | SceneEvent::TextInput { node, .. }
+            | SceneEvent::Scroll { node, .. }
+            | SceneEvent::A11yAction { node, .. }
+            | SceneEvent::Mark { node, .. }
+            | SceneEvent::BufferError { node, .. }
+            | SceneEvent::ViewportChange { node, .. }
+            | SceneEvent::Size { node, .. } => *node,
+        };
+        if !is_synth_split_node(node) {
+            return false;
+        }
+        let Some(SplitTarget::Bar { owner }) = self.resolve_split_target(node) else {
+            return true;
+        };
+        let SceneHost {
+            split_panes, scene, ..
+        } = self;
+        let Some(widget) = split_panes.get_mut(&owner) else {
+            return true;
+        };
+        match ev {
+            SceneEvent::PointerDown {
+                x_dip,
+                y_dip,
+                button,
+                ..
+            } => {
+                widget.handle_pointer_down(*x_dip, *y_dip, *button, scene);
+            }
+            SceneEvent::PointerMove { x_dip, y_dip, .. } => {
+                widget.handle_pointer_move(*x_dip, *y_dip, scene);
+            }
+            SceneEvent::PointerUp { button, .. } => {
+                widget.handle_pointer_up(*button, scene);
+            }
+            SceneEvent::PointerCancel { .. } => {
+                widget.handle_pointer_cancel(scene);
+            }
+            SceneEvent::HoverChange { hovered, .. } => {
+                widget.handle_hover_change(*hovered, scene);
+            }
+            SceneEvent::FocusChange { focused, .. } => {
+                widget.handle_focus_change(*focused, scene);
+            }
+            SceneEvent::KeyDown { key, mods, .. } => {
+                widget.handle_key_down(key, *mods, scene);
+            }
+            SceneEvent::A11yAction { payload, .. } => {
+                widget.handle_a11y_action(payload, scene);
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+/// Collect the real wire child pane keys under an uncontrolled `spec-kind="split-pane"`,
+/// skipping any `spec-kind="split-theme"` carrier and descending through empty-tag
+/// fragments. Returns `None` if a Roc-managed `spec-kind="splitter"` child is present
+/// (controlled split pane) or if there are no pane children.
+fn collect_split_pane_wire_children(tree: &WireTree, owner: WireKey) -> Option<Vec<WireKey>> {
+    let mut panes = Vec::new();
+    let mut stack: Vec<WireKey> = tree.node(owner).children.iter().rev().copied().collect();
+    while let Some(child_key) = stack.pop() {
+        if !tree.contains(child_key) {
+            continue;
+        }
+        let child = tree.node(child_key);
+        match &child.kind {
+            WireKind::Element(_) if child.attr("spec-kind") == Some("split-theme") => {}
+            WireKind::Element(_) if child.attr("spec-kind") == Some("splitter") => {
+                return None;
+            }
+            WireKind::Element(tag) if tag.is_empty() => {
+                stack.extend(child.children.iter().rev().copied());
+            }
+            WireKind::Element(tag) if NodeKind::from_tag(tag).is_some() => {
+                panes.push(child_key);
+            }
+            WireKind::Element(_) => {}
+            _ => {
+                stack.extend(child.children.iter().rev().copied());
+            }
+        }
+    }
+    (!panes.is_empty()).then_some(panes)
+}
+
+/// Find a direct (or empty-tag-fragment-wrapped) theme carrier child matching
+/// `spec-kind="<spec_kind>"` (such as `"panel-theme"` or `"scroll-view-theme"`).
+fn find_theme_carrier_child<'a>(
+    tree: &'a WireTree,
+    owner: WireKey,
+    spec_kind: &str,
+) -> Option<&'a crate::wire::Node> {
+    let mut stack: Vec<WireKey> = tree.node(owner).children.iter().rev().copied().collect();
+    while let Some(child_key) = stack.pop() {
+        if !tree.contains(child_key) {
+            continue;
+        }
+        let child = tree.node(child_key);
+        match &child.kind {
+            WireKind::Element(_) if child.attr("spec-kind") == Some(spec_kind) => {
+                return Some(child);
+            }
+            WireKind::Element(tag) if tag.is_empty() => {
+                stack.extend(child.children.iter().rev().copied());
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Ask `hwnd`'s top-level window to drain its scene's wire events
@@ -4004,6 +4446,7 @@ fn default_attr_value(key: &str) -> &'static str {
         "text-align" => "start",
         "text-wrap" => "wrap",
         "scroll-axis" => "y",
+        "image-fit" => "contain",
         "input-mode" | "edit-input-mode" => "plain",
         "font-size" => "14",
         "font-weight" => "400",
