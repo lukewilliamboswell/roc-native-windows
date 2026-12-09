@@ -331,18 +331,20 @@ fn height_spec(rng: &mut Rng) -> HeightSpec {
 }
 
 fn leaf(rng: &mut Rng) -> Shape {
-    let natural = match rng.below(7) {
-        0 | 1 => Natural::Text {
-            ellipsize: rng.chance(20),
-        },
-        2 | 3 => Natural::Button {
-            icon: if rng.chance(30) { 24 } else { 0 },
-        },
-        4 | 5 => Natural::Scene {
-            width: rng.chance(50).then(|| rng.range(40, 300)),
-            height: rng.range(24, 160),
-            height_spec: height_spec(rng),
-        },
+    let natural = match rng.below(5) {
+        0..=2 => {
+            let width = rng.chance(50).then(|| rng.range(40, 300));
+            Natural::Scene {
+                width,
+                height: rng.range(24, 160),
+                wrap_width: if width.is_none() {
+                    rng.range(40, 600)
+                } else {
+                    0
+                },
+                height_spec: height_spec(rng),
+            }
+        }
         _ => Natural::Fixed {
             width: rng.chance(70).then(|| rng.range(0, 300)),
             height: rng.range(0, 200),
@@ -842,7 +844,12 @@ fn nested_rows(depth: usize) -> Vec<Spec> {
     for level in 0..depth {
         let row = 1 + 3 * level;
         let button = |caption: &str| Shape::Leaf {
-            natural: Natural::Button { icon: 0 },
+            natural: Natural::Scene {
+                width: Some(80),
+                height: 32,
+                wrap_width: 0,
+                height_spec: HeightSpec::Auto,
+            },
             caption: caption.into(),
             label: None,
             detail: Detail::None,
@@ -866,9 +873,14 @@ fn nested_rows(depth: usize) -> Vec<Spec> {
             key: row + 1,
             parent: Some(row),
             shape: Shape::Leaf {
-                natural: Natural::Text { ellipsize: false },
+                natural: Natural::Scene {
+                    width: Some(48),
+                    height: 20,
+                    wrap_width: 0,
+                    height_spec: HeightSpec::Auto,
+                },
                 caption: "Cell".into(),
-                label: None,
+                label: Some("Cell".into()),
                 detail: Detail::None,
                 civil: None,
                 flex: false,
@@ -947,7 +959,7 @@ fn wide_column_layout_is_linear() {
 #[test]
 fn a_caption_or_font_change_remeasures_only_that_text() {
     let mut cache = TextCache::default();
-    let id = TextId::new(1, Slot::Caption);
+    let id = TextId::new(1, Slot::Label);
     let measure = |cache: &mut TextCache, font, text: &str| {
         let mut cached = Cached {
             inner: Fake::default(),
@@ -1001,7 +1013,7 @@ fn planted(specs: &[Spec]) -> bool {
                 matches!(
                     tree.shapes[child],
                     Shape::Leaf {
-                        natural: Natural::Button { .. },
+                        natural: Natural::Scene { width: Some(_), .. },
                         ..
                     }
                 )
@@ -1377,7 +1389,12 @@ fn column_align_positions_and_stretches_children() {
         key,
         parent: Some(parent),
         shape: Shape::Leaf {
-            natural: Natural::Button { icon: 0 },
+            natural: Natural::Scene {
+                width: Some(80),
+                height: 32,
+                wrap_width: 0,
+                height_spec: HeightSpec::Auto,
+            },
             caption: "OK".into(),
             label: None,
             detail: Detail::None,
@@ -1453,17 +1470,28 @@ fn a_row_keeps_a_filling_container_beside_its_siblings() {
             font: Font(1),
         },
     };
-    let text = Natural::Text { ellipsize: false };
+    let compact_text = Natural::Scene {
+        width: Some(24),
+        height: 20,
+        wrap_width: 0,
+        height_spec: HeightSpec::Auto,
+    };
+    let fill_text = Natural::Scene {
+        width: None,
+        height: 20,
+        wrap_width: 48,
+        height_spec: HeightSpec::Auto,
+    };
     let titles = vec![
         stack(0, None, true),
-        leaf(1, 0, text, "Name", false),
+        leaf(1, 0, compact_text, "Name", false),
         stack(2, Some(0), false),
-        leaf(3, 2, text, "Title", false),
-        leaf(4, 2, text, "Subtitle", false),
+        leaf(3, 2, fill_text, "Title", false),
+        leaf(4, 2, fill_text, "Subtitle", false),
     ];
     let field = vec![
         stack(0, None, true),
-        leaf(1, 0, text, "Name", false),
+        leaf(1, 0, compact_text, "Name", false),
         stack(2, Some(0), true),
         leaf(
             3,
@@ -1471,12 +1499,24 @@ fn a_row_keeps_a_filling_container_beside_its_siblings() {
             Natural::Scene {
                 width: None,
                 height: 32,
+                wrap_width: 120,
                 height_spec: HeightSpec::Auto,
             },
             "",
             true,
         ),
-        leaf(4, 2, Natural::Button { icon: 0 }, "Browse", false),
+        leaf(
+            4,
+            2,
+            Natural::Scene {
+                width: Some(80),
+                height: 32,
+                wrap_width: 0,
+                height_spec: HeightSpec::Auto,
+            },
+            "Browse",
+            false,
+        ),
     ];
     // "Name" is 24 pixels wide in the fixed-pitch font, then 8 of spacing.
     for (specs, last_right) in [(titles, 600), (field, 600)] {
@@ -1683,7 +1723,12 @@ fn a_label_wraps_at_its_controls_width() {
             key: 1,
             parent: Some(0),
             shape: Shape::Leaf {
-                natural: Natural::Button { icon: 0 },
+                natural: Natural::Scene {
+                    width: Some(80),
+                    height: 32,
+                    wrap_width: 0,
+                    height_spec: HeightSpec::Auto,
+                },
                 caption: "Go".into(),
                 label: Some(label.into()),
                 detail: Detail::None,
@@ -2376,6 +2421,7 @@ fn viewport_height_fill_grows_report_control_and_preserves_document_scroll() {
                 natural: Natural::Scene {
                     width: None,
                     height: 120,
+                    wrap_width: 0,
                     height_spec: HeightSpec::Fill,
                 },
                 caption: String::new(),
@@ -2469,6 +2515,7 @@ fn split_pane_and_scroll_view_match_reference_with_viewport_height() {
                 natural: Natural::Scene {
                     width: None,
                     height: 120,
+                    wrap_width: 0,
                     height_spec: HeightSpec::Fill,
                 },
                 caption: String::new(),
@@ -2631,7 +2678,12 @@ fn a_column_shares_its_height_around_a_child_that_cannot_shrink() {
             key: 13,
             parent: Some(12),
             shape: Shape::Leaf {
-                natural: Natural::Button { icon: 24 },
+                natural: Natural::Scene {
+                    width: Some(220),
+                    height: 32,
+                    wrap_width: 0,
+                    height_spec: HeightSpec::Auto,
+                },
                 caption: "Choose a ok a wrapped palette".into(),
                 label: None,
                 detail: Detail::None,

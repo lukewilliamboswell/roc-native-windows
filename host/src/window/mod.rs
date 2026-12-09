@@ -1082,7 +1082,6 @@ impl App {
             return Ok(());
         };
         let view_kind = surface.kind(key);
-        use crate::view::Control;
         let code = u32::from(notification);
         let focus_notif = view_kind.is_button_class() && matches!(code, BN_SETFOCUS | BN_KILLFOCUS);
         if focus_notif {
@@ -1100,50 +1099,8 @@ impl App {
                 }
             }
         }
-        match (view_kind, code) {
-            (Control::FileButton, BN_CLICKED) => {
-                if let Some((node, listener)) = self.tree.event(key, "change") {
-                    crate::effects::require_file_operations()?;
-                    let multiple = self
-                        .tree
-                        .node(key)
-                        .attr("multiple")
-                        .is_some_and(enabled_flag);
-                    let filters = self
-                        .tree
-                        .node(key)
-                        .attr("filters")
-                        .map(crate::effects::parse_filters)
-                        .unwrap_or_default();
-                    let Some(owner) = self.surface.handle(selected) else {
-                        return Ok(());
-                    };
-                    self.queue_dialog(crate::effects::ModalDialog::Open {
-                        owner,
-                        node,
-                        handler: listener.handler,
-                        multiple,
-                        filters,
-                    })?;
-                }
-                Ok(())
-            }
-            (Control::FolderButton, BN_CLICKED) => {
-                if let Some((node, listener)) = self.tree.event(key, "change") {
-                    crate::effects::require_file_operations()?;
-                    let Some(owner) = self.surface.handle(selected) else {
-                        return Ok(());
-                    };
-                    self.queue_dialog(crate::effects::ModalDialog::Folder {
-                        owner,
-                        node,
-                        handler: listener.handler,
-                    })?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
+        let _ = (selected, key, view_kind, code);
+        Ok(())
     }
 
     /// Queue a real modal shell dialog. A driven (spec or scenario) app never
@@ -1258,6 +1215,28 @@ impl App {
         }
     }
 
+    fn find_scene_host_picker(
+        &self,
+        mut key: crate::wire::Key,
+    ) -> Option<(crate::wire::Key, &'static str)> {
+        loop {
+            if !self.tree.contains(key) {
+                return None;
+            }
+            let node = self.tree.node(key);
+            if !matches!(&node.kind, crate::wire::Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+            {
+                return None;
+            }
+            match node.attr("spec-kind") {
+                Some("file-button") => return Some((key, "file-button")),
+                Some("folder-button") => return Some((key, "folder-button")),
+                _ => {}
+            }
+            key = self.tree.parent(key)?;
+        }
+    }
+
     fn invoke_scene_click(&mut self, key: crate::wire::Key) -> Result<()> {
         if let Some((copy_key, text)) = self.find_scene_host_copy(key) {
             let owner = self
@@ -1277,6 +1256,53 @@ impl App {
             };
             let report = self.effects.copy_from_button(hwnd, &text);
             return self.deliver_control_event(copy_key, "host-copy-result", report.into());
+        }
+        if let Some((picker_key, kind)) = self.find_scene_host_picker(key) {
+            let owner = self
+                .surface
+                .for_key(&self.tree, picker_key)
+                .unwrap_or_else(|| self.surface.selected());
+            if self.window_blocked(owner)
+                || self
+                    .surface
+                    .at(owner)
+                    .is_some_and(|s| s.spec_disabled(&self.tree, picker_key).unwrap_or(false))
+            {
+                return Ok(());
+            }
+            if let Some((node, listener)) = self.tree.event(picker_key, "change") {
+                crate::effects::require_file_operations()?;
+                let Some(owner_hwnd) = self.surface.handle(owner) else {
+                    return Ok(());
+                };
+                if kind == "file-button" {
+                    let multiple = self
+                        .tree
+                        .node(picker_key)
+                        .attr("multiple")
+                        .is_some_and(enabled_flag);
+                    let filters = self
+                        .tree
+                        .node(picker_key)
+                        .attr("filters")
+                        .map(crate::effects::parse_filters)
+                        .unwrap_or_default();
+                    self.queue_dialog(crate::effects::ModalDialog::Open {
+                        owner: owner_hwnd,
+                        node,
+                        handler: listener.handler,
+                        multiple,
+                        filters,
+                    })?;
+                } else {
+                    self.queue_dialog(crate::effects::ModalDialog::Folder {
+                        owner: owner_hwnd,
+                        node,
+                        handler: listener.handler,
+                    })?;
+                }
+            }
+            return Ok(());
         }
         self.deliver_control_event(key, "click", String::new())
     }
@@ -3044,7 +3070,7 @@ mod turn_tests {
         element(&mut mount, 2, 1, "ui-window-content");
         element(&mut mount, 3, 2, "ui-vstack");
         for i in 0..ROWS {
-            element(&mut mount, 100 + i, 3, "ui-text");
+            element(&mut mount, 100 + i, 3, "prim-text");
             text(&mut mount, 10, 200 + i, Some(100 + i), "Waiting");
         }
         app.apply(&mount).unwrap();
@@ -3106,7 +3132,7 @@ mod turn_tests {
         app.script = Some(Box::new(|event| {
             let mut out = vec![0];
             if let Event::Turn { handler, .. } = event {
-                element(&mut out, 300 + handler, 3, "ui-text");
+                element(&mut out, 300 + handler, 3, "prim-text");
             }
             out
         }));
@@ -3149,7 +3175,7 @@ mod turn_tests {
                         7 => {
                             next += 1;
                             extra.push(next);
-                            batch.element(next, 3, 0, "ui-text").text(
+                            batch.element(next, 3, 0, "prim-text").text(
                                 next + 10_000,
                                 next,
                                 0,
@@ -3590,7 +3616,7 @@ mod turn_tests {
         let (mut app, send) = scripted_app();
         let mut rows = Commands::new();
         for i in 0..EXTRA {
-            rows.element(1000 + i, 3, 0, "ui-text")
+            rows.element(1000 + i, 3, 0, "prim-text")
                 .text(5000 + i, 1000 + i, 0, "Row");
         }
         let mut bytes = vec![0];
@@ -3665,7 +3691,7 @@ mod turn_tests {
         const EXTRA: u32 = 400;
         let mut rows = Commands::new();
         for i in 0..EXTRA {
-            rows.element(1000 + i, 3, 0, "ui-text")
+            rows.element(1000 + i, 3, 0, "prim-text")
                 .text(5000 + i, 1000 + i, 0, "Row");
         }
         let mut bytes = vec![0];
@@ -3871,20 +3897,32 @@ mod turn_tests {
         }));
 
         let mut cmds = Commands::new();
-        cmds.element(401, 3, 0, "ui-file-button")
+        cmds.element(401, 3, 0, "prim-box")
+            .attr(401, "spec-kind", Some("file-button"))
+            .attr(401, "a11y-name", Some("Import A"))
             .attr(401, "multiple", Some("false"))
             .listen(401, 11, "change")
-            .text(402, 401, 0, "Import A")
-            .element(403, 3, 0, "ui-file-button")
+            .element(402, 401, 0, "prim-text")
+            .text(420, 402, 0, "Import A")
+            .element(403, 3, 0, "prim-box")
+            .attr(403, "spec-kind", Some("file-button"))
+            .attr(403, "a11y-name", Some("Import B"))
             .attr(403, "multiple", Some("true"))
             .listen(403, 12, "change")
-            .text(404, 403, 0, "Import B")
-            .element(405, 3, 0, "ui-folder-button")
+            .element(404, 403, 0, "prim-text")
+            .text(421, 404, 0, "Import B")
+            .element(405, 3, 0, "prim-box")
+            .attr(405, "spec-kind", Some("folder-button"))
+            .attr(405, "a11y-name", Some("Master Folder"))
             .listen(405, 21, "change")
-            .text(406, 405, 0, "Master Folder")
-            .element(407, 3, 0, "ui-folder-button")
+            .element(406, 405, 0, "prim-text")
+            .text(422, 406, 0, "Master Folder")
+            .element(407, 3, 0, "prim-box")
+            .attr(407, "spec-kind", Some("folder-button"))
+            .attr(407, "a11y-name", Some("Output Folder"))
             .listen(407, 22, "change")
-            .text(408, 407, 0, "Output Folder")
+            .element(408, 407, 0, "prim-text")
+            .text(423, 408, 0, "Output Folder")
             .element(409, 3, 0, "prim-box")
             .attr(409, "spec-kind", Some("button"))
             .attr(409, "a11y-role", Some("button"))
@@ -4165,12 +4203,18 @@ mod turn_tests {
         // A window default makes Enter resolve to the focused picker button,
         // the path that used to queue a real IFileOpenDialog.
         let mut cmds = Commands::new();
-        cmds.element(501, 3, 0, "ui-file-button")
+        cmds.element(501, 3, 0, "prim-box")
+            .attr(501, "spec-kind", Some("file-button"))
+            .attr(501, "a11y-name", Some("Import"))
             .listen(501, 11, "change")
-            .text(502, 501, 0, "Import")
-            .element(503, 3, 0, "ui-folder-button")
+            .element(502, 501, 0, "prim-text")
+            .text(520, 502, 0, "Import")
+            .element(503, 3, 0, "prim-box")
+            .attr(503, "spec-kind", Some("folder-button"))
+            .attr(503, "a11y-name", Some("Choose Folder"))
             .listen(503, 12, "change")
-            .text(504, 503, 0, "Choose Folder")
+            .element(504, 503, 0, "prim-text")
+            .text(521, 504, 0, "Choose Folder")
             .element(505, 3, 0, "prim-box")
             .attr(505, "spec-kind", Some("button"))
             .attr(505, "a11y-role", Some("button"))
@@ -4285,7 +4329,7 @@ mod turn_tests {
             .attr(30, "dialog-title", Some("Confirm"))
             .listen(30, 30, "close-request")
             .element(31, 30, 0, "ui-dialog-content")
-            .element(32, 31, 0, "ui-text");
+            .element(32, 31, 0, "prim-text");
         apply_cmds(&mut app, open_modal);
 
         let d1 = app.tree.key(30).unwrap();
@@ -4757,11 +4801,12 @@ mod turn_tests {
             .listen_with(542, 1007, "click", 10, 0)
             .element(543, 542, 0, "prim-text")
             .text(544, 543, 0, "Rename")
-            // Pure-Roc ContextMenu (560) wrapping legacy ui-text (561) with cursor menu (563)
+            // Pure-Roc ContextMenu (560) wrapping legacy ui-panel (561) with cursor menu (563)
             .element(560, 3, 0, "prim-box")
             .attr(560, "spec-kind", Some("context-menu"))
-            .element(561, 560, 0, "ui-text")
-            .text(562, 561, 0, "Right-click target")
+            .element(561, 560, 0, "ui-panel")
+            .element(562, 561, 0, "prim-text")
+            .text(5620, 562, 0, "Right-click target")
             .element(563, 560, 0, "prim-box")
             .attr(563, "overlay-kind", Some("menu"))
             .attr(563, "overlay-open", Some("false"))
@@ -5189,7 +5234,7 @@ mod turn_tests {
             if let Event::Turn { handler, .. } = event {
                 match handler {
                     0 => text(&mut out, 12, 200, None, "First"),
-                    1 => element(&mut out, 600, 3, "ui-text"),
+                    1 => element(&mut out, 600, 3, "prim-text"),
                     2 => text(&mut out, 12, 201, None, "Third"),
                     _ => {}
                 }
@@ -5495,7 +5540,7 @@ mod turn_tests {
 
         let other_template = TemplateSpec {
             root: TemplateNode::Element {
-                tag: "ui-file-button".into(),
+                tag: "prim-box".into(),
                 attrs: Vec::new(),
                 children: Vec::new(),
             },
@@ -5505,7 +5550,7 @@ mod turn_tests {
 
         let mut mount = Commands::new();
         mount
-            .element(440, 3, 0, "ui-file-button")
+            .element(440, 3, 0, "prim-box")
             .attr(440, "label", Some("First"))
             .template(1, &other_template)
             .instantiate(441, 3, 0, 1, &[HoleValue::Ref(99)]);

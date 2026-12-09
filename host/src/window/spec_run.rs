@@ -1034,7 +1034,9 @@ impl App {
     }
 
     fn spec_files_on(&mut self, key: Key, args: &[&str]) -> Result<()> {
-        if !matches!(&self.tree.node(key).kind, Kind::Element(tag) if tag == "ui-file-button") {
+        let picker = self.tree.node(key);
+        if !matches!(&picker.kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag) && picker.attr("spec-kind") == Some("file-button"))
+        {
             return Err("files requires a file-button".into());
         }
         if self.surface.active()?.spec_disabled(&self.tree, key)? {
@@ -1077,7 +1079,9 @@ impl App {
     }
 
     fn spec_folder_on(&mut self, key: Key, fixture: Option<&str>) -> Result<()> {
-        if !matches!(&self.tree.node(key).kind, Kind::Element(tag) if tag == "ui-folder-button") {
+        let picker = self.tree.node(key);
+        if !matches!(&picker.kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag) && picker.attr("spec-kind") == Some("folder-button"))
+        {
             return Err("folder requires a folder-button".into());
         }
         if self.surface.active()?.spec_disabled(&self.tree, key)? {
@@ -1253,7 +1257,7 @@ impl App {
                             self.enter(focused, None)?;
                             return Ok(());
                         }
-                        Some("button") => {
+                        Some("button" | "file-button" | "folder-button") => {
                             let target = crate::view::spec_scene_click_target(&self.tree, key)
                                 .unwrap_or(key);
                             return self.invoke_scene_click(target);
@@ -1917,10 +1921,11 @@ impl App {
                     matches!(&node.kind, Kind::Element(tag) if tag.strip_prefix("ui-") == Some(expected)
                         || (kind == "image" && tag == "ui-image")
                         || (kind == "text"
-                            && (tag == "ui-status-text"
-                                || (tag == "prim-box"
-                                    && (node.attr("spec-kind") == Some("info-bar")
-                                        || node.attr("a11y-role") == Some("status")))))
+                            && crate::scene::is_primitive_tag(tag)
+                            && (matches!(
+                                node.attr("spec-kind"),
+                                Some("text" | "status-text" | "info-bar")
+                            ) || (tag == "prim-box" && node.attr("a11y-role") == Some("status"))))
                         || (kind == "tabs"
                             && tag == "ui-vstack"
                             && node.attr("spec-kind") == Some("tabs"))
@@ -1940,6 +1945,10 @@ impl App {
                                     | "search-box"
                                     | "divider"
                                     | "button"
+                                    | "file-button"
+                                    | "folder-button"
+                                    | "text"
+                                    | "status-text"
                                     | "text-field"
                                     | "text-area"
                                     | "icon"

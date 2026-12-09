@@ -169,12 +169,7 @@ impl Surface {
         if let Some(view) = self.views.get_mut(&key) {
             let self_paints_shader = matches!(
                 view.kind,
-                Control::Panel
-                    | Control::Text
-                    | Control::Image
-                    | Control::FileButton
-                    | Control::FolderButton
-                    | Control::FileDropTarget
+                Control::Panel | Control::Image | Control::FileDropTarget
             );
             theme::ground::set_outer_bg(view.handle, outer_background, self_paints_shader);
             if !view.label.is_null() {
@@ -194,18 +189,10 @@ impl Surface {
                 background = panel.background;
                 view.surface_color = Some(background);
                 view.paint(panel)?;
-            } else if view.kind == Control::SplitPane {
-                if let Some(split) = &view.split_pane {
-                    split.set_colors(self.palette.splitter(background));
-                }
-            } else if view.kind == Control::Text {
-                view.paint(self.palette.text_styled(
-                    background,
-                    node.attr("text-tone").unwrap_or(""),
-                    node.attr("text-align").unwrap_or(""),
-                    view.props.ellipsize,
-                    view.props.tabular,
-                ))?;
+            } else if view.kind == Control::SplitPane
+                && let Some(split) = &view.split_pane
+            {
+                split.set_colors(self.palette.splitter(background));
             }
             if !view.label.is_null() {
                 let label = self.palette.text(background, "primary", "start", false);
@@ -250,11 +237,6 @@ impl Surface {
         let node = tree.node(key);
         let palette = &self.palette;
         match view.kind {
-            Control::FileButton | Control::FolderButton => {
-                let button = palette.button(background, view.props.emphasis, false);
-                let disabled = palette.disabled_button(background);
-                theme::set_button(view.handle, button, disabled, palette.rtl());
-            }
             Control::FileDropTarget => {
                 let borderless = node.attr("drop-style") == Some("borderless");
                 let show_label = !view.props.hide_label && !view.props.label.is_empty();
@@ -665,18 +647,7 @@ impl Surface {
                 font != self.font || ui_fonts.is_some() || self.ui_fonts.is_some();
             if effective_change {
                 for view in self.views.values_mut() {
-                    if view.kind == Control::Text {
-                        let caption = view.props.caption.clone();
-                        view.rebuild_text_font(
-                            &self.fonts,
-                            ui_fonts.as_ref(),
-                            &self.font_registry,
-                            &self.assets,
-                            &caption,
-                        );
-                    } else {
-                        view.font(font);
-                    }
+                    view.font(font);
                 }
                 if let Some(status) = &self.status {
                     status.font(font);
@@ -999,34 +970,13 @@ impl Surface {
             }
             if let Some(kind) = Control::from_tag(tag)? {
                 let parent = self.parent_hwnd(tree, key);
-                let mut created = false;
                 if let std::collections::btree_map::Entry::Vacant(slot) = self.views.entry(key) {
-                    let initial_text_font = match kind {
-                        Control::Text => {
-                            let role = FontRole::read(node.attr("text-style").unwrap_or(""));
-                            let typeface = Typeface::read(node);
-                            if typeface.is_none() && self.ui_fonts.is_none() {
-                                Some(self.fonts.get(role))
-                            } else {
-                                // `rebuild_text_font` immediately selects the packaged font below;
-                                // skip sending a throwaway `WM_SETFONT(Body)` during `CreateWindowExW`.
-                                Some(null_mut())
-                            }
-                        }
-                        _ => None,
-                    };
-                    let mut view = View::new(parent, self.font, kind, initial_text_font)?;
-                    if kind == Control::Text
-                        && initial_text_font.is_some_and(|font| !font.is_null())
-                    {
-                        view.font_role = FontRole::read(node.attr("text-style").unwrap_or(""));
-                    }
+                    let view = View::new(parent, self.font, kind)?;
                     self.handles.insert(view.handle as usize, key);
                     if view.shader.is_some() {
                         self.poll_views.insert(key);
                     }
                     slot.insert(view);
-                    created = true;
                 }
                 let caption = match kind {
                     Control::Panel | Control::ScrollView | Control::SplitPane | Control::Scene => {
@@ -1035,7 +985,6 @@ impl Surface {
                     Control::FileDropTarget | Control::Image | Control::ShaderView => {
                         node.attr("label").unwrap_or("").into()
                     }
-                    _ => tree.caption(key),
                 };
                 let shader_inputs = (kind == Control::ShaderView).then(|| {
                     ShaderInputs::read(&self.assets, tree, key, |child| self.raster(child))
@@ -1051,29 +1000,18 @@ impl Surface {
                         self.dpi,
                     );
                 }
-                if kind == Control::Text {
-                    let role = FontRole::read(node.attr("text-style").unwrap_or(""));
+                if kind == Control::Scene {
                     let typeface = Typeface::read(node);
-                    if (created && self.ui_fonts.is_some())
-                        || role != view.font_role
-                        || typeface != view.typeface
-                    {
-                        view.font_role = role;
+                    if typeface != view.typeface {
+                        view.packaged_font = typeface.as_ref().and_then(|requested| {
+                            self.font_registry.borrow_mut().font(
+                                view.handle,
+                                &self.assets,
+                                requested,
+                                self.fonts.packaged_metrics(FontRole::Body),
+                            )
+                        });
                         view.typeface = typeface;
-                        view.rebuild_text_font(
-                            &self.fonts,
-                            self.ui_fonts.as_ref(),
-                            &self.font_registry,
-                            &self.assets,
-                            &caption,
-                        );
-                    } else if caption != view.props.caption && view.packaged_font.is_some() {
-                        let font = view.resolve_text_font(
-                            &self.fonts,
-                            view.packaged_font.as_ref(),
-                            &caption,
-                        );
-                        view.set_text_font(font);
                     }
                 }
                 view.update(
@@ -1084,30 +1022,19 @@ impl Surface {
                         label: node.attr("label").unwrap_or("").into(),
                         hide_label: node.attr("label-visibility") == Some("accessible-only"),
                         enabled: node.attr("enabled").is_none_or(enabled_flag),
-                        emphasis: ButtonEmphasis::parse(node.attr("emphasis")),
-                        command_icon: node.attr("command-icon").unwrap_or("").into(),
-                        ellipsize: node.attr("ellipsize-end").is_some_and(enabled_flag),
-                        tabular: node.attr("text-numerals") == Some("tabular"),
                     },
                 )?;
                 self.overlays
                     .set_attr_tooltip(key, node.attr("tooltip").unwrap_or(""));
-                if matches!(kind, Control::Image | Control::ShaderView) || tag == "ui-status-text" {
-                    let role = if tag == "ui-status-text" {
-                        Role::Status {
-                            polite: node.attr("announcement") == Some("polite"),
-                        }
-                    } else {
-                        Role::Graphic {
-                            included: node.attr("graphic-kind") != Some("decorative")
-                                && node.attr("graphic-present") != Some("false")
-                                && !view.props.caption.trim().is_empty(),
-                        }
-                    };
+                if matches!(kind, Control::Image | Control::ShaderView) {
                     let semantic = Semantics {
                         name: view.props.caption.clone(),
                         details: node.attr("graphic-details").unwrap_or("").into(),
-                        role,
+                        role: Role::Graphic {
+                            included: node.attr("graphic-kind") != Some("decorative")
+                                && node.attr("graphic-present") != Some("false")
+                                && !view.props.caption.trim().is_empty(),
+                        },
                     };
                     if let Some(provider) = &view.semantics {
                         provider.update(semantic);
@@ -1124,15 +1051,6 @@ impl Surface {
                 if let (Some(shader), Some(inputs)) = (&mut view.shader, shader_inputs) {
                     shader.set_inputs(inputs);
                     return Ok(Below::Nothing);
-                }
-                if kind.is_push_button() {
-                    view.button_icon.sync(
-                        view.handle,
-                        &self.assets,
-                        &view.props.command_icon,
-                        self.dpi,
-                        self.fonts.icon(16),
-                    );
                 }
                 if kind == Control::Scene {
                     if let Some(scene) = &view.scene {

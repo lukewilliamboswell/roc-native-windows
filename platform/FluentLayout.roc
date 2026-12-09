@@ -496,28 +496,53 @@ FluentLayout := [].{
 	hosted_text : Signal(ctx, Str) -> Elem(ctx)
 	hosted_text = |value| FluentLayout.hosted_text_with(value, {})
 
-	## Self-hosted type-ramp label for legacy layouts, subscribed to `roc-system-facts`.
+	## Self-hosted type-ramp label for legacy layouts, wrapped in a single outer
+	## `prim-box` so it satisfies `Engine.table_view` single-element row contracts.
 	hosted_text_with : Signal(ctx, Str), TextProps -> Elem(ctx)
-	hosted_text_with = |value, props| FluentControls.with_system_facts(
-		|facts, facts_attr| Primitive.box(
-			{
-				layout: Engine.const(text_layout(props)),
-				extra_attrs: [facts_attr],
-			},
-			[FluentLayout.text_with(value.lift(), props, facts.map(FluentTokens.derive))],
-		),
+	hosted_text_with = |value, props| Primitive.box(
+		{
+			layout: Engine.const(text_layout(props)),
+			extra_attrs: [Engine.attr("spec-kind", "text")]
+				.concat(text_width_attrs(props))
+				.concat(text_font_attrs(props.font)),
+		},
+		[
+			FluentControls.with_system_facts(
+				|facts, facts_attr| Primitive.box(
+					{
+						layout: Engine.const(text_layout(props)),
+						extra_attrs: [facts_attr],
+					},
+					[FluentLayout.text_with(value.lift(), props, facts.map(FluentTokens.derive))],
+				),
+			),
+		],
 	)
 
-	## Self-hosted status label for legacy layouts, subscribed to `roc-system-facts`.
+	## Self-hosted status label for legacy layouts, wrapped in a single outer
+	## `prim-box` carrying `spec-kind="status-text"`.
 	hosted_status_text : Signal(ctx, Str), StatusTextProps -> Elem(ctx)
-	hosted_status_text = |message, props| FluentControls.with_system_facts(
-		|facts, facts_attr| Primitive.box(
-			{
-				layout: Engine.const(text_layout(props.text)),
-				extra_attrs: [facts_attr],
-			},
-			[FluentLayout.status_text(message.lift(), props, facts.map(FluentTokens.derive))],
-		),
+	hosted_status_text = |message, props| Primitive.box(
+		{
+			layout: Engine.const(text_layout(props.text)),
+			extra_attrs: [
+				Engine.attr("spec-kind", "status-text"),
+				Engine.attr("announcement", if (props.announcement == Polite) "polite" else "quiet"),
+			]
+				.concat(text_width_attrs(props.text))
+				.concat(text_font_attrs(props.text.font)),
+		},
+		[
+			FluentControls.with_system_facts(
+				|facts, facts_attr| Primitive.box(
+					{
+						layout: Engine.const(text_layout(props.text)),
+						extra_attrs: [facts_attr],
+					},
+					[FluentLayout.status_text(message.lift(), props, facts.map(FluentTokens.derive))],
+				),
+			),
+		],
 	)
 
 	# --- Pure helpers (exported for unit testing) ---
@@ -993,6 +1018,32 @@ text_layout : FluentLayout.TextProps -> Primitive.Layout
 text_layout = |props| match props.width {
 	Natural => Primitive.Layout.{}
 	Fill => Primitive.Layout.{ w: Pct(100.0) }
+}
+
+text_width_attrs : FluentLayout.TextProps -> List(Attr(ctx))
+text_width_attrs = |props|
+	if props.width == Fill {
+		[Engine.attr("fill", "true")]
+	} else {
+		[]
+	}
+
+text_font_attrs : FluentLayout.TextFont -> List(Attr(ctx))
+text_font_attrs = |font| match font {
+	SystemFont => []
+	PackagedFont(packaged) => [
+		Engine.attr("font-asset", packaged.asset),
+		Engine.attr("font-family", packaged.family),
+		Engine.attr(
+			"font-face",
+			match packaged.face {
+				Regular => "regular"
+				Bold => "bold"
+				Italic => "italic"
+				BoldItalic => "bold-italic"
+			},
+		),
+	]
 }
 
 scroll_view_static_attrs : {} -> List(Attr(ctx))

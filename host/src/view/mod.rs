@@ -13,9 +13,8 @@ pub(crate) use spec::{
 };
 
 use crate::Result;
-use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
+use crate::accessibility::{ElementProvider, Role, Semantics};
 use crate::backdrop::{Backdrop, Material};
-use crate::controls::command_icon::ButtonIcon;
 use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::Progress;
 use crate::controls::scroll_view::{self, ScrollView};
@@ -32,7 +31,7 @@ use crate::raster::Pixels;
 use crate::scene::overlay::bridge::OverlayBridge;
 use crate::shader::{self, BackdropBake, Inputs as ShaderInputs, ShaderView};
 use crate::style::{
-    Appearance, AppearanceFont, ButtonEmphasis,
+    Appearance, AppearanceFont,
     native::{FontRole, Fonts, Paint, Palette, PanelBorder, PanelSurface, StyledWindow},
 };
 use crate::surface_input::native as surface_input;
@@ -50,7 +49,7 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
+use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
@@ -60,13 +59,10 @@ use windows_sys::core::{PCWSTR, w};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
-    Text,
     Panel,
     ScrollView,
     SplitPane,
-    FileButton,
     FileDropTarget,
-    FolderButton,
     Image,
     ShaderView,
     /// Embedded `prim-*` composable UI scene subtree (`SceneHost` on a child HWND).
@@ -81,13 +77,10 @@ impl Control {
                 return Ok(None);
             }
             "ui-window" => return Err("Ui.window must be the single outermost element".into()),
-            "ui-text" | "ui-status-text" => Self::Text,
             "ui-panel" => Self::Panel,
             "ui-scroll-view" => Self::ScrollView,
             "ui-split-pane" => Self::SplitPane,
-            "ui-file-button" => Self::FileButton,
             "ui-file-drop-target" => Self::FileDropTarget,
-            "ui-folder-button" => Self::FolderButton,
             "ui-asset-image" | "ui-image" => Self::Image,
             "ui-shader-view" => Self::ShaderView,
             "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit"
@@ -97,15 +90,8 @@ impl Control {
         Ok(Some(control))
     }
 
-    pub(crate) fn is_push_button(self) -> bool {
-        matches!(self, Self::FileButton | Self::FolderButton)
-    }
-
     pub(crate) fn is_button_class(self) -> bool {
-        matches!(
-            self,
-            Self::FileButton | Self::FolderButton | Self::FileDropTarget
-        )
+        matches!(self, Self::FileDropTarget)
     }
 
     /// Whether changes inside this control's subtree are reconciled by the control itself
@@ -117,7 +103,7 @@ impl Control {
     fn theme(self) -> ControlTheme {
         match self {
             // The explorer class also darkens the scroll view's scrollbar.
-            Self::ScrollView | Self::FileButton | Self::FolderButton => ControlTheme::Explorer,
+            Self::ScrollView => ControlTheme::Explorer,
             _ => ControlTheme::None,
         }
     }
@@ -129,11 +115,7 @@ impl Control {
 
     fn class(self) -> (u32, PCWSTR, u32) {
         match self {
-            Self::Text => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
             Self::Panel | Self::ScrollView | Self::SplitPane => (0, w!("STATIC"), 0),
-            Self::FileButton | Self::FolderButton => {
-                (0, w!("BUTTON"), WS_TABSTOP | BS_PUSHBUTTON as u32)
-            }
             Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
             Self::Image | Self::ShaderView => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
             Self::Scene => (0, w!("STATIC"), WS_TABSTOP),
@@ -145,23 +127,19 @@ struct View {
     handle: HWND,
     parent: HWND,
     label: HWND,
-    native_name: Option<NativeName>,
     semantics: Option<ElementProvider>,
     kind: Control,
     props: Props,
     styled: Option<StyledWindow>,
     label_style: Option<StyledWindow>,
-    font_role: FontRole,
     typeface: Option<Typeface>,
     packaged_font: Option<PackagedFont>,
-    label_font: HFONT,
     picture: Option<Picture>,
     shader: Option<Box<dyn ShaderView>>,
     scene: Option<crate::scene::SceneHandle>,
     scroll_view: Option<ScrollView>,
     split_pane: Option<SplitPane>,
     input_attached: bool,
-    button_icon: ButtonIcon,
     /// The (fill, text, dark) colors last applied to the native control.
     colors: Option<(u32, u32, bool)>,
     /// The brush and color of the container the control sits on.
@@ -184,22 +162,11 @@ struct Props {
     label: String,
     hide_label: bool,
     enabled: bool,
-    emphasis: ButtonEmphasis,
-    command_icon: String,
-    ellipsize: bool,
-    tabular: bool,
 }
 
-/// App-wide packaged font handles resolved for the seven UI text roles.
-/// `FontRole::Monospace` intentionally stays Consolas.
+/// App-wide packaged body font handle for the window's default font.
 pub(super) struct AppFonts {
     body: PackagedFont,
-    body_strong: PackagedFont,
-    caption: PackagedFont,
-    heading: PackagedFont,
-    subtitle: PackagedFont,
-    title: PackagedFont,
-    display: PackagedFont,
 }
 
 impl AppFonts {
@@ -222,81 +189,17 @@ impl AppFonts {
             &typeface,
             fonts.packaged_metrics(FontRole::Body),
         )?;
-        let body_strong = reg.font(
-            window,
-            assets,
-            &typeface,
-            fonts.packaged_metrics(FontRole::BodyStrong),
-        )?;
-        let caption = reg.font(
-            window,
-            assets,
-            &typeface,
-            fonts.packaged_metrics(FontRole::Caption),
-        )?;
-        let heading = reg.font(
-            window,
-            assets,
-            &typeface,
-            fonts.packaged_metrics(FontRole::Heading),
-        )?;
-        let subtitle = reg.font(
-            window,
-            assets,
-            &typeface,
-            fonts.packaged_metrics(FontRole::Subtitle),
-        )?;
-        let title = reg.font(
-            window,
-            assets,
-            &typeface,
-            fonts.packaged_metrics(FontRole::Title),
-        )?;
-        let display = reg.font(
-            window,
-            assets,
-            &typeface,
-            fonts.packaged_metrics(FontRole::Display),
-        )?;
-        Some(Self {
-            body,
-            body_strong,
-            caption,
-            heading,
-            subtitle,
-            title,
-            display,
-        })
+        Some(Self { body })
     }
 
     pub(super) fn body(&self) -> HFONT {
         self.body.handle()
     }
-
-    pub(super) fn get(&self, role: FontRole) -> Option<&PackagedFont> {
-        match role {
-            FontRole::Body => Some(&self.body),
-            FontRole::BodyStrong => Some(&self.body_strong),
-            FontRole::Caption => Some(&self.caption),
-            FontRole::Heading => Some(&self.heading),
-            FontRole::Subtitle => Some(&self.subtitle),
-            FontRole::Title => Some(&self.title),
-            FontRole::Display => Some(&self.display),
-            FontRole::Monospace => None,
-        }
-    }
 }
 
 impl View {
-    fn new(
-        window: HWND,
-        font: HFONT,
-        kind: Control,
-        initial_text_font: Option<HFONT>,
-    ) -> Result<Self> {
-        let initial_font = if let Some(override_font) = initial_text_font {
-            override_font
-        } else if matches!(
+    fn new(window: HWND, font: HFONT, kind: Control) -> Result<Self> {
+        let initial_font = if matches!(
             kind,
             Control::Panel | Control::Image | Control::ShaderView | Control::Scene
         ) {
@@ -346,15 +249,12 @@ impl View {
             handle,
             parent: window,
             label: null_mut(),
-            native_name: None,
             semantics: None,
             kind,
             styled: None,
             label_style: None,
-            font_role: FontRole::Body,
             typeface: None,
             packaged_font: None,
-            label_font: initial_font,
             props: Props {
                 enabled: true,
                 ..Props::default()
@@ -365,7 +265,6 @@ impl View {
             scroll_view,
             split_pane,
             input_attached: false,
-            button_icon: ButtonIcon::default(),
             colors: None,
             chrome: (null_mut(), 0),
             label_text: String::new(),
@@ -417,49 +316,6 @@ impl View {
         }
     }
 
-    fn rebuild_text_font(
-        &mut self,
-        fonts: &Fonts,
-        app_fonts: Option<&AppFonts>,
-        registrations: &FontRegistry,
-        assets: &Path,
-        caption: &str,
-    ) {
-        let packaged = match &self.typeface {
-            Some(requested) => registrations.borrow_mut().font(
-                self.handle,
-                assets,
-                requested,
-                fonts.packaged_metrics(self.font_role),
-            ),
-            None => app_fonts.and_then(|app| app.get(self.font_role)).cloned(),
-        };
-        let next = self.resolve_text_font(fonts, packaged.as_ref(), caption);
-        self.set_text_font(next);
-        self.packaged_font = packaged;
-    }
-
-    fn resolve_text_font(
-        &self,
-        fonts: &Fonts,
-        packaged: Option<&PackagedFont>,
-        caption: &str,
-    ) -> HFONT {
-        let fallback = fonts.get(self.font_role);
-        packaged.map_or(fallback, |font| {
-            font.for_caption(self.handle, caption, fallback)
-        })
-    }
-
-    fn set_text_font(&mut self, next: HFONT) {
-        if next != self.label_font {
-            self.font(next);
-            self.label_font = next;
-            // The label remains mounted and owns the current font reference.
-            native::invalidate(self.handle, false);
-        }
-    }
-
     fn paint(&mut self, paint: Paint) -> Result<()> {
         if let Some(style) = &mut self.styled {
             style.update(paint);
@@ -479,8 +335,6 @@ impl View {
         }
         if self.kind.separate_label() {
             if desired.hide_label && !self.label.is_null() {
-                // Drop the visible label HWND while keeping the accessible name
-                // annotated directly on the control.
                 self.label_style = None;
                 self.label_text.clear();
                 let label = std::mem::replace(&mut self.label, null_mut());
@@ -491,35 +345,14 @@ impl View {
                     native::forget(label);
                     forget_far(label);
                 }
-                self.native_name = None;
-                NativeName::annotate(self.handle, &desired.label, &mut self.native_name);
-            } else if self.props.label != desired.label {
-                NativeName::annotate(self.handle, &desired.label, &mut self.native_name);
             }
             if !desired.hide_label && self.label.is_null() && !desired.label.is_empty() {
                 self.label = child(window, font, 0, w!("STATIC"), SS_LEFT | SS_NOPREFIX)?;
             }
         }
 
-        // SAFETY: WM_ENABLE and style updates operate on this view's live window
-        // on its creating thread.
-        unsafe {
-            if self.kind == Control::Text && self.props.ellipsize != desired.ellipsize {
-                let style = GetWindowLongPtrW(self.handle, GWL_STYLE) as u32;
-                let ellipsis = if desired.ellipsize { SS_ENDELLIPSIS } else { 0 };
-                SetWindowLongPtrW(
-                    self.handle,
-                    GWL_STYLE,
-                    ((style & !SS_ENDELLIPSIS) | ellipsis) as isize,
-                );
-                native::invalidate(self.handle, true);
-            }
-            if self.props.enabled != desired.enabled {
-                native::enable(self.handle, desired.enabled);
-            }
-        }
-        if let Some(annotation) = &mut self.native_name {
-            annotation.relate(self.label, None);
+        if self.props.enabled != desired.enabled {
+            native::enable(self.handle, desired.enabled);
         }
         self.props = desired;
         Ok(())
@@ -529,7 +362,6 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         drop(self.semantics.take());
-        drop(self.native_name.take());
         drop(self.picture.take());
         drop(self.shader.take());
         drop(self.scene.take());
@@ -1233,29 +1065,8 @@ impl Surface {
         let font = ui_fonts
             .as_ref()
             .map_or_else(|| fonts.get(FontRole::Body), AppFonts::body);
-        let icon_16 = fonts.icon(16);
         for view in self.views.values_mut() {
-            if view.kind == Control::Text {
-                let caption = view.props.caption.clone();
-                view.rebuild_text_font(
-                    &fonts,
-                    ui_fonts.as_ref(),
-                    &self.font_registry,
-                    &self.assets,
-                    &caption,
-                );
-            } else {
-                view.font(font);
-            }
-            if view.kind.is_push_button() {
-                view.button_icon.sync(
-                    view.handle,
-                    &self.assets,
-                    &view.props.command_icon,
-                    dpi,
-                    icon_16,
-                );
-            }
+            view.font(font);
         }
         if let Some(status) = &self.status {
             status.font(font);

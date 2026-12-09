@@ -572,8 +572,10 @@ mod tests {
                 .element(10, 3, 0, "ui-panel")
                 .attr(10, "width", Some("200"))
                 .attr(10, "height", Some("fill"))
-                .element(11, 10, 0, "ui-file-button")
-                .text(12, 11, 0, "Sidebar")
+                .element(11, 10, 0, "prim-box")
+                .attr(11, "spec-kind", Some("file-button"))
+                .element(12, 11, 0, "prim-text")
+                .text(13, 12, 0, "Sidebar")
                 .element(20, 3, 0, "ui-flex")
                 .attr(20, "weight", Some("1"))
                 .element(21, 20, 0, "ui-scroll-view")
@@ -583,8 +585,10 @@ mod tests {
                 .element(22, 21, 0, "ui-vstack")
                 .element(23, 22, 0, "ui-panel")
                 .attr(23, "height", Some("1200"))
-                .element(24, 22, 0, "ui-file-button")
-                .text(25, 24, 0, "Bottom");
+                .element(24, 22, 0, "prim-box")
+                .attr(24, "spec-kind", Some("file-button"))
+                .element(25, 24, 0, "prim-text")
+                .text(26, 25, 0, "Bottom");
         };
         let mut host = TestHost::mount(LIGHT, build);
         host.resync();

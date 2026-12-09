@@ -387,32 +387,11 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 let mut cur_w = 0;
                 let mut cur_h = 0;
                 for &child in &items {
-                    let pref_w = if let Item::Leaf(Leaf {
-                        natural: Natural::Text { .. },
-                        font,
-                        caption,
-                        ..
-                    }) = source.item(child)
-                    {
-                        caption
-                            .lines()
-                            .enumerate()
-                            .map(|(line, text)| {
-                                self.measure.text_width(
-                                    TextId::new(child, Slot::Line(line as u32)),
-                                    font,
-                                    text,
-                                )
-                            })
-                            .max()
-                            .unwrap_or(1)
-                            .clamp(1, inner)
-                    } else {
-                        let mut scratch = Vec::new();
-                        self.layout(child, inner, 0, 0, Stretch::default(), None, &mut scratch)
-                            .0
-                            .clamp(1, inner)
-                    };
+                    let mut scratch = Vec::new();
+                    let pref_w = self
+                        .layout(child, inner, 0, 0, Stretch::default(), None, &mut scratch)
+                        .0
+                        .clamp(1, inner);
                     let mut scratch = Vec::new();
                     let (cw, ch) =
                         self.layout(child, pref_w, 0, 0, Stretch::default(), None, &mut scratch);
@@ -882,27 +861,6 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                             if !matches!(kind, RowKind::Fixed) {
                                 return 0;
                             }
-                            if let Item::Leaf(Leaf {
-                                natural: Natural::Text { .. },
-                                font,
-                                caption,
-                                ..
-                            }) = source.item(child)
-                            {
-                                let width = caption
-                                    .lines()
-                                    .enumerate()
-                                    .map(|(line, text)| {
-                                        self.measure.text_width(
-                                            TextId::new(child, Slot::Line(line as u32)),
-                                            font,
-                                            text,
-                                        )
-                                    })
-                                    .max()
-                                    .unwrap_or(1);
-                                return width.clamp(1, inner);
-                            }
                             let child_ah =
                                 if row_avail_h.is_some() && self.wants_vfill_in_row(child) {
                                     row_avail_h
@@ -1342,26 +1300,14 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
         _detail_height: i32,
         avail_height: Option<i32>,
     ) -> (i32, i32) {
-        let font = leaf.font;
         let dpi = self.dpi;
         let dip = |value| scale(dpi, value);
-        let caption = TextId::new(key, Slot::Caption);
         let m = &mut *self.measure;
-        let single_line = dip(30).max(m.line_height(font) + dip(10));
         let (width, height) = match leaf.natural {
-            Natural::Text { ellipsize: true } => (max_width, m.line_height(font)),
-            Natural::Text { ellipsize: false } => (
-                max_width,
-                m.wrap_height(caption, font, leaf.caption, max_width)
-                    .max(dip(20)),
-            ),
-            Natural::Button { icon } => (
-                (m.text_width(caption, font, leaf.caption) + dip(30) + icon).max(dip(80)),
-                single_line,
-            ),
             Natural::Scene {
                 width,
                 height,
+                wrap_width: _,
                 height_spec,
             } => {
                 let w = match width {
@@ -1370,8 +1316,8 @@ impl<S: Source, M: Measure> Reference<'_, S, M> {
                 };
                 let h = match height_spec {
                     HeightSpec::Auto => {
-                        if width.is_none() {
-                            m.scene_height(key, max_width, dpi)
+                        if width.is_none() || w > max_width {
+                            m.scene_height(key, w.min(max_width), dpi)
                                 .unwrap_or_else(|| dip(height.clamp(0, 4096)).max(1))
                         } else {
                             dip(height.clamp(0, 4096)).max(1)

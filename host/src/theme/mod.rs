@@ -229,7 +229,7 @@ mod tests {
                     .attr(10, "label", Some("Drop files here"))
                     .attr(10, "drop-style", Some("drop-zone"))
                     .attr(10, "radius", Some("8"))
-                    .element(11, 10, 0, "ui-text")
+                    .element(11, 10, 0, "prim-text")
                     .text(12, 11, 0, "PDF or CSV");
             });
             let drop_key = host.tree.key(10).unwrap();
@@ -615,8 +615,9 @@ mod tests {
                 .attr(13, "overlay-placement", Some("bottom-start"))
                 .element(20, 3, 0, "prim-box")
                 .attr(20, "spec-kind", Some("context-menu"))
-                .element(21, 20, 0, "ui-text")
-                .text(22, 21, 0, "Right click me")
+                .element(21, 20, 0, "ui-panel")
+                .element(22, 21, 0, "prim-text")
+                .text(220, 22, 0, "Right click me")
                 .element(23, 20, 0, "prim-box")
                 .attr(23, "overlay-kind", Some("menu"))
                 .attr(23, "overlay-open", Some("false"))
@@ -661,7 +662,7 @@ mod tests {
             c.set_text(12, "Share")
                 .attr(10, "a11y-name", Some("Share"))
                 .attr(10, "tooltip", Some(""))
-                .set_text(22, "Right click updated")
+                .set_text(220, "Right click updated")
                 .attr(30, "a11y-name", Some("Critical: Retry"))
                 .set_text(32, "Retry")
                 .attr(61, "value", Some("hello"));

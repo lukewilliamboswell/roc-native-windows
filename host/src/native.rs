@@ -1143,7 +1143,7 @@ mod tests {
     #[test]
     fn shadow_counts_redundant_writes_and_forgets_on_reset() {
         let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Initial");
+            c.element(3, CONTENT, 0, "ui-panel");
         });
         let hwnd = host.handle(3);
         let text = wide("Shadowed");
@@ -1200,7 +1200,7 @@ mod tests {
     #[test]
     fn covered_suppresses_whole_window_invalidations_and_restores_outer_state() {
         let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Covered");
+            c.element(3, CONTENT, 0, "ui-panel");
         });
         host.show();
         let hwnd = host.handle(3);
@@ -1223,7 +1223,7 @@ mod tests {
     #[test]
     fn invalidating_a_hidden_window_costs_no_call() {
         let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Hidden");
+            c.element(3, CONTENT, 0, "ui-panel");
         });
         let hwnd = host.handle(3);
         hide(&[hwnd]);
@@ -1258,8 +1258,7 @@ mod tests {
     fn invalidating_a_window_inside_a_hidden_one_costs_no_call() {
         let host = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-scroll-view")
-                .element(5, 3, 0, "ui-text")
-                .text(6, 5, 0, "Inside");
+                .element(5, 3, 0, "ui-panel");
         });
         host.show();
         let parent = host.handle(3);
@@ -1279,7 +1278,7 @@ mod tests {
     #[test]
     fn a_window_the_app_shows_counts_as_shown_while_kept_hidden() {
         let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Inside");
+            c.element(3, CONTENT, 0, "ui-panel");
         });
         let hwnd = host.handle(3);
         assert!(
@@ -1306,7 +1305,7 @@ mod tests {
     #[test]
     fn set_redraw_still_works_on_child_controls() {
         let host = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-text").text(4, 3, 0, "Child");
+            c.element(3, CONTENT, 0, "ui-panel");
         });
         host.show();
         let child = host.handle(3);

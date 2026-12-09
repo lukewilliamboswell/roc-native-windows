@@ -5,6 +5,7 @@ import Files
 import FluentCollections
 import FluentControls
 import FluentDataGrid
+import FluentLayout
 import FluentOverlays
 import FluentPickers
 import FluentTokens
@@ -454,21 +455,15 @@ Ui := [].{
 
 	## The full caption remains available when the display truncates it.
 	text_with : Signal(ctx, Str), TextProps -> Elem(ctx)
-	text_with = |value, props|
-		Engine.element(
-			"ui-text",
-			text_attributes(props),
-			[Engine.text_s(value)],
-		)
+	text_with = |value, props| FluentLayout.hosted_text_with(value, fluent_text_props(props))
 
 	StatusTextProps := { announcement : [Polite, Quiet] ?? Polite, text : TextProps ?? {} }
 
 	## Persistent feedback that can announce a changed message without moving focus.
 	status_text : Signal(ctx, Str), StatusTextProps -> Elem(ctx)
-	status_text = |message, props| Engine.element(
-		"ui-status-text",
-		text_attributes(props.text).append(Engine.attr("announcement", if (props.announcement == Polite) "polite" else "quiet")),
-		[Engine.text_s(message)],
+	status_text = |message, props| FluentLayout.hosted_status_text(
+		message,
+		{ announcement: props.announcement, text: fluent_text_props(props.text) },
 	)
 
 	## A Windows 11 Segoe Fluent Icons glyph (with automatic Segoe MDL2 Assets
@@ -1382,20 +1377,26 @@ Ui := [].{
 	file_button : Signal(ctx, Str), FileButtonProps(ctx) -> Elem(ctx)
 	file_button = |title, props| {
 		base = [
-			Engine.attr_s("enabled", props.enabled.map(bool_word)),
-			Engine.attr("emphasis", button_emphasis_word(props.emphasis)),
-			Engine.attr_s("command-icon", props.icon.map(command_icon_path)),
-			Engine.attr_s("tooltip", props.tooltip),
 			Engine.attr("multiple", bool_word(props.selection == MultipleFiles)),
 			Engine.on_files(Change, props.on_files),
 		]
 		encoded = encode_file_filters(props.filters)
-		attrs = if encoded.is_empty() {
+		extra_attrs = if encoded.is_empty() {
 			base
 		} else {
 			base.append(Engine.attr("filters", encoded))
 		}
-		Engine.element("ui-file-button", attrs, [Engine.text_s(title)])
+		FluentControls.hosted_host_button(
+			title,
+			{
+				spec_kind: "file-button",
+				enabled: props.enabled,
+				icon: props.icon,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+				extra_attrs,
+			},
+		)
 	}
 
 	FolderButtonProps(ctx) : Files.FolderButtonProps(ctx)
@@ -3444,46 +3445,18 @@ shader_parameters = |parameters| Str.join_with(
 	"\n",
 )
 
-text_attributes : Ui.TextProps -> List(Engine.Attr(ctx))
-text_attributes = |props| [
-	Engine.attr("ellipsize-end", bool_word(props.overflow == EllipsizeEnd)),
-	Engine.attr(
-		"text-style",
-		match props.style {
-			Body => "body"
-			BodyStrong => "body-strong"
-			Caption => "caption"
-			Heading => "heading"
-			Subtitle => "subtitle"
-			Title => "title"
-			Display => "display"
-			Monospace => "monospace"
-		},
-	),
-	Engine.attr(
-		"text-tone",
-		match props.tone {
-			PrimaryText => "primary"
-			SecondaryText => "secondary"
-			AccentText => "accent"
-			PositiveText => "positive"
-			WarningText => "warning"
-			CriticalText => "critical"
-		},
-	),
-	Engine.attr("text-align", align_word(props.align)),
-	Engine.attr("text-numerals", numerals_word(props.numerals)),
-	Engine.attr("fill", bool_word(props.width == Fill)),
-].concat(font_attrs(props.font))
-
-font_attrs : Ui.TextFont -> List(Engine.Attr(ctx))
-font_attrs = |font| match font {
-	SystemFont => []
-	PackagedFont(props) => [
-		Engine.attr("font-asset", props.asset),
-		Engine.attr("font-family", props.family),
-		Engine.attr("font-face", face_word(props.face)),
-	]
+fluent_text_props : Ui.TextProps -> FluentLayout.TextProps
+fluent_text_props = |props| {
+	overflow: props.overflow,
+	style: props.style,
+	tone: props.tone,
+	align: props.align,
+	numerals: props.numerals,
+	font: match props.font {
+		SystemFont => SystemFont
+		PackagedFont(f) => PackagedFont({ asset: f.asset, family: f.family, face: f.face })
+	},
+	width: props.width,
 }
 
 encode_file_filters : List(Ui.FileFilter) -> Str
