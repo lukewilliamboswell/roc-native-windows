@@ -61,9 +61,21 @@ in about a second but makes a larger, slower executable. `test` builds its
 scenario executable with `dev` unless you pass `--profile`. With the tested
 nightly, `speed` can miscompile `List.map`
 over a list of UI elements or signals
-(https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]), so an
-app that crashes while mounting under `speed` but not under `size` has
-probably hit it. Use `--profile size`, or build the list with a fold.
+(https://github.com/roc-lang/roc/issues/13391[roc-lang/roc#13391]), and on
+larger applications (roughly 10k LOC and above) `--profile speed` can also
+hit high compiler memory usage or out-of-memory failures. Prefer
+`--profile size` for shipping large applications, or when an app crashes
+while mounting under `speed` but not under `size` (building lists with a
+fold also avoids `#13391`).
+
+[WARNING]
+====
+`roc windows.roc -- test --observe` defaults to `--profile dev`. Under the
+dev backend, Roc turn latency and per-turn allocations are much higher than
+in an optimised build. Pass `--profile size` whenever you profile turns,
+allocations or CI performance budgets with `test --observe`.
+====
+
 Every profile strips the linked debug metadata and writes the
 selected target to `build/<target>/`. `package` uses the selected executable
 in the MSI or ZIP.
@@ -72,6 +84,7 @@ in the MSI or ZIP.
 ----
 roc windows.roc -- build --target arm64mingw
 roc windows.roc -- package --profile size
+roc windows.roc -- test --profile size --observe
 ----
 
 [#build-values]
@@ -261,7 +274,69 @@ outside, as the example's `tests/specs/release.scm` does with
 At run time the platform offers settings storage (<<local-storage>>),
 which keeps plain files under the user's Local App Data folder. It is not
 encrypted, and the platform has no credential store. An app cannot read
-environment variables or command-line arguments.
+command-line arguments or arbitrary environment variables; for launch-time
+feature flags and deployment switches, declare an explicit allowlist of
+environment variables (<<boot-env>>).
+
+[#boot-env]
+== Read declared environment variables
+
+Compile-time build variants (<<build-variants>>) fix values at build time,
+and local storage (<<local-storage>>) persists user choices on disk. For
+launch-time switches on an already-built executable—such as feature flags,
+enterprise deployment toggles or diagnostic overlays—declare an explicit
+allowlist in `ProgramProps.env_vars` and read the values synchronously from
+`Boot.Facts` with `Engine.boot_env`:
+
+[source,roc]
+----
+main : Engine.Program(_)
+main = Engine.program_store(
+	{
+		storage_keys: ["theme"],
+		env_vars: ["APP_EXPERIMENTAL_FEATURES"],
+	},
+	|boot| {
+		experimental = Engine.boot_env(boot, "APP_EXPERIMENTAL_FEATURES") == Ok("1")
+		AppStore.initial({ experimental })
+	},
+	|boot| AppView.root(boot),
+)
+----
+
+Because declared values arrive in `Boot.Facts` before the first frame mounts,
+views and stores can act on them immediately with no loading flash and no
+`Win.Features.cmd` registration. `Engine.environment({})` refreshes deliver
+the same startup snapshot.
+
+* **Lookup and spelling.** Windows environment variable lookup is
+  case-insensitive, so `app_experimental_features=1` matches a declared
+  `"APP_EXPERIMENTAL_FEATURES"`. The host always encodes the declared key
+  spelling, so exact lookup with `Engine.boot_env(boot, name)` matches
+  reliably.
+* **Empty vs. unset.** An unset (or undeclared) variable returns
+  `Err(Missing)`. A variable present in the process environment with an
+  empty value returns `Ok("")`.
+* **Allowlist limits.** An app may declare at most 64 variable names. Each
+  name must be 1 to 256 UTF-8 bytes, contain no `=` or NUL bytes, not start
+  with the reserved `ROC_WINDOWS_SPEC` prefix (case-insensitive), and not
+  repeat another declared name under ASCII case-insensitive comparison.
+  Values may be up to 32,768 UTF-8 bytes; values that exceed the cap or
+  contain invalid UTF-16 surrogates are omitted rather than truncated or
+  repaired.
+* **Non-secret configuration only.** Declared environment variables are
+  intended for non-secret switches, never credentials or tokens. Avoid
+  printing them with `dbg` if users may share Observatory captures
+  (xref:observatory.adoc#observatory-privacy[Observatory privacy]).
+* **No capability escalation.** Declared environment variables are read-only
+  application data. They never grant or extend `Win.Features` authority
+  (`http` origins, `tcp` endpoints, `cmd` or `files`), which remains sealed
+  in source at startup.
+
+In behaviour specs, every run starts with an empty environment isolated from
+the launching shell. Seed declared variables explicitly with
+`(env "KEY" "VALUE")` in `(setup ...)`; see
+xref:spec-runner.adoc#write-a-spec[Write behaviour specs].
 
 [#hot-reloading]
 == Reload during development
@@ -543,14 +618,96 @@ world, so the host never runs it again from the start; if it must stop
 the job for memory, the job answers `Lost(Interrupted)`. In a spec the
 sleep takes real time and the virtual clocks do not move.
 
-These services read the clock, language and format preferences, and OS
-entropy for the current app. They need no external-resource grant and
-give the app no ability to change settings or query machine or account
-identity. Bound checks precede native allocation and are repeated in
-the host for raw requests. Region and time-zone refreshes run on a
-worker and only the current effect can deliver a response. Regional
-facts, timestamps, and bytes stay in the app until it chooses to share
-them. Clipboard export is a separate user action.
+`System.machine_id({})` reads a stable 64-character lowercase hex SHA-256
+digest derived from Windows' `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`
+(opened with `KEY_READ | KEY_WOW64_64KEY` so 32-bit and 64-bit registry views
+match). It returns `Engine.Ask(Str, System.Failure)`, where `Failure` is
+`Unavailable` (the registry value could not be read) or `Refused` (the
+request was not admitted or could not run). The host hashes the raw registry
+GUID before returning it to Roc; treat the digest as device-scoped data and
+avoid logging or transmitting it unless the user's workflow requires
+machine-bound state (such as offline device licensing). In specs, pin the
+result with `(machine-id "...")` in `(setup ...)`.
+
+These services read the clock, language and format preferences, OS
+entropy, and the hashed machine identifier for the current app. They need no
+external-resource grant and give the app no ability to change system settings
+or query Windows user account identity. Bound checks precede native
+allocation and are repeated in the host for raw requests. Region and
+time-zone refreshes run on a worker and only the current effect can deliver a
+response. Regional facts, timestamps, machine digests, and random bytes stay
+in the app until it chooses to share them. Clipboard export is a separate
+user action.
+
+[#background-workers]
+== Run background workers and preparations
+
+Register `Win.Features.workers` in `native` and attach each task's
+registration to `main` with `Program.with_workers` to move CPU-heavy parsing,
+calculations, file I/O (`Files.build!`, `file.contents!`), `Win.Tcp`, or
+`Win.Cmd` off the UI thread.
+
+[source,roc]
+----
+native = Win.Features.use([Win.Features.workers])
+
+summarise : Worker.Task(Str, U64, Str)
+summarise = Worker.task({
+	name: "example.org/orders/summarise",
+	run!: |csv_text| Ok(count_rows(csv_text)),
+	timeout: Ms(30_000),
+})
+
+main = Engine.program_store(props, init_store, view)
+	.with_workers([summarise.registration()])
+	.with_worker_budget(Auto)
+----
+
+* **One-shot tasks (`Worker.task`).** Ask for a job with `task.ask(input)` in
+  an effect plan, or follow a reactive input with `Worker.resource` /
+  `Worker.resource_when` (using `Worker.status` to match a flat status union).
+  `TaskProps` accepts optional `timeout` (`Unlimited` or `Ms(U32)`, capped at
+  ten minutes), `on_dispose` (`Stop` or `Keep`), `on_cancel` (`Stop` or
+  `Finish`), `memory_expect` (`Auto` or `Mib(U32)`), and `memory_limit`
+  (`Unlimited` or `Mib(U32)`). A task that cannot fail uses `Worker.Never` as
+  its error type.
+* **Cached preparations (`Worker.preparation`).** When several tasks query
+  the same parsed index or document, declare a `Worker.preparation` with a
+  pure `prepare!` function from `init` to `state`, create tasks from it, and
+  register the preparation alongside its tasks. A worker may reuse the
+  prepared `state` across consecutive jobs with an identical `init` input.
+  Because matching compares the `init` wire payload on each job, pass large
+  inputs as an `Engine.File` (or slice) so matching compares the file handle
+  and range rather than raw bytes.
+* **Parallel fan-out (`Worker.gather`).** Use `Worker.gather(task, inputs, body)`
+  to run one job per shard in `inputs` concurrently across the worker pool
+  and receive an `Engine.Gathered` layer in input order. Each shard holds one
+  slot of `ProgramProps.max_inflight` (32 by default) while running.
+* **Pool budget and capacity (`Program.with_worker_budget`, `Worker.capacity`).**
+  `Program.with_worker_budget` sets the pool-wide memory ceiling to `Auto`
+  (derived from free physical memory; 4 GiB in specs) or `Mib(n)`. Set the
+  environment variable `ROC_HOST_WORKER_BUDGET_MIB` at launch to override the
+  budget without rebuilding. Subscribe to `Worker.capacity({})` to read live
+  pool snapshots (`budget`, `reserved`, `committed`, `running`,
+  `waiting_cpu`, `waiting_memory`, `waiting_io`, and `low_memory`).
+
+=== Size worker payloads and handles
+
+Inputs, outputs, and errors cross between the UI thread and workers through
+compiler-derived `Wire.Sendable` codecs. Two platform bounds apply to every
+message:
+
+* **Nesting and handle caps.** A message may nest containers at most 128
+  levels (`TooDeep`) and carry at most **64 handles** (`MAX_MESSAGE_HANDLES`;
+  exceeding it returns `TooManyFiles` or `Lost(ResourceLimit)`).
+* **Pack large payloads with `Wire.Bytes` or `Engine.File`.** Derived
+  `WireCodec` encodes lists and nested records element by element, which can
+  allocate heavily on the UI thread when passing large tables or snapshots.
+  As a rule of thumb, for payloads larger than roughly **64 KiB** or lists of
+  more than a few hundred records, encode the bulk payload into a single
+  `Wire.Bytes` block (which crosses as one contiguous byte string) or write
+  large binary outputs to a scoped `Engine.File` with `Files.build!` and
+  return the handle instead.
 
 [#streaming-tasks]
 == Stream updates from a worker task
@@ -979,6 +1136,42 @@ menu group. It adds the app's named shortcut inside that group.
 The ZIP contains an executable that can run after extraction. Both carry
 the executable, `assets/`, and any top-level `LICENSE` or
 `THIRD_PARTY_LICENSES.md` supplied by the app author.
+
+[#code-signed-releases]
+=== Code-signed releases and CI
+
+`roc windows.roc -- package` builds and packages an unsigned executable in
+one step. When shipping Authenticode-signed Windows releases, sign the
+executable *before* packing it into the MSI so the installed `.exe` carries
+a valid signature, and then sign the `.msi` itself:
+
+. Build the shipping executable with `--profile size`:
++
+[source,powershell]
+----
+roc windows.roc -- build --profile size --target x64mingw
+----
+. Sign `build/x64mingw/<app>.exe` with `signtool.exe` (or your signing
+  service) and verify the signature.
+. Package the staged directory (`build/x64mingw`) into an MSI with the
+  pinned `roc-windows-msi` packager binary from the matching `msi-<version>`
+  release:
++
+[source,powershell]
+----
+roc-windows-msi x64mingw <app> <id> <version> <publisher> build/x64mingw dist/<app>-x64mingw.msi "<display_name>"
+----
+. Sign `dist/<app>-x64mingw.msi` with `signtool.exe` and verify both the
+  MSI signature and the installed executable signature.
+
+In CI jobs or git worktrees where the relative path to `platform/main.roc`
+differs from the path written in `src/main.roc`—or where every job should
+reuse one prebuilt platform bundle—set `ROC_WINDOWS_PLATFORM_SOURCE` to the
+exact platform path declared in `src/main.roc` (absolute or relative to the
+app directory) and `ROC_WINDOWS_PLATFORM_BUNDLE` to the replacement bundle
+URL (or local `platform/main.roc` path). The launcher forwards both to Roc
+via `--replace-dep` for `build`, `dev`, `test`, and `package` without editing
+app source files.
 
 [#examples]
 == Choose an example
