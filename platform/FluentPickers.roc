@@ -136,41 +136,13 @@ FluentPickers := [].{
 	}
 
 	## Day-cell colors (`date-picker.md` §2 "Day cell", §4 high contrast).
-	DayTokens : {
-		text : FluentTokens.Rgba,
-		pressed_text : FluentTokens.Rgba,
-		hover_fill : FluentTokens.Rgba,
-		pressed_fill : FluentTokens.Rgba,
-		hover_ring : FluentTokens.Rgba,
-		selected_ring : FluentTokens.Rgba,
-		selected_hover_ring : FluentTokens.Rgba,
-		selected_text : FluentTokens.Rgba,
-		today_fill : FluentTokens.Rgba,
-		today_hover_fill : FluentTokens.Rgba,
-		today_pressed_fill : FluentTokens.Rgba,
-		today_text : FluentTokens.Rgba,
-		out_of_scope_text : FluentTokens.Rgba,
-		out_of_scope_pressed_text : FluentTokens.Rgba,
-		disabled_text : FluentTokens.Rgba,
-	}
+	DayTokens : FluentTokens.PickerDayTokens
 
 	## Looping-selector item colors (`date-picker.md` §2 "DatePicker spinner", `time-picker.md` §2).
-	ItemTokens : {
-		text : FluentTokens.Rgba,
-		pressed_text : FluentTokens.Rgba,
-		hover_fill : FluentTokens.Rgba,
-		pressed_fill : FluentTokens.Rgba,
-		highlight_fill : FluentTokens.Rgba,
-		highlight_text : FluentTokens.Rgba,
-	}
+	ItemTokens : FluentTokens.PickerItemTokens
 
 	## Flat surface colors (fill, border, and the text drawn on it).
-	SurfaceTokens : {
-		fill : FluentTokens.Rgba,
-		border : FluentTokens.Rgba,
-		text : FluentTokens.Rgba,
-		divider : FluentTokens.Rgba,
-	}
+	SurfaceTokens : FluentTokens.PickerSurfaceTokens
 
 	## Picker tokens resolved from [FluentTokens.Tokens] for Light, Dark, and the
 	## 8-slot High Contrast palette.
@@ -921,13 +893,31 @@ FluentPickers := [].{
 
 	# --- Tokens ---
 
-	## Resolve picker colors from the shared Fluent token set. In high contrast the
-	## eight system slots are read back from the slot-bearing shared tokens
-	## (`window`, `text_primary` = WindowText, `field.rest` = Button / ButtonText,
-	## `accent_fill` = Highlight, accent button text = HighlightText,
-	## `text_disabled` = GrayText, `accent_text` = HotLight).
+	## Resolve picker colors from the shared [FluentTokens.Tokens] set (`t.picker`).
 	picker_tokens : FluentTokens.Tokens -> PickerTokens
-	picker_tokens = |t| if (t.high_contrast) high_contrast_picker_tokens(t) else standard_picker_tokens(t)
+	picker_tokens = |t| {
+		p = t.picker
+		{
+			high_contrast: t.high_contrast,
+			reduced_motion: t.reduced_motion,
+			field: t.field,
+			toggle: t.inline_button,
+			calendar: p.calendar,
+			nav: p.nav,
+			weekday_text: p.weekday_text,
+			day: p.day,
+			flyout: p.flyout,
+			item: p.item,
+			spinner_arrow: p.spinner_arrow,
+			command: p.command,
+			label: t.field.label_text,
+			label_disabled: t.text_disabled,
+			error_text: t.field.error_text,
+			focus_outer: t.focus_outer,
+			focus_inner: t.focus_inner,
+			typography: t.typography,
+		}
+	}
 }
 
 grid_cell_count : U64
@@ -1062,137 +1052,6 @@ hour_label = |time, use_24_hour|
 	} else {
 		FluentPickers.to_12_hour(time).hour.to_str()
 	}
-
-standard_picker_tokens : FluentTokens.Tokens -> FluentPickers.PickerTokens
-standard_picker_tokens = |t| {
-	subtle = t.button.subtle
-	accent = t.button.accent
-	text_on_accent = accent.rest.text
-	clear = FluentTokens.with_alpha(subtle.rest.fill, 0)
-	{
-		high_contrast: Bool.False,
-		reduced_motion: t.reduced_motion,
-		field: t.field,
-		toggle: t.inline_button,
-		# CalendarView frame: control.inputActive fill, stroke.control.default border.
-		calendar: { fill: t.field.focused.fill, border: t.button.standard.rest.border, text: t.text_primary, divider: t.button.standard.rest.border },
-		# Previous / Next: subtle fills with controlStrong.default glyphs (controlStrong.disabled when disabled).
-		nav: {
-			rest: { ..subtle.rest, text: t.stroke_strong },
-			hover: { ..subtle.hover, text: t.stroke_strong },
-			pressed: { ..subtle.pressed, text: t.stroke_strong },
-			disabled: { ..subtle.disabled, text: t.slider.disabled_track },
-		},
-		weekday_text: t.text_primary,
-		day: {
-			text: t.text_primary,
-			pressed_text: t.text_secondary,
-			hover_fill: subtle.hover.fill,
-			pressed_fill: subtle.pressed.fill,
-			hover_ring: subtle.hover.fill,
-			selected_ring: t.accent_fill,
-			selected_hover_ring: accent.hover.fill,
-			selected_text: t.accent_text,
-			today_fill: t.accent_fill,
-			today_hover_fill: accent.hover.fill,
-			today_pressed_fill: accent.pressed.fill,
-			today_text: text_on_accent,
-			out_of_scope_text: t.text_secondary,
-			out_of_scope_pressed_text: t.text_tertiary,
-			disabled_text: t.text_disabled,
-		},
-		# Looping-selector flyout: acrylic fallback fill, stroke.surface.flyout border, stroke.divider.default dividers.
-		flyout: { fill: t.choice_list.popup_bg, border: t.choice_list.popup_border, text: t.text_primary, divider: t.divider },
-		item: {
-			text: t.text_primary,
-			pressed_text: t.text_secondary,
-			hover_fill: subtle.hover.fill,
-			pressed_fill: subtle.pressed.fill,
-			highlight_fill: t.accent_fill,
-			highlight_text: text_on_accent,
-		},
-		# Up / down buttons: glyph text.secondary on acrylic, text.primary on hover / press.
-		spinner_arrow: {
-			rest: { fill: clear, border: clear, bottom_border: clear, text: t.text_secondary },
-			hover: { fill: clear, border: clear, bottom_border: clear, text: t.text_primary },
-			pressed: { fill: clear, border: clear, bottom_border: clear, text: t.text_primary },
-			disabled: { fill: clear, border: clear, bottom_border: clear, text: t.text_disabled },
-		},
-		command: subtle,
-		label: t.field.label_text,
-		label_disabled: t.text_disabled,
-		error_text: t.field.error_text,
-		focus_outer: t.focus_outer,
-		focus_inner: t.focus_inner,
-		typography: t.typography,
-	}
-}
-
-high_contrast_picker_tokens : FluentTokens.Tokens -> FluentPickers.PickerTokens
-high_contrast_picker_tokens = |t| {
-	window = t.window
-	window_text = t.text_primary
-	button = t.field.rest.fill
-	button_text = t.field.rest.text
-	highlight = t.accent_fill
-	highlight_text = t.button.accent.rest.text
-	gray_text = t.text_disabled
-	hotlight = t.accent_text
-	command_disabled = { fill: window, border: gray_text, bottom_border: gray_text, text: gray_text }
-	{
-		high_contrast: Bool.True,
-		reduced_motion: t.reduced_motion,
-		field: t.field,
-		toggle: t.inline_button,
-		calendar: { fill: button, border: button_text, text: hotlight, divider: button_text },
-		nav: t.button.subtle,
-		weekday_text: button_text,
-		day: {
-			text: button_text,
-			pressed_text: highlight,
-			hover_fill: window,
-			pressed_fill: window,
-			hover_ring: highlight,
-			selected_ring: highlight,
-			selected_hover_ring: highlight,
-			selected_text: highlight,
-			today_fill: highlight,
-			today_hover_fill: highlight,
-			today_pressed_fill: highlight,
-			today_text: highlight_text,
-			out_of_scope_text: hotlight,
-			out_of_scope_pressed_text: highlight,
-			disabled_text: gray_text,
-		},
-		flyout: { fill: window, border: window_text, text: button_text, divider: window_text },
-		item: {
-			text: button_text,
-			pressed_text: highlight,
-			hover_fill: highlight,
-			pressed_fill: window,
-			highlight_fill: highlight,
-			highlight_text: highlight_text,
-		},
-		spinner_arrow: {
-			rest: { fill: window, border: window, bottom_border: window, text: button_text },
-			hover: { fill: highlight, border: highlight, bottom_border: highlight, text: highlight_text },
-			pressed: { fill: highlight, border: highlight, bottom_border: highlight, text: highlight_text },
-			disabled: { fill: window, border: window, bottom_border: window, text: gray_text },
-		},
-		command: {
-			rest: { fill: window, border: button_text, bottom_border: button_text, text: button_text },
-			hover: { fill: highlight_text, border: highlight, bottom_border: highlight, text: highlight },
-			pressed: { fill: highlight_text, border: highlight, bottom_border: highlight, text: highlight },
-			disabled: command_disabled,
-		},
-		label: t.field.label_text,
-		label_disabled: gray_text,
-		error_text: t.field.error_text,
-		focus_outer: t.focus_outer,
-		focus_inner: t.focus_inner,
-		typography: t.typography,
-	}
-}
 
 # --- Shared view helpers ---
 

@@ -444,6 +444,230 @@ FluentTokens := [].{
 		label : Rgba,
 	}
 
+	## Resolved Fluent 2 ListView tokens (`list-view.md`, `data-grid.md` headers).
+	ListViewTokens : {
+		bg : Rgba,
+		border : Rgba,
+		header_bg : Rgba,
+		header_text : Rgba,
+		header_sortable_bg : Rgba,
+		header_sortable_text : Rgba,
+		header_hover : Rgba,
+		header_pressed : Rgba,
+		header_hover_text : Rgba,
+		header_border : Rgba,
+		row_bg : Rgba,
+		row_hover : Rgba,
+		row_pressed : Rgba,
+		row_selected : Rgba,
+		row_selected_hover : Rgba,
+		row_selected_pressed : Rgba,
+		pill : Rgba,
+		pill_disabled : Rgba,
+		text : Rgba,
+		hover_text : Rgba,
+		selected_text : Rgba,
+		secondary_text : Rgba,
+		disabled_text : Rgba,
+		group_header_bg : Rgba,
+		group_header_text : Rgba,
+		divider : Rgba,
+		sort_glyph : Rgba,
+	}
+
+	## Resolved Fluent 2 TreeView tokens (`tree-view.md`).
+	TreeViewTokens : {
+		bg : Rgba,
+		border : Rgba,
+		hover_border : Rgba,
+		pressed_border : Rgba,
+		selected_border : Rgba,
+		selected_hover_border : Rgba,
+		selected_pressed_border : Rgba,
+		disabled_border : Rgba,
+		selected_disabled_border : Rgba,
+		item_hover : Rgba,
+		item_pressed : Rgba,
+		item_selected : Rgba,
+		item_selected_hover : Rgba,
+		item_selected_pressed : Rgba,
+		item_disabled : Rgba,
+		pill : Rgba,
+		pill_disabled : Rgba,
+		text : Rgba,
+		hover_text : Rgba,
+		pressed_text : Rgba,
+		selected_text : Rgba,
+		selected_hover_text : Rgba,
+		selected_pressed_text : Rgba,
+		chevron : Rgba,
+		disabled_text : Rgba,
+	}
+
+	## Resolved Fluent 2 DataGrid tokens (`data-grid.md`).
+	DataGridTokens : {
+		bg : Rgba,
+		border : Rgba,
+		header_bg : Rgba,
+		header_text : Rgba,
+		header_hover : Rgba,
+		header_hover_text : Rgba,
+		header_pressed : Rgba,
+		gridline : Rgba,
+		row_bg : Rgba,
+		row_alt_bg : Rgba,
+		row_hover : Rgba,
+		cell_selected_bg : Rgba,
+		cell_selected_text : Rgba,
+		cell_focus_border : Rgba,
+		editor_bg : Rgba,
+		editor_border : Rgba,
+		editor_accent : Rgba,
+		invalid_border : Rgba,
+		invalid_bg : Rgba,
+		invalid_text : Rgba,
+		text : Rgba,
+		disabled_text : Rgba,
+	}
+
+	## Colors for one menu item interaction state (`menu.md` §2).
+	MenuItemStateTokens : {
+		fill : Rgba,
+		label : Rgba,
+		accelerator : Rgba,
+		glyph : Rgba,
+		chevron : Rgba,
+	}
+
+	## Chevron colors of a menu (drop-down) button (`menu.md` §2 DropDownButton chevron).
+	MenuButtonChevronTokens : {
+		rest : Rgba,
+		hover : Rgba,
+		pressed : Rgba,
+		disabled : Rgba,
+	}
+
+	## Resolved MenuFlyout presenter, item, separator and menu-button chevron tokens (`menu.md`).
+	MenuTokens : {
+		fill : Rgba,
+		border : Rgba,
+		border_width : F32,
+		separator : Rgba,
+		rest : MenuItemStateTokens,
+		hover : MenuItemStateTokens,
+		pressed : MenuItemStateTokens,
+		submenu_open : MenuItemStateTokens,
+		disabled : MenuItemStateTokens,
+		button_chevron : MenuButtonChevronTokens,
+	}
+
+	## Resolved FlyoutPresenter surface tokens (`flyout.md`).
+	FlyoutTokens : {
+		fill : Rgba,
+		border : Rgba,
+		border_width : F32,
+	}
+
+	## Resolved ToolTip surface and text tokens (`tooltip.md`).
+	TooltipTokens : {
+		fill : Rgba,
+		border : Rgba,
+		border_width : F32,
+		text : Rgba,
+	}
+
+	## Resolved ContentDialog smoke, surface, area and text tokens (`dialog.md`).
+	DialogTokens : {
+		smoke : Rgba,
+		fill : Rgba,
+		border : Rgba,
+		border_width : F32,
+		content_fill : Rgba,
+		separator : Rgba,
+		title : Rgba,
+		subtitle : Rgba,
+	}
+
+	## Resolved Fluent 2 overlay surface tokens (`menu.md`, `flyout.md`, `tooltip.md`, `dialog.md`).
+	OverlayTokens : {
+		menu : MenuTokens,
+		flyout : FlyoutTokens,
+		tooltip : TooltipTokens,
+		dialog : DialogTokens,
+	}
+
+	## Resolved Fluent 2 overlay scroll bar tokens (`scroll-view.md`).
+	ScrollViewTokens : {
+		thumb : Rgba,
+		thumb_hover : Rgba,
+		thumb_pressed : Rgba,
+		thumb_disabled : Rgba,
+		track : Rgba,
+		arrow : Rgba,
+		arrow_hover : Rgba,
+		arrow_pressed : Rgba,
+		arrow_disabled : Rgba,
+	}
+
+	## Resolved Fluent 2 split-pane splitter tokens (`split-pane.md`).
+	SplitPaneTokens : {
+		rest : Rgba,
+		hover : Rgba,
+		pressed : Rgba,
+		dragging : Rgba,
+		disabled : Rgba,
+		grip : Rgba,
+	}
+
+	## Day-cell colors (`date-picker.md` §2 "Day cell", §4 high contrast).
+	PickerDayTokens : {
+		text : Rgba,
+		pressed_text : Rgba,
+		hover_fill : Rgba,
+		pressed_fill : Rgba,
+		hover_ring : Rgba,
+		selected_ring : Rgba,
+		selected_hover_ring : Rgba,
+		selected_text : Rgba,
+		today_fill : Rgba,
+		today_hover_fill : Rgba,
+		today_pressed_fill : Rgba,
+		today_text : Rgba,
+		out_of_scope_text : Rgba,
+		out_of_scope_pressed_text : Rgba,
+		disabled_text : Rgba,
+	}
+
+	## Looping-selector item colors (`date-picker.md` §2 "DatePicker spinner", `time-picker.md` §2).
+	PickerItemTokens : {
+		text : Rgba,
+		pressed_text : Rgba,
+		hover_fill : Rgba,
+		pressed_fill : Rgba,
+		highlight_fill : Rgba,
+		highlight_text : Rgba,
+	}
+
+	## Flat surface colors for picker popups (fill, border, text, divider).
+	PickerSurfaceTokens : {
+		fill : Rgba,
+		border : Rgba,
+		text : Rgba,
+		divider : Rgba,
+	}
+
+	## Resolved Fluent 2 DatePicker and TimePicker tokens (`date-picker.md`, `time-picker.md`).
+	PickerTokens : {
+		calendar : PickerSurfaceTokens,
+		nav : ButtonVariantTokens,
+		weekday_text : Rgba,
+		day : PickerDayTokens,
+		flyout : PickerSurfaceTokens,
+		item : PickerItemTokens,
+		spinner_arrow : ButtonVariantTokens,
+		command : ButtonVariantTokens,
+	}
+
 	## Complete Fluent 2 design token set derived from [SystemFacts].
 	Tokens : {
 		dark : Bool,
@@ -480,6 +704,24 @@ FluentTokens := [].{
 		progress : ProgressTokens,
 		badge : BadgeTokens,
 		typography : Typography,
+		control_alt_secondary : Rgba,
+		control_alt_tertiary : Rgba,
+		control_strong_default : Rgba,
+		control_strong_disabled : Rgba,
+		layer_default : Rgba,
+		layer_alt : Rgba,
+		surface_stroke_default : Rgba,
+		surface_stroke_flyout : Rgba,
+		smoke_default : Rgba,
+		solid_base : Rgba,
+		solid_tertiary : Rgba,
+		list_view : ListViewTokens,
+		tree_view : TreeViewTokens,
+		data_grid : DataGridTokens,
+		overlay : OverlayTokens,
+		scroll_view : ScrollViewTokens,
+		split_pane : SplitPaneTokens,
+		picker : PickerTokens,
 	}
 
 	## Derive the full Fluent 2 token set from a [SystemFacts] snapshot.
@@ -879,6 +1121,192 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 			critical: badge_sev,
 		},
 		typography,
+		control_alt_secondary: hc.button,
+		control_alt_tertiary: hc.button,
+		control_strong_default: hc.button,
+		control_strong_disabled: hc.button,
+		layer_default: hc.window,
+		layer_alt: hc.window,
+		surface_stroke_default: hc.window_text,
+		surface_stroke_flyout: hc.window_text,
+		smoke_default: hc.window,
+		solid_base: hc.window,
+		solid_tertiary: hc.window,
+		# ListView HC (`list-view.md` §4, `data-grid.md` §4): window rows/headers, button sortable/group headers, highlight hover/selected, grayText gridlines/borders.
+		list_view: {
+			bg: hc.window,
+			border: hc.gray_text,
+			header_bg: hc.window,
+			header_text: hc.window_text,
+			header_sortable_bg: hc.button,
+			header_sortable_text: hc.button_text,
+			header_hover: hc.highlight,
+			header_pressed: hc.highlight,
+			header_hover_text: hc.highlight_text,
+			header_border: hc.gray_text,
+			row_bg: hc.window,
+			row_hover: hc.highlight,
+			row_pressed: hc.highlight,
+			row_selected: hc.highlight,
+			row_selected_hover: hc.highlight,
+			row_selected_pressed: hc.highlight,
+			pill: hc.highlight_text,
+			pill_disabled: hc.gray_text,
+			text: hc.window_text,
+			hover_text: hc.highlight_text,
+			selected_text: hc.highlight_text,
+			secondary_text: hc.window_text,
+			disabled_text: hc.gray_text,
+			group_header_bg: hc.button,
+			group_header_text: hc.button_text,
+			divider: hc.gray_text,
+			sort_glyph: hc.window_text,
+		},
+		# TreeView HC (`tree-view.md` §4): window/button surfaces, highlight border/text/pill, buttonText rest & selected-hover.
+		tree_view: {
+			bg: hc.window,
+			border: hc.window,
+			hover_border: hc.highlight,
+			pressed_border: hc.window,
+			selected_border: hc.highlight,
+			selected_hover_border: hc.button_text,
+			selected_pressed_border: hc.button,
+			disabled_border: hc.window,
+			selected_disabled_border: hc.gray_text,
+			item_hover: hc.window,
+			item_pressed: hc.window,
+			item_selected: hc.window,
+			item_selected_hover: hc.button,
+			item_selected_pressed: hc.button,
+			item_disabled: hc.window,
+			pill: hc.highlight,
+			pill_disabled: hc.gray_text,
+			text: hc.button_text,
+			hover_text: hc.highlight,
+			pressed_text: hc.highlight,
+			selected_text: hc.highlight,
+			selected_hover_text: hc.button_text,
+			selected_pressed_text: hc.button_text,
+			chevron: hc.button_text,
+			disabled_text: hc.gray_text,
+		},
+		# DataGrid HC (`data-grid.md` §4): window rows/headers, grayText gridlines, highlight selection, button/highlight focused editor, windowText validation.
+		data_grid: {
+			bg: hc.window,
+			border: hc.gray_text,
+			header_bg: hc.window,
+			header_text: hc.window_text,
+			header_hover: hc.highlight,
+			header_hover_text: hc.highlight_text,
+			header_pressed: hc.highlight,
+			gridline: hc.gray_text,
+			row_bg: hc.window,
+			row_alt_bg: hc.window,
+			row_hover: hc.highlight,
+			cell_selected_bg: hc.highlight,
+			cell_selected_text: hc.highlight_text,
+			cell_focus_border: hc.highlight_text,
+			editor_bg: hc.button,
+			editor_border: hc.highlight,
+			editor_accent: hc.highlight,
+			invalid_border: hc.window_text,
+			invalid_bg: hc.window,
+			invalid_text: hc.window_text,
+			text: hc.window_text,
+			disabled_text: hc.gray_text,
+		},
+		# Overlay surfaces HC (`menu.md` §4, `flyout.md` §2, `tooltip.md` §2, `dialog.md` §4).
+		overlay: {
+			menu: {
+				fill: hc.window,
+				border: hc.window_text,
+				border_width: 2.0,
+				separator: hc.window_text,
+				rest: { fill: transparent, label: hc.button_text, accelerator: hc.window_text, glyph: hc.button_text, chevron: hc.button_text },
+				hover: { fill: hc.highlight, label: hc.highlight_text, accelerator: hc.highlight_text, glyph: hc.highlight_text, chevron: hc.highlight_text },
+				pressed: { fill: hc.highlight, label: hc.highlight_text, accelerator: hc.highlight_text, glyph: hc.highlight_text, chevron: hc.highlight_text },
+				submenu_open: { fill: transparent, label: hc.highlight, accelerator: hc.window_text, glyph: hc.highlight, chevron: hc.highlight },
+				disabled: { fill: transparent, label: hc.gray_text, accelerator: hc.gray_text, glyph: hc.gray_text, chevron: hc.gray_text },
+				button_chevron: { rest: hc.button_text, hover: hc.highlight, pressed: hc.highlight, disabled: hc.gray_text },
+			},
+			flyout: { fill: hc.window, border: hc.window_text, border_width: 2.0 },
+			tooltip: { fill: hc.window, border: hc.window_text, border_width: 1.0, text: hc.window_text },
+			dialog: {
+				smoke: FluentTokens.with_alpha(hc.window, 0xCC),
+				fill: hc.window,
+				border: hc.window_text,
+				border_width: 2.0,
+				content_fill: hc.window,
+				separator: hc.window_text,
+				title: hc.window_text,
+				subtitle: hc.window_text,
+			},
+		},
+		# ScrollBar HC (`scroll-view.md` §4): buttonText thumb/arrows, highlight hovered/pressed, grayText disabled, window track.
+		scroll_view: {
+			thumb: hc.button_text,
+			thumb_hover: hc.highlight,
+			thumb_pressed: hc.highlight,
+			thumb_disabled: hc.gray_text,
+			track: hc.window,
+			arrow: hc.button_text,
+			arrow_hover: hc.highlight,
+			arrow_pressed: hc.highlight,
+			arrow_disabled: hc.gray_text,
+		},
+		# SplitPane HC (`split-pane.md` §4): transparent rest, highlightText hover, highlight pressed/dragging, window disabled, buttonText grip.
+		split_pane: {
+			rest: transparent_white,
+			hover: hc.highlight_text,
+			pressed: hc.highlight,
+			dragging: hc.highlight,
+			disabled: hc.window,
+			grip: hc.button_text,
+		},
+		# DatePicker & TimePicker HC (`date-picker.md` §4, `time-picker.md` §4).
+		picker: {
+			calendar: { fill: hc.button, border: hc.button_text, text: hc.hotlight, divider: hc.button_text },
+			nav: std_btn,
+			weekday_text: hc.button_text,
+			day: {
+				text: hc.button_text,
+				pressed_text: hc.highlight,
+				hover_fill: hc.window,
+				pressed_fill: hc.window,
+				hover_ring: hc.highlight,
+				selected_ring: hc.highlight,
+				selected_hover_ring: hc.highlight,
+				selected_text: hc.highlight,
+				today_fill: hc.highlight,
+				today_hover_fill: hc.highlight,
+				today_pressed_fill: hc.highlight,
+				today_text: hc.highlight_text,
+				out_of_scope_text: hc.hotlight,
+				out_of_scope_pressed_text: hc.highlight,
+				disabled_text: hc.gray_text,
+			},
+			flyout: { fill: hc.window, border: hc.window_text, text: hc.button_text, divider: hc.window_text },
+			item: {
+				text: hc.button_text,
+				pressed_text: hc.highlight,
+				hover_fill: hc.highlight,
+				pressed_fill: hc.window,
+				highlight_fill: hc.highlight,
+				highlight_text: hc.highlight_text,
+			},
+			spinner_arrow: {
+				rest: { fill: hc.window, border: hc.window, bottom_border: hc.window, text: hc.button_text },
+				hover: { fill: hc.highlight, border: hc.highlight, bottom_border: hc.highlight, text: hc.highlight_text },
+				pressed: { fill: hc.highlight, border: hc.highlight, bottom_border: hc.highlight, text: hc.highlight_text },
+				disabled: { fill: hc.window, border: hc.window, bottom_border: hc.window, text: hc.gray_text },
+			},
+			command: {
+				rest: { fill: hc.window, border: hc.button_text, bottom_border: hc.button_text, text: hc.button_text },
+				hover: { fill: hc.highlight_text, border: hc.highlight, bottom_border: hc.highlight, text: hc.highlight },
+				pressed: { fill: hc.highlight_text, border: hc.highlight, bottom_border: hc.highlight, text: hc.highlight },
+				disabled: { fill: hc.window, border: hc.gray_text, bottom_border: hc.gray_text, text: hc.gray_text },
+			},
+		},
 	}
 }
 
@@ -920,7 +1348,13 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 	stroke_control_strong_disabled = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x28) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x37)
 	stroke_card_default = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x19) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
 	stroke_divider_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x15) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
+	stroke_surface_default = SystemFacts.rgba(0x75, 0x75, 0x75, 0x66)
 	stroke_surface_flyout = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x33) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
+	smoke_default = SystemFacts.rgba(0x00, 0x00, 0x00, 0x4D)
+	layer_default = if (dark) SystemFacts.rgba(0x3A, 0x3A, 0x3A, 0x4C) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x80)
+	layer_alt = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0D) else SystemFacts.rgb(0xFF, 0xFF, 0xFF)
+	solid_base = window
+	solid_tertiary = if (dark) SystemFacts.rgb(0x28, 0x28, 0x28) else SystemFacts.rgb(0xF9, 0xF9, 0xF9)
 	acrylic_default_fallback = if (dark) SystemFacts.rgb(0x2C, 0x2C, 0x2C) else SystemFacts.rgb(0xF9, 0xF9, 0xF9)
 	focus_outer = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xFF) else SystemFacts.rgba(0x00, 0x00, 0x00, 0xE4)
 	focus_inner = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0xB3) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3)
@@ -1314,6 +1748,192 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		progress,
 		badge,
 		typography,
+		control_alt_secondary,
+		control_alt_tertiary,
+		control_strong_default,
+		control_strong_disabled,
+		layer_default,
+		layer_alt,
+		surface_stroke_default: stroke_surface_default,
+		surface_stroke_flyout: stroke_surface_flyout,
+		smoke_default,
+		solid_base,
+		solid_tertiary,
+		# ListView tokens (`list-view.md` §2, `data-grid.md` §2 headers).
+		list_view: {
+			bg: card_default,
+			border: stroke_divider_default,
+			header_bg: transparent_white,
+			header_text: text_secondary,
+			header_sortable_bg: transparent_white,
+			header_sortable_text: text_secondary,
+			header_hover: subtle_secondary,
+			header_pressed: subtle_tertiary,
+			header_hover_text: text_secondary,
+			header_border: stroke_divider_default,
+			row_bg: transparent_white,
+			row_hover: subtle_secondary,
+			row_pressed: subtle_tertiary,
+			row_selected: subtle_secondary,
+			row_selected_hover: subtle_tertiary,
+			row_selected_pressed: subtle_secondary,
+			pill: accent_default,
+			pill_disabled: accent_disabled,
+			text: text_primary,
+			hover_text: text_primary,
+			selected_text: text_primary,
+			secondary_text: text_secondary,
+			disabled_text: text_disabled,
+			group_header_bg: transparent_white,
+			group_header_text: text_primary,
+			divider: stroke_divider_default,
+			sort_glyph: text_primary,
+		},
+		# TreeView tokens (`tree-view.md` §2).
+		tree_view: {
+			bg: transparent_white,
+			border: transparent_white,
+			hover_border: transparent_white,
+			pressed_border: transparent_white,
+			selected_border: transparent_white,
+			selected_hover_border: transparent_white,
+			selected_pressed_border: transparent_white,
+			disabled_border: transparent_white,
+			selected_disabled_border: transparent_white,
+			item_hover: subtle_secondary,
+			item_pressed: subtle_tertiary,
+			item_selected: subtle_secondary,
+			item_selected_hover: subtle_tertiary,
+			item_selected_pressed: subtle_secondary,
+			item_disabled: transparent_white,
+			pill: accent_default,
+			pill_disabled: text_disabled,
+			text: text_primary,
+			hover_text: text_primary,
+			pressed_text: text_secondary,
+			selected_text: text_primary,
+			selected_hover_text: text_primary,
+			selected_pressed_text: text_secondary,
+			chevron: text_primary,
+			disabled_text: text_disabled,
+		},
+		# DataGrid tokens (`data-grid.md` §2).
+		data_grid: {
+			bg: transparent_white,
+			border: stroke_divider_default,
+			header_bg: transparent_white,
+			header_text: text_secondary,
+			header_hover: subtle_secondary,
+			header_hover_text: text_secondary,
+			header_pressed: subtle_tertiary,
+			gridline: stroke_divider_default,
+			row_bg: transparent_white,
+			row_alt_bg: subtle_tertiary,
+			row_hover: subtle_secondary,
+			cell_selected_bg: subtle_secondary,
+			cell_selected_text: text_primary,
+			cell_focus_border: accent_default,
+			editor_bg: control_input_active,
+			editor_border: stroke_control_default,
+			editor_accent: accent_default,
+			invalid_border: system_critical,
+			invalid_bg: system_critical_bg,
+			invalid_text: system_critical,
+			text: text_primary,
+			disabled_text: text_disabled,
+		},
+		# Overlay tokens (`menu.md` §2, `flyout.md` §2, `tooltip.md` §2, `dialog.md` §2).
+		overlay: {
+			menu: {
+				fill: acrylic_default_fallback,
+				border: stroke_surface_flyout,
+				border_width: 1.0,
+				separator: stroke_divider_default,
+				rest: { fill: transparent_white, label: text_primary, accelerator: text_secondary, glyph: text_secondary, chevron: text_secondary },
+				hover: { fill: subtle_secondary, label: text_primary, accelerator: text_secondary, glyph: text_primary, chevron: text_secondary },
+				pressed: { fill: subtle_tertiary, label: text_primary, accelerator: text_secondary, glyph: text_primary, chevron: text_tertiary },
+				submenu_open: { fill: subtle_secondary, label: text_primary, accelerator: text_secondary, glyph: text_secondary, chevron: text_secondary },
+				disabled: { fill: transparent_white, label: text_disabled, accelerator: text_disabled, glyph: text_disabled, chevron: text_disabled },
+				button_chevron: { rest: text_secondary, hover: text_tertiary, pressed: text_tertiary, disabled: text_disabled },
+			},
+			flyout: { fill: acrylic_default_fallback, border: stroke_surface_flyout, border_width: 1.0 },
+			tooltip: { fill: acrylic_default_fallback, border: stroke_surface_flyout, border_width: 1.0, text: text_primary },
+			dialog: {
+				smoke: smoke_default,
+				fill: solid_base,
+				border: stroke_surface_default,
+				border_width: 1.0,
+				content_fill: layer_alt,
+				separator: stroke_card_default,
+				title: text_primary,
+				subtitle: text_secondary,
+			},
+		},
+		# ScrollBar tokens (`scroll-view.md` §2).
+		scroll_view: {
+			thumb: control_strong_default,
+			thumb_hover: control_strong_default,
+			thumb_pressed: control_strong_default,
+			thumb_disabled: control_strong_disabled,
+			track: acrylic_default_fallback,
+			arrow: control_strong_default,
+			arrow_hover: text_secondary,
+			arrow_pressed: text_secondary,
+			arrow_disabled: control_strong_disabled,
+		},
+		# SplitPane tokens (`split-pane.md` §2).
+		split_pane: {
+			rest: transparent_white,
+			hover: control_alt_tertiary,
+			pressed: control_alt_tertiary,
+			dragging: control_alt_quaternary,
+			disabled: transparent_white,
+			grip: control_strong_default,
+		},
+		# DatePicker & TimePicker tokens (`date-picker.md` §2, `time-picker.md` §2).
+		picker: {
+			calendar: { fill: control_input_active, border: stroke_control_default, text: text_primary, divider: stroke_control_default },
+			nav: {
+				rest: { ..subtle_btn.rest, text: control_strong_default },
+				hover: { ..subtle_btn.hover, text: control_strong_default },
+				pressed: { ..subtle_btn.pressed, text: control_strong_default },
+				disabled: { ..subtle_btn.disabled, text: control_strong_disabled },
+			},
+			weekday_text: text_primary,
+			day: {
+				text: text_primary,
+				pressed_text: text_secondary,
+				hover_fill: subtle_secondary,
+				pressed_fill: subtle_tertiary,
+				hover_ring: subtle_secondary,
+				selected_ring: accent_default,
+				selected_hover_ring: accent_secondary,
+				selected_text: accent_text_primary,
+				today_fill: accent_default,
+				today_hover_fill: accent_secondary,
+				today_pressed_fill: accent_tertiary,
+				today_text: text_on_accent_primary,
+				out_of_scope_text: text_secondary,
+				out_of_scope_pressed_text: text_tertiary,
+				disabled_text: text_disabled,
+			},
+			flyout: { fill: acrylic_default_fallback, border: stroke_surface_flyout, text: text_primary, divider: stroke_divider_default },
+			item: {
+				text: text_primary,
+				pressed_text: text_secondary,
+				hover_fill: subtle_secondary,
+				pressed_fill: subtle_tertiary,
+				highlight_fill: accent_default,
+				highlight_text: text_on_accent_primary,
+			},
+			spinner_arrow: {
+				rest: { fill: transparent_white, border: transparent_white, bottom_border: transparent_white, text: text_secondary },
+				hover: { fill: transparent_white, border: transparent_white, bottom_border: transparent_white, text: text_primary },
+				pressed: { fill: transparent_white, border: transparent_white, bottom_border: transparent_white, text: text_primary },
+				disabled: { fill: transparent_white, border: transparent_white, bottom_border: transparent_white, text: text_disabled },
+			},
+			command: subtle_btn,
+		},
 	}
 }
 
@@ -1711,4 +2331,202 @@ expect {
 		and custom.caption.font_family == "Inter"
 		and custom.body.font_family == "Inter"
 		and custom.title.font_family == "Inter"
+}
+
+## Consolidated shared tokens and control groups match docs/design/fluent/tokens.json color.light 1:1.
+expect {
+	l = FluentTokens.default_light
+	fmt = FluentTokens.format_rgba
+	fmt(l.control_alt_secondary) == "#00000006"
+		and fmt(l.control_alt_tertiary) == "#0000000F"
+		and fmt(l.control_strong_default) == "#00000072"
+		and fmt(l.control_strong_disabled) == "#00000051"
+		and fmt(l.layer_default) == "#FFFFFF80"
+		and fmt(l.layer_alt) == "#FFFFFFFF"
+		and fmt(l.surface_stroke_default) == "#75757566"
+		and fmt(l.surface_stroke_flyout) == "#0000000F"
+		and fmt(l.smoke_default) == "#0000004D"
+		and fmt(l.solid_base) == "#F3F3F3FF"
+		and fmt(l.solid_tertiary) == "#F9F9F9FF"
+		and fmt(l.list_view.bg) == "#FFFFFFB3"
+		and fmt(l.list_view.border) == "#0000000F"
+		and fmt(l.list_view.row_hover) == "#00000009"
+		and fmt(l.list_view.row_pressed) == "#00000006"
+		and fmt(l.list_view.pill) == "#005FB8FF"
+		and fmt(l.list_view.pill_disabled) == "#00000037"
+		and fmt(l.tree_view.bg) == "#FFFFFF00"
+		and fmt(l.tree_view.item_hover) == "#00000009"
+		and fmt(l.tree_view.item_pressed) == "#00000006"
+		and fmt(l.tree_view.pill) == "#005FB8FF"
+		and fmt(l.tree_view.pill_disabled) == "#0000005C"
+		and fmt(l.data_grid.border) == "#0000000F"
+		and fmt(l.data_grid.row_alt_bg) == "#00000006"
+		and fmt(l.data_grid.cell_focus_border) == "#005FB8FF"
+		and fmt(l.data_grid.editor_bg) == "#FFFFFFFF"
+		and fmt(l.data_grid.invalid_border) == "#C42B1CFF"
+		and fmt(l.data_grid.invalid_bg) == "#FDE7E9FF"
+		and fmt(l.overlay.menu.fill) == "#F9F9F9FF"
+		and fmt(l.overlay.menu.border) == "#0000000F"
+		and l.overlay.menu.border_width == 1.0
+		and fmt(l.overlay.menu.hover.fill) == "#00000009"
+		and fmt(l.overlay.menu.pressed.chevron) == "#00000072"
+		and fmt(l.overlay.flyout.fill) == "#F9F9F9FF"
+		and fmt(l.overlay.tooltip.text) == "#000000E4"
+		and fmt(l.overlay.dialog.smoke) == "#0000004D"
+		and fmt(l.overlay.dialog.fill) == "#F3F3F3FF"
+		and fmt(l.overlay.dialog.border) == "#75757566"
+		and fmt(l.overlay.dialog.content_fill) == "#FFFFFFFF"
+		and fmt(l.scroll_view.thumb) == "#00000072"
+		and fmt(l.scroll_view.thumb_disabled) == "#00000051"
+		and fmt(l.scroll_view.track) == "#F9F9F9FF"
+		and fmt(l.scroll_view.arrow_hover) == "#0000009E"
+		and fmt(l.split_pane.rest) == "#FFFFFF00"
+		and fmt(l.split_pane.hover) == "#0000000F"
+		and fmt(l.split_pane.dragging) == "#00000018"
+		and fmt(l.split_pane.grip) == "#00000072"
+		and fmt(l.picker.calendar.fill) == "#FFFFFFFF"
+		and fmt(l.picker.calendar.border) == "#0000000F"
+		and fmt(l.picker.nav.rest.text) == "#00000072"
+		and fmt(l.picker.nav.disabled.text) == "#00000051"
+		and fmt(l.picker.day.selected_ring) == "#005FB8FF"
+		and fmt(l.picker.day.selected_text) == "#003E92FF"
+		and fmt(l.picker.day.today_fill) == "#005FB8FF"
+		and fmt(l.picker.day.today_text) == "#FFFFFFFF"
+		and fmt(l.picker.flyout.fill) == "#F9F9F9FF"
+		and fmt(l.picker.flyout.border) == "#0000000F"
+		and fmt(l.picker.item.highlight_fill) == "#005FB8FF"
+}
+
+## Consolidated shared tokens and control groups match docs/design/fluent/tokens.json color.dark 1:1.
+expect {
+	d = FluentTokens.default_dark
+	fmt = FluentTokens.format_rgba
+	fmt(d.control_alt_secondary) == "#00000019"
+		and fmt(d.control_alt_tertiary) == "#FFFFFF0B"
+		and fmt(d.control_strong_default) == "#FFFFFF8B"
+		and fmt(d.control_strong_disabled) == "#FFFFFF3F"
+		and fmt(d.layer_default) == "#3A3A3A4C"
+		and fmt(d.layer_alt) == "#FFFFFF0D"
+		and fmt(d.surface_stroke_default) == "#75757566"
+		and fmt(d.surface_stroke_flyout) == "#00000033"
+		and fmt(d.smoke_default) == "#0000004D"
+		and fmt(d.solid_base) == "#202020FF"
+		and fmt(d.solid_tertiary) == "#282828FF"
+		and fmt(d.list_view.bg) == "#FFFFFF0D"
+		and fmt(d.list_view.border) == "#FFFFFF15"
+		and fmt(d.list_view.row_hover) == "#FFFFFF0F"
+		and fmt(d.list_view.row_pressed) == "#FFFFFF0A"
+		and fmt(d.list_view.pill) == "#60CDFFFF"
+		and fmt(d.list_view.pill_disabled) == "#FFFFFF28"
+		and fmt(d.tree_view.item_hover) == "#FFFFFF0F"
+		and fmt(d.tree_view.item_pressed) == "#FFFFFF0A"
+		and fmt(d.tree_view.pill) == "#60CDFFFF"
+		and fmt(d.tree_view.disabled_text) == "#FFFFFF5D"
+		and fmt(d.data_grid.border) == "#FFFFFF15"
+		and fmt(d.data_grid.row_alt_bg) == "#FFFFFF0A"
+		and fmt(d.data_grid.cell_focus_border) == "#60CDFFFF"
+		and fmt(d.data_grid.editor_bg) == "#1E1E1EB3"
+		and fmt(d.data_grid.editor_border) == "#FFFFFF12"
+		and fmt(d.data_grid.invalid_border) == "#FF99A4FF"
+		and fmt(d.data_grid.invalid_bg) == "#442726FF"
+		and fmt(d.overlay.menu.fill) == "#2C2C2CFF"
+		and fmt(d.overlay.menu.border) == "#00000033"
+		and fmt(d.overlay.menu.separator) == "#FFFFFF15"
+		and fmt(d.overlay.menu.button_chevron.hover) == "#FFFFFF87"
+		and fmt(d.overlay.flyout.fill) == "#2C2C2CFF"
+		and fmt(d.overlay.dialog.smoke) == "#0000004D"
+		and fmt(d.overlay.dialog.fill) == "#202020FF"
+		and fmt(d.overlay.dialog.content_fill) == "#FFFFFF0D"
+		and fmt(d.overlay.dialog.separator) == "#00000019"
+		and fmt(d.scroll_view.thumb) == "#FFFFFF8B"
+		and fmt(d.scroll_view.thumb_disabled) == "#FFFFFF3F"
+		and fmt(d.scroll_view.track) == "#2C2C2CFF"
+		and fmt(d.scroll_view.arrow_hover) == "#FFFFFFC5"
+		and fmt(d.split_pane.hover) == "#FFFFFF0B"
+		and fmt(d.split_pane.dragging) == "#FFFFFF12"
+		and fmt(d.split_pane.grip) == "#FFFFFF8B"
+		and fmt(d.picker.calendar.fill) == "#1E1E1EB3"
+		and fmt(d.picker.nav.rest.text) == "#FFFFFF8B"
+		and fmt(d.picker.nav.disabled.text) == "#FFFFFF3F"
+		and fmt(d.picker.day.selected_ring) == "#60CDFFFF"
+		and fmt(d.picker.day.today_text) == "#000000FF"
+		and fmt(d.picker.flyout.fill) == "#2C2C2CFF"
+		and fmt(d.picker.flyout.border) == "#00000033"
+}
+
+## Consolidated shared tokens and control groups map every one of the 8 distinct GetSysColor HC slots cleanly.
+expect {
+	distinct = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x10, 0x11, 0x12),
+		window_text: SystemFacts.rgb(0xF1, 0xF2, 0xF3),
+		highlight: SystemFacts.rgb(0x21, 0x82, 0xC3),
+		highlight_text: SystemFacts.rgb(0x14, 0x25, 0x36),
+		button: SystemFacts.rgb(0x20, 0x21, 0x22),
+		button_text: SystemFacts.rgb(0xFF, 0xEE, 0x32),
+		hotlight: SystemFacts.rgb(0x70, 0xEB, 0xDE),
+		gray_text: SystemFacts.rgb(0xA6, 0xA7, 0xA8),
+	}
+	t = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(distinct) })
+	t.high_contrast
+		and t.control_alt_secondary == distinct.button
+		and t.control_alt_tertiary == distinct.button
+		and t.control_strong_default == distinct.button
+		and t.control_strong_disabled == distinct.button
+		and t.layer_default == distinct.window
+		and t.layer_alt == distinct.window
+		and t.surface_stroke_default == distinct.window_text
+		and t.surface_stroke_flyout == distinct.window_text
+		and t.smoke_default == distinct.window
+		and t.solid_base == distinct.window
+		and t.solid_tertiary == distinct.window
+		and t.list_view.bg == distinct.window
+		and t.list_view.border == distinct.gray_text
+		and t.list_view.header_sortable_bg == distinct.button
+		and t.list_view.header_sortable_text == distinct.button_text
+		and t.list_view.row_selected == distinct.highlight
+		and t.list_view.selected_text == distinct.highlight_text
+		and t.list_view.pill == distinct.highlight_text
+		and t.tree_view.bg == distinct.window
+		and t.tree_view.text == distinct.button_text
+		and t.tree_view.selected_border == distinct.highlight
+		and t.tree_view.selected_hover_border == distinct.button_text
+		and t.tree_view.selected_pressed_border == distinct.button
+		and t.tree_view.disabled_text == distinct.gray_text
+		and t.data_grid.bg == distinct.window
+		and t.data_grid.gridline == distinct.gray_text
+		and t.data_grid.cell_selected_bg == distinct.highlight
+		and t.data_grid.cell_selected_text == distinct.highlight_text
+		and t.data_grid.editor_bg == distinct.button
+		and t.data_grid.editor_border == distinct.highlight
+		and t.data_grid.invalid_border == distinct.window_text
+		and t.overlay.menu.fill == distinct.window
+		and t.overlay.menu.border == distinct.window_text
+		and t.overlay.menu.border_width == 2.0
+		and t.overlay.menu.rest.label == distinct.button_text
+		and t.overlay.menu.rest.accelerator == distinct.window_text
+		and t.overlay.menu.hover.fill == distinct.highlight
+		and t.overlay.menu.hover.label == distinct.highlight_text
+		and t.overlay.menu.disabled.label == distinct.gray_text
+		and t.overlay.flyout.border_width == 2.0
+		and t.overlay.tooltip.border_width == 1.0
+		and t.overlay.dialog.smoke == FluentTokens.with_alpha(distinct.window, 0xCC)
+		and t.overlay.dialog.border_width == 2.0
+		and t.scroll_view.thumb == distinct.button_text
+		and t.scroll_view.thumb_hover == distinct.highlight
+		and t.scroll_view.thumb_disabled == distinct.gray_text
+		and t.scroll_view.track == distinct.window
+		and t.split_pane.hover == distinct.highlight_text
+		and t.split_pane.pressed == distinct.highlight
+		and t.split_pane.disabled == distinct.window
+		and t.split_pane.grip == distinct.button_text
+		and t.picker.calendar.fill == distinct.button
+		and t.picker.calendar.border == distinct.button_text
+		and t.picker.calendar.text == distinct.hotlight
+		and t.picker.day.today_fill == distinct.highlight
+		and t.picker.day.today_text == distinct.highlight_text
+		and t.picker.day.out_of_scope_text == distinct.hotlight
+		and t.picker.day.disabled_text == distinct.gray_text
+		and t.picker.flyout.fill == distinct.window
+		and t.picker.flyout.border == distinct.window_text
+		and t.picker.command.hover.fill == distinct.highlight_text
 }

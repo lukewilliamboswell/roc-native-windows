@@ -501,28 +501,23 @@ FluentLayout := [].{
 		}
 	}
 
-	## Resolve a panel's fill, border and radius. Light/Dark use `background.layer.default`
-	## (Inset), `background.card.default` (Elevated), 13 % `accent.default` over the window
-	## (AccentTint), `stroke.card.default` (Subtle) and `stroke.surface.default` (Outline).
+	## Resolve a panel's fill, border and radius from [FluentTokens.Tokens].
+	## Light/Dark use `layer_default` (Inset), `card` (Elevated), 13 % `accent_fill`
+	## over `window` (AccentTint), `stroke` (Subtle) and `surface_stroke_default` (Outline).
 	## Contrast themes fill with `window` and draw `windowText` borders: 1 DIP Subtle, 2 DIP Outline.
 	panel_paint : PanelSurface, PanelBorder, U32, FluentTokens.Tokens -> Primitive.Paint
 	panel_paint = |surface, border, radius, tokens| {
 		fill = match surface {
 			Transparent => NoFill
 			_ if tokens.high_contrast => Color(tokens.window)
-			Inset => Color(standard_palette(tokens.dark).layer_default)
+			Inset => Color(tokens.layer_default)
 			Elevated => Color(tokens.card)
 			AccentTint => Color(FluentTokens.mix(tokens.window, tokens.accent_fill, 13))
 		}
 		(border_color, border_width) = match border {
 			NoBorder => (NoBorder, 0.0)
-			Subtle => (Color(if (tokens.high_contrast) tokens.text_primary else tokens.stroke), 1.0)
-			Outline =>
-				if tokens.high_contrast {
-					(Color(tokens.text_primary), 2.0)
-				} else {
-					(Color(standard_palette(tokens.dark).stroke_surface), 1.0)
-				}
+			Subtle => (Color(tokens.stroke), 1.0)
+			Outline => (Color(tokens.surface_stroke_default), if (tokens.high_contrast) 2.0 else 1.0)
 		}
 		Primitive.Paint.{
 			fill,
@@ -563,79 +558,41 @@ FluentLayout := [].{
 		Both => Both
 	}
 
-	## Resolve overlay scroll bar colors. Light/Dark: `controlStrong.default` thumb and
-	## arrows (`controlStrong.disabled` when disabled), `text.secondary` hovered/pressed
-	## arrows, `material.acrylic.default` fallback track. Contrast themes: `buttonText`
-	## thumb and arrows, `highlight` hovered/pressed (our rule for the thumb), `grayText`
-	## disabled and a `window` track.
+	## Resolve overlay scroll bar colors from [FluentTokens.Tokens] (`tokens.scroll_view`).
 	scroll_bar_tokens : FluentTokens.Tokens -> ScrollBarTokens
-	scroll_bar_tokens = |tokens|
-		if tokens.high_contrast {
-			hc = contrast_slots(tokens)
-			{
-				thumb: hc.button_text,
-				thumb_hover: hc.highlight,
-				thumb_pressed: hc.highlight,
-				thumb_disabled: hc.gray_text,
-				track: hc.window,
-				arrow: hc.button_text,
-				arrow_hover: hc.highlight,
-				arrow_pressed: hc.highlight,
-				arrow_disabled: hc.gray_text,
-				high_contrast: Bool.True,
-				reduced_motion: tokens.reduced_motion,
-			}
-		} else {
-			pal = standard_palette(tokens.dark)
-			{
-				thumb: pal.control_strong,
-				thumb_hover: pal.control_strong,
-				thumb_pressed: pal.control_strong,
-				thumb_disabled: pal.control_strong_disabled,
-				track: pal.acrylic_fallback,
-				arrow: pal.control_strong,
-				arrow_hover: tokens.text_secondary,
-				arrow_pressed: tokens.text_secondary,
-				arrow_disabled: pal.control_strong_disabled,
-				high_contrast: Bool.False,
-				reduced_motion: tokens.reduced_motion,
-			}
+	scroll_bar_tokens = |tokens| {
+		sv = tokens.scroll_view
+		{
+			thumb: sv.thumb,
+			thumb_hover: sv.thumb_hover,
+			thumb_pressed: sv.thumb_pressed,
+			thumb_disabled: sv.thumb_disabled,
+			track: sv.track,
+			arrow: sv.arrow,
+			arrow_hover: sv.arrow_hover,
+			arrow_pressed: sv.arrow_pressed,
+			arrow_disabled: sv.arrow_disabled,
+			high_contrast: tokens.high_contrast,
+			reduced_motion: tokens.reduced_motion,
 		}
+	}
 
-	## Resolve splitter colors. Light/Dark: `controlAlt.transparent` rest,
-	## `controlAlt.tertiary` hover and press, `controlAlt.quaternary` drag,
-	## `controlAlt.disabled` disabled and a `controlStrong.default` grip.
-	## Contrast themes: transparent rest, `highlightText` hover, `highlight`
-	## press and drag, `window` disabled and a `buttonText` grip.
+	## Resolve splitter colors from [FluentTokens.Tokens] (`tokens.split_pane`).
 	splitter_tokens : FluentTokens.Tokens -> SplitterTokens
-	splitter_tokens = |tokens|
-		if tokens.high_contrast {
-			hc = contrast_slots(tokens)
-			{
-				rest: transparent_white,
-				hover: hc.highlight_text,
-				pressed: hc.highlight,
-				dragging: hc.highlight,
-				disabled: hc.window,
-				grip: hc.button_text,
-				focus_outer: tokens.focus_outer,
-				focus_inner: tokens.focus_inner,
-				reduced_motion: tokens.reduced_motion,
-			}
-		} else {
-			pal = standard_palette(tokens.dark)
-			{
-				rest: transparent_white,
-				hover: pal.control_alt_tertiary,
-				pressed: pal.control_alt_tertiary,
-				dragging: pal.control_alt_quaternary,
-				disabled: transparent_white,
-				grip: pal.control_strong,
-				focus_outer: tokens.focus_outer,
-				focus_inner: tokens.focus_inner,
-				reduced_motion: tokens.reduced_motion,
-			}
+	splitter_tokens = |tokens| {
+		sp = tokens.split_pane
+		{
+			rest: sp.rest,
+			hover: sp.hover,
+			pressed: sp.pressed,
+			dragging: sp.dragging,
+			disabled: sp.disabled,
+			grip: sp.grip,
+			focus_outer: tokens.focus_outer,
+			focus_inner: tokens.focus_inner,
+			reduced_motion: tokens.reduced_motion,
 		}
+	}
 
 	## Resolve the splitter state with precedence Disabled > Dragging > Pressed > Hover > Rest.
 	splitter_visual_state : Bool, Bool, SplitterPhase -> SplitterState
@@ -901,56 +858,6 @@ FluentLayout := [].{
 		inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
 	}
 }
-
-## Light/Dark colors from `tokens.json` that [FluentTokens.Tokens] does not expose.
-StandardPalette : {
-	control_strong : SystemFacts.Rgba,
-	control_strong_disabled : SystemFacts.Rgba,
-	control_alt_tertiary : SystemFacts.Rgba,
-	control_alt_quaternary : SystemFacts.Rgba,
-	layer_default : SystemFacts.Rgba,
-	stroke_surface : SystemFacts.Rgba,
-	acrylic_fallback : SystemFacts.Rgba,
-}
-
-standard_palette : Bool -> StandardPalette
-standard_palette = |dark|
-	if dark {
-		{
-			control_strong: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x8B),
-			control_strong_disabled: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x3F),
-			control_alt_tertiary: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0B),
-			control_alt_quaternary: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x12),
-			layer_default: SystemFacts.rgba(0x3A, 0x3A, 0x3A, 0x4C),
-			stroke_surface: SystemFacts.rgba(0x75, 0x75, 0x75, 0x66),
-			acrylic_fallback: SystemFacts.rgb(0x2C, 0x2C, 0x2C),
-		}
-	} else {
-		{
-			control_strong: SystemFacts.rgba(0x00, 0x00, 0x00, 0x72),
-			control_strong_disabled: SystemFacts.rgba(0x00, 0x00, 0x00, 0x51),
-			control_alt_tertiary: SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F),
-			control_alt_quaternary: SystemFacts.rgba(0x00, 0x00, 0x00, 0x18),
-			layer_default: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x80),
-			stroke_surface: SystemFacts.rgba(0x75, 0x75, 0x75, 0x66),
-			acrylic_fallback: SystemFacts.rgb(0xF9, 0xF9, 0xF9),
-		}
-	}
-
-## Contrast-theme slots recovered from [FluentTokens.Tokens], following the
-## slot assignments of `FluentTokens.derive` for contrast themes.
-contrast_slots : FluentTokens.Tokens -> { window : SystemFacts.Rgba, window_text : SystemFacts.Rgba, highlight : SystemFacts.Rgba, highlight_text : SystemFacts.Rgba, button_text : SystemFacts.Rgba, gray_text : SystemFacts.Rgba }
-contrast_slots = |tokens| {
-	window: tokens.window,
-	window_text: tokens.text_primary,
-	highlight: tokens.accent_fill,
-	highlight_text: tokens.choice_list.selected_text,
-	button_text: tokens.stroke_strong,
-	gray_text: tokens.text_disabled,
-}
-
-transparent_white : SystemFacts.Rgba
-transparent_white = SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0)
 
 unit_clamp : F64 -> F64
 unit_clamp = |value| if (value >= 0.0) value.min(1.0) else 0.0

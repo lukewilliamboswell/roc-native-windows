@@ -186,156 +186,81 @@ FluentCollections := [].{
 
 	# --- Pure token resolution & serialization ---
 
-	## Resolve ListView colours from Fluent tokens: Light/Dark use the
-	## `list-view.md` state matrix with `data-grid.md` headers and gridlines;
-	## high contrast maps every part onto the 8 contrast-theme slots.
+	## Resolve ListView colours from [FluentTokens.Tokens] (`t.list_view`).
 	list_view_theme : FluentTokens.Tokens -> ListViewTheme
-	list_view_theme = |t|
-		if t.high_contrast {
-			hc = contrast_slots(t)
-			{
-				bg: hc.window,
-				border: hc.gray_text,
-				header_bg: hc.window,
-				header_text: hc.window_text,
-				header_sortable_bg: hc.button,
-				header_sortable_text: hc.button_text,
-				header_hover: hc.highlight,
-				header_pressed: hc.highlight,
-				header_hover_text: hc.highlight_text,
-				header_border: hc.gray_text,
-				row_bg: hc.window,
-				row_hover: hc.highlight,
-				row_pressed: hc.highlight,
-				row_selected: hc.highlight,
-				row_selected_hover: hc.highlight,
-				row_selected_pressed: hc.highlight,
-				pill: hc.highlight_text,
-				pill_disabled: hc.gray_text,
-				text: hc.window_text,
-				hover_text: hc.highlight_text,
-				selected_text: hc.highlight_text,
-				secondary_text: hc.window_text,
-				disabled_text: hc.gray_text,
-				group_header_bg: hc.button,
-				group_header_text: hc.button_text,
-				divider: hc.gray_text,
-				sort_glyph: hc.window_text,
-				focus_outer: t.focus_outer,
-				focus_inner: t.focus_inner,
-				high_contrast: Bool.True,
-				font_family: t.typography.body.font_family,
-			}
-		} else {
-			subtle_secondary = t.choice_list.hover_fill
-			subtle_tertiary = t.choice_list.pressed_fill
-			{
-				bg: t.card,
-				border: t.divider,
-				header_bg: subtle_transparent,
-				header_text: t.text_secondary,
-				header_sortable_bg: subtle_transparent,
-				header_sortable_text: t.text_secondary,
-				header_hover: subtle_secondary,
-				header_pressed: subtle_tertiary,
-				header_hover_text: t.text_secondary,
-				header_border: t.divider,
-				row_bg: subtle_transparent,
-				row_hover: subtle_secondary,
-				row_pressed: subtle_tertiary,
-				row_selected: subtle_secondary,
-				row_selected_hover: subtle_tertiary,
-				row_selected_pressed: subtle_secondary,
-				pill: t.accent_fill,
-				pill_disabled: t.tab.disabled_indicator,
-				text: t.text_primary,
-				hover_text: t.text_primary,
-				selected_text: t.text_primary,
-				secondary_text: t.text_secondary,
-				disabled_text: t.text_disabled,
-				group_header_bg: subtle_transparent,
-				group_header_text: t.text_primary,
-				divider: t.divider,
-				sort_glyph: t.text_primary,
-				focus_outer: t.focus_outer,
-				focus_inner: t.focus_inner,
-				high_contrast: Bool.False,
-				font_family: t.typography.body.font_family,
-			}
+	list_view_theme = |t| {
+		lv = t.list_view
+		{
+			bg: lv.bg,
+			border: lv.border,
+			header_bg: lv.header_bg,
+			header_text: lv.header_text,
+			header_sortable_bg: lv.header_sortable_bg,
+			header_sortable_text: lv.header_sortable_text,
+			header_hover: lv.header_hover,
+			header_pressed: lv.header_pressed,
+			header_hover_text: lv.header_hover_text,
+			header_border: lv.header_border,
+			row_bg: lv.row_bg,
+			row_hover: lv.row_hover,
+			row_pressed: lv.row_pressed,
+			row_selected: lv.row_selected,
+			row_selected_hover: lv.row_selected_hover,
+			row_selected_pressed: lv.row_selected_pressed,
+			pill: lv.pill,
+			pill_disabled: lv.pill_disabled,
+			text: lv.text,
+			hover_text: lv.hover_text,
+			selected_text: lv.selected_text,
+			secondary_text: lv.secondary_text,
+			disabled_text: lv.disabled_text,
+			group_header_bg: lv.group_header_bg,
+			group_header_text: lv.group_header_text,
+			divider: lv.divider,
+			sort_glyph: lv.sort_glyph,
+			focus_outer: t.focus_outer,
+			focus_inner: t.focus_inner,
+			high_contrast: t.high_contrast,
+			font_family: t.typography.body.font_family,
 		}
+	}
 
-	## Resolve TreeView colours from Fluent tokens (`tree-view.md` §2 for
-	## Light/Dark, §4 for the 8-slot high-contrast state matrix).
+	## Resolve TreeView colours from [FluentTokens.Tokens] (`t.tree_view`).
 	tree_view_theme : FluentTokens.Tokens -> TreeViewTheme
-	tree_view_theme = |t|
-		if t.high_contrast {
-			hc = contrast_slots(t)
-			{
-				bg: hc.window,
-				border: hc.window,
-				hover_border: hc.highlight,
-				pressed_border: hc.window,
-				selected_border: hc.highlight,
-				selected_hover_border: hc.button_text,
-				selected_pressed_border: hc.button,
-				disabled_border: hc.window,
-				selected_disabled_border: hc.gray_text,
-				item_hover: hc.window,
-				item_pressed: hc.window,
-				item_selected: hc.window,
-				item_selected_hover: hc.button,
-				item_selected_pressed: hc.button,
-				item_disabled: hc.window,
-				pill: hc.highlight,
-				pill_disabled: hc.gray_text,
-				text: hc.button_text,
-				hover_text: hc.highlight,
-				pressed_text: hc.highlight,
-				selected_text: hc.highlight,
-				selected_hover_text: hc.button_text,
-				selected_pressed_text: hc.button_text,
-				chevron: hc.button_text,
-				disabled_text: hc.gray_text,
-				focus_outer: t.focus_outer,
-				focus_inner: t.focus_inner,
-				high_contrast: Bool.True,
-				font_family: t.typography.body.font_family,
-			}
-		} else {
-			subtle_secondary = t.choice_list.hover_fill
-			subtle_tertiary = t.choice_list.pressed_fill
-			{
-				bg: subtle_transparent,
-				border: subtle_transparent,
-				hover_border: subtle_transparent,
-				pressed_border: subtle_transparent,
-				selected_border: subtle_transparent,
-				selected_hover_border: subtle_transparent,
-				selected_pressed_border: subtle_transparent,
-				disabled_border: subtle_transparent,
-				selected_disabled_border: subtle_transparent,
-				item_hover: subtle_secondary,
-				item_pressed: subtle_tertiary,
-				item_selected: subtle_secondary,
-				item_selected_hover: subtle_tertiary,
-				item_selected_pressed: subtle_secondary,
-				item_disabled: subtle_disabled,
-				pill: t.accent_fill,
-				pill_disabled: t.text_disabled,
-				text: t.text_primary,
-				hover_text: t.text_primary,
-				pressed_text: t.text_secondary,
-				selected_text: t.text_primary,
-				selected_hover_text: t.text_primary,
-				selected_pressed_text: t.text_secondary,
-				chevron: t.text_primary,
-				disabled_text: t.text_disabled,
-				focus_outer: t.focus_outer,
-				focus_inner: t.focus_inner,
-				high_contrast: Bool.False,
-				font_family: t.typography.body.font_family,
-			}
+	tree_view_theme = |t| {
+		tv = t.tree_view
+		{
+			bg: tv.bg,
+			border: tv.border,
+			hover_border: tv.hover_border,
+			pressed_border: tv.pressed_border,
+			selected_border: tv.selected_border,
+			selected_hover_border: tv.selected_hover_border,
+			selected_pressed_border: tv.selected_pressed_border,
+			disabled_border: tv.disabled_border,
+			selected_disabled_border: tv.selected_disabled_border,
+			item_hover: tv.item_hover,
+			item_pressed: tv.item_pressed,
+			item_selected: tv.item_selected,
+			item_selected_hover: tv.item_selected_hover,
+			item_selected_pressed: tv.item_selected_pressed,
+			item_disabled: tv.item_disabled,
+			pill: tv.pill,
+			pill_disabled: tv.pill_disabled,
+			text: tv.text,
+			hover_text: tv.hover_text,
+			pressed_text: tv.pressed_text,
+			selected_text: tv.selected_text,
+			selected_hover_text: tv.selected_hover_text,
+			selected_pressed_text: tv.selected_pressed_text,
+			chevron: tv.chevron,
+			disabled_text: tv.disabled_text,
+			focus_outer: t.focus_outer,
+			focus_inner: t.focus_inner,
+			high_contrast: t.high_contrast,
+			font_family: t.typography.body.font_family,
 		}
+	}
 
 	## Static `lv-*` wire attributes for one token snapshot (the default-light
 	## fallback a hosted list view's root carries before live facts arrive).
@@ -850,12 +775,6 @@ FluentCollections := [].{
 
 # --- Private constants ---
 
-subtle_transparent : SystemFacts.Rgba
-subtle_transparent = SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x00)
-
-subtle_disabled : SystemFacts.Rgba
-subtle_disabled = SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x00)
-
 default_column_width : U64
 default_column_width = 120
 
@@ -866,21 +785,6 @@ header_height : F32
 header_height = 32.0
 
 # --- Token helpers ---
-
-## The 8 contrast-theme slots behind a high-contrast token set. FluentTokens
-## keeps no raw palette, so each slot is read from a token that
-## `derive_high_contrast` fills with exactly that slot (pinned by the tests).
-contrast_slots : FluentTokens.Tokens -> SystemFacts.ContrastPalette
-contrast_slots = |t| SystemFacts.ContrastPalette.{
-	window: t.window,
-	window_text: t.text_primary,
-	highlight: t.accent_fill,
-	highlight_text: t.choice_list.selected_text,
-	button: t.choice_list.combo_bg,
-	button_text: t.choice_list.text,
-	hotlight: t.accent_text,
-	gray_text: t.text_disabled,
-}
 
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
@@ -1407,11 +1311,24 @@ desert_palette = SystemFacts.ContrastPalette.{
 hc_tokens : SystemFacts.ContrastPalette -> FluentTokens.Tokens
 hc_tokens = |palette| FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(palette) })
 
-## The contrast-slot recovery returns every one of the 8 palette slots unchanged.
+## Desert high-contrast ListView and TreeView tokens come directly from `FluentTokens.derive`.
 expect {
-	contrast_slots(hc_tokens(aquatic_palette)) == aquatic_palette
-		and contrast_slots(hc_tokens(night_sky_palette)) == night_sky_palette
-		and contrast_slots(hc_tokens(desert_palette)) == desert_palette
+	fmt = FluentTokens.format_rgba
+	lv = FluentCollections.list_view_theme(hc_tokens(desert_palette))
+	tv = FluentCollections.tree_view_theme(hc_tokens(desert_palette))
+	lv.high_contrast
+		and fmt(lv.bg) == "#FFFAEFFF"
+		and fmt(lv.text) == "#3D3D3DFF"
+		and fmt(lv.header_sortable_text) == "#202020FF"
+		and fmt(lv.row_selected) == "#903909FF"
+		and fmt(lv.selected_text) == "#FFF5E3FF"
+		and fmt(lv.border) == "#676767FF"
+		and tv.high_contrast
+		and fmt(tv.bg) == "#FFFAEFFF"
+		and fmt(tv.text) == "#202020FF"
+		and fmt(tv.selected_border) == "#903909FF"
+		and fmt(tv.selected_text) == "#903909FF"
+		and fmt(tv.disabled_text) == "#676767FF"
 }
 
 ## Light ListView tokens serialize to the exact `tokens.json` `color.light` values.

@@ -25,62 +25,22 @@ FluentOverlays := [].{
 	Backdrop : [Acrylic, Solid, Smoke]
 
 	## Colors for one menu item interaction state (`menu.md` §2).
-	MenuItemStateTokens : {
-		fill : Rgba,
-		label : Rgba,
-		accelerator : Rgba,
-		glyph : Rgba,
-		chevron : Rgba,
-	}
+	MenuItemStateTokens : FluentTokens.MenuItemStateTokens
 
 	## Chevron colors of a menu (drop-down) button (`menu.md` §2 DropDownButton chevron).
-	MenuButtonChevronTokens : {
-		rest : Rgba,
-		hover : Rgba,
-		pressed : Rgba,
-		disabled : Rgba,
-	}
+	MenuButtonChevronTokens : FluentTokens.MenuButtonChevronTokens
 
 	## Resolved MenuFlyout presenter, item, separator and menu-button chevron tokens.
-	MenuTokens : {
-		fill : Rgba,
-		border : Rgba,
-		border_width : F32,
-		separator : Rgba,
-		rest : MenuItemStateTokens,
-		hover : MenuItemStateTokens,
-		pressed : MenuItemStateTokens,
-		submenu_open : MenuItemStateTokens,
-		disabled : MenuItemStateTokens,
-		button_chevron : MenuButtonChevronTokens,
-	}
+	MenuTokens : FluentTokens.MenuTokens
 
 	## Resolved FlyoutPresenter surface tokens (`flyout.md` §2).
-	FlyoutTokens : {
-		fill : Rgba,
-		border : Rgba,
-		border_width : F32,
-	}
+	FlyoutTokens : FluentTokens.FlyoutTokens
 
 	## Resolved ToolTip surface and text tokens (`tooltip.md` §2).
-	TooltipTokens : {
-		fill : Rgba,
-		border : Rgba,
-		border_width : F32,
-		text : Rgba,
-	}
+	TooltipTokens : FluentTokens.TooltipTokens
 
 	## Resolved ContentDialog smoke, surface, area and text tokens (`dialog.md` §2, §4).
-	DialogTokens : {
-		smoke : Rgba,
-		fill : Rgba,
-		border : Rgba,
-		border_width : F32,
-		content_fill : Rgba,
-		separator : Rgba,
-		title : Rgba,
-		subtitle : Rgba,
-	}
+	DialogTokens : FluentTokens.DialogTokens
 
 	## Complete overlay token set: the shared Fluent tokens plus every overlay surface.
 	OverlayTokens : {
@@ -217,13 +177,19 @@ FluentOverlays := [].{
 	menu_show_delay_ms : U32
 	menu_show_delay_ms = 400
 
-	## Derive every overlay token from a [SystemFacts] snapshot.
+	## Derive every overlay token from a [SystemFacts] snapshot via [FluentTokens.derive].
 	derive : SystemFacts -> OverlayTokens
 	derive = |facts| {
 		base = FluentTokens.derive(facts)
-		match facts.high_contrast {
-			HighContrast(hc) => derive_high_contrast(base, hc)
-			Off => derive_standard(base, facts.scheme == Dark)
+		{
+			base,
+			dark: base.dark,
+			high_contrast: base.high_contrast,
+			reduced_motion: base.reduced_motion,
+			menu: base.overlay.menu,
+			flyout: base.overlay.flyout,
+			tooltip: base.overlay.tooltip,
+			dialog: base.overlay.dialog,
 		}
 	}
 
@@ -708,103 +674,6 @@ MenuNav : {
 
 initial_nav : MenuNav
 initial_nav = { open: [], active: NoActive, pressed: NoPress, pending: NoPending, keyboard: Bool.False }
-
-transparent : SystemFacts.Rgba
-transparent = SystemFacts.rgba(0x00, 0x00, 0x00, 0x00)
-
-derive_standard : FluentTokens.Tokens, Bool -> FluentOverlays.OverlayTokens
-derive_standard = |base, dark| {
-	# Static WinUI 3 colors from `docs/design/fluent/tokens.json` (`color.light` / `color.dark`, `material`).
-	acrylic_fallback = if (dark) SystemFacts.rgb(0x2C, 0x2C, 0x2C) else SystemFacts.rgb(0xF9, 0xF9, 0xF9)
-	stroke_surface_flyout = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x33) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
-	stroke_surface_default = SystemFacts.rgba(0x75, 0x75, 0x75, 0x66)
-	stroke_divider_default = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x15) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
-	stroke_card_default = if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x19) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0F)
-	smoke_default = SystemFacts.rgba(0x00, 0x00, 0x00, 0x4D)
-	layer_alt = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0D) else SystemFacts.rgb(0xFF, 0xFF, 0xFF)
-	solid_base = if (dark) SystemFacts.rgb(0x20, 0x20, 0x20) else SystemFacts.rgb(0xF3, 0xF3, 0xF3)
-	subtle_transparent = SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x00)
-	subtle_secondary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0F) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x09)
-	subtle_tertiary = if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0A) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x06)
-	primary = base.text_primary
-	secondary = base.text_secondary
-	tertiary = base.text_tertiary
-	disabled = base.text_disabled
-
-	# MenuFlyoutItem states (`menu.md` §2).
-	menu : FluentOverlays.MenuTokens
-	menu = {
-		fill: acrylic_fallback,
-		border: stroke_surface_flyout,
-		border_width: 1.0,
-		separator: stroke_divider_default,
-		rest: { fill: subtle_transparent, label: primary, accelerator: secondary, glyph: secondary, chevron: secondary },
-		hover: { fill: subtle_secondary, label: primary, accelerator: secondary, glyph: primary, chevron: secondary },
-		pressed: { fill: subtle_tertiary, label: primary, accelerator: secondary, glyph: primary, chevron: tertiary },
-		submenu_open: { fill: subtle_secondary, label: primary, accelerator: secondary, glyph: secondary, chevron: secondary },
-		disabled: { fill: subtle_transparent, label: disabled, accelerator: disabled, glyph: disabled, chevron: disabled },
-		button_chevron: { rest: secondary, hover: tertiary, pressed: tertiary, disabled },
-	}
-	{
-		base,
-		dark,
-		high_contrast: Bool.False,
-		reduced_motion: base.reduced_motion,
-		menu,
-		flyout: { fill: acrylic_fallback, border: stroke_surface_flyout, border_width: 1.0 },
-		tooltip: { fill: acrylic_fallback, border: stroke_surface_flyout, border_width: 1.0, text: primary },
-		dialog: {
-			smoke: smoke_default,
-			fill: solid_base,
-			border: stroke_surface_default,
-			border_width: 1.0,
-			content_fill: layer_alt,
-			separator: stroke_card_default,
-			title: primary,
-			subtitle: secondary,
-		},
-	}
-}
-
-derive_high_contrast : FluentTokens.Tokens, SystemFacts.ContrastPalette -> FluentOverlays.OverlayTokens
-derive_high_contrast = |base, hc| {
-	# Menu HC (`menu.md` §4): window presenter, 2 DIP windowText border, highlight hover/pressed rows.
-	menu : FluentOverlays.MenuTokens
-	menu = {
-		fill: hc.window,
-		border: hc.window_text,
-		border_width: 2.0,
-		separator: hc.window_text,
-		rest: { fill: transparent, label: hc.button_text, accelerator: hc.window_text, glyph: hc.button_text, chevron: hc.button_text },
-		hover: { fill: hc.highlight, label: hc.highlight_text, accelerator: hc.highlight_text, glyph: hc.highlight_text, chevron: hc.highlight_text },
-		pressed: { fill: hc.highlight, label: hc.highlight_text, accelerator: hc.highlight_text, glyph: hc.highlight_text, chevron: hc.highlight_text },
-		submenu_open: { fill: transparent, label: hc.highlight, accelerator: hc.window_text, glyph: hc.highlight, chevron: hc.highlight },
-		disabled: { fill: transparent, label: hc.gray_text, accelerator: hc.gray_text, glyph: hc.gray_text, chevron: hc.gray_text },
-		button_chevron: { rest: hc.button_text, hover: hc.highlight, pressed: hc.highlight, disabled: hc.gray_text },
-	}
-	{
-		base,
-		dark: base.dark,
-		high_contrast: Bool.True,
-		reduced_motion: base.reduced_motion,
-		menu,
-		# Flyout HC (`flyout.md` §2): solid window fill, 2 DIP windowText border.
-		flyout: { fill: hc.window, border: hc.window_text, border_width: 2.0 },
-		# ToolTip HC (`tooltip.md` §2): solid window fill, 1 DIP windowText border and text.
-		tooltip: { fill: hc.window, border: hc.window_text, border_width: 1.0, text: hc.window_text },
-		# ContentDialog HC (`dialog.md` §4): window at 80 % smoke, window areas, 2 DIP windowText border and separator.
-		dialog: {
-			smoke: FluentTokens.with_alpha(hc.window, 0xCC),
-			fill: hc.window,
-			border: hc.window_text,
-			border_width: 2.0,
-			content_fill: hc.window,
-			separator: hc.window_text,
-			title: hc.window_text,
-			subtitle: hc.window_text,
-		},
-	}
-}
 
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
