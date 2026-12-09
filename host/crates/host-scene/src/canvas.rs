@@ -3,24 +3,32 @@
 //! A canvas maps a world rectangle into its content box through one
 //! [`CanvasTransform`], which painting, picking, event projection and damage
 //! all share, so what is drawn and what is hit can never drift apart. Each
-//! layer draws `N` marks of one kind (`shapes`, `rects` or `lines`) from
-//! columns given as constant attributes, short per-mark attribute lists, or
-//! binary buffer slots ([`crate::buffer`]). A column whose length disagrees
-//! with the layer is refused (never indexed out of bounds).
+//! layer draws `N` marks of one kind (`shapes`, `rects`, `lines`, `symbols`
+//! or `labels`) from columns given as constant attributes, short per-mark
+//! attribute lists, or binary buffer slots ([`crate::buffer`]). A column
+//! whose length disagrees with the layer is refused (never indexed out of
+//! bounds).
+//!
+//! Marks live in their layer's units (world units, or DIPs from the content
+//! box for `layer-space: screen`); [`MarkSpace`] maps them into the canvas's
+//! layout space. Some marks are sized in DIPs whatever the zoom: rounded
+//! `rects` corners, `symbols` with `layer-size-space: screen` and all
+//! `labels`, so their geometry is built in layout space.
 
 use std::sync::Arc;
 
-use kurbo::{Affine, BezPath, ParamCurveNearest, Point, Rect, Shape, Stroke};
+use kurbo::{Affine, BezPath, ParamCurveNearest, Point, Rect, Shape, Stroke, Vec2};
+use parley::{FontContext, Layout, LayoutContext};
 use peniko::{Color, Fill};
-use vello_cpu::{PaintType, RenderContext};
+use vello_cpu::{PaintType, RenderContext, Resources};
 
 use crate::attrs::{
-    GradientSpec, is_gradient_syntax, parse_color, parse_fill_rule, parse_gradient,
-    parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling,
+    DEFAULT_FONT_FAMILY, GradientSpec, TextProps, is_gradient_syntax, parse_color, parse_fill_rule,
+    parse_gradient, parse_stroke_cap, parse_stroke_dash, parse_stroke_join, parse_stroke_scaling,
 };
 use crate::buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, slot};
 use crate::geometry::PreparedGeometry;
-use crate::types::{FillRule, StrokeCap, StrokeJoin, StrokeScaling};
+use crate::types::{ColorBrush, FillRule, StrokeCap, StrokeJoin, StrokeScaling};
 use crate::viewport::{Interaction, ViewportFrame};
 
 /// Pick radius around the pointer in DIPs for a mouse.
@@ -293,6 +301,73 @@ pub enum LayerKind {
     Rects,
     /// One polyline per `runs` entry over the `x`, `y` vertices.
     Lines,
+    /// One copy of the symbol (slot 0's first feature, in symbol units
+    /// centred on `0,0`) per `x`, `y` entry, scaled by `size` and rotated by
+    /// `rotation` radians.
+    Symbols,
+    /// One text per `x`, `y` entry, laid out in DIPs and centred (by
+    /// `layer-label-anchor`) on its point; overlapping labels of lower
+    /// `layer-priority` are not drawn.
+    Labels,
+}
+
+/// Units of a symbol's `size` (`layer-size-space`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SizeSpace {
+    /// DIPs: the symbol keeps its size and shape under zoom.
+    #[default]
+    Screen,
+    /// Layer units: the symbol grows with zoom.
+    World,
+}
+
+/// Default symbol `size` in DIPs (`layer-size-space: screen`).
+pub const SYMBOL_SIZE_SCREEN_DEFAULT: f32 = 8.0;
+
+/// Default symbol `size` in layer units (`layer-size-space: world`).
+pub const SYMBOL_SIZE_WORLD_DEFAULT: f32 = 1.0;
+
+/// Default label font size in DIPs (`layer-font-size`).
+pub const LABEL_FONT_SIZE_DEFAULT: f32 = 12.0;
+
+/// Which point of a label's box sits on its anchor point
+/// (`layer-label-anchor`), as fractions of the box: `(0.5, 0.5)` centres
+/// the text on the point, `(0.0, 0.5)` starts it there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelAnchor {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl LabelAnchor {
+    /// The box's centre.
+    pub const CENTER: Self = Self { x: 0.5, y: 0.5 };
+
+    /// Parse `center` (or `middle`), `start` / `left`, `end` / `right`,
+    /// `top`, `bottom`, `top-left`, `top-right`, `bottom-left` or
+    /// `bottom-right`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let (x, y) = match value.trim() {
+            "center" | "middle" => (0.5, 0.5),
+            "start" | "left" => (0.0, 0.5),
+            "end" | "right" => (1.0, 0.5),
+            "top" => (0.5, 0.0),
+            "bottom" => (0.5, 1.0),
+            "top-left" => (0.0, 0.0),
+            "top-right" => (1.0, 0.0),
+            "bottom-left" => (0.0, 1.0),
+            "bottom-right" => (1.0, 1.0),
+            _ => return None,
+        };
+        Some(Self { x, y })
+    }
+}
+
+impl Default for LabelAnchor {
+    fn default() -> Self {
+        Self::CENTER
+    }
 }
 
 /// Coordinate space of a layer (`layer-space`).
@@ -370,10 +445,26 @@ pub struct LayerProps {
     pub ids: Option<Arc<[u32]>>,
     pub order: Option<Arc<[u32]>>,
     pub visible: Visibility,
+    /// Per-mark text: accessible labels, and what a `labels` layer draws
+    /// (`layer-a11y-labels` / `layer-text`, slot 14).
     pub labels: Option<Arc<[String]>>,
     /// Gradient laid over each mark's bounds (`layer-fill` given as
     /// `linear(...)` / `radial(...)`); `fill` is then constant.
     pub fill_gradient: Option<Arc<GradientSpec>>,
+    /// Symbol size (`layer-size`, slot 8) in `size_space` units.
+    pub size: Column<f32>,
+    /// Symbol rotation in radians (`layer-rotation`, slot 9).
+    pub rotation: Column<f32>,
+    pub size_space: SizeSpace,
+    /// Label font size in DIPs (`layer-font-size`).
+    pub font_size: Column<f32>,
+    /// Label font family (`layer-font-family`, default the UI font).
+    pub font_family: String,
+    /// Label collision priority, higher wins (`layer-priority`).
+    pub priority: Column<f32>,
+    pub label_anchor: LabelAnchor,
+    /// Label offset from its point in DIPs (`layer-label-offset`, `dx,dy`).
+    pub label_offset: Vec2,
     pub stroke_width: f64,
     pub stroke_scaling: StrokeScaling,
     pub stroke_join: StrokeJoin,
@@ -400,6 +491,7 @@ impl LayerProps {
             stroke_scaling: StrokeScaling::Screen,
             stroke_join: StrokeJoin::Miter,
             stroke_cap: StrokeCap::Butt,
+            font_family: DEFAULT_FONT_FAMILY.to_owned(),
             ..Self::default()
         }
     }
@@ -425,6 +517,8 @@ impl LayerProps {
                     "shapes" => Some(LayerKind::Shapes),
                     "rects" => Some(LayerKind::Rects),
                     "lines" => Some(LayerKind::Lines),
+                    "symbols" => Some(LayerKind::Symbols),
+                    "labels" => Some(LayerKind::Labels),
                     _ => None,
                 }
             ),
@@ -454,6 +548,31 @@ impl LayerProps {
             "layer-w" => set!(w, parse_float_column(v)),
             "layer-h" => set!(h, parse_float_column(v)),
             "layer-opacity" => set!(opacity, parse_float_column(v)),
+            "layer-size" => set!(size, parse_float_column(v)),
+            "layer-rotation" => set!(rotation, parse_float_column(v)),
+            "layer-size-space" => set!(
+                size_space,
+                if v == "world" {
+                    SizeSpace::World
+                } else {
+                    SizeSpace::Screen
+                }
+            ),
+            "layer-font-size" => set!(font_size, parse_float_column(v)),
+            "layer-font-family" => set!(
+                font_family,
+                if v.is_empty() {
+                    DEFAULT_FONT_FAMILY.to_owned()
+                } else {
+                    v.to_owned()
+                }
+            ),
+            "layer-priority" => set!(priority, parse_float_column(v)),
+            "layer-label-anchor" => set!(label_anchor, LabelAnchor::parse(v).unwrap_or_default()),
+            "layer-label-offset" => set!(
+                label_offset,
+                parse_floats::<2>(v).map_or(Vec2::ZERO, |[dx, dy]| Vec2::new(dx, dy))
+            ),
             "layer-runs" => set!(runs, parse_u32_list(v)),
             "layer-ids" => set!(ids, parse_u32_list(v)),
             "layer-order" => set!(
@@ -635,7 +754,9 @@ impl LayerProps {
         let geometry = self.geometry().cloned();
         let count = match self.kind {
             Some(LayerKind::Shapes) => geometry.as_ref().map_or(0, |g| g.feature_count()),
-            Some(LayerKind::Rects) => x.per_mark_len().unwrap_or(0),
+            Some(LayerKind::Rects | LayerKind::Symbols | LayerKind::Labels) => {
+                x.per_mark_len().unwrap_or(0)
+            }
             Some(LayerKind::Lines) => runs.as_ref().map_or(0, |r| r.len()),
             None => 0,
         };
@@ -643,7 +764,7 @@ impl LayerProps {
         // mismatched geometric column then hides the whole layer.
         let mut drawable = true;
         match self.kind {
-            Some(LayerKind::Rects) => {
+            Some(LayerKind::Rects | LayerKind::Symbols | LayerKind::Labels) => {
                 drawable &=
                     check(&mut mismatched, slot::Y, y.per_mark_len(), count) && y != Column::Unset;
             }
@@ -724,10 +845,39 @@ impl LayerProps {
             }
             _ => self.visible.clone(),
         };
-        let labels = match self.slot(slot::LABELS) {
+        let mut labels = match self.slot(slot::LABELS) {
             Some(PreparedBuffer::Strings(s)) => Some(Arc::clone(s)),
             _ => self.labels.clone(),
         };
+        match self.kind {
+            Some(LayerKind::Symbols) => {
+                drawable &= geometry.as_ref().is_some_and(|g| g.feature_count() > 0);
+            }
+            Some(LayerKind::Labels) => {
+                // The text is what a `labels` layer draws: it must fit.
+                if labels.as_ref().is_some_and(|l| l.len() != count) {
+                    mismatched.push(slot::LABELS);
+                    labels = None;
+                }
+                drawable &= labels.is_some();
+            }
+            _ => {}
+        }
+        let size = sized(
+            &mut mismatched,
+            slot::SIZE,
+            self.float_column(slot::SIZE, &self.size),
+            count,
+        );
+        let rotation = sized(
+            &mut mismatched,
+            slot::ROTATION,
+            self.float_column(slot::ROTATION, &self.rotation),
+            count,
+        );
+        // Attribute-only columns: a misfit is dropped (no slot to report).
+        let font_size = fitted(self.font_size.clone(), count);
+        let priority = fitted(self.priority.clone(), count);
         // A fill slot overrides the attribute, gradient included.
         let fill_gradient = match self.slot(slot::FILL) {
             Some(PreparedBuffer::Colors(_)) => None,
@@ -750,6 +900,14 @@ impl LayerProps {
             visible,
             labels,
             fill_gradient,
+            size,
+            rotation,
+            size_space: self.size_space,
+            font_size,
+            priority,
+            label_anchor: self.label_anchor,
+            label_offset: self.label_offset,
+            label_layouts: None,
             mismatched,
         }
     }
@@ -793,6 +951,15 @@ fn sized<T: Copy>(mismatched: &mut Vec<u16>, slot: u16, col: Column<T>, count: u
     }
 }
 
+/// `col` when it fits `count` marks, else `Unset`.
+fn fitted<T: Copy>(col: Column<T>, count: usize) -> Column<T> {
+    if col.per_mark_len().is_none_or(|l| l == count) {
+        col
+    } else {
+        Column::Unset
+    }
+}
+
 /// Columns of one layer resolved for a paint or pick pass.
 #[derive(Clone, Debug)]
 pub struct ResolvedLayer {
@@ -813,6 +980,16 @@ pub struct ResolvedLayer {
     pub visible: Visibility,
     pub labels: Option<Arc<[String]>>,
     pub fill_gradient: Option<Arc<GradientSpec>>,
+    pub size: Column<f32>,
+    pub rotation: Column<f32>,
+    pub size_space: SizeSpace,
+    pub font_size: Column<f32>,
+    pub priority: Column<f32>,
+    pub label_anchor: LabelAnchor,
+    pub label_offset: Vec2,
+    /// Laid-out label text of a `labels` layer (built by the scene, which
+    /// owns the fonts); without it label sizes are estimated.
+    pub label_layouts: Option<Arc<LabelLayouts>>,
     /// Slots refused because their length disagrees with `count`.
     pub mismatched: Vec<u16>,
 }
@@ -859,7 +1036,9 @@ impl ResolvedLayer {
             .collect()
     }
 
-    /// World-space outline of mark `i` (`None` for empty or invalid marks).
+    /// Outline of mark `i` in layer units (`None` for empty or invalid
+    /// marks, and for `symbols` and `labels`, whose geometry depends on the
+    /// canvas mapping: see [`Self::symbol_affine`] and [`Self::label_box`]).
     #[must_use]
     pub fn mark_path(&self, i: usize) -> Option<BezPath> {
         match self.kind? {
@@ -887,6 +1066,7 @@ impl ResolvedLayer {
                 }
                 (end > start).then_some(path)
             }
+            LayerKind::Symbols | LayerKind::Labels => None,
         }
     }
 
@@ -899,19 +1079,303 @@ impl ResolvedLayer {
         Some(Rect::new(x, y, x + w, y + h))
     }
 
-    /// World bounds of mark `i`, for culling and `bounds` picking.
+    /// Bounds of mark `i` in layer units, for culling and `bounds` picking.
     #[must_use]
-    pub fn mark_bounds(&self, i: usize) -> Option<Rect> {
+    pub fn mark_bounds(&self, i: usize, space: &MarkSpace) -> Option<Rect> {
         match self.kind? {
             LayerKind::Shapes => Some(self.geometry.as_ref()?.features().get(i)?.bbox),
             LayerKind::Rects => self.mark_rect(i),
             LayerKind::Lines => self.mark_path(i).map(|p| p.bounding_box()),
+            LayerKind::Symbols => {
+                let (m, in_layout) = self.symbol_affine(i, space)?;
+                let b = m.transform_rect_bbox(self.symbol()?.1);
+                Some(if in_layout {
+                    space.from_layout.transform_rect_bbox(b)
+                } else {
+                    b
+                })
+            }
+            LayerKind::Labels => Some(
+                space
+                    .from_layout
+                    .transform_rect_bbox(self.label_box(i, space)?),
+            ),
         }
+    }
+
+    /// Bounds of mark `i` in the canvas's layout space (DIPs): what
+    /// accessibility, the focus ring and keyboard events use.
+    #[must_use]
+    pub fn mark_layout_bounds(&self, i: usize, space: &MarkSpace) -> Option<Rect> {
+        match self.kind? {
+            LayerKind::Symbols => {
+                let (m, in_layout) = self.symbol_affine(i, space)?;
+                let b = m.transform_rect_bbox(self.symbol()?.1);
+                Some(if in_layout {
+                    b
+                } else {
+                    space.to_layout.transform_rect_bbox(b)
+                })
+            }
+            LayerKind::Labels => self.label_box(i, space),
+            _ => Some(
+                space
+                    .to_layout
+                    .transform_rect_bbox(self.mark_bounds(i, space)?),
+            ),
+        }
+    }
+
+    /// The symbol of a `symbols` layer: slot 0's first feature and its bounds.
+    #[must_use]
+    pub fn symbol(&self) -> Option<(&BezPath, Rect)> {
+        let f = self.geometry.as_ref()?.features().first()?;
+        Some((&f.path, f.bbox))
+    }
+
+    /// Size of symbol `i` in its size space (default 8 DIPs or 1 unit).
+    fn symbol_size(&self, i: usize) -> f64 {
+        let default = match self.size_space {
+            SizeSpace::Screen => SYMBOL_SIZE_SCREEN_DEFAULT,
+            SizeSpace::World => SYMBOL_SIZE_WORLD_DEFAULT,
+        };
+        f64::from(self.size.get(i).unwrap_or(default).max(0.0))
+    }
+
+    /// Symbol-units-to-mark mapping of symbol `i`:
+    /// `translate(x, y) * rotate(rotation) * scale(size)`, and whether it maps
+    /// into layout space (`size-space: screen`: size in DIPs and rotation on
+    /// screen) rather than layer units. `None` for a zero size.
+    #[must_use]
+    pub fn symbol_affine(&self, i: usize, space: &MarkSpace) -> Option<(Affine, bool)> {
+        let p = Point::new(f64::from(self.x.get(i)?), f64::from(self.y.get(i)?));
+        let size = self.symbol_size(i);
+        if size <= 0.0 {
+            return None;
+        }
+        let rotation = f64::from(self.rotation.get(i).unwrap_or(0.0));
+        let in_layout = self.size_space == SizeSpace::Screen;
+        let at = if in_layout { space.to_layout * p } else { p };
+        Some((
+            Affine::translate(at.to_vec2()) * Affine::rotate(rotation) * Affine::scale(size),
+            in_layout,
+        ))
+    }
+
+    /// Font size of label `i` in DIPs.
+    #[must_use]
+    pub fn label_font_size(&self, i: usize) -> f32 {
+        self.font_size
+            .get(i)
+            .filter(|s| *s > 0.0)
+            .unwrap_or(LABEL_FONT_SIZE_DEFAULT)
+    }
+
+    /// Size of label `i`'s text in DIPs: its layout, else an estimate from
+    /// the font size (`0.55 em` per character, `1.25 em` high) when no font
+    /// laid it out. `None` for a missing or empty text.
+    #[must_use]
+    pub fn label_size(&self, i: usize) -> Option<Vec2> {
+        let text = self.labels.as_ref()?.get(i)?;
+        if text.is_empty() {
+            return None;
+        }
+        if let Some(Some(l)) = self.label_layouts.as_ref().and_then(|l| l.items.get(i))
+            && l.size.x > 0.0
+        {
+            return Some(l.size);
+        }
+        let em = f64::from(self.label_font_size(i));
+        Some(Vec2::new(
+            0.55 * em * text.chars().count() as f64,
+            1.25 * em,
+        ))
+    }
+
+    /// Layout-space box of label `i`: its text placed so the anchor point
+    /// of the box sits on the mark's point plus the label offset.
+    #[must_use]
+    pub fn label_box(&self, i: usize, space: &MarkSpace) -> Option<Rect> {
+        let p = Point::new(f64::from(self.x.get(i)?), f64::from(self.y.get(i)?));
+        let size = self.label_size(i)?;
+        let at = space.to_layout * p + self.label_offset;
+        let origin = Point::new(
+            size.x.mul_add(-self.label_anchor.x, at.x),
+            size.y.mul_add(-self.label_anchor.y, at.y),
+        );
+        Some(Rect::from_origin_size(origin, size.to_size()))
+    }
+
+    /// Which labels are drawn (by mark index): shown labels in decreasing
+    /// `priority` (ties in draw order), each skipped when its box overlaps
+    /// one already placed.
+    #[must_use]
+    pub fn label_placement(&self, space: &MarkSpace) -> Vec<bool> {
+        let order = self.draw_order();
+        let boxes: Vec<Option<Rect>> = (0..self.count).map(|i| self.label_box(i, space)).collect();
+        place_labels(&boxes, &order, |i| self.priority.get(i).unwrap_or(0.0))
     }
 
     fn color(col: &Column<u32>, i: usize) -> Option<Color> {
         col.get(i).filter(|&c| c != 0).map(unpack_color)
     }
+}
+
+/// How a layer's units map into its canvas's layout space (DIPs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarkSpace {
+    /// Layer units to layout DIPs.
+    pub to_layout: Affine,
+    /// Layout DIPs to layer units.
+    pub from_layout: Affine,
+    /// Layer units spanned by one DIP.
+    pub units_per_dip: f64,
+}
+
+impl MarkSpace {
+    /// The space of a layer in `space` on a canvas with `transform` and
+    /// content box `content`.
+    #[must_use]
+    pub fn new(space: LayerSpace, transform: &CanvasTransform, content: Rect) -> Self {
+        match space {
+            LayerSpace::World => Self {
+                to_layout: transform.world_to_dip,
+                from_layout: transform.dip_to_world,
+                units_per_dip: transform.world_units_per_dip,
+            },
+            LayerSpace::Screen => {
+                let origin = content.origin().to_vec2();
+                Self {
+                    to_layout: Affine::translate(origin),
+                    from_layout: Affine::translate(-origin),
+                    units_per_dip: 1.0,
+                }
+            }
+        }
+    }
+}
+
+/// Grid cell used to find overlapping label boxes, in DIPs.
+const LABEL_CELL_DIP: f64 = 64.0;
+
+/// Greedy label collision: visit `order` (mark indices in draw order) by
+/// decreasing `priority`, ties keeping draw order, and place each label
+/// whose box (`boxes[i]`, layout DIPs) overlaps no placed box. Returns the
+/// placed flags by mark index; empty or missing boxes are never placed.
+/// Boxes that only touch do not overlap.
+#[must_use]
+pub fn place_labels(
+    boxes: &[Option<Rect>],
+    order: &[usize],
+    priority: impl Fn(usize) -> f32,
+) -> Vec<bool> {
+    let mut ranked: Vec<(usize, usize)> = order.iter().copied().enumerate().collect();
+    ranked.sort_by(|a, b| priority(b.1).total_cmp(&priority(a.1)).then(a.0.cmp(&b.0)));
+    let mut placed = vec![false; boxes.len()];
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<Rect>> =
+        std::collections::HashMap::new();
+    // Boxes spanning many cells are checked against every box instead.
+    let mut wide: Vec<Rect> = Vec::new();
+    let overlap = |a: &Rect, b: &Rect| a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+    let cells = |r: &Rect| {
+        let c = |v: f64| (v / LABEL_CELL_DIP).floor() as i64;
+        (c(r.x0), c(r.y0), c(r.x1), c(r.y1))
+    };
+    for (_, i) in ranked {
+        let Some(Some(b)) = boxes.get(i) else {
+            continue;
+        };
+        if !b.is_finite() || b.width() <= 0.0 || b.height() <= 0.0 {
+            continue;
+        }
+        let (cx0, cy0, cx1, cy1) = cells(b);
+        let many = (cx1 - cx0 + 1).saturating_mul(cy1 - cy0 + 1) > 64;
+        let hits_wide = wide.iter().any(|o| overlap(b, o));
+        let hits = hits_wide
+            || if many {
+                grid.values().flatten().any(|o| overlap(b, o))
+            } else {
+                (cx0..=cx1).any(|x| {
+                    (cy0..=cy1).any(|y| {
+                        grid.get(&(x, y))
+                            .is_some_and(|v| v.iter().any(|o| overlap(b, o)))
+                    })
+                })
+            };
+        if hits {
+            continue;
+        }
+        placed[i] = true;
+        if many {
+            wide.push(*b);
+        } else {
+            for x in cx0..=cx1 {
+                for y in cy0..=cy1 {
+                    grid.entry((x, y)).or_default().push(*b);
+                }
+            }
+        }
+    }
+    placed
+}
+
+/// One label's laid-out text and its size in DIPs.
+pub struct LabelLayout {
+    pub layout: Layout<ColorBrush>,
+    pub size: Vec2,
+}
+
+/// Laid-out texts of a `labels` layer, by mark index (`None` for empty
+/// texts).
+#[derive(Default)]
+pub struct LabelLayouts {
+    pub items: Vec<Option<LabelLayout>>,
+}
+
+impl std::fmt::Debug for LabelLayouts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.items.iter().map(|l| l.as_ref().map(|l| l.size)))
+            .finish()
+    }
+}
+
+/// Lay out every label of `resolved` in `family` at its font size, on one
+/// line each.
+pub(crate) fn build_label_layouts(
+    font_cx: &mut FontContext,
+    layout_cx: &mut LayoutContext<ColorBrush>,
+    resolved: &ResolvedLayer,
+    family: &str,
+) -> LabelLayouts {
+    let Some(labels) = resolved.labels.as_ref() else {
+        return LabelLayouts::default();
+    };
+    let items = (0..resolved.count)
+        .map(|i| {
+            let text = labels.get(i).filter(|t| !t.is_empty())?;
+            let props = TextProps {
+                font_family: family.to_owned(),
+                font_size: resolved.label_font_size(i),
+                ..TextProps::default()
+            };
+            let layout = crate::scene::build_parley_text_layout(
+                font_cx,
+                layout_cx,
+                text,
+                &props,
+                Color::BLACK,
+                None,
+                1.0,
+            );
+            let size = Vec2::new(
+                f64::from(layout.full_width().max(layout.width())),
+                f64::from(layout.height()),
+            );
+            Some(LabelLayout { layout, size })
+        })
+        .collect();
+    LabelLayouts { items }
 }
 
 /// Pack a colour as `0xRRGGBBAA`.
@@ -985,6 +1449,72 @@ pub struct LayerPaint<'a> {
     pub hovered: Option<usize>,
 }
 
+/// Where a layer paints.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerTarget<'a> {
+    /// The canvas mapping.
+    pub transform: &'a CanvasTransform,
+    /// The canvas's content box in its layout space.
+    pub content: Rect,
+    /// The canvas's layout space (DIPs) to device pixels.
+    pub canvas_to_device: Affine,
+    /// The part of the content box this pass can touch, in layout space.
+    pub cull_dip: Rect,
+    /// DPI scale, for screen-sized strokes.
+    pub dpi: f64,
+}
+
+/// One mark's outline ready to paint: `path` mapped by `local` into layer
+/// units, or into layout DIPs when `in_layout`; `scale` is how many layer
+/// (or layout) units one path unit spans.
+struct MarkGeometry<'a> {
+    path: std::borrow::Cow<'a, BezPath>,
+    local: Affine,
+    in_layout: bool,
+    scale: f64,
+}
+
+fn mark_geometry<'a>(
+    resolved: &'a ResolvedLayer,
+    props: &LayerProps,
+    i: usize,
+    space: &MarkSpace,
+) -> Option<MarkGeometry<'a>> {
+    use std::borrow::Cow;
+    match resolved.kind? {
+        // `layer-rect-radius` is in DIPs: round the bar in the canvas's
+        // layout space (the world maps into it without rotation), so corners
+        // stay round however the world is stretched.
+        LayerKind::Rects if props.rect_radius > 0.0 => Some(MarkGeometry {
+            path: Cow::Owned(
+                space
+                    .to_layout
+                    .transform_rect_bbox(resolved.mark_rect(i)?)
+                    .to_rounded_rect(props.rect_radius)
+                    .to_path(0.1),
+            ),
+            local: Affine::IDENTITY,
+            in_layout: true,
+            scale: 1.0,
+        }),
+        LayerKind::Symbols => {
+            let (local, in_layout) = resolved.symbol_affine(i, space)?;
+            Some(MarkGeometry {
+                path: Cow::Borrowed(resolved.symbol()?.0),
+                local,
+                in_layout,
+                scale: resolved.symbol_size(i),
+            })
+        }
+        _ => Some(MarkGeometry {
+            path: Cow::Owned(resolved.mark_path(i)?),
+            local: Affine::IDENTITY,
+            in_layout: false,
+            scale: 1.0,
+        }),
+    }
+}
+
 /// Fill of mark `i` at `opacity`: the hover colour, else the layer gradient
 /// over `bounds` (in the path's units), else its colour.
 fn mark_fill(
@@ -1005,40 +1535,31 @@ fn mark_fill(
     })
 }
 
-/// Paint one layer. `canvas_to_device` maps the canvas's layout space (DIPs)
-/// to device pixels; `cull_dip` is the visible part of the content box in
-/// that space; `dpi` scales screen-sized strokes.
+/// Paint one layer.
 pub fn paint_layer(
     ctx: &mut RenderContext,
+    resources: &mut Resources,
     layer: &LayerPaint<'_>,
-    transform: &CanvasTransform,
-    content: Rect,
-    canvas_to_device: Affine,
-    cull_dip: Rect,
-    dpi: f64,
+    target: &LayerTarget<'_>,
 ) {
     let props = layer.props;
     let resolved = layer.resolved;
     if resolved.count == 0 {
         return;
     }
-    let (layer_to_canvas, cull_world) = match props.space {
-        LayerSpace::World => (
-            transform.world_to_dip,
-            transform.dip_to_world.transform_rect_bbox(cull_dip),
-        ),
-        LayerSpace::Screen => (
-            Affine::translate((content.x0, content.y0)),
-            cull_dip - content.origin().to_vec2(),
-        ),
-    };
-    let to_device = canvas_to_device * layer_to_canvas;
+    let space = MarkSpace::new(props.space, target.transform, target.content);
+    if resolved.kind == Some(LayerKind::Labels) {
+        paint_labels(ctx, resources, layer, target, &space);
+        return;
+    }
+    let to_device = target.canvas_to_device * space.to_layout;
+    let cull_layer = space.from_layout.transform_rect_bbox(target.cull_dip);
     let candidates: Vec<usize> = match (&resolved.geometry, resolved.kind) {
         (Some(g), Some(LayerKind::Shapes))
             if resolved.order.is_none() && resolved.count > LINEAR_SCAN_MARKS =>
         {
             let mut hits = Vec::new();
-            g.query(cull_world, &mut hits);
+            g.query(cull_layer, &mut hits);
             hits.into_iter()
                 .map(|i| i as usize)
                 .filter(|&i| resolved.is_visible(i))
@@ -1046,35 +1567,24 @@ pub fn paint_layer(
         }
         _ => resolved.draw_order(),
     };
+    // Strokes reach past the outline; pad generously before culling.
+    let pad = props.stroke_width * space.units_per_dip.max(1.0) + 1.0;
     for i in candidates {
-        let Some(bounds) = resolved.mark_bounds(i) else {
+        let Some(bounds) = resolved.mark_bounds(i, &space) else {
             continue;
         };
-        // Strokes reach past the outline; pad generously before culling.
-        let pad = props.stroke_width * transform.world_units_per_dip.max(1.0) + 1.0;
-        if !bounds.inflate(pad, pad).overlaps(cull_world) {
+        if !bounds.inflate(pad, pad).overlaps(cull_layer) {
             continue;
         }
-        // `layer-rect-radius` is in DIPs: round the bar in the canvas's
-        // layout space (the world maps into it without rotation), so corners
-        // stay round however the world is stretched.
-        let layout_rect = (resolved.kind == Some(LayerKind::Rects) && props.rect_radius > 0.0)
-            .then(|| resolved.mark_rect(i))
-            .flatten()
-            .map(|r| {
-                layer_to_canvas
-                    .transform_rect_bbox(r)
-                    .to_rounded_rect(props.rect_radius)
-                    .to_path(0.1)
-            });
-        let Some(path) = layout_rect.clone().or_else(|| resolved.mark_path(i)) else {
+        let Some(geom) = mark_geometry(resolved, props, i, &space) else {
             continue;
         };
-        let path_to_device = if layout_rect.is_some() {
-            canvas_to_device
+        let base = if geom.in_layout {
+            target.canvas_to_device
         } else {
             to_device
         };
+        let xf = base * geom.local;
         let opacity = resolved.opacity.get(i).map_or(1.0, |o| o.clamp(0.0, 1.0));
         if opacity <= 0.0 {
             continue;
@@ -1087,33 +1597,95 @@ pub fn paint_layer(
             .or_else(|| ResolvedLayer::color(&resolved.stroke, i))
             .map(|c| c.multiply_alpha(opacity));
         if resolved.kind != Some(LayerKind::Lines)
-            && let Some(fill) = mark_fill(layer, i, opacity, || path.bounding_box())
+            && let Some(fill) = mark_fill(layer, i, opacity, || geom.path.bounding_box())
         {
-            ctx.set_transform(path_to_device);
+            ctx.set_transform(xf);
             ctx.set_paint(fill);
             if props.fill_rule == FillRule::EvenOdd {
                 ctx.set_fill_rule(Fill::EvenOdd);
             }
-            ctx.fill_path(&path);
+            ctx.fill_path(&geom.path);
             ctx.set_fill_rule(Fill::NonZero);
         }
         if let Some(c) = stroke
             && props.stroke_width > 0.0
         {
             ctx.set_paint(c);
-            match props.stroke_scaling {
-                StrokeScaling::World if layout_rect.is_none() => {
-                    ctx.set_transform(to_device);
-                    ctx.set_stroke(props.stroke_style(props.stroke_width));
-                    ctx.stroke_path(&path);
-                }
-                StrokeScaling::World | StrokeScaling::Screen => {
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.set_stroke(props.stroke_style(props.stroke_width * dpi));
-                    ctx.stroke_path(&(path_to_device * path));
-                }
+            if props.stroke_scaling == StrokeScaling::World && !geom.in_layout {
+                // Width in layer units, through the mark's own scale.
+                ctx.set_transform(xf);
+                ctx.set_stroke(props.stroke_style(props.stroke_width / geom.scale));
+                ctx.stroke_path(&geom.path);
+            } else {
+                // Stroke the device outline so the width stays in DIPs
+                // (a world width on a DIP-sized symbol converts to DIPs).
+                let width_dip = if props.stroke_scaling == StrokeScaling::World
+                    && resolved.kind == Some(LayerKind::Symbols)
+                {
+                    props.stroke_width / space.units_per_dip
+                } else {
+                    props.stroke_width
+                };
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.set_stroke(props.stroke_style(width_dip * target.dpi));
+                ctx.stroke_path(&(xf * geom.path.into_owned()));
             }
         }
+    }
+}
+
+/// Paint the placed labels of a `labels` layer in draw order. Text colour
+/// is the fill column (black when unset, nothing for `#00000000`).
+fn paint_labels(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    layer: &LayerPaint<'_>,
+    target: &LayerTarget<'_>,
+    space: &MarkSpace,
+) {
+    let resolved = layer.resolved;
+    let Some(layouts) = resolved.label_layouts.as_ref() else {
+        return;
+    };
+    let placed = resolved.label_placement(space);
+    for i in resolved.draw_order() {
+        if !placed.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let (Some(rect), Some(Some(label))) = (resolved.label_box(i, space), layouts.items.get(i))
+        else {
+            continue;
+        };
+        if !rect.overlaps(target.cull_dip) {
+            continue;
+        }
+        let opacity = resolved.opacity.get(i).map_or(1.0, |o| o.clamp(0.0, 1.0));
+        if opacity <= 0.0 {
+            continue;
+        }
+        let paint: PaintType = if layer.hovered == Some(i)
+            && let Some(h) = layer.props.hover_fill
+        {
+            unpack_color(h).multiply_alpha(opacity).into()
+        } else {
+            match resolved.fill.get(i) {
+                Some(0) => continue,
+                None => Color::BLACK.multiply_alpha(opacity).into(),
+                Some(packed) => match resolved.fill_gradient.as_deref() {
+                    Some(g) => g
+                        .to_gradient(Rect::from_origin_size(Point::ZERO, rect.size()), opacity)
+                        .into(),
+                    None => unpack_color(packed).multiply_alpha(opacity).into(),
+                },
+            }
+        };
+        crate::render::draw_layout_with_paint(
+            ctx,
+            resources,
+            &label.layout,
+            target.canvas_to_device * Affine::translate(rect.origin().to_vec2()),
+            &paint,
+        );
     }
 }
 
@@ -1142,13 +1714,29 @@ pub fn pick_layer(
     if props.pick == LayerPick::None || resolved.count == 0 {
         return None;
     }
-    let (pt, units_per_dip) = match props.space {
-        LayerSpace::World => (
-            transform.dip_to_world * pt_dip,
-            transform.world_units_per_dip,
-        ),
-        LayerSpace::Screen => (pt_dip - content.origin().to_vec2(), 1.0),
-    };
+    let space = MarkSpace::new(props.space, transform, content);
+    let pt = space.from_layout * pt_dip;
+    match resolved.kind {
+        Some(LayerKind::Labels) => {
+            let placed = resolved.label_placement(&space);
+            let i = resolved.draw_order().into_iter().rev().find(|&i| {
+                placed.get(i).copied().unwrap_or(false)
+                    && resolved
+                        .label_box(i, &space)
+                        .is_some_and(|b| b.inflate(radius_dip, radius_dip).contains(pt_dip))
+            })?;
+            return Some(MarkHit {
+                index: i,
+                id: resolved.mark_id(i),
+                world: pt,
+            });
+        }
+        Some(LayerKind::Symbols) => {
+            return pick_symbol(props, resolved, &space, pt_dip, radius_dip);
+        }
+        _ => {}
+    }
+    let units_per_dip = space.units_per_dip;
     let radius = radius_dip * units_per_dip;
     let half_stroke = match props.stroke_scaling {
         StrokeScaling::World => props.stroke_width / 2.0,
@@ -1172,7 +1760,7 @@ pub fn pick_layer(
         _ => order.into_iter().rev().collect(),
     };
     for i in candidates {
-        let Some(bounds) = resolved.mark_bounds(i) else {
+        let Some(bounds) = resolved.mark_bounds(i, &space) else {
             continue;
         };
         let reach = radius.max(half_stroke);
@@ -1202,6 +1790,98 @@ pub fn pick_layer(
         }
     }
     None
+}
+
+/// Pick a symbol: each candidate is tested in its own symbol units (the
+/// pointer mapped back through its size and rotation) and the nearest
+/// symbol within the pick radius wins, the front-most on a tie (a symbol
+/// under the pointer is at distance 0).
+fn pick_symbol(
+    props: &LayerProps,
+    resolved: &ResolvedLayer,
+    space: &MarkSpace,
+    pt_dip: Point,
+    radius_dip: f64,
+) -> Option<MarkHit> {
+    let (symbol, sym_box) = resolved.symbol()?;
+    let pt = space.from_layout * pt_dip;
+    // Work where the symbols are placed: layout DIPs or layer units.
+    let in_layout = resolved.size_space == SizeSpace::Screen;
+    let half = props.stroke_width / 2.0;
+    let (p, radius, half_stroke) = if in_layout {
+        let half = match props.stroke_scaling {
+            StrokeScaling::Screen => half,
+            StrokeScaling::World => half / space.units_per_dip,
+        };
+        (pt_dip, radius_dip, half)
+    } else {
+        let half = match props.stroke_scaling {
+            StrokeScaling::World => half,
+            StrokeScaling::Screen => half * space.units_per_dip,
+        };
+        (pt, radius_dip * space.units_per_dip, half)
+    };
+    let painted_stroke = props.stroke_width > 0.0;
+    let mut best: Option<(f64, usize)> = None;
+    for i in resolved.draw_order().into_iter().rev() {
+        let Some((m, _)) = resolved.symbol_affine(i, space) else {
+            continue;
+        };
+        let size = resolved.symbol_size(i);
+        let local = m.inverse() * p;
+        let reach = radius.max(half_stroke) / size;
+        if !sym_box.inflate(reach, reach).contains(local) {
+            continue;
+        }
+        let outline = || {
+            symbol
+                .segments()
+                .map(|seg| seg.nearest(local, 1e-6).distance_sq)
+                .fold(f64::INFINITY, f64::min)
+                .sqrt()
+        };
+        let inside = || {
+            let w = symbol.winding(local);
+            match props.fill_rule {
+                FillRule::NonZero => w != 0,
+                FillRule::EvenOdd => w % 2 != 0,
+            }
+        };
+        let fill_d = || if inside() { 0.0 } else { outline() };
+        let stroke_d = || (outline() - half_stroke / size).max(0.0);
+        let d = match props.pick {
+            LayerPick::None => continue,
+            LayerPick::Bounds => rect_distance(sym_box, local),
+            LayerPick::Fill => fill_d(),
+            LayerPick::Stroke => stroke_d(),
+            LayerPick::VisiblePainted => {
+                let fill = ResolvedLayer::color(&resolved.fill, i).map(|_| fill_d());
+                let stroke = (painted_stroke
+                    && ResolvedLayer::color(&resolved.stroke, i).is_some())
+                .then(stroke_d);
+                match (fill, stroke) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => continue,
+                }
+            }
+        } * size;
+        if d <= radius && best.is_none_or(|(b, _)| d < b) {
+            best = Some((d, i));
+        }
+    }
+    best.map(|(_, i)| MarkHit {
+        index: i,
+        id: resolved.mark_id(i),
+        world: pt,
+    })
+}
+
+/// Distance from `p` to rectangle `r` (0 inside).
+fn rect_distance(r: Rect, p: Point) -> f64 {
+    let dx = (r.x0 - p.x).max(p.x - r.x1).max(0.0);
+    let dy = (r.y0 - p.y).max(p.y - r.y1).max(0.0);
+    dx.hypot(dy)
 }
 
 fn fill_contains(
@@ -1375,6 +2055,97 @@ mod tests {
         layer.set_attr("layer-visible", "all");
         layer.set_attr("layer-pick", "none");
         assert_eq!(pick(&layer, 7.0), None);
+    }
+
+    #[test]
+    fn symbol_and_label_attributes_parse_with_defaults() {
+        let mut layer = LayerProps::new();
+        assert_eq!(layer.set_attr("layer-kind", "symbols"), Some(true));
+        assert_eq!(layer.kind, Some(LayerKind::Symbols));
+        layer.set_attr("layer-size", "4,6");
+        layer.set_attr("layer-rotation", "0.5");
+        assert_eq!(layer.size, Column::PerMark(Arc::from([4.0, 6.0])));
+        assert_eq!(layer.rotation, Column::Same(0.5));
+        assert_eq!(layer.size_space, SizeSpace::Screen);
+        layer.set_attr("layer-size-space", "world");
+        assert_eq!(layer.size_space, SizeSpace::World);
+        layer.set_attr("layer-size-space", "bogus");
+        assert_eq!(layer.size_space, SizeSpace::Screen);
+
+        layer.set_attr("layer-kind", "labels");
+        assert_eq!(layer.kind, Some(LayerKind::Labels));
+        assert_eq!(layer.label_anchor, LabelAnchor::CENTER);
+        for (value, (x, y)) in [
+            ("start", (0.0, 0.5)),
+            ("left", (0.0, 0.5)),
+            ("end", (1.0, 0.5)),
+            ("middle", (0.5, 0.5)),
+            ("top", (0.5, 0.0)),
+            ("bottom-right", (1.0, 1.0)),
+            ("nonsense", (0.5, 0.5)),
+        ] {
+            layer.set_attr("layer-label-anchor", value);
+            assert_eq!(layer.label_anchor, LabelAnchor { x, y }, "{value}");
+        }
+        layer.set_attr("layer-label-offset", "2,-3");
+        assert_eq!(layer.label_offset, Vec2::new(2.0, -3.0));
+        layer.set_attr("layer-label-offset", "2");
+        assert_eq!(layer.label_offset, Vec2::ZERO);
+        layer.set_attr("layer-priority", "1,0.5");
+        assert_eq!(layer.priority, Column::PerMark(Arc::from([1.0, 0.5])));
+        assert_eq!(layer.font_family, DEFAULT_FONT_FAMILY);
+        layer.set_attr("layer-font-family", "Cascadia Code");
+        assert_eq!(layer.font_family, "Cascadia Code");
+
+        // A gradient fill marks every mark filled; a colour replaces it.
+        layer.set_attr("layer-fill", "linear(0,#FF0000FF@0,#0000FFFF@1)");
+        assert!(layer.fill_gradient.is_some());
+        assert_eq!(layer.fill, Column::Same(u32::MAX));
+        layer.set_attr("layer-fill", "linear(0)");
+        assert_eq!(
+            (layer.fill_gradient.is_some(), &layer.fill),
+            (false, &Column::Unset)
+        );
+        layer.set_attr("layer-fill", "#00FF00FF");
+        assert_eq!(layer.fill, Column::Same(0x00FF_00FF));
+    }
+
+    #[test]
+    fn labels_need_text_for_every_mark_and_estimate_their_size() {
+        let mut layer = LayerProps::new();
+        for (k, v) in [
+            ("layer-kind", "labels"),
+            ("layer-x", "10,20"),
+            ("layer-y", "5"),
+            ("layer-font-size", "10,20"),
+        ] {
+            layer.set_attr(k, v);
+        }
+        assert_eq!(layer.resolve().count, 0, "no text");
+        layer.set_attr("layer-text", "only one");
+        let r = layer.resolve();
+        assert_eq!(r.count, 0);
+        assert_eq!(r.mismatched, [slot::LABELS]);
+        layer.set_attr("layer-text", "ab\ncdef");
+        let r = layer.resolve();
+        assert_eq!(r.count, 2);
+        // Without laid-out text the size is estimated from the font size.
+        assert_eq!(
+            r.label_size(0),
+            Some(Vec2::new(0.55 * 10.0 * 2.0, 1.25 * 10.0))
+        );
+        assert_eq!(
+            r.label_size(1),
+            Some(Vec2::new(0.55 * 20.0 * 4.0, 1.25 * 20.0))
+        );
+        let space = MarkSpace {
+            to_layout: Affine::IDENTITY,
+            from_layout: Affine::IDENTITY,
+            units_per_dip: 1.0,
+        };
+        let b = r.label_box(0, &space).expect("box");
+        assert!((b.center() - Point::new(10.0, 5.0)).hypot() < 1e-12);
+        assert_eq!(r.mark_bounds(1, &space), r.label_box(1, &space));
     }
 
     #[test]

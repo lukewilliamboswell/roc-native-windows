@@ -1156,6 +1156,108 @@ fn labelled_marks_are_graphics_symbols_with_bounds_and_set_positions() {
     assert_eq!(a11y_to_scene_id(mark_node_id(bars, 11)), None);
 }
 
+/// `RGEO` v1 bytes of a unit square centred on the origin.
+fn unit_square_rgeo() -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(b"RGEO");
+    out.extend([1, 0, 1, 0]);
+    for v in [1.0f64, 1.0, 0.0, 0.0] {
+        out.extend(v.to_le_bytes());
+    }
+    for v in [1u32, 5, 4, 0, 0] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend(0.0f32.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    for v in [0u32, 0, 5, 0] {
+        out.extend(v.to_le_bytes());
+    }
+    for v in [-0.5f32, -0.5, 0.5, 0.5] {
+        out.extend(v.to_le_bytes());
+    }
+    out.extend([0, 1, 1, 1, 4]);
+    for (x, y) in [(-0.5f32, -0.5f32), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+        out.extend(x.to_le_bytes());
+        out.extend(y.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn symbols_and_labels_marks_expose_their_drawn_bounds() {
+    let mut scene = Scene::new();
+    let chart = NodeId(1);
+    let dots = NodeId(2);
+    let names = NodeId(3);
+    scene.create_node(chart, NodeKind::Canvas);
+    for (k, v) in [
+        ("layout-w", "200"),
+        ("layout-h", "100"),
+        ("canvas-world", "0,0,2,1"),
+        ("canvas-fit", "fill"),
+        ("canvas-viewport", "0,0,2"),
+        ("a11y-name", "Map"),
+    ] {
+        scene.set_attr(chart, k, v);
+    }
+    scene.create_node(dots, NodeKind::Layer);
+    for (k, v) in [
+        ("layer-kind", "symbols"),
+        ("layer-x", "0.25,0.5"),
+        ("layer-y", "0.25"),
+        ("layer-size", "10,6"),
+        ("layer-fill", "#FF0000FF"),
+        ("layer-a11y-labels", "Depot\nYard"),
+        ("a11y-name", "Sites"),
+    ] {
+        scene.set_attr(dots, k, v);
+    }
+    let square = host_scene::prepare_layer_buffer(0, &unit_square_rgeo()).unwrap();
+    scene
+        .attach_buffer(dots, 0, Some(std::sync::Arc::new(square)))
+        .unwrap();
+    scene.create_node(names, NodeKind::Layer);
+    for (k, v) in [
+        ("layer-kind", "labels"),
+        ("layer-x", "0.25"),
+        ("layer-y", "0.375"),
+        ("layer-text", "Ab"),
+        ("layer-font-size", "10"),
+        ("a11y-name", "Names"),
+    ] {
+        scene.set_attr(names, k, v);
+    }
+    scene.set_children(chart, &[dots, names]);
+    scene.set_root(Some(chart));
+    scene.layout(200.0, 100.0, 1.0);
+    let mut tree = A11yTree::new();
+    let _ = tree.build_initial_update(&mut scene, "Test Window");
+
+    // Zoomed 2x: world (0.25, 0.25) is DIP (50, 50); symbols stay 10 DIPs.
+    let depot = tree.emitted_node(mark_node_id(dots, 0)).unwrap();
+    assert_eq!(depot.role(), Role::GraphicsSymbol);
+    assert_eq!(depot.label(), Some("Depot"));
+    let b = depot.bounds().unwrap();
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (45.0, 45.0, 55.0, 55.0));
+    let yard = tree
+        .emitted_node(mark_node_id(dots, 1))
+        .unwrap()
+        .bounds()
+        .unwrap();
+    assert_eq!(
+        (yard.x0, yard.y0, yard.x1, yard.y1),
+        (97.0, 47.0, 103.0, 53.0)
+    );
+
+    // A label's text is its accessible label; its box centres on its point
+    // (no fonts here, so the size is the 0.55 em / 1.25 em estimate).
+    let ab = tree.emitted_node(mark_node_id(names, 0)).unwrap();
+    assert_eq!(ab.label(), Some("Ab"));
+    let b = ab.bounds().unwrap();
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (44.5, 68.75, 55.5, 81.25));
+}
+
 #[test]
 fn mark_actions_focus_and_click_through_the_scene_and_report_mark_payloads() {
     let (mut scene, chart, bars) = bar_chart(None);

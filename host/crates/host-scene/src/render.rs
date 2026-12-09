@@ -6,11 +6,11 @@
 
 use kurbo::{Affine, BezPath, Circle, Point, Rect, RoundedRect, RoundedRectRadii, Shape, Stroke};
 use parley::{Layout, PositionedLayoutItem};
-use peniko::{Color, Fill, Gradient};
+use peniko::{Fill, Gradient};
 use vello_cpu::{Glyph, PaintType, Pixmap, RasterizerSettings, RenderContext, Resources};
 
 use crate::attrs::TextProps;
-use crate::canvas::{LayerPaint, paint_layer};
+use crate::canvas::{LayerPaint, LayerTarget, paint_layer};
 use crate::scene::{Scene, SceneNode, build_parley_text_layout};
 use crate::types::{
     ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, FillRule, NodeId,
@@ -417,7 +417,7 @@ fn paint_subtree(
     }
 
     if kind == NodeKind::Canvas {
-        paint_canvas_layers(ctx, scene, node_id, node_transform, cull);
+        paint_canvas_layers(ctx, resources, scene, node_id, node_transform, cull);
     } else if kind != NodeKind::Text && kind != NodeKind::TextEdit {
         for cid in children {
             paint_subtree(ctx, resources, scene, cid, node_transform, cull);
@@ -436,6 +436,7 @@ fn paint_subtree(
 /// `transform` maps the canvas's layout space (DIPs) to device pixels.
 fn paint_canvas_layers(
     ctx: &mut RenderContext,
+    resources: &mut Resources,
     scene: &mut Scene,
     canvas_id: NodeId,
     transform: Affine,
@@ -463,6 +464,13 @@ fn paint_canvas_layers(
     }
     ctx.set_transform(transform);
     ctx.push_clip_layer(&rounded_rect_path(content, radius));
+    let target = LayerTarget {
+        transform: &canvas_transform,
+        content,
+        canvas_to_device: transform,
+        cull_dip,
+        dpi,
+    };
     for layer in layers {
         let Some(resolved) = scene.resolved_layer(layer) else {
             continue;
@@ -488,15 +496,7 @@ fn paint_canvas_layers(
             resolved: &resolved,
             hovered,
         };
-        paint_layer(
-            ctx,
-            &paint,
-            &canvas_transform,
-            content,
-            transform,
-            cull_dip,
-            dpi,
-        );
+        paint_layer(ctx, resources, &paint, &target);
         if opacity < 1.0 {
             ctx.pop_layer();
         }
@@ -1013,14 +1013,36 @@ fn draw_text_layout(
     origin: Point,
     hint: bool,
 ) {
-    let base_transform = parent_transform * Affine::translate((origin.x, origin.y));
+    let transform = parent_transform * Affine::translate((origin.x, origin.y));
+    draw_glyph_runs(ctx, resources, layout, transform, hint, None);
+}
+
+/// Draw `layout` with its top-left at `transform`'s origin in `paint`
+/// instead of its brush colours (canvas labels).
+pub(crate) fn draw_layout_with_paint(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    layout: &Layout<ColorBrush>,
+    transform: Affine,
+    paint: &PaintType,
+) {
+    draw_glyph_runs(ctx, resources, layout, transform, true, Some(paint));
+}
+
+fn draw_glyph_runs(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    layout: &Layout<ColorBrush>,
+    base_transform: Affine,
+    hint: bool,
+    paint: Option<&PaintType>,
+) {
     for line in layout.lines() {
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
             let run = glyph_run.run();
-            let color: Color = glyph_run.style().brush.0;
             let coords: Vec<i16> = run
                 .normalized_coords()
                 .iter()
@@ -1028,7 +1050,10 @@ fn draw_text_layout(
                 .collect();
 
             ctx.set_transform(base_transform);
-            ctx.set_paint(color);
+            match paint {
+                Some(p) => ctx.set_paint(p.clone()),
+                None => ctx.set_paint(glyph_run.style().brush.0),
+            }
 
             let mut builder = ctx
                 .glyph_run(resources, run.font())

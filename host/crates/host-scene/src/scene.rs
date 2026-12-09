@@ -23,8 +23,8 @@ use crate::attrs::{
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
-    CanvasProps, CanvasTransform, LayerProps, MOUSE_PICK_RADIUS_DIP, MarkHit, ResolvedLayer,
-    pick_layer,
+    CanvasProps, CanvasTransform, LayerKind, LayerProps, MOUSE_PICK_RADIUS_DIP, MarkHit, MarkSpace,
+    ResolvedLayer, build_label_layouts, pick_layer,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
@@ -2520,7 +2520,17 @@ impl Scene {
         if let Some(resolved) = &node.layer_resolved {
             return Some(Arc::clone(resolved));
         }
-        let resolved = Arc::new(node.layer_props.as_ref()?.resolve());
+        let props = node.layer_props.as_ref()?;
+        let mut resolved = props.resolve();
+        if resolved.kind == Some(LayerKind::Labels) {
+            resolved.label_layouts = Some(Arc::new(build_label_layouts(
+                &mut self.font_cx,
+                &mut self.layout_cx,
+                &resolved,
+                &props.font_family,
+            )));
+        }
+        let resolved = Arc::new(resolved);
         for &slot in &resolved.mismatched {
             if !node.reported_mismatch.contains(&slot) {
                 self.events.push(SceneEvent::BufferError {
@@ -2900,10 +2910,7 @@ impl Scene {
             return (Vec::new(), 0);
         };
         let content = canvas.content_rect();
-        let to_layout = match props.space {
-            crate::canvas::LayerSpace::World => canvas.canvas_transform().world_to_dip,
-            crate::canvas::LayerSpace::Screen => Affine::translate(content.origin().to_vec2()),
-        };
+        let space = MarkSpace::new(props.space, &canvas.canvas_transform(), content);
         let labelled: Vec<usize> = resolved
             .draw_order()
             .into_iter()
@@ -2928,8 +2935,8 @@ impl Scene {
                 id: resolved.mark_id(i),
                 label: labels[i].clone(),
                 bounds: resolved
-                    .mark_bounds(i)
-                    .map(|b| to_layout.transform_rect_bbox(b).intersect(content)),
+                    .mark_layout_bounds(i, &space)
+                    .map(|b| b.intersect(content)),
                 position: pos + 1,
             })
             .collect();
@@ -3127,18 +3134,15 @@ impl Scene {
     fn mark_centre(&mut self, canvas: NodeId, layer: NodeId, id: u32) -> Option<(Point, Point)> {
         let resolved = self.resolved_layer(layer)?;
         let i = resolved.index_of(id)?;
-        let centre = resolved.mark_bounds(i)?.center();
         let node = self.nodes.get(&canvas)?;
-        let space = self
+        let layer_space = self
             .nodes
             .get(&layer)
             .and_then(|n| n.layer_props.as_deref())
             .map(|p| p.space)?;
-        let local = match space {
-            crate::canvas::LayerSpace::World => node.canvas_transform().world_to_dip * centre,
-            crate::canvas::LayerSpace::Screen => centre + node.content_rect().origin().to_vec2(),
-        };
-        Some((centre, node.world_affine() * local))
+        let space = MarkSpace::new(layer_space, &node.canvas_transform(), node.content_rect());
+        let local = resolved.mark_layout_bounds(i, &space)?.center();
+        Some((space.from_layout * local, node.world_affine() * local))
     }
 
     /// Window-space bounds of mark `id` of `layer`, in DIPs.
@@ -3147,14 +3151,12 @@ impl Scene {
         let node = self.nodes.get(&layer)?;
         let canvas = self.nodes.get(&node.parent?)?;
         let resolved = node.layer_resolved.as_ref()?;
-        let bounds = resolved.mark_bounds(resolved.index_of(id)?)?;
-        let local = match node.layer_props.as_deref()?.space {
-            crate::canvas::LayerSpace::World => canvas
-                .canvas_transform()
-                .world_to_dip
-                .transform_rect_bbox(bounds),
-            crate::canvas::LayerSpace::Screen => bounds + canvas.content_rect().origin().to_vec2(),
-        };
+        let space = MarkSpace::new(
+            node.layer_props.as_deref()?.space,
+            &canvas.canvas_transform(),
+            canvas.content_rect(),
+        );
+        let local = resolved.mark_layout_bounds(resolved.index_of(id)?, &space)?;
         Some(canvas.world_affine().transform_rect_bbox(local))
     }
 
