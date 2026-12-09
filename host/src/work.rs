@@ -104,6 +104,9 @@ ops! {
     GeometryPrepare = "geometry-prepare",
     LayerCacheHit = "layer-cache-hit",
     LayerCacheMiss = "layer-cache-miss",
+    ExposedStripPx = "exposed-strip-px",
+    Pick = "pick",
+    A11yVirtualNodes = "a11y-virtual-nodes",
 }
 
 const N: usize = Op::ALL.len();
@@ -672,6 +675,9 @@ pub(crate) mod sentry {
                 | Op::GeometryPrepare
                 | Op::LayerCacheHit
                 | Op::LayerCacheMiss
+                | Op::ExposedStripPx
+                | Op::Pick
+                | Op::A11yVirtualNodes
                 | Op::Paint
                 | Op::Erase
                 | Op::NcPaint
@@ -940,8 +946,21 @@ mod tests {
         // can bypass the sentry by suspending/redrawing a top-level HWND.
         let bulk = work(&[(Op::SetRedraw, 2), (Op::RedrawBulk, 1)]);
         assert_eq!(judge(&bulk, 1, 0, false), [Finding::WholeRedraw(1)]);
-        // Polls never count against a change.
+        // Polls and canvas/a11y work counters never trip per-node sync alarms.
         assert!(judge(&work(&[(Op::PumpTick, 9_999)]), 1, 0, false).is_empty());
+        assert!(
+            judge(
+                &work(&[
+                    (Op::ExposedStripPx, 50_000),
+                    (Op::Pick, 1_000),
+                    (Op::A11yVirtualNodes, 500),
+                ]),
+                1,
+                0,
+                false
+            )
+            .is_empty()
+        );
         // A paint inside the sync is named however few, unless the
         // appearance changed.
         let paint = work(&[(Op::Paint, 1)]);

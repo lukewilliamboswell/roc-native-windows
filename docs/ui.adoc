@@ -822,7 +822,8 @@ be read as a row.
 World layers are cached as pixels while the content is unchanged. A pan
 shifts the cached image and draws only the exposed strips. A zoom scales
 the image until the gesture ends, then redraws it sharp. Use
-`cache: NoCache` for content that changes on every frame.
+`cache: NoCache` for content that changes on every frame. The Graphics
+example draws a time series, a node graph and a region map this way.
 
 [#shader-views]
 == Shader views

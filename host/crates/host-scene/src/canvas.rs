@@ -1798,25 +1798,47 @@ pub fn pick_layer(
     pt_dip: Point,
     radius_dip: f64,
 ) -> Option<MarkHit> {
+    pick_layer_counted(props, resolved, transform, content, pt_dip, radius_dip).0
+}
+
+/// Like [`pick_layer`], also returning how many candidate marks were tested
+/// after broad-phase spatial culling (`Op::Pick`).
+#[must_use]
+pub fn pick_layer_counted(
+    props: &LayerProps,
+    resolved: &ResolvedLayer,
+    transform: &CanvasTransform,
+    content: Rect,
+    pt_dip: Point,
+    radius_dip: f64,
+) -> (Option<MarkHit>, u64) {
     if props.pick == LayerPick::None || resolved.count == 0 {
-        return None;
+        return (None, 0);
     }
     let space = MarkSpace::new(props.space, transform, content);
     let pt = space.from_layout * pt_dip;
     match resolved.kind {
         Some(LayerKind::Labels) => {
             let placed = resolved.label_placement(&space);
-            let i = resolved.draw_order().into_iter().rev().find(|&i| {
-                placed.get(i).copied().unwrap_or(false)
+            let mut tested = 0u64;
+            for i in resolved.draw_order().into_iter().rev() {
+                tested += 1;
+                if placed.get(i).copied().unwrap_or(false)
                     && resolved
                         .label_box(i, &space)
                         .is_some_and(|b| b.inflate(radius_dip, radius_dip).contains(pt_dip))
-            })?;
-            return Some(MarkHit {
-                index: i,
-                id: resolved.mark_id(i),
-                world: pt,
-            });
+                {
+                    return (
+                        Some(MarkHit {
+                            index: i,
+                            id: resolved.mark_id(i),
+                            world: pt,
+                        }),
+                        tested,
+                    );
+                }
+            }
+            return (None, tested);
         }
         Some(LayerKind::Symbols) => {
             return pick_symbol(props, resolved, &space, pt_dip, radius_dip);
@@ -1846,7 +1868,9 @@ pub fn pick_layer(
         }
         _ => order.into_iter().rev().collect(),
     };
+    let mut tested = 0u64;
     for i in candidates {
+        tested += 1;
         let Some(bounds) = resolved.mark_bounds(i, &space) else {
             continue;
         };
@@ -1869,14 +1893,17 @@ pub fn pick_layer(
             }
         };
         if hit {
-            return Some(MarkHit {
-                index: i,
-                id: resolved.mark_id(i),
-                world: pt,
-            });
+            return (
+                Some(MarkHit {
+                    index: i,
+                    id: resolved.mark_id(i),
+                    world: pt,
+                }),
+                tested,
+            );
         }
     }
-    None
+    (None, tested)
 }
 
 /// Pick a symbol: each candidate is tested in its own symbol units (the
@@ -1889,8 +1916,10 @@ fn pick_symbol(
     space: &MarkSpace,
     pt_dip: Point,
     radius_dip: f64,
-) -> Option<MarkHit> {
-    let (symbol, sym_box) = resolved.symbol()?;
+) -> (Option<MarkHit>, u64) {
+    let Some((symbol, sym_box)) = resolved.symbol() else {
+        return (None, 0);
+    };
     let pt = space.from_layout * pt_dip;
     // Work where the symbols are placed: layout DIPs or layer units.
     let in_layout = resolved.size_space == SizeSpace::Screen;
@@ -1910,7 +1939,9 @@ fn pick_symbol(
     };
     let painted_stroke = props.stroke_width > 0.0;
     let mut best: Option<(f64, usize)> = None;
+    let mut tested = 0u64;
     for i in resolved.draw_order().into_iter().rev() {
+        tested += 1;
         let Some((m, _)) = resolved.symbol_affine(i, space) else {
             continue;
         };
@@ -1957,11 +1988,14 @@ fn pick_symbol(
             best = Some((d, i));
         }
     }
-    best.map(|(_, i)| MarkHit {
-        index: i,
-        id: resolved.mark_id(i),
-        world: pt,
-    })
+    (
+        best.map(|(_, i)| MarkHit {
+            index: i,
+            id: resolved.mark_id(i),
+            world: pt,
+        }),
+        tested,
+    )
 }
 
 /// Distance from `p` to rectangle `r` (0 inside).

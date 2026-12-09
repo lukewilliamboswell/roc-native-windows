@@ -409,6 +409,7 @@ impl Compositor {
         work::add(Op::SceneRaster, damage.rasterized_px);
         work::add(Op::LayerCacheHit, damage.layer_cache_hits);
         work::add(Op::LayerCacheMiss, damage.layer_cache_misses);
+        work::add(Op::ExposedStripPx, damage.exposed_strip_px);
         damage
     }
 

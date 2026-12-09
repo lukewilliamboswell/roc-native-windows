@@ -1982,3 +1982,55 @@ fn touchpad_manipulation_activates_and_idles_on_a_live_window() {
         DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn canvas_picking_and_virtual_a11y_marks_increment_work_counters() {
+    let mut host = SceneHost::new(null_mut(), false, "Counters");
+    let (canvas, layer) = (NodeId(1), NodeId(2));
+    {
+        let s = host.scene_mut();
+        s.create_node(canvas, NodeKind::Canvas);
+        for (k, v) in [
+            ("layout-w", "100"),
+            ("layout-h", "100"),
+            ("canvas-world", "0,0,100,100"),
+            ("canvas-a11y-threshold", "3"),
+            ("a11y-name", "Chart"),
+        ] {
+            s.set_attr(canvas, k, v);
+        }
+        s.create_node(layer, NodeKind::Layer);
+        for (k, v) in [
+            ("layer-key", "bars"),
+            ("layer-kind", "rects"),
+            ("layer-x", "10,30,50,70,90"),
+            ("layer-y", "10"),
+            ("layer-w", "10"),
+            ("layer-h", "80"),
+            ("layer-fill", "#2266CCFF"),
+            ("layer-pick", "fill"),
+            ("a11y-name", "Bars"),
+            ("layer-a11y-labels", "A\nB\nC\nD\nE"),
+        ] {
+            s.set_attr(layer, k, v);
+        }
+        s.set_children(canvas, &[layer]);
+        s.set_root(Some(canvas));
+        s.layout(100.0, 100.0, 1.0);
+    }
+
+    let (_, pick_work) = crate::work::measure(|| {
+        host.spec_drag(canvas, (0.15, 0.5), (0.35, 0.5), 1).unwrap();
+    });
+    assert!(
+        pick_work.get(crate::work::Op::Pick) >= 1,
+        "expected pick counter to increment: {pick_work}"
+    );
+
+    let mut tree = host_a11y::A11yTree::new();
+    let (_, a11y_work) = crate::work::measure(|| {
+        let initial = tree.build_initial_update(host.scene_mut(), "Counters");
+        super::a11y::count_virtual_marks(&initial);
+    });
+    assert_eq!(a11y_work.get(crate::work::Op::A11yVirtualNodes), 3);
+}

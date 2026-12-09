@@ -83,6 +83,9 @@ pub struct DamageRender {
     /// Canvases whose world layers were (re-)rasterized into their cache
     /// this frame (`Op::LayerCacheMiss`).
     pub layer_cache_misses: u64,
+    /// Newly exposed edge-strip pixels rasterized into canvas layer caches
+    /// during cached pans this frame (`Op::ExposedStripPx`).
+    pub exposed_strip_px: u64,
 }
 
 /// Reusable `vello_cpu` rasterizer holding cached glyph/paint resources and
@@ -254,6 +257,7 @@ impl SceneRenderer {
                 rasterized_px: all.area(),
                 layer_cache_hits: cache.hits,
                 layer_cache_misses: cache.misses,
+                exposed_strip_px: cache.exposed_strip_px,
             };
         };
         let mut rasterized_px = 0;
@@ -268,6 +272,7 @@ impl SceneRenderer {
             rasterized_px,
             layer_cache_hits: cache.hits,
             layer_cache_misses: cache.misses,
+            exposed_strip_px: cache.exposed_strip_px,
         }
     }
 

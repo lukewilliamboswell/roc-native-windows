@@ -24,7 +24,7 @@ use crate::attrs::{
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
     CanvasProps, CanvasTransform, ForcedColors, LayerKind, LayerProps, MOUSE_PICK_RADIUS_DIP,
-    MarkHit, MarkSpace, ResolvedLayer, build_label_layouts, pick_layer,
+    MarkHit, MarkSpace, ResolvedLayer, build_label_layouts, pick_layer_counted,
 };
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
@@ -417,6 +417,8 @@ pub struct Scene {
     viewport_commits: Vec<NodeId>,
     /// The keyboard-focused mark of the focused canvas.
     mark_focus: Option<FocusedMark>,
+    /// Candidate marks tested by `pick_mark` since the last drain (`Op::Pick`).
+    pick_candidates: u64,
 }
 
 /// A keyboard- or UIA-focused mark, with its place in navigation order so
@@ -508,6 +510,7 @@ impl Scene {
             pan_drag: None,
             viewport_commits: Vec::new(),
             mark_focus: None,
+            pick_candidates: 0,
         }
     }
 
@@ -830,10 +833,12 @@ impl Scene {
         match node.kind {
             NodeKind::Text => {
                 if node.text_content != text {
+                    // The old glyphs may overflow the box: damage them
+                    // before their layout goes. Layout damages the new ones.
+                    let bounds = node.damage_bounds();
                     node.text_content = text.to_owned();
                     node.cached_text_layout = None;
                     node.content_rev += 1;
-                    let bounds = node.damage_bounds();
                     self.layout_dirty = true;
                     self.damage.mark_rect(bounds);
                 }
@@ -867,6 +872,7 @@ impl Scene {
             return;
         };
         let old_bounds = node.damage_bounds();
+        let had_text_layout = node.cached_text_layout.is_some();
         let mut layout_changed = false;
         let mut visual_changed = false;
         let mut affine_changed = false;
@@ -1562,7 +1568,17 @@ impl Scene {
         if affine_changed {
             node.transform_rev += 1;
         }
-        let new_bounds = node.damage_bounds();
+        // A paint-only text change (colour, alignment) keeps the node's
+        // geometry, so no layout pass will rebuild the text it dropped.
+        let new_bounds = if had_text_layout && !layout_changed && node.cached_text_layout.is_none()
+        {
+            self.refresh_text_caches(id);
+            self.nodes
+                .get(&id)
+                .map_or(old_bounds, SceneNode::damage_bounds)
+        } else {
+            node.damage_bounds()
+        };
         if layout_changed {
             self.layout_dirty = true;
             self.damage.mark_full();
@@ -1945,7 +1961,14 @@ impl Scene {
                     1.0,
                 );
                 if let Some(node) = self.nodes.get_mut(&node_id) {
+                    // Glyphs that overflow the box widen its damage bounds.
+                    let before = node.damage_bounds();
                     node.cached_text_layout = Some(layout);
+                    let after = node.damage_bounds();
+                    if after != before {
+                        self.damage.mark_rect(before);
+                        self.damage.mark_rect(after);
+                    }
                 }
             }
             NodeKind::TextEdit => {
@@ -2817,6 +2840,12 @@ impl Scene {
         active
     }
 
+    /// Drain the count of candidate marks tested by canvas picking since the
+    /// last call (`Op::Pick`).
+    pub fn take_pick_candidates(&mut self) -> u64 {
+        std::mem::take(&mut self.pick_candidates)
+    }
+
     /// Front-most pickable mark of canvas `node` under the pointer.
     fn pick_mark(&mut self, node: NodeId, x_dip: f32, y_dip: f32) -> Option<MarkRef> {
         let canvas = self.nodes.get(&node)?;
@@ -2845,9 +2874,10 @@ impl Scene {
             let Some(props) = self.nodes.get(&layer).and_then(|n| n.layer_props.as_ref()) else {
                 continue;
             };
-            if let Some(MarkHit { id, world, .. }) =
-                pick_layer(props, &resolved, &transform, content, pt, radius)
-            {
+            let (hit, tested) =
+                pick_layer_counted(props, &resolved, &transform, content, pt, radius);
+            self.pick_candidates = self.pick_candidates.saturating_add(tested);
+            if let Some(MarkHit { id, world, .. }) = hit {
                 return Some(MarkRef {
                     canvas: node,
                     layer,

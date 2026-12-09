@@ -1978,7 +1978,7 @@ Ui := [].{
 	## rest. A described read-only canvas is an image; a described
 	## interactive one is a graphics document whose labelled layers expose
 	## their marks. `a11y_threshold` caps the marks exposed at once (at most
-	## 2000).
+	## 2000). Set `test_id` to locate the canvas in specs with `(test-id ...)`.
 	CanvasProps(ctx) := {
 		description : GraphicDescription(ctx),
 		width : Width ?? Fill,
@@ -1989,10 +1989,13 @@ Ui := [].{
 		interaction : CanvasInteraction(ctx) ?? ReadOnly,
 		cache : CanvasCache ?? AutoCache,
 		a11y_threshold : U32 ?? 500,
+		test_id : Str ?? "",
 	}
 
-	## Draw layers of marks in world space. Layers paint in list order, and
-	## the focused mark gets the Fluent focus ring.
+	## Draw layers of marks in world space. All world-space layers paint
+	## first, in list order, then all screen-space layers, in list order, so
+	## a screen-space layer always paints above every world-space one. The
+	## focused mark gets the Fluent focus ring.
 	canvas : CanvasProps(ctx), List(CanvasLayer(ctx)) -> Elem(ctx)
 	canvas = |props, layers| {
 		specs = layers.map(Primitive.layer_spec)
@@ -2001,6 +2004,7 @@ Ui := [].{
 		y_axis = props.y_axis
 		cache = props.cache
 		threshold = props.a11y_threshold
+		test_id = props.test_id
 		layout = Engine.const(canvas_layout(props.width, props.height))
 		interaction = props.interaction
 		role = match interaction {
@@ -2016,6 +2020,7 @@ Ui := [].{
 						FocusRing({ outer: t.focus_outer, inner: t.focus_inner })
 					},
 				)
+				extra_attrs = if (test_id == "") [facts_attr] else [facts_attr, Engine.test_id(test_id)]
 				mounted = specs.map(|spec| Primitive.mount_layer(Primitive.lift_layer(spec)))
 				match interaction {
 					ReadOnly =>
@@ -2029,7 +2034,7 @@ Ui := [].{
 								focus_ring: ring,
 								layout: layout.lift(),
 								a11y: a11y.lift(),
-								extra_attrs: [facts_attr],
+								extra_attrs,
 							},
 							mounted,
 						)
@@ -2050,7 +2055,7 @@ Ui := [].{
 								input: { focusable: Engine.const(Bool.True) },
 								on_mark: lift_handle(policy.on_mark),
 								on_viewport: lift_handle(policy.on_viewport),
-								extra_attrs: [facts_attr],
+								extra_attrs,
 							},
 							mounted,
 						)

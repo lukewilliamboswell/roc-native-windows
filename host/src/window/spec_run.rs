@@ -1155,7 +1155,14 @@ impl App {
                 }
                 Ok(())
             }
-            ("key-press", [name]) => self.spec_key(key, name),
+            ("key-press", [name]) => {
+                if matches!(&self.tree.node(key).kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+                {
+                    self.spec_scene_key(&surface, key, name)
+                } else {
+                    self.spec_key(key, name)
+                }
+            }
             ("expect-slider", [value]) => {
                 let (_, actual) = self.surface.active()?.spec_slider(&self.tree, key)?;
                 expect(actual, number(value)?)
@@ -1565,6 +1572,26 @@ impl App {
         self.deliver_scene_events(events)
     }
 
+    /// `key-press` on a primitive: focus it and press the key through its
+    /// scene, as keyboard input would, so the scene's own keys (mark
+    /// navigation, canvas zoom and pan, Enter and Space activation) run
+    /// before the app sees `key-down`.
+    fn spec_scene_key(&mut self, surface: &SpecSurface, key: Key, name: &str) -> Result<()> {
+        let (scene_key, mods) = scene_key(name)?;
+        if self.surface.active()?.spec_disabled(&self.tree, key)? {
+            return Err("control is disabled".into());
+        }
+        let host = self.spec_scene_host(surface, key)?;
+        let prefer = crate::view::spec_scene_key_target(&self.tree, key)
+            .map(|listener| host_scene::NodeId(listener as u64));
+        let events = {
+            let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            host.spec_key(host_scene::NodeId(key as u64), prefer, scene_key, mods)?;
+            host.drain_wire_events()
+        };
+        self.deliver_scene_events(events)
+    }
+
     fn grid_step(&mut self, key: Key, command: &str, args: &[&str]) -> Result<()> {
         let active = self.surface.active_mut()?;
         let (root, font) = active.grid_coordinates();
@@ -1809,7 +1836,8 @@ impl App {
                 }
                 walk.extend(&node.children);
                 let matches = if kind == "test-id" {
-                    !label.is_empty() && node.attr("test-id") == Some(label)
+                    // `Engine.test_id` writes `data-testid`.
+                    !label.is_empty() && node.attr("data-testid") == Some(label)
                 } else {
                     let expected = match kind {
                         "image" => "asset-image",
@@ -1936,6 +1964,45 @@ fn permille(value: &str) -> Result<f64> {
         return Err("positions are permille of the element, 0 through 1000".into());
     }
     Ok(f64::from(value) / 1000.0)
+}
+
+/// A `key-press` key name, after any `Ctrl+`, `Shift+` and `Alt+`
+/// prefixes, as the key and modifiers a scene receives.
+fn scene_key(name: &str) -> Result<(host_scene::Key, host_scene::Modifiers)> {
+    use host_scene::Key as K;
+    let mut mods = host_scene::Modifiers::default();
+    let mut rest = name;
+    loop {
+        let key = match rest {
+            "ArrowLeft" => K::ArrowLeft,
+            "ArrowRight" => K::ArrowRight,
+            "ArrowUp" => K::ArrowUp,
+            "ArrowDown" => K::ArrowDown,
+            "Home" => K::Home,
+            "End" => K::End,
+            "PageUp" => K::PageUp,
+            "PageDown" => K::PageDown,
+            "Enter" => K::Enter,
+            "Space" => K::Space,
+            "Escape" => K::Escape,
+            "+" | "-" | "0" => K::Character(rest.to_owned()),
+            _ => {
+                let (flag, tail) = if let Some(tail) = rest.strip_prefix("Ctrl+") {
+                    (&mut mods.ctrl, tail)
+                } else if let Some(tail) = rest.strip_prefix("Shift+") {
+                    (&mut mods.shift, tail)
+                } else if let Some(tail) = rest.strip_prefix("Alt+") {
+                    (&mut mods.alt, tail)
+                } else {
+                    return Err(format!("unsupported key {name:?}"));
+                };
+                *flag = true;
+                rest = tail;
+                continue;
+            }
+        };
+        return Ok((key, mods));
+    }
 }
 
 /// Compare an RGB `pixel` with `#RRGGBB` within `tolerance` per channel.
@@ -2093,5 +2160,43 @@ mod tests {
         assert!(expect_pixel("canvas", [0; 3], "#10800", "0").is_err());
         assert!(expect_pixel("canvas", [0; 3], "#10800G", "0").is_err());
         assert!(expect_pixel("canvas", [0; 3], "#000000", "256").is_err());
+    }
+
+    #[test]
+    fn key_press_names_map_to_scene_keys_and_modifiers() {
+        use host_scene::{Key as K, Modifiers};
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            scene_key("ArrowUp").unwrap(),
+            (K::ArrowUp, Modifiers::default())
+        );
+        assert_eq!(
+            scene_key("Enter").unwrap(),
+            (K::Enter, Modifiers::default())
+        );
+        assert_eq!(scene_key("Space").unwrap().0, K::Space);
+        assert_eq!(scene_key("Escape").unwrap().0, K::Escape);
+        assert_eq!(scene_key("+").unwrap().0, K::Character("+".into()));
+        assert_eq!(
+            scene_key("Ctrl++").unwrap(),
+            (K::Character("+".into()), ctrl)
+        );
+        assert_eq!(scene_key("Ctrl+ArrowLeft").unwrap(), (K::ArrowLeft, ctrl));
+        let (key, mods) = scene_key("Ctrl+Shift+Alt+0").unwrap();
+        assert_eq!(key, K::Character("0".into()));
+        assert!(mods.ctrl && mods.shift && mods.alt && !mods.meta);
+        for bad in [
+            "",
+            "Ctrl+",
+            "Tab",
+            "ctrl+ArrowUp",
+            "Meta+ArrowUp",
+            "ArrowUp+Ctrl",
+        ] {
+            assert!(scene_key(bad).is_err(), "{bad:?}");
+        }
     }
 }

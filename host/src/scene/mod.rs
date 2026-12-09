@@ -887,6 +887,51 @@ impl SceneHost {
         let _ = self.present_if_dirty();
     }
 
+    /// Spec `key-press`: press and release `key` with `mods` as keyboard
+    /// input would, with focus inside `node`. Focus already inside it
+    /// stays; otherwise it moves to `prefer` (the node listening for keys)
+    /// when that is focusable, else to the first node inside `node` that
+    /// Tab would reach.
+    pub(crate) fn spec_key(
+        &mut self,
+        node: NodeId,
+        prefer: Option<NodeId>,
+        key: SceneKey,
+        mods: Modifiers,
+    ) -> Result<()> {
+        self.spec_begin();
+        let node = self
+            .choices
+            .get(&node)
+            .map_or(node, |widget| widget.control_node_id());
+        let inside = |scene: &Scene, mut at: NodeId| loop {
+            if at == node {
+                return true;
+            }
+            match scene.node(at).and_then(|n| n.parent) {
+                Some(parent) => at = parent,
+                None => return false,
+            }
+        };
+        let order = self.scene.focusable_order();
+        let target = self
+            .scene
+            .focused()
+            .filter(|&focused| inside(&self.scene, focused))
+            .or_else(|| prefer.filter(|p| order.contains(p)))
+            .or_else(|| order.into_iter().find(|&id| inside(&self.scene, id)))
+            .ok_or("the located primitive has nothing that takes keyboard focus")?;
+        if !self.scene.set_focus(Some(target)) {
+            return Err("the located primitive cannot take keyboard focus".into());
+        }
+        self.scene.set_input_modifiers(mods);
+        self.scene.key_down(key.clone(), mods);
+        self.scene.key_up(key, mods);
+        self.scene.set_input_modifiers(Modifiers::default());
+        self.spec_finish();
+        Ok(())
+    }
+
     /// Spec `wheel` / `ctrl-wheel`: scroll `(dx, dy)` DIPs (positive right
     /// and down) at fractions `at` of `node`, as a normalized wheel message.
     pub(crate) fn spec_wheel(
@@ -922,13 +967,19 @@ impl SceneHost {
         let b = self.spec_point(node, to)?;
         self.scene
             .pointer_down(a.0 as f32, a.1 as f32, PointerButton::Primary);
-        for step in 1..=steps.max(1) {
-            let t = f64::from(step) / f64::from(steps.max(1));
+        let total = steps.max(1);
+        for step in 1..=total {
+            let t = f64::from(step) / f64::from(total);
             self.scene.pointer_move(
                 (a.0 + (b.0 - a.0) * t) as f32,
                 (a.1 + (b.1 - a.1) * t) as f32,
                 PointerButton::Primary,
             );
+            // Multi-step drags render each intermediate frame while the
+            // gesture is live, exercising the cached pan/hover path.
+            if total > 1 {
+                let _ = self.present_if_dirty();
+            }
         }
         self.scene
             .pointer_up(b.0 as f32, b.1 as f32, PointerButton::Primary);
@@ -1612,6 +1663,10 @@ impl SceneHost {
     /// `platform/Primitive.roc`, honoring disabled click suppression, projected
     /// `combo-box`/`list-box` interaction, and Enter/Space click synthesis.
     fn collect_scene_events(&mut self) {
+        let picks = self.scene.take_pick_candidates();
+        if picks > 0 {
+            crate::work::add(crate::work::Op::Pick, picks);
+        }
         let raw_events = self.scene.drain_events();
         for ev in raw_events {
             if self.handle_choice_scene_event(&ev) {

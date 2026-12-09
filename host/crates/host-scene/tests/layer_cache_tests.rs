@@ -331,6 +331,8 @@ fn pan_hits_the_cache_and_rest_rerasterizes_crisp() {
     pan(&mut scene, ViewportPhase::Update, 7.0, -3.0);
     let d = r.render_damage_bgra(&mut scene, 160, 120);
     assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (1, 0));
+    // Canvas is 140x100 px; shifting (+7, -3) exposes 140*3 + 7*97 = 1099 px.
+    assert_eq!(d.exposed_strip_px, 140 * 3 + 7 * 97);
     let decision = r.layer_cache_decision(CANVAS).expect("cached");
     assert!(decision.live);
     assert_eq!(decision.composite, Some(CacheComposite::Panned));

@@ -1,6 +1,9 @@
 //! Damage-clipped rendering must be indistinguishable from a full-frame
 //! raster: every retained pixel equals what a fresh full render produces.
 
+mod common;
+
+use common::fixture_font;
 use host_scene::{NodeId, NodeKind, Scene, SceneRenderer};
 use proptest::prelude::*;
 
@@ -82,6 +85,8 @@ fn color(c: u32) -> String {
 
 fn build(children: &[Child]) -> (Scene, Vec<NodeId>) {
     let mut scene = Scene::new();
+    // Without a font, text lays out no glyphs and paints nothing.
+    scene.register_font_data(fixture_font());
     let root = NodeId(1);
     scene.create_node(root, NodeKind::Box);
     scene.set_attr(root, "layout-w", "100%");
@@ -116,6 +121,7 @@ fn build(children: &[Child]) -> (Scene, Vec<NodeId>) {
                 scene.set_attr(id, "stroke-width", "2");
             }
             Kind::Text => {
+                scene.set_attr(id, "font-family", "IBM Plex Sans");
                 scene.set_attr(id, "color", &color(child.color | 0xFF));
                 scene.set_attr(id, "text-wrap", "nowrap");
                 scene.set_text(id, "Overflowing label text");
@@ -158,6 +164,7 @@ fn apply(scene: &mut Scene, ids: &[NodeId], mutation: &Mutation) {
     match mutation {
         Mutation::Fill(i, c) => {
             scene.set_attr(ids[*i], "fill", &color(*c));
+            scene.set_attr(ids[*i], "color", &color(*c | 0xFF));
             let layer = layer_of(ids[*i]);
             if scene.node(layer).is_some() {
                 scene.set_attr(layer, "layer-fill", &color(c.rotate_left(8)));
@@ -221,6 +228,33 @@ proptest! {
             let (_, _, actual) = renderer.bgra_frame().expect("retained frame");
             prop_assert!(actual == expected.as_slice(), "after {mutation:?}");
         }
+    }
+}
+
+#[test]
+fn text_overflowing_its_box_repaints_its_old_and_new_glyphs() {
+    let label = Child {
+        kind: Kind::Text,
+        x: 66,
+        y: 29,
+        w: 23,
+        h: 10,
+        color: 0xC000_0000,
+        radius: 0,
+        rotate: 0,
+    };
+    for text in ["Hi", "Overflowing label text, now longer"] {
+        let (mut scene, ids) = build(std::slice::from_ref(&label));
+        let mut renderer = SceneRenderer::new(160, 120);
+        scene.layout(DIP_W, DIP_H, 1.0);
+        renderer.render_damage_bgra(&mut scene, 160, 120);
+        scene.clear_damage();
+        apply(&mut scene, &ids, &Mutation::Text(0, text.to_owned()));
+        scene.layout(DIP_W, DIP_H, 1.0);
+        assert!(!renderer.render_damage_bgra(&mut scene, 160, 120).full);
+        let expected = scene.render_bgra_premul(160, 120).pixels;
+        let (_, _, actual) = renderer.bgra_frame().expect("retained frame");
+        assert!(actual == expected.as_slice(), "after setting {text:?}");
     }
 }
 

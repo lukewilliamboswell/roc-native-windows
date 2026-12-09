@@ -1344,8 +1344,7 @@ spec_step = |expr| {
 		}
 		("pointer-cancel", [locator]) => spec_locator(locator)
 		("key-press", [locator, Quoted(key, key_at)]) => {
-			allowed = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]
-			if (!allowed.contains(key)) return Err(spec_error(key_at, "Expected a named navigation key"))
+			if (!spec_key_name(key)) return Err(spec_error(key_at, "Expected a named key such as \"ArrowLeft\", \"Enter\" or \"Ctrl+ArrowUp\""))
 			spec_locator(locator).map_ok(|parts| parts.append(key))
 		}
 		("set-slider", [locator, value]) | ("expect-slider", [locator, value]) => {
@@ -1520,6 +1519,21 @@ spec_texts = |nodes, problem| {
 		}
 	}
 	Ok($fields)
+}
+
+## A `key-press` key: a navigation or activation key, or `+`, `-` or `0`,
+## after any `Ctrl+`, `Shift+` and `Alt+` prefixes.
+spec_key_name : Str -> Bool
+spec_key_name = |key| {
+	keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Enter", "Space", "Escape", "+", "-", "0"]
+	if keys.contains(key) {
+		Bool.True
+	} else {
+		match ["Ctrl+", "Shift+", "Alt+"].find_first(|prefix| key.starts_with(prefix) and key != prefix) {
+			Ok(prefix) => spec_key_name(key.drop_prefix(prefix))
+			Err(_) => Bool.False
+		}
+	}
 }
 
 spec_locator : SpecExpr -> Try(List(Str), SpecIssue)
@@ -3477,9 +3491,35 @@ expect {
 		"(test \"a\" (steps (pointer-move (image \"Preview\"))))",
 		"(test \"a\" (steps (pointer-up (image \"Preview\") outside outside)))",
 		"(test \"a\" (steps (key-press (image \"Preview\") \"Tab\")))",
+		"(test \"a\" (steps (key-press (test-id \"graph\") \"Ctrl+\")))",
+		"(test \"a\" (steps (key-press (test-id \"graph\") \"Meta+ArrowUp\")))",
+		"(test \"a\" (steps (key-press (test-id \"graph\") \"ctrl+ArrowUp\")))",
 		"(test \"a\" (steps (set-slider (slider \"Value\") 2147483648)))",
 	]
 	invalid.all(|source| spec_parse("input.scm", source).is_err())
+}
+
+## Key presses also name activation keys, the canvas zoom keys and
+## modifier combinations, and lower to the locator and the key.
+expect {
+	source =
+		\\(test "keys"
+		\\  (steps
+		\\    (key-press (test-id "graph") "Enter")
+		\\    (key-press (test-id "graph") "+")
+		\\    (key-press (test-id "graph") "Ctrl++")
+		\\    (key-press (test-id "graph") "Ctrl+Shift+ArrowUp")))
+	actual = match spec_parse("keys.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	expected = [
+		("key-press", ["1", "test-id", "graph", "Enter"]),
+		("key-press", ["1", "test-id", "graph", "+"]),
+		("key-press", ["1", "test-id", "graph", "Ctrl++"]),
+		("key-press", ["1", "test-id", "graph", "Ctrl+Shift+ArrowUp"]),
+	]
+	actual == expected
 }
 
 ## Canvas gestures lower to a locator, permille positions and their amounts.

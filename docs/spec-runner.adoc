@@ -53,7 +53,8 @@ Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-are
 `file-button`, `folder-button`, `file-drop-target`, `image`, `combo-box`, `list-box`, `radio-group`, `list-view`,
 `date-field`, `time-field`, `data-grid`, `tabs`, `toolbar`, `toolbar-button`,
 `progress-bar`, `progress-ring`, and `tree-view`.
-Use `(within OUTER INNER)` to narrow a
+`(test-id "chart")` finds the element that the app marks with
+`Engine.test_id("chart")`. Use `(within OUTER INNER)` to narrow a
 selector to a row or container. An action needs a unique match. Use
 `expect-text`, `expect-visible`, `expect-absent`, `expect-disabled` and
 `expect-checked` to inspect the current control state. Keep control
@@ -145,7 +146,8 @@ committed frame at an integer pixel coordinate from the upper left.
 
 Primitive scenes, such as a canvas, take wheel, pinch and drag gestures.
 They go through the same normalization as real input, with no OS
-in between. The locator names the primitive, usually by `test-id`.
+in between. The locator names the primitive, usually with
+`(test-id ...)` matching `Ui.canvas`'s `test_id` or `Engine.test_id`.
 Positions are permille of its box, 0–1000 per axis. Note that this
 differs from the 0–10000 used by the pointer steps above.
 
@@ -159,6 +161,19 @@ of the position, spreads them by `SCALE` in one frame, then lifts them.
 interactive canvas.
 * `(drag LOCATOR X0 Y0 X1 Y1 STEPS)` presses the primary button, makes
 `STEPS` equal moves (1–1000) and releases.
+* `(key-press LOCATOR KEY)` focuses the primitive, then presses and
+releases `KEY` through its scene. Focus already inside the primitive
+stays where it is. Otherwise it goes to the node inside that listens
+for keys, or else to the first node inside that Tab would reach. The
+scene's own keys therefore run as they do on the desktop: arrows, `Home`
+and `End` move between a canvas's marks, `Enter` and `Space` click the
+focused mark, button or toggle, and `Escape` leaves the marks. On an
+interactive canvas, `+`, `-` and `0` zoom and reset the view, and
+`Ctrl+` with an arrow pans it. `KEY` is one of `ArrowLeft`, `ArrowRight`,
+`ArrowUp`, `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown`, `Enter`,
+`Space`, `Escape`, `+`, `-` or `0`. It can have `Ctrl+`, `Shift+` and
+`Alt+` prefixes, as in `"Ctrl+ArrowUp"`. Custom surfaces take only the
+navigation keys, without prefixes.
 
 The runner holds the clock still for the whole of each gesture, so the
 results never depend on its speed: a pinch or drag leaves no inertia.
@@ -175,6 +190,8 @@ and follow its transforms.
 (pinch (test-id "chart") 250 500 1.5)
 (drag (test-id "chart") 200 500 800 500 10)
 (wheel (test-id "chart") 500 500 0 48)
+(key-press (test-id "chart") "ArrowRight")
+(key-press (test-id "chart") "Enter")
 (expect-canvas-pixel (test-id "chart") 12 40 "#2266CC" 8)
 ----
 

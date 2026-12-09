@@ -60,11 +60,14 @@ pub fn scale_bucket(scale: f64) -> i32 {
     }
 }
 
-/// Layer cache hits and misses (one per canvas per frame painted).
+/// Layer cache hits, misses and exposed pan strip pixels painted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayerCacheStats {
     pub hits: u64,
     pub misses: u64,
+    /// Newly exposed edge-strip device pixels rasterized during cached pans
+    /// (`Op::ExposedStripPx`).
+    pub exposed_strip_px: u64,
 }
 
 /// How a cache hit was composited.
@@ -434,6 +437,9 @@ impl LayerCaches {
                 strip = Pixmap::new(sw16, sh16);
             }
             self.render_into(&mut strip, e.origin.0 + sx, e.origin.1 + sy);
+            let strip_px = u64::from(sw16) * u64::from(sh16);
+            self.total.exposed_strip_px += strip_px;
+            self.this_frame.exposed_strip_px += strip_px;
             let src = strip.data_as_u8_slice();
             let dst = next.data_as_u8_slice_mut();
             let row = sw as usize * 4;
