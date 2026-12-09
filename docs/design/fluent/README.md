@@ -1,19 +1,21 @@
 # Fluent design specs
 
-The reference for how our custom-drawn controls should look and behave on Windows 11. Contributors and agents should read these before changing the Fluent tokens in `platform/FluentTokens.roc`, the pure-Roc control modules (`platform/FluentControls.roc`, `platform/FluentPickers.roc`, `platform/FluentCollections.roc`, `platform/FluentDataGrid.roc`, `platform/FluentLayout.roc`, `platform/FluentOverlays.roc`), the scene engine in `host/crates/host-scene/`, or its Win32 shell in `host/src/scene/`, and should write expect checks against the numbers here.
+The reference for how our custom-drawn controls should look and behave on Windows 11. Contributors and agents should read these before changing the Fluent tokens in `platform/FluentTokens.roc`, the six pure-Roc control modules (`platform/FluentControls.roc`, `platform/FluentPickers.roc`, `platform/FluentCollections.roc`, `platform/FluentDataGrid.roc`, `platform/FluentLayout.roc`, `platform/FluentOverlays.roc`), the scene engine in `host/crates/host-scene/`, or its Win32 shell (`SceneHost` and `OverlayBridge`) in `host/src/scene/`, and should write expect checks against the numbers here.
 
-## Files
+## Files and module map
 
-| Area | Files |
-|---|---|
-| Tokens | `tokens.json`: colours (Light / Dark / high-contrast map + the four contrast themes), elevation-border gradients, materials, type ramp, radii, strokes, shadows, motion |
-| Commands | `button.md`, `link.md`, `toolbar.md`, `menu.md` (context menu, menu button, menu bar, drop-down / split button) |
-| Choice | `checkbox.md` (incl. tri-state aggregate), `radio-group.md`, `toggle-switch.md`, `combo-box.md` (incl. the non-editable "choice" dropdown) |
-| Input | `text-field.md`, `search-box.md`, `range-slider.md` (incl. single Slider rules), `date-picker.md`, `time-picker.md` |
-| Collections | `list-view.md` (incl. report-style columns, ListBox), `tree-view.md`, `data-grid.md` |
-| Layout & containers | `expander.md`, `tabs.md`, `split-pane.md`, `scroll-view.md` |
-| Status | `info-bar.md`, `progress.md` (bar + ring), `badge.md` |
-| Overlays | `flyout.md` (shared popup surface rules), `tooltip.md`, `dialog.md` |
+| Area | Platform module | Spec files |
+|---|---|---|
+| Tokens | `platform/FluentTokens.roc` | `tokens.json`: colours (Light / Dark / high-contrast map + the four contrast themes), elevation-border gradients, materials, type ramp, radii, strokes, shadows, motion |
+| Commands | `platform/FluentControls.roc` | `button.md`, `link.md`, `toolbar.md` |
+| Choice | `platform/FluentControls.roc` | `checkbox.md` (incl. tri-state aggregate), `radio-group.md`, `toggle-switch.md`, `combo-box.md` (incl. the non-editable "choice" dropdown and `ListBox`) |
+| Input | `platform/FluentControls.roc` | `text-field.md` (incl. multiline `TextArea`), `search-box.md`, `range-slider.md` (incl. single `Slider` rules) |
+| Status & disclosure | `platform/FluentControls.roc` | `info-bar.md`, `progress.md` (bar + ring), `badge.md`, `expander.md`, `tabs.md` |
+| Pickers | `platform/FluentPickers.roc` | `date-picker.md`, `time-picker.md` |
+| Collections | `platform/FluentCollections.roc` | `list-view.md` (report-style columns & virtualised rows), `tree-view.md` |
+| Data grid | `platform/FluentDataGrid.roc` | `data-grid.md` (active cell, rectangular selection, in-place editing, TSV paste, column headers) |
+| Layout & containers | `platform/FluentLayout.roc` | `split-pane.md`, `scroll-view.md` (plus stacks, wrap, grid, panel and typography) |
+| Overlays | `platform/FluentOverlays.roc` | `menu.md` (context menu, menu button, cascading submenus), `flyout.md` (shared popup surface rules), `tooltip.md`, `dialog.md` |
 
 Each control file has the same five sections: anatomy & geometry, state matrix, interaction & keyboard, accessibility (UIA, incl. high contrast), edge cases. Each ends with a Sources line.
 

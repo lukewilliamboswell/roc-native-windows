@@ -5,9 +5,11 @@
 
 A Roc app describes a view and how events change its state. The
 Roc Signals engine owns the reactive state and emits incremental
-commands. The Rust host applies those commands to a tree of Win32
-controls. It translates native notifications into Roc events on the
-window thread.
+commands. The Rust host applies those commands to a retained scene of
+composable `prim-*` primitives (`SceneHost`) rendered onto the window's
+single DirectComposition surface (with a GDI fallback) and owned popup
+overlays (`OverlayBridge`). It translates Win32 input and UI Automation
+notifications into Roc events on the window thread.
 
 Worker jobs have their own Roc instances. The UI thread receives their
 results from the host event pump. Jobs run as fibers on a fixed set of
@@ -44,8 +46,8 @@ Windows Imaging Component decodes bounded images off the window thread.
 The image worker resamples large images to their display size and keeps
 the immutable source available for shader input. A separate Direct3D 11
 worker retains textures and coalesces pending changes for each view.
-It reads back the committed frame for compositing in the native child
-window. Screenshots and recordings use that same frame.
+It reads back the committed frame for compositing in the view surface.
+Screenshots and recordings use that same frame.
 
 [#incremental-sync]
 === Incremental sync
@@ -59,30 +61,24 @@ window leaves the others alone. In a window it changes, `Surface::sync_changed`
 does work in proportion to the change:
 
 * It syncs only the changed and created nodes and the parents whose
-  children changed. A text change syncs the control that shows the text.
-  A change inside a list, grid, tree, option list, toolbar or shader
-  syncs that control, which reads its own rows. A collection whose
-  subtree revision is unchanged since its last read skips its rows.
-* It restyles every control only when the palette changes. Otherwise it
-  restyles the synced controls. A panel whose background changes
-  restyles its subtree too, since its children sit on that colour.
-* It lays the window out again only when a synced node's layout
-  description changes: its text, label, children, visibility, size
-  attributes, font or native metrics. The layout then reuses every
-  measurement and placement except those of the changed nodes and their
-  ancestors. A column places only its changed children, and the children
-  after them only while a height change moves them. A changed leaf outside
-  a row that measures as it did changes nothing above it, so only the leaf
-  is placed. Arrange then moves only the controls whose placement or place
-  in tab order changed. A resize, a DPI or font change, or a change made
-  outside a sync, such as a data grid's status line, lays the window out
-  from scratch.
-* `SetWindowPos` clamps a child's top to 16 bits, so in content taller
-  than about 32,000 pixels a control far from the page is parked at the
-  clamp. The surface records where its layout wants it, and a scroll that
-  brings it within reach moves it there.
-* It saves and restores focus only when a node's children change or the
-  focused control or one of its ancestors changes.
+  children changed. A text change updates only the affected primitive
+  node. A change inside a list, data grid, tree, option list, canvas
+  layer or shader syncs that widget or layer, which reads only its own
+  changed rows or columns. A collection whose subtree revision is
+  unchanged since its last read skips its rows.
+* Semantic `@token` references resolve directly against the window's
+  active Fluent theme tokens inside `host-scene`, so switching Light,
+  Dark, High Contrast or custom palettes repaints the scene without
+  rebuilding controls or re-emitting per-control colour attributes.
+* Inside `SceneHost`, layout (`taffy`), text shaping (`parley`), paint
+  damage tracking, focus and scrolling (`prim-scroll`) operate directly
+  on the retained primitive tree over a single surface with zero
+  per-control child HWNDs and no 16-bit Win32 `SetWindowPos` coordinate
+  clamp. Only dirty subtrees re-layout and only damaged regions
+  re-rasterize.
+* For top-level layout updates and focus transitions, the host saves and
+  restores focus only when a node's children change or the focused node
+  or one of its ancestors changes.
 
 Raster updates land before the batch's one sync. An image whose pixels
 arrive shows them at its laid-out size, and the sync visits nothing else
@@ -387,7 +383,7 @@ xref:contributing.adoc#host-crates[Host crates] for the commands.
 | `host-net` | Read bound and write chunks; connect and I/O budgets; the StartTLS guard; close states; TLS record framing, handshake phases, `close_notify` and truncation, typed failures, PEM roots | `effects/tcp/` (Winsock, name lookup), `net/tls/` (SChannel, chain building)
 | `host-cmd` | Command-line quoting and the batch-file rule; the `PATH` name; the request wire; the environment block; the two bounded pipe buffers | `effects/cmd.rs`, `effects/cmd/launch.rs`, `effects/cmd/process.rs`
 | `host-spec-io` | Fixture formats; the transcript matcher and pacer; simulated connections and processes; a job's deterministic inputs; the recorder's format | `host/src/spec/`, `effects/tcp/simulated.rs`, `effects/cmd/simulated.rs`
-| `host-scene` | The retained tree of `prim-*` elements; layout, text, paint and rasterizing; pointer capture, move coalescing, focus and Tab order; text editing and its IME state; property transitions and damage | `host/src/scene/` (see <<composable-ui>>)
+| `host-scene` | The retained tree of `prim-*` elements (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`, `prim-text-edit`, `prim-image`, `prim-canvas`, `prim-layer`); flexbox/grid layout, text shaping, semantic `@token` resolution, paint, rasterizing and layer caching; pointer capture, move coalescing, viewport gestures, focus and Tab order; text editing and its IME state; property transitions and damage | `host/src/scene/` (see <<composable-ui>>)
 | `host-a11y` | The AccessKit tree built from a scene, text runs for UIA text ranges, and the translation of AccessKit actions back to scene actions | `host/src/scene/a11y.rs`
 |===
 
@@ -441,21 +437,23 @@ name its files; `models/README.md` lists them all.
 fibers, virtual memory, the thread environment block and APCs, and
 `models/worker_preempt.qnt` names their files. The wiring between
 crates stays there too: `workers.rs`, `worker_coordinator.rs` and the
-effect pool in `effects.rs`. So do windows, surfaces, shaders and the
-native controls not yet rebuilt from primitives (`host/src/controls/`,
-`host/src/theme/`). Each moves when it is next rewritten, by the same
-rules. The scene engine behind the composable primitives has already
-moved: see <<composable-ui>>.
+effect pool in `effects.rs`. So do top-level windows, backdrops, shaders, and the thin Win32 shell
+around `host-scene` (`host/src/scene/`), alongside any remaining
+transitional host helpers (`host/src/controls/`, `host/src/theme/`).
+Each moves when it is next rewritten, by the same rules. The scene
+engine behind the composable primitives has already moved: see
+<<composable-ui>>.
 
 [#composable-ui]
 == Composable UI Primitives
 
-Fluent 2 controls are built in Roc from five primitive elements and
-drawn by the host into the window's own surface, instead of being Win32
-common controls. The work splits into three layers, each testable
-without the one below it.
+Fluent 2 controls and retained vector graphics are built in Roc from
+eight primitive elements and drawn by the host into the window's own
+single DirectComposition surface (with a GDI fallback), instead of
+being Win32 common controls or per-control child HWNDs. The work splits
+into three layers, each testable without the one below it.
 
-=== Roc: tokens and controls
+=== Roc: tokens, primitives and controls
 
 * `platform/SystemFacts.roc` is the typed record of what the system says
   about appearance: Light or Dark, the High Contrast palette (the eight
@@ -463,19 +461,42 @@ without the one below it.
   colour, the DPI scale, reduced motion and the UI font. It also decodes
   the record from the wire.
 * `platform/FluentTokens.roc` derives the Fluent 2 design tokens from
-  those facts: colours, strokes, radii, type ramp and motion. Its values
-  match `docs/design/fluent/tokens.json`, which records WinUI 3's theme
+  those facts: colours, strokes, radii, type ramp, motion and
+  colour-blind-safe data-visualisation palettes. Its values match
+  `docs/design/fluent/tokens.json`, which records WinUI 3's theme
   resources.
 * `platform/Primitive.roc` holds the platform-private builders and wire
-  codecs for `prim-box`, `prim-text`, `prim-shape`, `prim-scroll` and
-  `prim-text-edit`: layout, paint, text, input and `a11y-*` attributes.
-* `platform/FluentControls.roc`, `platform/FluentPickers.roc`,
-  `platform/FluentCollections.roc`, `platform/FluentDataGrid.roc`,
-  `platform/FluentLayout.roc` and `platform/FluentOverlays.roc` compose
-  the controls from primitives and tokens, one per spec in
-  `docs/design/fluent/`. A control's look in each state, its keyboard
-  handling and its accessibility attributes are pure Roc. `Ui` exposes
-  them.
+  codecs for all eight primitives: `prim-box`, `prim-text`,
+  `prim-shape`, `prim-scroll`, `prim-text-edit`, `prim-image`,
+  `prim-canvas` and `prim-layer` (layout, paint, text, vector marks,
+  input and `a11y-*` attributes). Zero-waste static primitive builders
+  emit only non-default wire attributes and skip reactive signal
+  allocations for static properties, while semantic `@token` colour
+  references let controls resolve against the window's active Fluent
+  theme in the host without per-control `roc-system-facts` churn.
+* Six pure-Roc modules compose the Fluent 2 controls from primitives and
+  tokens, aligned with `docs/design/fluent/`. A control's look in each
+  state, its keyboard handling and its accessibility attributes are pure
+  Roc, and `Ui` exposes them:
+** `platform/FluentControls.roc`: leaf, command, input, status and
+   choice controls (buttons, links, toolbar, text fields, multiline text
+   areas, search box, checkboxes, toggle switches, radio groups, combo
+   box, list box, sliders, tabs, expander, badges, info bars, progress
+   bars/rings, dividers and icons).
+** `platform/FluentPickers.roc`: date and time pickers (`CivilDate`,
+   `CivilTime`, calendar grid and validation).
+** `platform/FluentCollections.roc`: virtualized report-style
+   `ListView` and hierarchical `TreeView` (row projection, column
+   widths, selection and keyboard navigation).
+** `platform/FluentDataGrid.roc`: editable `DataGrid` (active cell,
+   rectangular selection, in-place cell editing, rectangular TSV
+   clipboard paste and column header bar).
+** `platform/FluentLayout.roc`: layout containers (`vstack`, `hstack`,
+   `spacer`, `flex`, `wrap`, `grid`, `panel`, `scroll_view`,
+   `split_pane`) and typography (`text`, `text_with`, `status_text`).
+** `platform/FluentOverlays.roc`: overlay surfaces (menus, cascading
+   submenus, flyouts, tooltips and modal dialogs) marked with
+   `overlay-*` and `tooltip-*` wire attributes.
 
 The host sends the facts as the `roc-system-facts` event when the
 theme, contrast, accent, DPI, motion setting or font changes, so a
@@ -486,26 +507,43 @@ Failures that the codecs report are tag unions such as
 === Pure Rust: the scene and its accessibility tree
 
 `host-scene` owns the retained tree of primitives with no Win32 in it.
-It lays out with `taffy` (flexbox and grid), shapes and lays out text
-with `parley`, describes geometry with `kurbo` and brushes with
-`peniko`, and rasterizes on the CPU with `vello_cpu`. It also owns
+It lays out with `taffy` (flexbox and CSS Grid), shapes and lays out
+text with `parley` (including true single-line ellipsis truncation),
+describes geometry with `kurbo` and brushes with `peniko`, resolves
+semantic `@token` references against the active Fluent palette, and
+rasterizes on the CPU with `vello_cpu`. It also owns retained vector
+graphics canvases (`prim-canvas` and `prim-layer` columnar mark layers,
+binary column buffers, world/screen transforms, pan/zoom/inertia
+viewports and pixel layer caches), retained bitmaps (`prim-image`),
 pointer capture, move coalescing, focus and Tab order, the text editor
 and its IME composition state, property transitions and damage
-tracking. `models/scene_input.qnt` models those state machines and
-`tests/scene_input_model.rs` drives the crate with the model's actions.
+tracking. `models/scene_input.qnt` models input, focus and transitions
+(`tests/scene_input_model.rs`), and `models/scene_canvas.qnt` models
+canvases, buffers and viewport gestures (`tests/scene_canvas_model.rs`).
 
 `host-a11y` builds an `accesskit` tree from a scene and translates
 AccessKit actions back into scene actions. Its `ParleyAccessBridge`
 exposes laid-out text runs so screen readers get text ranges, caret
-and selection. Both crates follow the standing rules above: no
+and selection, and its canvas bridge exposes labelled vector marks as
+graphics symbols. Both crates follow the standing rules above: no
 `windows-sys`, no threads, no clocks, and time arrives as a number.
 
 === Win32: the thin shell
 
 `host/src/scene/` wraps the two crates for a window:
 
+* `SceneHost` (`mod.rs`) hosts the window's retained `Scene` and
+  `A11yShell` directly on the top-level window's single surface,
+  requiring zero per-control child HWNDs. Scene-native widget modules
+  project complex wire subtrees directly into `host-scene` without Win32
+  common controls: `choice.rs` (combo boxes and list boxes),
+  `collections.rs` (virtualized `ListView`, `TreeView` and `DataGrid`),
+  `split_pane.rs` (draggable splitters), `buffers.rs` (binary
+  `prim-layer` column buffers) and `manipulation.rs` (touch and
+  precision-touchpad gestures for `prim-canvas`).
 * `compositor.rs` presents the CPU-rasterized frame through
-  DirectComposition with premultiplied alpha. It loads `d3d11.dll` and
+  DirectComposition with premultiplied alpha directly over the window's
+  system material or shader backdrop. It loads `d3d11.dll` and
   `dcomp.dll` at run time and reaches DXGI through the device it
   creates, so no app gains a static import of any of them; without them
   it falls back to GDI `SetDIBitsToDevice`.
@@ -517,16 +555,22 @@ and selection. Both crates follow the standing rules above: no
 * `icu.rs` implements `host_scene::WordBreaker` with Windows' own
   `icu.dll`, loaded at run time, and falls back to
   `DefaultWordBreaker` where it is missing.
-* `fonts.rs` loads the system UI fonts once per process;
-  `system_facts.rs` reads the facts and encodes the `roc-system-facts`
-  event.
-* Overlays (menus, submenus, flyouts, tooltips and the combo box
-  drop-down) are borderless popup windows that each host a scene, kept
-  above their owner. A modal dialog disables its owner while it is open.
-  `models/scene_overlay.qnt` checks the overlay stack: owner disabling,
-  light dismiss, submenu nesting, focus restoration and pointer capture.
-  `models/scene_collections.qnt` checks the virtualized list and tree
-  views: viewport slices, keyboard navigation, collapse and UIA parity.
+* `fonts.rs` loads the system UI fonts once per process (and lazily
+  loads extended CJK/emoji fallbacks); `SceneHost` also loads packaged
+  `.ttf`/`.otf` font assets into `parley`; `system_facts.rs` reads the
+  facts and encodes the `roc-system-facts` event.
+* `OverlayBridge` (`overlay_bridge.rs`) and `OverlayStack`
+  (`overlay.rs`) reconcile `FluentOverlays.roc`'s `overlay-*` and
+  `tooltip-*` wire markers onto owned borderless popup surfaces
+  (`RocSceneOverlay`, each hosting its own scene) for menus, cascading
+  submenus, flyouts, tooltips and modal dialogs, plus `popup.rs` for
+  combo-box dropdowns. A modal dialog disables its owner while it is
+  open, and asynchronous dismissals report back to Roc via
+  `overlay-dismiss`. `models/scene_overlay.qnt` checks the overlay
+  stack: owner disabling, light dismiss, submenu nesting, focus
+  restoration and pointer capture. `models/scene_collections.qnt` checks
+  the virtualized list and tree views: viewport slices, keyboard
+  navigation, collapse and UIA parity.
 * Spec screenshots render the scene offscreen with `vello_cpu`, so a
   capture does not depend on the desktop session or the GPU.
 
@@ -587,8 +631,8 @@ running the pass, changes nothing and answers `WrongContext`.
 The core calls optional native code through those registrations, so a
 direct reference from the core cannot keep the optional implementation
 in every executable. Worker jobs receive the selected function pointers
-when scheduled. Core control accessibility stays enabled, and an editable
-grid brings its accessibility provider with it.
+when scheduled. Scene accessibility through `host-a11y` stays enabled
+for all controls, including collections and editable data grids.
 
 Use xref:apps.adoc#native-features[the feature configuration] to select
 implementations and state their grants. File choices and the grants in

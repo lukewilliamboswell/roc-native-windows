@@ -1,4 +1,4 @@
-= Win32 controls
+= UI controls
 
 Import `pf.Win` to use `Win.Ui` for controls, `Win.Files` for files and
 `Win.System` for system services. The standalone `pf.Ui` import also
@@ -79,7 +79,7 @@ for state, stores, and worker tasks.
 | Builder | Native role | Inputs
 | `Ui.vstack` | Vertical layout | Children, `spacing`, `padding` (`Uniform`, `Axes`, `Edges`), cross-axis `align`, and main-axis `justify` (`Start`, `Center`, `End`, `SpaceBetween`)
 | `Ui.hstack` | Horizontal layout | Children, `spacing`, `padding`, `stack_below`, cross-axis `align`, and main-axis `justify`
-| `Ui.spacer` | Flexible space | Expands to absorb leftover main-axis space inside a stack without creating a native control
+| `Ui.spacer` | Flexible space | Expands to absorb leftover main-axis space inside a stack without painting a visual element
 | `Ui.flex` | Weighted flex wrapper | Positive integer weight and child element for proportional space distribution inside a stack
 | `Ui.divider` | Hairline separator | `orientation` (`Horizontal`, `Vertical`)
 | `Ui.scroll_view` | Independent scroll container | Child content and optional `axis` (`Vertical`, `Horizontal`, `Both`), `width`, `height`, and `padding`
@@ -117,6 +117,7 @@ for state, stores, and worker tasks.
 | `Ui.data_grid` | Editable report grid | `label`, `columns`, table rows, optional `sort`, `density`, `height`, `on_paste`, and `label_visibility`
 | `Ui.asset_image` | Packaged image | Asset path, `description`, `width`, `height` and optional `fit`
 | `Ui.image` | Raster image | Raster source signal, `description`, `width`, `height` and optional `fit`
+| `Ui.canvas` | Retained vector canvas | World rectangle, `fit`, `y_axis`, optional `interaction` / `cache`, and `Ui.CanvasLayer` mark layers (`Rects`, `Lines`, `Shapes`, `Symbols`, `Labels`)
 | `Ui.shader_view` | Shader-drawn surface | Packaged pixel shader, `description`, size, optional textures and parameter signals
 | `Ui.slider` | Horizontal trackbar | Integer value signal, accessible `label`, `on_change`, optional range, step and focus reference
 |===
@@ -185,14 +186,15 @@ becomes the displayed selection when the handler updates that signal.
 `Ui.CivilDate.from_parts({ year, month, day })` validates a Gregorian date
 from 1753-01-01 through 9999-12-31, inclusive. It returns
 `YearOutOfRange` or `InvalidCalendarDate` on error. The date picker uses
-the Windows short-date format and renders the `NoDate` selection with
-its checkbox clear. The typed change handler receives `Date(date)` or
-`NoDate`.
+the Windows short-date format and renders the `NoDate` selection as an
+empty field showing its placeholder. The typed change handler receives
+`Date(date)` or `NoDate`.
 
 `Ui.CivilTime.from_parts({ hour, minute })` accepts clock hours 0–23 and
 minutes 0–59 and returns `InvalidClockTime` on error. The time picker
-uses the Windows short-time format and renders `NoTime` with its
-checkbox clear. The change handler receives `Time(time)` or `NoTime`.
+uses the Windows short-time format and renders `NoTime` as an empty
+field showing its placeholder. The change handler receives `Time(time)`
+or `NoTime`.
 The field displays an example in the Windows short-date or short-time format.
 Date input uses four-digit Gregorian years and also accepts ISO `YYYY-MM-DD`.
 Time input has minute precision and also accepts 24-hour `HH:MM`.
@@ -264,14 +266,14 @@ and rebuilds the tree's model in time linear in its nodes.
 
 `on_expand` receives a key and either `Expanded` or `Collapsed`. Write membership and any selection
 change in the same handler. If the app keeps a selected descendant when its
-branch collapses, the native caret moves to the collapsed ancestor and the
+branch collapses, keyboard focus moves to the collapsed ancestor and the
 descendant has no visible selection until it is revealed again.
 
 [#tabs]
 === Tabs
 
 `Ui.tabs(props, tabs, page)` displays a Fluent tab strip above the active
-page (using native styling in contrast themes). Set `style` to `Underline`
+page (using the Windows High Contrast system colors in contrast themes). Set `style` to `Underline`
 (default, with an accent active indicator bar) or `Segmented` (pill tray).
 Set `label_visibility: AccessibleOnly` on `tabs`, `list_view`, `data_grid`,
 `tree_view`, or `file_drop_target` to keep the accessible name for screen
@@ -414,15 +416,14 @@ on a row, even if it is already selected. Use
 row order in Roc.
 
 Show the order with `sort`, a signal of `Unsorted`, `Ascending(column)` or
-`Descending(column)`. The header item of that column shows the native sort
-arrow, which the host also draws in dark mode. The arrow does not reorder
+`Descending(column)`. The header item of that column shows a Fluent sort
+chevron in both light and dark modes. The chevron does not reorder
 rows: sort them in Roc, for example with the `sort` of `Ui.rows_by` or a
-table view's plan. A change of `sort` writes only the header. UI
-Automation exposes a header item's name and its Invoke pattern, which
-presses the column, but not the arrow: the Win32 header proxy leaves its
-`ItemStatus` empty and ignores annotations of it. When the order matters
-to a screen reader user, also say it in nearby text, such as a status bar.
-Specs check the arrow with `expect-sort`.
+table view's plan. A change of `sort` updates only the header. UI
+Automation exposes a header item's name, its Invoke pattern (which
+presses the column), and its spoken sort state (`Sorted ascending` or
+`Sorted descending` in `HelpText`). Specs check the sort state with
+`expect-sort`.
 
 [source,roc]
 ----
@@ -505,7 +506,7 @@ and at most 64 rows by 32 columns. A single active cell is the top-left
 corner for the pasted rectangle. A selected range must match the paste size.
 A paste that exceeds the mounted rows, includes read-only cells or has
 unequal line lengths returns a paste error before any cells change.
-Ctrl+V in the open cell editor uses the native EDIT clipboard behavior.
+Ctrl+V in the open cell editor pastes directly into the scene's text editor.
 
 [#native-styling]
 == Native styling
@@ -558,13 +559,13 @@ specs find it with `toggle-switch`.
 
 Push buttons (`Ui.button`, `Ui.file_button`, `Ui.folder_button`, and
 `Ui.copy_button`) share unified Fluent 4 DIP rounded styling in both light
-and dark modes (keeping native drawing in contrast themes). Set `emphasis`
-to `Standard` (default elevated surface), `Accent` (primary action filled
-with the window accent), or `Subtle` (quiet borderless action with rounded
-hover pill). Literal `&` characters in button, checkbox, radio, and drop-target
-captions are escaped automatically so they display as `&` rather than being
-swallowed as Win32 mnemonics. `Ui.toolbar` draws matching 4 DIP rounded
-hover/pressed pills for both icon and text-only commands.
+and dark modes (following the Windows High Contrast system colors in
+contrast themes). Set `emphasis` to `Standard` (default elevated
+surface), `Accent` (primary action filled with the window accent), or
+`Subtle` (quiet borderless action with rounded hover pill). Literal `&`
+characters in button, checkbox, radio, and drop-target captions display
+verbatim as `&`. `Ui.toolbar` draws matching 4 DIP rounded hover/pressed
+pills for both icon and text-only commands.
 
 Lists, list boxes, trees, grids and dropdowns select rows in the accent
 when the app sets an accent or palette. Report tables (`Ui.list_view` and
@@ -572,18 +573,13 @@ when the app sets an accent or palette. Report tables (`Ui.list_view` and
 accent-bar row selection, semantic cell tones, and pill badges in both light
 and dark modes. Other windows keep the system selection.
 
-Sliders and progress bars draw a Fluent track, an accent fill and a round
-slider thumb unless the window uses the light system palette. Progress
-marquees sweep an accent segment. Column headers, disabled buttons and
-disabled date and time fields use palette colors when dark or custom.
-
-Contrast themes keep native drawing for all of these. Custom drawing
-follows the window DPI, right to left layout, disabled state and focus
-cues.
-
-In dark windows, stock controls use the Windows dark control themes.
-Date picker calendars and toolbar icons keep their light drawing, and
-other controls may differ from the native dark style.
+All controls—including sliders, progress bars and rings, column headers,
+buttons, toolbars, date and time pickers, calendars, and overlays—render
+as Fluent 2 primitives through the window's scene engine (`SceneHost`
+and `OverlayBridge`). They follow Light, Dark, custom accents and
+palettes, the Windows High Contrast system color palette, window DPI,
+right-to-left layout, disabled state, reduced motion, and focus cues
+uniformly.
 
 `Ui.text_with` defaults to `Body` style, `PrimaryText` tone, `Start`
 alignment and `Natural` width. Other styles are `Caption`, `Heading`,
@@ -658,14 +654,13 @@ solid window color. Spec screenshots show a baked shader backdrop as on
 screen. They show a system material as the solid window color, since only
 the compositor can draw it.
 
-Each control on a window with a backdrop is a layered child window keyed
-on a color one step from the window color. That needs the Windows 10
-`supportedOS` entry, which the platform's application manifest declares.
-Text anti-aliases against the window color on a system material, which is
-why the window color follows the material's tone. With a custom palette,
-pick a window color near that tone. Hover and pressed fills never take the
-key color, so they never vanish into the material. On a shader backdrop,
-text, images, card corners and shadows draw over the baked bitmap itself.
+Controls are painted onto the window's single premultiplied-alpha
+DirectComposition surface (`SceneHost`) directly over the backdrop,
+with zero per-control child HWNDs. Text and rounded corners blend
+smoothly over both system materials (`Mica`, `MicaAlt`, `Acrylic`) and
+baked shader backdrops without color-keyed layered child windows. Where
+DirectComposition is unavailable, the host falls back to GDI rendering
+over the window color or baked shader bitmap.
 
 The Appearance example's Backdrop box switches between the materials and
 an accent glow shader (`examples/appearance/shaders/glow.hlsl`) that bakes
@@ -718,19 +713,15 @@ heading = Win.Ui.text_with("Reading list", page_title)
 ----
 
 `Ui.PackagedFontProps` defaults to `Regular` and also accepts `Bold`,
-`Italic`, or `BoldItalic`. Use a separate asset for each face. The GDI
-family name can differ from the filename and has a maximum of 31 UTF-16
-code units. The host selects the weight the file declares. `Bold` needs
-the bold style bit or at least SemiBold (600); `Regular` accepts any file
-without the bold bit, such as a Medium or SemiBold family. The text style supplies the size and fallback role. Windows
-registers the font privately for the app process. The host verifies the
-selected face against the file and uses the system role when the face
-cannot be loaded or selected, or when the text needs complex shaping or
-glyphs the packaged face lacks. Use a Windows system role for text
-that regularly mixes scripts. The native label retains its full text as
-its accessible name. To apply a packaged font across interactive controls as
-well, set `font` on `Ui.AppearanceProps` (with safe Segoe UI fallback if the
-asset cannot be loaded).
+`Italic`, or `BoldItalic`. Use a separate asset for each face. The font
+family name can differ from the filename, and the host loads the packaged
+`.ttf`/`.otf` asset directly into the scene's text shaper alongside the
+system UI fallback fonts. The text style supplies the size and fallback
+role. When a face cannot be loaded or lacks glyphs for a script, the
+scene falls back to the system UI font stack. Text elements retain their
+full text as their accessible name. To apply a packaged font across
+interactive controls as well, set `font` on `Ui.AppearanceProps` (with
+safe Segoe UI fallback if the asset cannot be loaded).
 
 The ordinary build, ZIP, and MSI asset flow carries the font. Check that
 its license permits redistribution and keep the license text alongside

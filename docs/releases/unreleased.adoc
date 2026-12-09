@@ -31,34 +31,55 @@ request that carries them, and the page's own handle stops working.
 preparation, whose state outlives the request. Files are copied, not
 moved, as before.
 
-== Fluent 2 controls built from primitives
+== Fluent 2 controls, retained graphics and single-surface DirectComposition
 
-* `Ui` controls are being rebuilt as Fluent 2 controls written in Roc
-(`platform/FluentControls.roc`, `platform/FluentPickers.roc`,
-`platform/FluentCollections.roc`, `platform/FluentDataGrid.roc`,
-`platform/FluentLayout.roc` and `platform/FluentOverlays.roc`) and drawn
-by the platform, in place of Win32 common controls. Each is composed from
-five primitive elements: `prim-box`, `prim-text`, `prim-shape`,
-`prim-scroll` and `prim-text-edit`. See "Composable UI Primitives" in the
-architecture guide.
+* `Ui` controls are now built as pure-Roc Fluent 2 controls across six
+modules — `platform/FluentControls.roc` (leaf, command, input, status,
+disclosure and choice controls), `platform/FluentPickers.roc` (date and
+time pickers), `platform/FluentCollections.roc` (virtualised report-style
+list views and tree views), `platform/FluentDataGrid.roc` (editable data
+grids), `platform/FluentLayout.roc` (layout containers, scroll views,
+split panes and typography) and `platform/FluentOverlays.roc` (menus,
+cascading submenus, flyouts, tooltips and modal dialogs) — in place of
+Win32 common controls. Each control is composed from eight primitive
+elements (`prim-box`, `prim-text`, `prim-shape`, `prim-scroll`,
+`prim-text-edit`, `prim-image`, `prim-canvas` and `prim-layer`). See
+"Composable UI Primitives" in the architecture guide.
 * Their look follows the specs in `docs/design/fluent/`, whose colours,
 sizes, timings, keys and UIA properties were read from WinUI 3's own
 theme resources, templates and automation peers.
 * Controls follow the system as it changes: Light or Dark, High
 Contrast colours, the accent colour, DPI, reduced motion and the UI
-font. The design tokens are derived from these in Roc
-(`platform/FluentTokens.roc`), and the host sends a change as soon as
-Windows reports it.
-* Two new pure crates hold the engine: `host-scene` (layout, text,
-CPU rendering, input, text editing and transitions) and `host-a11y`
-(the UI Automation tree through AccessKit). A thin Win32 layer presents
-frames through DirectComposition, falling back to GDI, routes IME
-composition, and takes word boundaries from Windows' `icu.dll`. Apps
+font. Design tokens are derived in `platform/FluentTokens.roc`, and
+semantic `@token` resolution lets primitives resolve colour tokens
+directly in `host-scene` against the window's active palette without
+per-control `roc-system-facts` re-derivation or wire churn. Zero-waste
+static primitive builders omit default attributes and avoid reactive
+signal allocations for static layout and paint properties.
+* Retained vector graphics canvases (`Ui.canvas` and `Ui.CanvasLayer`,
+backed by `prim-canvas` and `prim-layer`) draw world- and screen-space
+columnar mark layers (`Rects`, `Lines`, `Shapes`, `Symbols` and
+`Labels`) over binary column buffers, with interactive pan/zoom/inertia
+and precision-touchpad gestures, pixel layer caching, colour-blind-safe
+`Ui.data_viz` palettes, UIA mark exposure and `Ui.canvas_data_table`.
+* Two new pure crates hold the engine: `host-scene` (flexbox and CSS
+Grid layout, text shaping with true single-line ellipsis, CPU rendering,
+retained vector graphics and bitmaps, semantic `@token` resolution,
+input, text editing and transitions) and `host-a11y` (the UI Automation
+tree through AccessKit).
+* A thin Win32 shell (`SceneHost` and `OverlayBridge` in
+`host/src/scene/`) renders the entire window scene onto a single
+DirectComposition surface with premultiplied alpha and zero per-control
+child HWNDs (falling back to GDI where DirectComposition is
+unavailable), hosts owned borderless popup surfaces for overlays, routes
+IME composition, and takes word boundaries from Windows' `icu.dll`. Apps
 gain no static import of Direct3D, DirectComposition or ICU.
-* Two new Quint models check the overlays and the collections:
-`models/scene_overlay.qnt` (menus, submenus, flyouts, tooltips and the
-modal dialog's owner) and `models/scene_collections.qnt` (virtualized
-list and tree views and their UIA state).
+* Four Quint models check the scene engine: `models/scene_input.qnt`
+(pointer capture, focus, text editing and transitions),
+`models/scene_canvas.qnt` (canvases, binary buffers and viewport
+gestures), `models/scene_overlay.qnt` (menus, submenus, flyouts,
+tooltips and the modal dialog's owner) and `models/scene_collections.qnt`
+(virtualised list and tree views and their UIA state).
 * The host is built with fat LTO, one codegen unit and size
 optimisation, with only the layout and rendering features the scene
 uses, so apps are smaller.
