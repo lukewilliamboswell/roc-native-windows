@@ -623,7 +623,7 @@ impl Surface {
         self.sync_scene_media(tree, &BTreeSet::new(), &dirty, all)
     }
 
-    fn sync_scene_media(
+    pub(super) fn sync_scene_media(
         &mut self,
         tree: &Tree,
         dirty_images: &BTreeSet<Key>,
@@ -1871,6 +1871,7 @@ fn subtree_is_pure_primitive(tree: &Tree, key: Key) -> bool {
             | "ui-list-row"
             | "ui-list-cell"
             | "ui-tree-item"
+            | "ui-tree-node"
             | "ui-grid-column"
             | "ui-grid-row"
             | "ui-grid-cell"

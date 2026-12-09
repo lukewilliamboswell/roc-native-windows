@@ -81,7 +81,15 @@ Ui := [].{
 	## Configure the app's outermost window or declare a member of `Ui.windows`.
 	window : WindowProps(ctx), Elem(ctx) -> Elem(ctx)
 	window = |props, content| {
-		body = Engine.element("ui-window-content", [], [content])
+		root = Primitive.static_scroll(
+			{
+				axis: Y,
+				layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Pct(100.0) },
+				extra_attrs: [Engine.attr("spec-kind", "window-scroll")],
+			},
+			[content],
+		)
+		body = Engine.element("ui-window-content", [], [root])
 		chrome = match props.status_bar {
 			NoStatusBar => []
 			StatusBar(bar) => [
@@ -169,41 +177,50 @@ Ui := [].{
 			dialog_content = match props.footer {
 				NoFooter => Engine.element(
 					"ui-dialog-content",
+					[],
 					[
-						Engine.attr_s("padding", has_subtitle.map(|show| if (show) "20" else "0")),
-						Engine.attr_s("spacing", has_subtitle.map(|show| if (show) "12" else "8")),
-						Engine.attr_s("align", has_subtitle.map(|show| if (show) "stretch" else "start")),
+						Primitive.static_box(
+							{
+								layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
+								extra_attrs: [
+									Engine.attr_s("layout-pad", has_subtitle.map(|show| if (show) "20,20,20,20" else "0,0,0,0")),
+									Engine.attr_s("layout-gap", has_subtitle.map(|show| if (show) "12" else "8")),
+									Engine.attr_s("layout-align", has_subtitle.map(|show| if (show) "stretch" else "start")),
+								],
+							},
+							[header, content],
+						),
 					],
-					[header, content],
 				)
 				Footer(footer_content) => Engine.element(
 					"ui-dialog-content",
+					[],
 					[
-						Engine.attr("padding", "0"),
-						Engine.attr("spacing", "0"),
-						Engine.attr("align", "stretch"),
-					],
-					[
-						Engine.element(
-							"ui-vstack",
+						Primitive.static_box(
+							{ layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0) } },
 							[
-								Engine.attr("padding", "20"),
-								Engine.attr("spacing", "12"),
-								Engine.attr("stack-below", "0"),
-								Engine.attr("align", "stretch"),
+								FluentLayout.hosted_vstack(
+									{ padding: 20, spacing: 12, align: Stretch },
+									[header, content],
+								),
+								Primitive.static_box(
+									{
+										layout: Primitive.Layout.{
+											dir: Column,
+											align: Stretch,
+											w: Pct(100.0),
+											pad: Primitive.edges_all(16.0),
+										},
+										paint: Primitive.Paint.{
+											fill_token: "@layer.default",
+											border_token: "@stroke.divider",
+											border_width: PerEdge(Primitive.Edges.{ top: 1.0, right: 0.0, bottom: 0.0, left: 0.0 }),
+										},
+										extra_attrs: [Engine.attr("spec-kind", "panel")],
+									},
+									[footer_content],
+								),
 							],
-							[header, content],
-						),
-						Engine.element(
-							"ui-panel",
-							[
-								Engine.attr("surface", "inset"),
-								Engine.attr("border", "top-subtle"),
-								Engine.attr("radius", "0"),
-								Engine.attr("fill", "true"),
-								Engine.attr("padding", "16"),
-							],
-							[footer_content],
 						),
 					],
 				)
@@ -256,19 +273,19 @@ Ui := [].{
 
 	## Lay out children vertically.
 	vstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
-	vstack = |props, children| stack("ui-vstack", props, children)
+	vstack = |props, children| FluentLayout.hosted_vstack(fluent_stack_props(props), children)
 
 	## Lay out children horizontally, or vertically below a configured width in DIP.
 	hstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
-	hstack = |props, children| stack("ui-hstack", props, children)
+	hstack = |props, children| FluentLayout.hosted_hstack(fluent_stack_props(props), children)
 
 	## A transparent flexible spacer that absorbs leftover space along a stack's main axis.
 	spacer : () -> Elem(ctx)
-	spacer = || Engine.element("ui-spacer", [], [])
+	spacer = || FluentLayout.hosted_spacer()
 
 	## Give a child a weighted share of leftover space along its parent stack's main axis.
 	flex : U32, Elem(ctx) -> Elem(ctx)
-	flex = |weight, child| Engine.element("ui-flex", [Engine.attr("weight", weight.max(1).to_str())], [child])
+	flex = |weight, child| FluentLayout.hosted_flex(weight, child)
 
 	## Orientation of a hairline divider.
 	DividerOrientation : [Horizontal, Vertical]
@@ -280,15 +297,7 @@ Ui := [].{
 
 	## A subtle 1px hairline separator drawn in the resolved palette divider color.
 	divider : DividerProps -> Elem(ctx)
-	divider = |props| FluentControls.with_system_facts(
-		|facts, facts_attr| FluentControls.divider(
-			{
-				orientation: props.orientation,
-				extra_attrs: [facts_attr],
-			},
-			facts.map(FluentTokens.derive),
-		),
-	)
+	divider = |props| FluentControls.hosted_divider({ orientation: props.orientation })
 
 	## Scrollable axis or axes of a `Ui.scroll_view`.
 	ScrollAxis : [Vertical, Horizontal, Both]
@@ -303,15 +312,14 @@ Ui := [].{
 
 	## Mount content inside an independently scrollable viewport container.
 	scroll_view : ScrollViewProps, Elem(ctx) -> Elem(ctx)
-	scroll_view = |props, content| Engine.element(
-		"ui-scroll-view",
-		[
-			Engine.attr("axis", scroll_axis_word(props.axis)),
-			Engine.attr("height", size_spec_word(props.height)),
-			Engine.attr("width", size_spec_word(props.width)),
-			Engine.attr("padding", padding_word(props.padding)),
-		],
-		[content],
+	scroll_view = |props, content| FluentLayout.hosted_scroll_view(
+		{
+			axis: props.axis,
+			height: props.height,
+			width: props.width,
+			padding: fluent_padding(props.padding),
+		},
+		content,
 	)
 
 	## Flow-wrapping layout properties in device-independent pixels.
@@ -323,13 +331,12 @@ Ui := [].{
 
 	## Lay out children left-to-right, wrapping onto the next line when a child exceeds the available width.
 	wrap : WrapProps, List(Elem(ctx)) -> Elem(ctx)
-	wrap = |props, children| Engine.element(
-		"ui-wrap",
-		[
-			Engine.attr("spacing-x", props.spacing_x.to_str()),
-			Engine.attr("spacing-y", props.spacing_y.to_str()),
-			Engine.attr("padding", padding_word(props.padding)),
-		],
+	wrap = |props, children| FluentLayout.hosted_wrap(
+		{
+			spacing_x: props.spacing_x,
+			spacing_y: props.spacing_y,
+			padding: fluent_padding(props.padding),
+		},
 		children,
 	)
 
@@ -346,14 +353,13 @@ Ui := [].{
 
 	## Lay out children in equal-width column tracks with equalized row heights.
 	grid : GridProps, List(Elem(ctx)) -> Elem(ctx)
-	grid = |props, children| Engine.element(
-		"ui-grid",
-		[
-			Engine.attr("columns", grid_columns_word(props.columns)),
-			Engine.attr("column-gap", props.column_gap.to_str()),
-			Engine.attr("row-gap", props.row_gap.to_str()),
-			Engine.attr("padding", padding_word(props.padding)),
-		],
+	grid = |props, children| FluentLayout.hosted_grid(
+		{
+			columns: props.columns,
+			column_gap: props.column_gap,
+			row_gap: props.row_gap,
+			padding: fluent_padding(props.padding),
+		},
 		children,
 	)
 
@@ -371,16 +377,16 @@ Ui := [].{
 
 	## Mount two resizable panes separated by an interactive splitter bar.
 	split_pane : SplitPaneProps, Elem(ctx), Elem(ctx) -> Elem(ctx)
-	split_pane = |props, primary, secondary| Engine.element(
-		"ui-split-pane",
-		[
-			Engine.attr("orientation", split_orientation_word(props.orientation)),
-			Engine.attr("initial-primary", props.initial_primary.to_str()),
-			Engine.attr("min-primary", props.min_primary.to_str()),
-			Engine.attr("min-secondary", props.min_secondary.to_str()),
-			Engine.attr("height", size_spec_word(props.height)),
-		],
-		[primary, secondary],
+	split_pane = |props, primary, secondary| FluentLayout.hosted_uncontrolled_split_pane(
+		{
+			orientation: props.orientation,
+			initial_primary: props.initial_primary,
+			min_primary: props.min_primary,
+			min_secondary: props.min_secondary,
+			height: props.height,
+		},
+		primary,
+		secondary,
 	)
 
 	## Surface fill of a panel: inset layer, elevated card, accent tint,
@@ -405,27 +411,19 @@ Ui := [].{
 	}
 
 	panel : PanelProps, Elem(ctx) -> Elem(ctx)
-	panel = |props, content| Engine.element(
-		"ui-panel",
-		[
-			Engine.attr("surface", panel_surface_word(props.surface)),
-			Engine.attr("border", panel_border_word(props.border)),
-			Engine.attr("radius", props.radius.to_str()),
-			Engine.attr("fill", bool_word(props.width == Fill)),
-			Engine.attr("width", size_spec_word(props.width)),
-			Engine.attr("min-width", props.min_width.to_str()),
-			Engine.attr("max-width", props.max_width.to_str()),
-			Engine.attr("height", size_spec_word(props.height)),
-			Engine.attr("min-height", props.min_height.to_str()),
-			Engine.attr("padding", padding_word(props.padding)),
-		]
-			.concat(
-				match props.surface {
-					ShaderSurface(shader) => [Engine.attr("backdrop", backdrop_word(ShaderBackdrop(shader)))]
-					_ => []
-				},
-			),
-		[content],
+	panel = |props, content| FluentLayout.hosted_panel(
+		{
+			surface: fluent_panel_surface(props.surface),
+			border: props.border,
+			padding: fluent_padding(props.padding),
+			width: props.width,
+			min_width: props.min_width,
+			max_width: props.max_width,
+			height: props.height,
+			min_height: props.min_height,
+			radius: props.radius,
+		},
+		content,
 	)
 
 	## A label whose text follows a signal.
@@ -598,27 +596,14 @@ Ui := [].{
 
 	## A Fluent 2 command toolbar.
 	toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)) -> Elem(ctx)
-	toolbar = |props, items| FluentControls.with_system_facts(
-		|facts, facts_attr| FluentControls.toolbar(
-			{
-				label: props.label.lift(),
-				extra_attrs: [facts_attr],
+	toolbar = |props, items| FluentControls.hosted_toolbar(
+		{ label: props.label },
+		fresh_map(
+			items,
+			|item| match item {
+				ToolbarCommand(btn) => ToolbarCommand(btn)
+				ToolbarSeparator => ToolbarSeparator
 			},
-			fresh_map(
-				items,
-				|item| match item {
-					ToolbarCommand(btn) => ToolbarCommand({
-						key: btn.key,
-						title: btn.title.lift(),
-						on_press: btn.on_press.lift(),
-						enabled: btn.enabled.lift(),
-						icon: btn.icon.lift(),
-						tooltip: btn.tooltip.lift(),
-					})
-					ToolbarSeparator => ToolbarSeparator
-				},
-			),
-			facts.map(FluentTokens.derive),
 		),
 	)
 
@@ -683,17 +668,13 @@ Ui := [].{
 
 	## A check box with a text label.
 	checkbox : Signal(ctx, Str), CheckboxProps(ctx) -> Elem(ctx)
-	checkbox = |title, props| FluentControls.with_system_facts_handler(
-		|facts, on_facts| FluentControls.checkbox(
-			title.lift(),
-			{
-				checked: props.checked.lift(),
-				on_change: props.on_change.lift(),
-				enabled: props.enabled.lift(),
-				on_system_facts: Handle(on_facts),
-			},
-			facts.map(FluentTokens.derive),
-		),
+	checkbox = |title, props| FluentControls.hosted_checkbox(
+		title,
+		{
+			checked: props.checked,
+			on_change: props.on_change,
+			enabled: props.enabled,
+		},
 	)
 
 	## A toggle switch sends its new on state as a Bool.
@@ -705,17 +686,13 @@ Ui := [].{
 
 	## An on/off switch with a text label. Assistive technology sees a check box.
 	toggle_switch : Signal(ctx, Str), ToggleSwitchProps(ctx) -> Elem(ctx)
-	toggle_switch = |title, props| FluentControls.with_system_facts_handler(
-		|facts, on_facts| FluentControls.toggle_switch(
-			title.lift(),
-			{
-				checked: props.checked.lift(),
-				on_change: props.on_change.lift(),
-				enabled: props.enabled.lift(),
-				on_system_facts: Handle(on_facts),
-			},
-			facts.map(FluentTokens.derive),
-		),
+	toggle_switch = |title, props| FluentControls.hosted_toggle_switch(
+		title,
+		{
+			checked: props.checked,
+			on_change: props.on_change,
+			enabled: props.enabled,
+		},
 	)
 
 	## The rendered state of an aggregate check box.
@@ -729,17 +706,13 @@ Ui := [].{
 
 	## An activation requests true from Unchecked or Mixed and false from Checked.
 	aggregate_checkbox : Signal(ctx, Str), AggregateCheckboxProps(ctx) -> Elem(ctx)
-	aggregate_checkbox = |title, props| FluentControls.with_system_facts_handler(
-		|facts, on_facts| FluentControls.aggregate_checkbox(
-			title.lift(),
-			{
-				state: props.state.lift(),
-				on_change: props.on_change.lift(),
-				enabled: props.enabled.lift(),
-				on_system_facts: Handle(on_facts),
-			},
-			facts.map(FluentTokens.derive),
-		),
+	aggregate_checkbox = |title, props| FluentControls.hosted_aggregate_checkbox(
+		title,
+		{
+			state: props.state,
+			on_change: props.on_change,
+			enabled: props.enabled,
+		},
 	)
 
 	## A Gregorian calendar date in the inclusive range 1753-01-01 through 9999-12-31.
@@ -861,17 +834,13 @@ Ui := [].{
 
 	## Show a Fluent 2 progress indicator. Idle keeps its space and hides the indicator.
 	progress_bar : Signal(ctx, Progress), ProgressBarProps(ctx) -> Elem(ctx)
-	progress_bar = |progress, props| FluentControls.with_system_facts(
-		|facts, facts_attr| FluentControls.progress(
-			progress.lift().map(fluent_progress),
-			{
-				label: props.label.lift(),
-				height: props.height,
-				tone: props.tone.lift(),
-				extra_attrs: [facts_attr],
-			},
-			facts.map(FluentTokens.derive),
-		),
+	progress_bar = |progress, props| FluentControls.hosted_progress_bar(
+		progress.map(fluent_progress),
+		{
+			label: props.label,
+			height: props.height,
+			tone: props.tone,
+		},
 	)
 
 	ProgressRingProps(ctx) := {
@@ -883,17 +852,13 @@ Ui := [].{
 	## Show a Fluent 2 progress ring (32 DIPs by default, 16 at least). Idle
 	## keeps its space and hides the ring; Indeterminate spins it.
 	progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx) -> Elem(ctx)
-	progress_ring = |progress, props| FluentControls.with_system_facts(
-		|facts, facts_attr| FluentControls.progress_ring(
-			progress.lift().map(fluent_progress),
-			{
-				label: props.label.lift(),
-				size: props.size,
-				tone: props.tone.lift(),
-				extra_attrs: [facts_attr],
-			},
-			facts.map(FluentTokens.derive),
-		),
+	progress_ring = |progress, props| FluentControls.hosted_progress_ring(
+		progress.map(fluent_progress),
+		{
+			label: props.label,
+			size: props.size,
+			tone: props.tone,
+		},
 	)
 
 	## Read-only surfaces stay out of keyboard traversal by default.
@@ -958,20 +923,16 @@ Ui := [].{
 
 	## A horizontal Fluent 2 slider controlled by an integer signal.
 	slider : Signal(ctx, I32), SliderProps(ctx) -> Elem(ctx)
-	slider = |value, props| FluentControls.with_system_facts_handler(
-		|facts, on_facts| FluentControls.slider(
-			value.lift(),
-			{
-				label: props.label.lift(),
-				on_change: props.on_change.lift(),
-				range: props.range,
-				step: props.step,
-				enabled: props.enabled.lift(),
-				reference: props.reference,
-				on_system_facts: Handle(on_facts),
-			},
-			facts.map(FluentTokens.derive),
-		),
+	slider = |value, props| FluentControls.hosted_slider(
+		value,
+		{
+			label: props.label,
+			on_change: props.on_change,
+			range: props.range,
+			step: props.step,
+			enabled: props.enabled,
+			reference: props.reference,
+		},
 	)
 
 	## Inclusive integer bounds for a dual-handle `Ui.range_slider`.
@@ -992,29 +953,25 @@ Ui := [].{
 
 	## A Fluent 2 dual-handle range slider with an optional inline distribution histogram preview.
 	range_slider : Signal(ctx, RangeValue), RangeSliderProps(ctx) -> Elem(ctx)
-	range_slider = |value, props| FluentControls.with_system_facts_handler(
-		|facts, on_facts| {
-			raw_value = value.lift().map(|v| { low: v.low, high: v.high })
-			on_change = props.on_change.lift().from_payload_by(
-				Engine.const({}),
-				|_, next| Ui.RangeValue.{ low: next.low, high: next.high },
-			)
-			FluentControls.range_slider(
-				raw_value,
-				{
-					reference: props.reference,
-					label: props.label.lift(),
-					range: props.range,
-					step: props.step,
-					bins: props.bins.lift(),
-					enabled: props.enabled.lift(),
-					on_change,
-					on_system_facts: Handle(on_facts),
-				},
-				facts.map(FluentTokens.derive),
-			)
-		},
-	)
+	range_slider = |value, props| {
+		raw_value = value.map(|v| { low: v.low, high: v.high })
+		on_change = props.on_change.from_payload_by(
+			Engine.const({}),
+			|_, next| Ui.RangeValue.{ low: next.low, high: next.high },
+		)
+		FluentControls.hosted_range_slider(
+			raw_value,
+			{
+				reference: props.reference,
+				label: props.label,
+				range: props.range,
+				step: props.step,
+				bins: props.bins,
+				enabled: props.enabled,
+				on_change,
+			},
+		)
+	}
 
 	## A stable native option key and its display label.
 	Choice := { key : Str, label : Str }
@@ -1131,24 +1088,20 @@ Ui := [].{
 	## Select a required key from a group of Fluent 2 radio buttons. The
 	## radios and their keys are fixed for the group's lifetime.
 	radio_group : RadioGroupProps(ctx), List(Radio(ctx)) -> Elem(ctx)
-	radio_group = |props, items| FluentControls.with_system_facts(
-		|facts, facts_attr| FluentControls.radio_group(
-			{
-				label: props.label.lift(),
-				selected: props.selected.lift(),
-				on_select: props.on_select.lift(),
-				enabled: props.enabled.lift(),
-				extra_attrs: [facts_attr],
+	radio_group = |props, items| FluentControls.hosted_radio_group(
+		{
+			label: props.label,
+			selected: props.selected,
+			on_select: props.on_select,
+			enabled: props.enabled,
+		},
+		fresh_map(
+			items,
+			|item| {
+				key: item.key,
+				label: item.label,
+				enabled: item.enabled,
 			},
-			fresh_map(
-				items,
-				|item| {
-					key: item.key,
-					label: item.label.lift(),
-					enabled: item.enabled.lift(),
-				},
-			),
-			facts.map(FluentTokens.derive),
 		),
 	)
 
@@ -1294,40 +1247,33 @@ Ui := [].{
 	## Use the selected key to mount the active page, for example with Engine.switch.
 	tabs : TabsProps(ctx), List(Tab(ctx)), Elem(ctx) -> Elem(ctx)
 	tabs = |props, items, page| {
-		strip = FluentControls.with_system_facts(
-			|facts, facts_attr| FluentControls.tab_strip(
-				{
-					label: props.label.lift(),
-					selected: props.selected.lift(),
-					on_select: props.on_select.lift(),
-					style: props.style,
-					label_visibility: props.label_visibility,
-					extra_attrs: [facts_attr],
+		strip = FluentControls.hosted_tabs_strip(
+			{
+				label: props.label,
+				selected: props.selected,
+				on_select: props.on_select,
+				style: props.style,
+				label_visibility: props.label_visibility,
+			},
+			fresh_map(
+				items,
+				|item| {
+					key: item.key,
+					label: item.label,
+					badge: item.badge,
+					icon: item.icon,
 				},
-				fresh_map(
-					items,
-					|item| {
-						key: item.key,
-						label: item.label.lift(),
-						badge: item.badge.lift(),
-						icon: item.icon.lift(),
-					},
-				),
-				facts.map(FluentTokens.derive),
 			),
 		)
-		Engine.element(
-			"ui-vstack",
-			[
-				Engine.attr("spacing", "0"),
-				Engine.attr("padding", "0"),
-				Engine.attr("stack-below", "0"),
-				Engine.attr("align", "stretch"),
-				Engine.attr("justify", "start"),
-				Engine.attr("spec-kind", "tabs"),
-				Engine.attr_s("spec-label", props.label),
-				Engine.attr_s("spec-selected", props.selected),
-			],
+		Primitive.static_box(
+			{
+				layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0) },
+				extra_attrs: [
+					Engine.attr("spec-kind", "tabs"),
+					Engine.attr_s("spec-label", props.label),
+					Engine.attr_s("spec-selected", props.selected),
+				],
+			},
 			[strip, page],
 		)
 	}
@@ -1346,18 +1292,16 @@ Ui := [].{
 
 	## Mount content inside a native file drop target.
 	file_drop_target : FileDropTargetProps(ctx), Elem(ctx) -> Elem(ctx)
-	file_drop_target = |props, content|
-		Engine.element(
-			"ui-file-drop-target",
-			[
-				Engine.attr_s("label", props.label),
-				Engine.attr("drop-style", drop_style_word(props.style)),
-				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
-				Engine.attr("radius", props.radius.to_str()),
-				Engine.on_files(Drop, props.on_files),
-			],
-			[content],
-		)
+	file_drop_target = |props, content| FluentLayout.hosted_file_drop_target(
+		{
+			label: props.label,
+			on_files: props.on_files,
+			style: props.style,
+			label_visibility: props.label_visibility,
+			radius: props.radius,
+		},
+		content,
+	)
 
 	## A display label and allowed file extensions (without leading dots) for a file picker.
 	FileFilter : Files.FileFilter
@@ -1620,35 +1564,36 @@ Ui := [].{
 
 	## Draw one precompiled ps_5_0 pixel shader into a native child view.
 	shader_view : ShaderViewProps(ctx) -> Elem(ctx)
-	shader_view = |props| Engine.element(
-		"ui-shader-view",
-		[
-			Engine.attr("shader", props.shader),
-			Engine.attr("height", props.height.to_str()),
-			Engine.attr_s("texture", props.texture.map(shader_texture)),
-			Engine.attr_s("second-texture", props.second_texture.map(shader_texture)),
-			Engine.attr_s("parameters", props.parameters.map(shader_parameters)),
-			Engine.attr("sampling", if (props.sampling == Nearest) "nearest" else "linear"),
-		]
-			.concat(shader_width_attrs(props.width))
-			.concat(graphic_attributes(props.description))
-			.concat(Ui.surface_input(props.input)),
-		[shader_raster("0", props.texture), shader_raster("1", props.second_texture)],
-	)
+	shader_view = |props| FluentLayout.hosted_shader_view({
+		description: fluent_graphic_description(props.description),
+		shader: props.shader,
+		width: match props.width {
+			Fixed(dip) => Fixed(dip)
+			Fill => Fill
+		},
+		height: props.height,
+		texture: props.texture.map(shader_texture),
+		second_texture: props.second_texture.map(shader_texture),
+		parameters: props.parameters.map(fluent_shader_parameters),
+		sampling: props.sampling,
+		extra_attrs: Ui.surface_input(props.input),
+		attachments: [shader_raster("0", props.texture), shader_raster("1", props.second_texture)],
+	})
 
 	## An image's accessible label and dimensions in device-independent pixels.
 	AssetImageProps(ctx) := { description : GraphicDescription(ctx), width : U32, height : U32, fit : [Stretch, Contain] ?? Stretch }
 
 	## Show a packaged PNG, JPEG or BMP. An empty path clears the image.
 	asset_image : Signal(ctx, Str), AssetImageProps(ctx) -> Elem(ctx)
-	asset_image = |path, props|
-		Engine.element(
-			"ui-asset-image",
-			[Engine.attr_s("asset", path), Engine.attr_s("graphic-present", path.map(|name| bool_word(!name.is_empty())))]
-				.concat(image_attributes(props.width, props.height, props.fit == Contain))
-				.concat(graphic_attributes(props.description)),
-			[],
-		)
+	asset_image = |path, props| FluentLayout.hosted_asset_image(
+		path,
+		{
+			description: fluent_graphic_description(props.description),
+			width: props.width,
+			height: props.height,
+			fit: props.fit,
+		},
+	)
 
 	## Immutable image data in sRGB with straight (unpremultiplied) RGBA input.
 	Raster :: { data : [Raw({ width : U32, height : U32, rgba : List(U8) }), Decoded(Engine.File)] }.{
@@ -1709,9 +1654,15 @@ Ui := [].{
 	image : Signal(ctx, ImageSource), ImageProps(ctx) -> Elem(ctx)
 	image = |source, props| {
 		raster_input = Ui.with_raster_binding(source, |bind, attachment| Engine.element("ui-image-raster", [bind], [attachment]))
-		attrs = image_attributes(props.width, props.height, props.fit == Contain)
-		present = Engine.attr_s("graphic-present", source.map(|current| bool_word(current != NoImage)))
-		Engine.element("ui-image", attrs.append(present).concat(graphic_attributes(props.description)).concat(Ui.surface_input(props.input)), [raster_input])
+		FluentLayout.hosted_image({
+			description: fluent_graphic_description(props.description),
+			width: props.width,
+			height: props.height,
+			fit: props.fit,
+			present: source.map(|current| current != NoImage),
+			extra_attrs: Ui.surface_input(props.input),
+			attachments: [raster_input],
+		})
 	}
 
 	## Bind raster data to a native image or shader slot through a host service command.
@@ -1988,69 +1939,50 @@ Ui := [].{
 	canvas : CanvasProps(ctx), List(CanvasLayer(ctx)) -> Elem(ctx)
 	canvas = |props, layers| {
 		specs = layers.map(Primitive.layer_spec)
-		world = props.world
-		fit = props.fit
-		y_axis = props.y_axis
-		cache = props.cache
-		threshold = props.a11y_threshold
-		test_id = props.test_id
 		layout = Engine.const(canvas_layout(props.width, props.height))
-		interaction = props.interaction
-		role = match interaction {
+		role = match props.interaction {
 			ReadOnly => Image
 			Interactive(_) => GraphicsDocument
 		}
 		a11y = canvas_a11y(props.description, role)
-		FluentControls.with_system_facts(
-			|facts, facts_attr| {
-				ring = facts.map(
-					|current| {
-						t = FluentTokens.derive(current)
-						FocusRing({ outer: t.focus_outer, inner: t.focus_inner })
+		extra_attrs = if (props.test_id == "") [] else [Engine.test_id(props.test_id)]
+		mounted = specs.map(Primitive.mount_layer)
+		match props.interaction {
+			ReadOnly =>
+				Primitive.canvas(
+					{
+						world: props.world,
+						fit: props.fit,
+						y_axis: props.y_axis,
+						cache: props.cache,
+						a11y_threshold: props.a11y_threshold,
+						layout,
+						a11y,
+						extra_attrs,
 					},
+					mounted,
 				)
-				extra_attrs = if (test_id == "") [facts_attr] else [facts_attr, Engine.test_id(test_id)]
-				mounted = specs.map(|spec| Primitive.mount_layer(Primitive.lift_layer(spec)))
-				match interaction {
-					ReadOnly =>
-						Primitive.canvas(
-							{
-								world: world.lift(),
-								fit,
-								y_axis,
-								cache,
-								a11y_threshold: threshold,
-								focus_ring: ring,
-								layout: layout.lift(),
-								a11y: a11y.lift(),
-								extra_attrs,
-							},
-							mounted,
-						)
-					Interactive(policy) =>
-						Primitive.canvas(
-							{
-								world: world.lift(),
-								fit,
-								y_axis,
-								viewport: policy.viewport.lift(),
-								viewport_motion: policy.motion,
-								interaction: Primitive.Interaction.{ pan: policy.pan, zoom: policy.zoom, wheel: policy.wheel, inertia: policy.inertia },
-								cache,
-								a11y_threshold: threshold,
-								focus_ring: ring,
-								layout: layout.lift(),
-								a11y: a11y.lift(),
-								input: { focusable: Engine.const(Bool.True) },
-								on_mark: lift_handle(policy.on_mark),
-								on_viewport: lift_handle(policy.on_viewport),
-								extra_attrs,
-							},
-							mounted,
-						)
-				}
-			},
-		)
+			Interactive(policy) =>
+				Primitive.canvas(
+					{
+						world: props.world,
+						fit: props.fit,
+						y_axis: props.y_axis,
+						viewport: policy.viewport,
+						viewport_motion: policy.motion,
+						interaction: Primitive.Interaction.{ pan: policy.pan, zoom: policy.zoom, wheel: policy.wheel, inertia: policy.inertia },
+						cache: props.cache,
+						a11y_threshold: props.a11y_threshold,
+						layout,
+						a11y,
+						input: { focusable: Engine.const(Bool.True) },
+						on_mark: policy.on_mark,
+						on_viewport: policy.on_viewport,
+						extra_attrs,
+					},
+					mounted,
+				)
+		}
 	}
 
 	## One column of a canvas's companion table: one text per mark.
@@ -2172,15 +2104,9 @@ Ui := [].{
 
 	## A compact rounded pill badge with semantic coloring.
 	badge : Signal(ctx, Str), BadgeProps(ctx) -> Elem(ctx)
-	badge = |label, props| FluentControls.with_system_facts(
-		|facts, facts_attr| FluentControls.badge(
-			label.lift(),
-			{
-				tone: props.tone.lift(),
-				extra_attrs: [facts_attr],
-			},
-			facts.map(FluentTokens.derive),
-		),
+	badge = |label, props| FluentControls.hosted_badge(
+		label,
+		{ tone: props.tone },
 	)
 
 	## Severity level of an inline notification banner.
@@ -2200,30 +2126,20 @@ Ui := [].{
 
 	## A Fluent inline notification banner with severity styling, optional action and optional dismiss button.
 	info_bar : InfoBarProps(ctx) -> Elem(ctx)
-	info_bar = |props| FluentControls.with_system_facts(
-		|facts, facts_attr| {
-			action : FluentControls.InfoBarAction(_)
-			action = match props.action {
-				NoAction => NoAction
-				Action(act) => Action({ label: act.label.lift(), on_press: act.on_press.lift() })
-			}
-			dismiss = match props.dismiss {
-				NonDismissible => NonDismissible
-				Dismissible(on_dismiss) => Dismissible(on_dismiss.lift())
-			}
-			FluentControls.info_bar(
-				{
-					severity: props.severity.lift(),
-					title: props.title.lift(),
-					message: props.message.lift(),
-					dismiss,
-					action,
-					extra_attrs: [facts_attr],
-				},
-				facts.map(FluentTokens.derive),
-			)
-		},
-	)
+	info_bar = |props| {
+		action : FluentControls.InfoBarAction(_)
+		action = match props.action {
+			NoAction => NoAction
+			Action(act) => Action({ label: act.label, on_press: act.on_press })
+		}
+		FluentControls.hosted_info_bar({
+			severity: props.severity,
+			title: props.title,
+			message: props.message,
+			dismiss: props.dismiss,
+			action,
+		})
+	}
 
 	## Action, availability and tooltip of an accessible hyperlink.
 	LinkProps(ctx) := {
@@ -2234,17 +2150,13 @@ Ui := [].{
 
 	## A keyboard-focusable accessible hyperlink button.
 	link : Signal(ctx, Str), LinkProps(ctx) -> Elem(ctx)
-	link = |label, props| FluentControls.with_system_facts_handler(
-		|facts, on_facts| FluentControls.link(
-			label.lift(),
-			{
-				on_press: props.on_press.lift(),
-				enabled: props.enabled.lift(),
-				tooltip: props.tooltip.lift(),
-				on_system_facts: Handle(on_facts),
-			},
-			facts.map(FluentTokens.derive),
-		),
+	link = |label, props| FluentControls.hosted_link(
+		label,
+		{
+			on_press: props.on_press,
+			enabled: props.enabled,
+			tooltip: props.tooltip,
+		},
 	)
 
 	## Header, expansion state and toggle handler of a collapsible accordion card.
@@ -2259,25 +2171,19 @@ Ui := [].{
 	## A Fluent Windows 11 settings accordion card whose header toggles its body.
 	expander : ExpanderProps(ctx), Elem(ctx) -> Elem(ctx)
 	expander = |props, body| {
-		header = FluentControls.with_system_facts_handler(
-			|facts, on_facts| FluentControls.expander_header(
-				{
-					title: props.title.lift(),
-					subtitle: props.subtitle.lift(),
-					expanded: props.expanded.lift(),
-					on_toggle: props.on_toggle.lift(),
-					enabled: props.enabled.lift(),
-					on_system_facts: Handle(on_facts),
-				},
-				facts.map(FluentTokens.derive),
-			),
-		)
+		header = FluentControls.hosted_expander_header({
+			title: props.title,
+			subtitle: props.subtitle,
+			expanded: props.expanded,
+			on_toggle: props.on_toggle,
+			enabled: props.enabled,
+		})
 		body_section = Engine.when(
 			props.expanded,
 			|| Ui.panel({ surface: Inset, border: Subtle, padding: 16, width: Fill, radius: 4 }, body),
 			|| Engine.text_s(Engine.const("")),
 		)
-		Ui.vstack({ spacing: 0, padding: 0, align: Stretch }, [header, body_section])
+		FluentLayout.hosted_vstack({ spacing: 0, padding: 0, align: Stretch }, [header, body_section])
 	}
 
 	## Configuration for a Fluent search input with clear button and submit handler.
@@ -2291,35 +2197,18 @@ Ui := [].{
 
 	## A Fluent search field with clear button, search button, Escape-to-clear and Enter-to-submit.
 	search_box : Signal(ctx, Str), SearchBoxProps(ctx) -> Elem(ctx)
-	search_box = |value, props| FluentControls.with_system_facts_handler(
-		|facts, on_facts| {
-			on_submit = match props.on_submit {
-				Ignore => Ignore
-				Handle(handler) => Handle(handler.lift())
-			}
-			FluentControls.search_box(
-				value.lift(),
-				{
-					label: props.label.lift(),
-					placeholder: props.placeholder,
-					on_input: props.on_input.lift(),
-					on_submit,
-					enabled: props.enabled.lift(),
-					on_system_facts: Handle(on_facts),
-				},
-				facts.map(FluentTokens.derive),
-			)
+	search_box = |value, props| FluentControls.hosted_search_box(
+		value,
+		{
+			label: props.label,
+			placeholder: props.placeholder,
+			on_input: props.on_input,
+			on_submit: props.on_submit,
+			enabled: props.enabled,
 		},
 	)
 
 }
-
-image_attributes : U32, U32, Bool -> List(Engine.Attr(ctx))
-image_attributes = |width, height, contain| [
-	Engine.attr("width", width.to_str()),
-	Engine.attr("height", height.to_str()),
-	Engine.attr("fit", if (contain) "contain" else "stretch"),
-]
 
 ## A canvas fills its width or takes a fixed one; a natural height is 320
 ## DIPs because a canvas has no content size of its own.
@@ -2386,28 +2275,38 @@ canvas_table_rows = |columns, ids| {
 	}
 }
 
-lift_handle : [NoHandler, Handle(HandlerOf(ctx, a))] -> [NoHandler, Handle(HandlerOf(Engine.In(ctx, s), a))]
-lift_handle = |handle| match handle {
-	NoHandler => NoHandler
-	Handle(handler) => Handle(handler.lift())
+fluent_padding : Ui.Padding -> FluentLayout.Padding
+fluent_padding = |padding| match padding {
+	Uniform(all) => Uniform(all)
+	Axes(axes) => Axes(axes)
+	Edges(edges) => Edges(edges)
 }
 
-graphic_attributes : Ui.GraphicDescription(ctx) -> List(Engine.Attr(ctx))
-graphic_attributes = |description| match description {
-	Decorative => [Engine.attr("graphic-kind", "decorative")]
-	Described(props) => [
-		Engine.attr("graphic-kind", "described"),
-		Engine.attr_s("label", props.label),
-		Engine.attr_s(
-			"graphic-details",
-			props.details.map(
-				|current| match current {
-					NoDetails => ""
-					Details(details) => details
-				},
-			),
-		),
-	]
+fluent_stack_props : Ui.StackProps -> FluentLayout.StackProps
+fluent_stack_props = |props| {
+	spacing: props.spacing,
+	padding: fluent_padding(props.padding),
+	stack_below: props.stack_below,
+	align: props.align,
+	justify: props.justify,
+}
+
+fluent_shader_parameters : List(Ui.ShaderParameter) -> List(FluentLayout.ShaderParameter)
+fluent_shader_parameters = |params| params.map(|p| { name: p.name, value: p.value })
+
+fluent_panel_surface : Ui.PanelSurface -> FluentLayout.PanelSurface
+fluent_panel_surface = |surface| match surface {
+	Inset => Inset
+	Elevated => Elevated
+	AccentTint => AccentTint
+	Transparent => Transparent
+	ShaderSurface(shader) => ShaderSurface({ shader: shader.shader, parameters: fluent_shader_parameters(shader.parameters) })
+}
+
+fluent_graphic_description : Ui.GraphicDescription(ctx) -> FluentLayout.GraphicDescription(ctx)
+fluent_graphic_description = |description| match description {
+	Decorative => Decorative
+	Described(props) => Described({ label: props.label, details: props.details })
 }
 
 decode_image_kind : U16
@@ -2465,20 +2364,6 @@ expect {
 	)
 	failures == List.repeat(Bool.False, 7) and reasons == [5, 6, 7]
 }
-
-stack : Engine.Tag, Ui.StackProps, List(Elem(ctx)) -> Elem(ctx)
-stack = |kind, props, children|
-	Engine.element(
-		kind,
-		[
-			Engine.attr("spacing", props.spacing.to_str()),
-			Engine.attr("padding", padding_word(props.padding)),
-			Engine.attr("stack-below", props.stack_below.to_str()),
-			Engine.attr("align", stack_align_word(props.align)),
-			Engine.attr("justify", stack_justify_word(props.justify)),
-		],
-		children,
-	)
 
 padding_edges : Ui.Padding -> { top : U32, right : U32, bottom : U32, left : U32 }
 padding_edges = |padding| match padding {
@@ -2572,15 +2457,6 @@ shader_width_word : Ui.Width -> Str
 shader_width_word = |width| match width {
 	Fixed(dip) => dip.to_str()
 	Fill => "fill"
-}
-
-shader_width_attrs : Ui.Width -> List(Engine.Attr(ctx))
-shader_width_attrs = |width| match width {
-	Fixed(dip) => [Engine.attr("width", dip.to_str())]
-	Fill => [
-		Engine.attr("width", "fill"),
-		Engine.attr("fill", "true"),
-	]
 }
 
 ## Panel surfaces, borders, stack alignment and shader widths encode their wire tokens.

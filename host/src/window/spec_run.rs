@@ -1181,7 +1181,10 @@ impl App {
                 Ok(())
             }
             ("key-press", [name]) => {
-                if matches!(&self.tree.node(key).kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+                let node = self.tree.node(key);
+                if node.listens("keydown") || node.listens("keyup") {
+                    self.spec_key(key, name)
+                } else if matches!(&node.kind, Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
                 {
                     self.spec_scene_key(&surface, key, name)
                 } else {

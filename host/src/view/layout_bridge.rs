@@ -4,9 +4,14 @@ use super::*;
 
 impl Surface {
     pub(crate) fn dialog_size(&self, tree: &Tree) -> (i32, i32) {
+        let width = scale(self.dpi, 480);
+        if let Some(host) = &self.scene_host {
+            let height_dip = host.borrow_mut().measure_height_dip(480.0);
+            let height = scale(self.dpi, height_dip.ceil().max(0.0) as i32);
+            return (width, height.max(scale(self.dpi, 96)));
+        }
         // SAFETY: The surface owns the live HWND and font on its UI thread.
         let dc = unsafe { GetDC(self.window) };
-        let width = scale(self.dpi, 480);
         if dc.is_null() {
             return (width, scale(self.dpi, 320));
         }
@@ -127,16 +132,20 @@ impl Surface {
     /// Lay the window out again from scratch, as a resize, a DPI or font
     /// change, or a change made outside a sync needs.
     pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
-        if let Some(host) = &self.scene_host {
-            let mut host = host.borrow_mut();
-            host.set_dpi(self.dpi);
-            host.layout_to_client();
-            let _ = host.present();
-            if let Some(events) = host.sync_a11y() {
-                self.pending_a11y.push(events);
+        if self.scene_host.is_some() {
+            let bar_height = self.arrange_status_height()?;
+            self.status_height_px = bar_height;
+            if let Some(host) = &self.scene_host {
+                let mut host = host.borrow_mut();
+                host.set_dpi(self.dpi);
+                host.set_bottom_inset_px(bar_height);
+                let _ = host.present_with_inset();
+                if let Some(events) = host.sync_a11y() {
+                    self.pending_a11y.push(events);
+                }
             }
-            drop(host);
-            self.arrange_status()?;
+            let empty = BTreeSet::new();
+            self.sync_scene_media(tree, &empty, &empty, true)?;
             self.feed_bake();
             return Ok(());
         }

@@ -24,8 +24,9 @@ use super::choice::{ChoiceKind, ChoiceTarget};
 use super::collections::{CollectionKind, CollectionTarget};
 use super::split_pane::SplitTarget;
 use super::{
-    SCENE_HOSTS, SceneHost, SceneWireEvent, client_area_animation, default_attr_value,
-    find_theme_carrier_child, notify_root, overlay, system_facts,
+    SCENE_HOSTS, SceneHost, SceneWireEvent, apply_text_shortcuts, client_area_animation,
+    default_attr_value, find_theme_carrier_child, has_non_empty, is_semantic_attr, notify_root,
+    overlay, resolve_attr_value, system_facts,
 };
 
 /// Synthetic `NodeId` tag bit (bit 59) for `prim-box` shader backdrop
@@ -111,6 +112,24 @@ impl SceneHost {
     pub(crate) fn invalidate_backdrop_and_present(&mut self) -> Result<()> {
         self.compositor.invalidate_backdrop();
         self.present_with_inset()
+    }
+
+    /// Measure natural scene height in DIPs for a given width (used to size
+    /// modal `ui-dialog` surfaces before positioning and showing them).
+    pub(crate) fn measure_height_dip(&mut self, width_dip: f32) -> f32 {
+        let scale = self.scale();
+        self.layout_scene_with_splits(width_dip.max(1.0), 2000.0, scale);
+        self.scene
+            .root()
+            .and_then(|id| self.scene.node(id))
+            .map_or(0.0, |node| {
+                let own = node.abs_rect.height() as f32;
+                if node.kind == NodeKind::Scroll {
+                    node.content_h.max(own)
+                } else {
+                    own
+                }
+            })
     }
 
     /// Lay out the scene to match the HWND's client rect minus any reserved
@@ -317,8 +336,22 @@ impl SceneHost {
                     };
                     self.scene.set_observes_size(id, node.listens("size"));
                     let prev_attrs = self.synced_attrs.remove(&id).unwrap_or_default();
+                    let mut effective_attrs = node.attrs.clone();
+                    if kind == NodeKind::Canvas
+                        && !has_non_empty(&effective_attrs, "canvas-focus-ring")
+                    {
+                        effective_attrs.insert(
+                            "canvas-focus-ring".to_owned(),
+                            "@stroke.focus.outer;@stroke.focus.inner".to_owned(),
+                        );
+                    }
                     let mut next_attrs = BTreeMap::new();
-                    for (k, v) in &node.attrs {
+                    let mut shortcuts_dirty = false;
+                    let mut has_semantic = false;
+                    for (k, v) in &effective_attrs {
+                        if is_semantic_attr(k, v) {
+                            has_semantic = true;
+                        }
                         if k == "font-asset" && !v.is_empty() && prev_attrs.get(k) != Some(v) {
                             self.ensure_font_asset(v);
                         }
@@ -333,6 +366,13 @@ impl SceneHost {
                         ) {
                             self.ensure_fonts_for_text(v);
                         }
+                        if k == "text-style" || k == "text-tone" {
+                            if prev_attrs.get(k) != Some(v) {
+                                shortcuts_dirty = true;
+                            }
+                            next_attrs.insert(k.clone(), v.clone());
+                            continue;
+                        }
                         let controlled_drift = kind == NodeKind::TextEdit
                             && matches!(k.as_str(), "value" | "edit-value")
                             && !self
@@ -345,14 +385,64 @@ impl SceneHost {
                                 .and_then(|n| n.text_edit.as_ref())
                                 .is_some_and(|e| e.committed_text() != *v);
                         if prev_attrs.get(k) != Some(v) || controlled_drift {
-                            self.scene.set_attr(id, k, v);
+                            let resolved = resolve_attr_value(&self.tokens, k, v);
+                            self.scene.set_attr(id, k, &resolved);
+                            if matches!(
+                                k.as_str(),
+                                "font-family"
+                                    | "font-size"
+                                    | "font-weight"
+                                    | "text-line-height"
+                                    | "color"
+                            ) && v.is_empty()
+                            {
+                                shortcuts_dirty = true;
+                            }
                         }
                         next_attrs.insert(k.clone(), v.clone());
                     }
                     for old_k in prev_attrs.keys() {
                         if !next_attrs.contains_key(old_k) {
+                            if old_k == "text-style" {
+                                for &field in &[
+                                    "font-family",
+                                    "font-size",
+                                    "font-weight",
+                                    "text-line-height",
+                                ] {
+                                    if !has_non_empty(&next_attrs, field) {
+                                        self.scene.set_attr(id, field, default_attr_value(field));
+                                    }
+                                }
+                                continue;
+                            }
+                            if old_k == "text-tone" {
+                                if !has_non_empty(&next_attrs, "color") {
+                                    self.scene
+                                        .set_attr(id, "color", default_attr_value("color"));
+                                }
+                                continue;
+                            }
                             self.scene.set_attr(id, old_k, default_attr_value(old_k));
+                            if matches!(
+                                old_k.as_str(),
+                                "font-family"
+                                    | "font-size"
+                                    | "font-weight"
+                                    | "text-line-height"
+                                    | "color"
+                            ) {
+                                shortcuts_dirty = true;
+                            }
                         }
+                    }
+                    if shortcuts_dirty {
+                        apply_text_shortcuts(&mut self.scene, &self.tokens, id, &next_attrs);
+                    }
+                    if has_semantic {
+                        self.tokenized_nodes.insert(id);
+                    } else {
+                        self.tokenized_nodes.remove(&id);
                     }
                     self.synced_attrs.insert(id, next_attrs);
                     if kind == NodeKind::Text && updated_texts.insert(key) {
@@ -370,6 +460,13 @@ impl SceneHost {
         self.sync_animation_timer();
         self.layout_to_client_with_inset();
         Ok(self.a11y.sync(&mut self.scene, &self.title))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn canvas_focus_ring_debug(&self, id: NodeId) -> Option<String> {
+        self.scene
+            .node(id)
+            .map(|n| format!("{:?}", n.canvas_props.focus_ring))
     }
 
     /// Physical pixel size `(width, height)` of a laid-out scene node, or
@@ -608,7 +705,8 @@ impl SceneHost {
                     .and_then(|attrs| attrs.get(attr))
                     .map(String::as_str)
                     .unwrap_or_else(|| default_attr_value(attr));
-                self.scene.set_attr(id, attr, val);
+                let resolved = resolve_attr_value(&self.tokens, attr, val);
+                self.scene.set_attr(id, attr, &resolved);
             }
         }
         let _ = self.present_with_inset_if_dirty();

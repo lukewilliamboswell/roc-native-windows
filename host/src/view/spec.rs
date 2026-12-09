@@ -274,6 +274,41 @@ impl Surface {
         self.views.get(&key).map(|view| view.handle)
     }
 
+    /// Native HWND representing a mounted pointer/key-enabled surface node:
+    /// the child control's HWND for legacy views, or `self.window` when `key`
+    /// is mounted inside a top-level `SceneHost`.
+    pub(crate) fn surface_input_handle(&self, key: Key) -> Option<HWND> {
+        if let Some(view) = self.views.get(&key) {
+            return Some(view.handle);
+        }
+        let host = self.scene_host.as_ref()?;
+        let id = host_scene::NodeId(key as u64);
+        host.inner()
+            .borrow()
+            .contains_node(id)
+            .then_some(self.window)
+    }
+
+    /// Whether `key` is currently mounted and enabled to receive surface
+    /// pointer or navigation-key input.
+    pub(crate) fn surface_input_eligible(&self, tree: &Tree, key: Key) -> bool {
+        if let Some(view) = self.views.get(&key) {
+            return self.input_eligible(view.handle);
+        }
+        let Some(host) = self.scene_host.as_ref() else {
+            return false;
+        };
+        if !tree.contains(key) || tree.node(key).attr("a11y-disabled") == Some("true") {
+            return false;
+        }
+        let id = host_scene::NodeId(key as u64);
+        if !host.inner().borrow().contains_node(id) {
+            return false;
+        }
+        // SAFETY: Query enabled state of this thread's live window HWND.
+        unsafe { IsWindowEnabled(self.window) != 0 }
+    }
+
     /// The colours a view was last styled with, for snapshots: its fill,
     /// text and scheme, the background it sits on, and what it and its
     /// label paint.

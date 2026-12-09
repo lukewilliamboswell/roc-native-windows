@@ -170,7 +170,7 @@ fn acquire_shared_dcomp() -> Option<SharedDCompDevice> {
     })
 }
 
-fn reset_shared_dcomp() {
+pub(crate) fn reset_shared_dcomp() {
     SHARED_DCOMP.with(|slot| {
         *slot.borrow_mut() = None;
     });

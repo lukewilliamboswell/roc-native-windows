@@ -595,7 +595,7 @@ impl SceneHost {
                 continue;
             };
             for (k, v) in attrs {
-                if is_color_attr(k) && v.starts_with('@') {
+                if is_token_color_attr(k, v) {
                     let resolved = resolve_attr_value(&self.tokens, k, v);
                     self.scene.set_attr(id, k, &resolved);
                 }
@@ -1176,6 +1176,12 @@ impl SceneHost {
                     effective_attrs.insert(k.clone(), v.clone());
                 }
             }
+        } else if kind == NodeKind::Canvas && !has_non_empty(&effective_attrs, "canvas-focus-ring")
+        {
+            effective_attrs.insert(
+                "canvas-focus-ring".to_owned(),
+                "@stroke.focus.outer;@stroke.focus.inner".to_owned(),
+            );
         }
 
         let mut next_attrs = BTreeMap::new();
@@ -4702,19 +4708,38 @@ fn is_color_attr(key: &str) -> bool {
     )
 }
 
-fn is_semantic_attr(key: &str, value: &str) -> bool {
-    key == "text-style" || key == "text-tone" || (is_color_attr(key) && value.starts_with('@'))
+fn is_token_color_attr(key: &str, value: &str) -> bool {
+    (is_color_attr(key) && value.starts_with('@'))
+        || (key == "canvas-focus-ring" && value.contains('@'))
 }
 
-fn has_non_empty(attrs: &BTreeMap<String, String>, key: &str) -> bool {
+pub(super) fn is_semantic_attr(key: &str, value: &str) -> bool {
+    key == "text-style" || key == "text-tone" || is_token_color_attr(key, value)
+}
+
+pub(super) fn has_non_empty(attrs: &BTreeMap<String, String>, key: &str) -> bool {
     attrs.get(key).is_some_and(|v| !v.trim().is_empty())
 }
 
-fn resolve_attr_value<'a>(
+pub(super) fn resolve_attr_value<'a>(
     tokens: &SceneTokens,
     key: &str,
     value: &'a str,
 ) -> std::borrow::Cow<'a, str> {
+    if key == "canvas-focus-ring"
+        && value.contains('@')
+        && let Some((outer, inner)) = value.split_once(';')
+    {
+        let resolve_part = |part: &str| {
+            let trimmed = part.trim();
+            if trimmed.starts_with('@') {
+                tokens.resolve_color(trimmed).unwrap_or_default()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        return std::borrow::Cow::Owned(format!("{};{}", resolve_part(outer), resolve_part(inner)));
+    }
     if is_color_attr(key) && value.starts_with('@') {
         std::borrow::Cow::Owned(tokens.resolve_color(value).unwrap_or_default())
     } else {
@@ -4722,7 +4747,7 @@ fn resolve_attr_value<'a>(
     }
 }
 
-fn apply_text_shortcuts(
+pub(super) fn apply_text_shortcuts(
     scene: &mut Scene,
     tokens: &SceneTokens,
     id: NodeId,

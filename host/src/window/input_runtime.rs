@@ -39,9 +39,12 @@ pub(super) struct InputState {
 
 impl App {
     fn input_handle(&self, key: Key) -> Option<HWND> {
+        if !self.tree.contains(key) {
+            return None;
+        }
         self.surface
             .at(self.surface.for_key(&self.tree, key)?)?
-            .spec_handle(key)
+            .surface_input_handle(key)
     }
 
     fn input_target(&self, key: Key, phase: Phase) -> Option<Target> {
@@ -61,17 +64,18 @@ impl App {
     }
 
     fn input_open(&self, key: Key) -> bool {
+        if !self.tree.contains(key) {
+            return false;
+        }
         let Some(owner) = self.surface.for_key(&self.tree, key) else {
             return false;
         };
         if self.window_blocked(owner) {
             return false;
         }
-        self.surface.at(owner).is_some_and(|surface| {
-            surface
-                .spec_handle(key)
-                .is_some_and(|hwnd| surface.input_eligible(hwnd))
-        })
+        self.surface
+            .at(owner)
+            .is_some_and(|surface| surface.surface_input_eligible(&self.tree, key))
     }
 
     pub(super) fn input_pending(&self) -> bool {

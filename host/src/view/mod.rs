@@ -1848,4 +1848,125 @@ mod tests {
         surface.register_file_drop(false);
         assert!(surface.ole_drop.is_none());
     }
+
+    #[test]
+    fn ui_window_scroll_canvas_tree_and_dialog_mount_single_surface_zero_views() {
+        crate::window::register_test_class();
+        let window = crate::window::create_window("ui-single-surface").unwrap();
+        // SAFETY: Give the test window concrete bounds on this UI thread.
+        unsafe {
+            MoveWindow(window.0, 0, 0, 640, 480, 0);
+        }
+
+        // 1. Ui.window shape (`ui-window` -> `ui-window-content` -> `prim-scroll` -> `prim-box` +
+        //    `prim-canvas` + `tree-view` with `ui-tree-node`) runs on one SceneHost with 0 views.
+        let mut tree = Tree::new();
+        let mut cmds = Commands::new();
+        cmds.element(1, 0, 0, "ui-window")
+            .element(2, 1, 0, "ui-window-content")
+            .element(3, 2, 0, "prim-scroll")
+            .attr(3, "layout-w", Some("100%"))
+            .attr(3, "layout-h", Some("100%"))
+            .attr(3, "spec-kind", Some("window-scroll"))
+            .element(4, 3, 0, "prim-box")
+            .element(5, 4, 0, "prim-canvas")
+            .attr(5, "layout-w", Some("200"))
+            .attr(5, "layout-h", Some("120"))
+            .element(6, 4, 1, "prim-box")
+            .attr(6, "spec-kind", Some("tree-view"))
+            .element(7, 6, 0, "ui-tree-node")
+            .attr(7, "key", Some("docs"))
+            .attr(7, "label", Some("Documents"))
+            .attr(7, "parent", Some(""))
+            .attr(7, "expanded", Some("false"));
+        cmds.apply(&mut tree).unwrap();
+        let win_key = tree.key(1).unwrap();
+        let content_key = tree.key(2).unwrap();
+        let canvas_key = tree.key(5).unwrap();
+
+        let mut surface = Surface::new(
+            window.0,
+            DisplayPreferences {
+                text_scale: 1.0,
+                animations: true,
+            },
+            FontRegistry::default(),
+        )
+        .unwrap();
+        sync_surface(&mut surface, &tree, content_key, Some(win_key));
+        assert!(
+            surface.has_scene_host(),
+            "Ui.window must mount on top-level SceneHost"
+        );
+        assert!(
+            surface.views.is_empty(),
+            "Ui.window single-surface mode must create 0 child HWNDs"
+        );
+
+        // Canvas without explicit `canvas-focus-ring` gets live SceneTokens focus ring colors.
+        let canvas_id = host_scene::NodeId(canvas_key as u64);
+        let light_ring = surface
+            .scene_host
+            .as_ref()
+            .unwrap()
+            .inner()
+            .borrow()
+            .canvas_focus_ring_debug(canvas_id)
+            .unwrap();
+        let dark_appearance = Appearance::parse("dark;system;system;system").unwrap();
+        let wrapper = WindowDeclaration::read(&tree, Some(win_key), content_key).unwrap();
+        let mut scopes = BTreeMap::new();
+        for (k, _) in tree.nodes() {
+            scopes.insert(k, ROOT);
+        }
+        let empty = BTreeMap::new();
+        surface
+            .sync_guarded(&tree, wrapper, &scopes, ROOT, dark_appearance, &empty)
+            .unwrap();
+        let dark_ring = surface
+            .scene_host
+            .as_ref()
+            .unwrap()
+            .inner()
+            .borrow()
+            .canvas_focus_ring_debug(canvas_id)
+            .unwrap();
+        assert_ne!(
+            light_ring, dark_ring,
+            "canvas focus ring must update automatically from SceneTokens on light/dark switch"
+        );
+
+        // 2. Ui.dialog shape (`ui-dialog-content` -> `prim-box`) mounts single-surface with 0 views
+        //    and measures its natural height in `dialog_size`.
+        let dlg_win = crate::window::create_window("ui-dialog-single-surface").unwrap();
+        let mut dlg_tree = Tree::new();
+        let mut dcmds = Commands::new();
+        dcmds
+            .element(10, 0, 0, "ui-dialog-content")
+            .element(11, 10, 0, "prim-box")
+            .attr(11, "layout-w", Some("100%"))
+            .attr(11, "layout-pad", Some("20,20,20,20"))
+            .element(12, 11, 0, "prim-box")
+            .attr(12, "layout-h", Some("180"));
+        dcmds.apply(&mut dlg_tree).unwrap();
+        let dlg_content = dlg_tree.key(10).unwrap();
+        let mut dlg_surface = Surface::new(
+            dlg_win.0,
+            DisplayPreferences {
+                text_scale: 1.0,
+                animations: true,
+            },
+            FontRegistry::default(),
+        )
+        .unwrap();
+        sync_surface(&mut dlg_surface, &dlg_tree, dlg_content, None);
+        assert!(dlg_surface.has_scene_host());
+        assert!(dlg_surface.views.is_empty());
+        let (dlg_w, dlg_h) = dlg_surface.dialog_size(&dlg_tree);
+        assert!(dlg_w > 0);
+        assert!(
+            dlg_h >= scale(dlg_surface.dpi, 220),
+            "dialog_size must measure single-surface prim-box content height (20+180+20=220 DIP), got {dlg_h}px"
+        );
+    }
 }

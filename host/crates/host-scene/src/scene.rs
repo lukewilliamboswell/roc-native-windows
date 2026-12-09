@@ -2186,7 +2186,8 @@ impl Scene {
 
         let mut taffy: TaffyTree<Option<NodeId>> = TaffyTree::new();
         let mut id_map: HashMap<NodeId, taffy::NodeId> = HashMap::new();
-        let root_taffy = self.build_taffy_subtree(&mut taffy, &mut id_map, root_id, false, false);
+        let root_taffy =
+            self.build_taffy_subtree(&mut taffy, &mut id_map, root_id, false, false, false);
         if let Ok(mut root_style) = taffy.style(root_taffy).cloned() {
             use taffy::MaybeResolve;
             let mut changed = false;
@@ -2314,6 +2315,7 @@ impl Scene {
         node_id: NodeId,
         parent_is_stack: bool,
         parent_is_scroll: bool,
+        parent_is_root_scroll: bool,
     ) -> taffy::NodeId {
         let Some(node) = self.nodes.get(&node_id) else {
             return taffy
@@ -2323,6 +2325,7 @@ impl Scene {
         let is_stack = node.layout_props.dir == LayoutDir::Stack
             && node.layout_props.grid_columns == GridColumns::None;
         let is_scroll = node.kind == NodeKind::Scroll;
+        let is_root_scroll = is_scroll && self.root == Some(node_id);
         let clip_overflow = node.paint_props.clip || is_scroll;
         let mut style = node.layout_props.to_taffy_style(
             parent_is_stack,
@@ -2330,8 +2333,17 @@ impl Scene {
             clip_overflow,
         );
         // Direct children of a scroll container must keep their natural size along
-        // the scroll axis instead of being shrunk to fit the viewport.
-        if parent_is_scroll {
+        // the scroll axis instead of being shrunk to fit the viewport. For the
+        // window's top-level root scroll, allow container children to grow to at
+        // least the viewport height so Fill-height layouts (`SplitPane`,
+        // `ScrollView`, `Ui.flex`) span 100% of the window while taller content
+        // still overflows and scrolls cleanly.
+        if parent_is_root_scroll && matches!(node.kind, NodeKind::Box | NodeKind::Scroll) {
+            style.flex_grow = style.flex_grow.max(1.0);
+            if node.kind != NodeKind::Scroll && node.layout_props.grow == 0.0 {
+                style.flex_shrink = 0.0;
+            }
+        } else if parent_is_scroll {
             style.flex_shrink = 0.0;
         }
         if is_scroll {
@@ -2370,7 +2382,16 @@ impl Scene {
             let child_tids: Vec<taffy::NodeId> = node
                 .children
                 .iter()
-                .map(|&cid| self.build_taffy_subtree(taffy, id_map, cid, is_stack, is_scroll))
+                .map(|&cid| {
+                    self.build_taffy_subtree(
+                        taffy,
+                        id_map,
+                        cid,
+                        is_stack,
+                        is_scroll,
+                        is_root_scroll,
+                    )
+                })
                 .collect();
             let tid = taffy
                 .new_with_children(style, &child_tids)
@@ -5637,5 +5658,72 @@ mod state_paint_tests {
         );
         assert!(scene.node(label_a).unwrap().is_effectively_disabled());
         assert!(!scene.node(sibling_text).unwrap().is_effectively_disabled());
+    }
+
+    #[test]
+    fn root_scroll_supports_tall_overflow_fill_children_and_nested_scroll_view() {
+        // Case 1: Tall overflowing vstack inside root prim-scroll scrolls vertically.
+        let mut tall = Scene::new();
+        let root = NodeId(1);
+        let col = NodeId(2);
+        let item = NodeId(3);
+        tall.create_node(root, NodeKind::Scroll);
+        tall.set_attr(root, "layout-w", "100%");
+        tall.set_attr(root, "layout-h", "100%");
+        tall.create_node(col, NodeKind::Box);
+        tall.create_node(item, NodeKind::Box);
+        tall.set_attr(item, "layout-h", "1400");
+        tall.set_children(col, &[item]);
+        tall.set_children(root, &[col]);
+        tall.set_root(Some(root));
+        tall.layout(800.0, 600.0, 1.0);
+        assert_eq!(tall.node(root).unwrap().abs_rect.height(), 600.0);
+        assert_eq!(tall.node(root).unwrap().content_h, 1400.0);
+        assert_eq!(tall.node(col).unwrap().abs_rect.height(), 1400.0);
+
+        // Case 2: Short vstack with a Fill-height child fills 100% of viewport with 0 overflow.
+        let mut fill = Scene::new();
+        let root = NodeId(10);
+        let col = NodeId(11);
+        let header = NodeId(12);
+        let body = NodeId(13);
+        fill.create_node(root, NodeKind::Scroll);
+        fill.set_attr(root, "layout-w", "100%");
+        fill.set_attr(root, "layout-h", "100%");
+        fill.create_node(col, NodeKind::Box);
+        fill.create_node(header, NodeKind::Box);
+        fill.set_attr(header, "layout-h", "40");
+        fill.create_node(body, NodeKind::Box);
+        fill.set_attr(body, "layout-grow", "1");
+        fill.set_attr(body, "layout-min-h", "0");
+        fill.set_children(col, &[header, body]);
+        fill.set_children(root, &[col]);
+        fill.set_root(Some(root));
+        fill.layout(800.0, 600.0, 1.0);
+        assert_eq!(fill.node(root).unwrap().content_h, 600.0);
+        assert_eq!(fill.node(col).unwrap().abs_rect.height(), 600.0);
+        assert_eq!(fill.node(body).unwrap().abs_rect.height(), 560.0);
+
+        // Case 3: Direct Fill-height nested prim-scroll (`Ui.scroll_view`) keeps exact viewport height.
+        let mut nested = Scene::new();
+        let root = NodeId(20);
+        let inner_scroll = NodeId(21);
+        let inner_tall = NodeId(22);
+        nested.create_node(root, NodeKind::Scroll);
+        nested.set_attr(root, "layout-w", "100%");
+        nested.set_attr(root, "layout-h", "100%");
+        nested.create_node(inner_scroll, NodeKind::Scroll);
+        nested.set_attr(inner_scroll, "layout-w", "100%");
+        nested.set_attr(inner_scroll, "layout-grow", "1");
+        nested.set_attr(inner_scroll, "layout-min-h", "0");
+        nested.create_node(inner_tall, NodeKind::Box);
+        nested.set_attr(inner_tall, "layout-h", "1400");
+        nested.set_children(inner_scroll, &[inner_tall]);
+        nested.set_children(root, &[inner_scroll]);
+        nested.set_root(Some(root));
+        nested.layout(800.0, 600.0, 1.0);
+        assert_eq!(nested.node(root).unwrap().content_h, 600.0);
+        assert_eq!(nested.node(inner_scroll).unwrap().abs_rect.height(), 600.0);
+        assert_eq!(nested.node(inner_scroll).unwrap().content_h, 1400.0);
     }
 }

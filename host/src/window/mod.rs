@@ -1775,6 +1775,7 @@ fn run() -> Result<i32> {
         mount(window, None).and_then(|()| run_message_loop(mode))
     };
     clear_app();
+    crate::scene::compositor::reset_shared_dcomp();
     // Every spec ends with a live-resource report of zero: once the page
     // and every job are gone, so is every host-owned handle.
     let result = match result {
