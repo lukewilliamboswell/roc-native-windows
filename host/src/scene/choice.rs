@@ -410,6 +410,7 @@ pub(crate) struct ChoiceWidget {
     pub(crate) kind: ChoiceKind,
     pub(crate) a11y_name: String,
     pub(crate) visible_label: String,
+    pub(crate) placeholder: String,
     pub(crate) disabled: bool,
     pub(crate) selected_key: String,
     pub(crate) visible_rows: u32,
@@ -434,6 +435,7 @@ impl ChoiceWidget {
             kind,
             a11y_name: String::new(),
             visible_label: String::new(),
+            placeholder: String::new(),
             disabled: false,
             selected_key: String::new(),
             visible_rows: 6,
@@ -520,6 +522,7 @@ impl ChoiceWidget {
         } else {
             raw_label.to_owned()
         };
+        let placeholder = node.attr("placeholder").unwrap_or("").to_owned();
         let disabled =
             node.attr("a11y-disabled") == Some("true") || node.attr("enabled") == Some("false");
         let selected_key = node
@@ -539,6 +542,7 @@ impl ChoiceWidget {
         let palette_changed = self.palette != palette;
         let chrome_changed = self.a11y_name != a11y_name
             || self.visible_label != visible_label
+            || self.placeholder != placeholder
             || self.disabled != disabled
             || self.visible_rows != visible_rows
             || self.height_mode != height_mode;
@@ -546,6 +550,7 @@ impl ChoiceWidget {
 
         self.a11y_name = a11y_name;
         self.visible_label = visible_label;
+        self.placeholder = placeholder;
         self.disabled = disabled;
         self.selected_key = selected_key;
         self.visible_rows = visible_rows;
@@ -885,6 +890,14 @@ impl ChoiceWidget {
         scene.set_attr(header_id, "a11y-value-text", self.selected_label());
         scene.set_attr(header_id, "a11y-actions", "click,focus");
 
+        let selected_label = self.selected_label();
+        let showing_placeholder = selected_label.is_empty() && !self.placeholder.is_empty();
+        let display_text = if showing_placeholder {
+            self.placeholder.as_str()
+        } else {
+            selected_label
+        };
+
         ensure_node(scene, text_id, NodeKind::Text);
         scene.set_attr(text_id, "layout-grow", "1");
         scene.set_attr(text_id, "font-family", &self.palette.font_family);
@@ -892,14 +905,14 @@ impl ChoiceWidget {
         scene.set_attr(
             text_id,
             "color",
-            if self.disabled {
+            if self.disabled || showing_placeholder {
                 &self.palette.disabled_text
             } else {
                 &self.palette.text
             },
         );
         scene.set_attr(text_id, "text-wrap", "ellipsis");
-        scene.set_text(text_id, self.selected_label());
+        scene.set_text(text_id, display_text);
 
         ensure_node(scene, chevron_id, NodeKind::Text);
         scene.set_attr(chevron_id, "layout-shrink", "0");

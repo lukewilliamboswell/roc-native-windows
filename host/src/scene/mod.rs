@@ -3599,6 +3599,11 @@ impl SceneHost {
                         event: "focus-change",
                         payload: if focused { "true" } else { "false" }.to_owned(),
                     });
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: if focused { "focus" } else { "blur" },
+                        payload: String::new(),
+                    });
                 }
                 SceneEvent::KeyUp { node, key, mods } => {
                     self.pending_wire_events.push(SceneWireEvent {

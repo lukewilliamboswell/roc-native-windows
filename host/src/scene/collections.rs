@@ -3667,6 +3667,7 @@ pub(crate) struct GridColumn {
     pub(crate) width: ColumnWidth,
     pub(crate) align: ColumnAlign,
     pub(crate) sortable: bool,
+    pub(crate) tabular: bool,
 }
 
 /// One mounted cell's committed value, editability, validation feedback, tone,
@@ -3858,6 +3859,7 @@ pub(crate) fn parse_dg_columns(raw: &str) -> Result<Vec<GridColumn>> {
             width,
             align,
             sortable,
+            tabular: align == ColumnAlign::End,
         });
     }
     Ok(columns)
@@ -3892,6 +3894,7 @@ fn collect_wire_grid_data(
 ) -> Result<(Option<WireKey>, Vec<GridColumn>, Vec<GridRow>)> {
     let mut theme_key = None;
     let mut header_headings: HashMap<String, String> = HashMap::new();
+    let mut header_numerals: HashMap<String, bool> = HashMap::new();
     let mut fallback_columns = Vec::new();
     let mut col_seen = HashSet::new();
     let mut raw_rows: Vec<WireKey> = Vec::new();
@@ -3925,6 +3928,15 @@ fn collect_wire_grid_data(
                         if !label.is_empty() {
                             header_headings.insert(col_key.to_owned(), label);
                         }
+                        match hn.attr("list-numerals") {
+                            Some("tabular") => {
+                                header_numerals.insert(col_key.to_owned(), true);
+                            }
+                            Some("proportional") => {
+                                header_numerals.insert(col_key.to_owned(), false);
+                            }
+                            _ => {}
+                        }
                     } else if matches!(&hn.kind, WireKind::Element(tag) if tag.is_empty())
                         || !matches!(&hn.kind, WireKind::Element(_))
                     {
@@ -3942,12 +3954,19 @@ fn collect_wire_grid_data(
                     return Err(format!("duplicate grid column key {key:?}"));
                 }
                 let heading = wire_node_text(tree, child_key);
+                let align = ColumnAlign::parse(child.attr("list-align").unwrap_or("start"));
+                let tabular = match child.attr("list-numerals") {
+                    Some("tabular") => true,
+                    Some("proportional") => false,
+                    _ => align == ColumnAlign::End,
+                };
                 fallback_columns.push(GridColumn {
                     key: key.to_owned(),
                     heading,
                     width: ColumnWidth::parse(child.attr("list-width").unwrap_or("auto")),
-                    align: ColumnAlign::parse(child.attr("list-align").unwrap_or("start")),
+                    align,
                     sortable: child.attr("sortable") == Some("true"),
+                    tabular,
                 });
             }
             WireKind::Element(tag) if tag == "ui-grid-row" => {
@@ -3973,6 +3992,9 @@ fn collect_wire_grid_data(
     for col in &mut columns {
         if let Some(heading) = header_headings.get(&col.key) {
             col.heading = heading.clone();
+        }
+        if let Some(&tabular) = header_numerals.get(&col.key) {
+            col.tabular = tabular;
         }
     }
 
@@ -5706,7 +5728,7 @@ impl DataGridWidget {
                             text: &cell.value,
                             font_family: &self.palette.font_family,
                             align_str,
-                            tabular: col_opt.is_some_and(|c| c.align == ColumnAlign::End),
+                            tabular: col_opt.is_some_and(|c| c.tabular),
                         },
                         &styled,
                         &mut next_synth,

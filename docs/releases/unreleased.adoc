@@ -88,6 +88,32 @@ failures as tag unions instead of `Str` messages, and format a message
 only where it is shown. The one exception is the Roc Signals engine
 callback, which requires a string. See "Structure Roc errors as tag
 unions" in the contributing guide.
+* New `Advanced` and `Geometry` modules are exposed alongside `Ui` for
+authors and pure-Roc packages building custom controls and graphics on
+top of the retained scene engine with typed `@token` brushes,
+host-driven state paint and required accessibility descriptors. See
+`docs/advanced.adoc`.
+* `Ui` adds `Ui.empty`, `Ui.flyout`, standalone `Ui.tooltip`,
+`Ui.controlled_split_pane`, `Ui.list_group`, `MenuSubmenu` and menu item
+icons, `Ui.data_grid` column sorting and tabular numerals, `Ui.canvas`
+`on_size` and pointer events, picker constraints and formatting props,
+and `Ui.text_field` / `Ui.combo_box` focus, submit, read-only,
+placeholder and feedback options.
+* `Engine.on_document_key` is now wired end-to-end on Windows for
+window-level keyboard shortcuts (`Ctrl+K`, `Ctrl+S`, `F5`, etc.) with
+IME, modal, overlay and text-input guards.
+* Restored startup window placements (`WindowStartup`) are now clamped to
+the nearest monitor work area (`MONITOR_DEFAULTTONEAREST`) so windows
+never open off-screen after monitor changes.
+* `System.locale_info` reads Windows user locale formatting conventions
+(`GetLocaleInfoEx`) once so apps can format numbers, currencies and CSV
+synchronously in pure Roc.
+* Programs can now declare an explicit environment variable allowlist via
+`env_vars` on `Engine.ProgramProps` (Boot section 12), with hermetic
+`(env "KEY" "VAL")` test setup in the spec runner.
+* Added a Fluent 2 gallery and theme showcase in `examples/fluent`,
+refreshed all README example recordings, and documented the `0.4.0`
+feature proposal library in `docs/design/proposals/`.
 
 == TCP and TLS in worker tasks
 
