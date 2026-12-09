@@ -847,6 +847,172 @@ impl SceneHost {
         tree.contains(wire_key) && tree.node(wire_key).listens("key-down")
     }
 
+    /// Whether `node` is in this scene (the spec runner looks for the host
+    /// of a located element).
+    pub(crate) fn contains_node(&self, node: NodeId) -> bool {
+        self.scene.node(node).is_some()
+    }
+
+    /// The client DIP point at fractions `(fx, fy)` of `node`'s layout box,
+    /// through every transform.
+    fn spec_point(&self, node: NodeId, (fx, fy): (f64, f64)) -> Result<(f64, f64)> {
+        let n = self
+            .scene
+            .node(node)
+            .filter(|n| n.abs_rect.width() > 0.0 && n.abs_rect.height() > 0.0)
+            .ok_or("the located primitive has no layout box")?;
+        let mut local = n.abs_rect.origin();
+        local.x += n.abs_rect.width() * fx;
+        local.y += n.abs_rect.height() * fy;
+        let at = n.world_affine() * local;
+        Ok((at.x, at.y))
+    }
+
+    /// Start a spec gesture: lay out, and freeze the clock for the whole
+    /// gesture so every step lands in the same millisecond and no velocity,
+    /// and so no inertia, depends on how fast the runner is.
+    fn spec_begin(&mut self) {
+        self.layout_to_client();
+        self.scene.set_now_ms(self.now_ms());
+        self.scene.set_input_modifiers(Modifiers::default());
+        self.scene.set_pointer_kind(PointerKind::Mouse);
+    }
+
+    fn spec_finish(&mut self) {
+        self.collect_scene_events();
+        let _ = self.present_if_dirty();
+    }
+
+    /// Spec `wheel` / `ctrl-wheel`: scroll `(dx, dy)` DIPs (positive right
+    /// and down) at fractions `at` of `node`, as a normalized wheel message.
+    pub(crate) fn spec_wheel(
+        &mut self,
+        node: NodeId,
+        at: (f64, f64),
+        (dx, dy): (f32, f32),
+        ctrl: bool,
+    ) -> Result<()> {
+        self.spec_begin();
+        let (x, y) = self.spec_point(node, at)?;
+        let mods = Modifiers {
+            ctrl,
+            ..Modifiers::default()
+        };
+        self.scene.set_input_modifiers(mods);
+        self.scene.wheel(x as f32, y as f32, dx, dy, mods);
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `drag`: a primary-button mouse drag from fractions `from` to
+    /// `to` of `node` in `steps` equal moves.
+    pub(crate) fn spec_drag(
+        &mut self,
+        node: NodeId,
+        from: (f64, f64),
+        to: (f64, f64),
+        steps: u32,
+    ) -> Result<()> {
+        self.spec_begin();
+        let a = self.spec_point(node, from)?;
+        let b = self.spec_point(node, to)?;
+        self.scene
+            .pointer_down(a.0 as f32, a.1 as f32, PointerButton::Primary);
+        for step in 1..=steps.max(1) {
+            let t = f64::from(step) / f64::from(steps.max(1));
+            self.scene.pointer_move(
+                (a.0 + (b.0 - a.0) * t) as f32,
+                (a.1 + (b.1 - a.1) * t) as f32,
+                PointerButton::Primary,
+            );
+        }
+        self.scene
+            .pointer_up(b.0 as f32, b.1 as f32, PointerButton::Primary);
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `pinch`: two touch contacts either side of fractions `at` of
+    /// `node`, spread (or closed) by `factor` in one frame, then lifted,
+    /// through the same tracker as `WM_POINTER*` touch input.
+    pub(crate) fn spec_pinch(&mut self, node: NodeId, at: (f64, f64), factor: f64) -> Result<()> {
+        if !(factor.is_finite() && factor > 0.0) {
+            return Err("pinch scale must be positive".into());
+        }
+        self.spec_begin();
+        let (width, height) = self
+            .scene
+            .node(node)
+            .map_or((0.0, 0.0), |n| (n.abs_rect.width(), n.abs_rect.height()));
+        // Contacts up to 16 DIPs either side, the second toward the box's
+        // middle so it lands inside it.
+        let half = (width.min(height) / 4.0).clamp(1.0, 16.0);
+        let toward = if at.0 <= 0.5 { 1.0 } else { -1.0 };
+        let offset = toward * half / width.max(1.0);
+        let contact = |this: &Self, spread: f64| {
+            Ok::<_, String>([
+                this.spec_point(node, (at.0 - offset * spread, at.1))?,
+                this.spec_point(node, (at.0 + offset * spread, at.1))?,
+            ])
+        };
+        let [first, second] = contact(self, 1.0)?;
+        let [first_to, second_to] = contact(self, factor)?;
+        let ids = [u32::MAX - 1, u32::MAX];
+        self.touch_cancel();
+        self.touch_down(ids[0], first);
+        self.touch_down(ids[1], second);
+        if self.touch_canvas.is_none() {
+            self.touch_cancel();
+            self.spec_finish();
+            return Err("pinch needs an interactive canvas at the position".into());
+        }
+        self.touch_moved(&[(ids[0], first_to), (ids[1], second_to)]);
+        self.touch_up(ids[0]);
+        self.touch_up(ids[1]);
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `expect-canvas-pixel`: the deterministic `vello_cpu` capture's
+    /// RGB at device pixel `(x, y)` from `node`'s top-left corner.
+    pub(crate) fn spec_pixel(&mut self, node: NodeId, x: u32, y: u32) -> Result<[u8; 3]> {
+        self.layout_to_client();
+        let size = self.client_size_px();
+        self.spec_pixel_in(node, (x, y), size)
+    }
+
+    fn spec_pixel_in(
+        &mut self,
+        node: NodeId,
+        (x, y): (u32, u32),
+        (width, height): (u32, u32),
+    ) -> Result<[u8; 3]> {
+        let scale = f64::from(self.scale());
+        // Sample the pixel's centre, mapped through the element's transforms.
+        let fx = (f64::from(x) + 0.5) / scale;
+        let fy = (f64::from(y) + 0.5) / scale;
+        let n = self
+            .scene
+            .node(node)
+            .ok_or("the located primitive is not in this scene")?;
+        let mut local = n.abs_rect.origin();
+        local.x += fx;
+        local.y += fy;
+        let at = n.world_affine() * local;
+        let (px, py) = ((at.x * scale).floor(), (at.y * scale).floor());
+        if px < 0.0 || py < 0.0 || px >= f64::from(width) || py >= f64::from(height) {
+            return Err(format!(
+                "pixel ({x}, {y}) of the element is outside the {width}x{height} window"
+            ));
+        }
+        let (_, _, bgra) = self.capture_bgra(width, height)?;
+        let at = (py as usize * width as usize + px as usize) * 4;
+        let pixel = bgra
+            .get(at..at + 3)
+            .ok_or("capture is smaller than the window")?;
+        Ok([pixel[2], pixel[1], pixel[0]])
+    }
+
     /// Advance active transitions on `WM_TIMER(SCENE_ANIM_TIMER)`.
     ///
     /// Kills the timer immediately when all transitions settle (0% idle CPU).

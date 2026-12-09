@@ -1833,6 +1833,113 @@ fn uia_mark_actions_reach_the_wire() {
     assert_eq!(actions, ["mark:q:4:click"]);
 }
 
+/// `viewport-change` payloads of canvas 1, as `(phase, tx, ty, scale, source)`.
+fn viewport_changes(host: &mut SceneHost) -> Vec<(String, f64, f64, f64, String)> {
+    host.drain_wire_events()
+        .into_iter()
+        .filter(|e| e.event == "viewport-change" && e.node == 1)
+        .map(|e| {
+            let f: Vec<&str> = e.payload.split(',').collect();
+            (
+                f[0].to_owned(),
+                f[1].parse().unwrap(),
+                f[2].parse().unwrap(),
+                f[3].parse().unwrap(),
+                f[4].to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn spec_pinch_wheel_and_drag_drive_a_canvas_like_real_input() {
+    let (mut host, _) = canvas_host();
+    let canvas = NodeId(1);
+    host.scene_mut()
+        .set_attr(canvas, "canvas-interaction", "pan;zoom:0.25..8;inertia");
+    host.scene_mut().layout(200.0, 100.0, 1.0);
+
+    // Two touch contacts spread to twice their distance about the middle.
+    host.spec_pinch(canvas, (0.5, 0.5), 2.0).unwrap();
+    let pinch = viewport_changes(&mut host);
+    assert_eq!(pinch.first().map(|c| c.0.as_str()), Some("begin"));
+    let (phase, tx, ty, scale, source) = pinch.last().unwrap().clone();
+    assert_eq!((phase.as_str(), source.as_str()), ("end", "touch"));
+    // The middle (100, 50) stays put: t' = r - r * 2. No inertia follows.
+    assert!((scale - 2.0).abs() < 1e-9, "{pinch:?}");
+    assert!(
+        (tx + 100.0).abs() < 1e-6 && (ty + 50.0).abs() < 1e-6,
+        "{pinch:?}"
+    );
+    assert!(!host.scene().has_active_transitions());
+
+    // Ctrl+wheel away from the user zooms in further about the pointer.
+    host.spec_wheel(canvas, (0.5, 0.5), (0.0, -48.0), true)
+        .unwrap();
+    let wheel = viewport_changes(&mut host);
+    let (phase, _, _, zoomed, source) = wheel.last().unwrap().clone();
+    assert_eq!((phase.as_str(), source.as_str()), ("end", "wheel"));
+    assert!(zoomed > scale, "{wheel:?}");
+
+    // A drag on the background pans by the pointer's travel.
+    host.spec_drag(canvas, (0.1, 0.5), (0.5, 0.5), 4).unwrap();
+    let drag = viewport_changes(&mut host);
+    let (phase, panned, _, _, source) = drag.last().unwrap().clone();
+    assert_eq!((phase.as_str(), source.as_str()), ("end", "pointer"));
+    let before = wheel.last().unwrap().1;
+    assert!((panned - before - 80.0).abs() < 1e-6, "{drag:?}");
+    assert!(!host.scene().has_active_transitions());
+
+    // A pinch needs an interactive canvas under it.
+    host.scene_mut()
+        .set_attr(canvas, "canvas-interaction", "none");
+    assert!(host.spec_pinch(canvas, (0.5, 0.5), 2.0).is_err());
+    assert!(host.spec_pinch(canvas, (0.5, 0.5), 0.0).is_err());
+    assert!(
+        host.spec_wheel(NodeId(99), (0.5, 0.5), (0.0, 48.0), false)
+            .is_err()
+    );
+}
+
+#[test]
+fn spec_canvas_pixels_read_the_deterministic_capture_from_the_box_corner() {
+    let mut host = SceneHost::new(null_mut(), false, "Pixels");
+    let (root, swatch) = (NodeId(1), NodeId(2));
+    {
+        let s = host.scene_mut();
+        s.create_node(root, NodeKind::Box);
+        for (k, v) in [
+            ("layout-w", "60"),
+            ("layout-h", "30"),
+            ("fill", "#2266CCFF"),
+        ] {
+            s.set_attr(root, k, v);
+        }
+        s.create_node(swatch, NodeKind::Box);
+        for (k, v) in [
+            ("layout-w", "20"),
+            ("layout-h", "10"),
+            ("fill", "#FF0000FF"),
+        ] {
+            s.set_attr(swatch, k, v);
+        }
+        s.set_children(root, &[swatch]);
+        s.set_root(Some(root));
+        s.layout(60.0, 30.0, 1.0);
+    }
+    let size = (60, 30);
+    assert_eq!(
+        host.spec_pixel_in(swatch, (5, 5), size).unwrap(),
+        [0xFF, 0, 0]
+    );
+    assert_eq!(
+        host.spec_pixel_in(root, (40, 20), size).unwrap(),
+        [0x22, 0x66, 0xCC]
+    );
+    assert!(host.spec_pixel_in(root, (60, 0), size).is_err());
+    assert!(host.spec_pixel_in(NodeId(9), (0, 0), size).is_err());
+}
+
 #[test]
 fn touchpad_manipulation_is_never_created_without_a_window_or_in_spec_mode() {
     assert!(super::manipulation::Manipulation::new(null_mut()).is_none());
