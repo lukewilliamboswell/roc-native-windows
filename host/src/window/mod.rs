@@ -1627,6 +1627,21 @@ impl App {
         let payload = match listener.kind {
             1 => value.into_bytes(),
             5 => vec![u8::from(value == "true")],
+            7 => {
+                let (w_str, h_str) = value
+                    .split_once(',')
+                    .ok_or_else(|| format!("malformed size payload: {value}"))?;
+                let w: u32 = w_str
+                    .parse()
+                    .map_err(|_| format!("invalid size width: {w_str}"))?;
+                let h: u32 = h_str
+                    .parse()
+                    .map_err(|_| format!("invalid size height: {h_str}"))?;
+                let mut bytes = Vec::with_capacity(8);
+                bytes.extend_from_slice(&w.to_le_bytes());
+                bytes.extend_from_slice(&h.to_le_bytes());
+                bytes
+            }
             10 => vec![modifiers(), 0],
             kind => return Err(format!("unsupported {event_name} listener kind {kind}")),
         };

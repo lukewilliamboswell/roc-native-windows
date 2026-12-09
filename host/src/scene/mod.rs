@@ -556,6 +556,8 @@ impl SceneHost {
             old_widget.remove_from_scene(&mut self.scene, &mut self.choice_targets);
         }
 
+        self.scene.set_observes_size(id, node.listens("size"));
+
         // Apply attribute additions/updates and reset any removed attributes.
         let prev_attrs = self.synced_attrs.remove(&id).unwrap_or_default();
         let mut next_attrs = BTreeMap::new();
@@ -706,6 +708,10 @@ impl SceneHost {
         let scale = self.scale();
         self.compositor
             .present(self.hwnd, &mut self.scene, w, h, scale)?;
+        self.collect_scene_events();
+        if !self.pending_wire_events.is_empty() {
+            notify_root(self.hwnd);
+        }
         self.sync_animation_timer();
         Ok(())
     }
@@ -1894,6 +1900,17 @@ impl SceneHost {
                         ),
                     });
                 }
+                SceneEvent::Size {
+                    node,
+                    width,
+                    height,
+                } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "size",
+                        payload: format!("{width},{height}"),
+                    });
+                }
                 SceneEvent::A11yAction { node, payload } => {
                     // `platform/Primitive.roc::decode_a11y_action` accepts
                     // `click`, `increment`, `decrement`, `expand`, `collapse`,
@@ -1936,7 +1953,8 @@ impl SceneHost {
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
-            | SceneEvent::ViewportChange { node, .. } => *node,
+            | SceneEvent::ViewportChange { node, .. }
+            | SceneEvent::Size { node, .. } => *node,
         };
         if !is_synth_choice_node(node) {
             return false;
