@@ -74,6 +74,10 @@ use self::a11y::{A11yShell, DeferredGetObject};
 use self::choice::{
     ChoiceKind, ChoicePalette, ChoiceTarget, ChoiceWidget, OpenComboPopup, is_synth_choice_node,
 };
+use self::collections::{
+    CollectionKind, CollectionTarget, DataGridPalette, DataGridWidget, GridEditorState, ListItem,
+    ListViewPalette, ListViewWidget, TreeViewPalette, TreeViewWidget, is_synth_collection_node,
+};
 use self::compositor::Compositor;
 use self::icu::IcuWordBreaker;
 
@@ -242,6 +246,144 @@ pub(crate) fn handle_wm_getobject(
     host.handle_wm_getobject(wparam, lparam)
 }
 
+/// Projected collection widget stored per owning wire node inside `SceneHost`.
+enum CollectionWidget {
+    ListView(ListViewWidget),
+    TreeView(TreeViewWidget),
+    DataGrid(DataGridWidget),
+}
+
+impl CollectionWidget {
+    fn new(owner_wire_key: WireKey, kind: CollectionKind, owner_node: &crate::wire::Node) -> Self {
+        match kind {
+            CollectionKind::ListView => Self::ListView(ListViewWidget::new(
+                owner_wire_key,
+                ListViewPalette::from_wire(owner_node, None),
+            )),
+            CollectionKind::TreeView => Self::TreeView(TreeViewWidget::new(
+                owner_wire_key,
+                TreeViewPalette::from_wire(owner_node, None),
+            )),
+            CollectionKind::DataGrid => Self::DataGrid(DataGridWidget::new(
+                owner_wire_key,
+                DataGridPalette::from_wire(owner_node, None),
+            )),
+        }
+    }
+
+    const fn kind(&self) -> CollectionKind {
+        match self {
+            Self::ListView(_) => CollectionKind::ListView,
+            Self::TreeView(_) => CollectionKind::TreeView,
+            Self::DataGrid(_) => CollectionKind::DataGrid,
+        }
+    }
+
+    fn set_owner_wire_key(&mut self, key: WireKey) {
+        match self {
+            Self::ListView(w) => w.owner_wire_key = key,
+            Self::TreeView(w) => w.owner_wire_key = key,
+            Self::DataGrid(w) => w.owner_wire_key = key,
+        }
+    }
+
+    const fn focus_node_id(&self) -> NodeId {
+        match self {
+            Self::ListView(w) => w.scroll_node_id(),
+            Self::TreeView(w) => w.scroll_node_id(),
+            Self::DataGrid(w) => w.focus_node_id(),
+        }
+    }
+
+    fn sync_from_wire(
+        &mut self,
+        tree: &WireTree,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Result<()> {
+        match self {
+            Self::ListView(w) => w.sync_from_wire(tree, scene, targets),
+            Self::TreeView(w) => w.sync_from_wire(tree, scene, targets),
+            Self::DataGrid(w) => w.sync_from_wire(tree, scene, targets),
+        }
+    }
+
+    fn remove_from_scene(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        match self {
+            Self::ListView(w) => w.remove_from_scene(scene, targets),
+            Self::TreeView(w) => w.remove_from_scene(scene, targets),
+            Self::DataGrid(w) => w.remove_from_scene(scene, targets),
+        }
+    }
+
+    fn needs_extended_fonts(&self) -> bool {
+        match self {
+            Self::ListView(lv) => {
+                if fonts::needs_extended_fonts(&lv.a11y_name)
+                    || lv
+                        .columns
+                        .iter()
+                        .any(|c| fonts::needs_extended_fonts(&c.heading))
+                {
+                    return true;
+                }
+                for item in &lv.items[lv.viewport_window().visible_range()] {
+                    match item {
+                        ListItem::Group { label, .. } => {
+                            if fonts::needs_extended_fonts(label) {
+                                return true;
+                            }
+                        }
+                        ListItem::Row(row) => {
+                            if row
+                                .cells
+                                .iter()
+                                .any(|c| fonts::needs_extended_fonts(&c.text))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            Self::TreeView(tv) => {
+                fonts::needs_extended_fonts(&tv.a11y_name)
+                    || tv.visible_rows[tv.viewport_window().visible_range()]
+                        .iter()
+                        .any(|r| fonts::needs_extended_fonts(&r.label))
+            }
+            Self::DataGrid(dg) => {
+                if fonts::needs_extended_fonts(&dg.a11y_name)
+                    || dg
+                        .columns
+                        .iter()
+                        .any(|c| fonts::needs_extended_fonts(&c.heading))
+                {
+                    return true;
+                }
+                if let GridEditorState::Open { draft, .. } = &dg.editor
+                    && fonts::needs_extended_fonts(draft)
+                {
+                    return true;
+                }
+                dg.rows[dg.viewport_window().visible_range()]
+                    .iter()
+                    .any(|row| {
+                        row.cells.iter().any(|c| {
+                            fonts::needs_extended_fonts(&c.value)
+                                || fonts::needs_extended_fonts(&c.feedback)
+                        })
+                    })
+            }
+        }
+    }
+}
+
 /// Retained Win32 host pairing `host_scene::Scene`, `host_a11y::A11yTree`,
 /// `Compositor`, `A11yShell`, and `IcuWordBreaker` for a single `HWND`.
 pub(crate) struct SceneHost {
@@ -269,6 +411,12 @@ pub(crate) struct SceneHost {
     synced_attrs: HashMap<NodeId, BTreeMap<String, String>>,
     choices: HashMap<NodeId, ChoiceWidget>,
     choice_targets: HashMap<NodeId, ChoiceTarget>,
+    collections: HashMap<NodeId, CollectionWidget>,
+    collection_targets: HashMap<NodeId, CollectionTarget>,
+    /// Tracks a `DataGridWidget` whose inline editor was just opened by a
+    /// printable `WM_KEYDOWN` so the paired `WM_CHAR` updates the single-char
+    /// draft (capturing Shift/layout casing) instead of duplicating it.
+    grid_opened_by_keydown_char: Option<NodeId>,
     open_combo_popup: Option<OpenComboPopup>,
     pending_wire_events: Vec<SceneWireEvent>,
     pending_hwnd_focus: bool,
@@ -312,6 +460,9 @@ impl SceneHost {
             synced_attrs: HashMap::new(),
             choices: HashMap::new(),
             choice_targets: HashMap::new(),
+            collections: HashMap::new(),
+            collection_targets: HashMap::new(),
+            grid_opened_by_keydown_char: None,
             open_combo_popup: None,
             pending_wire_events: Vec::new(),
             pending_hwnd_focus: false,
@@ -409,7 +560,11 @@ impl SceneHost {
             .synced_nodes
             .keys()
             .copied()
-            .filter(|id| !live_ids.contains(id))
+            .filter(|id| {
+                !live_ids.contains(id)
+                    && !is_synth_choice_node(*id)
+                    && !is_synth_collection_node(*id)
+            })
             .collect();
         for id in stale {
             if let Some(mut widget) = self.choices.remove(&id) {
@@ -421,6 +576,9 @@ impl SceneHost {
                     self.close_combo_popup(false);
                 }
                 widget.remove_from_scene(&mut self.scene, &mut self.choice_targets);
+            }
+            if let Some(mut widget) = self.collections.remove(&id) {
+                widget.remove_from_scene(&mut self.scene, &mut self.collection_targets);
             }
             self.scene.remove_node(id);
             self.synced_nodes.remove(&id);
@@ -484,6 +642,9 @@ impl SceneHost {
                 }
                 prev_choice.remove_from_scene(&mut self.scene, &mut self.choice_targets);
             }
+            if let Some(mut prev_coll) = self.collections.remove(&id) {
+                prev_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+            }
             self.scene.create_node(id, kind);
             self.synced_nodes.insert(id, kind);
             self.synced_attrs.insert(id, BTreeMap::new());
@@ -493,6 +654,9 @@ impl SceneHost {
         if kind == NodeKind::Box
             && let Some(choice_kind) = ChoiceKind::from_spec_kind(node.attr("spec-kind"))
         {
+            if let Some(mut old_coll) = self.collections.remove(&id) {
+                old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+            }
             let mut widget = match self.choices.remove(&id) {
                 Some(mut existing) if existing.kind == choice_kind => {
                     existing.owner_wire_key = key;
@@ -544,7 +708,44 @@ impl SceneHost {
             return Ok(Some(id));
         }
 
-        // If this node used to be a projected choice widget and changed spec-kind, clean up.
+        // Scene-backed `list-view`, `tree-view`, and `data-grid` project their
+        // virtualized viewport directly into `self.scene`.
+        if kind == NodeKind::Box
+            && let Some(coll_kind) = CollectionKind::from_spec_kind(node.attr("spec-kind"))
+        {
+            if let Some(mut old_choice) = self.choices.remove(&id) {
+                if self
+                    .open_combo_popup
+                    .as_ref()
+                    .is_some_and(|p| p.owner_node == id)
+                {
+                    self.close_combo_popup(false);
+                }
+                old_choice.remove_from_scene(&mut self.scene, &mut self.choice_targets);
+            }
+            let mut widget = match self.collections.remove(&id) {
+                Some(mut existing) if existing.kind() == coll_kind => {
+                    existing.set_owner_wire_key(key);
+                    existing
+                }
+                Some(mut mismatched) => {
+                    mismatched.remove_from_scene(&mut self.scene, &mut self.collection_targets);
+                    CollectionWidget::new(key, coll_kind, node)
+                }
+                None => CollectionWidget::new(key, coll_kind, node),
+            };
+
+            let sync_res =
+                widget.sync_from_wire(tree, &mut self.scene, &mut self.collection_targets);
+            if sync_res.is_ok() {
+                self.ensure_fonts_for_collection(&widget);
+            }
+            self.collections.insert(id, widget);
+            sync_res?;
+            return Ok(Some(id));
+        }
+
+        // If this node used to be a projected choice or collection widget and changed spec-kind, clean up.
         if let Some(mut old_widget) = self.choices.remove(&id) {
             if self
                 .open_combo_popup
@@ -554,6 +755,9 @@ impl SceneHost {
                 self.close_combo_popup(false);
             }
             old_widget.remove_from_scene(&mut self.scene, &mut self.choice_targets);
+        }
+        if let Some(mut old_coll) = self.collections.remove(&id) {
+            old_coll.remove_from_scene(&mut self.scene, &mut self.collection_targets);
         }
 
         // Apply attribute additions/updates and reset any removed attributes.
@@ -668,6 +872,100 @@ impl SceneHost {
             depth += 1;
         }
         None
+    }
+
+    fn resolve_collection_target(&self, mut id: NodeId) -> Option<CollectionTarget> {
+        if !is_synth_collection_node(id) {
+            return None;
+        }
+        let mut depth = 0usize;
+        while depth < 16 {
+            if let Some(&target) = self.collection_targets.get(&id) {
+                return Some(target);
+            }
+            let parent = self.scene.node(id)?.parent?;
+            if !is_synth_collection_node(parent) {
+                return None;
+            }
+            id = parent;
+            depth += 1;
+        }
+        None
+    }
+
+    fn ensure_fonts_for_collection(&mut self, widget: &CollectionWidget) {
+        if !self.extended_fonts_loaded && widget.needs_extended_fonts() {
+            fonts::register_extended_fallback_fonts(&mut self.scene);
+            self.extended_fonts_loaded = true;
+        }
+    }
+
+    fn ensure_fonts_for_collection_owner(&mut self, owner: NodeId) {
+        if self.extended_fonts_loaded {
+            return;
+        }
+        if self
+            .collections
+            .get(&owner)
+            .is_some_and(CollectionWidget::needs_extended_fonts)
+        {
+            fonts::register_extended_fallback_fonts(&mut self.scene);
+            self.extended_fonts_loaded = true;
+        }
+    }
+
+    /// Return the owning `NodeId` if keyboard focus sits on a `DataGridWidget`
+    /// whose inline editor is currently closed.
+    fn focused_closed_data_grid_owner(&self) -> Option<NodeId> {
+        let focused = self.scene.focused()?;
+        let owner = match self.resolve_collection_target(focused)? {
+            CollectionTarget::GridScroll { owner }
+            | CollectionTarget::GridCell { owner, .. }
+            | CollectionTarget::GridHeader { owner, .. } => owner,
+            _ => return None,
+        };
+        match self.collections.get(&owner) {
+            Some(CollectionWidget::DataGrid(dg)) if !dg.disabled && !dg.is_editing() => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// Handle `Tab` / `Shift+Tab` inside a focused `DataGridWidget` before
+    /// `Scene::key_down` moves window focus away. Returns `true` if consumed.
+    fn try_handle_grid_tab(&mut self, mods: Modifiers) -> bool {
+        if mods.ctrl || mods.alt || mods.meta {
+            return false;
+        }
+        let Some(focused) = self.scene.focused() else {
+            return false;
+        };
+        let Some(owner) = (match self.resolve_collection_target(focused) {
+            Some(
+                CollectionTarget::GridEditor { owner }
+                | CollectionTarget::GridScroll { owner }
+                | CollectionTarget::GridCell { owner, .. }
+                | CollectionTarget::GridHeader { owner, .. },
+            ) => Some(owner),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let SceneHost {
+            collections,
+            scene,
+            collection_targets,
+            pending_wire_events,
+            ..
+        } = self;
+        let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
+            return false;
+        };
+        if !dg.can_handle_tab(mods.shift) {
+            return false;
+        }
+        let events = dg.handle_key_down(&SceneKey::Tab, mods, scene, collection_targets);
+        pending_wire_events.extend(events);
+        true
     }
 
     /// Measure intrinsic size of the scene root in logical DIPs (for embedded
@@ -803,7 +1101,13 @@ impl SceneHost {
         let effective = self
             .choices
             .get(&target)
-            .map_or(target, |widget| widget.control_node_id());
+            .map(ChoiceWidget::control_node_id)
+            .or_else(|| {
+                self.collections
+                    .get(&target)
+                    .map(CollectionWidget::focus_node_id)
+            })
+            .unwrap_or(target);
         if !self.scene.set_focus(Some(effective)) {
             let _ = self.scene.focus_next();
         }
@@ -842,12 +1146,15 @@ impl SceneHost {
     }
 
     /// Whether the currently focused node in this scene consumes `VK_RETURN`
-    /// directly (multiline text editor, button/link/disclosure, or explicit
-    /// `key-down` listener such as `search-box`).
+    /// directly (multiline text editor, button/link/disclosure, projected
+    /// collection/grid widget, or explicit `key-down` listener such as `search-box`).
     pub(crate) fn focused_consumes_enter(&self, tree: &WireTree) -> bool {
         let Some(focused) = self.scene.focused() else {
             return false;
         };
+        if self.resolve_collection_target(focused).is_some() {
+            return true;
+        }
         let Some(node) = self.scene.node(focused) else {
             return false;
         };
@@ -923,7 +1230,13 @@ impl SceneHost {
         let node = self
             .choices
             .get(&node)
-            .map_or(node, |widget| widget.control_node_id());
+            .map(ChoiceWidget::control_node_id)
+            .or_else(|| {
+                self.collections
+                    .get(&node)
+                    .map(CollectionWidget::focus_node_id)
+            })
+            .unwrap_or(node);
         let inside = |scene: &Scene, mut at: NodeId| loop {
             if at == node {
                 return true;
@@ -945,6 +1258,11 @@ impl SceneHost {
             return Err("the located primitive cannot take keyboard focus".into());
         }
         self.scene.set_input_modifiers(mods);
+        if key == SceneKey::Tab && self.try_handle_grid_tab(mods) {
+            self.scene.set_input_modifiers(Modifiers::default());
+            self.spec_finish();
+            return Ok(());
+        }
         self.scene.key_down(key.clone(), mods);
         self.scene.key_up(key, mods);
         self.scene.set_input_modifiers(Modifiers::default());
@@ -1088,6 +1406,350 @@ impl SceneHost {
         Ok([pixel[2], pixel[1], pixel[0]])
     }
 
+    // -------------------------------------------------------------------------
+    // Collection Spec Runner Helpers (ListView, TreeView, DataGrid)
+    // -------------------------------------------------------------------------
+
+    /// Select a `list-view` row by key and return the resulting `"select"` wire event.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_list_select(
+        &mut self,
+        owner: NodeId,
+        row_key: &str,
+    ) -> Result<Option<SceneWireEvent>> {
+        let (ev, focus_id) = {
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) else {
+                return Err("node is not a list-view".into());
+            };
+            let item_index = lv
+                .item_index_of_key(row_key)
+                .ok_or_else(|| format!("list row {row_key:?} not found"))?;
+            let ev = lv.handle_row_click(item_index, scene, collection_targets);
+            let focus = (!lv.disabled).then(|| lv.scroll_node_id());
+            (ev, focus)
+        };
+        if let Some(focus) = focus_id {
+            let _ = self.scene.set_focus(Some(focus));
+        }
+        let _ = self.present_if_dirty();
+        Ok(ev)
+    }
+
+    /// Activate (double-click / Enter) a `list-view` row by key and return `"activate"`.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_list_activate(
+        &mut self,
+        owner: NodeId,
+        row_key: &str,
+    ) -> Result<Option<SceneWireEvent>> {
+        let (ev, focus_id) = {
+            let Some(CollectionWidget::ListView(lv)) = self.collections.get(&owner) else {
+                return Err("node is not a list-view".into());
+            };
+            let item_index = lv
+                .item_index_of_key(row_key)
+                .ok_or_else(|| format!("list row {row_key:?} not found"))?;
+            let ev = lv.handle_row_double_click(item_index);
+            let focus = (!lv.disabled).then(|| lv.scroll_node_id());
+            (ev, focus)
+        };
+        if let Some(focus) = focus_id {
+            let _ = self.scene.set_focus(Some(focus));
+        }
+        Ok(ev)
+    }
+
+    /// Press a column header on a `list-view` (or `data-grid`) and return `"sort"`.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_list_column_press(
+        &mut self,
+        owner: NodeId,
+        col_key: &str,
+    ) -> Result<Option<SceneWireEvent>> {
+        match self.collections.get(&owner) {
+            Some(CollectionWidget::ListView(lv)) => {
+                let col_idx = lv
+                    .columns
+                    .iter()
+                    .position(|c| c.key == col_key)
+                    .ok_or_else(|| format!("list column {col_key:?} not found"))?;
+                Ok(lv.handle_header_click(col_idx))
+            }
+            Some(CollectionWidget::DataGrid(dg)) => {
+                let col_idx = dg
+                    .columns
+                    .iter()
+                    .position(|c| c.key == col_key)
+                    .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
+                Ok(dg.handle_header_click(col_idx))
+            }
+            _ => Err("node is not a list-view or data-grid".into()),
+        }
+    }
+
+    /// Return `(row_key, cell_texts)` in displayed order for a `list-view` (or `data-grid`).
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_list_rows(&self, owner: NodeId) -> Option<Vec<(String, Vec<String>)>> {
+        match self.collections.get(&owner)? {
+            CollectionWidget::ListView(lv) => Some(
+                lv.items
+                    .iter()
+                    .filter_map(|item| match item {
+                        ListItem::Row(row) => Some((
+                            row.key.clone(),
+                            row.cells.iter().map(|c| c.text.clone()).collect(),
+                        )),
+                        ListItem::Group { .. } => None,
+                    })
+                    .collect(),
+            ),
+            CollectionWidget::DataGrid(dg) => Some(
+                dg.rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.key.clone(),
+                            row.cells.iter().map(|c| c.value.clone()).collect(),
+                        )
+                    })
+                    .collect(),
+            ),
+            CollectionWidget::TreeView(_) => None,
+        }
+    }
+
+    /// Select a visible `tree-view` item by key and return `"select"`.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_tree_select(
+        &mut self,
+        owner: NodeId,
+        item_key: &str,
+    ) -> Result<Option<SceneWireEvent>> {
+        let (ev, focus_id) = {
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) else {
+                return Err("node is not a tree-view".into());
+            };
+            let vis_idx = tv
+                .visible_index_of(item_key)
+                .ok_or_else(|| format!("tree item {item_key:?} is not visible"))?;
+            let ev = tv.handle_row_click(vis_idx, scene, collection_targets);
+            let focus = (!tv.disabled).then(|| tv.scroll_node_id());
+            (ev, focus)
+        };
+        if let Some(focus) = focus_id {
+            let _ = self.scene.set_focus(Some(focus));
+        }
+        let _ = self.present_if_dirty();
+        Ok(ev)
+    }
+
+    /// Expand or collapse a visible `tree-view` branch and return the `"toggle"` event.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_tree_expand(
+        &mut self,
+        owner: NodeId,
+        item_key: &str,
+        expand: bool,
+    ) -> Result<Option<SceneWireEvent>> {
+        let events = {
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) else {
+                return Err("node is not a tree-view".into());
+            };
+            let vis_idx = tv
+                .visible_index_of(item_key)
+                .ok_or_else(|| format!("tree item {item_key:?} is not visible"))?;
+            tv.handle_a11y_expand_collapse(vis_idx, expand, scene, collection_targets)
+        };
+        let mut iter = events.into_iter();
+        let first = iter.next();
+        self.pending_wire_events.extend(iter);
+        self.ensure_fonts_for_collection_owner(owner);
+        let _ = self.present_if_dirty();
+        Ok(first)
+    }
+
+    /// Return whether a `tree-view` item is currently expanded.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_tree_is_expanded(
+        &self,
+        owner: NodeId,
+        item_key: &str,
+    ) -> Result<bool> {
+        let Some(CollectionWidget::TreeView(tv)) = self.collections.get(&owner) else {
+            return Err("node is not a tree-view".into());
+        };
+        let entry = tv
+            .entries
+            .iter()
+            .find(|e| e.key == item_key)
+            .ok_or_else(|| format!("tree item {item_key:?} not found"))?;
+        let has_children = tv
+            .entries
+            .iter()
+            .any(|c| c.parent.as_deref() == Some(item_key));
+        Ok(has_children && entry.expanded)
+    }
+
+    /// Select cell `(row_index, col_key)` in a `data-grid` and return resulting wire events.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_grid_select_cell(
+        &mut self,
+        owner: NodeId,
+        row_index: usize,
+        col_key: &str,
+    ) -> Result<Vec<SceneWireEvent>> {
+        let (ev, focus_id) = {
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
+                return Err("node is not a data-grid".into());
+            };
+            let col_idx = dg
+                .columns
+                .iter()
+                .position(|c| c.key == col_key)
+                .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
+            if row_index >= dg.rows.len() {
+                return Err(format!("grid row {row_index} out of bounds"));
+            }
+            let ev = dg.handle_cell_click(row_index, col_idx, scene, collection_targets);
+            let focus = (!dg.disabled).then(|| dg.scroll_node_id());
+            (ev, focus)
+        };
+        if let Some(focus) = focus_id {
+            let _ = self.scene.set_focus(Some(focus));
+        }
+        let _ = self.present_if_dirty();
+        Ok(ev.into_iter().collect())
+    }
+
+    /// Select, edit, and commit cell `(row_index, col_key)` with `draft` in a `data-grid`.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_grid_edit_cell(
+        &mut self,
+        owner: NodeId,
+        row_index: usize,
+        col_key: &str,
+        draft: &str,
+    ) -> Result<Vec<SceneWireEvent>> {
+        self.ensure_fonts_for_text(draft);
+        let events = {
+            let SceneHost {
+                collections,
+                scene,
+                collection_targets,
+                ..
+            } = self;
+            let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) else {
+                return Err("node is not a data-grid".into());
+            };
+            let col_idx = dg
+                .columns
+                .iter()
+                .position(|c| c.key == col_key)
+                .ok_or_else(|| format!("grid column {col_key:?} not found"))?;
+            if row_index >= dg.rows.len() {
+                return Err(format!("grid row {row_index} out of bounds"));
+            }
+            if dg.disabled {
+                return Err("grid is disabled".into());
+            }
+            if !dg.rows[row_index]
+                .cells
+                .get(col_idx)
+                .is_some_and(|c| c.editable)
+            {
+                return Err(format!(
+                    "cannot edit read-only grid cell ({row_index}, {col_key:?})"
+                ));
+            }
+            let sel_ev = dg.handle_cell_click(row_index, col_idx, scene, collection_targets);
+            dg.begin_edit(Some(draft), scene, collection_targets)
+                .map_err(|e| format!("cannot edit grid cell ({row_index}, {col_key:?}): {e:?}"))?;
+            let edit_ev = dg.commit_edit(scene, collection_targets).map_err(|e| {
+                format!("cannot commit grid cell ({row_index}, {col_key:?}): {e:?}")
+            })?;
+            let mut out = Vec::with_capacity(2);
+            if let Some(ev) = sel_ev {
+                out.push(ev);
+            }
+            out.push(edit_ev);
+            out
+        };
+        let _ = self.present_if_dirty();
+        Ok(events)
+    }
+
+    /// Validate and emit a rectangular TSV paste on a `data-grid`.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_grid_paste(
+        &mut self,
+        owner: NodeId,
+        tsv: &str,
+    ) -> Result<Vec<SceneWireEvent>> {
+        let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner) else {
+            return Err("node is not a data-grid".into());
+        };
+        let (_plan, ev) = dg
+            .handle_paste(tsv)
+            .map_err(|e| format!("grid paste rejected: {e:?}"))?;
+        Ok(vec![ev])
+    }
+
+    /// Return the committed text value of cell `(row_index, col_key)` in a `data-grid`.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_grid_cell_text(
+        &self,
+        owner: NodeId,
+        row_index: usize,
+        col_key: &str,
+    ) -> Option<String> {
+        let CollectionWidget::DataGrid(dg) = self.collections.get(&owner)? else {
+            return None;
+        };
+        let col_idx = dg.columns.iter().position(|c| c.key == col_key)?;
+        let cell = dg.rows.get(row_index)?.cells.get(col_idx)?;
+        Some(cell.value.clone())
+    }
+
+    /// Return the validation feedback message of cell `(row_index, col_key)` in a `data-grid`.
+    #[allow(dead_code, reason = "Called by Wave 3B spec runner integration")]
+    pub(crate) fn collection_grid_cell_feedback(
+        &self,
+        owner: NodeId,
+        row_index: usize,
+        col_key: &str,
+    ) -> Option<String> {
+        let CollectionWidget::DataGrid(dg) = self.collections.get(&owner)? else {
+            return None;
+        };
+        let col_idx = dg.columns.iter().position(|c| c.key == col_key)?;
+        let cell = dg.rows.get(row_index)?.cells.get(col_idx)?;
+        Some(cell.feedback.clone())
+    }
+
     /// Advance active transitions on `WM_TIMER(SCENE_ANIM_TIMER)`.
     ///
     /// Kills the timer immediately when all transitions settle (0% idle CPU).
@@ -1148,9 +1810,12 @@ impl SceneHost {
         }
         match message {
             // The scene window class has `CS_DBLCLKS`, so the second click
-            // of a pair arrives as `*BUTTONDBLCLK`: treat it as a press.
+            // of a pair arrives as `*BUTTONDBLCLK`: treat it as a press,
+            // except primary double-clicks on projected collection rows/cells
+            // which activate a `ListView` row or open a `DataGrid` cell editor.
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK
             | WM_RBUTTONDBLCLK | WM_MBUTTONDBLCLK => {
+                self.grid_opened_by_keydown_char = None;
                 // SAFETY: Claim keyboard focus on click so key/IME routing activates
                 // unless this host serves a non-activating overlay (e.g. Tooltip).
                 if !self.non_activating && !self.hwnd.is_null() {
@@ -1159,6 +1824,68 @@ impl SceneHost {
                     }
                 }
                 let (x_dip, y_dip) = self.lparam_to_dip(lparam);
+                if message == WM_LBUTTONDBLCLK
+                    && let Some(hit) = self.scene.hit_test(x_dip, y_dip)
+                    && let Some(target) = self.resolve_collection_target(hit)
+                {
+                    let mut consumed_dblclk = false;
+                    match target {
+                        CollectionTarget::ListRow { owner, item_index } => {
+                            let focus_id = if let Some(CollectionWidget::ListView(lv)) =
+                                self.collections.get(&owner)
+                            {
+                                if let Some(ev) = lv.handle_row_double_click(item_index) {
+                                    self.pending_wire_events.push(ev);
+                                }
+                                (!lv.disabled).then(|| lv.scroll_node_id())
+                            } else {
+                                None
+                            };
+                            if let Some(focus) = focus_id {
+                                let _ = self.scene.set_focus(Some(focus));
+                            }
+                            consumed_dblclk = true;
+                        }
+                        CollectionTarget::GridCell {
+                            owner,
+                            row_index,
+                            col_index,
+                        } => {
+                            let SceneHost {
+                                collections,
+                                scene,
+                                collection_targets,
+                                pending_wire_events,
+                                ..
+                            } = self;
+                            if let Some(CollectionWidget::DataGrid(dg)) =
+                                collections.get_mut(&owner)
+                            {
+                                match dg.handle_cell_double_click(
+                                    row_index,
+                                    col_index,
+                                    scene,
+                                    collection_targets,
+                                ) {
+                                    Ok(ev) => pending_wire_events.push(ev),
+                                    Err(_) if !dg.disabled => {
+                                        let _ = scene.set_focus(Some(dg.scroll_node_id()));
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            consumed_dblclk = true;
+                        }
+                        _ => {}
+                    }
+                    if consumed_dblclk {
+                        ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                        self.collect_scene_events();
+                        let _ = self.present_if_dirty();
+                        let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                        return (true, a11y);
+                    }
+                }
                 let button = match message {
                     WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => PointerButton::Primary,
                     WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => PointerButton::Secondary,
@@ -1272,6 +1999,7 @@ impl SceneHost {
                 (false, None)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                self.grid_opened_by_keydown_char = None;
                 let mods = current_modifiers();
                 if let Some(key) = vk_to_key(wparam as u16) {
                     if mods.ctrl
@@ -1282,6 +2010,12 @@ impl SceneHost {
                         if ch.eq_ignore_ascii_case("c") {
                             if let Some(selected) = self.scene.copy_selected_text() {
                                 let _ = crate::clipboard::write(self.hwnd, &selected);
+                            } else if let Some(owner) = self.focused_closed_data_grid_owner()
+                                && let Some(CollectionWidget::DataGrid(dg)) =
+                                    self.collections.get(&owner)
+                                && let Some(tsv) = dg.copy_selection_tsv()
+                            {
+                                let _ = crate::clipboard::write(self.hwnd, &tsv);
                             }
                             return (true, None);
                         }
@@ -1308,13 +2042,45 @@ impl SceneHost {
                                     let a11y = self.a11y.sync(&mut self.scene, &self.title);
                                     return (true, a11y);
                                 }
+                                if let Some(owner) = self.focused_closed_data_grid_owner()
+                                    && let Some(CollectionWidget::DataGrid(dg)) =
+                                        self.collections.get(&owner)
+                                    && let Ok((_plan, wire_ev)) = dg.handle_paste(&text)
+                                {
+                                    self.pending_wire_events.push(wire_ev);
+                                    let _ = self.present_if_dirty();
+                                    let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                                    return (true, a11y);
+                                }
                             }
                             return (true, None);
                         }
                     }
+                    if key == SceneKey::Tab && self.try_handle_grid_tab(mods) {
+                        ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                        self.collect_scene_events();
+                        let _ = self.present_if_dirty();
+                        let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                        return (true, a11y);
+                    }
+                    let closed_grid_before = if matches!(key, SceneKey::Character(_))
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                    {
+                        self.focused_closed_data_grid_owner()
+                    } else {
+                        None
+                    };
                     self.scene.key_down(key, mods);
                     ime::update_ime_window_position(self.hwnd, &mut self.scene);
                     self.collect_scene_events();
+                    if let Some(owner) = closed_grid_before
+                        && let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner)
+                        && dg.is_editing()
+                    {
+                        self.grid_opened_by_keydown_char = Some(owner);
+                    }
                     let _ = self.present_if_dirty();
                     let a11y = self.a11y.sync(&mut self.scene, &self.title);
                     return (true, a11y);
@@ -1341,6 +2107,46 @@ impl SceneHost {
                     let mut buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut buf);
                     self.ensure_fonts_for_text(s);
+                    if let Some(owner) = self.grid_opened_by_keydown_char.take() {
+                        let SceneHost {
+                            collections, scene, ..
+                        } = self;
+                        if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner)
+                            && dg.is_editing()
+                        {
+                            dg.update_editor_draft(s, scene);
+                            scene.key_down(SceneKey::End, Modifiers::default());
+                            ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                            self.collect_scene_events();
+                            let _ = self.present_if_dirty();
+                            let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                            return (true, a11y);
+                        }
+                    }
+                    if let Some(owner) = self.focused_closed_data_grid_owner() {
+                        let opened = {
+                            let SceneHost {
+                                collections,
+                                scene,
+                                collection_targets,
+                                ..
+                            } = self;
+                            if let Some(CollectionWidget::DataGrid(dg)) =
+                                collections.get_mut(&owner)
+                            {
+                                dg.begin_edit(Some(s), scene, collection_targets).is_ok()
+                            } else {
+                                false
+                            }
+                        };
+                        if opened {
+                            ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                            self.collect_scene_events();
+                            let _ = self.present_if_dirty();
+                            let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                            return (true, a11y);
+                        }
+                    }
                     self.scene.text_input(s);
                     ime::update_ime_window_position(self.hwnd, &mut self.scene);
                     self.collect_scene_events();
@@ -1689,8 +2495,12 @@ impl SceneHost {
             crate::work::add(crate::work::Op::Pick, picks);
         }
         let raw_events = self.scene.drain_events();
+        let mut clicked_collection_nodes: HashSet<NodeId> = HashSet::new();
         for ev in raw_events {
             if self.handle_choice_scene_event(&ev) {
+                continue;
+            }
+            if self.handle_collection_scene_event(&ev, &mut clicked_collection_nodes) {
                 continue;
             }
             match ev {
@@ -2067,6 +2877,490 @@ impl SceneHost {
             _ => {}
         }
         true
+    }
+
+    /// Intercept events originating from synthetic projected `list-view`,
+    /// `tree-view`, and `data-grid` nodes so synthetic `NodeId`s never leak
+    /// onto the wire.
+    fn handle_collection_scene_event(
+        &mut self,
+        ev: &SceneEvent,
+        clicked_collection_nodes: &mut HashSet<NodeId>,
+    ) -> bool {
+        let node = match ev {
+            SceneEvent::Click { node }
+            | SceneEvent::PointerDown { node, .. }
+            | SceneEvent::PointerMove { node, .. }
+            | SceneEvent::PointerUp { node, .. }
+            | SceneEvent::PointerCancel { node }
+            | SceneEvent::HoverChange { node, .. }
+            | SceneEvent::FocusChange { node, .. }
+            | SceneEvent::KeyDown { node, .. }
+            | SceneEvent::KeyUp { node, .. }
+            | SceneEvent::TextInput { node, .. }
+            | SceneEvent::Scroll { node, .. }
+            | SceneEvent::A11yAction { node, .. }
+            | SceneEvent::Mark { node, .. }
+            | SceneEvent::BufferError { node, .. }
+            | SceneEvent::ViewportChange { node, .. } => *node,
+        };
+        if !is_synth_collection_node(node) {
+            return false;
+        }
+        let Some(target) = self.resolve_collection_target(node) else {
+            return true;
+        };
+
+        match ev {
+            SceneEvent::Click { .. } => {
+                clicked_collection_nodes.insert(node);
+                self.dispatch_collection_click(target);
+            }
+            SceneEvent::Scroll { y, view_h, .. } => {
+                let owner = match target {
+                    CollectionTarget::ListScroll { owner } => {
+                        let SceneHost {
+                            collections,
+                            scene,
+                            collection_targets,
+                            ..
+                        } = self;
+                        if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
+                            lv.set_viewport(*y, *view_h, scene, collection_targets);
+                        }
+                        Some(owner)
+                    }
+                    CollectionTarget::TreeScroll { owner } => {
+                        let SceneHost {
+                            collections,
+                            scene,
+                            collection_targets,
+                            ..
+                        } = self;
+                        if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
+                            tv.set_viewport(*y, *view_h, scene, collection_targets);
+                        }
+                        Some(owner)
+                    }
+                    CollectionTarget::GridScroll { owner } => {
+                        let SceneHost {
+                            collections,
+                            scene,
+                            collection_targets,
+                            ..
+                        } = self;
+                        if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
+                            dg.set_viewport(*y, *view_h, scene, collection_targets);
+                        }
+                        Some(owner)
+                    }
+                    _ => None,
+                };
+                if let Some(owner) = owner {
+                    self.ensure_fonts_for_collection_owner(owner);
+                }
+            }
+            SceneEvent::KeyDown { key, mods, .. } => match target {
+                CollectionTarget::ListScroll { owner }
+                | CollectionTarget::ListRow { owner, .. }
+                | CollectionTarget::ListHeader { owner, .. } => {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        pending_wire_events,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
+                        pending_wire_events.extend(lv.handle_key_down(
+                            key,
+                            *mods,
+                            scene,
+                            collection_targets,
+                        ));
+                    }
+                }
+                CollectionTarget::TreeScroll { owner }
+                | CollectionTarget::TreeRow { owner, .. }
+                | CollectionTarget::TreeChevron { owner, .. } => {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        pending_wire_events,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
+                        pending_wire_events.extend(tv.handle_key_down(
+                            key,
+                            *mods,
+                            scene,
+                            collection_targets,
+                        ));
+                    }
+                }
+                CollectionTarget::GridScroll { owner }
+                | CollectionTarget::GridCell { owner, .. }
+                | CollectionTarget::GridHeader { owner, .. }
+                | CollectionTarget::GridEditor { owner } => {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        pending_wire_events,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
+                        pending_wire_events.extend(dg.handle_key_down(
+                            key,
+                            *mods,
+                            scene,
+                            collection_targets,
+                        ));
+                    }
+                }
+            },
+            SceneEvent::TextInput { text, .. } => match target {
+                CollectionTarget::GridEditor { owner } => {
+                    self.ensure_fonts_for_text(text);
+                    let SceneHost {
+                        collections, scene, ..
+                    } = self;
+                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
+                        dg.update_editor_draft(text.clone(), scene);
+                    }
+                }
+                CollectionTarget::GridScroll { owner }
+                | CollectionTarget::GridCell { owner, .. }
+                    if !text.is_empty() && !text.chars().any(char::is_control) =>
+                {
+                    self.ensure_fonts_for_text(text);
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner)
+                        && !dg.is_editing()
+                    {
+                        let _ = dg.begin_edit(Some(text), scene, collection_targets);
+                    }
+                }
+                _ => {}
+            },
+            SceneEvent::A11yAction { payload, .. } => match target {
+                CollectionTarget::TreeRow {
+                    owner,
+                    visible_index,
+                }
+                | CollectionTarget::TreeChevron {
+                    owner,
+                    visible_index,
+                } => match payload.as_str() {
+                    "expand" | "collapse" => {
+                        let expand = payload == "expand";
+                        let SceneHost {
+                            collections,
+                            scene,
+                            collection_targets,
+                            pending_wire_events,
+                            ..
+                        } = self;
+                        if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
+                            pending_wire_events.extend(tv.handle_a11y_expand_collapse(
+                                visible_index,
+                                expand,
+                                scene,
+                                collection_targets,
+                            ));
+                        }
+                        self.ensure_fonts_for_collection_owner(owner);
+                    }
+                    "click" if !clicked_collection_nodes.contains(&node) => {
+                        self.dispatch_collection_click(target);
+                    }
+                    _ => {}
+                },
+                CollectionTarget::GridCell {
+                    owner,
+                    row_index,
+                    col_index,
+                } => {
+                    if payload == "click" && !clicked_collection_nodes.contains(&node) {
+                        self.dispatch_collection_click(target);
+                    } else if let Some(val) = payload.strip_prefix("set-value:") {
+                        self.ensure_fonts_for_text(val);
+                        let SceneHost {
+                            collections,
+                            scene,
+                            collection_targets,
+                            pending_wire_events,
+                            ..
+                        } = self;
+                        if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
+                            if let Some(sel_ev) = dg.handle_cell_click(
+                                row_index,
+                                col_index,
+                                scene,
+                                collection_targets,
+                            ) {
+                                pending_wire_events.push(sel_ev);
+                            }
+                            if dg.begin_edit(Some(val), scene, collection_targets).is_ok()
+                                && let Ok(edit_ev) = dg.commit_edit(scene, collection_targets)
+                            {
+                                pending_wire_events.push(edit_ev);
+                            }
+                        }
+                    }
+                }
+                CollectionTarget::ListHeader { .. }
+                | CollectionTarget::ListRow { .. }
+                | CollectionTarget::GridHeader { .. }
+                    if payload == "click" && !clicked_collection_nodes.contains(&node) =>
+                {
+                    self.dispatch_collection_click(target);
+                }
+                _ => {}
+            },
+            SceneEvent::HoverChange { hovered, .. } => match target {
+                CollectionTarget::ListHeader { owner, col_index } => {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
+                        let next = if *hovered {
+                            Some(col_index)
+                        } else if lv.hovered_header == Some(col_index) {
+                            None
+                        } else {
+                            lv.hovered_header
+                        };
+                        lv.set_hovered_header(next, scene, collection_targets);
+                    }
+                }
+                CollectionTarget::ListRow { owner, item_index } => {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
+                        let next = if *hovered {
+                            Some(item_index)
+                        } else if lv.hovered_row == Some(item_index) {
+                            None
+                        } else {
+                            lv.hovered_row
+                        };
+                        lv.set_hovered_row(next, scene, collection_targets);
+                    }
+                }
+                CollectionTarget::TreeRow {
+                    owner,
+                    visible_index,
+                }
+                | CollectionTarget::TreeChevron {
+                    owner,
+                    visible_index,
+                } => {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
+                        let next = if *hovered {
+                            Some(visible_index)
+                        } else if tv.hovered_row == Some(visible_index) {
+                            None
+                        } else {
+                            tv.hovered_row
+                        };
+                        tv.set_hovered_row(next, scene, collection_targets);
+                    }
+                }
+                CollectionTarget::GridHeader { owner, col_index } => {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
+                        let next = if *hovered {
+                            Some(col_index)
+                        } else if dg.hovered_header == Some(col_index) {
+                            None
+                        } else {
+                            dg.hovered_header
+                        };
+                        dg.set_hovered_header(next, scene, collection_targets);
+                    }
+                }
+                CollectionTarget::GridCell {
+                    owner, row_index, ..
+                } => {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
+                        let next = if *hovered {
+                            Some(row_index)
+                        } else if dg.hovered_row == Some(row_index) {
+                            None
+                        } else {
+                            dg.hovered_row
+                        };
+                        dg.set_hovered_row(next, scene, collection_targets);
+                    }
+                }
+                _ => {}
+            },
+            SceneEvent::FocusChange { focused, .. } => {
+                if !*focused && let CollectionTarget::GridEditor { owner } = target {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
+                        dg.dismiss_editor_on_blur(scene, collection_targets);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn dispatch_collection_click(&mut self, target: CollectionTarget) {
+        let focus_id = match target {
+            CollectionTarget::ListHeader { owner, col_index } => {
+                if let Some(CollectionWidget::ListView(lv)) = self.collections.get(&owner) {
+                    if let Some(ev) = lv.handle_header_click(col_index) {
+                        self.pending_wire_events.push(ev);
+                    }
+                    (!lv.disabled).then(|| lv.scroll_node_id())
+                } else {
+                    None
+                }
+            }
+            CollectionTarget::ListRow { owner, item_index } => {
+                let SceneHost {
+                    collections,
+                    scene,
+                    collection_targets,
+                    pending_wire_events,
+                    ..
+                } = self;
+                if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
+                    if let Some(ev) = lv.handle_row_click(item_index, scene, collection_targets) {
+                        pending_wire_events.push(ev);
+                    }
+                    (!lv.disabled).then(|| lv.scroll_node_id())
+                } else {
+                    None
+                }
+            }
+            CollectionTarget::TreeRow {
+                owner,
+                visible_index,
+            } => {
+                let SceneHost {
+                    collections,
+                    scene,
+                    collection_targets,
+                    pending_wire_events,
+                    ..
+                } = self;
+                if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
+                    if let Some(ev) = tv.handle_row_click(visible_index, scene, collection_targets)
+                    {
+                        pending_wire_events.push(ev);
+                    }
+                    (!tv.disabled).then(|| tv.scroll_node_id())
+                } else {
+                    None
+                }
+            }
+            CollectionTarget::TreeChevron {
+                owner,
+                visible_index,
+            } => {
+                let focus = {
+                    let SceneHost {
+                        collections,
+                        scene,
+                        collection_targets,
+                        pending_wire_events,
+                        ..
+                    } = self;
+                    if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
+                        pending_wire_events.extend(tv.handle_chevron_click(
+                            visible_index,
+                            scene,
+                            collection_targets,
+                        ));
+                        (!tv.disabled).then(|| tv.scroll_node_id())
+                    } else {
+                        None
+                    }
+                };
+                self.ensure_fonts_for_collection_owner(owner);
+                focus
+            }
+            CollectionTarget::GridHeader { owner, col_index } => {
+                if let Some(CollectionWidget::DataGrid(dg)) = self.collections.get(&owner) {
+                    if let Some(ev) = dg.handle_header_click(col_index) {
+                        self.pending_wire_events.push(ev);
+                    }
+                    (!dg.disabled).then(|| dg.scroll_node_id())
+                } else {
+                    None
+                }
+            }
+            CollectionTarget::GridCell {
+                owner,
+                row_index,
+                col_index,
+            } => {
+                let SceneHost {
+                    collections,
+                    scene,
+                    collection_targets,
+                    pending_wire_events,
+                    ..
+                } = self;
+                if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
+                    if let Some(ev) =
+                        dg.handle_cell_click(row_index, col_index, scene, collection_targets)
+                    {
+                        pending_wire_events.push(ev);
+                    }
+                    (!dg.disabled).then(|| dg.scroll_node_id())
+                } else {
+                    None
+                }
+            }
+            CollectionTarget::ListScroll { .. }
+            | CollectionTarget::TreeScroll { .. }
+            | CollectionTarget::GridScroll { .. }
+            | CollectionTarget::GridEditor { .. } => None,
+        };
+        if let Some(focus) = focus_id {
+            let _ = self.scene.set_focus(Some(focus));
+        }
     }
 }
 
