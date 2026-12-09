@@ -169,6 +169,12 @@ Primitive := [].{
 	## Line wrapping and truncation policy (`text-wrap`).
 	TextWrap : [Wrap, NoWrap, Ellipsis]
 
+	## Font slant (`text-italic`).
+	FontSlant : [Normal, Italic]
+
+	## Digit width alignment (`text-tabular`).
+	Numerals : [Proportional, Tabular]
+
 	## Text rendering properties for `prim-text`.
 	TextPaint := {
 		font_family : Str ?? "Segoe UI Variable Text",
@@ -178,8 +184,8 @@ Primitive := [].{
 		align : TextAlign ?? Start,
 		wrap : TextWrap ?? Wrap,
 		line_height : F32 ?? 0.0,
-		italic : Bool ?? Bool.False,
-		tabular : Bool ?? Bool.False,
+		slant : FontSlant ?? Normal,
+		numerals : Numerals ?? Proportional,
 
 		## Host-resolved semantic typography preset (`text-style`, e.g. `"body"`,
 		## `"caption"`, `"heading"`, `"title"`, `"monospace"`, `"body-strong"`,
@@ -2574,11 +2580,17 @@ append_static_text_paint_attrs = |attrs, s| {
 	if s.line_height > 0.0 {
 		$out = $out.append(Engine.attr("text-line-height", s.line_height.to_str()))
 	}
-	if s.italic {
-		$out = $out.append(Engine.attr("text-italic", "true"))
+	match s.slant {
+		Normal => {}
+		Italic => {
+			$out = $out.append(Engine.attr("text-italic", "true"))
+		}
 	}
-	if s.tabular {
-		$out = $out.append(Engine.attr("text-tabular", "true"))
+	match s.numerals {
+		Proportional => {}
+		Tabular => {
+			$out = $out.append(Engine.attr("text-tabular", "true"))
+		}
 	}
 	$out = append_non_empty_attr($out, "hover-color", s.hover_color)
 	$out = append_non_empty_attr($out, "pressed-color", s.pressed_color)
@@ -3018,8 +3030,28 @@ append_text_paint_attrs = |attrs, sig| {
 	$out = $out.append(Engine.attr_s("text-align", sig.map(|s| Primitive.encode_text_align(s.align))))
 	$out = $out.append(Engine.attr_s("text-wrap", sig.map(|s| Primitive.encode_text_wrap(s.wrap))))
 	$out = $out.append(Engine.attr_presence("text-line-height", sig.map(|s| if (s.line_height > 0.0) Present(s.line_height.to_str()) else Absent)))
-	$out = $out.append(Engine.attr_presence("text-italic", sig.map(|s| if (s.italic) Present("true") else Absent)))
-	$out = $out.append(Engine.attr_presence("text-tabular", sig.map(|s| if (s.tabular) Present("true") else Absent)))
+	$out = $out.append(
+		Engine.attr_presence(
+			"text-italic",
+			sig.map(
+				|s| match s.slant {
+					Normal => Absent
+					Italic => Present("true")
+				},
+			),
+		),
+	)
+	$out = $out.append(
+		Engine.attr_presence(
+			"text-tabular",
+			sig.map(
+				|s| match s.numerals {
+					Proportional => Absent
+					Tabular => Present("true")
+				},
+			),
+		),
+	)
 	$out
 }
 
@@ -4191,10 +4223,10 @@ expect {
 	bytes > 0
 }
 
-## `TextPaint` typography fields (`line_height`, `italic`, `tabular`) and `ScrollProps.extra_attrs` preserve defaults and mount cleanly.
+## `TextPaint` typography fields (`line_height`, `slant`, `numerals`) and `ScrollProps.extra_attrs` preserve defaults and mount cleanly.
 expect {
 	defaults = Primitive.TextPaint.{}
-	styled = Primitive.TextPaint.{ line_height: 24.0, italic: Bool.True, tabular: Bool.True }
+	styled = Primitive.TextPaint.{ line_height: 24.0, slant: Italic, numerals: Tabular }
 	bytes = Engine.mounts(
 		Engine.program(
 			|| Primitive.scroll(
@@ -4209,11 +4241,11 @@ expect {
 		),
 	)
 	defaults.line_height == 0.0
-		and defaults.italic == Bool.False
-		and defaults.tabular == Bool.False
+		and defaults.slant == Normal
+		and defaults.numerals == Proportional
 		and styled.line_height == 24.0
-		and styled.italic == Bool.True
-		and styled.tabular == Bool.True
+		and styled.slant == Italic
+		and styled.numerals == Tabular
 		and bytes > 0
 }
 
@@ -4488,8 +4520,8 @@ expect {
 		align: Center,
 		wrap: Ellipsis,
 		line_height: 28.0,
-		italic: Bool.True,
-		tabular: Bool.True,
+		slant: Italic,
+		numerals: Tabular,
 		hover_color: "@text.primary",
 		pressed_color: "@text.secondary",
 		disabled_color: "@text.disabled",

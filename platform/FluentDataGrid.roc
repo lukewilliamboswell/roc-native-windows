@@ -981,7 +981,7 @@ hosted_header_bar = |columns| {
 								text_tone: "primary",
 								align: column.align,
 								wrap: Ellipsis,
-								tabular: column.numerals == Tabular,
+								numerals: column.numerals,
 							},
 						},
 					),
@@ -1091,7 +1091,7 @@ header_cell_view = |column, is_last, sort, enabled, on_sort, tokens| Engine.stat
 					End => End
 				},
 				wrap: Ellipsis,
-				tabular: column.numerals == Tabular,
+				numerals: column.numerals,
 			},
 		)
 		glyph_style = visual.map(

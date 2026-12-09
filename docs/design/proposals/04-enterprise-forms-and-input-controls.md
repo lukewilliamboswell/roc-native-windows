@@ -1108,7 +1108,7 @@ EnhancedTextFieldProps(ctx) := {
 
 - **Anatomy:** Leading adornment (`pad.left = 8`, `@text.secondary`, `shrink: 0`), flexible `Primitive.static_text_edit` (`grow: 1`), optional clear button (`U+E894`, visible when focused & non-empty & not read-only), optional password reveal eye button (`Eye` `U+E890` / `EyeOff` `U+ED1A`), optional trailing adornment. All sit inside one 32 DIP `@field.*` border box so the 2 DIP bottom focus underline spans the full adorned field seamlessly.
 - **Password Reveal:** Toggles local `revealed : Bool`, switching `prim-text-edit`'s `input-mode` between `"password"` and `"plain"` (`host/crates/host-scene/src/text_edit.rs:335` already preserves `committed_text()` cleanly across mode transitions!). In `HoldToReveal`, pointer-down sets `revealed = True` and pointer-up/cancel/blur resets `revealed = False`. On blur, `ToggleReveal` optionally resets to masked (`Bool.False`) for shoulder-surfing safety.
-- **Character Counter:** Rendered bottom-right below the box (`"42 / 120"`, `caption`, `tabular: Bool.True`, `@text.secondary`, shifting to `@text.warning` at ≥ 90% and `@text.critical` at 100%). Enforced both in `host-scene` via `max-length` (IME-safe) and defensively in Roc.
+- **Character Counter:** Rendered bottom-right below the box (`"42 / 120"`, `caption`, `numerals: Tabular`, `@text.secondary`, shifting to `@text.warning` at ≥ 90% and `@text.critical` at 100%). Enforced both in `host-scene` via `max-length` (IME-safe) and defensively in Roc.
 
 ### 9.2 `Forms.masked_text_field` (Pure-Roc Pattern Masking)
 

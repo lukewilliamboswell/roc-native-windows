@@ -1254,14 +1254,14 @@ FluentLayout := [].{
 	text_paint : TextProps, FluentTokens.Tokens -> Primitive.TextPaint
 	text_paint = |props, tokens| {
 		ramp = FluentLayout.text_style_ramp(props.style, tokens.typography)
-		(family, weight, italic) = match props.font {
-			SystemFont => (ramp.font_family, ramp.font_weight, Bool.False)
+		(family, weight, slant) = match props.font {
+			SystemFont => (ramp.font_family, ramp.font_weight, Normal)
 			PackagedFont(font) =>
 				match font.face {
-					Regular => (font.family, ramp.font_weight, Bool.False)
-					Bold => (font.family, 700, Bool.False)
-					Italic => (font.family, ramp.font_weight, Bool.True)
-					BoldItalic => (font.family, 700, Bool.True)
+					Regular => (font.family, ramp.font_weight, Normal)
+					Bold => (font.family, 700, Normal)
+					Italic => (font.family, ramp.font_weight, Italic)
+					BoldItalic => (font.family, 700, Italic)
 				}
 		}
 		Primitive.TextPaint.{
@@ -1275,8 +1275,8 @@ FluentLayout := [].{
 				EllipsizeEnd => Ellipsis
 			},
 			line_height: ramp.line_height,
-			italic,
-			tabular: props.numerals == Tabular,
+			slant,
+			numerals: props.numerals,
 		}
 	}
 
@@ -1308,14 +1308,14 @@ FluentLayout := [].{
 	## `text-style` and `text-tone` attributes (0 signal holes).
 	static_text_paint : TextProps -> Primitive.TextPaint
 	static_text_paint = |props| {
-		(weight, italic) = match props.font {
-			SystemFont => (400, Bool.False)
+		(weight, slant) = match props.font {
+			SystemFont => (400, Normal)
 			PackagedFont(font) =>
 				match font.face {
-					Regular => (400, Bool.False)
-					Bold => (700, Bool.False)
-					Italic => (400, Bool.True)
-					BoldItalic => (700, Bool.True)
+					Regular => (400, Normal)
+					Bold => (700, Normal)
+					Italic => (400, Italic)
+					BoldItalic => (700, Italic)
 				}
 		}
 		Primitive.TextPaint.{
@@ -1327,8 +1327,8 @@ FluentLayout := [].{
 				Wrap => Wrap
 				EllipsizeEnd => Ellipsis
 			},
-			italic,
-			tabular: props.numerals == Tabular,
+			slant,
+			numerals: props.numerals,
 		}
 	}
 
@@ -2139,10 +2139,10 @@ expect {
 	quiet = FluentLayout.status_a11y(Quiet)
 	plain == Primitive.TextPaint.{ font_family: "Segoe UI Variable Text", font_size: 14.0, font_weight: 400, color: light.text_primary, align: Start, wrap: Wrap, line_height: 20.0 }
 		and caption == Primitive.TextPaint.{ font_family: "Segoe UI Variable Small", font_size: 12.0, font_weight: 400, color: light.text_secondary, align: End, wrap: Ellipsis, line_height: 16.0 }
-		and (packaged.font_family, packaged.font_size, packaged.font_weight, packaged.line_height, packaged.italic) == ("Inter", 28.0, 700, 36.0, Bool.False)
-		and (regular.font_family, regular.font_weight, regular.line_height, regular.italic) == ("Inter", 600, 28.0, Bool.False)
-		and (italic.font_family, italic.font_weight, italic.line_height, italic.italic) == ("Inter", 400, 20.0, Bool.True)
-		and (bold_italic.font_family, bold_italic.font_weight, bold_italic.line_height, bold_italic.italic) == ("Inter", 700, 36.0, Bool.True)
+		and (packaged.font_family, packaged.font_size, packaged.font_weight, packaged.line_height, packaged.slant) == ("Inter", 28.0, 700, 36.0, Normal)
+		and (regular.font_family, regular.font_weight, regular.line_height, regular.slant) == ("Inter", 600, 28.0, Normal)
+		and (italic.font_family, italic.font_weight, italic.line_height, italic.slant) == ("Inter", 400, 20.0, Italic)
+		and (bold_italic.font_family, bold_italic.font_weight, bold_italic.line_height, bold_italic.slant) == ("Inter", 700, 36.0, Italic)
 		and polite.role == Role(Status)
 		and polite.live == Polite
 		and quiet.role == Role(Status)
@@ -2454,8 +2454,8 @@ expect {
 		and grid_auto_clamped.grid_columns == AutoFill(1.0)
 		and wrap == Primitive.Layout.{ dir: Row, col_gap: 14.0, row_gap: 6.0, pad: Primitive.edges_all(4.0), align: Start, fill_w: Bool.True, wrap: Bool.True }
 		and wrap.gap == 0.0
-		and proportional.tabular == Bool.False
-		and tabular.tabular == Bool.True
+		and proportional.numerals == Proportional
+		and tabular.numerals == Tabular
 		and bytes > 0
 }
 
@@ -2522,7 +2522,7 @@ expect {
 		and actual_status == expected_status
 		and styles == ["body", "body-strong", "caption", "heading", "subtitle", "title", "display", "monospace"]
 		and tones == ["primary", "secondary", "accent", "success", "warning", "critical"]
-		and (packaged.text_style, packaged.font_weight, packaged.italic) == ("title", 700, Bool.True)
+		and (packaged.text_style, packaged.font_weight, packaged.slant) == ("title", 700, Italic)
 }
 
 ## Hosted panel, scroll view, uncontrolled split pane, containers, media views, and

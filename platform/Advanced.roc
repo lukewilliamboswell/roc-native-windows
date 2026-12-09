@@ -417,10 +417,10 @@ Advanced := [].{
 	TextColor : [Tone(TextTone), Token(Token), Color(Rgba)]
 
 	## Font slant for `text` and `text_literal`.
-	FontSlant : [Normal, Italic]
+	FontSlant : Primitive.FontSlant
 
 	## Numeral glyph width for `text` and `text_literal`.
-	Numerals : [Proportional, Tabular]
+	Numerals : Primitive.Numerals
 
 	## Optional packaged `.ttf`/`.otf` font asset (`Win.asset(...)`).
 	FontAsset : [SystemFont, PackagedFont(Str)]
@@ -1446,8 +1446,8 @@ to_prim_text_paint = |s| {
 		align: s.align,
 		wrap: s.wrap,
 		line_height: s.line_height,
-		italic: s.slant == Italic,
-		tabular: s.numerals == Tabular,
+		slant: s.slant,
+		numerals: s.numerals,
 		text_style: encode_text_style(s.style),
 		text_tone,
 		color_token,

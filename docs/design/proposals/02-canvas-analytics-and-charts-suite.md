@@ -376,7 +376,7 @@ stateDiagram-v2
          text : Signal(ctx, List(Str)),
          font_size : Channel(ctx, F32) ?? Same(Engine.const(12.0)),
          font_weight : U16 ?? 400,
-         tabular : Bool ?? Bool.False,
+         numerals : [Proportional, Tabular] ?? Proportional,
          rotation : Channel(ctx, F32) ?? Same(Engine.const(0.0)),
          priority : LabelPriority(ctx) ?? NaturalPriority,
          anchor : LabelAnchor ?? Center,
