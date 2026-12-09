@@ -41,7 +41,6 @@ pub(crate) enum Slot {
     Line(u32),
     Label,
     Note,
-    Status,
     Chooser,
     ChooserMinimum,
 }
@@ -66,10 +65,6 @@ pub(crate) trait Measure {
     fn wrap_height(&mut self, id: TextId, font: Font, text: &str, width: i32) -> i32;
     /// The font's line height.
     fn line_height(&mut self, font: Font) -> i32;
-    /// A tree view's row height.
-    fn tree_row_height(&mut self, key: Key) -> i32;
-    /// A list or grid report's height showing `rows` rows.
-    fn report_height(&mut self, key: Key, rows: i32, dpi: u32) -> i32;
     /// Width of a vertical scrollbar at `dpi`.
     fn scrollbar_width(&mut self, dpi: u32) -> i32 {
         scale(dpi, 17).max(1)
@@ -295,14 +290,6 @@ pub(crate) enum Natural {
         height: i32,
         height_spec: HeightSpec,
     },
-    Report {
-        rows: i32,
-        height: HeightSpec,
-    },
-    Tree {
-        rows: i32,
-        height: HeightSpec,
-    },
     /// Images, shader views, and embedded scenes. `width: None` fills the available width.
     Fixed {
         width: Option<i32>,
@@ -318,12 +305,6 @@ impl Natural {
             self,
             Self::Scene {
                 height_spec: HeightSpec::Fill,
-                ..
-            } | Self::Report {
-                height: HeightSpec::Fill,
-                ..
-            } | Self::Tree {
-                height: HeightSpec::Fill,
                 ..
             }
         )
@@ -364,8 +345,6 @@ struct Stretch {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Detail {
     None,
-    /// A data grid's status line.
-    Grid(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -3177,14 +3156,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
             avail_height.map(|_| self.label_height(key, font, label, max_width));
         let detail_height = match &leaf.detail {
             Detail::None => 0,
-            Detail::Grid(status) => grid_status_height(
-                self.measure,
-                TextId::new(key, Slot::Status),
-                font,
-                status,
-                max_width,
-                self.dpi,
-            ),
         };
         let control_avail_h = avail_height.map(|ah| (ah - fill_label_height.unwrap_or(0)).max(0));
         let (width, height, fixed, height_rigid) =
@@ -3250,7 +3221,7 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
         key: Key,
         leaf: &Leaf<'_>,
         max_width: i32,
-        detail_height: i32,
+        _detail_height: i32,
         avail_height: Option<i32>,
     ) -> (i32, i32, bool, bool) {
         let font = leaf.font;
@@ -3299,38 +3270,6 @@ impl<'a, S: Source, M: Measure> Layout<'a, S, M> {
                     }
                 };
                 (w, h, w_rigid)
-            }
-            Natural::Report { rows, height } => {
-                let h = match height {
-                    HeightSpec::Auto => m.report_height(key, rows, dpi) + detail_height,
-                    HeightSpec::Fixed(h) => dip(h.clamp(0, 4096)).max(1) + detail_height,
-                    HeightSpec::Fill => {
-                        height_rigid = false;
-                        match avail_height {
-                            Some(ah) => ah.max(dip(48) + detail_height),
-                            None => m.report_height(key, rows, dpi) + detail_height,
-                        }
-                    }
-                };
-                (max_width, h, false)
-            }
-            Natural::Tree { rows, height } => {
-                let h = match height {
-                    HeightSpec::Auto => {
-                        m.tree_row_height(key).max(dip(16)) * rows.clamp(1, 100) + dip(4)
-                    }
-                    HeightSpec::Fixed(h) => dip(h.clamp(0, 4096)).max(1),
-                    HeightSpec::Fill => {
-                        height_rigid = false;
-                        match avail_height {
-                            Some(ah) => ah.max(dip(44)),
-                            None => {
-                                m.tree_row_height(key).max(dip(16)) * rows.clamp(1, 100) + dip(4)
-                            }
-                        }
-                    }
-                };
-                (max_width, h, false)
             }
             Natural::Fixed {
                 width: Some(width),
@@ -3509,18 +3448,6 @@ fn distribute_flex_widths<K: Copy>(
     result
 }
 
-/// The height of a data grid's status line, wrapped to `width`.
-pub(crate) fn grid_status_height<M: Measure>(
-    measure: &mut M,
-    id: TextId,
-    font: Font,
-    status: &str,
-    width: i32,
-    dpi: u32,
-) -> i32 {
-    (measure.wrap_height(id, font, status, width) + scale(dpi, 4)).max(scale(dpi, 22))
-}
-
 /// Measurements kept across layouts, one entry per node text, so an
 /// unchanged layout measures nothing. An entry remembers the text and
 /// font it measured and answers only while both match, so a caption,
@@ -3660,14 +3587,6 @@ impl<M: Measure> Measure for Cached<'_, M> {
         let height = self.inner.line_height(font);
         self.cache.lines.insert(font, height);
         height
-    }
-
-    fn tree_row_height(&mut self, key: Key) -> i32 {
-        self.inner.tree_row_height(key)
-    }
-
-    fn report_height(&mut self, key: Key, rows: i32, dpi: u32) -> i32 {
-        self.inner.report_height(key, rows, dpi)
     }
 
     fn scrollbar_width(&mut self, dpi: u32) -> i32 {

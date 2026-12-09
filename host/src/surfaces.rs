@@ -1101,7 +1101,6 @@ mod native {
                         .surface
                         .register_file_drop(tree.event(scope, "drop").is_some());
                 }
-                window.surface.refresh_automation_interaction();
                 self.order.push(id);
             }
             if self.order.is_empty() {
@@ -1259,16 +1258,8 @@ mod native {
             self.at(self.selected)
         }
 
-        pub(crate) fn current_mut(&mut self) -> Option<&mut Surface> {
-            self.at_mut(self.selected)
-        }
-
         pub(crate) fn active(&self) -> Result<&Surface> {
             self.current().ok_or_else(|| "no active window".into())
-        }
-
-        pub(crate) fn active_mut(&mut self) -> Result<&mut Surface> {
-            self.current_mut().ok_or_else(|| "no active window".into())
         }
 
         pub(crate) fn surfaces_mut(&mut self) -> impl Iterator<Item = &mut Surface> {

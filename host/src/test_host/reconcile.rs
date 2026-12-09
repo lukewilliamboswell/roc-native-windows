@@ -820,8 +820,6 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
             .text(13, 12, 0, "Open")
             .element(14, 3, 0, "ui-folder-button")
             .text(15, 14, 0, "Folder")
-            .element(16, 3, 0, "ui-tree-view")
-            .attr(16, "label", Some("Files"))
             .element(30, 3, 0, "ui-text")
             .text(31, 30, 0, "Body text")
             .element(32, 3, 0, "ui-text")
@@ -850,7 +848,7 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
         c.attr(WINDOW, "appearance", Some(packaged));
     });
 
-    for id in [10, 12, 14, 16, 30, 32] {
+    for id in [10, 12, 14, 30, 32] {
         assert_eq!(
             face_of(host.handle(id)),
             "IBM Plex Sans",
@@ -880,7 +878,7 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
             Some("light;system;system;system;packaged|regular|Missing|missing.ttf"),
         );
     });
-    for id in [10, 16, 30, 32] {
+    for id in [10, 30, 32] {
         assert_eq!(face_of(host.handle(id)), system_face);
     }
     assert_eq!(face_of(host.handle(34)), "Consolas");
@@ -901,29 +899,8 @@ fn appearance_packaged_font_applies_to_controls_preserves_overrides_and_falls_ba
 fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() {
     use crate::native_snapshot::NativeSnapshot;
 
-    crate::controls::grid::enable_for_tests();
-
     let build = |c: &mut Commands, visibility: &str| {
         c.element(3, CONTENT, 0, "ui-vstack")
-            .element(20, 3, 0, "ui-list-view")
-            .attr(20, "label", Some("Recent files"))
-            .attr(20, "label-visibility", Some(visibility))
-            .element(21, 20, 0, "ui-list-column")
-            .attr(21, "list-key", Some("c0"))
-            .text(22, 21, 0, "Name")
-            .element(30, 3, 0, "ui-tree-view")
-            .attr(30, "label", Some("Project tree"))
-            .attr(30, "label-visibility", Some(visibility))
-            .element(31, 30, 0, "ui-tree-node")
-            .attr(31, "key", Some("root"))
-            .attr(31, "label", Some("Root"))
-            .attr(31, "parent", Some(""))
-            .element(40, 3, 0, "ui-data-grid")
-            .attr(40, "label", Some("Metrics grid"))
-            .attr(40, "label-visibility", Some(visibility))
-            .element(41, 40, 0, "ui-list-column")
-            .attr(41, "list-key", Some("m0"))
-            .text(42, 41, 0, "Metric")
             .element(50, 3, 0, "ui-file-drop-target")
             .attr(50, "label", Some("Upload drop zone"))
             .attr(50, "label-visibility", Some(visibility))
@@ -934,20 +911,14 @@ fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() 
     let visible = TestHost::mount(LIGHT, |c| build(c, "visible"));
     let mut incremental = TestHost::mount(LIGHT, |c| build(c, "visible"));
     incremental.apply(|c| {
-        for id in [20, 30, 40, 50] {
-            c.attr(id, "label-visibility", Some("accessible-only"));
-        }
+        c.attr(50, "label-visibility", Some("accessible-only"));
     });
     let fresh = TestHost::mount(LIGHT, |c| build(c, "accessible-only"));
 
     // Every separate-label control reserves zero label height when accessible-only,
     // while keeping spec_label (and UIA NativeName annotation) intact.
-    for (id, kind, expected) in [
-        (20, "list-view", "Recent files"),
-        (30, "tree-view", "Project tree"),
-        (40, "data-grid", "Metrics grid"),
-        (50, "file-drop-target", "Upload drop zone"),
-    ] {
+    {
+        let (id, kind, expected) = (50, "file-drop-target", "Upload drop zone");
         let key = fresh.tree.key(id).unwrap();
         assert_eq!(
             fresh
@@ -1006,9 +977,7 @@ fn accessible_only_labels_reserve_zero_height_keep_name_and_match_fresh_mount() 
 
     // Toggling back accessible-only -> visible matches a fresh visible mount identically.
     incremental.apply(|c| {
-        for id in [20, 30, 40, 50] {
-            c.attr(id, "label-visibility", Some("visible"));
-        }
+        c.attr(50, "label-visibility", Some("visible"));
     });
     let inc_vis = NativeSnapshot::take(
         incremental.window(),
@@ -1102,8 +1071,9 @@ fn panel_restyle_skips_collection_subtree_nodes() {
     let mut host = TestHost::mount(LIGHT, |c| {
         c.element(10, CONTENT, 0, "ui-panel")
             .attr(10, "surface", Some("transparent"))
-            .element(11, 10, 0, "ui-list-view")
-            .attr(11, "label", Some("Rows"))
+            .element(11, 10, 0, "prim-box")
+            .attr(11, "spec-kind", Some("list-view"))
+            .attr(11, "spec-label", Some("Rows"))
             .element(12, 11, 0, "ui-list-column")
             .attr(12, "list-key", Some("name"))
             .attr(12, "heading", Some("Name"));

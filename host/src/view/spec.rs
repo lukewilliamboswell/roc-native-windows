@@ -178,21 +178,30 @@ pub(crate) fn spec_scene_key_target(tree: &Tree, key: Key) -> Option<Key> {
 }
 
 impl Surface {
-    pub(crate) fn spec_selection<'a>(&'a self, tree: &'a Tree, key: Key) -> Result<&'a str> {
-        if tree.contains(key)
-            && matches!(
-                tree.node(key).attr("spec-kind"),
-                Some("radio-group" | "tabs" | "list-box" | "combo-box")
-            )
-        {
-            return Ok(tree.node(key).attr("spec-selected").unwrap_or(""));
-        }
-        let view = self
-            .views
-            .get(&key)
-            .ok_or("locator is not a native control")?;
-        if view.kind == Control::TreeView {
-            return Ok(view.tree.selected(view.handle));
+    pub(crate) fn spec_selection(&self, tree: &Tree, key: Key) -> Result<String> {
+        if tree.contains(key) {
+            match tree.node(key).attr("spec-kind") {
+                Some("radio-group" | "tabs" | "list-box" | "combo-box") => {
+                    return Ok(tree
+                        .node(key)
+                        .attr("spec-selected")
+                        .unwrap_or("")
+                        .to_owned());
+                }
+                Some("tree-view") => {
+                    let scene = self
+                        .scene_host_for_key(tree, key)
+                        .ok_or("tree-view is not mounted in a scene")?;
+                    let host = scene
+                        .inner()
+                        .try_borrow()
+                        .map_err(|_| "the scene is busy")?;
+                    return host
+                        .collection_tree_selected(host_scene::NodeId(key as u64))
+                        .map(str::to_owned);
+                }
+                _ => {}
+            }
         }
         Err("expect-selection requires a choice control".into())
     }
@@ -250,33 +259,6 @@ impl Surface {
             .into_iter()
             .find(|&point| self.drop_target(tree, point) == target)
             .ok_or_else(|| "no exposed point for the requested drop area".into())
-    }
-
-    pub(crate) fn spec_tree_select(&self, key: Key, selected: &str) -> Result<Option<TreeIntent>> {
-        let view = self.spec_tree(key)?;
-        view.tree.propose_selection(view.handle, selected)
-    }
-
-    pub(crate) fn spec_tree_expand(
-        &self,
-        key: Key,
-        item: &str,
-        expanded: bool,
-    ) -> Result<Option<TreeIntent>> {
-        let view = self.spec_tree(key)?;
-        view.tree.propose_expansion(view.handle, item, expanded)
-    }
-
-    pub(crate) fn spec_tree_expanded(&self, key: Key, item: &str) -> Result<bool> {
-        let view = self.spec_tree(key)?;
-        view.tree.expanded(view.handle, item)
-    }
-
-    fn spec_tree(&self, key: Key) -> Result<&View> {
-        self.views
-            .get(&key)
-            .filter(|view| view.kind == Control::TreeView)
-            .ok_or_else(|| "operation requires a tree view".into())
     }
 
     pub(crate) fn spec_handle(&self, key: Key) -> Option<HWND> {
@@ -397,7 +379,7 @@ impl Surface {
         if view.kind.separate_label() {
             return Some(view.props.label.clone());
         }
-        if matches!(kind, "image" | "list-view") {
+        if kind == "image" {
             return Some(view.props.label.clone());
         }
         if view.kind.is_button_class() {

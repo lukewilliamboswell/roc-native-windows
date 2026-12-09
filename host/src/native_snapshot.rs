@@ -27,12 +27,6 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{GetObjectW, HFONT, HGDIOBJ, LOGFONTW, MapWindowPoints};
-use windows_sys::Win32::UI::Controls::{
-    HDF_SORTDOWN, HDF_SORTUP, HDI_FORMAT, HDITEMW, HDM_GETITEMCOUNT, HDM_GETITEMW, LVIF_TEXT,
-    LVITEMW, LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, TVGN_CARET, TVGN_CHILD, TVGN_NEXT,
-    TVGN_ROOT, TVIF_STATE, TVIF_TEXT, TVIS_EXPANDED, TVITEMW, TVM_GETCOUNT, TVM_GETITEMW,
-    TVM_GETNEXTITEM,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_TYPEMASK, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GW_CHILD, GW_HWNDNEXT, GWL_STYLE,
     GetClassNameW, GetParent, GetScrollInfo, GetWindow, GetWindowLongPtrW, GetWindowRect, SB_VERT,
@@ -159,114 +153,6 @@ pub(crate) fn geometry(window: HWND) -> String {
     )
 }
 
-fn read_list_view_parts(hwnd: HWND) -> Vec<String> {
-    // SAFETY: Plain read-only queries against a live SysListView32 and its header.
-    unsafe {
-        let header = SendMessageW(hwnd, LVM_GETHEADER, 0, 0) as HWND;
-        let columns = if header.is_null() {
-            0
-        } else {
-            SendMessageW(header, HDM_GETITEMCOUNT, 0, 0).max(0) as usize
-        };
-        let mut out = Vec::new();
-        out.push(format!("cols:{columns}"));
-        for index in 0..columns {
-            let mut item = HDITEMW {
-                mask: HDI_FORMAT,
-                ..HDITEMW::default()
-            };
-            SendMessageW(header, HDM_GETITEMW, index, &mut item as *mut _ as isize);
-            let up = item.fmt & HDF_SORTUP != 0;
-            let down = item.fmt & HDF_SORTDOWN != 0;
-            if up || down {
-                out.push(format!("sort:{index}{}", if up { "+" } else { "-" }));
-            }
-        }
-        let rows = SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0).max(0) as usize;
-        for row in 0..rows {
-            let mut cells = Vec::with_capacity(columns);
-            for col in 0..columns {
-                let mut buffer = [0u16; 256];
-                let mut item = LVITEMW {
-                    mask: LVIF_TEXT,
-                    iItem: row as i32,
-                    iSubItem: col as i32,
-                    pszText: buffer.as_mut_ptr(),
-                    cchTextMax: buffer.len() as i32,
-                    ..LVITEMW::default()
-                };
-                let len = SendMessageW(hwnd, LVM_GETITEMTEXTW, row, &mut item as *mut _ as isize)
-                    .clamp(0, buffer.len() as isize) as usize;
-                cells.push(String::from_utf16_lossy(&buffer[..len]));
-            }
-            out.push(format!("row:{row}:{}", cells.join("|")));
-        }
-        out
-    }
-}
-
-fn read_tree_parts(hwnd: HWND) -> Vec<String> {
-    let next = |relation: u32, item: isize| {
-        // SAFETY: Plain read-only traversal of a live SysTreeView32.
-        unsafe { SendMessageW(hwnd, TVM_GETNEXTITEM, relation as usize, item) }
-    };
-    let read_item = |item: isize| {
-        let mut buffer = [0u16; 256];
-        let mut native = TVITEMW {
-            mask: TVIF_TEXT | TVIF_STATE,
-            hItem: item,
-            stateMask: TVIS_EXPANDED,
-            pszText: buffer.as_mut_ptr(),
-            cchTextMax: buffer.len() as i32,
-            ..TVITEMW::default()
-        };
-        // SAFETY: The tree writes at most `cchTextMax` wide chars into `buffer`.
-        unsafe { SendMessageW(hwnd, TVM_GETITEMW, 0, &mut native as *mut _ as isize) };
-        let len = buffer
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(buffer.len());
-        (
-            String::from_utf16_lossy(&buffer[..len]),
-            native.state & TVIS_EXPANDED != 0,
-        )
-    };
-    let mut out = Vec::new();
-    let mut pending = vec![(0usize, next(TVGN_ROOT, 0))];
-    while let Some((depth, item)) = pending.pop() {
-        if item == 0 {
-            continue;
-        }
-        let (label, expanded) = read_item(item);
-        let child = next(TVGN_CHILD, item);
-        let state = if child == 0 {
-            "leaf"
-        } else if expanded {
-            "open"
-        } else {
-            "closed"
-        };
-        out.push(format!("node:{depth}:{state}:{label}"));
-        pending.push((depth, next(TVGN_NEXT, item)));
-        pending.push((depth + 1, child));
-    }
-    let caret = next(TVGN_CARET, 0);
-    if caret != 0 {
-        out.push(format!("caret:{}", read_item(caret).0));
-    }
-    out
-}
-
-/// Control-specific projected parts (list-view headers & rows, or tree
-/// hierarchy & caret).
-fn parts(hwnd: HWND, class: &str) -> Vec<String> {
-    match class {
-        "SysListView32" => read_list_view_parts(hwnd),
-        "SysTreeView32" => read_tree_parts(hwnd),
-        _ => Vec::new(),
-    }
-}
-
 impl NativeSnapshot {
     pub(crate) fn take(window: HWND, surface: &Surface, tree: &Tree) -> Self {
         let scroll = scroll_offset(window);
@@ -322,14 +208,8 @@ impl NativeSnapshot {
             // and the user is not typing a draft into it.
             let editing = node.attr("value").is_none() || hwnd == focus;
             let text = (class != "Edit" || !editing).then(|| window_text(hwnd));
-            // SAFETY: Every message below only reads the control's state.
-            let state = match class.as_str() {
-                "SysTreeView32" => Some(unsafe { SendMessageW(hwnd, TVM_GETCOUNT, 0, 0) }),
-                _ => None,
-            };
             let flags = meaningful_flags(&class, style);
             let font = font_spec(hwnd);
-            let parts = parts(hwnd, &class);
             snapshot.views.insert(
                 key,
                 ViewState {
@@ -340,8 +220,8 @@ impl NativeSnapshot {
                     enabled: style & WS_DISABLED == 0,
                     flags,
                     font,
-                    state,
-                    parts,
+                    state: None,
+                    parts: Vec::new(),
                     style: surface.spec_style(key),
                 },
             );
@@ -428,24 +308,13 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_detects_font_field_and_tree_differences() {
+    fn snapshot_detects_font_and_button_differences() {
         let mut a = TestHost::mount(LIGHT, |c| {
             c.element(3, CONTENT, 0, "ui-vstack")
                 .element(10, 3, 0, "ui-text")
                 .text(11, 10, 0, "Heading")
                 .element(20, 3, 0, "ui-file-button")
-                .text(21, 20, 0, "Open")
-                .element(40, 3, 0, "ui-tree-view")
-                .attr(40, "label", Some("Files"))
-                .element(41, 40, 0, "ui-tree-node")
-                .attr(41, "key", Some("root"))
-                .attr(41, "label", Some("Root"))
-                .attr(41, "parent", Some(""))
-                .attr(41, "expanded", Some("false"))
-                .element(42, 40, 0, "ui-tree-node")
-                .attr(42, "key", Some("leaf"))
-                .attr(42, "label", Some("Leaf"))
-                .attr(42, "parent", Some("1root"));
+                .text(21, 20, 0, "Open");
         });
         let baseline = take(&a);
 
@@ -470,56 +339,6 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("ui-file-button")),
             "expected button mismatch: {field_diff:?}"
-        );
-
-        // TreeView expansion change must be detected.
-        let before_tree = take(&a);
-        a.apply(|c| {
-            c.attr(41, "expanded", Some("true"));
-        });
-        let tree_diff = before_tree.differences(&take(&a), &a.tree);
-        assert!(
-            tree_diff.iter().any(|line| line.contains("ui-tree-view")),
-            "expected tree mismatch: {tree_diff:?}"
-        );
-    }
-
-    #[test]
-    fn snapshot_detects_list_view_cells_and_style_flags() {
-        let mut a = TestHost::mount(LIGHT, |c| {
-            c.element(3, CONTENT, 0, "ui-vstack")
-                .element(10, 3, 0, "ui-file-button")
-                .text(11, 10, 0, "Save")
-                .element(20, 3, 0, "ui-list-view")
-                .attr(20, "label", Some("Items"))
-                .element(21, 20, 0, "ui-list-column")
-                .attr(21, "list-key", Some("c0"))
-                .text(22, 21, 0, "Name")
-                .element(23, 20, 0, "ui-list-row")
-                .attr(23, "list-key", Some("r0"))
-                .element(24, 23, 0, "ui-list-cell")
-                .attr(24, "list-key", Some("c0"))
-                .text(25, 24, 0, "Alpha");
-        });
-
-        let before_btn = take(&a);
-        a.apply(|c| {
-            c.attr(10, "enabled", Some("false"));
-        });
-        let btn_diff = before_btn.differences(&take(&a), &a.tree);
-        assert!(
-            btn_diff.iter().any(|line| line.contains("ui-file-button")),
-            "expected button style flag mismatch: {btn_diff:?}"
-        );
-
-        let before_cell = take(&a);
-        a.apply(|c| {
-            c.set_text(25, "Beta");
-        });
-        let cell_diff = before_cell.differences(&take(&a), &a.tree);
-        assert!(
-            cell_diff.iter().any(|line| line.contains("ui-list-view")),
-            "expected list-view cell mismatch: {cell_diff:?}"
         );
     }
 }

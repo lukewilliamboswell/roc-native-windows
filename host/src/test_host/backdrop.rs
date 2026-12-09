@@ -634,9 +634,7 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
             .text(13, 12, 0, "Run")
             .element(29, 3, 0, "ui-file-drop-target")
             .attr(29, "drop-style", Some("borderless"))
-            .attr(29, "label", Some("Drop"))
-            .element(40, 3, 0, "ui-tree-view")
-            .attr(40, "label", Some("Tree"));
+            .attr(29, "label", Some("Drop"));
         c.attr(WINDOW, "backdrop", Some("shader\nmissing.cso"));
     });
 
@@ -656,11 +654,6 @@ fn interactive_controls_over_shader_backdrop_stay_unlayered_and_hit_test_solidly
             "interactive control {id} must not request WS_EX_LAYERED over a shader backdrop"
         );
     }
-    // Non-self-painting fields on the ground still request layering for rounded corners.
-    assert!(
-        ground::wants_layer(host.handle(40)),
-        "Edit field on shader ground still requests layering"
-    );
 
     // Bake a distinct vivid backdrop and show the window.
     let backdrop = 0x00d0_6020; // COLORREF of [0x20, 0x60, 0xd0]

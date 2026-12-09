@@ -3,7 +3,6 @@
 #![allow(non_upper_case_globals)] // UI Automation identifiers follow the Windows SDK spelling.
 
 pub(crate) mod abi;
-pub(crate) mod grid;
 
 use crate::Result;
 use crate::win32::com::safe_array_unknown;
@@ -53,7 +52,6 @@ pub(crate) fn enter_apartment() -> Result<crate::win32::com::Apartment> {
 pub(crate) struct NativeName {
     hwnd: HWND,
     service: IAccPropServices,
-    help: String,
     related: bool,
 }
 
@@ -72,7 +70,6 @@ impl NativeName {
                 *current = Some(Self {
                     hwnd: HWND(hwnd),
                     service,
-                    help: String::new(),
                     related: false,
                 });
             }
@@ -112,26 +109,6 @@ impl NativeName {
                     self.service
                         .SetHwndProp(self.hwnd, OBJID_CLIENT as u32, 0, property, &value);
                 let _ = VariantClear(&mut value);
-            }
-        }
-    }
-
-    pub(crate) fn help(&mut self, details: &str) {
-        if self.help == details {
-            return;
-        }
-        self.help = details.to_owned();
-        let details = wide(details);
-        // SAFETY: The same live annotation owns both platform help properties.
-        unsafe {
-            for property in [PROPID_ACC_HELP, HelpText_Property_GUID] {
-                let _ = self.service.SetHwndPropStr(
-                    self.hwnd,
-                    OBJID_CLIENT as u32,
-                    0,
-                    property,
-                    PCWSTR(details.as_ptr()),
-                );
             }
         }
     }

@@ -6,8 +6,6 @@ mod sync;
 
 use focus::sort_by_preorder;
 pub(crate) use focus::{DefaultButtonTarget, canonical_lines};
-#[cfg(test)]
-use layout_bridge::Hdc;
 pub(crate) use layout_bridge::{far_origin, forget_far, position};
 pub(crate) use spec::{
     spec_radio_choice_target, spec_scene_click_target, spec_scene_key_target, spec_scene_text_edit,
@@ -17,17 +15,13 @@ pub(crate) use spec::{
 use crate::Result;
 use crate::accessibility::{ElementProvider, NativeName, Role, Semantics};
 use crate::backdrop::{Backdrop, Material};
-use crate::controls::collection::Delta;
 use crate::controls::command_icon::ButtonIcon;
-use crate::controls::grid::{self, MountedGrid};
-use crate::controls::list_view::ListView;
 use crate::controls::menu;
 use crate::controls::picture::{Picture, Resize};
 use crate::controls::progress::Progress;
 use crate::controls::scroll_view::{self, ScrollView};
 use crate::controls::split_pane::SplitPane;
 use crate::controls::tooltip::TooltipHost;
-use crate::controls::tree_view::{TreeIntent, TreeProjection};
 use crate::display_preferences::DisplayPreferences;
 #[cfg(test)]
 use crate::layout::Placement;
@@ -58,12 +52,6 @@ use std::sync::Arc;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX};
-use windows_sys::Win32::UI::Controls::{
-    CCM_SETUNICODEFORMAT, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, TVM_GETITEMHEIGHT,
-    TVM_SETBKCOLOR, TVM_SETITEMHEIGHT, TVM_SETTEXTCOLOR, TVS_DISABLEDRAGDROP, TVS_FULLROWSELECT,
-    TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
-};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus,
@@ -83,9 +71,6 @@ pub(crate) enum Control {
     FolderButton,
     Image,
     ShaderView,
-    ListView,
-    DataGrid,
-    TreeView,
     /// Embedded `prim-*` composable UI scene subtree (`SceneHost` on a child HWND).
     Scene,
 }
@@ -109,9 +94,6 @@ impl Control {
             "ui-folder-button" => Self::FolderButton,
             "ui-asset-image" | "ui-image" => Self::Image,
             "ui-shader-view" => Self::ShaderView,
-            "ui-list-view" => Self::ListView,
-            "ui-data-grid" => Self::DataGrid,
-            "ui-tree-view" => Self::TreeView,
             "prim-box" | "prim-text" | "prim-shape" | "prim-scroll" | "prim-text-edit"
             | "prim-canvas" | "prim-layer" => Self::Scene,
             _ => return Err(format!("unsupported native control {tag}")),
@@ -133,43 +115,25 @@ impl Control {
         )
     }
 
-    /// Whether this control projects rows or items from its subtree.
-    pub(super) fn is_collection(self) -> bool {
-        matches!(self, Self::TreeView | Self::DataGrid | Self::ListView)
-    }
-
     /// Whether changes inside this control's subtree are reconciled by the control itself
     /// rather than mounted as independent child views.
     pub(super) fn owns_subtree(self) -> bool {
-        self.is_collection() || matches!(self, Self::ShaderView | Self::MenuButton | Self::Scene)
-    }
-
-    /// Whether incremental sync routes subtree `Delta`s to this control.
-    pub(super) fn accepts_delta(self) -> bool {
-        self.is_collection()
+        matches!(self, Self::ShaderView | Self::MenuButton | Self::Scene)
     }
 
     fn theme(self) -> ControlTheme {
         match self {
             // The explorer class also darkens the scroll view's scrollbar.
-            Self::ScrollView
-            | Self::MenuButton
-            | Self::FileButton
-            | Self::FolderButton
-            | Self::ListView
-            | Self::DataGrid
-            | Self::TreeView => ControlTheme::Explorer,
+            Self::ScrollView | Self::MenuButton | Self::FileButton | Self::FolderButton => {
+                ControlTheme::Explorer
+            }
             _ => ControlTheme::None,
         }
     }
 
-    /// Controls filled like an input field rather than their container.
-    fn is_field(self) -> bool {
-        matches!(self, Self::ListView | Self::DataGrid | Self::TreeView)
-    }
-
     fn separate_label(self) -> bool {
-        matches!(self, Self::ListView | Self::DataGrid | Self::TreeView)
+        let _ = self;
+        false
     }
 
     fn class(self) -> (u32, PCWSTR, u32) {
@@ -181,20 +145,6 @@ impl Control {
             }
             Self::FileDropTarget => (0, w!("BUTTON"), BS_GROUPBOX as u32 | WS_CLIPSIBLINGS),
             Self::Image | Self::ShaderView => (0, w!("STATIC"), SS_LEFT | SS_NOPREFIX),
-            Self::ListView | Self::DataGrid => (
-                WS_EX_CLIENTEDGE,
-                w!("SysListView32"),
-                WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
-            ),
-            Self::TreeView => (
-                WS_EX_CLIENTEDGE,
-                WC_TREEVIEWW,
-                WS_TABSTOP
-                    | TVS_HASBUTTONS
-                    | TVS_FULLROWSELECT
-                    | TVS_SHOWSELALWAYS
-                    | TVS_DISABLEDRAGDROP,
-            ),
             Self::Scene => (0, w!("STATIC"), WS_TABSTOP),
         }
     }
@@ -219,9 +169,6 @@ struct View {
     scene: Option<crate::scene::SceneHandle>,
     scroll_view: Option<ScrollView>,
     split_pane: Option<SplitPane>,
-    tree: TreeProjection,
-    list_view: Option<ListView>,
-    grid: Option<Box<dyn MountedGrid>>,
     input_attached: bool,
     button_icon: ButtonIcon,
     /// The (fill, text, dark) colors last applied to the native control.
@@ -230,17 +177,11 @@ struct View {
     chrome: (HBRUSH, u32),
     /// The text last written to `label`, so arrange never reads it back.
     label_text: String,
-    /// A data grid's width and status line height at the last arrange.
-    grid_placed: Option<(i32, i32)>,
     /// An image's size at the last arrange, so a new raster or `fit` can
     /// be shown without laying the window out again.
     picture_size: Option<(i32, i32)>,
     /// The background a panel gives its children, as last styled.
     surface_color: Option<u32>,
-    /// What a collection last synced from: its subtree revision, font,
-    /// DPI and enabled state. While they hold, its rows are unchanged
-    /// (data-1).
-    collection_synced: Option<(u64, usize, u32, bool)>,
     /// The last of this view's windows in the sibling order, as its last
     /// arrange left it, so the next control can be put right after it.
     tail: HWND,
@@ -356,12 +297,6 @@ impl AppFonts {
 }
 
 impl View {
-    /// Whether the view reads its rows from its subtree and can sync only
-    /// the rows a batch changed.
-    fn is_collection(&self) -> bool {
-        self.kind.accepts_delta()
-    }
-
     fn new(
         window: HWND,
         font: HFONT,
@@ -403,22 +338,9 @@ impl View {
                 )
             }
         };
-        if kind == Control::TreeView {
-            // SAFETY: Configure wide notifications before inserting any items.
-            unsafe { SendMessageW(handle, CCM_SETUNICODEFORMAT, 1, 0) };
-            set_tree_row_height(handle, font);
-        }
         if kind == Control::MenuButton {
             theme::set_menu_chevron(handle, true);
         }
-        if matches!(kind, Control::ListView | Control::DataGrid) {
-            ListView::initialize(handle);
-        }
-        let list_view = if kind == Control::ListView {
-            Some(ListView::default())
-        } else {
-            None
-        };
         let mount_parts = || -> Result<_> {
             let picture = (kind == Control::Image)
                 .then(|| Picture::new(handle))
@@ -426,10 +348,9 @@ impl View {
             let shader = (kind == Control::ShaderView)
                 .then(|| shader::attach(handle))
                 .transpose()?;
-            let grid = (kind == Control::DataGrid).then(grid::mount).transpose()?;
-            Ok((picture, shader, grid))
+            Ok((picture, shader))
         };
-        let (picture, shader, grid) = mount_parts().inspect_err(|_| {
+        let (picture, shader) = mount_parts().inspect_err(|_| {
             // SAFETY: The failed control mount belongs to this thread.
             unsafe { DestroyWindow(handle) };
         })?;
@@ -455,21 +376,16 @@ impl View {
             scene,
             scroll_view,
             split_pane,
-            tree: TreeProjection::default(),
-            list_view,
             input_attached: false,
-            grid,
             button_icon: ButtonIcon::default(),
             colors: None,
             chrome: (null_mut(), 0),
             label_text: String::new(),
-            grid_placed: None,
             picture_size: None,
             surface_color: None,
-            collection_synced: None,
             tail: null_mut(),
         };
-        if kind.is_field() || kind == Control::FileDropTarget {
+        if kind == Control::FileDropTarget {
             theme::attach_painter(handle);
         }
         Ok(view)
@@ -496,16 +412,9 @@ impl View {
     /// inside the sync.
     fn hidden_parts(&self, hidden: &mut Vec<HWND>) {
         hidden.extend(
-            [
-                self.handle,
-                self.label,
-                self.grid
-                    .as_ref()
-                    .and_then(|grid| grid.status())
-                    .unwrap_or(null_mut()),
-            ]
-            .into_iter()
-            .filter(|hwnd| !hwnd.is_null()),
+            [self.handle, self.label]
+                .into_iter()
+                .filter(|hwnd| !hwnd.is_null()),
         );
     }
 
@@ -515,9 +424,6 @@ impl View {
 
     fn font(&self, font: HFONT) {
         native::set_font(self.handle, font, false);
-        if self.kind == Control::TreeView {
-            set_tree_row_height(self.handle, font);
-        }
         if !self.label.is_null() {
             native::set_font(self.label, font, false);
         }
@@ -639,7 +545,6 @@ impl Drop for View {
         drop(self.picture.take());
         drop(self.shader.take());
         drop(self.scene.take());
-        drop(self.grid.take());
         drop(self.scroll_view.take());
         drop(self.split_pane.take());
         // SAFETY: Children are owned by this surface and were created on
@@ -656,30 +561,6 @@ impl Drop for View {
                 forget_far(self.label);
             }
         }
-    }
-}
-
-fn set_tree_row_height(hwnd: HWND, font: HFONT) {
-    // SAFETY: `hwnd` is a live TreeView on this thread; DC and font are restored.
-    unsafe {
-        let dc = GetDC(hwnd);
-        if dc.is_null() {
-            return;
-        }
-        let previous = if font.is_null() {
-            null_mut()
-        } else {
-            SelectObject(dc, font)
-        };
-        let mut metrics = TEXTMETRICW::default();
-        GetTextMetricsW(dc, &mut metrics);
-        if !font.is_null() {
-            SelectObject(dc, previous);
-        }
-        ReleaseDC(hwnd, dc);
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let height = (metrics.tmHeight.max(1) + scale(dpi, 8)).max(scale(dpi, 28));
-        SendMessageW(hwnd, TVM_SETITEMHEIGHT, height as usize, 0);
     }
 }
 
@@ -714,8 +595,6 @@ pub(crate) struct Surface {
     handles: BTreeMap<usize, Key>,
     /// Views that need periodic polling (semantics, civil editors, or shader views).
     poll_views: BTreeSet<Key>,
-    /// Mounted data-grid views, for O(G) automation/scroll/keyboard dispatch.
-    grid_views: BTreeSet<Key>,
     /// Mounted buttons marked `window-default`, for O(1) lookup and uniqueness checks.
     default_buttons: BTreeSet<Key>,
     /// Lightweight per-window native tooltip host.
@@ -797,7 +676,6 @@ impl Surface {
             raster_inputs: BTreeMap::new(),
             handles: BTreeMap::new(),
             poll_views: BTreeSet::new(),
-            grid_views: BTreeSet::new(),
             default_buttons: BTreeSet::new(),
             tooltips,
             ole_drop: None,
@@ -894,21 +772,6 @@ impl Surface {
     pub(crate) fn key(&self, handle: HWND) -> Option<Key> {
         let addr = handle as usize;
         self.handles.get(&addr).copied()
-    }
-
-    /// The column a list view or data grid shows a sort arrow on, and
-    /// whether it points up.
-    pub(crate) fn report_sort(&self, key: Key) -> Result<Option<(String, bool)>> {
-        let view = self
-            .views
-            .get(&key)
-            .ok_or("locator is not a native control")?;
-        let report = view
-            .list_view
-            .as_ref()
-            .or_else(|| view.grid.as_ref().map(|grid| grid.report()))
-            .ok_or("expect-sort requires a list view or data grid")?;
-        Ok(report.sort().map(|(column, up)| (column.to_owned(), up)))
     }
 
     pub(crate) fn register_file_drop(&mut self, root_listener: bool) {
@@ -1010,22 +873,6 @@ impl Surface {
             }
             key = tree.parent(key)?;
         }
-    }
-
-    pub(crate) fn tree_notification(
-        &mut self,
-        key: Key,
-        code: u32,
-        item: isize,
-        action: u32,
-    ) -> bool {
-        self.views
-            .get_mut(&key)
-            .is_some_and(|view| view.tree.capture(code, item, action))
-    }
-
-    pub(crate) fn tree_intent(&mut self, key: Key) -> Option<TreeIntent> {
-        self.views.get_mut(&key)?.tree.take_intent()
     }
 
     pub(crate) fn kind(&self, key: Key) -> Control {
@@ -1247,83 +1094,6 @@ impl Surface {
         self.status.as_ref().map_or_else(Vec::new, StatusBar::texts)
     }
 
-    pub(crate) fn report(&self, key: Key) -> Option<(HWND, &ListView)> {
-        let view = self.views.get(&key)?;
-        Some((view.handle, view.list_view.as_ref()?))
-    }
-
-    pub(crate) fn grid(&self, key: Key) -> Option<(HWND, &dyn MountedGrid)> {
-        let view = self.views.get(&key)?;
-        Some((view.handle, view.grid.as_deref()?))
-    }
-
-    pub(crate) fn grid_mut(
-        &mut self,
-        key: Key,
-    ) -> Option<(HWND, &mut (dyn MountedGrid + 'static))> {
-        let view = self.views.get_mut(&key)?;
-        Some((view.handle, view.grid.as_deref_mut()?))
-    }
-
-    pub(crate) fn refresh_automation_interaction(&self) {
-        for &key in &self.grid_views {
-            if let Some(view) = self.views.get(&key)
-                && let Some(grid) = &view.grid
-            {
-                grid.refresh_automation_interaction(view.handle);
-            }
-        }
-    }
-
-    pub(crate) fn automation_actions(
-        &mut self,
-    ) -> impl Iterator<Item = (Key, crate::accessibility::grid::Action)> + '_ {
-        let mut actions = Vec::new();
-        for &key in &self.grid_views {
-            if let Some(view) = self.views.get_mut(&key) {
-                let hwnd = view.handle;
-                if let Some(grid) = &mut view.grid {
-                    grid.refresh_automation_interaction(hwnd);
-                    actions.extend(
-                        grid.take_automation()
-                            .into_iter()
-                            .map(|action| (key, action)),
-                    );
-                }
-            }
-        }
-        actions.into_iter()
-    }
-
-    pub(crate) fn grid_coordinates(&self) -> (HWND, HFONT) {
-        (self.window, self.font)
-    }
-
-    pub(crate) fn grid_key(&self, hwnd: HWND) -> Option<Key> {
-        if self.grid_views.is_empty() {
-            return None;
-        }
-        self.key(hwnd)
-            .filter(|key| self.grid_views.contains(key))
-            .or_else(|| {
-                self.grid_views.iter().copied().find(|key| {
-                    self.views
-                        .get(key)
-                        .and_then(|view| view.grid.as_ref())
-                        .is_some_and(|grid| grid.editing(hwnd))
-                })
-            })
-    }
-
-    pub(crate) fn restore_tree_value(&self, key: Key, branch: Option<&str>) -> Result<()> {
-        if let Some(view) = self.views.get(&key)
-            && view.kind == Control::TreeView
-        {
-            view.tree.restore_branch(view.handle, branch)?;
-        }
-        Ok(())
-    }
-
     #[cfg(test)]
     pub(crate) fn reference(&mut self, tree: &Tree, op: u8, key: Key) -> Result<()> {
         self.reference_guarded(tree, op, key, false, false)
@@ -1526,9 +1296,6 @@ impl Surface {
             } else {
                 view.font(font);
             }
-            if let Some(grid) = &view.grid {
-                grid.font(font);
-            }
             if view.kind.is_push_button() {
                 view.button_icon.sync(
                     view.handle,
@@ -1536,16 +1303,6 @@ impl Surface {
                     &view.props.command_icon,
                     dpi,
                     icon_16,
-                );
-            }
-            if view.kind == Control::TreeView {
-                view.tree.refresh_icons(
-                    view.handle,
-                    crate::controls::tree_view::IconContext {
-                        assets: &self.assets,
-                        dpi,
-                        icon_font: icon_16,
-                    },
                 );
             }
         }
@@ -1556,14 +1313,6 @@ impl Surface {
         self.fonts = fonts;
         self.ui_fonts = ui_fonts;
         self.tooltips.set_theme(self.palette.dark(), dpi);
-        for view in self.views.values_mut() {
-            if let Some(report) = &mut view.list_view {
-                report.measure(view.handle, font, dpi)?;
-            }
-            if let Some(grid) = &mut view.grid {
-                grid.report_mut().measure(view.handle, font, dpi)?;
-            }
-        }
         self.scroll_position =
             ((i64::from(self.scroll_position) * i64::from(dpi)) / i64::from(self.dpi)) as i32;
         self.dpi = dpi;
@@ -1640,7 +1389,6 @@ impl Surface {
         self.views.clear();
         self.handles.clear();
         self.poll_views.clear();
-        self.grid_views.clear();
         self.default_buttons.clear();
         self.status = None;
     }
@@ -1657,43 +1405,6 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn grid_feedback_height_accounts_for_the_painted_font_and_wrapping() {
-        let fonts = Fonts::new(96, 2.0).unwrap();
-        let text = "Row 3 Â· Counted: Enter a non-negative whole number";
-        // SAFETY: This private DC uses the same font as a mounted grid.
-        unsafe {
-            let dc = CreateCompatibleDC(null_mut());
-            assert!(!dc.is_null());
-            let previous = SelectObject(dc, fonts.get(FontRole::Body));
-            let mut metrics = TEXTMETRICW::default();
-            assert_ne!(GetTextMetricsW(dc, &mut metrics), 0);
-            let font = fonts.get(FontRole::Body);
-            let mut measure = Hdc {
-                dc,
-                selected: font,
-                views: &BTreeMap::new(),
-            };
-            let id = TextId::new(0, crate::layout::Slot::Status);
-            let mut status = |width| {
-                crate::layout::grid_status_height(
-                    &mut measure,
-                    id,
-                    Font(font as usize),
-                    text,
-                    width,
-                    96,
-                )
-            };
-            let single = status(1500);
-            let wrapped = status(160);
-            SelectObject(dc, previous);
-            DeleteDC(dc);
-            assert!(single >= metrics.tmHeight);
-            assert!(wrapped >= single + metrics.tmHeight);
-        }
-    }
 
     #[test]
     fn multiline_values_preserve_spacing_and_empty_lines() {

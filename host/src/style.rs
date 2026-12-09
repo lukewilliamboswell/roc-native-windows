@@ -400,8 +400,30 @@ pub(crate) mod native {
     use super::{Appearance, ButtonEmphasis, Caption, Scheme, WindowBorder, WindowCorners};
     use crate::Result;
     use crate::backdrop::Material;
-    use crate::controls::list_view::CellTone;
     use crate::win32::{wide, window_text};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum CellTone {
+        Primary,
+        Secondary,
+        Accent,
+        Positive,
+        Warning,
+        Critical,
+    }
+
+    impl CellTone {
+        pub(crate) fn parse(raw: Option<&str>) -> Self {
+            match raw {
+                Some("secondary") => Self::Secondary,
+                Some("accent") => Self::Accent,
+                Some("positive") => Self::Positive,
+                Some("warning") => Self::Warning,
+                Some("critical") => Self::Critical,
+                _ => Self::Primary,
+            }
+        }
+    }
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::ptr::{null, null_mut};
@@ -658,10 +680,6 @@ pub(crate) mod native {
         rtl: bool,
         /// Whether the app chose its own accent or palette tokens.
         custom: bool,
-        /// The system field fill when it differs from the background: a
-        /// light dialog paints its face in `COLOR_BTNFACE`, but its edits,
-        /// lists and trees keep `COLOR_WINDOW`.
-        system_field: Option<COLORREF>,
         /// The backdrop showing through the window ground and the color
         /// that keys it, when one applies.
         ground: Option<(Material, COLORREF)>,
@@ -759,7 +777,6 @@ pub(crate) mod native {
                         Scheme::Dark => true,
                         Scheme::FollowSystem => system.dark,
                     };
-                let mut system_field = None;
                 // Dialogs and contrast themes keep a solid ground.
                 let material = Some(appearance.material).filter(|&material| {
                     !high_contrast
@@ -788,7 +805,6 @@ pub(crate) mod native {
                         DARK
                     } else {
                         let (background, foreground) = if style & WS_EX_DLGMODALFRAME != 0 {
-                            system_field = Some(GetSysColor(COLOR_WINDOW));
                             (COLOR_BTNFACE, COLOR_BTNTEXT)
                         } else {
                             (COLOR_WINDOW, COLOR_WINDOWTEXT)
@@ -798,15 +814,6 @@ pub(crate) mod native {
                         (background, foreground, mix(background, foreground, 4))
                     };
                 let ground = material.map(|material| {
-                    // Fields stay opaque: light ones keep their own fill
-                    // rather than the keyed ground.
-                    if !dark {
-                        system_field = Some(if appearance.palette.is_some() {
-                            background
-                        } else {
-                            GetSysColor(COLOR_WINDOW)
-                        });
-                    }
                     // Fills derive from the ground color itself, so only
                     // the ground and what matches it show the backdrop.
                     let key = ground_key(background);
@@ -836,7 +843,6 @@ pub(crate) mod native {
                     dark,
                     rtl: system.rtl || style & (WS_EX_LAYOUTRTL | WS_EX_RTLREADING) != 0,
                     custom: appearance.accent.is_some() || appearance.palette.is_some(),
-                    system_field,
                     ground,
                 }
             }
@@ -896,24 +902,6 @@ pub(crate) mod native {
         /// Whether controls should use their dark theme classes.
         pub(crate) fn dark(&self) -> bool {
             self.dark
-        }
-
-        /// The fill behind editable fields, lists and trees on `surface`,
-        /// the fill of the panel or window they sit on. A light field is
-        /// never darker than that surface: on a card lighter than the field
-        /// fill, such as a custom palette's Elevated card, it takes the
-        /// card's fill instead of looking recessed. Dark and contrast
-        /// themes keep their fixed field fill.
-        pub(crate) fn field_on(&self, surface: COLORREF) -> COLORREF {
-            if self.dark {
-                return self.surface;
-            }
-            let field = self.system_field.unwrap_or(self.background);
-            if !self.high_contrast && luminance(surface) > luminance(field) {
-                surface
-            } else {
-                field
-            }
         }
 
         /// The title bar color and its readable caption text, if custom.
@@ -1102,86 +1090,6 @@ pub(crate) mod native {
             };
             readable(preferred, self.foreground, background, 4.5)
         }
-
-        /// Tinted pill badge fill and WCAG AA >= 4.5:1 foreground text for `tone`
-        /// sitting on `field`. High Contrast uses system foreground + outline.
-        pub(crate) fn pill(&self, tone: CellTone, field: COLORREF) -> PillColors {
-            if self.high_contrast {
-                return PillColors {
-                    fill: field,
-                    text: self.foreground,
-                };
-            }
-            let dark_bg = luminance(field) < 0.2;
-            let fill = match tone {
-                CellTone::Primary => mix(field, self.foreground, if dark_bg { 16 } else { 10 }),
-                CellTone::Secondary => mix(field, self.foreground, if dark_bg { 12 } else { 8 }),
-                CellTone::Accent => mix(field, self.accent, if dark_bg { 22 } else { 14 }),
-                CellTone::Positive => {
-                    if dark_bg {
-                        color(0x1C, 0x3B, 0x1E)
-                    } else {
-                        color(0xDF, 0xF6, 0xDD)
-                    }
-                }
-                CellTone::Warning => {
-                    if dark_bg {
-                        color(0x43, 0x35, 0x19)
-                    } else {
-                        color(0xFF, 0xF4, 0xCE)
-                    }
-                }
-                CellTone::Critical => {
-                    if dark_bg {
-                        color(0x44, 0x27, 0x26)
-                    } else {
-                        color(0xFD, 0xE7, 0xE9)
-                    }
-                }
-            };
-            let dark_pill = luminance(fill) < 0.2;
-            let preferred = match tone {
-                CellTone::Primary => self.foreground,
-                CellTone::Secondary => mix(self.foreground, fill, 24),
-                CellTone::Accent => self.accent,
-                CellTone::Positive => {
-                    if dark_pill {
-                        color(0x6C, 0xCB, 0x5F)
-                    } else {
-                        color(0x0F, 0x7B, 0x0F)
-                    }
-                }
-                CellTone::Warning => {
-                    if dark_pill {
-                        color(0xFC, 0xE1, 0x00)
-                    } else {
-                        color(0x9D, 0x5D, 0x00)
-                    }
-                }
-                CellTone::Critical => {
-                    if dark_pill {
-                        color(0xFF, 0x99, 0xA4)
-                    } else {
-                        color(0xC4, 0x2B, 0x1C)
-                    }
-                }
-            };
-            PillColors {
-                fill,
-                text: readable(preferred, self.foreground, fill, 4.5),
-            }
-        }
-
-        pub(crate) fn semantic_colors(
-            &self,
-            background: COLORREF,
-            field: COLORREF,
-        ) -> SemanticColors {
-            SemanticColors {
-                text: CellTone::ALL.map(|tone| self.semantic_text(tone, background)),
-                pill: CellTone::ALL.map(|tone| self.pill(tone, field)),
-            }
-        }
     }
 
     const fn color(red: u8, green: u8, blue: u8) -> COLORREF {
@@ -1296,16 +1204,6 @@ pub(crate) mod native {
         }
     }
 
-    /// Selected rows in lists, trees and grids. The focused fill keeps 3:1
-    /// against the field; both fills carry 4.5:1 text.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct Selection {
-        pub(crate) fill: COLORREF,
-        pub(crate) text: COLORREF,
-        pub(crate) muted: COLORREF,
-        pub(crate) muted_text: COLORREF,
-    }
-
     /// A Fluent push button's colors across rest, hover, and pressed states.
     /// Every state keeps at least 4.5:1 text contrast.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1325,45 +1223,6 @@ pub(crate) mod native {
         pub(crate) fill: COLORREF,
         pub(crate) border: COLORREF,
         pub(crate) text: COLORREF,
-        pub(crate) square: bool,
-    }
-
-    /// Column headers above a list or grid.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct HeaderColors {
-        pub(crate) fill: COLORREF,
-        pub(crate) text: COLORREF,
-        pub(crate) line: COLORREF,
-    }
-
-    /// Tinted pill badge fill and foreground text.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct PillColors {
-        pub(crate) fill: COLORREF,
-        pub(crate) text: COLORREF,
-    }
-
-    /// Resolved semantic foreground and pill badge colors for every `CellTone`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct SemanticColors {
-        pub(crate) text: [COLORREF; 6],
-        pub(crate) pill: [PillColors; 6],
-    }
-
-    /// Modern Fluent colors for report tables (`ListView` and `DataGrid`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct ListColors {
-        pub(crate) field: COLORREF,
-        pub(crate) hover: COLORREF,
-        pub(crate) divider: COLORREF,
-        pub(crate) selected_fill: COLORREF,
-        pub(crate) selected_inactive: COLORREF,
-        pub(crate) accent_bar: COLORREF,
-        pub(crate) semantic: SemanticColors,
-        pub(crate) selected_semantic: SemanticColors,
-        pub(crate) heat: [PillColors; 6],
-        pub(crate) high_contrast: bool,
-        pub(crate) rtl: bool,
         pub(crate) square: bool,
     }
 
@@ -1388,52 +1247,9 @@ pub(crate) mod native {
         pub(crate) active_label_text: COLORREF,
     }
 
-    /// Colors for Fluent input fields, combo boxes, list boxes, and tree views.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct FieldColors {
-        pub(crate) outer: COLORREF,
-        pub(crate) fill: COLORREF,
-        pub(crate) fill_hover: COLORREF,
-        pub(crate) fill_pressed: COLORREF,
-        pub(crate) border: COLORREF,
-        pub(crate) border_hover: COLORREF,
-        pub(crate) bottom_border: COLORREF,
-        pub(crate) accent: COLORREF,
-        pub(crate) critical: COLORREF,
-        pub(crate) text: COLORREF,
-        pub(crate) muted_text: COLORREF,
-        pub(crate) selected_fill: COLORREF,
-        pub(crate) selected_inactive: COLORREF,
-        pub(crate) hover_row: COLORREF,
-        pub(crate) focus: COLORREF,
-        pub(crate) rtl: bool,
-        pub(crate) square: bool,
-    }
-
     impl Palette {
-        /// Whether lists and dropdowns replace the system selection with the
-        /// accent: the app chose an accent or palette and no contrast theme
-        /// is active.
-        pub(crate) fn accented(&self) -> bool {
-            self.custom && !self.high_contrast
-        }
-
         fn accent_fill(&self, background: COLORREF) -> COLORREF {
             readable(self.accent, self.foreground, background, 3.0)
-        }
-
-        pub(crate) fn selection(&self, field: COLORREF) -> Option<Selection> {
-            if !self.accented() {
-                return None;
-            }
-            let fill = self.accent_fill(field);
-            let muted = mix(field, fill, 28);
-            Some(Selection {
-                fill,
-                text: ink(fill),
-                muted,
-                muted_text: readable(self.foreground, self.foreground, muted, 4.5),
-            })
         }
 
         pub(crate) fn button(
@@ -1587,89 +1403,6 @@ pub(crate) mod native {
             })
         }
 
-        pub(crate) fn header(&self, field: COLORREF) -> HeaderColors {
-            if self.high_contrast {
-                return HeaderColors {
-                    fill: field,
-                    text: self.foreground,
-                    line: self.foreground,
-                };
-            }
-            let fill = mix(field, self.foreground, 4);
-            HeaderColors {
-                fill,
-                text: readable(mix(self.foreground, fill, 22), self.foreground, fill, 4.5),
-                line: mix(fill, self.foreground, 14),
-            }
-        }
-
-        /// Six-step monochromatic accent heat ramp from `field` toward
-        /// `self.accent`, with guaranteed WCAG AA >= 4.5:1 text contrast on
-        /// every shade. High Contrast preserves paired system colors.
-        pub(crate) fn heat_ramp(&self, field: COLORREF) -> [PillColors; 6] {
-            if self.high_contrast {
-                return [PillColors {
-                    fill: field,
-                    text: self.foreground,
-                }; 6];
-            }
-            let dark_bg = luminance(field) < 0.2;
-            let percents: [u16; 6] = if dark_bg {
-                [12, 24, 38, 54, 72, 90]
-            } else {
-                [8, 18, 31, 48, 70, 92]
-            };
-            percents.map(|percent| {
-                let fill = mix(field, self.accent, percent);
-                let text = if contrast(self.foreground, fill) >= 4.5 {
-                    self.foreground
-                } else {
-                    ink(fill)
-                };
-                PillColors { fill, text }
-            })
-        }
-
-        /// Modern Fluent report table colors for both Light and Dark mode.
-        pub(crate) fn list(&self, field: COLORREF) -> ListColors {
-            let heat = self.heat_ramp(field);
-            if self.high_contrast {
-                let semantic = self.semantic_colors(field, field);
-                return ListColors {
-                    field,
-                    hover: field,
-                    divider: self.foreground,
-                    selected_fill: field,
-                    selected_inactive: field,
-                    accent_bar: self.foreground,
-                    semantic,
-                    selected_semantic: semantic,
-                    heat,
-                    high_contrast: true,
-                    rtl: self.rtl,
-                    square: self.square_corners(),
-                };
-            }
-            let dark_bg = luminance(field) < 0.2;
-            let accent_bar = self.accent_fill(field);
-            let selected_fill = mix(field, accent_bar, if dark_bg { 20 } else { 12 });
-            let selected_inactive = mix(field, self.foreground, if dark_bg { 9 } else { 6 });
-            ListColors {
-                field,
-                hover: mix(field, self.foreground, 5),
-                divider: mix(field, self.foreground, 7),
-                selected_fill,
-                selected_inactive,
-                accent_bar,
-                semantic: self.semantic_colors(field, field),
-                selected_semantic: self.semantic_colors(selected_fill, field),
-                heat,
-                high_contrast: false,
-                rtl: self.rtl,
-                square: self.square_corners(),
-            }
-        }
-
         /// Fluent file drop target colors in both light and dark schemes;
         /// `None` under contrast themes.
         pub(crate) fn drop_target(&self, background: COLORREF) -> Option<DropTargetColors> {
@@ -1689,55 +1422,6 @@ pub(crate) mod native {
                 idle_border,
                 label_text,
                 active_label_text,
-            })
-        }
-
-        /// Fluent field, combo, list box, and tree view colors in both light
-        /// and dark schemes; `None` under contrast themes so native painting
-        /// takes over.
-        pub(crate) fn field_colors(&self, outer: COLORREF, fill: COLORREF) -> Option<FieldColors> {
-            if self.high_contrast {
-                return None;
-            }
-            let dark = self.dark || luminance(fill) < 0.2;
-            let accent = self.accent_fill(fill);
-            let critical = self.semantic_text(CellTone::Critical, fill);
-            let text = self.foreground_on(fill);
-            let muted_text = self.text(fill, "secondary", "", false).foreground;
-            let fill_hover = if dark {
-                mix(fill, 0x00ff_ffff, 6)
-            } else {
-                mix(fill, self.foreground, 3)
-            };
-            let fill_pressed = if dark {
-                mix(fill, 0x00ff_ffff, 3)
-            } else {
-                mix(fill, self.foreground, 6)
-            };
-            let border = mix(fill, self.foreground, if dark { 16 } else { 18 });
-            let border_hover = mix(fill, self.foreground, if dark { 28 } else { 30 });
-            let bottom_border = mix(fill, self.foreground, if dark { 44 } else { 46 });
-            let selected_fill = mix(fill, accent, if dark { 20 } else { 12 });
-            let selected_inactive = mix(fill, self.foreground, if dark { 9 } else { 6 });
-            let hover_row = mix(fill, self.foreground, 5);
-            Some(FieldColors {
-                outer,
-                fill,
-                fill_hover,
-                fill_pressed,
-                border,
-                border_hover,
-                bottom_border,
-                accent,
-                critical,
-                text,
-                muted_text,
-                selected_fill,
-                selected_inactive,
-                hover_row,
-                focus: text,
-                rtl: self.rtl,
-                square: self.square_corners(),
             })
         }
     }
@@ -1822,65 +1506,6 @@ pub(crate) mod native {
         ) {
             let min_y = (shape.bottom - stroke.ceil().max(1.0) as i32).max(shape.top);
             self.shape(shape, radius, color, Some(stroke), Some(min_y));
-        }
-
-        /// Stroke an antialiased rounded-cap polyline in a single pass so
-        /// connected segments never double-blend at their vertices.
-        pub(crate) fn polyline(&mut self, points: &[(f32, f32)], width: f32, color: COLORREF) {
-            if points.len() < 2 || width <= 0.0 {
-                return;
-            }
-            let half = width / 2.0;
-            let margin = half + 1.5;
-            let mut min_x = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            for &(x, y) in points {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-            let left = (min_x - margin).floor().max(self.area.left as f32) as i32;
-            let right = (max_x + margin).ceil().min(self.area.right as f32) as i32;
-            let top = (min_y - margin).floor().max(self.area.top as f32) as i32;
-            let bottom = (max_y + margin).ceil().min(self.area.bottom as f32) as i32;
-            if left >= right || top >= bottom {
-                return;
-            }
-            let columns = self.area.right - self.area.left;
-            let color = color.to_le_bytes().map(f32::from);
-            for y in top..bottom {
-                let py = y as f32 + 0.5;
-                for x in left..right {
-                    let px = x as f32 + 0.5;
-                    let mut best = f32::INFINITY;
-                    for pair in points.windows(2) {
-                        let (ax, ay) = pair[0];
-                        let (bx, by) = pair[1];
-                        let dx = bx - ax;
-                        let dy = by - ay;
-                        let len_sq = dx * dx + dy * dy;
-                        let t = if len_sq > 0.0 {
-                            (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let dist = (px - (ax + dx * t)).hypot(py - (ay + dy * t));
-                        best = best.min(dist);
-                    }
-                    let amount = (0.5 - (best - half)).clamp(0.0, 1.0);
-                    if amount <= 0.0 {
-                        continue;
-                    }
-                    let index = ((y - self.area.top) * columns + x - self.area.left) as usize;
-                    let pixel = &mut self.pixels[index];
-                    for channel in 0..3 {
-                        pixel[channel] += (color[channel] - pixel[channel]) * amount;
-                    }
-                }
-            }
         }
 
         /// Stroke a rounded rectangle's inside edge with antialiased dashes.
@@ -3098,7 +2723,6 @@ pub(crate) mod native {
                 }
                 let clear = palette.panel(key, PanelSurface::Transparent, PanelBorder::None, 0);
                 assert_eq!(clear.background, key);
-                assert_ne!(palette.field_on(key), key, "{word}");
             }
             let mut mica = Appearance::parse("light;system;system;system").unwrap();
             mica.material = Material::Mica;
@@ -3108,7 +2732,6 @@ pub(crate) mod native {
                     palette.ground(),
                     Some((Material::Mica, ground_key(0x00f3_f3f3)))
                 );
-                assert_eq!(palette.field_on(palette.background()), white);
             } else {
                 assert_eq!(palette.ground(), None);
             }
@@ -3381,7 +3004,6 @@ pub(crate) mod native {
                 dark: luminance(background) < 0.2,
                 rtl: false,
                 custom: true,
-                system_field: None,
                 ground: None,
             }
         }
@@ -3419,11 +3041,7 @@ pub(crate) mod native {
                             assert_eq!(panel.background, palette.background);
                         }
                         assert!(contrast(panel.border.unwrap(), panel.background) >= 3.0);
-                        for background in [
-                            panel.background,
-                            palette.background,
-                            palette.field_on(palette.background),
-                        ] {
+                        for background in [panel.background, palette.background] {
                             for tone in [
                                 "primary",
                                 "secondary",
@@ -3458,7 +3076,6 @@ pub(crate) mod native {
                 dark: false,
                 rtl: true,
                 custom: true,
-                system_field: None,
                 ground: None,
             };
             let panel = palette.panel(
@@ -3518,20 +3135,8 @@ pub(crate) mod native {
             for tokens in PALETTES {
                 for accent in ACCENTS {
                     let palette = palette(tokens, accent);
-                    for background in [
-                        palette.field_on(palette.background),
-                        palette.background,
-                        palette.surface,
-                    ] {
+                    for background in [palette.background, palette.surface] {
                         let case = format!("{tokens:x?} {accent:x} {background:x}");
-                        let selection = palette.selection(background).unwrap();
-                        assert!(contrast(selection.fill, background) >= 3.0, "{case}");
-                        assert!(contrast(selection.text, selection.fill) >= 4.5, "{case}");
-                        assert!(
-                            contrast(selection.muted_text, selection.muted) >= 4.5,
-                            "{case}"
-                        );
-                        assert_ne!(selection.muted, background, "{case}");
                         let button = palette.accent_button(background).unwrap();
                         assert!(contrast(button.fill, background) >= 3.0, "{case}");
                         for fill in [button.fill, button.hover, button.pressed] {
@@ -3565,26 +3170,19 @@ pub(crate) mod native {
                                 || palette.foreground == background,
                             "{case}"
                         );
-                        let header = palette.header(background);
-                        assert!(contrast(header.text, header.fill) >= 4.5, "{case}");
                     }
                 }
             }
         }
 
         #[test]
-        fn system_palettes_keep_native_selection() {
+        fn system_palettes_keep_native_high_contrast_buttons() {
             let mut light = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
             light.custom = false;
             light.dark = false;
-            assert!(light.selection(0x00ff_ffff).is_none());
             assert!(light.accent_button(0x00ff_ffff).is_some());
-            let mut dark = palette(DARK, 0x00d4_7800);
-            dark.custom = false;
-            assert!(dark.selection(dark.field_on(dark.background)).is_none());
             let mut contrast_theme = palette(DARK, 0x00d4_7800);
             contrast_theme.high_contrast = true;
-            assert!(contrast_theme.selection(0).is_none());
             assert!(contrast_theme.accent_button(0).is_none());
             assert!(
                 contrast_theme
@@ -3602,9 +3200,6 @@ pub(crate) mod native {
                     .is_none()
             );
             assert!(contrast_theme.disabled_button(0).is_none());
-            let header = contrast_theme.header(0x0012_3456);
-            assert_eq!(header.text, contrast_theme.foreground);
-            assert_eq!(header.fill, 0x0012_3456);
 
             // Light standard non-default has a border and bottom elevation stroke;
             // default replaces it with an accent ring; subtle has no border and
@@ -3749,103 +3344,6 @@ pub(crate) mod native {
         }
 
         #[test]
-        fn light_fields_are_never_darker_than_the_surface_they_sit_on() {
-            let surfaces = [
-                PanelSurface::Inset,
-                PanelSurface::Elevated,
-                PanelSurface::AccentTint,
-                PanelSurface::Transparent,
-            ];
-            // The Fluent preset's light tokens: a grey window under lighter cards.
-            let custom = palette(
-                (
-                    color(243, 243, 243),
-                    color(27, 27, 27),
-                    color(251, 251, 251),
-                ),
-                0x00d4_7800,
-            );
-            let window = custom.background;
-            let on = |surface| {
-                let card = custom.panel(window, surface, PanelBorder::Subtle, 8);
-                (card.background, custom.field_on(card.background))
-            };
-            assert_eq!(on(PanelSurface::Elevated), (0x00fd_fdfd, 0x00fd_fdfd));
-            assert_eq!(on(PanelSurface::Inset), (0x00fb_fbfb, 0x00fb_fbfb));
-            assert_eq!(on(PanelSurface::Transparent), (window, window));
-            let (tint, tint_field) = on(PanelSurface::AccentTint);
-            assert!(luminance(tint) < luminance(window));
-            assert_eq!(tint_field, window);
-            assert_eq!(custom.field_on(window), window);
-            for surface in surfaces {
-                let (card, field) = on(surface);
-                assert!(luminance(field) >= luminance(card), "{surface:?}");
-                // The outline is derived from the fill, so a field lifted
-                // onto a card keeps the outline it has on the window.
-                let colors = custom.field_colors(card, field).unwrap();
-                let on_window = custom.field_colors(window, window).unwrap();
-                let tolerance = 0.05;
-                assert!(
-                    contrast(colors.bottom_border, field) + tolerance
-                        >= contrast(on_window.bottom_border, window),
-                    "{surface:?}"
-                );
-                assert!(contrast(colors.border, card) > 1.2, "{surface:?}");
-                assert!(contrast(colors.focus, field) >= 4.5, "{surface:?}");
-            }
-            // A warm custom window with a darker surface: only Elevated lifts.
-            let warm = palette((0x00e4_eff5, 0x0018_212b, 0x00d3_e4ed), 0x00d4_7800);
-            let card = warm.panel(
-                warm.background,
-                PanelSurface::Elevated,
-                PanelBorder::None,
-                8,
-            );
-            assert_eq!(
-                warm.field_on(card.background),
-                mix(0x00e4_eff5, 0x00ff_ffff, 85)
-            );
-            assert_eq!(warm.field_on(warm.surface), warm.background);
-
-            // System light (built-in Fluent): white fields everywhere.
-            let mut system = palette((0x00ff_ffff, 0, mix(0x00ff_ffff, 0, 4)), 0x00d4_7800);
-            system.custom = false;
-            for surface in surfaces {
-                let card = system.panel(0x00ff_ffff, surface, PanelBorder::Subtle, 8);
-                assert_eq!(system.field_on(card.background), 0x00ff_ffff, "{surface:?}");
-            }
-            // A light dialog face keeps the system window fill for fields.
-            let mut dialog = palette((0x00f0_f0f0, 0, mix(0x00f0_f0f0, 0, 4)), 0x00d4_7800);
-            dialog.custom = false;
-            dialog.system_field = Some(0x00ff_ffff);
-            for surface in surfaces {
-                let card = dialog.panel(0x00f0_f0f0, surface, PanelBorder::Subtle, 8);
-                assert_eq!(dialog.field_on(card.background), 0x00ff_ffff, "{surface:?}");
-            }
-
-            // Dark schemes keep the surface fill, custom or not.
-            let dark = palette(DARK, 0x00d4_7800);
-            let dark_custom = palette((0x0019_1d22, 0x00f0_e8e2, 0x0021_2824), 0x00d4_7800);
-            for palette in [&dark, &dark_custom] {
-                for surface in surfaces {
-                    let card = palette.panel(palette.background, surface, PanelBorder::None, 8);
-                    assert_eq!(palette.field_on(card.background), palette.surface);
-                }
-            }
-            assert_eq!(dark.field_on(0x00ff_ffff), DARK.2);
-
-            // Contrast themes keep the paired system window color.
-            for (window, text) in [(0, 0x00ff_ffff), (0x00ff_ffff, 0)] {
-                let mut contrast_theme = palette((window, text, window), 0x00d4_7800);
-                contrast_theme.high_contrast = true;
-                contrast_theme.dark = false;
-                for card in [0, 0x00ff_ffff, 0x0080_8080] {
-                    assert_eq!(contrast_theme.field_on(card), window);
-                }
-            }
-        }
-
-        #[test]
         fn rounded_elevated_panel_renders_antialiased_corners_without_gdi_allocations() {
             use crate::surfaces::OwnedWindow;
             use windows_sys::core::w;
@@ -3962,189 +3460,6 @@ pub(crate) mod native {
                 DeleteDC(memory);
                 ReleaseDC(std::ptr::null_mut(), screen);
             }
-        }
-
-        #[test]
-        fn semantic_table_and_pill_colors_meet_wcag_aa_across_light_and_dark_themes() {
-            for tokens in PALETTES {
-                for accent in ACCENTS {
-                    let palette = palette(tokens, accent);
-                    for field in [
-                        palette.field_on(palette.background),
-                        palette.background,
-                        palette.surface,
-                    ] {
-                        let list = palette.list(field);
-                        assert!(!list.high_contrast);
-                        assert!(
-                            contrast(list.accent_bar, field) >= 3.0,
-                            "{tokens:x?} {accent:x} {field:x}"
-                        );
-                        for tone in CellTone::ALL {
-                            let idx = tone.index();
-                            assert!(
-                                contrast(list.semantic.text[idx], field) >= 4.5,
-                                "plain text {tone:?} on {field:x} ({tokens:x?})"
-                            );
-                            assert!(
-                                contrast(list.selected_semantic.text[idx], list.selected_fill)
-                                    >= 4.5,
-                                "selected text {tone:?} on {:x} ({tokens:x?})",
-                                list.selected_fill
-                            );
-                            let pill = list.semantic.pill[idx];
-                            assert!(
-                                contrast(pill.text, pill.fill) >= 4.5,
-                                "pill {tone:?} text {:x} on fill {:x} ({tokens:x?})",
-                                pill.text,
-                                pill.fill
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Standard Light and Dark pill tint colors match Fluent specification.
-            let light = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
-            let light_list = light.list(0x00ff_ffff);
-            assert_eq!(
-                light_list.semantic.pill[CellTone::Positive.index()].fill,
-                color(0xDF, 0xF6, 0xDD)
-            );
-            assert_eq!(
-                light_list.semantic.pill[CellTone::Warning.index()].fill,
-                color(0xFF, 0xF4, 0xCE)
-            );
-            assert_eq!(
-                light_list.semantic.pill[CellTone::Critical.index()].fill,
-                color(0xFD, 0xE7, 0xE9)
-            );
-
-            let dark = palette(DARK, 0x00d4_7800);
-            let dark_list = dark.list(dark.field_on(dark.background));
-            assert_eq!(
-                dark_list.semantic.pill[CellTone::Positive.index()].fill,
-                color(0x1C, 0x3B, 0x1E)
-            );
-            assert_eq!(
-                dark_list.semantic.pill[CellTone::Warning.index()].fill,
-                color(0x43, 0x35, 0x19)
-            );
-            assert_eq!(
-                dark_list.semantic.pill[CellTone::Critical.index()].fill,
-                color(0x44, 0x27, 0x26)
-            );
-
-            // High Contrast preserves system colors and sets high_contrast flag.
-            let mut hc = palette(DARK, 0x00d4_7800);
-            hc.high_contrast = true;
-            let hc_list = hc.list(0x0012_3456);
-            assert!(hc_list.high_contrast);
-            assert_eq!(
-                hc_list.semantic.text[CellTone::Positive.index()],
-                hc.foreground
-            );
-            assert_eq!(
-                hc_list.semantic.pill[CellTone::Critical.index()].fill,
-                0x0012_3456
-            );
-            assert_eq!(
-                hc_list.semantic.pill[CellTone::Critical.index()].text,
-                hc.foreground
-            );
-            for shade in hc_list.heat {
-                assert_eq!(shade.fill, 0x0012_3456);
-                assert_eq!(shade.text, hc.foreground);
-            }
-        }
-
-        #[test]
-        fn list_heat_ramp_is_monotonic_distinct_and_wcag_aa_in_light_and_dark() {
-            let color_dist = |a: COLORREF, b: COLORREF| -> i32 {
-                let a = a.to_le_bytes();
-                let b = b.to_le_bytes();
-                (0..3)
-                    .map(|i| (i32::from(a[i]) - i32::from(b[i])).abs())
-                    .sum()
-            };
-            let check_ramp = |name: &str, p: &Palette, field: COLORREF| {
-                let list = p.list(field);
-                let mut prev_dist = 0;
-                for (level, shade) in list.heat.iter().enumerate() {
-                    let ratio = contrast(shade.text, shade.fill);
-                    assert!(
-                        ratio >= 4.5,
-                        "{name} heat-{} contrast {ratio:.2} < 4.5 (text={:06x}, fill={:06x})",
-                        level + 1,
-                        shade.text,
-                        shade.fill
-                    );
-                    let dist = color_dist(field, shade.fill);
-                    assert!(
-                        dist > prev_dist,
-                        "{name} heat-{} fill {:06x} did not move strictly further from field {:06x} ({dist} <= {prev_dist})",
-                        level + 1,
-                        shade.fill,
-                        field
-                    );
-                    if level > 0 {
-                        assert_ne!(
-                            shade.fill,
-                            list.heat[level - 1].fill,
-                            "{name} heat-{} must be distinct from heat-{}",
-                            level + 1,
-                            level
-                        );
-                    }
-                    prev_dist = dist;
-                }
-            };
-
-            // System Light and Dark palettes.
-            let light_sys = palette((0x00ff_ffff, 0, 0x00f5_f5f5), 0x00d4_7800);
-            check_ramp("system-light", &light_sys, 0x00ff_ffff);
-            let dark_sys = palette(DARK, 0x00d4_7800);
-            check_ramp(
-                "system-dark",
-                &dark_sys,
-                dark_sys.field_on(dark_sys.background),
-            );
-
-            // Cubit Slate & Iris Light palette (#EEF0F6 / #FDFDFE / #141826 / #5B46D9).
-            let cubit_light = palette(
-                (
-                    color(0xEE, 0xF0, 0xF6),
-                    color(0x14, 0x18, 0x26),
-                    color(0xFD, 0xFD, 0xFE),
-                ),
-                color(0x5B, 0x46, 0xD9),
-            );
-            check_ramp("cubit-light-surface", &cubit_light, color(0xFD, 0xFD, 0xFE));
-            check_ramp("cubit-light-white", &cubit_light, color(0xFF, 0xFF, 0xFF));
-            // Verify exact 6-shade ramp for pure white field + #5B46D9 Iris accent.
-            let white_iris = cubit_light.list(color(0xFF, 0xFF, 0xFF)).heat;
-            assert_eq!(
-                white_iris.map(|s| s.fill),
-                [
-                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 8),
-                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 18),
-                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 31),
-                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 48),
-                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 70),
-                    mix(color(0xFF, 0xFF, 0xFF), color(0x5B, 0x46, 0xD9), 92),
-                ]
-            );
-
-            // Cubit Dark palette (#11131A / #1A1D28 / #F1F3F9 / #8B7CF6).
-            let cubit_dark = palette(
-                (
-                    color(0x11, 0x13, 0x1A),
-                    color(0xF1, 0xF3, 0xF9),
-                    color(0x1A, 0x1D, 0x28),
-                ),
-                color(0x8B, 0x7C, 0xF6),
-            );
-            check_ramp("cubit-dark", &cubit_dark, color(0x1A, 0x1D, 0x28));
         }
 
         #[test]
@@ -4338,7 +3653,6 @@ pub(crate) mod native {
             assert!(!small_pal.square_corners());
 
             let bg = square_pal.background;
-            let field = square_pal.field_on(bg);
 
             // Every custom-painted control color bundle reflects square_corners().
             assert!(
@@ -4361,16 +3675,6 @@ pub(crate) mod native {
             );
             assert!(square_pal.disabled_button(bg).unwrap().square);
             assert!(!system_pal.disabled_button(bg).unwrap().square);
-            assert!(square_pal.list(field).square);
-            assert!(!rounded_pal.list(field).square);
-            assert!(square_pal.field_colors(bg, field).unwrap().square);
-            assert!(!rounded_pal.field_colors(bg, field).unwrap().square);
-
-            // High Contrast preserves system-color fallback while still respecting Square.
-            let mut hc_square = make(WindowCorners::Square);
-            hc_square.high_contrast = true;
-            assert!(hc_square.list(field).high_contrast);
-            assert!(hc_square.list(field).square);
         }
     }
 }

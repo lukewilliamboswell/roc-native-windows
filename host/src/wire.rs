@@ -378,7 +378,7 @@ impl Default for Children {
 }
 
 impl Children {
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -400,7 +400,7 @@ impl Children {
         self.iter().next()
     }
 
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn last(&self) -> Option<&Key> {
         self.iter().next_back()
     }
@@ -442,7 +442,7 @@ impl Children {
     }
 
     /// The child before the one in slot `at`.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg(test)]
     fn prev_before(&self, at: u32) -> Option<Key> {
         let prev = self.slots[at as usize].prev;
         (prev != NIL).then(|| self.slots[prev as usize].key)
@@ -884,14 +884,14 @@ impl Tree {
     }
 
     /// The sibling after `key`, O(1).
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(crate) fn next_sibling(&self, key: Key) -> Option<Key> {
         let node = self.nodes.get(&key)?;
         self.node(node.parent?).children.next_after(node.slot)
     }
 
     /// The sibling before `key`, O(1).
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(crate) fn prev_sibling(&self, key: Key) -> Option<Key> {
         let node = self.nodes.get(&key)?;
         self.node(node.parent?).children.prev_before(node.slot)
@@ -1838,58 +1838,6 @@ mod tests {
         assert_eq!(tree.caption(second), "updated");
         assert_eq!(tree.node(ROOT).children, [second]);
         assert!(!tree.contains(first));
-    }
-
-    #[test]
-    fn report_reads_cells_in_column_order_and_validates_schema() {
-        fn element(bytes: &mut Vec<u8>, id: u32, parent: u32, tag: &str, key: &str) {
-            bytes.push(8);
-            ints(bytes, &[id, parent, 0]);
-            name(bytes, tag);
-            bytes.push(1);
-            bytes.push(9);
-            ints(bytes, &[id]);
-            name(bytes, "list-key");
-            bytes.push(1);
-            put_str(bytes, key);
-        }
-
-        fn caption(bytes: &mut Vec<u8>, id: u32, parent: u32, text: &str) {
-            bytes.push(10);
-            ints(bytes, &[id, parent, 0]);
-            put_str(bytes, text);
-        }
-
-        let mut tree = Tree::new();
-        let mut bytes = Vec::new();
-        element(&mut bytes, 1, 0, "ui-list-view", "");
-        element(&mut bytes, 2, 1, "ui-list-column", "title");
-        caption(&mut bytes, 3, 2, "Title");
-        element(&mut bytes, 4, 1, "ui-list-column", "status");
-        element(&mut bytes, 5, 1, "ui-list-row", "a");
-        element(&mut bytes, 6, 5, "ui-list-cell", "status");
-        caption(&mut bytes, 7, 6, "Unread");
-        apply(&mut tree, &bytes);
-        let root = tree.get(1).unwrap();
-        let read = crate::controls::list_view::Report::read;
-        assert!(read(&tree, root).unwrap_err().contains("missing column"));
-
-        bytes.clear();
-        element(&mut bytes, 8, 5, "ui-list-cell", "title");
-        caption(&mut bytes, 9, 8, "CafÃ©");
-        apply(&mut tree, &bytes);
-        let report = read(&tree, root).unwrap();
-        assert_eq!(report.rows[0].cells, ["CafÃ©", "Unread"]);
-        assert_eq!(report.columns[0].heading, "Title");
-
-        bytes.clear();
-        element(&mut bytes, 10, 1, "ui-list-row", "a");
-        apply(&mut tree, &bytes);
-        assert!(
-            read(&tree, root)
-                .unwrap_err()
-                .contains("duplicate report row")
-        );
     }
 
     #[test]

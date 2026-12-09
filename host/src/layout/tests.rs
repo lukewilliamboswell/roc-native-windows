@@ -54,14 +54,6 @@ impl Measure for Fake {
         self.texts += 1;
         self.line_height_uncounted(font)
     }
-
-    fn tree_row_height(&mut self, key: Key) -> i32 {
-        10 + (key % 9) as i32
-    }
-
-    fn report_height(&mut self, _key: Key, rows: i32, dpi: u32) -> i32 {
-        rows.clamp(1, 50) * scale(dpi, 20) + 26
-    }
 }
 
 impl Fake {
@@ -347,33 +339,17 @@ fn leaf(rng: &mut Rng) -> Shape {
             icon: if rng.chance(30) { 24 } else { 0 },
         },
         4 => Natural::MenuButton,
-        5 => Natural::Scene {
+        5 | 6 => Natural::Scene {
             width: rng.chance(50).then(|| rng.range(40, 300)),
             height: rng.range(24, 160),
             height_spec: height_spec(rng),
         },
-        6 => {
-            if rng.chance(50) {
-                Natural::Report {
-                    rows: rng.range(0, 12),
-                    height: height_spec(rng),
-                }
-            } else {
-                Natural::Tree {
-                    rows: rng.range(0, 12),
-                    height: height_spec(rng),
-                }
-            }
-        }
         _ => Natural::Fixed {
             width: rng.chance(70).then(|| rng.range(0, 300)),
             height: rng.range(0, 200),
         },
     };
-    let detail = match natural {
-        Natural::Report { .. } if rng.chance(50) => Detail::Grid(sentence(rng)),
-        _ => Detail::None,
-    };
+    let detail = Detail::None;
     let civil = (matches!(natural, Natural::Scene { width: None, .. }) && rng.chance(30))
         .then(|| (sentence(rng), rng.chance(60)));
     let flex = match natural {
@@ -2398,9 +2374,10 @@ fn viewport_height_fill_grows_report_control_and_preserves_document_scroll() {
             key: 2,
             parent: Some(0),
             shape: Shape::Leaf {
-                natural: Natural::Report {
-                    rows: 4,
-                    height: HeightSpec::Fill,
+                natural: Natural::Scene {
+                    width: None,
+                    height: 120,
+                    height_spec: HeightSpec::Fill,
                 },
                 caption: String::new(),
                 label: None,

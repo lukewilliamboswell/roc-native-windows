@@ -3,9 +3,7 @@ use crate::buffer_bridge::{
     Bridge as BufferBridge, Command as BufferCommand, Outcome as BufferOutcome,
     Update as BufferUpdate,
 };
-use crate::controls::grid::Intent as GridIntent;
 use crate::controls::menu::{self, PendingMenu, PopupMenu};
-use crate::controls::tree_view::TreeIntent;
 use crate::display_preferences::DisplaySettings;
 use crate::effects::{Effects, SpecOptions};
 use crate::modal;
@@ -29,16 +27,12 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HDC};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES,
-    INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_STATE, LVIS_SELECTED, LVN_COLUMNCLICK,
-    LVN_ENDSCROLL, LVN_ITEMCHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS, NM_RETURN,
-    NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMTREEVIEWW, TVN_ITEMEXPANDEDW,
-    TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW, WM_MOUSEHOVER, WM_MOUSELEAVE,
+    ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    NM_CUSTOMDRAW, NM_KILLFOCUS, NM_SETFOCUS, NMHDR, WM_MOUSEHOVER, WM_MOUSELEAVE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState, VK_CONTROL, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F2, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_TAB, VK_UP,
+    VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -51,13 +45,11 @@ mod turn_executor;
 use input_runtime::InputState;
 pub(crate) use input_runtime::queue_surface_mouse;
 use turn_executor::{
-    BatchState, DirtyGuard, HeldInputQueue, InFlightMeta, PostTurn, PumpState, QueuedEvent,
-    TurnCompletion, TurnExecutor, is_client_input,
+    BatchState, DirtyGuard, HeldInputQueue, InFlightMeta, PumpState, QueuedEvent, TurnCompletion,
+    TurnExecutor, is_client_input,
 };
 
 const PUMP: usize = 1;
-const REPORT_EVENTS: u32 = WM_APP + 1;
-const GRID_EVENTS: u32 = WM_APP + 2;
 const CLOSE_EVENTS: u32 = WM_APP + 6;
 /// Posted to the pump to run a modal shell dialog outside `APP.borrow_mut()`.
 const DIALOG_EVENTS: u32 = WM_APP + 8;
@@ -114,11 +106,6 @@ struct App {
     in_flight: Option<InFlightMeta>,
     batch: BatchState,
     dirty: DirtyGuard,
-    pending_post_turns: Vec<PostTurn>,
-    report_selection: BTreeSet<Key>,
-    report_actions: VecDeque<(Key, &'static str, String)>,
-    grid_intents: VecDeque<GridIntent>,
-    focus_departures: BTreeSet<Key>,
     driven: bool,
     display_settings: DisplaySettings,
     /// A deferred turn changed the tree since the last native sync.
@@ -176,11 +163,6 @@ impl App {
             in_flight: None,
             batch: BatchState::default(),
             dirty: DirtyGuard::default(),
-            pending_post_turns: Vec::new(),
-            report_selection: BTreeSet::new(),
-            report_actions: VecDeque::new(),
-            grid_intents: VecDeque::new(),
-            focus_departures: BTreeSet::new(),
             driven,
             display_settings,
             unsynced: false,
@@ -342,7 +324,6 @@ impl App {
         self.in_flight = Some(InFlightMeta {
             turn_scope,
             dirty_clear: queued.dirty_clear,
-            post_turn: queued.post_turn,
             turn_start_focus,
             is_remote,
         });
@@ -411,14 +392,8 @@ impl App {
             if let Some((key, seq)) = meta.dirty_clear {
                 self.dirty.clear_if_matching(key, seq);
             }
-            if !matches!(meta.post_turn, PostTurn::None) {
-                self.pending_post_turns.push(meta.post_turn);
-            }
             self.apply_with_focus(&bytes, meta.turn_start_focus)?;
             self.dirty.clear_inflight_untracked();
-            if !self.batch.is_open() && !self.pending_post_turns.is_empty() {
-                self.run_post_turns()?;
-            }
             Ok(())
         })();
 
@@ -443,42 +418,9 @@ impl App {
         if allow_flush && !self.exited() {
             if self.unsynced {
                 self.flush_with_focus(Vec::new(), self.dirty.focus_counter())?;
-            } else if !self.pending_post_turns.is_empty() {
-                self.run_post_turns()?;
             }
         } else {
             self.unsynced = false;
-            self.pending_post_turns.clear();
-        }
-        Ok(())
-    }
-
-    fn run_post_turns(&mut self) -> Result<()> {
-        let actions = std::mem::take(&mut self.pending_post_turns);
-        for action in actions {
-            if self.exited() {
-                break;
-            }
-            match action {
-                PostTurn::None => {}
-                PostTurn::RestoreTree { key, branch } => {
-                    if !self.dirty.is_dirty(key)
-                        && self.select_key(key)
-                        && let Some(surface) = self.surface.current_mut()
-                    {
-                        surface.restore_tree_value(key, branch.as_deref())?;
-                    }
-                }
-                PostTurn::RestoreReport(key) => {
-                    if !self.dirty.is_dirty(key)
-                        && self.select_key(key)
-                        && let Some((hwnd, report)) =
-                            self.surface.current().and_then(|s| s.report(key))
-                    {
-                        report.restore(hwnd)?;
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -529,7 +471,6 @@ impl App {
             self.queue_system_facts();
         }
         self.surface.poll();
-        self.automation_actions()?;
         if self.exited() || self.pump_state != PumpState::Idle {
             return Ok(());
         }
@@ -855,7 +796,6 @@ impl App {
                 surface.reference_guarded(&self.tree, op, key, focus_changed, key_dirty)?;
             }
         }
-        self.run_post_turns()?;
         if let Some(start) = probe {
             let windows = self.surface.all().len();
             let probe = self.probes.finish(start, &self.tree, &changes, windows);
@@ -1073,7 +1013,6 @@ impl App {
             self.pending_events.clear();
             self.private.clear();
             self.delivered_system_facts.clear();
-            self.pending_post_turns.clear();
             self.dirty.clear();
             self.batch.close();
             self.unsynced = false;
@@ -1163,16 +1102,6 @@ impl App {
         let Some(surface) = self.surface.at(selected) else {
             return Ok(());
         };
-        if u32::from(notification) == EN_KILLFOCUS
-            && let Some(key) = surface.grid_key(control)
-            && surface
-                .grid(key)
-                .is_some_and(|(_, grid)| grid.editing(control))
-        {
-            self.dirty.bump_focus();
-            self.focus_departures.insert(key);
-            return self.queue_grid();
-        }
         let Some(key) = surface.key(control) else {
             return Ok(());
         };
@@ -1328,42 +1257,6 @@ impl App {
         true
     }
 
-    fn tree_event(&mut self, key: crate::wire::Key, intent: TreeIntent) -> Result<()> {
-        let branch = match &intent {
-            TreeIntent::Expand { key, .. } => Some(key.clone()),
-            TreeIntent::Select(_) => None,
-        };
-        let (event, payload) = intent.event();
-        let mut dirty_mark = None;
-        if self.pump_state != PumpState::Idle {
-            dirty_mark = Some((key, self.dirty.mark_dirty(key)));
-        }
-        if let Some((node, listener)) = self.tree.event(key, event) {
-            let payload = match listener.kind {
-                1 => payload.into_bytes(),
-                5 => vec![u8::from(payload == "true")],
-                10 => vec![modifiers(), 0],
-                kind => return Err(format!("unsupported {event} listener kind {kind}")),
-            };
-            self.enqueue_and_step(QueuedEvent::with_post(
-                Event::Turn {
-                    node,
-                    handler: listener.handler,
-                    payload,
-                },
-                dirty_mark,
-                PostTurn::RestoreTree { key, branch },
-            ))?;
-        } else if let Some((key, seq)) = dirty_mark {
-            self.dirty.defer_clear_after_inflight(key, seq);
-        } else if self.select_key(key)
-            && let Some(surface) = self.surface.current_mut()
-        {
-            surface.restore_tree_value(key, branch.as_deref())?;
-        }
-        Ok(())
-    }
-
     fn deliver_control_event(
         &mut self,
         key: crate::wire::Key,
@@ -1507,299 +1400,6 @@ impl App {
         Ok(true)
     }
 
-    /// Win32 sends native notifications synchronously. Read report selection
-    /// after the input message finishes, when the selected-state pair settles.
-    unsafe fn report_notify(&mut self, address: LPARAM) -> Result<()> {
-        // SAFETY: A nonzero WM_NOTIFY lParam points to its originating NMHDR.
-        let header = unsafe { &*(address as *const NMHDR) };
-        let Some(surface) = self.surface.current() else {
-            return Ok(());
-        };
-        let Some(key) = surface.key(header.hwndFrom) else {
-            return Ok(());
-        };
-        let Some((hwnd, report)) = surface.report(key) else {
-            return Ok(());
-        };
-        if !matches!(
-            header.code,
-            LVN_ITEMCHANGED | NM_DBLCLK | NM_RETURN | LVN_COLUMNCLICK
-        ) {
-            return Ok(());
-        }
-        let was_idle = self.report_selection.is_empty() && self.report_actions.is_empty();
-        match header.code {
-            LVN_ITEMCHANGED => {
-                // SAFETY: This ListView notification provides NMLISTVIEW.
-                let details = unsafe { &*(address as *const NMLISTVIEW) };
-                if details.uChanged & LVIF_STATE != 0
-                    && (details.uNewState ^ details.uOldState) & LVIS_SELECTED != 0
-                {
-                    if self.pump_state != PumpState::Idle {
-                        let seq = self.dirty.mark_dirty(key);
-                        self.dirty.defer_clear_after_inflight(key, seq);
-                    }
-                    self.report_selection.insert(key);
-                }
-            }
-            NM_DBLCLK => {
-                // SAFETY: ListView double-click notifications provide NMITEMACTIVATE.
-                let details = unsafe { &*(address as *const NMITEMACTIVATE) };
-                if let Some(row) = report
-                    .row_at(details.iItem)
-                    .or_else(|| report.hit_row(hwnd, details.ptAction))
-                {
-                    self.report_actions.push_back((key, "activate", row.into()));
-                }
-            }
-            NM_RETURN => {
-                if let Some(row) = report.focused_or_selected(hwnd) {
-                    self.report_actions.push_back((key, "activate", row.into()));
-                }
-            }
-            LVN_COLUMNCLICK => {
-                // SAFETY: This ListView notification provides NMLISTVIEW.
-                let details = unsafe { &*(address as *const NMLISTVIEW) };
-                if let Some(column) = report.column_at(details.iSubItem) {
-                    self.report_actions
-                        .push_back((key, "column-press", column.into()));
-                }
-            }
-            _ => {}
-        }
-        if was_idle && !(self.report_selection.is_empty() && self.report_actions.is_empty()) {
-            self.queue(REPORT_EVENTS, "queue report input")?;
-        }
-        Ok(())
-    }
-
-    fn drain_reports(&mut self) -> Result<()> {
-        for key in std::mem::take(&mut self.report_selection) {
-            self.report_selected(key)?;
-        }
-        while let Some((key, event, value)) = self.report_actions.pop_front() {
-            self.report_event(key, event, value)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn report_selected(&mut self, key: Key) -> Result<()> {
-        if !self.select_key(key) {
-            return Ok(());
-        }
-        let Some((hwnd, report)) = self.surface.current().and_then(|s| s.report(key)) else {
-            return Ok(());
-        };
-        if report.selection_changed(hwnd) {
-            let value = report.selection(hwnd).unwrap_or("").to_owned();
-            let mut dirty_mark = None;
-            if self.pump_state != PumpState::Idle {
-                dirty_mark = Some((key, self.dirty.mark_dirty(key)));
-            }
-            if let Some((node, listener)) = self.tree.event(key, "change") {
-                if listener.kind != 1 {
-                    return Err("report event change requires a text listener".into());
-                }
-                self.enqueue_and_step(QueuedEvent::with_post(
-                    Event::Turn {
-                        node,
-                        handler: listener.handler,
-                        payload: value.into_bytes(),
-                    },
-                    dirty_mark,
-                    PostTurn::RestoreReport(key),
-                ))?;
-            } else if let Some((key, seq)) = dirty_mark {
-                self.dirty.defer_clear_after_inflight(key, seq);
-            } else if self.select_key(key)
-                && let Some((hwnd, report)) = self.surface.current().and_then(|s| s.report(key))
-            {
-                report.restore(hwnd)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn report_event(&mut self, key: Key, name: &str, value: String) -> Result<()> {
-        if !self.select_key(key) || self.surface.current().and_then(|s| s.report(key)).is_none() {
-            return Ok(());
-        }
-        if let Some((node, listener)) = self.tree.event(key, name) {
-            if listener.kind != 1 {
-                return Err(format!("report event {name} requires a text listener"));
-            }
-            self.deliver(Event::Turn {
-                node,
-                handler: listener.handler,
-                payload: value.into_bytes(),
-            })?;
-            self.drain_private()?;
-        }
-        Ok(())
-    }
-
-    fn queue_grid(&self) -> Result<()> {
-        self.queue(GRID_EVENTS, "queue grid input")
-    }
-
-    fn drain_grid(&mut self) -> Result<()> {
-        for key in std::mem::take(&mut self.focus_departures) {
-            if self.select_key(key)
-                && let Some(surface) = self.surface.current_mut()
-                && let Some((hwnd, grid)) = surface.grid_mut(key)
-            {
-                // SAFETY: Query the focus of the calling UI thread.
-                if !grid.editing(unsafe { GetFocus() }) {
-                    grid.cancel(hwnd, false);
-                }
-            }
-        }
-        while let Some(intent) = self.grid_intents.pop_front() {
-            self.deliver_grid(intent)?;
-        }
-        Ok(())
-    }
-
-    fn automation_actions(&mut self) -> Result<()> {
-        // Automation actions are never drained while a turn is InFlight or Applying (§4.10).
-        if self.pump_state != PumpState::Idle {
-            return Ok(());
-        }
-        let actions: Vec<_> = self
-            .surface
-            .surfaces_mut()
-            .flat_map(crate::view::Surface::automation_actions)
-            .collect();
-        let previous = self.surface.selected();
-        for (key, action) in actions {
-            if !self.select_key(key) {
-                continue;
-            }
-            let intent = match self.surface.current_mut().and_then(|s| s.grid_mut(key)) {
-                Some((hwnd, grid)) => grid.automation_action(key, hwnd, action)?,
-                None => continue,
-            };
-            if let Some(intent) = intent {
-                self.deliver_grid(intent)?;
-            } else if let Some(surface) = self.surface.current_mut() {
-                surface.refresh_grid(&self.tree, key)?;
-            }
-        }
-        self.surface.select(previous);
-        Ok(())
-    }
-
-    fn deliver_grid(&mut self, intent: GridIntent) -> Result<()> {
-        if !self.select_key(intent.grid) {
-            return Ok(());
-        }
-        let Some((_, grid)) = self.surface.current().and_then(|s| s.grid(intent.grid)) else {
-            return Ok(());
-        };
-        if let Some((node, listener, draft)) = grid.resolve(intent) {
-            if listener.kind != 1 {
-                return Err("grid edits require a text listener".into());
-            }
-            self.deliver(Event::Turn {
-                node,
-                handler: listener.handler,
-                payload: draft.into_bytes(),
-            })?;
-            self.drain_private()?;
-        }
-        Ok(())
-    }
-
-    fn grid_keyboard(&mut self, handle: HWND, key: u16) -> Result<bool> {
-        const V_KEY: u16 = b'V' as u16;
-        if !matches!(
-            key,
-            VK_RETURN | VK_ESCAPE | VK_TAB | VK_F2 | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | V_KEY
-        ) {
-            return Ok(false);
-        }
-        let Some(surface) = self.surface.current_mut() else {
-            return Ok(false);
-        };
-        let Some(grid_key) = surface.grid_key(handle) else {
-            return Ok(false);
-        };
-        let (root, font) = surface.grid_coordinates();
-        let (hwnd, grid) = surface.grid_mut(grid_key).unwrap();
-        // SAFETY: The key modifiers refer to this UI thread's input queue.
-        let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
-        let editing = grid.editing(handle);
-        if key == VK_TAB {
-            grid.cancel(hwnd, true);
-            // SAFETY: The root and grid are live HWNDs on the UI thread.
-            unsafe { SetFocus(GetNextDlgTabItem(root, hwnd, i32::from(shift))) };
-        } else if editing {
-            match key {
-                VK_RETURN | VK_ESCAPE if grid.composition() => return Ok(false),
-                VK_RETURN => {
-                    if let Some(intent) = grid.commit(grid_key, hwnd) {
-                        self.grid_intents.push_back(intent);
-                        return self.queue_grid().map(|()| true);
-                    }
-                }
-                VK_ESCAPE => grid.cancel(hwnd, true),
-                _ => return Ok(false),
-            }
-        } else {
-            match key {
-                VK_RETURN | VK_F2 => grid.begin(hwnd, root, font)?,
-                VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => grid.navigate(hwnd, key, shift)?,
-                V_KEY if grid.accepts_paste() => {
-                    // SAFETY: The modifiers refer to this UI thread's input queue.
-                    let paste = unsafe {
-                        GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) >= 0
-                    };
-                    if !paste {
-                        return Ok(false);
-                    }
-                    if let Some(intent) = grid.paste_native(grid_key, root) {
-                        self.grid_intents.push_back(intent);
-                        return self.queue_grid().map(|()| true);
-                    }
-                }
-                _ => return Ok(false),
-            }
-        }
-        surface.refresh_grid(&self.tree, grid_key)?;
-        Ok(true)
-    }
-
-    unsafe fn grid_notify(&mut self, address: LPARAM) -> Result<()> {
-        // SAFETY: A nonzero WM_NOTIFY lParam points to an NMHDR.
-        let header = unsafe { &*(address as *const NMHDR) };
-        let Some(surface) = self.surface.current_mut() else {
-            return Ok(());
-        };
-        let Some(key) = surface.key(header.hwndFrom) else {
-            return Ok(());
-        };
-        let (root, font) = surface.grid_coordinates();
-        let Some((hwnd, grid)) = surface.grid_mut(key) else {
-            return Ok(());
-        };
-        match header.code {
-            NM_CLICK | NM_DBLCLK => {
-                // SAFETY: These ListView pointer notifications provide NMITEMACTIVATE.
-                let details = unsafe { &*(address as *const NMITEMACTIVATE) };
-                if grid.click(hwnd, details.ptAction)? && header.code == NM_DBLCLK {
-                    grid.begin(hwnd, root, font)?;
-                }
-            }
-            LVN_ENDSCROLL => {
-                grid.position_editor(hwnd, root);
-                grid.publish_automation(hwnd);
-                return Ok(());
-            }
-            _ => return Ok(()),
-        }
-        surface.refresh_grid(&self.tree, key)
-    }
-
     fn dropped(&mut self, point: Option<POINT>, paths: Vec<PathBuf>) -> Result<()> {
         let target = point
             .and_then(|point| {
@@ -1814,8 +1414,6 @@ impl App {
         Ok(())
     }
 }
-
-const APPLY_TREE_INTENT: u32 = WM_APP + 5;
 
 fn read_reference(op: u8, reader: &mut Reader<'_>) -> Result<()> {
     match op {
@@ -2083,10 +1681,7 @@ fn register_class() -> Result<()> {
     unsafe {
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_STANDARD_CLASSES
-                | ICC_LISTVIEW_CLASSES
-                | ICC_BAR_CLASSES
-                | ICC_TREEVIEW_CLASSES,
+            dwICC: ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
         };
         if InitCommonControlsEx(&controls) == 0 {
             return Err(last_error("initialize Windows common controls"));
@@ -2520,9 +2115,6 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
                 return Ok((owner, false, true));
             }
         }
-        if app.grid_keyboard(message.hwnd, key)? {
-            return Ok((owner, false, true));
-        }
         if key == VK_ESCAPE && app.surface.is_dialog(id) && plain {
             if modal::takes_escape(focus, message) {
                 return Ok((owner, true, false));
@@ -2533,12 +2125,8 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
             return Ok((owner, false, true));
         }
         let native = app.surface.at(id).is_some_and(|surface| {
-            (key == VK_RETURN
-                && surface
-                    .key(message.hwnd)
-                    .is_some_and(|view| surface.report(view).is_some()))
-                || (matches!(key, VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_HOME | VK_END)
-                    && surface.is_split_bar(message.hwnd))
+            matches!(key, VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN | VK_HOME | VK_END)
+                && surface.is_split_bar(message.hwnd)
         });
         let handled = if !native && key == VK_RETURN && plain {
             app.enter(focus, Some(message))?
@@ -2792,21 +2380,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             {
                 return result;
             }
-            if header.code == NM_CUSTOMDRAW {
-                let drawn = APP.with(|state| {
-                    let state = state.try_borrow().ok()?;
-                    let app = state.as_ref()?;
-                    let id = app.surface.for_handle(hwnd)?;
-                    let surface = app.surface.at(id)?;
-                    let key = surface.key(header.hwndFrom)?;
-                    let (report, grid) = surface.grid(key)?;
-                    let details = &*(lparam as *const NMCUSTOMDRAW);
-                    Some(grid.draw(report, details))
-                });
-                if let Some(result) = drawn {
-                    return result;
-                }
-            }
         }
         if message == TURN_COMPLETE {
             handle_turn_complete(hwnd);
@@ -2825,8 +2398,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_COMMAND
             | WM_CONTEXTMENU
             | WM_NOTIFY
-            | REPORT_EVENTS
-            | GRID_EVENTS
             | CLOSE_EVENTS
             | WAKE_PUMP
             | WM_SIZE
@@ -2841,7 +2412,6 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_SYSCOLORCHANGE
             | WM_SETTINGCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED
-            | APPLY_TREE_INTENT
             | SPLIT_PANE_CHANGED
             | WM_ACTIVATE
             | WM_SETFOCUS
@@ -2865,19 +2435,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                         match message {
                             WM_TIMER if wparam == PUMP => app.poll()?,
                             WAKE_PUMP => app.wake(),
-                            REPORT_EVENTS => app.drain_reports()?,
-                            GRID_EVENTS => app.drain_grid()?,
                             CLOSE_EVENTS => app.drain_closes()?,
-                            APPLY_TREE_INTENT => {
-                                if app.select_key(wparam)
-                                    && let Some(intent) = app
-                                        .surface
-                                        .current_mut()
-                                        .and_then(|s| s.tree_intent(wparam))
-                                {
-                                    app.tree_event(wparam, intent)?;
-                                }
-                            }
                             _ => return Ok(false),
                         }
                         return Ok(true);
@@ -2949,30 +2507,6 @@ pub(crate) unsafe extern "system" fn window_proc(
                             if matches!(header.code, NM_SETFOCUS | NM_KILLFOCUS) {
                                 app.dirty.bump_focus();
                                 return Ok(false);
-                            }
-                            match header.code {
-                                TVN_SELCHANGEDW | TVN_ITEMEXPANDINGW | TVN_ITEMEXPANDEDW => {
-                                    if let Some(surface) = app.surface.at_mut(id)
-                                        && let Some(key) = surface.key(header.hwndFrom)
-                                        && surface.kind(key) == crate::view::Control::TreeView
-                                    {
-                                        let native = &*(lparam as *const NMTREEVIEWW);
-                                        if surface.tree_notification(
-                                            key,
-                                            header.code,
-                                            native.itemNew.hItem,
-                                            native.action,
-                                        ) && PostMessageW(app.pump.0, APPLY_TREE_INTENT, key, 0)
-                                            == 0
-                                        {
-                                            return Err(last_error("dispatch native tree intent"));
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    app.report_notify(lparam)?;
-                                    app.grid_notify(lparam)?;
-                                }
                             }
                         }
                         WM_SIZE => {
@@ -3371,9 +2905,6 @@ mod turn_tests {
     #[test]
     fn host_messages_are_distinct() {
         let ids = [
-            ("REPORT_EVENTS", REPORT_EVENTS),
-            ("GRID_EVENTS", GRID_EVENTS),
-            ("APPLY_TREE_INTENT", APPLY_TREE_INTENT),
             ("CLOSE_EVENTS", CLOSE_EVENTS),
             ("WAKE_PUMP", crate::win32::WAKE_PUMP),
             ("DIALOG_EVENTS", DIALOG_EVENTS),
@@ -3452,11 +2983,6 @@ mod turn_tests {
             in_flight: None,
             batch: BatchState::default(),
             dirty: DirtyGuard::default(),
-            pending_post_turns: Vec::new(),
-            report_selection: BTreeSet::new(),
-            report_actions: VecDeque::new(),
-            grid_intents: VecDeque::new(),
-            focus_departures: BTreeSet::new(),
             driven: true,
             display_settings: DisplaySettings::new(),
             unsynced: false,
@@ -4682,11 +4208,6 @@ mod turn_tests {
             in_flight: None,
             batch: BatchState::default(),
             dirty: DirtyGuard::default(),
-            pending_post_turns: Vec::new(),
-            report_selection: BTreeSet::new(),
-            report_actions: VecDeque::new(),
-            grid_intents: VecDeque::new(),
-            focus_departures: BTreeSet::new(),
             driven: true,
             display_settings: DisplaySettings::new(),
             unsynced: false,
@@ -5706,41 +5227,21 @@ mod turn_tests {
     }
 
     #[test]
-    fn native_dirty_guard_skips_stale_writes_and_focus_counter_skips_stale_focus() {
+    fn focus_counter_skips_stale_programmatic_focus() {
         use crate::wire_builder::{Commands, HoleSpec, HoleValue, TemplateNode, TemplateSpec};
 
         let (gate_tx, gate_rx) = channel::<()>();
         let (mut app, send) = async_app(move |event| {
             let _ = gate_rx.recv();
-            let mut cmds = Commands::new();
-            if let Event::Turn {
-                handler, payload, ..
-            } = event
-            {
-                match handler {
-                    // Turn 1 (stale relative to user's in-flight selection & focus change):
-                    // tries to write stale selected "a" to tree 440 AND move focus to 441.
-                    1 => {
-                        cmds.attr(440, "selected", Some("a"));
-                        // Opcode 18: focus reference id=99 (bound to button 441).
-                        let mut out = vec![0];
-                        out.extend_from_slice(cmds.bytes());
-                        out.push(18);
-                        out.push(1);
-                        out.extend(99u32.to_le_bytes());
-                        return Ok(out);
-                    }
-                    // Turn 2 (reporting the user's tree selection): advances to confirmed "c".
-                    20 => {
-                        assert_eq!(std::str::from_utf8(&payload).unwrap(), "b");
-                        cmds.attr(440, "selected", Some("c"));
-                    }
-                    _ => {}
-                }
+            if let Event::Turn { handler: 1, .. } = event {
+                // Turn 1 tries to move programmatic focus to reference id=99 (button 441).
+                let mut out = vec![0];
+                out.push(18);
+                out.push(1);
+                out.extend(99u32.to_le_bytes());
+                return Ok(out);
             }
-            let mut out = vec![0];
-            out.extend_from_slice(cmds.bytes());
-            Ok(out)
+            Ok(vec![0])
         });
 
         let other_template = TemplateSpec {
@@ -5755,25 +5256,8 @@ mod turn_tests {
 
         let mut mount = Commands::new();
         mount
-            .element(440, 3, 0, "ui-tree-view")
-            .attr(440, "label", Some("Files"))
-            .attr(440, "selected", Some("a"))
-            .listen_with(440, 20, "change", 1, 0)
-            .element(442, 440, 0, "ui-tree-node")
-            .attr(442, "key", Some("a"))
-            .attr(442, "label", Some("Alpha"))
-            .attr(442, "parent", Some(""))
-            .attr(442, "expanded", Some("false"))
-            .element(443, 440, 0, "ui-tree-node")
-            .attr(443, "key", Some("b"))
-            .attr(443, "label", Some("Beta"))
-            .attr(443, "parent", Some(""))
-            .attr(443, "expanded", Some("false"))
-            .element(444, 440, 0, "ui-tree-node")
-            .attr(444, "key", Some("c"))
-            .attr(444, "label", Some("Gamma"))
-            .attr(444, "parent", Some(""))
-            .attr(444, "expanded", Some("false"))
+            .element(440, 3, 0, "ui-file-button")
+            .attr(440, "label", Some("First"))
             .template(1, &other_template)
             .instantiate(441, 3, 0, 1, &[HoleValue::Ref(99)]);
         let mut batch = vec![0];
@@ -5782,9 +5266,14 @@ mod turn_tests {
 
         let root = crate::wire::ROOT;
         let root_hwnd = app.surface.handle(root).unwrap();
-        let tree_key = app.tree.key(440).unwrap();
+        let first_key = app.tree.key(440).unwrap();
         let other_key = app.tree.key(441).unwrap();
-        let tree_hwnd = app.surface.at(root).unwrap().spec_handle(tree_key).unwrap();
+        let first_hwnd = app
+            .surface
+            .at(root)
+            .unwrap()
+            .spec_handle(first_key)
+            .unwrap();
         let other_hwnd = app
             .surface
             .at(root)
@@ -5793,11 +5282,10 @@ mod turn_tests {
             .unwrap();
         let pump = app.pump.0;
 
-        // Show & focus tree_hwnd so programmatic focus move would be active if unguarded.
         // SAFETY: Test window and child HWNDs live on this thread.
         unsafe {
             ShowWindow(root_hwnd, SW_SHOW);
-            SetFocus(tree_hwnd);
+            SetFocus(first_hwnd);
         }
 
         let _guard = AppGuard::install(app);
@@ -5812,24 +5300,11 @@ mod turn_tests {
         .unwrap();
         APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
 
-        // While Turn 1 is InFlight:
-        // 1) User selects "b" on tree 440, which marks it native-dirty
-        //    and queues its reporting event without starting a second turn.
-        // 2) Focus notification bumps focus_counter.
+        // While Turn 1 is InFlight, a focus notification bumps focus_counter.
         APP.with(|state| {
             let mut state = state.borrow_mut();
             let app = state.as_mut().unwrap();
-            let intent = app
-                .surface
-                .at(root)
-                .unwrap()
-                .spec_tree_select(tree_key, "b")
-                .unwrap()
-                .unwrap();
-            app.tree_event(tree_key, intent).unwrap();
-            assert!(app.dirty.is_dirty(tree_key));
             assert_eq!(app.pump_state, PumpState::InFlight);
-            assert_eq!(app.pending_events.len(), 1);
             app.command(other_hwnd, BN_SETFOCUS as u16).unwrap();
         });
 
@@ -5838,144 +5313,8 @@ mod turn_tests {
         wait_turn_complete(pump);
         unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
 
-        // Turn 1's stale write "a" MUST be skipped (tree still holds "b"),
-        // programmatic focus move to other_hwnd MUST be skipped, and Turn 2 is now InFlight!
+        // Stale programmatic focus move to other_hwnd MUST be skipped.
         assert_ne!(unsafe { GetFocus() }, other_hwnd);
-        APP.with(|state| {
-            let state = state.borrow();
-            let app = state.as_ref().unwrap();
-            assert_eq!(
-                app.surface
-                    .at(root)
-                    .unwrap()
-                    .spec_selection(&app.tree, tree_key)
-                    .unwrap(),
-                "b"
-            );
-            assert!(app.dirty.is_dirty(tree_key));
-            assert_eq!(app.pump_state, PumpState::InFlight);
-        });
-
-        // Release Turn 2 (which saw "b" and returns "c").
-        gate_tx.send(()).unwrap();
-        wait_turn_complete(pump);
-        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
-
-        // Dirty mark is cleared after the reporting turn applies, and "c" lands!
-        APP.with(|state| {
-            let state = state.borrow();
-            let app = state.as_ref().unwrap();
-            assert_eq!(app.pump_state, PumpState::Idle);
-            assert!(!app.dirty.is_dirty(tree_key));
-            assert_eq!(
-                app.surface
-                    .at(root)
-                    .unwrap()
-                    .spec_selection(&app.tree, tree_key)
-                    .unwrap(),
-                "c"
-            );
-        });
-    }
-
-    #[test]
-    fn automation_actions_are_deferred_while_inflight_and_drained_at_idle() {
-        use crate::accessibility::grid::{Action, Operation};
-        use crate::wire_builder::Commands;
-        use std::sync::{Arc, Mutex};
-
-        crate::controls::grid::enable_for_tests();
-        let (gate_tx, gate_rx) = channel::<()>();
-        let received: Arc<Mutex<Vec<(u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let rec = Arc::clone(&received);
-        let (mut app, send) = async_app(move |event| {
-            let _ = gate_rx.recv();
-            if let Event::Turn {
-                handler, payload, ..
-            } = event
-            {
-                rec.lock()
-                    .unwrap()
-                    .push((handler, String::from_utf8_lossy(&payload).into_owned()));
-            }
-            Ok(vec![0])
-        });
-
-        let mut mount = Commands::new();
-        mount
-            .element(450, 3, 0, "ui-data-grid")
-            .attr(450, "label", Some("Sheet"))
-            .element(451, 450, 0, "ui-list-column")
-            .attr(451, "list-key", Some("name"))
-            .text(454, 451, 0, "Name")
-            .element(452, 450, 0, "ui-grid-row")
-            .attr(452, "list-key", Some("r1"))
-            .element(453, 452, 0, "ui-grid-cell")
-            .attr(453, "list-key", Some("name"))
-            .text(455, 453, 0, "old")
-            .listen_with(453, 55, "grid-commit", 1, 0);
-        let mut batch = vec![0];
-        batch.extend_from_slice(mount.bytes());
-        app.apply(&batch).unwrap();
-
-        let root = crate::wire::ROOT;
-        let root_hwnd = app.surface.handle(root).unwrap();
-        // SAFETY: Show test window without activating so grid automation interaction is enabled.
-        unsafe { ShowWindow(root_hwnd, SW_SHOWNOACTIVATE) };
-        let grid_key = app.tree.key(450).unwrap();
-        let cell_key = app.tree.key(453).unwrap();
-        let pump = app.pump.0;
-        let _guard = AppGuard::install(app);
-        // Bind `gate_tx` after `_guard` so unwinding on panic closes the gate
-        // before `AppGuard::drop` joins the engine thread.
-        let gate_tx = gate_tx;
-
-        // Start Turn 1 (blocked on gate_rx).
-        send.send(Event::Turn {
-            node: EFFECT_NODE,
-            handler: 1,
-            payload: Vec::new(),
-        })
-        .unwrap();
-        APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
-
-        // Queue a UI Automation SetValue action while Turn 1 is InFlight.
-        APP.with(|state| {
-            let mut state = state.borrow_mut();
-            let app = state.as_mut().unwrap();
-            let (_, grid) = app.surface.at(root).unwrap().grid(grid_key).unwrap();
-            grid.queue_automation_for_test(Action {
-                cell: cell_key,
-                operation: Operation::SetValue("from-uia".into()),
-            });
-            // Polling while InFlight MUST NOT drain automation actions!
-            app.poll().unwrap();
-            assert_eq!(app.pump_state, PumpState::InFlight);
-            assert!(app.pending_events.is_empty());
-        });
-
-        // Finish Turn 1 -> pump returns to Idle.
-        gate_tx.send(()).unwrap();
-        wait_turn_complete(pump);
-        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
-
-        // Now at Idle, poll() drains the queued UIA action and starts its turn!
-        APP.with(|state| {
-            let mut state = state.borrow_mut();
-            let app = state.as_mut().unwrap();
-            assert_eq!(app.pump_state, PumpState::Idle);
-            app.poll().unwrap();
-            assert_eq!(app.pump_state, PumpState::InFlight);
-        });
-
-        gate_tx.send(()).unwrap();
-        wait_turn_complete(pump);
-        unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
-
-        assert_eq!(
-            *received.lock().unwrap(),
-            vec![(1, String::new()), (55, "from-uia".into())]
-        );
     }
 
     #[test]

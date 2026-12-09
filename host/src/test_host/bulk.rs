@@ -7,43 +7,8 @@ use std::time::Instant;
 
 const LIGHT: &str = "light;0,120,215;system;system";
 const STACK: u32 = 3;
-const LIST: u32 = 10;
-const COLUMNS: usize = 4;
-/// Buttons below the list, which a growing list moves.
+/// Buttons below the content, which a growing section moves.
 const BUTTONS: std::ops::Range<u32> = 20..30;
-/// Wire ids of rows, cells and texts start here.
-const ROWS: u32 = 1_000;
-
-/// The wire ids of one list row: the row, then each cell and its text.
-fn row_ids(row: u32) -> (u32, Vec<(u32, u32)>) {
-    let base = ROWS + row * 10;
-    let cells = (0..COLUMNS as u32)
-        .map(|column| (base + 1 + column * 2, base + 2 + column * 2))
-        .collect();
-    (base, cells)
-}
-
-fn add_row(c: &mut Commands, row: u32, before: u32) {
-    add_table_row(c, false, row, before);
-}
-
-/// Add a row to the list view, or to the data grid when `grid`, whose
-/// rows have no keys of their own.
-fn add_table_row(c: &mut Commands, grid: bool, row: u32, before: u32) {
-    let (id, cells) = row_ids(row);
-    if grid {
-        c.element(id, LIST, before, "ui-grid-row");
-    } else {
-        c.element(id, LIST, before, "ui-list-row")
-            .attr(id, "list-key", Some(&format!("r{row}")));
-    }
-    let cell_tag = if grid { "ui-grid-cell" } else { "ui-list-cell" };
-    for (column, (cell, text)) in cells.into_iter().enumerate() {
-        c.element(cell, id, 0, cell_tag)
-            .attr(cell, "list-key", Some(&format!("c{column}")))
-            .text(text, cell, 0, &format!("Item {row} {column}"));
-    }
-}
 
 fn buttons(c: &mut Commands) {
     for id in BUTTONS {
@@ -125,61 +90,6 @@ pub(super) fn assert_painted(host: &TestHost) {
     );
 }
 
-// A list that grows by 50 rows, rewrites 100 cells and shows more rows
-// moves every control below it. Each move without SWP_DEFERERASE sent
-// WM_SYNCPAINT, which erased the parent and painted frames inside the
-// sync. Measured before deferring: nc-paint=1. The list itself, held
-// through its move, repainted its new frame as it resumed (nc-paint=1)
-// until its hold deferred that paint too.
-#[test]
-fn bulk_list_growth_defers_painting() {
-    list_growth(false);
-}
-
-fn list_growth(pixels: bool) {
-    let mut host = TestHost::mount(LIGHT, |c| {
-        c.element(STACK, CONTENT, 0, "ui-vstack")
-            .element(LIST, STACK, 0, "ui-list-view")
-            .attr(LIST, "label", Some("Items"))
-            .attr(LIST, "visible-rows", Some("4"));
-        for column in 0..COLUMNS as u32 {
-            let node = 500 + column * 2;
-            c.element(node, LIST, 0, "ui-list-column")
-                .attr(node, "list-key", Some(&format!("c{column}")))
-                .text(node + 1, node, 0, &format!("Column {column}"));
-        }
-        for row in 0..40 {
-            add_row(c, row, 0);
-        }
-        buttons(c);
-    });
-    host.resync();
-    show(&host, pixels);
-    host.repaint();
-    let before = host.rect(BUTTONS.start);
-    let work = timed(&mut host, "bulk list growth", |c| {
-        c.attr(LIST, "visible-rows", Some("12"));
-        for row in 40..90 {
-            add_row(c, row, row_ids(0).0);
-        }
-        for row in 0..25 {
-            for (_, text) in row_ids(row).1 {
-                c.set_text(text, &format!("Changed {row} {text}"));
-            }
-        }
-    });
-    assert_ne!(host.rect(BUTTONS.start), before, "the buttons should move");
-    work.at_most(&[
-        (Op::Erase, 0),
-        (Op::NcPaint, 0),
-        (Op::Paint, 0),
-        (Op::RedrawBulk, 0),
-    ]);
-    if pixels {
-        assert_painted(&host);
-    }
-}
-
 // Removing panels destroys their windows and moves the controls below.
 // Each destroy and move erased the parent synchronously. Measured before
 // deferring: erase=16 for 200 panels. Doomed controls now hide first in one
@@ -200,7 +110,6 @@ fn bulk_removal_defers_painting() {
 #[test]
 #[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
 fn bulk_syncs_paint_like_a_fresh_repaint() {
-    list_growth(true);
     for removed in [10, 32, 200] {
         removal(removed, true);
     }
@@ -363,192 +272,6 @@ fn clamped_scroll(name: &str, first: u32, pixels: bool) {
     }
 }
 
-// budget sentry: a sync that rewrote 400 cells and inserted 50 rows of a
-// large list spent 58 ms in one SetWindowPos batch inside arrange. A list
-// view resized while painting scrolls and repaints its visible rows inside
-// SetWindowPos, and a bulk edit resumed the list's painting before arrange
-// placed it, and its scroll to keep the top row then painted it again.
-// Measured before, with 1,500 rows scrolled to the end: growing the list
-// spent 24-87 ms in window-pos, and the first edit-and-resize painted the
-// list 8 times inside the sync. Now the list stays held until it is
-// placed, window-pos takes 2-8 ms, and the list painted at most once, as
-// it resumed (wall times vary with load; the paint counts do not).
-// Resuming, a list view scrolls, fits its scroll bars and updates itself,
-// its frame and its header at once, and its header repaints inside
-// LVM_SETCOLUMNWIDTH while the list is suspended: paint=3 nc-paint=1 in
-// the first resize, paint=2 in the first edit that widens columns, and an
-// uncounted erase and frame in every resume. The hold now defers each of
-// those paints to WM_PAINT after the sync: paint=0 nc-paint=0.
-#[test]
-fn bulk_list_edit_and_resize_defer_painting() {
-    list_edit_and_resize(false, false);
-}
-
-#[test]
-fn bulk_grid_edit_and_resize_defer_painting() {
-    list_edit_and_resize(true, false);
-}
-
-// What the held list and its move leave on screen after each sync, with
-// the list focused and a row selected, must equal a fresh repaint.
-#[test]
-#[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
-fn bulk_list_edit_and_resize_paints_like_a_fresh_repaint() {
-    list_edit_and_resize(false, true);
-}
-
-#[test]
-#[ignore = "needs a visible, foreground, unobscured window on an interactive desktop"]
-fn bulk_grid_edit_and_resize_paints_like_a_fresh_repaint() {
-    list_edit_and_resize(true, true);
-}
-
-thread_local! {
-    /// `WM_PAINT`s the list took, however they reached it.
-    static LIST_PAINTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Count every `WM_PAINT` the list handles, including the synchronous
-/// ones `UpdateWindow` sends from inside a scroll or a move, which the
-/// message pump's `paint` counter never sees.
-unsafe extern "system" fn count_paints(
-    hwnd: HWND,
-    message: u32,
-    wparam: usize,
-    lparam: isize,
-    _: usize,
-    _: usize,
-) -> isize {
-    use windows_sys::Win32::UI::Shell::DefSubclassProc;
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_PAINT;
-    if message == WM_PAINT {
-        LIST_PAINTS.with(|paints| paints.set(paints.get() + 1));
-    }
-    // SAFETY: Forwards the message this subclass received.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
-}
-
-/// Run one batch and check that nothing erased or painted inside the
-/// sync, the list included: a list view resuming painting updates what it
-/// invalidated while suspended at once (`RDW_UPDATENOW`), frame, scroll
-/// bars and header included, and its hold defers all of it to `WM_PAINT`.
-/// With `pixels`, the screen after those paints must equal a fresh repaint.
-fn quiet(host: &mut TestHost, name: &str, pixels: bool, edit: impl FnOnce(&mut Commands)) {
-    use crate::work::sentry::{Finding, judge};
-    let paints = LIST_PAINTS.with(std::cell::Cell::get);
-    let work = timed(host, name, edit);
-    let painted = LIST_PAINTS.with(std::cell::Cell::get) - paints;
-    if std::env::var_os("ROC_HOST_TEST_REPORT").is_some() {
-        eprintln!("{name}: the list painted {painted} times inside the sync");
-    }
-    assert_eq!(
-        painted, 0,
-        "{name}: the list painted inside the sync: {work}"
-    );
-    work.at_most(&[(Op::Erase, 0), (Op::NcPaint, 0), (Op::Paint, 0)]);
-    let findings = judge(&work, 1, 0, false);
-    assert!(
-        !findings
-            .iter()
-            .any(|finding| matches!(finding, Finding::PaintInSync(_))),
-        "{name}: {findings:?}: {work}"
-    );
-    if pixels {
-        assert_painted(host);
-    }
-    if name.contains("cells") {
-        assert_eq!(work.get(Op::SetRedraw), 2, "{name}: {work}");
-    }
-}
-
-fn list_edit_and_resize(grid: bool, pixels: bool) {
-    use windows_sys::Win32::UI::Controls::LVM_ENSUREVISIBLE;
-    // A data grid holds at most 1,024 rows, and three rounds add 300.
-    let rows_shown: u32 = if grid { 700 } else { 1_500 };
-    let add_row = |c: &mut Commands, row, before| add_table_row(c, grid, row, before);
-    let tag = if grid {
-        crate::controls::grid::enable_for_tests();
-        "ui-data-grid"
-    } else {
-        "ui-list-view"
-    };
-    let mut host = TestHost::mount(LIGHT, |c| {
-        c.element(STACK, CONTENT, 0, "ui-vstack")
-            .element(LIST, STACK, 0, tag)
-            .attr(LIST, "label", Some("Items"))
-            .attr(LIST, "visible-rows", Some("20"));
-        if !grid {
-            // The last row, in view once scrolled to the end, so every
-            // resume repaints a selection.
-            c.attr(LIST, "selected", Some(&format!("r{}", rows_shown - 1)));
-        }
-        for column in 0..COLUMNS as u32 {
-            let node = 500 + column * 2;
-            c.element(node, LIST, 0, "ui-list-column")
-                .attr(node, "list-key", Some(&format!("c{column}")))
-                .text(node + 1, node, 0, &format!("Column {column}"));
-        }
-        for row in 0..rows_shown {
-            add_row(c, row, 0);
-        }
-        buttons(c);
-    });
-    host.resync();
-    show(&host, pixels);
-    let list = host.handle(LIST);
-    crate::native::send(
-        Op::ListMessage,
-        list,
-        LVM_ENSUREVISIBLE,
-        rows_shown as usize - 1,
-        0,
-    );
-    // SAFETY: The list is live on this thread; the subclass forwards
-    // every message and goes with the window. Focused, the list paints
-    // its focus and selection as active.
-    unsafe {
-        windows_sys::Win32::UI::Shell::SetWindowSubclass(list, Some(count_paints), 0x5041, 0);
-        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(list);
-    }
-    host.repaint();
-    let mut next = rows_shown;
-    for round in 0..3 {
-        let before = host.rect(BUTTONS.start);
-        quiet(&mut host, "resize to 30 rows", pixels, |c| {
-            c.attr(LIST, "visible-rows", Some("30"));
-        });
-        assert_ne!(host.rect(BUTTONS.start), before, "the buttons should move");
-        quiet(
-            &mut host,
-            "50 inserts, 400 cells, resize to 20 rows",
-            pixels,
-            |c| {
-                c.attr(LIST, "visible-rows", Some("20"));
-                for _ in 0..50 {
-                    add_row(c, next, row_ids(0).0);
-                    next += 1;
-                }
-                for row in 0..100 {
-                    for (_, text) in row_ids(row).1 {
-                        c.set_text(text, &format!("Changed {round} {row} {text}"));
-                    }
-                }
-            },
-        );
-        quiet(&mut host, "50 inserts, 400 cells", pixels, |c| {
-            for _ in 0..50 {
-                add_row(c, next, row_ids(0).0);
-                next += 1;
-            }
-            for row in 100..200 {
-                for (_, text) in row_ids(row).1 {
-                    c.set_text(text, &format!("Again {round} {row} {text}"));
-                }
-            }
-        });
-    }
-}
-
 /// Wire ids of the tab strip and its page, whose content each tab
 /// replaces.
 const TABS: u32 = 40;
@@ -586,8 +309,9 @@ fn tab_content(c: &mut Commands, tab: u32) {
     // shown by that sync's arrange.
     if tab == 1 {
         let list = page + 900;
-        c.element(list, page, 0, "ui-list-view")
-            .attr(list, "label", Some("Recent"))
+        c.element(list, page, 0, "prim-box")
+            .attr(list, "spec-kind", Some("list-view"))
+            .attr(list, "spec-label", Some("Recent"))
             .attr(list, "visible-rows", Some("6"));
         for column in 0..2 {
             let node = list + 1 + column * 2;
@@ -704,7 +428,6 @@ fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_STYLE, GetWindowLongPtrW, IsWindowVisible, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
-    crate::controls::grid::enable_for_tests();
     const HEAVY_GRID: u32 = 30_000;
     fn build_heavy_page(c: &mut Commands, tab: u32) {
         let page = tab_page(tab);
@@ -723,8 +446,9 @@ fn heavy_tab_switch_with_data_grid_preserves_top_level_visibility() {
                     .element(id + 6, id, 0, "ui-folder-button")
                     .text(id + 7, id + 6, 0, "Dir");
             }
-            c.element(HEAVY_GRID, page, 0, "ui-data-grid")
-                .attr(HEAVY_GRID, "label", Some("Data"))
+            c.element(HEAVY_GRID, page, 0, "prim-box")
+                .attr(HEAVY_GRID, "spec-kind", Some("data-grid"))
+                .attr(HEAVY_GRID, "spec-label", Some("Data"))
                 .attr(HEAVY_GRID, "visible-rows", Some("6"));
             for col in 0..2u32 {
                 let col_id = HEAVY_GRID + 1 + col * 2;

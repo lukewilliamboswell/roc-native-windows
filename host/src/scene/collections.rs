@@ -22,6 +22,15 @@ use crate::wire::{Key as WireKey, Kind as WireKind, Node as WireNode, Tree as Wi
 
 use super::SceneWireEvent;
 
+/// Host registration entry point for `Win.Features.grid`.
+///
+/// Data grids now run inside `SceneHost` with zero extra Win32 DLL imports, so
+/// registration records the `Feature::Grid` grant for ABI compatibility.
+#[unsafe(no_mangle)]
+extern "C" fn roc_windows_register_grid() -> u8 {
+    crate::grants::register(host_policy::grants::Feature::Grid, || {})
+}
+
 /// High-bit tag (bit 61, distinct from `host-a11y`'s bit 63 `TEXT_RUN_TAG` and
 /// `choice.rs`'s bit 62 `SYNTH_CHOICE_TAG`) reserving deterministic `NodeId`s
 /// for projected collection subnodes.
@@ -50,6 +59,8 @@ const SLOT_SCROLL: u64 = 2;
 const SLOT_TOP_SPACER: u64 = 3;
 const SLOT_BOTTOM_SPACER: u64 = 4;
 const SLOT_INLINE_EDITOR: u64 = 5;
+const SLOT_LABEL: u64 = 6;
+const SLOT_FRAME: u64 = 7;
 const SLOT_HEADER_CELL_BASE: u64 = 64;
 const SLOT_HEADER_CELL_STRIDE: u64 = 4;
 const SLOT_ROW_BASE: u64 = 4096;
@@ -271,6 +282,16 @@ impl ColumnSort {
             Self::Descending(key.to_owned())
         } else {
             Self::Unsorted
+        }
+    }
+
+    /// Encode back to wire form (`""`, `"+key"`, `"-key"`).
+    #[must_use]
+    pub(crate) fn to_wire_string(&self) -> String {
+        match self {
+            Self::Unsorted => String::new(),
+            Self::Ascending(k) => format!("+{k}"),
+            Self::Descending(k) => format!("-{k}"),
         }
     }
 
@@ -544,6 +565,7 @@ pub(crate) struct ListColumn {
 pub(crate) struct ListCell {
     pub(crate) text: String,
     pub(crate) tone: String,
+    pub(crate) presentation: String,
 }
 
 /// One validated data row in a `ListView`.
@@ -761,6 +783,7 @@ fn collect_wire_list_items(
                 vec![ListCell {
                     text,
                     tone: "primary".to_owned(),
+                    presentation: "plain".to_owned(),
                 }]
             } else {
                 cell_nodes
@@ -774,6 +797,10 @@ fn collect_wire_list_items(
                         ListCell {
                             text,
                             tone: cn.attr("cell-tone").unwrap_or("primary").to_owned(),
+                            presentation: cn
+                                .attr("cell-presentation")
+                                .unwrap_or("plain")
+                                .to_owned(),
                         }
                     })
                     .collect()
@@ -788,6 +815,7 @@ fn collect_wire_list_items(
                 ordered[0] = Some(ListCell {
                     text,
                     tone: "primary".to_owned(),
+                    presentation: "plain".to_owned(),
                 });
             } else {
                 for (pos, cid) in cell_nodes.into_iter().enumerate() {
@@ -806,6 +834,10 @@ fn collect_wire_list_items(
                         ordered[col_idx] = Some(ListCell {
                             text,
                             tone: cn.attr("cell-tone").unwrap_or("primary").to_owned(),
+                            presentation: cn
+                                .attr("cell-presentation")
+                                .unwrap_or("plain")
+                                .to_owned(),
                         });
                     }
                 }
@@ -816,6 +848,7 @@ fn collect_wire_list_items(
                     c.unwrap_or_else(|| ListCell {
                         text: String::new(),
                         tone: "primary".to_owned(),
+                        presentation: "plain".to_owned(),
                     })
                 })
                 .collect()
@@ -836,6 +869,7 @@ pub(crate) struct ListViewWidget {
     pub(crate) owner: NodeId,
     pub(crate) owner_wire_key: WireKey,
     pub(crate) a11y_name: String,
+    pub(crate) visible_label: String,
     pub(crate) disabled: bool,
     pub(crate) selected_key: String,
     pub(crate) focused_key: Option<String>,
@@ -862,6 +896,7 @@ impl ListViewWidget {
             owner: NodeId(owner_wire_key as u64),
             owner_wire_key,
             a11y_name: String::new(),
+            visible_label: String::new(),
             disabled: false,
             selected_key: String::new(),
             focused_key: None,
@@ -940,6 +975,11 @@ impl ListViewWidget {
             .or_else(|| node.attr("label"))
             .unwrap_or("")
             .to_owned();
+        self.visible_label = if node.attr("label-visibility") == Some("visible") {
+            self.a11y_name.clone()
+        } else {
+            String::new()
+        };
         self.disabled =
             node.attr("a11y-disabled") == Some("true") || node.attr("enabled") == Some("false");
         self.selected_key = node
@@ -1064,6 +1104,24 @@ impl ListViewWidget {
             node: self.owner_wire_key,
             event: "sort",
             payload: col.key.clone(),
+        })
+    }
+
+    /// Clear the list selection and emit `"select"` with `""` when changed.
+    pub(crate) fn clear_selection(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Option<SceneWireEvent> {
+        if self.disabled || self.selected_key.is_empty() {
+            return None;
+        }
+        self.selected_key.clear();
+        self.rebuild_scene(scene, targets);
+        Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "select",
+            payload: String::new(),
         })
     }
 
@@ -1269,40 +1327,74 @@ impl ListViewWidget {
 
         let multi_col = self.columns.len() > 1;
         let total_data_rows = self.data_row_count();
+        let has_label = !self.visible_label.is_empty();
 
-        scene.set_attr(owner, "layout-dir", "column");
-        scene.set_attr(owner, "layout-w", "100%");
         let root_h = match self.height_mode {
             CollectionHeightMode::Fill => "100%".to_owned(),
             CollectionHeightMode::Fixed(dip) => format!("{dip}"),
             CollectionHeightMode::AutoRows => "auto".to_owned(),
         };
-        scene.set_attr(owner, "layout-h", &root_h);
-        scene.set_attr(owner, "fill", &self.palette.bg);
-        scene.set_attr(owner, "border-color", &self.palette.border);
-        scene.set_attr(owner, "border-width", "1");
-        scene.set_attr(owner, "radius", "4");
-        scene.set_attr(owner, "clip", "true");
+
+        let mut next_synth = Vec::with_capacity(18 + window.materialized_count() * 8);
+        let container_id = if has_label {
+            scene.set_attr(owner, "layout-dir", "column");
+            scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-gap", "4");
+            scene.set_attr(owner, "fill", "");
+            scene.set_attr(owner, "border-width", "0");
+            scene.set_attr(owner, "radius", "0");
+            scene.set_attr(owner, "clip", "false");
+            scene.set_attr(owner, "a11y-role", "generic");
+
+            let frame_id = collection_synth_id(self.owner_wire_key, SLOT_FRAME);
+            ensure_node(scene, frame_id, NodeKind::Box);
+            scene.set_attr(frame_id, "layout-dir", "column");
+            scene.set_attr(frame_id, "layout-w", "100%");
+            match self.height_mode {
+                CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
+                    scene.set_attr(frame_id, "layout-grow", "1");
+                    scene.set_attr(frame_id, "layout-h", "auto");
+                }
+                CollectionHeightMode::AutoRows => {
+                    scene.set_attr(frame_id, "layout-grow", "0");
+                    scene.set_attr(frame_id, "layout-h", "auto");
+                }
+            }
+            next_synth.push(frame_id);
+            frame_id
+        } else {
+            scene.set_attr(owner, "layout-dir", "column");
+            scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-gap", "0");
+            owner
+        };
+
+        scene.set_attr(container_id, "fill", &self.palette.bg);
+        scene.set_attr(container_id, "border-color", &self.palette.border);
+        scene.set_attr(container_id, "border-width", "1");
+        scene.set_attr(container_id, "radius", "4");
+        scene.set_attr(container_id, "clip", "true");
         scene.set_attr(
-            owner,
+            container_id,
             "a11y-role",
             if multi_col { "table" } else { "list-box" },
         );
-        scene.set_attr(owner, "a11y-name", &self.a11y_name);
+        scene.set_attr(container_id, "a11y-name", &self.a11y_name);
         scene.set_attr(
-            owner,
+            container_id,
             "a11y-disabled",
             if self.disabled { "true" } else { "false" },
         );
-        scene.set_attr(owner, "a11y-row-count", &total_data_rows.to_string());
+        scene.set_attr(container_id, "a11y-row-count", &total_data_rows.to_string());
         scene.set_attr(
-            owner,
+            container_id,
             "a11y-col-count",
             &self.columns.len().max(1).to_string(),
         );
 
         let mut root_children = Vec::with_capacity(2);
-        let mut next_synth = Vec::with_capacity(16 + window.materialized_count() * 8);
 
         // 1. Column header bar (when columns are declared).
         if !self.columns.is_empty() {
@@ -1693,7 +1785,23 @@ impl ListViewWidget {
 
         scene.set_children(scroll_id, &scroll_children);
         root_children.push(scroll_id);
-        scene.set_children(owner, &root_children);
+        scene.set_children(container_id, &root_children);
+        if has_label {
+            let label_id = collection_synth_id(self.owner_wire_key, SLOT_LABEL);
+            ensure_collection_label(
+                scene,
+                label_id,
+                &self.visible_label,
+                &self.palette.font_family,
+                if self.disabled {
+                    &self.palette.disabled_text
+                } else {
+                    &self.palette.text
+                },
+            );
+            next_synth.push(label_id);
+            scene.set_children(owner, &[label_id, container_id]);
+        }
 
         reconcile_synth_nodes(scene, targets, &mut self.synth_nodes, next_synth);
     }
@@ -1990,6 +2098,7 @@ pub(crate) struct TreeViewWidget {
     pub(crate) owner: NodeId,
     pub(crate) owner_wire_key: WireKey,
     pub(crate) a11y_name: String,
+    pub(crate) visible_label: String,
     pub(crate) disabled: bool,
     pub(crate) selected_key: String,
     pub(crate) focused_key: Option<String>,
@@ -2014,6 +2123,7 @@ impl TreeViewWidget {
             owner: NodeId(owner_wire_key as u64),
             owner_wire_key,
             a11y_name: String::new(),
+            visible_label: String::new(),
             disabled: false,
             selected_key: String::new(),
             focused_key: None,
@@ -2111,13 +2221,14 @@ impl TreeViewWidget {
             .or_else(|| node.attr("label"))
             .unwrap_or("")
             .to_owned();
+        self.visible_label = if node.attr("label-visibility") == Some("visible") {
+            self.a11y_name.clone()
+        } else {
+            String::new()
+        };
         self.disabled =
             node.attr("a11y-disabled") == Some("true") || node.attr("enabled") == Some("false");
-        let wire_selected = node
-            .attr("spec-selected")
-            .or_else(|| node.attr("selected"))
-            .unwrap_or("")
-            .to_owned();
+        let wire_selected_opt = node.attr("spec-selected").or_else(|| node.attr("selected"));
         self.visible_rows_pref = node
             .attr("visible-rows")
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -2132,31 +2243,19 @@ impl TreeViewWidget {
             self.viewport_height = (dip as f32).max(COLLECTION_ROW_HEIGHT_DIP);
         }
 
-        // Reconcile selection: if hidden by a collapsed ancestor -> move to
-        // collapsed ancestor (`collapseRefocus`); if removed or disabled -> clear (`invNoDanglingSelection`).
-        let mut next_selected = if !wire_selected.is_empty() {
-            wire_selected
-        } else {
-            self.selected_key.clone()
-        };
-        if !next_selected.is_empty() {
-            let is_vis_enabled = next_visible
+        // Reconcile visible selection: explicit `spec-selected` / `selected` wins,
+        // and any selection not currently visible & enabled (removed, disabled, or
+        // hidden under a collapsed branch) reports `""` without mutating the app's
+        // controlled selection.
+        let mut next_selected = wire_selected_opt
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.selected_key.clone());
+        if !next_selected.is_empty()
+            && !next_visible
                 .iter()
-                .any(|r| r.key == next_selected && r.enabled);
-            if !is_vis_enabled {
-                if next_parent_map.contains_key(&next_selected) {
-                    // Still live in forest, hidden under a collapsed ancestor -> collapseRefocus.
-                    next_selected = Self::nearest_visible_enabled_ancestor(
-                        &next_parent_map,
-                        &next_visible,
-                        &next_selected,
-                    )
-                    .unwrap_or_default();
-                } else {
-                    // Removed from forest -> clear selection (`scene_collections.qnt` removeItem).
-                    next_selected.clear();
-                }
-            }
+                .any(|r| r.key == next_selected && r.enabled)
+        {
+            next_selected.clear();
         }
 
         // Reconcile focus:
@@ -2238,6 +2337,24 @@ impl TreeViewWidget {
         }
     }
 
+    /// Clear the tree selection and emit `"select"` with `""` when changed.
+    pub(crate) fn clear_selection(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Option<SceneWireEvent> {
+        if self.disabled || self.selected_key.is_empty() {
+            return None;
+        }
+        self.selected_key.clear();
+        self.rebuild_scene(scene, targets);
+        Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "select",
+            payload: String::new(),
+        })
+    }
+
     /// Handle clicking a tree row: selects & focuses it and emits `"select"`.
     pub(crate) fn handle_row_click(
         &mut self,
@@ -2285,6 +2402,59 @@ impl TreeViewWidget {
         let key = row.key.clone();
         let next_expanded = !row.is_expanded;
         self.apply_toggle_intent(&key, next_expanded, scene, targets)
+    }
+
+    /// Expand or collapse a visible tree branch for a spec step, emitting ONLY
+    /// `"toggle"` so collapsing a branch preserves the app's controlled selection.
+    pub(crate) fn handle_spec_expand(
+        &mut self,
+        visible_index: usize,
+        expand: bool,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Result<Option<SceneWireEvent>> {
+        if self.disabled {
+            return Err("control is disabled".into());
+        }
+        let Some(row) = self.visible_rows.get(visible_index) else {
+            return Err("tree item is not visible".into());
+        };
+        if !row.has_children {
+            return Err(format!("no tree branch has key {:?}", row.key));
+        }
+        if row.is_expanded == expand {
+            return Ok(None);
+        }
+        let key = row.key.clone();
+        if !expand {
+            if self
+                .focused_key
+                .as_deref()
+                .is_some_and(|f| self.is_ancestor(&key, f))
+            {
+                self.focused_key = Some(key.clone());
+            }
+            if !self.selected_key.is_empty() && self.is_ancestor(&key, &self.selected_key) {
+                self.selected_key.clear();
+            }
+        }
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
+            entry.expanded = expand;
+            if let Ok(next_visible) = flatten_visible_tree(&self.entries) {
+                self.visible_rows = next_visible;
+                self.rebuild_scene(scene, targets);
+                scene.set_scroll_offset(
+                    self.scroll_node_id(),
+                    0.0,
+                    self.last_window.clamped_scroll_y,
+                );
+            }
+        }
+        Ok(Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "toggle",
+            payload: format!("{}{key}", u8::from(expand)),
+        }))
     }
 
     /// Handle UIA `Expand` or `Collapse` action on a visible tree row.
@@ -2542,23 +2712,58 @@ impl TreeViewWidget {
         self.scroll_y = window.clamped_scroll_y;
         self.last_window = window;
 
-        scene.set_attr(owner, "layout-dir", "column");
-        scene.set_attr(owner, "layout-w", "100%");
+        let has_label = !self.visible_label.is_empty();
         let root_h = match self.height_mode {
             CollectionHeightMode::Fill => "100%".to_owned(),
             CollectionHeightMode::Fixed(dip) => format!("{dip}"),
             CollectionHeightMode::AutoRows => "auto".to_owned(),
         };
-        scene.set_attr(owner, "layout-h", &root_h);
-        scene.set_attr(owner, "fill", &self.palette.bg);
-        scene.set_attr(owner, "border-color", &self.palette.border);
-        scene.set_attr(owner, "border-width", "1");
-        scene.set_attr(owner, "radius", "4");
-        scene.set_attr(owner, "clip", "true");
-        scene.set_attr(owner, "a11y-role", "tree");
-        scene.set_attr(owner, "a11y-name", &self.a11y_name);
+
+        let mut next_synth = Vec::with_capacity(6 + window.materialized_count() * 6);
+        let container_id = if has_label {
+            scene.set_attr(owner, "layout-dir", "column");
+            scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-gap", "4");
+            scene.set_attr(owner, "fill", "");
+            scene.set_attr(owner, "border-width", "0");
+            scene.set_attr(owner, "radius", "0");
+            scene.set_attr(owner, "clip", "false");
+            scene.set_attr(owner, "a11y-role", "generic");
+
+            let frame_id = collection_synth_id(self.owner_wire_key, SLOT_FRAME);
+            ensure_node(scene, frame_id, NodeKind::Box);
+            scene.set_attr(frame_id, "layout-dir", "column");
+            scene.set_attr(frame_id, "layout-w", "100%");
+            match self.height_mode {
+                CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
+                    scene.set_attr(frame_id, "layout-grow", "1");
+                    scene.set_attr(frame_id, "layout-h", "auto");
+                }
+                CollectionHeightMode::AutoRows => {
+                    scene.set_attr(frame_id, "layout-grow", "0");
+                    scene.set_attr(frame_id, "layout-h", "auto");
+                }
+            }
+            next_synth.push(frame_id);
+            frame_id
+        } else {
+            scene.set_attr(owner, "layout-dir", "column");
+            scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-gap", "0");
+            owner
+        };
+
+        scene.set_attr(container_id, "fill", &self.palette.bg);
+        scene.set_attr(container_id, "border-color", &self.palette.border);
+        scene.set_attr(container_id, "border-width", "1");
+        scene.set_attr(container_id, "radius", "4");
+        scene.set_attr(container_id, "clip", "true");
+        scene.set_attr(container_id, "a11y-role", "tree");
+        scene.set_attr(container_id, "a11y-name", &self.a11y_name);
         scene.set_attr(
-            owner,
+            container_id,
             "a11y-disabled",
             if self.disabled { "true" } else { "false" },
         );
@@ -2587,7 +2792,6 @@ impl TreeViewWidget {
         scene.set_attr(scroll_id, "a11y-role", "generic");
         scene.set_attr(scroll_id, "a11y-actions", "focus");
 
-        let mut next_synth = Vec::with_capacity(4 + window.materialized_count() * 6);
         next_synth.push(scroll_id);
         targets.insert(scroll_id, CollectionTarget::TreeScroll { owner });
 
@@ -2810,7 +3014,23 @@ impl TreeViewWidget {
         }
 
         scene.set_children(scroll_id, &scroll_children);
-        scene.set_children(owner, &[scroll_id]);
+        scene.set_children(container_id, &[scroll_id]);
+        if has_label {
+            let label_id = collection_synth_id(self.owner_wire_key, SLOT_LABEL);
+            ensure_collection_label(
+                scene,
+                label_id,
+                &self.visible_label,
+                &self.palette.font_family,
+                if self.disabled {
+                    &self.palette.disabled_text
+                } else {
+                    &self.palette.text
+                },
+            );
+            next_synth.push(label_id);
+            scene.set_children(owner, &[label_id, container_id]);
+        }
         reconcile_synth_nodes(scene, targets, &mut self.synth_nodes, next_synth);
     }
 }
@@ -2894,12 +3114,14 @@ pub(crate) struct GridColumn {
     pub(crate) sortable: bool,
 }
 
-/// One mounted cell's committed value, editability, and validation feedback.
+/// One mounted cell's committed value, editability, validation feedback, and wire key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GridCell {
     pub(crate) value: String,
     pub(crate) editable: bool,
     pub(crate) feedback: String,
+    pub(crate) wire_key: WireKey,
+    pub(crate) listens_grid_commit: bool,
 }
 
 /// One mounted row in visual order with a stable row key.
@@ -3127,21 +3349,28 @@ fn collect_wire_grid_data(
                 theme_key = Some(child_key);
             }
             WireKind::Element(_) if child.attr("spec-kind") == Some("grid-header") => {
-                // Read display headings from `grid-column-header` children if present.
-                for &hdr_cell in &child.children {
-                    if tree.contains(hdr_cell) {
-                        let hn = tree.node(hdr_cell);
-                        if hn.attr("spec-kind") == Some("grid-column-header")
-                            && let Some(col_key) = hn.attr("list-key")
-                        {
-                            let label = hn
-                                .attr("a11y-name")
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| wire_node_text(tree, hdr_cell));
-                            if !label.is_empty() {
-                                header_headings.insert(col_key.to_owned(), label);
-                            }
+                // Read display headings from `grid-column-header` descendants
+                // (unwrapping any state/fragment wrappers emitted by `FluentDataGrid`).
+                let mut hdr_stack: Vec<WireKey> = child.children.iter().rev().copied().collect();
+                while let Some(hdr_cell) = hdr_stack.pop() {
+                    if !tree.contains(hdr_cell) {
+                        continue;
+                    }
+                    let hn = tree.node(hdr_cell);
+                    if hn.attr("spec-kind") == Some("grid-column-header")
+                        && let Some(col_key) = hn.attr("list-key")
+                    {
+                        let label = hn
+                            .attr("a11y-name")
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| wire_node_text(tree, hdr_cell));
+                        if !label.is_empty() {
+                            header_headings.insert(col_key.to_owned(), label);
                         }
+                    } else if matches!(&hn.kind, WireKind::Element(tag) if tag.is_empty())
+                        || !matches!(&hn.kind, WireKind::Element(_))
+                    {
+                        hdr_stack.extend(hn.children.iter().rev().copied());
                     }
                 }
             }
@@ -3237,18 +3466,19 @@ fn collect_wire_grid_data(
                     .attr("value")
                     .map(str::to_owned)
                     .unwrap_or_else(|| wire_node_text(tree, cid));
+                let listens_grid_commit = cnode.listens("grid-commit");
                 let editable = match cnode.attr("editable") {
                     Some("true") => true,
                     Some("false") => false,
-                    _ => {
-                        cnode.listens("grid-commit") && cnode.attr("a11y-read-only") != Some("true")
-                    }
+                    _ => listens_grid_commit && cnode.attr("a11y-read-only") != Some("true"),
                 };
                 let feedback = cnode.attr("feedback").unwrap_or("").to_owned();
                 ordered[col_idx] = Some(GridCell {
                     value,
                     editable,
                     feedback,
+                    wire_key: cid,
+                    listens_grid_commit,
                 });
             }
         }
@@ -3260,6 +3490,8 @@ fn collect_wire_grid_data(
                     value: String::new(),
                     editable: false,
                     feedback: String::new(),
+                    wire_key: 0,
+                    listens_grid_commit: false,
                 })
             })
             .collect();
@@ -3278,7 +3510,9 @@ pub(crate) struct DataGridWidget {
     pub(crate) owner: NodeId,
     pub(crate) owner_wire_key: WireKey,
     pub(crate) a11y_name: String,
+    pub(crate) visible_label: String,
     pub(crate) disabled: bool,
+    pub(crate) listens_grid_paste: bool,
     pub(crate) sort: ColumnSort,
     pub(crate) visible_rows: u32,
     pub(crate) height_mode: CollectionHeightMode,
@@ -3305,6 +3539,7 @@ impl DataGridWidget {
             owner: NodeId(owner_wire_key as u64),
             owner_wire_key,
             a11y_name: String::new(),
+            visible_label: String::new(),
             disabled: false,
             sort: ColumnSort::Unsorted,
             visible_rows: 8,
@@ -3312,6 +3547,7 @@ impl DataGridWidget {
             density: RowDensity::Standard,
             columns: Vec::new(),
             rows: Vec::new(),
+            listens_grid_paste: false,
             selection: GridSelection::NoCell,
             editor: GridEditorState::Closed,
             palette,
@@ -3447,8 +3683,14 @@ impl DataGridWidget {
             .or_else(|| node.attr("label"))
             .unwrap_or("")
             .to_owned();
+        self.visible_label = if node.attr("label-visibility") == Some("visible") {
+            self.a11y_name.clone()
+        } else {
+            String::new()
+        };
         self.disabled =
             node.attr("a11y-disabled") == Some("true") || node.attr("enabled") == Some("false");
+        self.listens_grid_paste = node.listens("grid-paste");
         self.sort = ColumnSort::parse(node.attr("dg-sort").or_else(|| node.attr("sort")));
         self.visible_rows = node
             .attr("visible-rows")
@@ -3616,6 +3858,54 @@ impl DataGridWidget {
             event: "sort",
             payload: col.key.clone(),
         })
+    }
+
+    /// Returns `true` when `(row_index, col_index)` is the active cell.
+    #[must_use]
+    pub(crate) fn is_active_cell(&self, row_index: usize, col_index: usize) -> bool {
+        let GridSelection::Range { active, .. } = &self.selection else {
+            return false;
+        };
+        self.row_index(&active.row_key) == Some(row_index) && active.col == col_index
+    }
+
+    /// Select a rectangular range from `(first_row, first_col)` to `(last_row, last_col)`,
+    /// cancelling any open editor, and return the resulting `"select"` event.
+    pub(crate) fn select_range(
+        &mut self,
+        first_row: usize,
+        first_col: usize,
+        last_row: usize,
+        last_col: usize,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> Result<Option<SceneWireEvent>> {
+        if self.disabled {
+            return Err("grid is disabled".into());
+        }
+        let anchor_row = self
+            .rows
+            .get(first_row)
+            .ok_or_else(|| format!("grid row {first_row} out of bounds"))?;
+        let active_row = self
+            .rows
+            .get(last_row)
+            .ok_or_else(|| format!("grid row {last_row} out of bounds"))?;
+        if first_col >= self.columns.len() || last_col >= self.columns.len() {
+            return Err("grid column out of bounds".into());
+        }
+        self.selection = GridSelection::Range {
+            anchor: GridCoord::new(anchor_row.key.clone(), first_col),
+            active: GridCoord::new(active_row.key.clone(), last_col),
+        };
+        self.editor = GridEditorState::Closed;
+        self.revision = self.revision.wrapping_add(1);
+        self.rebuild_scene(scene, targets);
+        Ok(Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "select",
+            payload: self.selection.encode(),
+        }))
     }
 
     /// Click cell `(row_index, col_index)`: selects it (cancelling any open
@@ -3788,14 +4078,22 @@ impl DataGridWidget {
         if cell.value != *original {
             return Err(GridCommitError::StaleOriginal);
         }
-        let payload = format!("{}\0{}\0{}", coord.row_key, coord.col, draft);
+        let (event_node, event_name, payload) = if cell.listens_grid_commit {
+            (cell.wire_key, "grid-commit", draft.clone())
+        } else {
+            (
+                self.owner_wire_key,
+                "edit",
+                format!("{}\0{}\0{}", coord.row_key, coord.col, draft),
+            )
+        };
         self.editor = GridEditorState::Closed;
         self.revision = self.revision.wrapping_add(1);
         self.rebuild_scene(scene, targets);
         let _ = scene.set_focus(Some(self.scroll_node_id()));
         Ok(SceneWireEvent {
-            node: self.owner_wire_key,
-            event: "edit",
+            node: event_node,
+            event: event_name,
             payload,
         })
     }
@@ -3900,6 +4198,55 @@ impl DataGridWidget {
             height,
             width,
             writes,
+        })
+    }
+
+    /// Encode a clipboard paste for `Ui.data_grid`'s `"grid-paste"` listener
+    /// (`Ui.grid_paste_from_payload` wire codec). Roc performs validation and
+    /// delivers `Unavailable`, `Malformed`, `TooLarge`, `OutsideGrid`,
+    /// `SelectionMismatch`, or `ReadOnlyCell` to the app's `on_paste` handler.
+    #[must_use]
+    pub(crate) fn handle_grid_paste(
+        &self,
+        clipboard: crate::clipboard::read::ClipboardText,
+    ) -> Option<SceneWireEvent> {
+        if self.disabled || !self.listens_grid_paste || self.is_editing() {
+            return None;
+        }
+        let rect = self.selection_rect()?;
+        let height = (self.rows.len() - rect.top).min(64);
+        let width = (self.columns.len() - rect.left).min(32);
+        let payload = match clipboard {
+            crate::clipboard::read::ClipboardText::Oversized => "oversized".to_owned(),
+            crate::clipboard::read::ClipboardText::Unavailable => "unavailable".to_owned(),
+            crate::clipboard::read::ClipboardText::Text(raw) => {
+                let mut parts = vec![
+                    (rect.top + 1).to_string(),
+                    rect.height().to_string(),
+                    rect.width().to_string(),
+                    height.to_string(),
+                    width.to_string(),
+                ];
+                parts.extend(
+                    self.columns[rect.left..rect.left + width]
+                        .iter()
+                        .map(|column| column.key.clone()),
+                );
+                let mut mask = String::with_capacity(height * width);
+                for row in &self.rows[rect.top..rect.top + height] {
+                    for cell in &row.cells[rect.left..rect.left + width] {
+                        mask.push(if cell.editable { '1' } else { '0' });
+                    }
+                }
+                parts.push(mask);
+                parts.push(raw);
+                parts.join("\0")
+            }
+        };
+        Some(SceneWireEvent {
+            node: self.owner_wire_key,
+            event: "grid-paste",
+            payload,
         })
     }
 
@@ -4156,6 +4503,8 @@ impl DataGridWidget {
         targets: &mut HashMap<NodeId, CollectionTarget>,
     ) {
         let owner = self.owner;
+        let editor_id = self.inline_editor_node_id();
+        let editor_was_focused = scene.focused() == Some(editor_id);
         let row_h = self.density.row_height_dip();
         let window = ViewportWindow::compute(
             self.rows.len(),
@@ -4172,33 +4521,70 @@ impl DataGridWidget {
             GridSelection::Range { active, .. } => Some(active.clone()),
             GridSelection::NoCell => None,
         };
-
-        scene.set_attr(owner, "layout-dir", "column");
-        scene.set_attr(owner, "layout-w", "100%");
+        let has_label = !self.visible_label.is_empty();
         let root_h = match self.height_mode {
             CollectionHeightMode::Fill => "100%".to_owned(),
             CollectionHeightMode::Fixed(dip) => format!("{dip}"),
             CollectionHeightMode::AutoRows => "auto".to_owned(),
         };
-        scene.set_attr(owner, "layout-h", &root_h);
-        scene.set_attr(owner, "fill", &self.palette.bg);
-        scene.set_attr(owner, "border-color", &self.palette.border);
-        scene.set_attr(owner, "border-width", "1");
-        scene.set_attr(owner, "radius", "4");
-        scene.set_attr(owner, "clip", "true");
-        scene.set_attr(owner, "a11y-role", "grid");
-        scene.set_attr(owner, "a11y-name", &self.a11y_name);
+
+        let mut next_synth =
+            Vec::with_capacity(18 + window.materialized_count() * (2 + self.columns.len() * 2));
+        let container_id = if has_label {
+            scene.set_attr(owner, "layout-dir", "column");
+            scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-gap", "4");
+            scene.set_attr(owner, "fill", "");
+            scene.set_attr(owner, "border-width", "0");
+            scene.set_attr(owner, "radius", "0");
+            scene.set_attr(owner, "clip", "false");
+            scene.set_attr(owner, "a11y-role", "generic");
+
+            let frame_id = collection_synth_id(self.owner_wire_key, SLOT_FRAME);
+            ensure_node(scene, frame_id, NodeKind::Box);
+            scene.set_attr(frame_id, "layout-dir", "column");
+            scene.set_attr(frame_id, "layout-w", "100%");
+            match self.height_mode {
+                CollectionHeightMode::Fill | CollectionHeightMode::Fixed(_) => {
+                    scene.set_attr(frame_id, "layout-grow", "1");
+                    scene.set_attr(frame_id, "layout-h", "auto");
+                }
+                CollectionHeightMode::AutoRows => {
+                    scene.set_attr(frame_id, "layout-grow", "0");
+                    scene.set_attr(frame_id, "layout-h", "auto");
+                }
+            }
+            next_synth.push(frame_id);
+            frame_id
+        } else {
+            scene.set_attr(owner, "layout-dir", "column");
+            scene.set_attr(owner, "layout-w", "100%");
+            scene.set_attr(owner, "layout-h", &root_h);
+            scene.set_attr(owner, "layout-gap", "0");
+            owner
+        };
+
+        scene.set_attr(container_id, "fill", &self.palette.bg);
+        scene.set_attr(container_id, "border-color", &self.palette.border);
+        scene.set_attr(container_id, "border-width", "1");
+        scene.set_attr(container_id, "radius", "4");
+        scene.set_attr(container_id, "clip", "true");
+        scene.set_attr(container_id, "a11y-role", "grid");
+        scene.set_attr(container_id, "a11y-name", &self.a11y_name);
         scene.set_attr(
-            owner,
+            container_id,
             "a11y-disabled",
             if self.disabled { "true" } else { "false" },
         );
-        scene.set_attr(owner, "a11y-row-count", &self.rows.len().to_string());
-        scene.set_attr(owner, "a11y-col-count", &self.columns.len().to_string());
+        scene.set_attr(container_id, "a11y-row-count", &self.rows.len().to_string());
+        scene.set_attr(
+            container_id,
+            "a11y-col-count",
+            &self.columns.len().to_string(),
+        );
 
         let mut root_children = Vec::with_capacity(2);
-        let mut next_synth =
-            Vec::with_capacity(16 + window.materialized_count() * (2 + self.columns.len() * 2));
 
         // 1. Column header bar.
         if !self.columns.is_empty() {
@@ -4604,14 +4990,50 @@ impl DataGridWidget {
 
         scene.set_children(scroll_id, &scroll_children);
         root_children.push(scroll_id);
-        scene.set_children(owner, &root_children);
+        scene.set_children(container_id, &root_children);
+        if has_label {
+            let label_id = collection_synth_id(self.owner_wire_key, SLOT_LABEL);
+            ensure_collection_label(
+                scene,
+                label_id,
+                &self.visible_label,
+                &self.palette.font_family,
+                if self.disabled {
+                    &self.palette.disabled_text
+                } else {
+                    &self.palette.text
+                },
+            );
+            next_synth.push(label_id);
+            scene.set_children(owner, &[label_id, container_id]);
+        }
         reconcile_synth_nodes(scene, targets, &mut self.synth_nodes, next_synth);
+        if editor_was_focused && self.is_editing() && scene.focused() != Some(editor_id) {
+            let _ = scene.set_focus(Some(editor_id));
+        }
     }
 }
 
 // =============================================================================
 // Shared Internal Helpers
 // =============================================================================
+
+fn ensure_collection_label(
+    scene: &mut Scene,
+    label_id: NodeId,
+    text: &str,
+    font_family: &str,
+    color: &str,
+) {
+    ensure_node(scene, label_id, NodeKind::Text);
+    scene.set_attr(label_id, "layout-w", "100%");
+    scene.set_attr(label_id, "layout-shrink", "0");
+    scene.set_attr(label_id, "font-family", font_family);
+    scene.set_attr(label_id, "font-size", "14");
+    scene.set_attr(label_id, "color", color);
+    scene.set_attr(label_id, "text-wrap", "nowrap");
+    scene.set_text(label_id, text);
+}
 
 fn ensure_node(scene: &mut Scene, id: NodeId, kind: NodeKind) {
     if scene.node(id).is_none_or(|n| n.kind != kind) {

@@ -2,7 +2,9 @@ import engine.EngineHost
 import Engine exposing [Elem, Handler, HandlerOf, Signal]
 import FileInternal
 import Files
+import FluentCollections
 import FluentControls
+import FluentDataGrid
 import FluentPickers
 import FluentTokens
 import Geometry
@@ -1233,30 +1235,19 @@ Ui := [].{
 	## A tree with controlled selection and expansion. Its nodes are its
 	## children: `tree_nodes`, `tree_literal`, or `tree_node` rows.
 	tree_view : TreeViewProps(ctx), Elem(ctx) -> Elem(ctx)
-	tree_view = |props, nodes|
-		Engine.element(
-			"ui-tree-view",
-			[
-				Engine.attr_s("label", props.label),
-				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
-				Engine.attr("visible-rows", props.visible_rows.to_str()),
-				Engine.attr("height", control_height_word(props.height)),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.attr_s("selected", props.selected.map(selection_key)),
-				Engine.on("change", props.on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
-				Engine.on(
-					"expand",
-					props.on_expand.from_payload_by(
-						Engine.const({}),
-						|_, payload| {
-							key: payload.drop_prefix(if (payload.starts_with("1")) "1" else "0"),
-							expansion: if (payload.starts_with("1")) Expanded else Collapsed,
-						},
-					),
-				),
-			],
-			[nodes],
-		)
+	tree_view = |props, nodes| FluentCollections.hosted_tree_view(
+		{
+			label: props.label,
+			selected: props.selected.map(fluent_selection),
+			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
+			on_toggle: props.on_expand,
+			enabled: props.enabled,
+			visible_rows: props.visible_rows,
+			height: props.height,
+			extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
+		},
+		nodes,
+	)
 
 	## An optional pill badge shown beside a tab's label.
 	TabBadge : [NoBadge, Badge(Str)]
@@ -1455,31 +1446,23 @@ Ui := [].{
 
 	## Display rows in their engine order. Row and column keys are unique and nonempty.
 	list_view : ListViewProps(ctx), List(Elem(ctx)) -> Elem(ctx)
-	list_view = |props, rows| {
-		activate = match props.on_activate {
-			Ignore => []
-			Handle(handler) => [Engine.on("activate", handler)]
-		}
-		press = match props.on_column_press {
-			Ignore => []
-			Handle(handler) => [Engine.on("column-press", handler)]
-		}
-		Engine.element(
-			"ui-list-view",
-			[
-				Engine.attr_s("label", props.label),
-				Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
-				Engine.attr_s("selected", props.selected.map(selection_key)),
-				Engine.attr_s("enabled", props.enabled.map(bool_word)),
-				Engine.attr("visible-rows", props.visible_rows.to_str()),
-				Engine.attr("height", control_height_word(props.height)),
-				Engine.attr("row-density", density_word(props.density)),
-				Engine.attr_s("sort", props.sort.map(sort_word)),
-				Engine.on("change", props.on_select.from_payload_by(Engine.const({}), |_, key| selection_from_key(key))),
-			].concat(activate).concat(press),
-			fresh_map(props.columns, list_column).concat(rows),
-		)
-	}
+	list_view = |props, rows| FluentCollections.hosted_list_view(
+		{
+			label: props.label,
+			columns: fresh_map(props.columns, fluent_list_column),
+			selected: props.selected.map(fluent_selection),
+			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
+			on_activate: props.on_activate,
+			sort: props.sort,
+			on_sort: props.on_column_press,
+			enabled: props.enabled,
+			visible_rows: props.visible_rows,
+			height: props.height,
+			density: props.density,
+			extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
+		},
+		rows,
+	)
 
 	ListRowProps(ctx) := { key : Signal(ctx, Str) }
 
@@ -1528,20 +1511,26 @@ Ui := [].{
 	## Display rows from an Engine.table_view using its mounted identities.
 	data_grid : DataGridProps(ctx), Elem(ctx) -> Elem(ctx)
 	data_grid = |props, rows| {
-		attrs = [
-			Engine.attr_s("label", props.label),
+		base_attrs = [
 			Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
-			Engine.attr_s("enabled", props.enabled.map(bool_word)),
-			Engine.attr("visible-rows", props.visible_rows.to_str()),
-			Engine.attr("height", control_height_word(props.height)),
 			Engine.attr("row-density", density_word(props.density)),
-			Engine.attr_s("sort", props.sort.map(sort_word)),
 		]
-		with_paste = match props.on_paste {
-			Ignore => attrs
-			Handle(handler) => attrs.append(Engine.on("grid-paste", handler.from_payload_by(Engine.const({}), |_, payload| grid_paste_from_payload(payload))))
+		extra_attrs = match props.on_paste {
+			Ignore => base_attrs
+			Handle(handler) => base_attrs.append(Engine.on("grid-paste", handler.from_payload_by(Engine.const({}), |_, payload| grid_paste_from_payload(payload))))
 		}
-		Engine.element("ui-data-grid", with_paste, fresh_map(props.columns, list_column).append(rows))
+		FluentDataGrid.hosted_data_grid(
+			{
+				label: props.label,
+				columns: fresh_map(props.columns, fluent_grid_column),
+				enabled: props.enabled,
+				height: props.height,
+				visible_rows: props.visible_rows,
+				sort: props.sort,
+				extra_attrs,
+			},
+			rows,
+		)
 	}
 
 	## An edit intent carries the entire draft from the native text editor.
@@ -2681,15 +2670,6 @@ expect {
 bool_word : Bool -> Str
 bool_word = |value| if (value) "true" else "false"
 
-selection_key : Ui.Selection -> Str
-selection_key = |selection| match selection {
-	NoSelection => ""
-	Selected(key) => key
-}
-
-selection_from_key : Str -> Ui.Selection
-selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
-
 ## One value per item, built into a new list. The platform uses this
 ## instead of `List.map` wherever it builds elements, radios or tabs: with Roc nightly-2026-11-26-890d6c8's
 ## LLVM backend and lambda-set specialization (`--opt=speed`, and `size`
@@ -2699,6 +2679,23 @@ selection_from_key = |key| if (key.is_empty()) NoSelection else Selected(key)
 ## dies at mount with a heap corruption. The fold never reuses the input.
 fresh_map : List(item), (item -> out) -> List(out)
 fresh_map = |items, make| items.fold(List.with_capacity(items.len()), |built, item| built.append(make(item)))
+
+fluent_list_column : Ui.Column -> FluentCollections.Column
+fluent_list_column = |column| FluentCollections.Column.{
+	key: column.key,
+	heading: column.heading,
+	width: column.width,
+	align: column.align,
+	numerals: column.numerals,
+}
+
+fluent_grid_column : Ui.Column -> FluentDataGrid.GridColumn
+fluent_grid_column = |column| FluentDataGrid.GridColumn.{
+	key: column.key,
+	heading: column.heading,
+	width: column.width,
+	align: column.align,
+}
 
 fluent_selection : Ui.Selection -> FluentControls.Selection
 fluent_selection = |selection| match selection {
@@ -2870,19 +2867,6 @@ expect {
 	tones == ["primary", "secondary", "accent", "positive", "warning", "critical"]
 		and presentations == ["plain", "pill", "heat-1", "heat-2", "heat-3", "heat-4", "heat-5", "heat-6"]
 }
-
-list_column : Ui.Column -> Elem(ctx)
-list_column = |column|
-	Engine.element(
-		"ui-list-column",
-		[
-			Engine.attr("list-key", column.key),
-			Engine.attr("list-width", column_width_word(column.width)),
-			Engine.attr("list-align", align_word(column.align)),
-			Engine.attr("list-numerals", numerals_word(column.numerals)),
-		],
-		[Engine.text_s(Engine.const(column.heading))],
-	)
 
 align_word : [Start, Center, End] -> Str
 align_word = |align| match align {
