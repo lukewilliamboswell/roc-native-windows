@@ -17,7 +17,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use host_scene::{Key as SceneKey, Modifiers, NodeId, NodeKind, Scene};
+use host_scene::{Key as SceneKey, Modifiers, NodeId, NodeKind, Scene, SceneEvent};
 use windows::Win32::Foundation::HWND as WinRsHwnd;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
@@ -31,11 +31,14 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
     PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
-    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_PAINT, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_PAINT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows_sys::core::w;
 
@@ -52,7 +55,7 @@ use super::collections::{
     ViewportWindow, collection_synth_id, flatten_visible_tree, is_synth_collection_node,
     parse_dg_columns, parse_lv_columns, parse_tsv_matrix,
 };
-use super::{SceneHandle, SceneWireEvent, handle_wm_getobject, lookup_host};
+use super::{SceneHandle, SceneHost, SceneWireEvent, handle_wm_getobject, lookup_host};
 
 fn ctrl_mods() -> Modifiers {
     Modifiers {
@@ -1288,10 +1291,14 @@ fn live_uia_tree_expand_collapse_selection_and_grid_value_patterns() {
 
                 // Build a wire TreeView (expanded branch + collapsed branch + selected leaf)
                 // and a wire DataGrid (read-only col 0 + editable col 1) and project BOTH
-                // onto the live `SceneHost::scene_mut()`.
+                // through `SceneHost::sync_wire_tree`.
                 let mut wt = WireTree::new();
                 let mut c = Commands::new();
                 c.element(1, 0, 0, "prim-box")
+                    .attr(1, "layout-dir", Some("column"))
+                    .attr(1, "layout-gap", Some("8"))
+                    .attr(1, "layout-w", Some("600"))
+                    .attr(1, "layout-h", Some("460"))
                     .element(10, 1, 0, "prim-box")
                     .attr(10, "spec-kind", Some("tree-view"))
                     .attr(10, "a11y-name", Some("Project Tree"))
@@ -1348,54 +1355,41 @@ fn live_uia_tree_expand_collapse_selection_and_grid_value_patterns() {
                     .attr(26, "editable", Some("true"));
                 c.apply(&mut wt).unwrap();
                 let root_key = wt.key(1).unwrap();
-                let tree_owner_key = wt.key(10).unwrap();
                 let grid_owner_key = wt.key(20).unwrap();
-
-                let root = NodeId(root_key as u64);
-                let tree_node = NodeId(tree_owner_key as u64);
                 let grid_node = NodeId(grid_owner_key as u64);
+
+                let _ = host
+                    .sync_wire_tree(&wt, root_key)
+                    .expect("sync tree and grid onto SceneHost");
+                host.layout_to_client();
+
+                // Verify AccessKit Grid metadata (`Role::Grid`, row_count, column_count,
+                // read-only vs editable cell flags).
                 {
-                    let s = host.scene_mut();
-                    s.create_node(root, NodeKind::Box);
-                    s.set_attr(root, "layout-dir", "column");
-                    s.set_attr(root, "layout-gap", "8");
-                    s.set_attr(root, "layout-w", "600");
-                    s.set_attr(root, "layout-h", "460");
-                    s.create_node(tree_node, NodeKind::Box);
-                    s.create_node(grid_node, NodeKind::Box);
-                    s.set_children(root, &[tree_node, grid_node]);
-                    s.set_root(Some(root));
-
-                    let mut targets = HashMap::new();
-                    let mut tv = TreeViewWidget::new(
-                        tree_owner_key,
-                        TreeViewPalette::from_wire(wt.node(tree_owner_key), None),
-                    );
-                    tv.sync_from_wire(&wt, s, &mut targets)
-                        .expect("project tree onto SceneHost");
-
-                    let mut dg = DataGridWidget::new(
-                        grid_owner_key,
-                        DataGridPalette::from_wire(wt.node(grid_owner_key), None),
-                    );
-                    dg.sync_from_wire(&wt, s, &mut targets)
-                        .expect("project grid onto SceneHost");
-
-                    // Verify AccessKit Grid metadata (`Role::Grid`, row_count, column_count,
-                    // read-only vs editable cell flags).
                     let mut ak = host_a11y::A11yTree::new();
-                    let _ = ak.build_initial_update(s, "Collections UIA Live Test");
+                    let _ = ak.build_initial_update(host.scene_mut(), "Collections UIA Live Test");
                     let ak_grid = ak
                         .emitted_node(host_a11y::scene_to_a11y_id(grid_node))
                         .expect("emitted grid node");
                     assert_eq!(ak_grid.role(), accesskit::Role::Grid);
                     assert_eq!(ak_grid.row_count(), Some(2));
                     assert_eq!(ak_grid.column_count(), Some(2));
-
-                    // Open inline `prim-text-edit` editor on row 2 col 1 (`"144"`) so live COM UIA
-                    // verifies `ValuePattern.IsReadOnly == false` on the active cell editor too.
-                    let _ = dg.handle_cell_double_click(1, 1, s, &mut targets);
                 }
+
+                // Open inline `prim-text-edit` editor on row 2 col 1 (`"144"`) via real
+                // `WM_LBUTTONDBLCLK` so live COM UIA verifies `ValuePattern.IsReadOnly == false`.
+                let row1_col1_cell = collection_synth_id(grid_owner_key, 4096 + 128 + 3);
+                let cell_rect = host
+                    .scene()
+                    .node(row1_col1_cell)
+                    .expect("row 2 col 1 cell node")
+                    .abs_rect;
+                let scale = host.scale();
+                let cx = ((cell_rect.x0 + cell_rect.x1) * 0.5 * f64::from(scale)) as i32;
+                let cy = ((cell_rect.y0 + cell_rect.y1) * 0.5 * f64::from(scale)) as i32;
+                let lp = ((cy as u32) << 16 | (cx as u32 & 0xFFFF)) as LPARAM;
+                let _ = host.handle_message(WM_LBUTTONDBLCLK, 0, lp);
+                let _ = host.drain_wire_events();
                 host.layout_to_client();
             }
 
@@ -1526,14 +1520,15 @@ fn live_uia_tree_expand_collapse_selection_and_grid_value_patterns() {
                 "open inline grid cell editor must report ValuePattern.IsReadOnly == false"
             );
 
-            // Confirm the UIA Expand action arrived on the SceneHost wire event log.
+            // Confirm the UIA Expand action routed through `SceneHost` -> `TreeViewWidget`
+            // and delivered the real `"toggle"` `"1assets"` wire event (never leaking synth IDs).
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut saw_expand = false;
             while Instant::now() < deadline {
                 if let Ok(guard) = events_log.lock()
                     && guard
                         .iter()
-                        .any(|e| e.event == "a11y-action" && e.payload == "expand")
+                        .any(|e| e.event == "toggle" && e.payload == "1assets")
                 {
                     saw_expand = true;
                     break;
@@ -1542,7 +1537,7 @@ fn live_uia_tree_expand_collapse_selection_and_grid_value_patterns() {
             }
             assert!(
                 saw_expand,
-                "expected UIA Expand() on collapsed TreeItem to deliver a11y-action expand"
+                "expected UIA Expand() on collapsed TreeItem to deliver routed toggle 1assets"
             );
         }
     });
@@ -1557,4 +1552,596 @@ fn live_uia_tree_expand_collapse_selection_and_grid_value_patterns() {
     if let Err(payload) = client_res {
         std::panic::resume_unwind(payload);
     }
+}
+
+// =============================================================================
+// 6. SceneHost Integration Tests (ListView, TreeView, DataGrid)
+// =============================================================================
+
+fn pack_lparam(x_dip: f64, y_dip: f64) -> LPARAM {
+    let x = (x_dip.round() as i32) as u32 & 0xFFFF;
+    let y = (y_dip.round() as i32) as u32 & 0xFFFF;
+    ((y << 16) | x) as LPARAM
+}
+
+fn node_center_lparam(host: &SceneHost, id: NodeId) -> LPARAM {
+    let rect = host
+        .scene()
+        .node(id)
+        .unwrap_or_else(|| panic!("expected node {id:?} in scene"))
+        .abs_rect;
+    pack_lparam((rect.x0 + rect.x1) * 0.5, (rect.y0 + rect.y1) * 0.5)
+}
+
+fn click_node(host: &mut SceneHost, id: NodeId) {
+    let lp = node_center_lparam(host, id);
+    let _ = host.handle_message(WM_LBUTTONDOWN, 0, lp);
+    let _ = host.handle_message(WM_LBUTTONUP, 0, lp);
+}
+
+fn dblclick_node(host: &mut SceneHost, id: NodeId) {
+    let lp = node_center_lparam(host, id);
+    let _ = host.handle_message(WM_LBUTTONDBLCLK, 0, lp);
+    let _ = host.handle_message(WM_LBUTTONUP, 0, lp);
+}
+
+#[test]
+fn scene_host_list_view_pointer_dblclk_keyboard_scroll_helpers_and_removal() {
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-w", Some("480"))
+        .attr(1, "layout-h", Some("320"))
+        .element(10, 1, 0, "prim-box")
+        .attr(10, "spec-kind", Some("list-view"))
+        .attr(10, "a11y-name", Some("Orders"))
+        .attr(
+            10,
+            "lv-columns",
+            Some("id,100,60,start,tabular,ID;name,fill,80,start,proportional,Name"),
+        )
+        .attr(10, "spec-selected", Some("r0"))
+        .attr(10, "visible-rows", Some("4"));
+    for i in 0..80usize {
+        let rid = (100 + i * 10) as u32;
+        c.element(rid, 10, 0, "ui-list-row")
+            .attr(rid, "list-key", Some(&format!("r{i}")))
+            .element(rid + 1, rid, 0, "ui-list-cell")
+            .attr(rid + 1, "list-key", Some("id"))
+            .text(rid + 2, rid + 1, 0, &format!("#{i}"))
+            .element(rid + 3, rid, 0, "ui-list-cell")
+            .attr(rid + 3, "list-key", Some("name"))
+            .text(rid + 4, rid + 3, 0, &format!("Item {i}"));
+    }
+    c.apply(&mut tree).unwrap();
+    let root_key = tree.key(1).unwrap();
+    let owner_key = tree.key(10).unwrap();
+    let owner_id = NodeId(owner_key as u64);
+
+    let mut host = SceneHost::new(null_mut(), false, "ListView Integration");
+    let _ = host.sync_wire_tree(&tree, root_key).expect("sync list");
+    host.scene_mut().layout(480.0, 320.0, 1.0);
+
+    // 1. Click column header 1 ("name") -> emits "sort".
+    let header_col1 = collection_synth_id(owner_key, 64 + 4);
+    click_node(&mut host, header_col1);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "sort",
+            payload: "name".to_owned(),
+        }]
+    );
+
+    // 2. Click row 2 -> emits "select", focuses viewport, and `focused_consumes_enter` is true.
+    let row2_id = collection_synth_id(owner_key, 4096 + 2 * 128);
+    click_node(&mut host, row2_id);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "select",
+            payload: "r2".to_owned(),
+        }]
+    );
+    assert!(host.focused_consumes_enter(&tree));
+
+    // 3. Double-click row 2 -> emits "activate" only (no spurious follow-up "select").
+    dblclick_node(&mut host, row2_id);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "activate",
+            payload: "r2".to_owned(),
+        }]
+    );
+
+    // 4. Keyboard Down + Enter via `WM_KEYDOWN` -> selects r3, activates r3.
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_DOWN), 0);
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_RETURN), 0);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![
+            SceneWireEvent {
+                node: owner_key,
+                event: "select",
+                payload: "r3".to_owned(),
+            },
+            SceneWireEvent {
+                node: owner_key,
+                event: "activate",
+                payload: "r3".to_owned(),
+            },
+        ]
+    );
+
+    // 5. Virtualized scroll updates materialized rows dynamically!
+    let scroll_id = collection_synth_id(owner_key, 2);
+    let row0_id = collection_synth_id(owner_key, 4096);
+    let row40_id = collection_synth_id(owner_key, 4096 + 40 * 128);
+    assert!(host.scene().node(row0_id).is_some());
+    assert!(host.scene().node(row40_id).is_none());
+    host.scene_mut()
+        .set_scroll_offset(scroll_id, 0.0, 40.0 * COLLECTION_ROW_HEIGHT_DIP);
+    assert!(host.drain_wire_events().is_empty());
+    assert!(host.scene().node(row40_id).is_some());
+    assert!(host.scene().node(row0_id).is_none());
+
+    // 6. Wave 3B spec helpers.
+    assert_eq!(
+        host.collection_list_select(owner_id, "r5").unwrap(),
+        Some(SceneWireEvent {
+            node: owner_key,
+            event: "select",
+            payload: "r5".to_owned(),
+        })
+    );
+    assert_eq!(
+        host.collection_list_activate(owner_id, "r5").unwrap(),
+        Some(SceneWireEvent {
+            node: owner_key,
+            event: "activate",
+            payload: "r5".to_owned(),
+        })
+    );
+    assert_eq!(
+        host.collection_list_column_press(owner_id, "id").unwrap(),
+        Some(SceneWireEvent {
+            node: owner_key,
+            event: "sort",
+            payload: "id".to_owned(),
+        })
+    );
+    let rows = host.collection_list_rows(owner_id).expect("list rows");
+    assert_eq!(rows.len(), 80);
+    assert_eq!(
+        rows[0],
+        ("r0".to_owned(), vec!["#0".to_owned(), "Item 0".to_owned()])
+    );
+
+    // 7. Clean removal from wire tree removes all synthetic collection nodes.
+    let mut rm = Commands::new();
+    rm.remove(10);
+    rm.apply(&mut tree).unwrap();
+    let _ = host
+        .sync_wire_tree(&tree, root_key)
+        .expect("sync after remove");
+    assert!(host.scene().node(scroll_id).is_none());
+    assert!(host.scene().node(row40_id).is_none());
+    assert!(host.collection_list_rows(owner_id).is_none());
+    assert!(!host.focused_consumes_enter(&tree));
+}
+
+#[test]
+fn scene_host_tree_view_pointer_chevron_keyboard_uia_scroll_helpers_and_removal() {
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-w", Some("360"))
+        .attr(1, "layout-h", Some("240"))
+        .element(10, 1, 0, "prim-box")
+        .attr(10, "spec-kind", Some("tree-view"))
+        .attr(10, "a11y-name", Some("Files"))
+        .attr(10, "spec-selected", Some("n0"))
+        .attr(10, "visible-rows", Some("4"))
+        .element(11, 10, 0, "ui-tree-node")
+        .attr(11, "key", Some("n0"))
+        .attr(11, "label", Some("Folder"))
+        .attr(11, "parent", Some(""))
+        .attr(11, "expanded", Some("false"))
+        .element(12, 10, 0, "ui-tree-node")
+        .attr(12, "key", Some("child"))
+        .attr(12, "label", Some("Child.txt"))
+        .attr(12, "parent", Some("1n0"))
+        .attr(12, "expanded", Some("false"));
+    for i in 1..40usize {
+        let id = (20 + i) as u32;
+        c.element(id, 10, 0, "ui-tree-node")
+            .attr(id, "key", Some(&format!("n{i}")))
+            .attr(id, "label", Some(&format!("Node {i}")))
+            .attr(id, "parent", Some(""))
+            .attr(id, "expanded", Some("false"));
+    }
+    c.apply(&mut tree).unwrap();
+    let root_key = tree.key(1).unwrap();
+    let owner_key = tree.key(10).unwrap();
+    let owner_id = NodeId(owner_key as u64);
+
+    let mut host = SceneHost::new(null_mut(), false, "TreeView Integration");
+    let _ = host.sync_wire_tree(&tree, root_key).expect("sync tree");
+    host.scene_mut().layout(360.0, 240.0, 1.0);
+
+    // 1. Click row 1 ("n1") -> emits "select", focuses viewport, consumes Enter.
+    let row1_label = collection_synth_id(owner_key, 4096 + 128 + 4);
+    click_node(&mut host, row1_label);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "select",
+            payload: "n1".to_owned(),
+        }]
+    );
+    assert!(host.focused_consumes_enter(&tree));
+
+    // 2. Click chevron on row 0 ("n0") -> emits "toggle" "1n0".
+    let row0_chevron = collection_synth_id(owner_key, 4096 + 2);
+    click_node(&mut host, row0_chevron);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "toggle",
+            payload: "1n0".to_owned(),
+        }]
+    );
+    assert!(host.collection_tree_is_expanded(owner_id, "n0").unwrap());
+
+    // 3. UIA A11yAction "collapse" on row 0 -> emits "toggle" "0n0".
+    let row0_id = collection_synth_id(owner_key, 4096);
+    host.scene_mut()
+        .push_a11y_action(row0_id, "collapse".to_owned());
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "toggle",
+            payload: "0n0".to_owned(),
+        }]
+    );
+    assert!(!host.collection_tree_is_expanded(owner_id, "n0").unwrap());
+
+    // 4. Deduplicated UIA Click + A11yAction("click") in one batch emits exactly one "select".
+    host.scene_mut()
+        .push_event(SceneEvent::Click { node: row0_id });
+    host.scene_mut()
+        .push_a11y_action(row0_id, "click".to_owned());
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "select",
+            payload: "n0".to_owned(),
+        }]
+    );
+
+    // 5. Keyboard ArrowRight (expand), ArrowRight (descend to child), ArrowLeft (ascend), ArrowLeft (collapse).
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_RIGHT), 0);
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_RIGHT), 0);
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_LEFT), 0);
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_LEFT), 0);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![
+            SceneWireEvent {
+                node: owner_key,
+                event: "toggle",
+                payload: "1n0".to_owned(),
+            },
+            SceneWireEvent {
+                node: owner_key,
+                event: "select",
+                payload: "child".to_owned(),
+            },
+            SceneWireEvent {
+                node: owner_key,
+                event: "select",
+                payload: "n0".to_owned(),
+            },
+            SceneWireEvent {
+                node: owner_key,
+                event: "toggle",
+                payload: "0n0".to_owned(),
+            },
+        ]
+    );
+
+    // 6. Virtualized scroll materializes deep node and evicts row 0.
+    let scroll_id = collection_synth_id(owner_key, 2);
+    let row30_id = collection_synth_id(owner_key, 4096 + 30 * 128);
+    assert!(host.scene().node(row30_id).is_none());
+    host.scene_mut()
+        .set_scroll_offset(scroll_id, 0.0, 30.0 * COLLECTION_ROW_HEIGHT_DIP);
+    host.scene_mut().layout(360.0, 240.0, 1.0);
+    assert!(host.drain_wire_events().is_empty());
+    assert!(host.scene().node(row30_id).is_some());
+    assert!(host.scene().node(row0_id).is_none());
+
+    // 7. Wave 3B spec helpers.
+    assert_eq!(
+        host.collection_tree_expand(owner_id, "n0", true).unwrap(),
+        Some(SceneWireEvent {
+            node: owner_key,
+            event: "toggle",
+            payload: "1n0".to_owned(),
+        })
+    );
+    assert!(host.collection_tree_is_expanded(owner_id, "n0").unwrap());
+    assert_eq!(
+        host.collection_tree_select(owner_id, "child").unwrap(),
+        Some(SceneWireEvent {
+            node: owner_key,
+            event: "select",
+            payload: "child".to_owned(),
+        })
+    );
+
+    // 8. Clean removal removes all synthetic nodes.
+    let mut rm = Commands::new();
+    rm.remove(10);
+    rm.apply(&mut tree).unwrap();
+    let _ = host
+        .sync_wire_tree(&tree, root_key)
+        .expect("sync after remove");
+    assert!(host.scene().node(scroll_id).is_none());
+    assert!(host.collection_tree_is_expanded(owner_id, "n0").is_err());
+}
+
+#[test]
+fn scene_host_data_grid_edit_commit_cancel_blur_tab_char_scroll_helpers_and_removal() {
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-w", Some("480"))
+        .attr(1, "layout-h", Some("360"))
+        .element(5, 1, 0, "prim-box")
+        .attr(5, "layout-w", Some("100"))
+        .attr(5, "layout-h", Some("32"))
+        .attr(5, "focusable", Some("true"))
+        .attr(5, "a11y-role", Some("button"))
+        .element(10, 1, 0, "prim-box")
+        .attr(10, "spec-kind", Some("data-grid"))
+        .attr(10, "a11y-name", Some("Budget"))
+        .attr(
+            10,
+            "dg-columns",
+            Some(
+                "id\u{001F}80\u{001F}start\u{001F}fixed\u{001F}ID\u{001E}qty\u{001F}100\u{001F}end\u{001F}sortable\u{001F}Qty\u{001E}note\u{001F}fill\u{001F}start\u{001F}fixed\u{001F}Note",
+            ),
+        )
+        .attr(10, "visible-rows", Some("4"));
+    for i in 0..50usize {
+        let rid = (100 + i * 10) as u32;
+        c.element(rid, 10, 0, "ui-grid-row")
+            .attr(rid, "list-key", Some(&format!("r{i}")))
+            .element(rid + 1, rid, 0, "ui-grid-cell")
+            .attr(rid + 1, "list-key", Some("id"))
+            .attr(rid + 1, "value", Some(&format!("ID-{i}")))
+            .attr(rid + 1, "editable", Some("false"))
+            .element(rid + 2, rid, 0, "ui-grid-cell")
+            .attr(rid + 2, "list-key", Some("qty"))
+            .attr(rid + 2, "value", Some(&format!("{}", i + 10)))
+            .attr(rid + 2, "editable", Some("true"))
+            .attr(
+                rid + 2,
+                "feedback",
+                Some(if i == 0 { "Must be even" } else { "" }),
+            )
+            .element(rid + 3, rid, 0, "ui-grid-cell")
+            .attr(rid + 3, "list-key", Some("note"))
+            .attr(rid + 3, "value", Some("ok"))
+            .attr(rid + 3, "editable", Some("true"));
+    }
+    c.apply(&mut tree).unwrap();
+    let root_key = tree.key(1).unwrap();
+    let sibling_btn_id = NodeId(tree.key(5).unwrap() as u64);
+    let owner_key = tree.key(10).unwrap();
+    let owner_id = NodeId(owner_key as u64);
+
+    let mut host = SceneHost::new(null_mut(), false, "DataGrid Integration");
+    let _ = host.sync_wire_tree(&tree, root_key).expect("sync grid");
+    host.scene_mut().layout(480.0, 360.0, 1.0);
+
+    // 1. Sortable header emits "sort"; non-sortable header emits nothing.
+    let hdr_id_col = collection_synth_id(owner_key, 64);
+    let hdr_qty_col = collection_synth_id(owner_key, 64 + 4);
+    click_node(&mut host, hdr_id_col);
+    assert!(host.drain_wire_events().is_empty());
+    click_node(&mut host, hdr_qty_col);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "sort",
+            payload: "qty".to_owned(),
+        }]
+    );
+
+    // 2. Click editable cell (0, 1) -> selects, focuses viewport, `focused_consumes_enter` is true.
+    let cell_0_1 = collection_synth_id(owner_key, 4096 + 3);
+    click_node(&mut host, cell_0_1);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "select",
+            payload: "r0\x001\x00r0\x001".to_owned(),
+        }]
+    );
+    assert!(host.focused_consumes_enter(&tree));
+
+    // 3. Double-click cell (0, 1) -> opens inline `prim-text-edit` editor; type via WM_CHAR; Enter commits.
+    let editor_id = collection_synth_id(owner_key, 5);
+    dblclick_node(&mut host, cell_0_1);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "select",
+            payload: "r0\x001\x00r0\x001".to_owned(),
+        }]
+    );
+    assert_eq!(host.scene().focused(), Some(editor_id));
+    assert!(host.focused_consumes_enter(&tree));
+    let _ = host.handle_message(WM_CHAR, '9' as usize, 0);
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_RETURN), 0);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "edit",
+            payload: "r0\x001\x00109".to_owned(),
+        }]
+    );
+    assert!(host.scene().node(editor_id).is_none());
+
+    // 4. `WM_KEYDOWN('A')` + `WM_CHAR('A')` opens editor with single "A" (no double char),
+    //    subsequent characters append in order ("Abc"), and Escape cancels cleanly!
+    let _ = host.handle_message(WM_KEYDOWN, 'A' as usize, 0);
+    let _ = host.handle_message(WM_CHAR, 'A' as usize, 0);
+    let _ = host.handle_message(WM_CHAR, 'b' as usize, 0);
+    let _ = host.handle_message(WM_CHAR, 'c' as usize, 0);
+    assert_eq!(host.text_edit_value(editor_id).as_deref(), Some("Abc"));
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_ESCAPE), 0);
+    assert!(host.drain_wire_events().is_empty());
+    assert!(host.scene().node(editor_id).is_none());
+
+    // 5. Punctuation `WM_CHAR('$')` on closed grid opens editor; `VK_TAB` commits & advances to col 2 ("note").
+    let _ = host.handle_message(WM_CHAR, '$' as usize, 0);
+    assert_eq!(host.text_edit_value(editor_id).as_deref(), Some("$"));
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_TAB), 0);
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![
+            SceneWireEvent {
+                node: owner_key,
+                event: "edit",
+                payload: "r0\x001\x00$".to_owned(),
+            },
+            SceneWireEvent {
+                node: owner_key,
+                event: "select",
+                payload: "r0\x002\x00r0\x002".to_owned(),
+            },
+        ]
+    );
+
+    // 6. Clicking an outside button while inline editor is open dismisses editor without stealing focus!
+    let _ = host.handle_message(WM_KEYDOWN, usize::from(VK_RETURN), 0);
+    assert_eq!(host.scene().focused(), Some(editor_id));
+    host.scene_mut().layout(480.0, 360.0, 1.0);
+    click_node(&mut host, sibling_btn_id);
+    assert_eq!(host.scene().focused(), Some(sibling_btn_id));
+    assert!(host.scene().node(editor_id).is_none());
+    let _ = host.drain_wire_events();
+
+    // 7. UIA `A11yAction` "set-value:42" on editable cell (0, 1) emits "select" + "edit".
+    host.scene_mut()
+        .push_a11y_action(cell_0_1, "set-value:42".to_owned());
+    assert_eq!(
+        host.drain_wire_events(),
+        vec![
+            SceneWireEvent {
+                node: owner_key,
+                event: "select",
+                payload: "r0\x001\x00r0\x001".to_owned(),
+            },
+            SceneWireEvent {
+                node: owner_key,
+                event: "edit",
+                payload: "r0\x001\x0042".to_owned(),
+            },
+        ]
+    );
+
+    // 8. Virtualized scroll materializes row 30 and evicts row 0.
+    // Flush any focus-change queued on `sibling_btn_id` when step 7 focused the grid editor.
+    let _ = host.drain_wire_events();
+    let scroll_id = collection_synth_id(owner_key, 2);
+    let row0_id = collection_synth_id(owner_key, 4096);
+    let row30_id = collection_synth_id(owner_key, 4096 + 30 * 128);
+    assert!(host.scene().node(row0_id).is_some());
+    assert!(host.scene().node(row30_id).is_none());
+    host.scene_mut()
+        .set_scroll_offset(scroll_id, 0.0, 30.0 * COLLECTION_ROW_HEIGHT_DIP);
+    host.scene_mut().layout(480.0, 360.0, 1.0);
+    assert!(host.drain_wire_events().is_empty());
+    assert!(host.scene().node(row30_id).is_some());
+    assert!(host.scene().node(row0_id).is_none());
+
+    // 9. Wave 3B spec helpers.
+    assert_eq!(
+        host.collection_grid_cell_text(owner_id, 0, "qty")
+            .as_deref(),
+        Some("10")
+    );
+    assert_eq!(
+        host.collection_grid_cell_feedback(owner_id, 0, "qty")
+            .as_deref(),
+        Some("Must be even")
+    );
+    assert_eq!(
+        host.collection_grid_select_cell(owner_id, 1, "qty")
+            .unwrap(),
+        vec![SceneWireEvent {
+            node: owner_key,
+            event: "select",
+            payload: "r1\x001\x00r1\x001".to_owned(),
+        }]
+    );
+    assert_eq!(
+        host.collection_grid_edit_cell(owner_id, 1, "qty", "77")
+            .unwrap(),
+        vec![
+            SceneWireEvent {
+                node: owner_key,
+                event: "select",
+                payload: "r1\x001\x00r1\x001".to_owned(),
+            },
+            SceneWireEvent {
+                node: owner_key,
+                event: "edit",
+                payload: "r1\x001\x0077".to_owned(),
+            },
+        ]
+    );
+    assert!(
+        host.collection_grid_edit_cell(owner_id, 1, "id", "nope")
+            .is_err()
+    );
+    let paste_evs = host
+        .collection_grid_paste(owner_id, "88\tupdated")
+        .expect("rectangular paste into editable cols 1..2");
+    assert_eq!(paste_evs.len(), 1);
+    assert_eq!(paste_evs[0].event, "paste");
+    assert_eq!(paste_evs[0].payload, "r1\x001\x00r1\x001\x0088\tupdated");
+    // Read-only column rejects paste atomically.
+    let _ = host.collection_grid_select_cell(owner_id, 1, "id").unwrap();
+    assert!(host.collection_grid_paste(owner_id, "bad").is_err());
+
+    // 10. Clean removal removes all synthetic nodes.
+    let mut rm = Commands::new();
+    rm.remove(10);
+    rm.apply(&mut tree).unwrap();
+    let _ = host
+        .sync_wire_tree(&tree, root_key)
+        .expect("sync after remove");
+    assert!(host.scene().node(scroll_id).is_none());
+    assert!(host.scene().node(row30_id).is_none());
+    assert!(host.collection_grid_cell_text(owner_id, 0, "qty").is_none());
 }

@@ -10,15 +10,7 @@
 //! Zero new Win32 imports: operates purely over `host_scene::Scene`,
 //! `crate::wire::Tree`, and `SceneWireEvent`.
 
-// `SceneHost` wires these widgets in the Wave 3 integration step; unit and live
-// COM UIA tests in `collections_tests.rs` exercise every item under `cfg(test)`.
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "Collection widgets are wired into SceneHost in the Wave 3 integration step"
-    )
-)]
+// Collection widgets are wired directly into `SceneHost` (`scene/mod.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -1021,6 +1013,32 @@ impl ListViewWidget {
             self.viewport_height = viewport_height;
         }
         self.rebuild_scene(scene, targets);
+    }
+
+    /// Update hovered data row and refresh row visuals when changed.
+    pub(crate) fn set_hovered_row(
+        &mut self,
+        item_index: Option<usize>,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        if self.hovered_row != item_index {
+            self.hovered_row = item_index;
+            self.rebuild_scene(scene, targets);
+        }
+    }
+
+    /// Update hovered column header and refresh header visuals when changed.
+    pub(crate) fn set_hovered_header(
+        &mut self,
+        col_index: Option<usize>,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        if self.hovered_header != col_index {
+            self.hovered_header = col_index;
+            self.rebuild_scene(scene, targets);
+        }
     }
 
     /// Remove all synthetic nodes owned by this widget from `scene` and `targets`.
@@ -2195,6 +2213,19 @@ impl TreeViewWidget {
         self.rebuild_scene(scene, targets);
     }
 
+    /// Update hovered visible row and refresh row visuals when changed.
+    pub(crate) fn set_hovered_row(
+        &mut self,
+        visible_index: Option<usize>,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        if self.hovered_row != visible_index {
+            self.hovered_row = visible_index;
+            self.rebuild_scene(scene, targets);
+        }
+    }
+
     /// Remove all synthetic nodes owned by this widget from `scene` and `targets`.
     pub(crate) fn remove_from_scene(
         &mut self,
@@ -3306,6 +3337,49 @@ impl DataGridWidget {
     }
 
     #[must_use]
+    pub(crate) const fn is_editing(&self) -> bool {
+        matches!(self.editor, GridEditorState::Open { .. })
+    }
+
+    #[must_use]
+    pub(crate) const fn focus_node_id(&self) -> NodeId {
+        if self.is_editing() {
+            self.inline_editor_node_id()
+        } else {
+            self.scroll_node_id()
+        }
+    }
+
+    /// Returns `true` when `Tab` / `Shift+Tab` should be handled inside the grid
+    /// (always while editing; otherwise whenever the next/prev cell stays in bounds).
+    #[must_use]
+    pub(crate) fn can_handle_tab(&self, shift: bool) -> bool {
+        if self.disabled {
+            return false;
+        }
+        if self.is_editing() {
+            return true;
+        }
+        if self.rows.is_empty() || self.columns.is_empty() {
+            return false;
+        }
+        let last_row = self.rows.len() - 1;
+        let last_col = self.columns.len() - 1;
+        let (cur_row, cur_col) = match &self.selection {
+            GridSelection::Range { active, .. } => self
+                .row_index(&active.row_key)
+                .filter(|_| active.col < self.columns.len())
+                .map_or((0, 0), |r| (r, active.col)),
+            GridSelection::NoCell => (0, 0),
+        };
+        if shift {
+            !(cur_row == 0 && cur_col == 0)
+        } else {
+            !(cur_row == last_row && cur_col == last_col)
+        }
+    }
+
+    #[must_use]
     pub(crate) const fn viewport_window(&self) -> ViewportWindow {
         self.last_window
     }
@@ -3489,6 +3563,32 @@ impl DataGridWidget {
         self.rebuild_scene(scene, targets);
     }
 
+    /// Update hovered row and refresh visuals when changed.
+    pub(crate) fn set_hovered_row(
+        &mut self,
+        row_index: Option<usize>,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        if self.hovered_row != row_index {
+            self.hovered_row = row_index;
+            self.rebuild_scene(scene, targets);
+        }
+    }
+
+    /// Update hovered column header and refresh visuals when changed.
+    pub(crate) fn set_hovered_header(
+        &mut self,
+        col_index: Option<usize>,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) {
+        if self.hovered_header != col_index {
+            self.hovered_header = col_index;
+            self.rebuild_scene(scene, targets);
+        }
+    }
+
     /// Remove all synthetic nodes owned by this widget from `scene` and `targets`.
     pub(crate) fn remove_from_scene(
         &mut self,
@@ -3583,6 +3683,7 @@ impl DataGridWidget {
         self.revision = self.revision.wrapping_add(1);
         self.rebuild_scene(scene, targets);
         let _ = scene.set_focus(Some(self.inline_editor_node_id()));
+        scene.key_down(SceneKey::End, Modifiers::default());
         Ok(SceneWireEvent {
             node: self.owner_wire_key,
             event: "select",
@@ -3634,6 +3735,7 @@ impl DataGridWidget {
             self.last_window.clamped_scroll_y,
         );
         let _ = scene.set_focus(Some(self.inline_editor_node_id()));
+        scene.key_down(SceneKey::End, Modifiers::default());
         Ok(())
     }
 
@@ -3711,6 +3813,21 @@ impl DataGridWidget {
         self.editor = GridEditorState::Closed;
         self.rebuild_scene(scene, targets);
         let _ = scene.set_focus(Some(self.scroll_node_id()));
+        true
+    }
+
+    /// Dismiss the open inline editor when focus departs to another control,
+    /// without stealing focus back to the grid viewport.
+    pub(crate) fn dismiss_editor_on_blur(
+        &mut self,
+        scene: &mut Scene,
+        targets: &mut HashMap<NodeId, CollectionTarget>,
+    ) -> bool {
+        if matches!(self.editor, GridEditorState::Closed) {
+            return false;
+        }
+        self.editor = GridEditorState::Closed;
+        self.rebuild_scene(scene, targets);
         true
     }
 
