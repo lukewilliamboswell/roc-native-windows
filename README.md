@@ -1,6 +1,6 @@
 # roc-native-windows
 
-Build native Windows desktop apps in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) manages application state, and a Rust host renders Win32 controls.
+Build native Windows desktop apps in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) connects application state to pure-Roc Fluent 2 controls, and a Rust host renders each window onto a single DirectComposition surface with Windows UI Automation.
 
 The platform targets Windows x64 and ARM64. See the [Windows validation checklist](docs/contributing.adoc#windows-handoff) for the native test coverage and remaining checks.
 
@@ -17,7 +17,8 @@ roc windows.roc -- package --target x64mingw
 This creates the reading-list starter and writes `dist/my-app-x64mingw.msi`. Build on macOS, Linux, or Windows. Install and run the app on Windows. Use `init --simple my-app` for a single-file counter.
 
 - [Build, test, and package an app](docs/apps.adoc)
-- [Look up the Win32 controls](docs/ui.adoc)
+- [Fluent 2 controls and Canvas reference](docs/ui.adoc)
+- Topic guides: [Shells and grids](docs/guide-shells-and-grids.adoc) · [Forms and formatting](docs/guide-forms-and-formatting.adoc) · [Graphics, charts, and maps](docs/guide-graphics-charts-maps.adoc) · [Desktop integration](docs/guide-desktop-integration.adoc)
 - [Run the examples on Windows and contribute](docs/contributing.adoc)
 - [Read the manual](https://lukewilliamboswell.github.io/roc-native-windows/) · [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf)
 
@@ -96,7 +97,7 @@ flowchart LR
 
 ### Built on the Rust GUI & Open-Source Ecosystem
 
-This platform stands on the shoulders of generous open-source communities and crates:
+This platform builds on these open-source crates and communities:
 
 - **[Linebender](https://github.com/linebender)** ([`vello_cpu`](https://github.com/linebender/vello), [`parley` & `fontique`](https://github.com/linebender/parley), [`kurbo`](https://github.com/linebender/kurbo), [`peniko`](https://github.com/linebender/peniko)) — 2D vector and retained canvas rasterization, geometry, brushes, font fallback, and rich text layout.
 - **[Dioxus Labs](https://github.com/DioxusLabs)** ([`taffy`](https://github.com/DioxusLabs/taffy)) — Flexbox and CSS Grid layout engine.

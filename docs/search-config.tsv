@@ -5,6 +5,10 @@
 document	guides	Overview & module map	../index.html	index.adoc
 document	guides	Create a Windows app	../apps.html	apps.adoc
 document	guides	Fluent 2 controls & Canvas	../ui.html	ui.adoc
+document	guides	Shells, dashboards & grids	../guide-shells-and-grids.html	guide-shells-and-grids.adoc
+document	guides	Forms, validation & formatting	../guide-forms-and-formatting.html	guide-forms-and-formatting.adoc
+document	guides	Graphics, charts & maps	../guide-graphics-charts-maps.html	guide-graphics-charts-maps.adoc
+document	guides	Desktop integration (Tray, Notifications, Print, SingleInstance)	../guide-desktop-integration.html	guide-desktop-integration.adoc
 document	guides	Advanced authoring seam	../advanced.html	advanced.adoc
 document	guides	Architecture & grants	../architecture.html	architecture.adoc
 document	guides	Accessibility & UIA	../accessibility.html	accessibility.adoc
@@ -14,9 +18,17 @@ term	api	Grants	Grants/	permissions capabilities native features authority secur
 term	api	Grants.none	Grants/#Grants.none	zero authority default no permissions empty grants
 term	api	Ui.asset	Ui/#Ui.asset	packaged resources fonts icons images shaders assets.json
 term	api	Ui.data_grid	Ui/#Ui.data_grid	table spreadsheet grid rows columns editable cells
+term	api	Ui.list_view	Ui/#Ui.list_view	virtualized report list rows columns groups selection
+term	api	Ui.tree_grid	Ui/#Ui.tree_grid	hierarchical tree table expandable rows multi-column grid
 term	api	Canvas.view	Canvas/#Canvas.view	vector graphics 2d drawing plot chart diagram pan zoom layers
 term	api	Canvas.Geometry	Canvas/#Canvas.Geometry	svg path vector shapes polygons rgeo arc circle square
 term	api	Canvas.data_table	Canvas/#Canvas.data_table	accessible companion table screen reader data
+term	api	Charts	Charts/	statistical chart line area bar histogram scatter bubble donut pie heatmap waterfall box gantt sparkline bullet legend
+term	api	Charts.Core	Charts/#Charts.Core	scales ticks decimation svg export vector scene custom plot
+term	api	Dashboard	Dashboard/	adaptive shell navigation view command bar command palette drawer toast kpi gauge status bar breakpoints density
+term	api	Format	Format/	locale number currency compact si percent delta bytes duration date csv tsv
+term	api	Forms	Forms/	form layout validation check number_box masked_text_field tag_picker date_range_picker date_time_picker undo stack wizard
+term	api	GeoMap	GeoMap/	choropleth map geographic spatial layers palette projection table twin hud
 term	api	Advanced.Primitives	Advanced/#Advanced.Primitives	custom controls prim-box prim-text prim-shape prim-scroll directcomposition
 term	api	Advanced.Tokens	Advanced/#Advanced.Tokens	theme tokens colors fluent2 dark mode high contrast palette
 term	api	Advanced.Overlay	Advanced/#Advanced.Overlay	popup flyout menu tooltip dialog anchor overlay
