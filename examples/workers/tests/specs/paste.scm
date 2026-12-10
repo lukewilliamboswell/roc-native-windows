@@ -21,12 +21,12 @@
     (paste-grid (data-grid "Stock counts") "9")
     (expect-visible (text "The pasted cells must match the selected rectangle."))
     (focus-cell (data-grid "Stock counts") 2 "counted")
-    ; Moving the active cell rewrites the grid's status line only. The
-    ; window is laid out again only if the status wraps to a new height.
+    ; Moving the active cell updates the pure-Roc grid's active-cell highlight
+    ; in a single surface sync without re-laying out or repositioning windows.
     (expect-work
       (sync-visit = 0)
       (style-visit = 0)
-      (surface-sync = 0)
+      (surface-sync <= 1)
       (layout-visit = 0)
       (arrange = 0)
       (set-window-pos = 0)
