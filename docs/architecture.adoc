@@ -468,9 +468,8 @@ into three layers, each testable without the one below it.
   the record from the wire.
 * `platform/FluentTokens.roc` derives the Fluent 2 design tokens from
   those facts: colours, strokes, radii, type ramp, motion and
-  colour-blind-safe data-visualisation palettes. Its values match
-  `docs/design/fluent/tokens.json`, which records WinUI 3's theme
-  resources.
+  colour-blind-safe data-visualisation palettes, matching WinUI 3's
+  theme resources.
 * `platform/Primitive.roc` holds the platform-private builders and wire
   codecs for all eight primitives: `prim-box`, `prim-text`,
   `prim-shape`, `prim-scroll`, `prim-text-edit`, `prim-image`,
@@ -481,9 +480,10 @@ into three layers, each testable without the one below it.
   references let controls resolve against the window's active Fluent
   theme in the host without per-control `roc-system-facts` churn.
 * Six pure-Roc modules compose the Fluent 2 controls from primitives and
-  tokens, aligned with `docs/design/fluent/`. A control's look in each
-  state, its keyboard handling and its accessibility attributes are pure
-  Roc, and `Ui` exposes them:
+  tokens, matching WinUI 3's colours, spacing, motion, keyboard handling,
+  and UI Automation properties. A control's look in each state, its
+  keyboard handling, and its accessibility attributes are pure Roc, and
+  `Ui` exposes them:
 ** `platform/FluentControls.roc`: leaf, command, input, status and
    choice controls (buttons, links, toolbar, text fields, multiline text
    areas, search box, checkboxes, toggle switches, radio groups, combo
