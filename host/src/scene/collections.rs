@@ -25,7 +25,7 @@ use crate::wire::{Key as WireKey, Kind as WireKind, Node as WireNode, Tree as Wi
 use super::SceneWireEvent;
 use super::tokens::SceneTokens;
 
-/// Host registration entry point for `Win.Features.grid`.
+/// Host registration entry point for `Grants.grid`.
 ///
 /// Data grids now run inside `SceneHost` with zero extra Win32 DLL imports, so
 /// registration records the `Feature::Grid` grant for ABI compatibility.

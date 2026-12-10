@@ -1,4 +1,4 @@
-import pf.Win
+import pf.Canvas
 
 ## Twelve made-up regions tiled four by three. Their outlines share a lattice
 ## of points whose inner points are nudged by a fixed hash, so neighbours
@@ -83,7 +83,7 @@ Regions := [].{
 	)
 
 	## One outline per region, as typed path features.
-	features : List(Win.Ui.Feature)
+	features : List(Canvas.Geometry.Feature)
 	features = Regions.all.map_with_index(
 		|region, index| {
 			ring = outline(index)
@@ -96,8 +96,8 @@ Regions := [].{
 	)
 
 	## The regions' validated geometry.
-	geometry : Try(Win.Ui.Geometry, Win.Ui.GeometryError)
-	geometry = Win.Ui.geometry(Regions.features)
+	geometry : Try(Canvas.Geometry, Canvas.Geometry.GeometryError)
+	geometry = Canvas.Geometry.build(Regions.features)
 
 	## Where each region's label and marker sit: the mean of its outline.
 	centres : List((F32, F32))

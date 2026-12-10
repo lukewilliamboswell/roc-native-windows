@@ -1,7 +1,8 @@
-app [main, native] { pf: platform "../../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../../platform/main.roc" }
 
 import pf.Engine exposing [Elem]
-import pf.Win
+import pf.Grants
+import pf.Ui
 
 ## Minimal UI Automation fixture mounting a virtualized four-column data grid
 ## with 100,000 logical rows so bounded tree exposure, `IItemContainerProvider`,
@@ -9,7 +10,7 @@ import pf.Win
 main : Engine.Program({})
 main = Engine.program(|| Engine.state({}, |_| view()))
 
-native = Win.Features.use([Win.Features.grid])
+grants = Grants.use([Grants.grid])
 
 ## Logical row count mounted into the virtualized grid.
 row_count : U64
@@ -50,15 +51,15 @@ row_value : U64 -> Str
 row_value = |index| ((index * 7 + 13) % 1000).to_str()
 
 view : () -> Elem(Engine.In(Engine.Root, {}))
-view = || Win.Ui.window(
+view = || Ui.window(
 	{
 		title: Engine.const(Title("Virtual grid fixture")),
 		startup: { size: Size({ width: 760, height: 480 }) },
 	},
-	Win.Ui.vstack(
+	Ui.vstack(
 		{ padding: Uniform(16), spacing: 8 },
 		[
-			Win.Ui.data_grid(
+			Ui.data_grid(
 				{
 					label: "Virtual grid",
 					columns: [
@@ -74,11 +75,11 @@ view = || Win.Ui.window(
 					U64.to_str,
 					|row| {
 						index = row.item()
-						Win.Ui.grid_row([
-							Win.Ui.grid_cell(index.map(row_label), { column: "row" }),
-							Win.Ui.grid_cell(index.map(row_code), { column: "code" }),
-							Win.Ui.grid_cell(index.map(row_group), { column: "group" }),
-							Win.Ui.grid_cell(index.map(row_value), { column: "value" }),
+						Ui.grid_row([
+							Ui.grid_cell(index.map(row_label), { column: "row" }),
+							Ui.grid_cell(index.map(row_code), { column: "code" }),
+							Ui.grid_cell(index.map(row_group), { column: "group" }),
+							Ui.grid_cell(index.map(row_value), { column: "value" }),
 						])
 					},
 				),

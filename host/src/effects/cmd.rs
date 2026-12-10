@@ -1,4 +1,4 @@
-//! `Win.Cmd`: running other programs from worker tasks (plan §10).
+//! `Cmd`: running other programs from worker tasks (plan §10).
 //!
 //! The hosted functions are `roc_cmd_*` (`platform/CmdHost.roc`), reached
 //! only from `platform/Cmd.roc`, so an app that does not use `Cmd` links
@@ -7,7 +7,7 @@
 //! 1. the caller context: a worker task only (`Effect::Wait`, since each
 //!    call is a waiting effect). A preparation and the page get 254
 //!    `WrongContext`;
-//! 2. the grant: `Win.Features.cmd` in the sealed table, or 253
+//! 2. the grant: `Grants.cmd` in the sealed table, or 253
 //!    `NotPermitted`, and no process is created;
 //! 3. in a spec, whether `Cmd` is live (`(live-effects cmd)`). Otherwise the
 //!    spec's process simulator plays the program ([`simulated`]), given the
@@ -68,7 +68,7 @@ pub(crate) const CONTRACT: u8 = 121;
 /// The handle names no live process of this job: sent away, dropped, or
 /// a `spawn!` that failed (H's `Closed`).
 pub(crate) const CLOSED: u8 = 48;
-/// The app did not register `Win.Features.cmd` (D16).
+/// The app did not register `Grants.cmd` (D16).
 pub(crate) const NOT_PERMITTED: u8 = 253;
 pub(crate) const WRONG_CONTEXT: u8 = WrongContext::CODE;
 
@@ -84,7 +84,7 @@ thread_local! {
     static TEST_GRANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Stand in for an app that registered `Win.Features.cmd` on this thread.
+/// Stand in for an app that registered `Grants.cmd` on this thread.
 #[cfg(test)]
 pub(crate) fn grant_for_test(on: bool) {
     TEST_GRANT.set(on);
@@ -98,7 +98,7 @@ pub(crate) fn simulate_for_test(
     crate::spec::io::stand_in_for_test(io);
 }
 
-/// Whether the app registered `Win.Features.cmd`.
+/// Whether the app registered `Grants.cmd`.
 fn granted() -> bool {
     #[cfg(test)]
     if TEST_GRANT.get() {
@@ -321,7 +321,7 @@ fn mint_or_wait() -> Result<Token, u32> {
     }
 }
 
-/// The registration: `Win.Features.cmd`, with no grant. It makes the
+/// The registration: `Grants.cmd`, with no grant. It makes the
 /// process kind's table, so the reaper knows the kind before any process
 /// crosses the wire.
 #[unsafe(no_mangle)]

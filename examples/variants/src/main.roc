@@ -1,18 +1,19 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import Build
 import VariantsStyle
 import pf.Engine exposing [Elem, In, Root, State]
-import pf.Win
+import pf.Grants
+import pf.Ui
 
 main : Engine.Program(_)
 main = Engine.program(|| Engine.state(0.I64, view))
 
-native = Win.Features.use([])
+grants = Grants.none
 
 design = VariantsStyle.{}
 
-variant_badge : Build.Kind -> { label : Str, tone : Win.Ui.SemanticTone }
+variant_badge : Build.Kind -> { label : Str, tone : Ui.SemanticTone }
 variant_badge = |kind| match kind {
 	Release => { label: "Release", tone: Positive }
 	Development => { label: "Dev", tone: Warning }
@@ -24,29 +25,29 @@ view : State(In(Root, I64), I64) -> Elem(In(Root, I64))
 view = |_state| {
 	config = Build.config
 	badge = variant_badge(config.kind)
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
-			title: Engine.const(Win.Ui.WindowTitle.Title("Variants: ${config.label}")),
+			title: Engine.const(Ui.WindowTitle.Title("Variants: ${config.label}")),
 		},
-		Win.Ui.vstack(
+		Ui.vstack(
 			design.page,
 			[
-				Win.Ui.hstack(
+				Ui.hstack(
 					design.header,
 					[
-						Win.Ui.text_with(Engine.const(config.label), design.title),
-						Win.Ui.badge(Engine.const(badge.label), { tone: Engine.const(badge.tone) }),
+						Ui.text_with(Engine.const(config.label), design.title),
+						Ui.badge(Engine.const(badge.label), { tone: Engine.const(badge.tone) }),
 					],
 				),
-				Win.Ui.panel(
+				Ui.panel(
 					design.card,
-					Win.Ui.vstack(
+					Ui.vstack(
 						design.card_body,
 						[
-							Win.Ui.text(Engine.const("Service: ${config.service}")),
-							Win.Ui.divider({}),
-							Win.Ui.text_with(Engine.const("Values in this window come from Build.config, chosen when the executable was built."), design.caption),
+							Ui.text(Engine.const("Service: ${config.service}")),
+							Ui.divider({}),
+							Ui.text_with(Engine.const("Values in this window come from Build.config, chosen when the executable was built."), design.caption),
 						].concat(debug_panel(config)),
 					),
 				),
@@ -62,19 +63,19 @@ debug_panel = |config|
 	if config.debug_panel {
 		account = if (config.test_account.is_empty()) "none" else config.test_account
 		[
-			Win.Ui.divider({}),
-			Win.Ui.info_bar({
+			Ui.divider({}),
+			Ui.info_bar({
 				severity: Engine.const(Warning),
 				title: Engine.const("Development build active"),
 				message: Engine.const("Diagnostic tools are compiled into this variant only and are excluded from release builds."),
 			}),
-			Win.Ui.panel(
+			Ui.panel(
 				design.debug_card,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.debug_body,
 					[
-						Win.Ui.text_with(Engine.const("Debug panel"), design.section),
-						Win.Ui.text(Engine.const("Test account: ${account}")),
+						Ui.text_with(Engine.const("Debug panel"), design.section),
+						Ui.text(Engine.const("Test account: ${account}")),
 					],
 				),
 			),

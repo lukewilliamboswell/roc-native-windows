@@ -559,7 +559,7 @@ pub(super) fn job_effect<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Build the heap-stored [`JobBody`] for one attempt of `request`, wired
-/// through `roc_windows_register_workers` so apps without `Win.Features.workers`
+/// through `roc_windows_register_workers` so apps without `Grants.workers`
 /// do not link worker Roc FFI entry points.
 pub(crate) fn make_request_body(
     request: Arc<JobRequest>,

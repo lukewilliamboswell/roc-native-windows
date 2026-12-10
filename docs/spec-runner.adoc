@@ -151,7 +151,7 @@ committed frame at an integer pixel coordinate from the upper left.
 Primitive scenes, such as a canvas, take wheel, pinch and drag gestures.
 They go through the same normalization as real input, with no OS
 in between. The locator names the primitive, usually with
-`(test-id ...)` matching `Ui.canvas`'s `test_id` or `Engine.test_id`.
+`(test-id ...)` matching `Canvas.view`'s `test_id` or `Engine.test_id`.
 Positions are permille of its box, 0–1000 per axis. Note that this
 differs from the 0–10000 used by the pointer steps above.
 
@@ -523,7 +523,7 @@ to an app reading only stdout stalls in the spec as it would for real.
 
 A simulated program is checked as a real launch is, in the same order:
 the caller must be a worker task, the app must register
-`Win.Features.cmd`, and the shell's own refusals still apply (a batch
+`Grants.cmd`, and the shell's own refusals still apply (a batch
 file, a NUL in an argument, a slice of a file passed to `arg_file`, a
 packaged file the catalog does not declare). Only then is the fixture
 asked. Its process is a `Process` like any other: it moves when a task

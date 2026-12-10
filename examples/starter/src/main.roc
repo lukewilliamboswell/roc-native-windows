@@ -1,22 +1,23 @@
-app [main, native] { logic: "../logic/main.roc", pf: platform "../../../platform/main.roc" }
+app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform/main.roc" }
 
 import ReadingStyle
 import logic.ReadingList
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Grants
+import pf.Ui
 
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
-native = Win.Features.use([Win.Features.image_codecs])
+grants = Grants.use([Grants.image_codecs])
 
 store = Engine.store(
 	ReadingRoom,
 	{
 		draft: Engine.cell(""),
 		items: Engine.cell(ReadingList.empty),
-		filter: Engine.cell(Win.Ui.Selection.Selected("all")),
-		selected: Engine.cell(Win.Ui.Selection.NoSelection),
+		filter: Engine.cell(Ui.Selection.Selected("all")),
+		selected: Engine.cell(Ui.Selection.NoSelection),
 		sorted: Engine.cell(Bool.False),
 	}.Engine.Cells,
 )
@@ -88,26 +89,26 @@ view = || {
 		Ok(item) => [change(Remove(item.title)), cells.selected.set(NoSelection)]
 		Err(_) => []
 	}
-	content = Win.Ui.vstack(
+	content = Ui.vstack(
 		design.page,
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.heading,
 				[
-					Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Decorative, width: 40, height: 40 }),
-					Win.Ui.text_with("Reading list", design.page_title),
-					Win.Ui.spacer(),
-					Win.Ui.badge(badge_label, { tone: badge_tone }),
+					Ui.asset_image(Engine.const(Ui.asset("app-art")), { description: Decorative, width: 40, height: 40 }),
+					Ui.text_with("Reading list", design.page_title),
+					Ui.spacer(),
+					Ui.badge(badge_label, { tone: badge_tone }),
 				],
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.entry_panel,
-				Win.Ui.hstack(
+				Ui.hstack(
 					design.entry,
 					[
-						Win.Ui.flex(
+						Ui.flex(
 							1,
-							Win.Ui.text_field(
+							Ui.text_field(
 								draft,
 								{
 									label: "Title",
@@ -117,7 +118,7 @@ view = || {
 								},
 							),
 						),
-						Win.Ui.button(
+						Ui.button(
 							"Add",
 							{
 								emphasis: Accent,
@@ -131,27 +132,27 @@ view = || {
 					],
 				),
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.browse_panel,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.browse,
 					[
-						Win.Ui.combo_box(
+						Ui.combo_box(
 							{
 								label: "Status filter",
 								selected: filter,
 								on_select: Engine.handle(|value| [cells.filter.set(value)]),
 							},
-							Win.Ui.options([
+							Ui.options([
 								{ key: "all", label: "All statuses" },
 								{ key: "unread", label: "Unread" },
 								{ key: "read", label: "Read" },
 							]),
 						),
-						Win.Ui.toolbar(
+						Ui.toolbar(
 							{ label: "Reading list actions" },
 							[
-								Win.Ui.toolbar_button(
+								Ui.toolbar_button(
 									toggle_label,
 									{
 										key: "mark",
@@ -161,8 +162,8 @@ view = || {
 										on_press: Engine.handle_by(active, toggle_selected),
 									},
 								),
-								Win.Ui.toolbar_separator(),
-								Win.Ui.toolbar_button(
+								Ui.toolbar_separator(),
+								Ui.toolbar_button(
 									"Remove",
 									{
 										key: "remove",
@@ -177,9 +178,9 @@ view = || {
 					],
 				),
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.list_panel,
-				Win.Ui.context_menu(
+				Ui.context_menu(
 					[
 						MenuAction({
 							key: "toggle-read",
@@ -195,7 +196,7 @@ view = || {
 							on_select: Engine.handle_by(active, remove_selected),
 						}),
 					],
-					Win.Ui.list_view(
+					Ui.list_view(
 						{
 							label: "Titles",
 							visible_rows: 6,
@@ -216,11 +217,11 @@ view = || {
 								|row| {
 									item = row.item()
 									title = item.map(|entry| entry.title)
-									Win.Ui.list_row(
+									Ui.list_row(
 										{ key: title },
 										[
-											Win.Ui.list_cell(title, { column: "title" }),
-											Win.Ui.list_cell(
+											Ui.list_cell(title, { column: "title" }),
+											Ui.list_cell(
 												item.map(|entry| if (entry.read) "Read" else "Unread"),
 												{
 													column: "status",
@@ -240,7 +241,7 @@ view = || {
 	)
 	visible_count = visible_items.map(|list| "${list.len().to_str()} visible")
 	unread_count = items.map(|list| "${ReadingList.remaining(list).to_str()} unread")
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
 			status_bar: StatusBar({ text: visible_count, trailing: [{ text: unread_count }] }),

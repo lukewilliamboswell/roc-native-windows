@@ -1,15 +1,17 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import CmdStyle
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Cmd
+import pf.Grants
+import pf.Ui
 import pf.Worker
 
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([follow_tool.registration(), report.registration(), hash_file.registration()])
 
 ## `cmd` lets the app run programs; `files` gives it the file picker; `clipboard` copies digests.
-native = Win.Features.use([Win.Features.workers, Win.Features.cmd, Win.Features.files, Win.Features.clipboard])
+grants = Grants.use([Grants.workers, Grants.cmd, Grants.files, Grants.clipboard])
 
 # ── 1. A bundled tool, followed as it runs ─────────────────────────────
 
@@ -17,11 +19,11 @@ native = Win.Features.use([Win.Features.workers, Win.Features.cmd, Win.Features.
 ## code.
 Progress : [Line(Str), Exited(I32)]
 
-FollowError : [Run(Win.Cmd.RunError), Read(Win.Cmd.LineError), Wait(Win.Cmd.IoError)]
+FollowError : [Run(Cmd.RunError), Read(Cmd.LineError), Wait(Cmd.IoError)]
 
-ReportError : [Run(Win.Cmd.RunError), ScriptExited({ exit_code : I32, stderr : Str })]
+ReportError : [Run(Cmd.RunError), ScriptExited({ exit_code : I32, stderr : Str })]
 
-HashError : [Run(Win.Cmd.RunError), NoDigest, CertutilExited({ exit_code : I32, stdout : Str })]
+HashError : [Run(Cmd.RunError), NoDigest, CertutilExited({ exit_code : I32, stdout : Str })]
 
 ## Runs `assets/progress.exe` (declared as `progress` in assets.json) and
 ## sends each line it prints as it arrives, then its exit code. Stopping
@@ -29,7 +31,7 @@ HashError : [Run(Win.Cmd.RunError), NoDigest, CertutilExited({ exit_code : I32, 
 follow_tool : Worker.StreamTask({}, Progress, FollowError)
 follow_tool = Worker.stream({
 	name: "roc-native-windows.example/cmd/progress",
-	run!: |{}| match Win.Cmd.asset("progress").args(["6", "400"]).stderr(MergeStdout).spawn!() {
+	run!: |{}| match Cmd.asset("progress").args(["6", "400"]).stderr(MergeStdout).spawn!() {
 		Ok(process) => {
 			# `Stream.map` takes a lambda, not a named function.
 			lines = process.stdout_lines().map(|line| line.map_ok(|text| Line(text)).map_err(|problem| Read(problem)))
@@ -64,7 +66,7 @@ report : Worker.Task({}, List(Str), ReportError)
 report = Worker.task({
 	name: "roc-native-windows.example/cmd/report",
 	run!: |{}| {
-		command = Win.Cmd.new("powershell.exe")
+		command = Cmd.new("powershell.exe")
 			.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
 			.arg_asset("system-report")
 		match command.output!() {
@@ -82,7 +84,7 @@ report = Worker.task({
 hash_file : Worker.Task(Engine.File, Str, HashError)
 hash_file = Worker.task({
 	name: "roc-native-windows.example/cmd/hash",
-	run!: |file| match Win.Cmd.new("certutil.exe").args(["-hashfile"]).arg_file(file).args(["SHA256"]).output!() {
+	run!: |file| match Cmd.new("certutil.exe").args(["-hashfile"]).arg_file(file).args(["SHA256"]).output!() {
 		Ok({ exit_code: 0, stdout, stderr: _ }) => text_lines(stdout).keep_oks(|line| sha256_digest(line)).first().map_err(|_| NoDigest)
 		Ok({ exit_code, stdout, stderr: _ }) => Err(CertutilExited({ exit_code, stdout: Str.from_utf8_lossy(stdout).trim() }))
 		Err(problem) => Err(Run(problem))
@@ -108,9 +110,9 @@ text_lines : List(U8) -> List(Str)
 text_lines = |bytes| Str.from_utf8_lossy(bytes).split_on("\n").map(|line| line.trim()).drop_if(|line| line.is_empty())
 
 ## What the page says about a program that did not run.
-could_not_run : Win.Cmd.RunError -> Str
+could_not_run : Cmd.RunError -> Str
 could_not_run = |problem| match problem {
-	NotPermitted => "The app does not register Win.Features.cmd."
+	NotPermitted => "The app does not register Grants.cmd."
 	NotFound => "The program is not there."
 	TooManyProcesses({ limit }) => "The app already runs ${limit.to_str()} programs."
 	Unavailable(code) => "Windows could not start the program (error ${code.to_str()})."
@@ -199,51 +201,51 @@ view = || {
 	}.Signal.map(|state| state)
 	status_text = badges.map(window_status_summary)
 	status_trailing = badges.map(window_status_trailing)
-	content = Win.Ui.vstack(
+	content = Ui.vstack(
 		design.page,
 		[
-			Win.Ui.vstack(
+			Ui.vstack(
 				design.header,
 				[
-					Win.Ui.text_with("Run other programs", design.title),
-					Win.Ui.text_with("Three ways an app uses Win.Cmd from a worker task. Each command runs as you, with no shell between the app and the program.", design.subtitle),
+					Ui.text_with("Run other programs", design.title),
+					Ui.text_with("Three ways an app uses Cmd from a worker task. Each command runs as you, with no shell between the app and the program.", design.subtitle),
 				],
 			),
-			Win.Ui.vstack(design.cards, [tool_card(design), report_card(design), hash_card(design)]),
+			Ui.vstack(design.cards, [tool_card(design), report_card(design), hash_card(design)]),
 		],
 	)
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
 			status_bar: StatusBar({ text: status_text, trailing: [{ text: status_trailing, width: 132 }] }),
 		},
-		Win.Ui.scroll_view({}, content),
+		Ui.scroll_view({}, content),
 	)
 }
 
 ## A card: its title and badge, what it runs, an explanation, then its body.
 card : CmdStyle, Str, Signal(ctx, CardBadge), Str, Str, List(Elem(ctx)) -> Elem(ctx)
-card = |design, title, badge, command_line, explanation, body| Win.Ui.panel(
+card = |design, title, badge, command_line, explanation, body| Ui.panel(
 	design.card,
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.card_body,
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.card_header,
 				[
-					Win.Ui.text_with(Engine.const(title), design.card_title),
-					Win.Ui.badge(badge.map(badge_label), { tone: badge.map(badge_tone) }),
+					Ui.text_with(Engine.const(title), design.card_title),
+					Ui.badge(badge.map(badge_label), { tone: badge.map(badge_tone) }),
 				],
 			),
-			Win.Ui.text_with(Engine.const(command_line), design.command_line),
-			Win.Ui.text_with(Engine.const(explanation), design.explanation),
+			Ui.text_with(Engine.const(command_line), design.command_line),
+			Ui.text_with(Engine.const(explanation), design.explanation),
 		].concat(body),
 	),
 )
 
 tool_card = |design| {
 	run = cells.tool.signal()
-	progress = run.map(|now| if (now.running) Win.Ui.Progress.Indeterminate else Win.Ui.Progress.Idle)
+	progress = run.map(|now| if (now.running) Ui.Progress.Indeterminate else Ui.Progress.Idle)
 	card(
 		design,
 		"A bundled tool, as it runs",
@@ -251,10 +253,10 @@ tool_card = |design| {
 		"progress.exe 6 400",
 		"The tool ships in the app's assets. A streaming task sends each line to the page as the tool prints it.",
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.actions,
 				[
-					Win.Ui.button(
+					Ui.button(
 						"Run tool",
 						{
 							emphasis: Accent,
@@ -271,7 +273,7 @@ tool_card = |design| {
 							),
 						},
 					),
-					Win.Ui.button(
+					Ui.button(
 						"Stop",
 						{
 							emphasis: Subtle,
@@ -288,21 +290,21 @@ tool_card = |design| {
 							),
 						},
 					),
-					Win.Ui.progress_ring(progress, { label: "Bundled tool activity", size: 20 }),
+					Ui.progress_ring(progress, { label: "Bundled tool activity", size: 20 }),
 				],
 			),
-			Win.Ui.status_text(cells.tool_status.signal(), { text: design.status }),
-			Win.Ui.panel(
+			Ui.status_text(cells.tool_status.signal(), { text: design.status }),
+			Ui.panel(
 				design.well,
-				Win.Ui.scroll_view(
+				Ui.scroll_view(
 					design.output,
-					Win.Ui.vstack(
+					Ui.vstack(
 						design.output_lines,
 						[
 							Engine.each(
 								cells.tool_lines.signal(),
 								|line| line.key,
-								|row| Win.Ui.text_with(row.item().map(|line| line.text), design.output_line),
+								|row| Ui.text_with(row.item().map(|line| line.text), design.output_line),
 							),
 						],
 					),
@@ -333,7 +335,7 @@ tool_card = |design| {
 
 report_card = |design| {
 	run = cells.report.signal()
-	progress = run.map(|now| if (now.running) Win.Ui.Progress.Indeterminate else Win.Ui.Progress.Idle)
+	progress = run.map(|now| if (now.running) Ui.Progress.Indeterminate else Ui.Progress.Idle)
 	card(
 		design,
 		"A bundled PowerShell script",
@@ -341,10 +343,10 @@ report_card = |design| {
 		"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File system-report.ps1",
 		"The script ships in the app's assets. -File passes its path, not code, and Bypass applies to this one run only.",
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.actions,
 				[
-					Win.Ui.button(
+					Ui.button(
 						"Run script",
 						{
 							emphasis: Accent,
@@ -360,19 +362,19 @@ report_card = |design| {
 							),
 						},
 					),
-					Win.Ui.progress_ring(progress, { label: "PowerShell script activity", size: 20 }),
+					Ui.progress_ring(progress, { label: "PowerShell script activity", size: 20 }),
 				],
 			),
-			Win.Ui.status_text(cells.report_status.signal(), { text: design.status }),
-			Win.Ui.panel(
+			Ui.status_text(cells.report_status.signal(), { text: design.status }),
+			Ui.panel(
 				design.well,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.facts,
 					[
 						Engine.each(
 							cells.report_lines.signal(),
 							|line| line.key,
-							|row| Win.Ui.text_with(row.item().map(|line| line.text), design.fact),
+							|row| Ui.text_with(row.item().map(|line| line.text), design.fact),
 						),
 					],
 				),
@@ -401,7 +403,7 @@ report_card = |design| {
 }
 
 hash_card = |design| {
-	hash_progress = cells.hash_badge.signal().map(|state| if (state == Running) Win.Ui.Progress.Indeterminate else Win.Ui.Progress.Idle)
+	hash_progress = cells.hash_badge.signal().map(|state| if (state == Running) Ui.Progress.Indeterminate else Ui.Progress.Idle)
 	card(
 		design,
 		"An installed program, on a file you pick",
@@ -409,10 +411,10 @@ hash_card = |design| {
 		"certutil.exe -hashfile <file> SHA256",
 		"certutil comes with Windows. The picked file reaches it by path, as one argument.",
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.actions,
 				[
-					Win.Ui.file_button(
+					Ui.file_button(
 						"Choose a file…",
 						{
 							emphasis: Accent,
@@ -433,7 +435,7 @@ hash_card = |design| {
 							),
 						},
 					),
-					Win.Ui.copy_button(
+					Ui.copy_button(
 						"Copy SHA-256",
 						{
 							icon: Engine.const(IconGlyph(Copy)),
@@ -443,12 +445,12 @@ hash_card = |design| {
 							on_result: Engine.handle(|result| [cells.hash_copy_status.set(copy_result_message(result))]),
 						},
 					),
-					Win.Ui.progress_ring(hash_progress, { label: "File hashing activity", size: 20 }),
+					Ui.progress_ring(hash_progress, { label: "File hashing activity", size: 20 }),
 				],
 			),
-			Win.Ui.status_text(cells.hash_status.signal(), { text: design.status }),
-			Win.Ui.panel(design.well, Win.Ui.text_with(cells.hash_digest.signal(), design.digest)),
-			Win.Ui.status_text(cells.hash_copy_status.signal(), { text: design.copy_feedback }),
+			Ui.status_text(cells.hash_status.signal(), { text: design.status }),
+			Ui.panel(design.well, Ui.text_with(cells.hash_digest.signal(), design.digest)),
+			Ui.status_text(cells.hash_copy_status.signal(), { text: design.copy_feedback }),
 			Engine.watch_latest(
 				cells.hash.signal(),
 				|request| match request {
@@ -488,7 +490,7 @@ badge_label = |state| match state {
 	Failed => "Failed"
 }
 
-badge_tone : CardBadge -> Win.Ui.SemanticTone
+badge_tone : CardBadge -> Ui.SemanticTone
 badge_tone = |state| match state {
 	Idle => Secondary
 	Running => Accent
@@ -498,7 +500,7 @@ badge_tone = |state| match state {
 	Failed => Critical
 }
 
-copy_result_message : Win.Ui.CopyResult -> Str
+copy_result_message : Ui.CopyResult -> Str
 copy_result_message = |result| match result {
 	Copied => "SHA-256 copied to clipboard."
 	TooLarge => "Digest is too large to copy."
@@ -517,7 +519,7 @@ window_status_summary = |{ tool, report: report_state, hash }| {
 		"Running ${Str.join_with(active, ", ")}…"
 	} else {
 		done = [tool, report_state, hash].count_if(|state| state == Exited(0))
-		if (done == 0) "Ready · 3 Win.Cmd tasks" else "${done.to_str()} of 3 tasks exited 0"
+		if (done == 0) "Ready · 3 Cmd tasks" else "${done.to_str()} of 3 tasks exited 0"
 	}
 }
 

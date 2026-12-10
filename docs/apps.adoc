@@ -167,7 +167,7 @@ the executable. Rely on that for size, not secrecy: see
 
 A file the app opens by name at run time is a packaged asset
 (<<packaged-assets>>): it is installed beside the EXE and the app reads it
-with `Win.asset`. A file import is a value inside the program, so nothing
+with `Ui.asset`. A file import is a value inside the program, so nothing
 is installed and nothing can be swapped after the build.
 
 Known issue: with the tested compiler, when a crashing compile-time
@@ -308,7 +308,7 @@ main = Engine.program_store(
 
 Because declared values arrive in `Boot.Facts` before the first frame mounts,
 views and stores can act on them immediately with no loading flash and no
-`Win.Features.cmd` registration. `Engine.environment({})` refreshes deliver
+`Grants.cmd` grant. `Engine.environment({})` refreshes deliver
 the same startup snapshot.
 
 * **Lookup and spelling.** Windows environment variable lookup is
@@ -331,7 +331,7 @@ the same startup snapshot.
   printing them with `dbg` if users may share Observatory captures
   (xref:observatory.adoc#observatory-privacy[Observatory privacy]).
 * **No capability escalation.** Declared environment variables are read-only
-  application data. They never grant or extend `Win.Features` authority
+  application data. They never grant or extend `Grants` authority
   (`http` origins, `tcp` endpoints, `cmd` or `files`), which remains sealed
   in source at startup.
 
@@ -368,47 +368,49 @@ travel with the new code. To preview a shipping build, run `build` and launch
 `build/<target>/<app>.exe`.
 
 [#native-features]
-== Select native features
+== Select capability grants
 
-Export `native` alongside `main` in the app header. Keep the configuration
-pure by listing registrations from `Win.Features` in `Win.Features.use`.
+Export `grants` alongside `main` in the app header. Keep the configuration
+pure by listing grants from `Grants` in `Grants.use`, or set
+`grants = Grants.none` for a zero-authority app.
 For an app that fetches HTTP responses and displays packaged images, use
 the following configuration.
 
 [source,roc]
 ----
-native = Win.Features.use([Win.Features.http({ origins: ["https://api.example.com"] }), Win.Features.image_codecs])
+grants = Grants.use([Grants.http({ origins: ["https://api.example.com"] }), Grants.image_codecs])
 ----
 
-The platform runs the selected registrations before mounting the UI.
-A registration is opaque: only `Win.Features` builds one, and app code can
+The platform runs the selected grant registrations before mounting the UI.
+A grant is opaque: only `Grants` builds one, and app code can
 neither make its own nor run one. Use
-`Win.Features.use([])` for an app that only needs the core Win32 controls.
+`Grants.none` for an app that only needs the core Fluent 2 controls and
+vector `Canvas` rendering.
 The core includes native accessibility, keyboard input, signals, and app
 settings. The linker can discard optional implementations when the app
-omits their registration. Every configuration uses the same platform
+omits their grant. Every configuration uses the same platform
 package and build commands.
 
 [cols="1,3",options="header"]
 |===
-| Registration | Use it for
-| `Win.Features.clipboard` | Copy buttons that write plain text.
-| `Win.Features.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.
-| `Win.Features.direct3d` | Shader views and their image textures. Includes image codecs.
-| `Win.Features.files` | Native file and folder pickers, drops, file operations, and folder listings.
-| `Win.Features.grid` | Editable data grids with their accessibility provider.
-| `Win.Features.http({ origins })` | Native HTTP requests to exactly the origins listed.
-| `Win.Features.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
-| `Win.Features.taskbar` | Progress on the Windows taskbar button.
-| `Win.Features.tcp({ endpoints })` | TCP and TLS connections from worker tasks to the endpoints listed.
-| `Win.Features.workers` | Background Roc workers declared through `with_workers`.
+| Grant | Use it for
+| `Grants.clipboard` | Copy buttons and `Clipboard` commands that write plain text.
+| `Grants.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.
+| `Grants.direct3d` | Shader views and their image textures. Includes image codecs.
+| `Grants.files` | Native file and folder pickers, drops, file operations, and folder listings (`Files`).
+| `Grants.grid` | Editable data grids with their accessibility provider.
+| `Grants.http({ origins })` | Native HTTP requests (`Engine.http`) to exactly the origins listed.
+| `Grants.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
+| `Grants.taskbar` | Progress on the Windows taskbar button.
+| `Grants.tcp({ endpoints })` | TCP and TLS connections from worker tasks (`Tcp`) to the endpoints listed.
+| `Grants.workers` | Background Roc workers (`Worker`) declared through `with_workers`.
 |===
 
 [#http-capabilities]
 === Grant HTTP origins
 
 The app can use HTTP only for the exact origins listed in
-`Win.Features.http({ origins })`. Write each as a scheme, an ASCII DNS
+`Grants.http({ origins })`. Write each as a scheme, an ASCII DNS
 name or IPv4 address, and an optional port. An omitted port uses the
 scheme's default. An origin grants all paths at that scheme, host and
 port. Apps without the registration can still use native pickers,
@@ -432,7 +434,7 @@ describes a distinct policy result.
 === Grant TCP endpoints
 
 Worker tasks can open TCP connections (<<tcp>>) only to the endpoints
-listed in `Win.Features.tcp({ endpoints })`. Use the narrowest form that
+listed in `Grants.tcp({ endpoints })`. Use the narrowest form that
 fits.
 
 [cols="1,3",options="header"]
@@ -459,7 +461,7 @@ A wildcard is a large grant. With `AnyHostOn` or `AnyEndpoint`, any code
 in the app, its dependencies included, can reach any host the machine
 can, and the target may come from data the app does not trust.
 `AnyHostOn(443)` lets code speak HTTPS by hand, so the exact origins of
-`Win.Features.http` then limit only that feature, not the app.
+`Grants.http` then limit only that feature, not the app.
 
 The host checks the list when the app starts. More than 64 endpoints, a
 malformed host, a port of 0, or the same endpoint listed twice in any
@@ -481,7 +483,7 @@ so do not read origins from one.
 ----
 api_origins = ["https://api.example.com"]
 
-native = Win.Features.use([Win.Features.http({ origins: api_origins })])
+grants = Grants.use([Grants.http({ origins: api_origins })])
 ----
 
 [source,roc]
@@ -492,9 +494,9 @@ api_origins = match Build.config.kind {
 }
 ----
 
-To move a project to this platform version, add `native` to `app [main,
-native]` and select the registrations used by the project. Both `init`
-templates supply the configuration for their own features.
+To move a project to this platform version, export `grants` in `app [main,
+grants]` and list the grants used by the project (or `Grants.none`). Both `init`
+templates supply the grants for their own capabilities.
 
 [#test-an-app]
 == Check an app
@@ -540,7 +542,7 @@ and multiply linked entries, and stages replacements in the same directory.
 [#copy-text]
 == Copy text from an app action
 
-Use `Win.Ui.copy_button(title, { text, on_result })` for a custom Copy command.
+Use `Ui.copy_button(title, { text, on_result })` for a custom Copy command.
 The native button copies its current text once when the user activates it.
 The host checks plain text, including Windows line endings, against a
 64 KiB UTF-16 limit before touching the clipboard. The result is
@@ -651,14 +653,14 @@ user action.
 [#background-workers]
 == Run background workers and preparations
 
-Register `Win.Features.workers` in `native` and attach each task's
+Grant `Grants.workers` in `grants` and attach each task's
 registration to `main` with `Program.with_workers` to move CPU-heavy parsing,
-calculations, file I/O (`Files.build!`, `file.contents!`), `Win.Tcp`, or
-`Win.Cmd` off the UI thread.
+calculations, file I/O (`Files.build!`, `file.contents!`), `Tcp`, or
+`Cmd` off the UI thread.
 
 [source,roc]
 ----
-native = Win.Features.use([Win.Features.workers])
+grants = Grants.use([Grants.workers])
 
 summarise : Worker.Task(Str, U64, Str)
 summarise = Worker.task({
@@ -787,12 +789,12 @@ has no timeout unless its props give one.
 [#run-programs]
 == Run other programs
 
-A worker task can run other programs with `Win.Cmd`. Register
-`Win.Features.cmd` in `native` first:
+A worker task can run other programs with `Cmd`. Grant
+`Grants.cmd` in `grants` first:
 
 [source,roc]
 ----
-native = Win.Features.use([Win.Features.workers, Win.Features.cmd])
+grants = Grants.use([Grants.workers, Grants.cmd])
 ----
 
 === What the grant means
@@ -816,10 +818,10 @@ start.
 
 Start a command from a program, then add arguments and settings:
 
-* `Win.Cmd.new(program)` runs a program on the machine. Give a full path,
+* `Cmd.new(program)` runs a program on the machine. Give a full path,
   or a name that the platform looks for in the folders on the `PATH` the
   app started with. It tries the name as written, then with `.exe` added.
-* `Win.Cmd.asset(name)` runs a program packaged with the app, by its name
+* `Cmd.asset(name)` runs a program packaged with the app, by its name
   in `assets.json` (<<packaged-assets>>).
 * `args(list)` adds arguments, and `arg_asset(name)` adds the real path of
   a packaged file. Each argument reaches the program exactly as written.
@@ -849,7 +851,7 @@ error output:
 
 [source,roc]
 ----
-match Win.Cmd.new("git").args(["status", "--short"]).cwd(folder).output!() {
+match Cmd.new("git").args(["status", "--short"]).cwd(folder).output!() {
 	Ok({ exit_code: 0, stdout, stderr: _ }) => Ok(Str.from_utf8_lossy(stdout))
 	Ok({ exit_code, stdout: _, stderr }) => Err(Failed(exit_code, Str.from_utf8_lossy(stderr)))
 	Err(problem) => Err(CouldNotRun(problem))
@@ -901,7 +903,7 @@ A tool that ships with the app. Declare it in `assets.json`, for example
 [source,roc]
 ----
 convert! = |input| {
-	process = Win.Cmd.asset("converter").arg_file(input).stderr(MergeStdout).spawn!()?
+	process = Cmd.asset("converter").arg_file(input).stderr(MergeStdout).spawn!()?
 	Ok(process.stdout_lines().map(|line| parse_progress(line)))
 }
 ----
@@ -917,7 +919,7 @@ PowerShell:
 
 [source,roc]
 ----
-Win.Cmd.new("powershell.exe")
+Cmd.new("powershell.exe")
 	.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
 	.arg_asset("report")
 	.args(["-Month", month])
@@ -938,17 +940,17 @@ A program on the machine, run on a file the user chose:
 
 [source,roc]
 ----
-Win.Cmd.new("notepad.exe").arg_file(chosen).spawn!()
+Cmd.new("notepad.exe").arg_file(chosen).spawn!()
 ----
 
 The example runs `certutil.exe -hashfile` on a file from
-`Win.Ui.file_button` and reads the digest from `output!`.
+`Ui.file_button` and reads the digest from `output!`.
 
 === Errors
 
 A run that fails answers a `RunError`:
 
-* `NotPermitted`: the app did not register `Win.Features.cmd`.
+* `NotPermitted`: the app did not grant `Grants.cmd`.
 * `WrongContext`: the call was not made in a worker task.
 * `NotFound`: there is no such program or packaged file.
 * `BatchFile`: the program is a batch file.
@@ -969,27 +971,27 @@ process was sent away or its input is closed, `WrongContext`, or
 In a spec, no program runs unless the spec's `setup` has
 `(live-effects cmd)`. Without it, a `process-fixture` scripts what each
 program prints and how it ends, and a program with no fixture answers
-`Unavailable(160)`. The app must still register `Win.Features.cmd`. See
+`Unavailable(160)`. The app must still grant `Grants.cmd`. See
 "Simulate connections and processes" in the spec runner guide, and
 `record-fixtures` to record a fixture from the real program.
 
 [#tcp]
 == Open TCP connections
 
-A worker task opens a connection with `Win.Tcp`, to an endpoint the app
+A worker task opens a connection with `Tcp`, to an endpoint the app
 granted (<<tcp-endpoints>>). Lead with `connect_tls!`: the connection is
 encrypted and verified from the first byte. The TCP example
 (`examples/tcp`) shows each part of this section in one app.
 
 [source,roc]
 ----
-native = Win.Features.use([Win.Features.workers, Win.Features.tcp({ endpoints: [Exact("ldap.example.com", 636)] })])
+grants = Grants.use([Grants.workers, Grants.tcp({ endpoints: [Exact("ldap.example.com", 636)] })])
 
 who : Worker.Task({}, Str, Str)
 who = Worker.task({
 	name: "example/who",
 	run!: |{}| {
-		connection = Win.Tcp.connect_tls!({ host: "ldap.example.com", port: 636 }) ? |problem| Str.inspect(problem)
+		connection = Tcp.connect_tls!({ host: "ldap.example.com", port: 636 }) ? |problem| Str.inspect(problem)
 		connection.write!(bind_request) ? |problem| Str.inspect(problem)
 		reply = connection.read!(4096) ? |problem| Str.inspect(problem)
 		Ok(describe(reply))
@@ -1080,9 +1082,9 @@ Paths are relative to `assets/`.
 }
 ----
 
-Import `pf.Win` and pass `Win.asset("logo")` to a control that accepts an
+Import `pf.Ui` and pass `Ui.asset("logo")` to a control that accepts an
 asset path. For an image's signal parameter, use
-`Engine.const(Win.asset("logo"))` when the image is fixed. Use the same
+`Engine.const(Ui.asset("logo"))` when the image is fixed. Use the same
 lookup for a command icon, shader, texture, or font. Existing literal
 paths still work and remain useful for computed paths.
 

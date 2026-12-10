@@ -831,7 +831,7 @@ impl Jobs {
     }
 }
 
-/// A fixture cannot grant: without `Win.Features.cmd`, a program the spec
+/// A fixture cannot grant: without `Grants.cmd`, a program the spec
 /// scripts still answers `NotPermitted`, and its run is not used.
 #[test]
 fn a_fixture_cannot_grant() {

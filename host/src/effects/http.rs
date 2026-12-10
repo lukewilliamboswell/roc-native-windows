@@ -581,7 +581,7 @@ pub(super) fn failure(message: &str) -> Vec<u8> {
 pub(super) fn policy_denied() -> Vec<u8> {
     // TODO return the dedicated HTTP denial when the pinned Signals codec supports it.
     // https://gist.github.com/lukewilliamboswell/92c68a01222f8d36c1ddc893762d481d
-    failure("HTTP origin is not granted in this app's Win.Features.http")
+    failure("HTTP origin is not granted in this app's Grants.http")
 }
 
 pub(super) fn encode_response<'a>(
@@ -640,7 +640,7 @@ mod tests {
         .unwrap_err();
         assert!(
             error.starts_with(
-                "native entry 1, Win.Features.http, cannot be registered: \"ftp://bad.test\""
+                "grants entry 1, Grants.http, cannot be registered: \"ftp://bad.test\""
             ),
             "{error}"
         );

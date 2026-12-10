@@ -8,8 +8,12 @@ import ServiceWire
 import WorkerRuntime
 import engine.Engine as SharedEngine
 
-## The Windows platform Engine API forwards to the roc-signals 0.9.0 engine package.
-
+## Reactive state, signals, stores, tables, queries, HTTP, storage, and app lifecycle.
+##
+## **When to use:** Every application uses `Engine` to declare `main`, manage state
+## (`Signal`, `Cell`, `Table`, `OrderedTable`), handle events, and run async effects.
+## **Where to start:** Build `main` with `Engine.program` or `Engine.program_store`,
+## hold reactive state in `Engine.cell` / `Engine.store`, and derive views with `map`.
 Engine := [].{
 
 	## Validated element tag name.

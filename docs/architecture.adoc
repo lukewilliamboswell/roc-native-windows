@@ -177,8 +177,8 @@ worker. A failed copy shows its error once the copy ends.
 
 Some effects take time because they wait on the outside world: a timer,
 a socket, another program. A worker task calls them, and its job parks
-until the answer comes. Today they are `System.sleep!`, every `Win.Tcp`
-call and every `Win.Cmd` call. A streaming task waits the same way when
+until the answer comes. Today they are `System.sleep!`, every `Tcp`
+call and every `Cmd` call. A streaming task waits the same way when
 the page falls behind, and so does an open at a handle cap. The rules
 below hold for all of them. Each names the code that enforces it.
 
@@ -278,7 +278,7 @@ Enforced by `host_policy::context::Effect::permits` and its shell,
 === Authority is granted at registration and checked first
 
 A feature's authority comes from its registration in `native`, such as
-`Win.Features.tcp({ endpoints })`. The startup pass checks every grant
+`Grants.tcp({ endpoints })`. The startup pass checks every grant
 and seals the table, and nothing extends it later (<<native-linking>>).
 Each call checks the grant in the host before it looks up a name, opens
 a socket, starts a process, takes a slot or plays a spec fixture. A
@@ -301,7 +301,7 @@ host's policy check makes, so a fixture cannot grant.
 
 === Some features cannot be confined
 
-`Win.Features.cmd` carries no list. With it, the app and every package
+`Grants.cmd` carries no list. With it, the app and every package
 it depends on can run any program, with any arguments, as the user. The
 author owns what the app runs. The platform promises three things only:
 an app without the registration cannot start a process and does not link
@@ -618,10 +618,10 @@ creation only in the apps that use them.
 [#native-linking]
 == Link native features at startup
 
-An app's pure `native` configuration lists the features it uses. Each
-entry is an opaque registration that only `Win.Features` builds, and a
-registration that grants access carries its grant, such as the origins of
-`Win.Features.http({ origins })`. Before it creates the effect runtime or
+An app's pure `grants` configuration lists the capabilities it uses. Each
+entry is an opaque grant that only `Grants` builds, and a
+grant that scopes access carries its policy, such as the origins of
+`Grants.http({ origins })`. Before it creates the effect runtime or
 mounts the first view, the host runs the registrations on the UI thread
 in their own startup pass. Each one installs its feature's function
 pointers or factories and hands the host its grant.
@@ -640,9 +640,9 @@ in every executable. Worker jobs receive the selected function pointers
 when scheduled. Scene accessibility through `host-a11y` stays enabled
 for all controls, including collections and editable data grids.
 
-Use xref:apps.adoc#native-features[the feature configuration] to select
+Use xref:apps.adoc#native-features[the capability grants configuration] to select
 implementations and state their grants. File choices and the grants in
-`native` control access to external resources.
+`grants` control access to external resources.
 
 [#capability-boundary]
 == Authority at the application boundary
@@ -696,7 +696,7 @@ user grant cannot cover it. Then allow an optional, narrowly scoped
 grant for access that must occur without a fresh user choice. State it
 in Roc, as an argument to the feature that uses it in the app's
 `native` configuration, such as the origins in
-`Win.Features.http({ origins })`. The grant sets an auditable ceiling
+`Grants.http({ origins })`. The grant sets an auditable ceiling
 for the application, reviewed with the code that relies on it. Any code
 able to construct a public app-wide request can use that grant.
 Omitting it grants no unattended external authority.
@@ -715,7 +715,7 @@ App code runs in one of four places: the startup pass, a page turn, a
 worker preparation and a worker task. Each effect permits a fixed set of
 them. A registration belongs to the startup pass alone, the job file
 effects to a preparation or a task, and a job's clocks and random bytes,
-`System.sleep!`, `Win.Tcp` and `Win.Cmd` to a task alone, since a
+`System.sleep!`, `Tcp` and `Cmd` to a task alone, since a
 preparation's state must depend on its input.
 Called anywhere else, an effect does nothing and answers the same typed
 error, `WrongContext`, with the same code across the platform.
@@ -780,7 +780,7 @@ constants, named in each section.
 [#security-tcp]
 === TCP and TLS
 
-*What the author declares.* `Win.Features.tcp({ endpoints })` lists at
+*What the author declares.* `Grants.tcp({ endpoints })` lists at
 most 64 endpoints, in three forms:
 
 * `Exact(host, port)` exposes one server.
@@ -897,7 +897,7 @@ xref:apps.adoc#tcp[Open TCP connections].
 [#security-cmd]
 === Other programs
 
-*What the author declares.* `Win.Features.cmd` and nothing else. It
+*What the author declares.* `Grants.cmd` and nothing else. It
 carries no list and sets no limit.
 
 *Cmd cannot be confined.* With the registration, the app can run any
@@ -973,7 +973,7 @@ See xref:apps.adoc#run-programs[Run other programs].
 [#security-workers]
 === Workers and streaming tasks
 
-*What the author declares.* `Win.Features.workers`, with each task's
+*What the author declares.* `Grants.workers`, with each task's
 registration in `with_workers`. Workers carry no external authority of
 their own.
 
@@ -1049,7 +1049,7 @@ encoding the declared key spelling on the wire. Invalid UTF-16 values and
 values exceeding the byte cap are omitted rather than repaired or truncated.
 Declared environment variables are read-only application data delivered in
 `Boot.Facts` and `Engine.environment({})` snapshots; they never grant or
-modify `Win.Features` capabilities (`http`, `tcp`, `cmd` or `files`), and
+modify `Grants` capabilities (`http`, `tcp`, `cmd` or `files`), and
 their values are never written to Observatory `metadata` or `spec_steps`.
 
 *Spec isolation.* Every behaviour spec starts with an empty environment

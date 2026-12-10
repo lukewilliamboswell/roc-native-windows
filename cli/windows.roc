@@ -2411,9 +2411,9 @@ manifest_value_end = |bytes, start| {
 }
 
 # windows.json says what the package is. What the app uses and may reach is
-# stated in Roc, in the app's `native` features, and checked by the host.
+# stated in Roc, in the app's `grants` export, and checked by the host.
 moved_capabilities : Str
-moved_capabilities = "capabilities no longer belong here; grant HTTP origins in the app's native export instead, as in native = Win.Features.use([Win.Features.http({ origins: [\"https://api.example.com\"] })]) (see \"Select native features\" in docs/apps.adoc)"
+moved_capabilities = "capabilities no longer belong here; grant HTTP origins in the app's grants export instead, as in grants = Grants.use([Grants.http({ origins: [\"https://api.example.com\"] })]) (see \"Select capability grants\" in docs/apps.adoc)"
 
 valid_display_name : Str -> Bool
 valid_display_name = |name|
@@ -2698,23 +2698,24 @@ app_name = |root| {
 
 simple_counter : Str -> Str
 simple_counter = |source_ref|
-	\\app [main, native] { pf: platform "${source_ref}" }
+	\\app [main, grants] { pf: platform "${source_ref}" }
 	\\
 	\\import pf.Engine exposing [Elem, In, Root, State]
-	\\import pf.Win
+	\\import pf.Grants
+	\\import pf.Ui
 	\\
 	\\main : Engine.Program(_)
 	\\main = Engine.program(|| Engine.state(0.I64, view))
 	\\
-	\\native = Win.Features.use([])
+	\\grants = Grants.none
 	\\
 	\\view : State(In(Root, I64), I64) -> Elem(In(Root, I64))
 	\\view = |count|
-	\\	Win.Ui.vstack(
+	\\	Ui.vstack(
 	\\		{ padding: 16 },
 	\\		[
-	\\			Win.Ui.text(count.signal().map(|n| n.to_str())),
-	\\			Win.Ui.button("+", { on_press: count.update(increment) }),
+	\\			Ui.text(count.signal().map(|n| n.to_str())),
+	\\			Ui.button("+", { on_press: count.update(increment) }),
 	\\		],
 	\\	)
 	\\

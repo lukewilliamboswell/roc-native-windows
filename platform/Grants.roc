@@ -1,24 +1,32 @@
-import FeatureHost
+import GrantHost
 import ServiceWire
 
-## Native libraries the app asks the host to register before mounting its
-## UI, with the grants that limit what they may reach.
-Features := [].{
+## Startup capability grants validated and sealed by the host before mount.
+##
+## **When to use:** Every app exports `grants : Grants.Config` to declare which
+## native OS capabilities it links and what origins or endpoints it may reach.
+## **Where to start:** Set `grants = Grants.none` for a zero-authority app, or
+## `grants = Grants.use([Grants.files, ...])` to opt into specific capabilities.
+Grants := [].{
 
-	## One feature's registration. Only `Win.Features` builds one, so a
-	## registration in `native` is always one of these.
-	Registration : FeatureHost.Registration
+	## One capability grant. Only `Grants` builds one, so a grant in `grants`
+	## is always one of these.
+	Grant : GrantHost.Grant
 
-	## The app's `native` configuration.
-	Config : FeatureHost.Config
+	## The app's `grants` configuration.
+	Config : GrantHost.Config
+
+	## Zero capability grants. Use this default for pure UI and vector apps.
+	none : Config
+	none = GrantHost.config([])
 
 	## Keep the configuration as data, so composing it is pure.
-	use : List(Registration) -> Config
-	use = |registrations| FeatureHost.config(registrations)
+	use : List(Grant) -> Config
+	use = |grants| GrantHost.config(grants)
 
 	## Enable Direct3D shader views. The host creates the device on first use.
-	direct3d : Registration
-	direct3d = FeatureHost.registration(FeatureHost.direct3d!)
+	direct3d : Grant
+	direct3d = GrantHost.grant(GrantHost.direct3d!)
 
 	## Enable native HTTP transport to exactly the `origins` listed, and no
 	## others. An origin is a scheme, an ASCII DNS name or IPv4 address, and
@@ -26,45 +34,45 @@ Features := [].{
 	## `"http://127.0.0.1:8080"`; an omitted port is the scheme's default.
 	## List at most 64. The host checks them at startup: a malformed or
 	## repeated origin stops the app, naming the entry.
-	http : { origins : List(Str) } -> Registration
+	http : { origins : List(Str) } -> Grant
 	http = |{ origins }| {
 		grant = origins.fold(ServiceWire.put_u32([], origins.len().to_u32_wrap()), ServiceWire.put_str)
-		FeatureHost.registration(|| FeatureHost.http!(grant))
+		GrantHost.grant(|| GrantHost.http!(grant))
 	}
 
 	## Decode packaged and selected PNG, JPEG, and BMP images.
-	image_codecs : Registration
-	image_codecs = FeatureHost.registration(FeatureHost.image_codecs!)
+	image_codecs : Grant
+	image_codecs = GrantHost.grant(GrantHost.image_codecs!)
 
 	## Enable native file and folder dialogs, drops, and file operations.
-	files : Registration
-	files = FeatureHost.registration(FeatureHost.files!)
+	files : Grant
+	files = GrantHost.grant(GrantHost.files!)
 
 	## Run app-declared tasks on background Roc workers.
-	workers : Registration
-	workers = FeatureHost.registration(FeatureHost.workers!)
+	workers : Grant
+	workers = GrantHost.grant(GrantHost.workers!)
 
 	## Publish progress on the app's Windows taskbar button.
-	taskbar : Registration
-	taskbar = FeatureHost.registration(FeatureHost.taskbar!)
+	taskbar : Grant
+	taskbar = GrantHost.grant(GrantHost.taskbar!)
 
 	## Copy text from a native Copy button.
-	clipboard : Registration
-	clipboard = FeatureHost.registration(FeatureHost.clipboard!)
+	clipboard : Grant
+	clipboard = GrantHost.grant(GrantHost.clipboard!)
 
 	## Enable editable data grids and their UI Automation providers.
-	grid : Registration
-	grid = FeatureHost.registration(FeatureHost.grid!)
+	grid : Grant
+	grid = GrantHost.grant(GrantHost.grid!)
 
-	## Run other programs from worker tasks (`Win.Cmd`). It carries no
+	## Run other programs from worker tasks (`Cmd`). It carries no
 	## grant: with it the app may run any program, with any arguments, as
 	## the user running the app, and so may every package the app depends
 	## on. Without it no `Cmd` call starts a process, and the executable
 	## does not contain the code that could.
-	cmd : Registration
-	cmd = FeatureHost.registration(FeatureHost.cmd!)
+	cmd : Grant
+	cmd = GrantHost.grant(GrantHost.cmd!)
 
-	## Let worker tasks open TCP connections (`Win.Tcp`) to the `endpoints`
+	## Let worker tasks open TCP connections (`Tcp`) to the `endpoints`
 	## listed, and no others. Use the narrowest form that fits:
 	##
 	## - `Exact(host, port)`: a server you know. `host` is a DNS name, an
@@ -82,10 +90,10 @@ Features := [].{
 	## hand, past the exact origins of `http`. List at most 64. The host
 	## checks them at startup: a malformed or repeated endpoint stops the
 	## app, naming the entry.
-	tcp : { endpoints : List([Exact(Str, U16), AnyHostOn(U16), AnyEndpoint]) } -> Registration
+	tcp : { endpoints : List([Exact(Str, U16), AnyHostOn(U16), AnyEndpoint]) } -> Grant
 	tcp = |{ endpoints }| {
 		grant = tcp_grant(endpoints)
-		FeatureHost.registration(|| FeatureHost.tcp!(grant))
+		GrantHost.grant(|| GrantHost.tcp!(grant))
 	}
 }
 

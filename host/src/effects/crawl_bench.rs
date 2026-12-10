@@ -9,7 +9,7 @@
 //! - `CRAWL_WAIT`: `block` waits by blocking the worker thread, which is
 //!   all a job could do before workers could wait; `sleep` uses the wait
 //!   primitive (`System.sleep!`'s path); `socket` opens a real loopback
-//!   connection (`Win.Tcp`'s path, on N's port 47210) and waits for a line
+//!   connection (`Tcp`'s path, on N's port 47210) and waits for a line
 //!   the server sends to every connection at the herd.
 //!
 //! It drives the worker coordinator the way the page does, from this
@@ -131,7 +131,7 @@ fn wait_until(how: WaitHow, deadline: Instant) {
                 .expect("the crawl waits on a worker job");
         }
         WaitHow::Socket => {
-            // `Win.Tcp`'s host side: connect, and park on a zero-byte read
+            // `Tcp`'s host side: connect, and park on a zero-byte read
             // until the server's line arrives at the herd.
             assert!(
                 preempt::host_call(|| super::tcp::crawl_read(SOCKET_PORT)),

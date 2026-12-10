@@ -280,7 +280,7 @@ fn clear_files_for_test() {
 fn file_operations() -> Result<FileOperations> {
     FILES
         .get()
-        .ok_or("file operations require Win.Features.files".into())
+        .ok_or("file operations require Grants.files".into())
 }
 
 pub(crate) fn require_file_operations() -> Result<()> {
@@ -1697,7 +1697,7 @@ impl Effects {
                     return Ok(());
                 }
                 let Some(transport) = http::transport() else {
-                    self.answer(id, http::failure("HTTP requires Win.Features.http"));
+                    self.answer(id, http::failure("HTTP requires Grants.http"));
                     return Ok(());
                 };
                 if let Some(spec) = self.spec.as_mut().filter(|spec| !spec.options.live_http) {
@@ -2348,7 +2348,7 @@ impl Effects {
 
     /// Decode a programmatic file or folder picker service ask (kinds 59 and 60).
     /// Returns `Ok(None)` and answers Unavailable cleanly in spec mode or when
-    /// `Win.Features.files` is not registered.
+    /// `Grants.files` is not registered.
     pub(crate) fn prepare_picker(
         &mut self,
         id: u32,

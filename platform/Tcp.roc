@@ -4,9 +4,14 @@ import HandleWire
 import ServiceWire
 import TcpHost
 
-## TCP connections, plain or TLS, from worker tasks.
+## Endpoint-granted TCP and TLS connections from background worker tasks.
 ##
-## An app lists the endpoints it may reach with `Win.Features.tcp`; a
+## **When to use:** Speaking custom TCP or verified TLS protocols to declared hosts
+## from a worker task when HTTP (`Engine.http`) is not sufficient.
+## **Where to start:** Add `Grants.tcp({ endpoints: [...] })` and `Grants.workers`
+## to `grants`, then dial with `Tcp.connect_tls!` (or `Tcp.connect!`).
+##
+## An app lists the endpoints it may reach with `Grants.tcp`; a
 ## connect to anything else answers `NotPermitted` before any name is
 ## looked up or socket made. Lead with `connect_tls!`: it is encrypted and
 ## verified from the first byte, against the Windows certificate store and

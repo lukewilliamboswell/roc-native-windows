@@ -1,0 +1,30 @@
+# Curated search guides and synonyms for `roc docs --search-config=docs/search-config.tsv`.
+# Format:
+#   document<TAB><category><TAB><title><TAB><href><TAB><path-relative-to-this-file>
+#   term<TAB><category><TAB><title><TAB><href><TAB><keywords>
+document	guides	Overview & module map	../index.html	index.adoc
+document	guides	Create a Windows app	../apps.html	apps.adoc
+document	guides	Fluent 2 controls & Canvas	../ui.html	ui.adoc
+document	guides	Advanced authoring seam	../advanced.html	advanced.adoc
+document	guides	Architecture & grants	../architecture.html	architecture.adoc
+document	guides	Accessibility & UIA	../accessibility.html	accessibility.adoc
+document	guides	Spec runner & testing	../spec-runner.html	spec-runner.adoc
+document	guides	Contributing	../contributing.html	contributing.adoc
+term	api	Grants	Grants/	permissions capabilities native features authority security allowlist origins endpoints
+term	api	Grants.none	Grants/#Grants.none	zero authority default no permissions empty grants
+term	api	Ui.asset	Ui/#Ui.asset	packaged resources fonts icons images shaders assets.json
+term	api	Ui.data_grid	Ui/#Ui.data_grid	table spreadsheet grid rows columns editable cells
+term	api	Canvas.view	Canvas/#Canvas.view	vector graphics 2d drawing plot chart diagram pan zoom layers
+term	api	Canvas.Geometry	Canvas/#Canvas.Geometry	svg path vector shapes polygons rgeo arc circle square
+term	api	Canvas.data_table	Canvas/#Canvas.data_table	accessible companion table screen reader data
+term	api	Advanced.Primitives	Advanced/#Advanced.Primitives	custom controls prim-box prim-text prim-shape prim-scroll directcomposition
+term	api	Advanced.Tokens	Advanced/#Advanced.Tokens	theme tokens colors fluent2 dark mode high contrast palette
+term	api	Advanced.Overlay	Advanced/#Advanced.Overlay	popup flyout menu tooltip dialog anchor overlay
+term	api	Advanced.Layout	Advanced/#Advanced.Layout	scroll size seen geometry observation on_size on_scroll
+term	api	Advanced.Wire	Advanced/#Advanced.Wire	serialization codec cbor worker sendable bytes
+term	api	Files	Files/	file picker folder bookmark read write filesystem
+term	api	Clipboard	Clipboard/	copy paste text clipboard
+term	api	Cmd	Cmd/	subprocess process exec command line spawn stdout stderr
+term	api	Tcp	Tcp/	socket tls network connection client
+term	api	Worker	Worker/	background thread async task stream offload
+term	api	System	System/	clock time random csprng locale regional sleep

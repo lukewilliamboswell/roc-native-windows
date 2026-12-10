@@ -1,4 +1,4 @@
-import pf.Win
+import pf.Ui
 
 ## The example themes as reusable presets. Each preset carries the accent,
 ## the light and dark tokens and the title bar its example uses, so another
@@ -8,10 +8,10 @@ Themes := [].{
 		key : Str,
 		label : Str,
 		summary : Str,
-		accent : [SystemAccent, CustomAccent(Win.Ui.Rgb)],
-		light : Win.Ui.Tokens,
-		dark : Win.Ui.Tokens,
-		caption : [SystemCaption, AccentCaption, CustomCaption(Win.Ui.Rgb)],
+		accent : [SystemAccent, CustomAccent(Ui.Rgb)],
+		light : Ui.Tokens,
+		dark : Ui.Tokens,
+		caption : [SystemCaption, AccentCaption, CustomCaption(Ui.Rgb)],
 	}
 
 	## Every preset in menu order. Fluent comes first as the Windows default.
@@ -23,7 +23,7 @@ Themes := [].{
 	find = |key| Themes.all.find_first(|theme| theme.key == key) ?? Themes.fluent
 
 	## The appearance an example uses with this preset. Its scheme follows Windows.
-	appearance : Theme -> Win.Ui.AppearanceProps
+	appearance : Theme -> Ui.AppearanceProps
 	appearance = |theme| {
 		accent: theme.accent,
 		palette: CustomPalette({ light: theme.light, dark: theme.dark }),
@@ -103,7 +103,7 @@ Themes := [].{
 	}
 }
 
-rgb : U8, U8, U8 -> Win.Ui.Rgb
+rgb : U8, U8, U8 -> Ui.Rgb
 rgb = |red, green, blue| { red, green, blue }
 
 expect Themes.find("ledger").label == "Ledger"

@@ -2,30 +2,23 @@ import engine.EngineHost
 import Engine exposing [Elem, Handler, HandlerOf, Signal]
 import FileInternal
 import Files
+import FilesInternal
 import FluentCollections
 import FluentControls
 import FluentDataGrid
 import FluentLayout
 import FluentOverlays
 import FluentPickers
-import FluentTokens
-import Geometry
 import IconInternal
-import Layout
 import Primitive
 import ServiceWire
-import SystemFacts
 
-## Native Windows controls backed by the roc-signals engine.
+## Native Fluent 2 Windows controls, layout containers, dialogs, and packaged assets.
+##
+## **When to use:** Building standard application screens, forms, menus, and dialogs.
+## **Where to start:** Wrap your root in `Ui.window`, compose layout with `Ui.vstack` /
+## `Ui.hstack`, and display content with `Ui.text`, `Ui.button`, and `Ui.text_field`.
 Ui := [].{
-
-	## A trailing native status pane with a width in device-independent pixels.
-	StatusPart(ctx) := { text : Signal(ctx, Str), width : U32 ?? 128 }
-
-	StatusBarProps(ctx) := {
-		text : Signal(ctx, Str),
-		trailing : List(StatusPart(ctx)) ?? [],
-	}
 
 	WindowProps(ctx) := {
 		appearance : Signal(ctx, AppearanceProps) ?? Engine.const({}),
@@ -42,6 +35,16 @@ Ui := [].{
 		position : [SystemPosition, Centered, At({ x : I32, y : I32 })] ?? SystemPosition,
 		state : [Normal, Minimized, Maximized, Fullscreen] ?? Normal,
 		size : [SystemSize, Size({ width : U32, height : U32 })] ?? SystemSize,
+	}
+
+	WindowTitle := [AppTitle, Title(Str)]
+
+	## A trailing native status pane with a width in device-independent pixels.
+	StatusPart(ctx) := { text : Signal(ctx, Str), width : U32 ?? 128 }
+
+	StatusBarProps(ctx) := {
+		text : Signal(ctx, Str),
+		trailing : List(StatusPart(ctx)) ?? [],
 	}
 
 	Rgb := { red : U8, green : U8, blue : U8 }
@@ -72,12 +75,10 @@ Ui := [].{
 	## to the solid window color.
 	Backdrop : [Solid, Mica, MicaAlt, Acrylic, ShaderBackdrop(ShaderBackdropProps)]
 
-	## A precompiled ps_5_0 shader (`Win.asset(...)`) and its `b0` scalars.
+	## A precompiled ps_5_0 shader (`Ui.asset(...)`) and its `b0` scalars.
 	## The host also fills `width`, `height`, `aspect`, `scale` and `dark`
 	## when the shader declares them and the parameters leave them out.
 	ShaderBackdropProps := { shader : Str, parameters : List(ShaderParameter) ?? [] }
-
-	WindowTitle := [AppTitle, Title(Str)]
 
 	## Configure the app's outermost window or declare a member of `Ui.windows`.
 	window : WindowProps(ctx), Elem(ctx) -> Elem(ctx)
@@ -145,9 +146,520 @@ Ui := [].{
 		Engine.element("ui-window", listeners, [body].concat(chrome))
 	}
 
+	## Reference an asset declared in the app's assets.json catalog.
+	asset : Str -> Str
+	asset = |name| "asset-ref:${name}"
+
+	## Uniform, axis-paired or per-edge padding in device-independent pixels.
+	Padding := [Uniform(U32), Axes({ x : U32, y : U32 }), Edges({ top : U32, right : U32, bottom : U32, left : U32 })].{
+		from_numeral : Numeral -> Try(Padding, [InvalidNumeral(Str)])
+		from_numeral = |numeral| {
+			dip = U32.from_numeral(numeral)?
+			Ok(Padding.Uniform(dip))
+		}
+
+		is_eq : Padding, Padding -> Bool
+		is_eq = |left, right| padding_edges(left) == padding_edges(right)
+	}
+
+	## Natural, fixed-DIP, or available-space-filling sizing for containers.
+	SizeSpec : [Natural, Fixed(U32), Fill]
+
+	## Row-counted, fixed-DIP, or available-height-filling sizing for scrollable controls.
+	ControlHeight : [AutoRows, Fixed(U32), Fill]
+
+	## A horizontal dimension in device-independent pixels, or all available width.
+	Width := [Fixed(U32), Fill].{
+		from_numeral : Numeral -> Try(Width, [InvalidNumeral(Str)])
+		from_numeral = |numeral| {
+			dip = U32.from_numeral(numeral)?
+			Ok(Width.Fixed(dip))
+		}
+
+		is_eq : Width, Width -> Bool
+		is_eq = |left, right| match (left, right) {
+			(Fixed(a), Fixed(b)) => a == b
+			(Fill, Fill) => Bool.True
+			_ => Bool.False
+		}
+	}
+
+	## Cross-axis alignment of children inside a stack.
+	StackAlign : [Start, Center, End, Stretch]
+
+	## Main-axis distribution of leftover space inside a stack.
+	StackJustify : [Start, Center, End, SpaceBetween]
+
+	## Stack spacing, padding, responsive breakpoint, cross-axis alignment and main-axis justification.
+	StackProps := {
+		spacing : U32 ?? 8,
+		padding : Padding ?? 0,
+		stack_below : U32 ?? 0,
+		align : StackAlign ?? Start,
+		justify : StackJustify ?? Start,
+	}
+
+	## Lay out children vertically.
+	vstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
+	vstack = |props, children| FluentLayout.hosted_vstack(fluent_stack_props(props), children)
+
+	## Lay out children horizontally, or vertically below a configured width in DIP.
+	hstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
+	hstack = |props, children| FluentLayout.hosted_hstack(fluent_stack_props(props), children)
+
+	## A label whose text follows a signal.
+	text : Signal(ctx, Str) -> Elem(ctx)
+	text = |value| Ui.text_with(value, {})
+
+	## A Windows 11 Segoe Fluent Icons glyph (with automatic Segoe MDL2 Assets
+	## fallback on Windows 10), or an explicit Unicode codepoint.
+	Glyph : IconInternal.Glyph
+
+	## An optional ICO asset or Segoe Fluent vector glyph beside a command's text.
+	CommandIcon : IconInternal.CommandIcon
+
+	## Visual emphasis for push buttons.
+	ButtonEmphasis : IconInternal.ButtonEmphasis
+
+	## A button's action and enabled state.
+	ButtonProps(ctx) := {
+		on_press : HandlerOf(ctx, Engine.Click),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enter_action : [Standard, WindowDefault] ?? Standard,
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## A push button. Accent emphasis fills it with the window accent as the
+	## primary action; Subtle draws a quiet borderless action; contrast themes
+	## draw it natively.
+	button : Signal(ctx, Str), ButtonProps(ctx) -> Elem(ctx)
+	button = |title, props| FluentControls.hosted_button(
+		title,
+		{
+			on_press: props.on_press,
+			enabled: props.enabled,
+			enter_action: props.enter_action,
+			icon: props.icon,
+			emphasis: props.emphasis,
+			tooltip: props.tooltip,
+		},
+	)
+
+	## A text field sends the current value after each edit.
+	TextFieldProps(ctx) := {
+		on_input : Handler(ctx),
+		placeholder : Str ?? "",
+		label : Signal(ctx, Str),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		read_only : Bool ?? Bool.False,
+		input_mode : [PlainText, Password] ?? PlainText,
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+		width : SizeSpec ?? Fill,
+		reference : Str ?? "",
+		on_blur : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
+		on_focus : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
+		on_focus_change : [Ignore, Handle(HandlerOf(ctx, Bool))] ?? Ignore,
+		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+	}
+
+	## A single-line editable text field.
+	text_field : Signal(ctx, Str), TextFieldProps(ctx) -> Elem(ctx)
+	text_field = |value, props| FluentControls.hosted_text_field(
+		value,
+		{
+			on_input: props.on_input,
+			placeholder: props.placeholder,
+			label: props.label,
+			enabled: props.enabled,
+			read_only: props.read_only,
+			input_mode: props.input_mode,
+			feedback: props.feedback.map(fluent_feedback),
+			tooltip: props.tooltip,
+			width: props.width,
+			reference: props.reference,
+			on_blur: props.on_blur,
+			on_focus: props.on_focus,
+			on_focus_change: props.on_focus_change,
+			on_submit: props.on_submit,
+		},
+	)
+
+	## Surface fill of a panel: inset layer, elevated card, accent tint,
+	## parent ground, or an elevated card that shows its own packaged shader
+	## (a hero card), baked once per card size, scheme or parameter change.
+	PanelSurface : [Inset, Elevated, AccentTint, Transparent, ShaderSurface(ShaderBackdropProps)]
+
+	## Border style of a panel: none, a decorative hairline or a high-contrast outline.
+	PanelBorder : [NoBorder, Subtle, Outline]
+
+	## A padded surface for grouping related content.
+	PanelProps := {
+		surface : PanelSurface ?? Inset,
+		border : PanelBorder ?? NoBorder,
+		padding : Padding ?? 12,
+		width : SizeSpec ?? Natural,
+		min_width : U32 ?? 0,
+		max_width : U32 ?? 0,
+		height : SizeSpec ?? Natural,
+		min_height : U32 ?? 0,
+		radius : U32 ?? 0,
+	}
+
+	panel : PanelProps, Elem(ctx) -> Elem(ctx)
+	panel = |props, content| FluentLayout.hosted_panel(
+		{
+			surface: fluent_panel_surface(props.surface),
+			border: props.border,
+			padding: fluent_padding(props.padding),
+			width: props.width,
+			min_width: props.min_width,
+			max_width: props.max_width,
+			height: props.height,
+			min_height: props.min_height,
+			radius: props.radius,
+		},
+		content,
+	)
+
+	## Scrollable axis or axes of a `Ui.scroll_view`.
+	ScrollAxis : [Vertical, Horizontal, Both]
+
+	## Independent scroll container properties in device-independent pixels.
+	## A zero `max_height` means unbounded.
+	ScrollViewProps := {
+		axis : ScrollAxis ?? Vertical,
+		height : SizeSpec ?? Fill,
+		width : SizeSpec ?? Fill,
+		padding : Padding ?? 0,
+		min_height : U32 ?? 0,
+		max_height : U32 ?? 0,
+	}
+
+	## Mount content inside an independently scrollable viewport container.
+	scroll_view : ScrollViewProps, Elem(ctx) -> Elem(ctx)
+	scroll_view = |props, content| FluentLayout.hosted_scroll_view(
+		{
+			axis: props.axis,
+			height: props.height,
+			width: props.width,
+			padding: fluent_padding(props.padding),
+			min_height: props.min_height,
+			max_height: props.max_height,
+		},
+		content,
+	)
+
+	## A transparent flexible spacer that absorbs leftover space along a stack's main axis.
+	spacer : () -> Elem(ctx)
+	spacer = || FluentLayout.hosted_spacer()
+
+	## An empty zero-hole placeholder element with no layout footprint, suited to
+	## the false branch of `Engine.when`.
+	empty : () -> Elem(ctx)
+	empty = || FluentLayout.hosted_empty()
+
+	## Orientation of a hairline divider.
+	DividerOrientation : [Horizontal, Vertical]
+
+	## Hairline divider properties.
+	DividerProps := {
+		orientation : DividerOrientation ?? Horizontal,
+	}
+
+	## A subtle 1px hairline separator drawn in the resolved palette divider color.
+	divider : DividerProps -> Elem(ctx)
+	divider = |props| FluentControls.hosted_divider({ orientation: props.orientation })
+
+	## Give a child a weighted share of leftover space along its parent stack's main axis.
+	flex : U32, Elem(ctx) -> Elem(ctx)
+	flex = |weight, child| FluentLayout.hosted_flex(weight, child)
+
+	## Flow-wrapping layout properties in device-independent pixels.
+	WrapProps := {
+		spacing_x : U32 ?? 8,
+		spacing_y : U32 ?? 8,
+		padding : Padding ?? 0,
+	}
+
+	## Lay out children left-to-right, wrapping onto the next line when a child exceeds the available width.
+	wrap : WrapProps, List(Elem(ctx)) -> Elem(ctx)
+	wrap = |props, children| FluentLayout.hosted_wrap(
+		{
+			spacing_x: props.spacing_x,
+			spacing_y: props.spacing_y,
+			padding: fluent_padding(props.padding),
+		},
+		children,
+	)
+
+	## Column track specification for a responsive grid container.
+	GridColumns : [FixedColumns(U32), AutoFill({ min_width : U32 })]
+
+	## Responsive grid layout properties in device-independent pixels.
+	GridProps := {
+		columns : GridColumns ?? FixedColumns(2),
+		column_gap : U32 ?? 12,
+		row_gap : U32 ?? 12,
+		padding : Padding ?? 0,
+	}
+
+	## Lay out children in equal-width column tracks with equalized row heights.
+	grid : GridProps, List(Elem(ctx)) -> Elem(ctx)
+	grid = |props, children| FluentLayout.hosted_grid(
+		{
+			columns: props.columns,
+			column_gap: props.column_gap,
+			row_gap: props.row_gap,
+			padding: fluent_padding(props.padding),
+		},
+		children,
+	)
+
+	## Split direction of a resizable two-pane container.
+	SplitOrientation : [Horizontal, Vertical]
+
+	## Resizable two-pane split container properties in device-independent pixels.
+	SplitPaneProps := {
+		orientation : SplitOrientation ?? Horizontal,
+		initial_primary : U32 ?? 260,
+		min_primary : U32 ?? 140,
+		min_secondary : U32 ?? 180,
+		height : SizeSpec ?? Fill,
+	}
+
+	## Mount two resizable panes separated by an interactive splitter bar.
+	split_pane : SplitPaneProps, Elem(ctx), Elem(ctx) -> Elem(ctx)
+	split_pane = |props, primary, secondary| FluentLayout.hosted_uncontrolled_split_pane(
+		{
+			orientation: props.orientation,
+			initial_primary: props.initial_primary,
+			min_primary: props.min_primary,
+			min_secondary: props.min_secondary,
+			height: props.height,
+		},
+		primary,
+		secondary,
+	)
+
+	## The split container's main-axis length in DIPs, once the host reports it.
+	SplitExtent : FluentLayout.SplitExtent
+
+	## Controlled split position for `Ui.controlled_split_pane`. Build an initial
+	## value with `Ui.split_value(Ratio(0.3))` or `Ui.split_value(Primary(260))`.
+	SplitValue : FluentLayout.SplitValue
+
+	## Initial split position: a proportion (`0..=1`) or a fixed primary pane size in DIPs.
+	SplitInitial : FluentLayout.SplitInitial
+
+	## Which pane, if any, is collapsed in a `Ui.controlled_split_pane`.
+	SplitCollapse : FluentLayout.SplitCollapse
+
+	## Controlled, collapsible two-pane split container properties.
+	ControlledSplitPaneProps(ctx) := {
+		value : Signal(ctx, SplitValue),
+		on_change : HandlerOf(ctx, SplitValue),
+		orientation : SplitOrientation ?? Horizontal,
+		min_primary : U32 ?? 140,
+		min_secondary : U32 ?? 180,
+		collapsed : Signal(ctx, SplitCollapse) ?? Engine.const(Expanded),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		label : Signal(ctx, Str) ?? Engine.const("Splitter"),
+		height : SizeSpec ?? Fill,
+	}
+
+	## Mount two resizable panes whose position (`SplitValue`) and collapse state
+	## (`Expanded`, `FirstCollapsed`, `SecondCollapsed`) are controlled by app signals.
+	controlled_split_pane : ControlledSplitPaneProps(ctx), Elem(ctx), Elem(ctx) -> Elem(ctx)
+	controlled_split_pane = |props, primary, secondary| FluentLayout.hosted_split_pane(
+		{
+			value: props.value,
+			on_change: props.on_change,
+			orientation: props.orientation,
+			min_first: props.min_primary,
+			min_second: props.min_secondary,
+			collapsed: props.collapsed,
+			enabled: props.enabled,
+			label: props.label,
+			height: props.height,
+		},
+		primary,
+		secondary,
+	)
+
+	## Build an initial controlled split position. Ratios are clamped to `0..=1`.
+	split_value : SplitInitial -> SplitValue
+	split_value = FluentLayout.split_value
+
 	## Mount a keyed collection of independent Windows windows.
 	windows : Elem(ctx) -> Elem(ctx)
 	windows = |declarations| Engine.element("ui-windows", [], [declarations])
+
+	## A static TrueType (.ttf) or OpenType CFF (.otf) face in the app's assets directory.
+	PackagedFontProps := {
+		asset : Str,
+		family : Str,
+		face : [Regular, Bold, Italic, BoldItalic] ?? Regular,
+	}
+
+	## Typography for a label. The role supplies size and the Windows fallback.
+	TextFont := [SystemFont, PackagedFont(PackagedFontProps)]
+
+	## Wrapped text or a single line with an ellipsis when it does not fit.
+	TextProps := {
+		overflow : [Wrap, EllipsizeEnd] ?? Wrap,
+		style : [Body, BodyStrong, Caption, Heading, Subtitle, Title, Display, Monospace] ?? Body,
+		tone : [PrimaryText, SecondaryText, AccentText, PositiveText, WarningText, CriticalText] ?? PrimaryText,
+		align : [Start, Center, End] ?? Start,
+		numerals : [Proportional, Tabular] ?? Proportional,
+		font : TextFont ?? SystemFont,
+		width : [Natural, Fill] ?? Natural,
+	}
+
+	## The full caption remains available when the display truncates it.
+	text_with : Signal(ctx, Str), TextProps -> Elem(ctx)
+	text_with = |value, props| FluentLayout.hosted_text_with(value, fluent_text_props(props))
+
+	## Properties for a standalone vector icon rendered with Segoe Fluent Icons.
+	IconProps(ctx) := {
+		glyph : Signal(ctx, Glyph),
+		size : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
+		description : GraphicDescription(ctx) ?? Decorative,
+	}
+
+	## Render a crisp vector glyph tinted with the palette's semantic tone.
+	icon : IconProps(ctx) -> Elem(ctx)
+	icon = |props| FluentControls.hosted_icon({
+		glyph: props.glyph,
+		size: props.size,
+		tone: props.tone,
+		description: match props.description {
+			Decorative => Decorative
+			Described(desc) => Described({
+				label: desc.label,
+				details: desc.details.map(
+					|d| match d {
+						NoDetails => ""
+						Details(detail_text) => detail_text
+					},
+				),
+			})
+		},
+	})
+
+	## Semantic tone of a standalone pill badge.
+	BadgeProps(ctx) := {
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+	}
+
+	## A compact rounded pill badge with semantic coloring.
+	badge : Signal(ctx, Str), BadgeProps(ctx) -> Elem(ctx)
+	badge = |label, props| FluentControls.hosted_badge(
+		label,
+		{ tone: props.tone },
+	)
+
+	## Severity level of an inline notification banner.
+	InfoBarSeverity : [Informational, Positive, Warning, Critical]
+
+	## Optional action button inside an inline notification banner.
+	InfoBarAction(ctx) := [NoAction, Action({ label : Signal(ctx, Str), on_press : HandlerOf(ctx, Engine.Click) })]
+
+	## Configuration for a Fluent inline notification banner.
+	InfoBarProps(ctx) := {
+		severity : Signal(ctx, InfoBarSeverity) ?? Engine.const(Informational),
+		title : Signal(ctx, Str),
+		message : Signal(ctx, Str) ?? Engine.const(""),
+		dismiss : [NonDismissible, Dismissible(HandlerOf(ctx, {}))] ?? NonDismissible,
+		action : InfoBarAction(ctx) ?? NoAction,
+	}
+
+	## A Fluent inline notification banner with severity styling, optional action and optional dismiss button.
+	info_bar : InfoBarProps(ctx) -> Elem(ctx)
+	info_bar = |props| {
+		action : FluentControls.InfoBarAction(_)
+		action = match props.action {
+			NoAction => NoAction
+			Action(act) => Action({ label: act.label, on_press: act.on_press })
+		}
+		FluentControls.hosted_info_bar({
+			severity: props.severity,
+			title: props.title,
+			message: props.message,
+			dismiss: props.dismiss,
+			action,
+		})
+	}
+
+	## Presentation progress for work with optional measurable counts.
+	Progress := [Idle, Indeterminate, Determinate({ completed : U64, total : U64 })]
+
+	ProgressBarProps(ctx) := {
+		label : Signal(ctx, Str),
+		height : U32 ?? 16,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+	}
+
+	## Show a Fluent 2 progress indicator. Idle keeps its space and hides the indicator.
+	progress_bar : Signal(ctx, Progress), ProgressBarProps(ctx) -> Elem(ctx)
+	progress_bar = |progress, props| FluentControls.hosted_progress_bar(
+		progress.map(fluent_progress),
+		{
+			label: props.label,
+			height: props.height,
+			tone: props.tone,
+		},
+	)
+
+	ProgressRingProps(ctx) := {
+		label : Signal(ctx, Str),
+		size : U32 ?? 32,
+		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
+	}
+
+	## Show a Fluent 2 progress ring (32 DIPs by default, 16 at least). Idle
+	## keeps its space and hides the ring; Indeterminate spins it.
+	progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx) -> Elem(ctx)
+	progress_ring = |progress, props| FluentControls.hosted_progress_ring(
+		progress.map(fluent_progress),
+		{
+			label: props.label,
+			size: props.size,
+			tone: props.tone,
+		},
+	)
+
+	## Live-region politeness for persistent status text: `Quiet`, `Polite`, or `Assertive`.
+	Announcement : FluentLayout.Announcement
+
+	StatusTextProps := { announcement : Announcement ?? Polite, text : TextProps ?? {} }
+
+	## Persistent feedback that can announce a changed message without moving focus.
+	status_text : Signal(ctx, Str), StatusTextProps -> Elem(ctx)
+	status_text = |message, props| FluentLayout.hosted_status_text(
+		message,
+		{ announcement: props.announcement, text: fluent_text_props(props.text) },
+	)
+
+	## Interruption priority of an imperative accessibility announcement (`Polite` or `Assertive`).
+	AnnouncementPoliteness : FluentLayout.AnnouncementPoliteness
+
+	## Semantic category of an imperative accessibility announcement (`ActionCompleted`,
+	## `ActionAborted`, `ItemAdded`, `ItemRemoved`, or `Other`).
+	AnnouncementKind : FluentLayout.AnnouncementKind
+
+	## One imperative screen-reader announcement (`UiaRaiseNotificationEvent`).
+	## Increment `seq` whenever a new announcement should fire, even if `text`
+	## repeats an earlier message; empty `text` suppresses emission.
+	AnnouncementEvent : FluentLayout.AnnouncementEvent
+
+	## Invisible zero-footprint announcement anchor for imperative notifications
+	## such as async worker completions and transient toasts.
+	announce : Signal(ctx, AnnouncementEvent) -> Elem(ctx)
+	announce = FluentLayout.hosted_announce
 
 	DialogProps(ctx) := {
 		title : Signal(ctx, Str),
@@ -243,382 +755,173 @@ Ui := [].{
 		|| Ui.empty(),
 	)
 
-	## Uniform, axis-paired or per-edge padding in device-independent pixels.
-	Padding := [Uniform(U32), Axes({ x : U32, y : U32 }), Edges({ top : U32, right : U32, bottom : U32, left : U32 })].{
-		from_numeral : Numeral -> Try(Padding, [InvalidNumeral(Str)])
-		from_numeral = |numeral| {
-			dip = U32.from_numeral(numeral)?
-			Ok(Padding.Uniform(dip))
-		}
+	## Where a `Ui.flyout` or `Ui.tooltip` is placed relative to its anchor.
+	OverlayPlacement : FluentOverlays.Placement
 
-		is_eq : Padding, Padding -> Bool
-		is_eq = |left, right| padding_edges(left) == padding_edges(right)
+	## Configuration for a light-dismissing Fluent 2 flyout anchored to a trigger element.
+	FlyoutProps(ctx) := {
+		trigger : Elem(ctx),
+		content : Elem(ctx),
+		open : Signal(ctx, Bool),
+		on_open_change : HandlerOf(ctx, Bool),
+		label : Signal(ctx, Str) ?? Engine.const(""),
+		placement : OverlayPlacement ?? Top,
 	}
 
-	## Natural, fixed-DIP, or available-space-filling sizing for containers.
-	SizeSpec : [Natural, Fixed(U32), Fill]
-
-	## Row-counted, fixed-DIP, or available-height-filling sizing for scrollable controls.
-	ControlHeight : [AutoRows, Fixed(U32), Fill]
-
-	## Cross-axis alignment of children inside a stack.
-	StackAlign : [Start, Center, End, Stretch]
-
-	## Main-axis distribution of leftover space inside a stack.
-	StackJustify : [Start, Center, End, SpaceBetween]
-
-	## Stack spacing, padding, responsive breakpoint, cross-axis alignment and main-axis justification.
-	StackProps := {
-		spacing : U32 ?? 8,
-		padding : Padding ?? 0,
-		stack_below : U32 ?? 0,
-		align : StackAlign ?? Start,
-		justify : StackJustify ?? Start,
+	## Mount a trigger element with a Fluent 2 flyout popup anchored to it.
+	## Outside clicks and Escape notify `on_open_change` with `Bool.False`.
+	flyout : FlyoutProps(ctx) -> Elem(ctx)
+	flyout = |props| {
+		on_dismiss = props.on_open_change.from_payload_by(Engine.const({}), |_, _| Bool.False)
+		surface = FluentOverlays.hosted_flyout(
+			{
+				open: props.open,
+				on_dismiss,
+				label: props.label,
+				placement: props.placement,
+			},
+			props.content,
+		)
+		Primitive.static_box(
+			{
+				extra_attrs: [Engine.attr("spec-kind", "flyout-anchor")],
+			},
+			[props.trigger, surface],
+		)
 	}
 
-	## Lay out children vertically.
-	vstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
-	vstack = |props, children| FluentLayout.hosted_vstack(fluent_stack_props(props), children)
+	## Whether a standalone tooltip appears automatically on hover/focus or is controlled by a signal.
+	TooltipVisibility(ctx) : FluentOverlays.TooltipVisibility(ctx)
 
-	## Lay out children horizontally, or vertically below a configured width in DIP.
-	hstack : StackProps, List(Elem(ctx)) -> Elem(ctx)
-	hstack = |props, children| FluentLayout.hosted_hstack(fluent_stack_props(props), children)
-
-	## A transparent flexible spacer that absorbs leftover space along a stack's main axis.
-	spacer : () -> Elem(ctx)
-	spacer = || FluentLayout.hosted_spacer()
-
-	## An empty zero-hole placeholder element with no layout footprint, suited to
-	## the false branch of `Engine.when`.
-	empty : () -> Elem(ctx)
-	empty = || FluentLayout.hosted_empty()
-
-	## Give a child a weighted share of leftover space along its parent stack's main axis.
-	flex : U32, Elem(ctx) -> Elem(ctx)
-	flex = |weight, child| FluentLayout.hosted_flex(weight, child)
-
-	## Orientation of a hairline divider.
-	DividerOrientation : [Horizontal, Vertical]
-
-	## Hairline divider properties.
-	DividerProps := {
-		orientation : DividerOrientation ?? Horizontal,
+	## Configuration for a standalone Fluent 2 tooltip attached to any element.
+	TooltipProps(ctx) := {
+		text : Signal(ctx, Str),
+		visibility : TooltipVisibility(ctx) ?? Automatic,
+		placement : OverlayPlacement ?? Top,
+		show_delay_ms : U32 ?? 800,
+		reshow_delay_ms : U32 ?? 600,
 	}
 
-	## A subtle 1px hairline separator drawn in the resolved palette divider color.
-	divider : DividerProps -> Elem(ctx)
-	divider = |props| FluentControls.hosted_divider({ orientation: props.orientation })
-
-	## Scrollable axis or axes of a `Ui.scroll_view`.
-	ScrollAxis : [Vertical, Horizontal, Both]
-
-	## Independent scroll container properties in device-independent pixels.
-	## A zero `max_height` means unbounded.
-	ScrollViewProps := {
-		axis : ScrollAxis ?? Vertical,
-		height : SizeSpec ?? Fill,
-		width : SizeSpec ?? Fill,
-		padding : Padding ?? 0,
-		min_height : U32 ?? 0,
-		max_height : U32 ?? 0,
-	}
-
-	## Mount content inside an independently scrollable viewport container.
-	scroll_view : ScrollViewProps, Elem(ctx) -> Elem(ctx)
-	scroll_view = |props, content| FluentLayout.hosted_scroll_view(
+	## Attach a Fluent 2 tooltip to any element (such as a KPI value, badge, icon, or legend).
+	tooltip : TooltipProps(ctx), Elem(ctx) -> Elem(ctx)
+	tooltip = |props, owner| FluentOverlays.hosted_tooltip(
 		{
-			axis: props.axis,
-			height: props.height,
-			width: props.width,
-			padding: fluent_padding(props.padding),
-			min_height: props.min_height,
-			max_height: props.max_height,
+			text: props.text,
+			visibility: props.visibility,
+			placement: props.placement,
+			show_delay_ms: props.show_delay_ms,
+			reshow_delay_ms: props.reshow_delay_ms,
 		},
-		content,
+		owner,
 	)
 
-	## Flow-wrapping layout properties in device-independent pixels.
-	WrapProps := {
-		spacing_x : U32 ?? 8,
-		spacing_y : U32 ?? 8,
-		padding : Padding ?? 0,
-	}
-
-	## Lay out children left-to-right, wrapping onto the next line when a child exceeds the available width.
-	wrap : WrapProps, List(Elem(ctx)) -> Elem(ctx)
-	wrap = |props, children| FluentLayout.hosted_wrap(
-		{
-			spacing_x: props.spacing_x,
-			spacing_y: props.spacing_y,
-			padding: fluent_padding(props.padding),
-		},
-		children,
-	)
-
-	## Column track specification for a responsive grid container.
-	GridColumns : [FixedColumns(U32), AutoFill({ min_width : U32 })]
-
-	## Responsive grid layout properties in device-independent pixels.
-	GridProps := {
-		columns : GridColumns ?? FixedColumns(2),
-		column_gap : U32 ?? 12,
-		row_gap : U32 ?? 12,
-		padding : Padding ?? 0,
-	}
-
-	## Lay out children in equal-width column tracks with equalized row heights.
-	grid : GridProps, List(Elem(ctx)) -> Elem(ctx)
-	grid = |props, children| FluentLayout.hosted_grid(
-		{
-			columns: props.columns,
-			column_gap: props.column_gap,
-			row_gap: props.row_gap,
-			padding: fluent_padding(props.padding),
-		},
-		children,
-	)
-
-	## Split direction of a resizable two-pane container.
-	SplitOrientation : [Horizontal, Vertical]
-
-	## Resizable two-pane split container properties in device-independent pixels.
-	SplitPaneProps := {
-		orientation : SplitOrientation ?? Horizontal,
-		initial_primary : U32 ?? 260,
-		min_primary : U32 ?? 140,
-		min_secondary : U32 ?? 180,
-		height : SizeSpec ?? Fill,
-	}
-
-	## Mount two resizable panes separated by an interactive splitter bar.
-	split_pane : SplitPaneProps, Elem(ctx), Elem(ctx) -> Elem(ctx)
-	split_pane = |props, primary, secondary| FluentLayout.hosted_uncontrolled_split_pane(
-		{
-			orientation: props.orientation,
-			initial_primary: props.initial_primary,
-			min_primary: props.min_primary,
-			min_secondary: props.min_secondary,
-			height: props.height,
-		},
-		primary,
-		secondary,
-	)
-
-	## The split container's main-axis length in DIPs, once the host reports it.
-	SplitExtent : FluentLayout.SplitExtent
-
-	## Controlled split position for `Ui.controlled_split_pane`. Build an initial
-	## value with `Ui.split_value(Ratio(0.3))` or `Ui.split_value(Primary(260))`.
-	SplitValue : FluentLayout.SplitValue
-
-	## Initial split position: a proportion (`0..=1`) or a fixed primary pane size in DIPs.
-	SplitInitial : FluentLayout.SplitInitial
-
-	## Which pane, if any, is collapsed in a `Ui.controlled_split_pane`.
-	SplitCollapse : FluentLayout.SplitCollapse
-
-	## Build an initial controlled split position. Ratios are clamped to `0..=1`.
-	split_value : SplitInitial -> SplitValue
-	split_value = FluentLayout.split_value
-
-	## Controlled, collapsible two-pane split container properties.
-	ControlledSplitPaneProps(ctx) := {
-		value : Signal(ctx, SplitValue),
-		on_change : HandlerOf(ctx, SplitValue),
-		orientation : SplitOrientation ?? Horizontal,
-		min_primary : U32 ?? 140,
-		min_secondary : U32 ?? 180,
-		collapsed : Signal(ctx, SplitCollapse) ?? Engine.const(Expanded),
+	## One selectable action inside a dropdown or context menu.
+	MenuActionProps(ctx) := {
+		key : Str,
+		label : Signal(ctx, Str),
+		shortcut : Str ?? "",
+		icon : CommandIcon ?? NoIcon,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		label : Signal(ctx, Str) ?? Engine.const("Splitter"),
-		height : SizeSpec ?? Fill,
+		checked : Signal(ctx, Bool) ?? Engine.const(Bool.False),
+		on_select : HandlerOf(ctx, {}),
 	}
 
-	## Mount two resizable panes whose position (`SplitValue`) and collapse state
-	## (`Expanded`, `FirstCollapsed`, `SecondCollapsed`) are controlled by app signals.
-	controlled_split_pane : ControlledSplitPaneProps(ctx), Elem(ctx), Elem(ctx) -> Elem(ctx)
-	controlled_split_pane = |props, primary, secondary| FluentLayout.hosted_split_pane(
-		{
-			value: props.value,
-			on_change: props.on_change,
-			orientation: props.orientation,
-			min_first: props.min_primary,
-			min_second: props.min_secondary,
-			collapsed: props.collapsed,
-			enabled: props.enabled,
-			label: props.label,
-			height: props.height,
-		},
-		primary,
-		secondary,
-	)
-
-	## Surface fill of a panel: inset layer, elevated card, accent tint,
-	## parent ground, or an elevated card that shows its own packaged shader
-	## (a hero card), baked once per card size, scheme or parameter change.
-	PanelSurface : [Inset, Elevated, AccentTint, Transparent, ShaderSurface(ShaderBackdropProps)]
-
-	## Border style of a panel: none, a decorative hairline or a high-contrast outline.
-	PanelBorder : [NoBorder, Subtle, Outline]
-
-	## A padded surface for grouping related content.
-	PanelProps := {
-		surface : PanelSurface ?? Inset,
-		border : PanelBorder ?? NoBorder,
-		padding : Padding ?? 12,
-		width : SizeSpec ?? Natural,
-		min_width : U32 ?? 0,
-		max_width : U32 ?? 0,
-		height : SizeSpec ?? Natural,
-		min_height : U32 ?? 0,
-		radius : U32 ?? 0,
-	}
-
-	panel : PanelProps, Elem(ctx) -> Elem(ctx)
-	panel = |props, content| FluentLayout.hosted_panel(
-		{
-			surface: fluent_panel_surface(props.surface),
-			border: props.border,
-			padding: fluent_padding(props.padding),
-			width: props.width,
-			min_width: props.min_width,
-			max_width: props.max_width,
-			height: props.height,
-			min_height: props.min_height,
-			radius: props.radius,
-		},
-		content,
-	)
-
-	## A label whose text follows a signal.
-	text : Signal(ctx, Str) -> Elem(ctx)
-	text = |value| Ui.text_with(value, {})
-
-	## A static TrueType (.ttf) or OpenType CFF (.otf) face in the app's assets directory.
-	PackagedFontProps := {
-		asset : Str,
-		family : Str,
-		face : [Regular, Bold, Italic, BoldItalic] ?? Regular,
-	}
-
-	## Typography for a label. The role supplies size and the Windows fallback.
-	TextFont := [SystemFont, PackagedFont(PackagedFontProps)]
-
-	## Wrapped text or a single line with an ellipsis when it does not fit.
-	TextProps := {
-		overflow : [Wrap, EllipsizeEnd] ?? Wrap,
-		style : [Body, BodyStrong, Caption, Heading, Subtitle, Title, Display, Monospace] ?? Body,
-		tone : [PrimaryText, SecondaryText, AccentText, PositiveText, WarningText, CriticalText] ?? PrimaryText,
-		align : [Start, Center, End] ?? Start,
-		numerals : [Proportional, Tabular] ?? Proportional,
-		font : TextFont ?? SystemFont,
-		width : [Natural, Fill] ?? Natural,
-	}
-
-	## The full caption remains available when the display truncates it.
-	text_with : Signal(ctx, Str), TextProps -> Elem(ctx)
-	text_with = |value, props| FluentLayout.hosted_text_with(value, fluent_text_props(props))
-
-	## Live-region politeness for persistent status text: `Quiet`, `Polite`, or `Assertive`.
-	Announcement : FluentLayout.Announcement
-
-	StatusTextProps := { announcement : Announcement ?? Polite, text : TextProps ?? {} }
-
-	## Persistent feedback that can announce a changed message without moving focus.
-	status_text : Signal(ctx, Str), StatusTextProps -> Elem(ctx)
-	status_text = |message, props| FluentLayout.hosted_status_text(
-		message,
-		{ announcement: props.announcement, text: fluent_text_props(props.text) },
-	)
-
-	## Interruption priority of an imperative accessibility announcement (`Polite` or `Assertive`).
-	AnnouncementPoliteness : FluentLayout.AnnouncementPoliteness
-
-	## Semantic category of an imperative accessibility announcement (`ActionCompleted`,
-	## `ActionAborted`, `ItemAdded`, `ItemRemoved`, or `Other`).
-	AnnouncementKind : FluentLayout.AnnouncementKind
-
-	## One imperative screen-reader announcement (`UiaRaiseNotificationEvent`).
-	## Increment `seq` whenever a new announcement should fire, even if `text`
-	## repeats an earlier message; empty `text` suppresses emission.
-	AnnouncementEvent : FluentLayout.AnnouncementEvent
-
-	## Format an [AnnouncementEvent] into the `a11y-announce` wire payload, or `""` when empty.
-	encode_a11y_announce : AnnouncementEvent -> Str
-	encode_a11y_announce = FluentLayout.encode_a11y_announce
-
-	## Attach an imperative `a11y-announce` attribute to a primitive element.
-	announce_attr : Signal(ctx, AnnouncementEvent) -> Engine.Attr(ctx)
-	announce_attr = FluentLayout.announce_attr
-
-	## Invisible zero-footprint announcement anchor for imperative notifications
-	## such as async worker completions and transient toasts.
-	announce : Signal(ctx, AnnouncementEvent) -> Elem(ctx)
-	announce = FluentLayout.hosted_announce
-
-	## A Windows 11 Segoe Fluent Icons glyph (with automatic Segoe MDL2 Assets
-	## fallback on Windows 10), or an explicit Unicode codepoint.
-	Glyph : IconInternal.Glyph
-
-	## An optional ICO asset or Segoe Fluent vector glyph beside a command's text.
-	CommandIcon : IconInternal.CommandIcon
-
-	## Visual emphasis for push buttons.
-	ButtonEmphasis : IconInternal.ButtonEmphasis
-
-	## Properties for a standalone vector icon rendered with Segoe Fluent Icons.
-	IconProps(ctx) := {
-		glyph : Signal(ctx, Glyph),
-		size : U32 ?? 16,
-		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
-		description : GraphicDescription(ctx) ?? Decorative,
-	}
-
-	## Render a crisp vector glyph tinted with the palette's semantic tone.
-	icon : IconProps(ctx) -> Elem(ctx)
-	icon = |props| FluentControls.hosted_icon({
-		glyph: props.glyph,
-		size: props.size,
-		tone: props.tone,
-		description: match props.description {
-			Decorative => Decorative
-			Described(desc) => Described({
-				label: desc.label,
-				details: desc.details.map(
-					|d| match d {
-						NoDetails => ""
-						Details(detail_text) => detail_text
-					},
-				),
-			})
-		},
-	})
-
-	## A button's action and enabled state.
-	ButtonProps(ctx) := {
-		on_press : HandlerOf(ctx, Engine.Click),
+	## One checkable toggle item inside a dropdown or context menu.
+	MenuToggleProps(ctx) := {
+		key : Str,
+		label : Signal(ctx, Str),
+		checked : Signal(ctx, Bool),
+		on_toggle : HandlerOf(ctx, Bool),
+		shortcut : Str ?? "",
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		enter_action : [Standard, WindowDefault] ?? Standard,
-		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+	}
+
+	## One item that opens a cascading submenu inside a dropdown or context menu.
+	MenuSubmenuProps(ctx) := {
+		key : Str,
+		label : Signal(ctx, Str),
+		items : List(MenuItem(ctx)),
+		icon : CommandIcon ?? NoIcon,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## An action, checkable toggle, cascading submenu, or horizontal separator inside a popup menu.
+	MenuItem(ctx) := [
+		MenuAction(MenuActionProps(ctx)),
+		MenuToggle(MenuToggleProps(ctx)),
+		MenuSubmenu(MenuSubmenuProps(ctx)),
+		MenuSeparator,
+	]
+
+	## Availability, emphasis and tooltip of a dropdown menu button.
+	MenuButtonProps(ctx) := {
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		emphasis : ButtonEmphasis ?? Standard,
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
-	## A push button. Accent emphasis fills it with the window accent as the
-	## primary action; Subtle draws a quiet borderless action; contrast themes
-	## draw it natively.
-	button : Signal(ctx, Str), ButtonProps(ctx) -> Elem(ctx)
-	button = |title, props| FluentControls.hosted_button(
-		title,
-		{
-			on_press: props.on_press,
-			enabled: props.enabled,
-			enter_action: props.enter_action,
-			icon: props.icon,
-			emphasis: props.emphasis,
-			tooltip: props.tooltip,
-		},
+	## A push button with a trailing chevron that opens a Fluent 2 popup menu.
+	menu_button : Signal(ctx, Str), MenuButtonProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
+	menu_button = |title, props, items|
+		FluentOverlays.hosted_uncontrolled_menu_button(
+			title,
+			{
+				enabled: props.enabled,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+			},
+			fresh_map(items, fluent_menu_item),
+		)
+
+	## Attach a right-click and Shift+F10 Fluent 2 context menu to a child subtree.
+	context_menu : List(MenuItem(ctx)), Elem(ctx) -> Elem(ctx)
+	context_menu = |items, content|
+		FluentOverlays.hosted_uncontrolled_context_menu(
+			fresh_map(items, fluent_menu_item),
+			content,
+		)
+
+	## The accessible name of a toolbar.
+	ToolbarProps(ctx) := { label : Signal(ctx, Str) }
+
+	## A toolbar command's stable key, click handler and controlled availability.
+	ToolbarButtonProps(ctx) := {
+		key : Str,
+		on_press : HandlerOf(ctx, Engine.Click),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	ToolbarItem(ctx) := [ToolbarCommand(FluentControls.ToolbarButtonItem(ctx)), ToolbarSeparator]
+
+	## A Fluent 2 command toolbar.
+	toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)) -> Elem(ctx)
+	toolbar = |props, items| FluentControls.hosted_toolbar(
+		{ label: props.label },
+		fresh_map(
+			items,
+			|item| match item {
+				ToolbarCommand(btn) => ToolbarCommand(btn)
+				ToolbarSeparator => ToolbarSeparator
+			},
+		),
 	)
+
+	## A text-bearing command inside a toolbar.
+	toolbar_button : Signal(ctx, Str), ToolbarButtonProps(ctx) -> ToolbarItem(ctx)
+	toolbar_button = |title, props| ToolbarCommand({
+		key: props.key,
+		title,
+		on_press: props.on_press,
+		enabled: props.enabled,
+		icon: props.icon,
+		tooltip: props.tooltip,
+	})
+
+	## A divider between command groups.
+	toolbar_separator : () -> ToolbarItem(ctx)
+	toolbar_separator = || ToolbarSeparator
 
 	CopyResult : [Copied, Unavailable, InvalidText, TooLarge]
 
@@ -657,87 +960,50 @@ Ui := [].{
 		)
 	}
 
-	## The accessible name of a toolbar.
-	ToolbarProps(ctx) := { label : Signal(ctx, Str) }
-
-	## A toolbar command's stable key, click handler and controlled availability.
-	ToolbarButtonProps(ctx) := {
-		key : Str,
+	## Action, availability and tooltip of an accessible hyperlink.
+	LinkProps(ctx) := {
 		on_press : HandlerOf(ctx, Engine.Click),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
-	ToolbarItem(ctx) := [ToolbarCommand(FluentControls.ToolbarButtonItem(ctx)), ToolbarSeparator]
-
-	## A text-bearing command inside a toolbar.
-	toolbar_button : Signal(ctx, Str), ToolbarButtonProps(ctx) -> ToolbarItem(ctx)
-	toolbar_button = |title, props| ToolbarCommand({
-		key: props.key,
-		title,
-		on_press: props.on_press,
-		enabled: props.enabled,
-		icon: props.icon,
-		tooltip: props.tooltip,
-	})
-
-	## A divider between command groups.
-	toolbar_separator : () -> ToolbarItem(ctx)
-	toolbar_separator = || ToolbarSeparator
-
-	## A Fluent 2 command toolbar.
-	toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)) -> Elem(ctx)
-	toolbar = |props, items| FluentControls.hosted_toolbar(
-		{ label: props.label },
-		fresh_map(
-			items,
-			|item| match item {
-				ToolbarCommand(btn) => ToolbarCommand(btn)
-				ToolbarSeparator => ToolbarSeparator
-			},
-		),
-	)
-
-	## A text field sends the current value after each edit.
-	TextFieldProps(ctx) := {
-		on_input : Handler(ctx),
-		placeholder : Str ?? "",
-		label : Signal(ctx, Str),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		read_only : Bool ?? Bool.False,
-		input_mode : [PlainText, Password] ?? PlainText,
-		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
-		width : SizeSpec ?? Fill,
-		reference : Str ?? "",
-		on_blur : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
-		on_focus : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
-		on_focus_change : [Ignore, Handle(HandlerOf(ctx, Bool))] ?? Ignore,
-		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-	}
-
-	## A single-line editable text field.
-	text_field : Signal(ctx, Str), TextFieldProps(ctx) -> Elem(ctx)
-	text_field = |value, props| FluentControls.hosted_text_field(
-		value,
+	## A keyboard-focusable accessible hyperlink button.
+	link : Signal(ctx, Str), LinkProps(ctx) -> Elem(ctx)
+	link = |label, props| FluentControls.hosted_link(
+		label,
 		{
-			on_input: props.on_input,
-			placeholder: props.placeholder,
-			label: props.label,
+			on_press: props.on_press,
 			enabled: props.enabled,
-			read_only: props.read_only,
-			input_mode: props.input_mode,
-			feedback: props.feedback.map(fluent_feedback),
 			tooltip: props.tooltip,
-			width: props.width,
-			reference: props.reference,
-			on_blur: props.on_blur,
-			on_focus: props.on_focus,
-			on_focus_change: props.on_focus_change,
-			on_submit: props.on_submit,
 		},
 	)
+
+	## Header, expansion state and toggle handler of a collapsible accordion card.
+	ExpanderProps(ctx) := {
+		title : Signal(ctx, Str),
+		subtitle : Signal(ctx, Str) ?? Engine.const(""),
+		expanded : Signal(ctx, Bool),
+		on_toggle : HandlerOf(ctx, Bool),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## A Fluent Windows 11 settings accordion card whose header toggles its body.
+	expander : ExpanderProps(ctx), Elem(ctx) -> Elem(ctx)
+	expander = |props, body| {
+		header = FluentControls.hosted_expander_header({
+			title: props.title,
+			subtitle: props.subtitle,
+			expanded: props.expanded,
+			on_toggle: props.on_toggle,
+			enabled: props.enabled,
+		})
+		body_section = Engine.when(
+			props.expanded,
+			|| Ui.panel({ surface: Inset, border: Subtle, padding: 16, width: Fill, radius: 4 }, body),
+			|| Ui.empty(),
+		)
+		FluentLayout.hosted_vstack({ spacing: 0, padding: 0, align: Stretch }, [header, body_section])
+	}
 
 	## A read-only preview or an editor that sends its entire LF-delimited draft.
 	TextAreaProps(ctx) := {
@@ -762,6 +1028,28 @@ Ui := [].{
 			mode: props.mode,
 			reference: props.reference,
 			feedback: props.feedback.map(fluent_feedback),
+		},
+	)
+
+	## Configuration for a Fluent search input with clear button and submit handler.
+	SearchBoxProps(ctx) := {
+		label : Signal(ctx, Str),
+		placeholder : Str ?? "Search...",
+		on_input : HandlerOf(ctx, Str),
+		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+	}
+
+	## A Fluent search field with clear button, search button, Escape-to-clear and Enter-to-submit.
+	search_box : Signal(ctx, Str), SearchBoxProps(ctx) -> Elem(ctx)
+	search_box = |value, props| FluentControls.hosted_search_box(
+		value,
+		{
+			label: props.label,
+			placeholder: props.placeholder,
+			on_input: props.on_input,
+			on_submit: props.on_submit,
+			enabled: props.enabled,
 		},
 	)
 
@@ -820,224 +1108,6 @@ Ui := [].{
 			enabled: props.enabled,
 		},
 	)
-
-	## A Gregorian calendar date in the inclusive range 1753-01-01 through 9999-12-31.
-	CivilDate := { year : U16, month : U8, day : U8 }.{
-
-		## Construct a date without applying a locale, offset or timezone.
-		from_parts : { year : U16, month : U8, day : U8 } -> Try(CivilDate, [YearOutOfRange, InvalidCalendarDate])
-		from_parts = |fields| {
-			if (fields.year < 1753 or fields.year > 9999) return Err(YearOutOfRange)
-			leap = fields.year % 4 == 0 and (fields.year % 100 != 0 or fields.year % 400 == 0)
-			limit = match fields.month {
-				1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
-				4 | 6 | 9 | 11 => 30
-				2 => if (leap) 29 else 28
-				_ => 0
-			}
-			if fields.day == 0 or fields.day > limit {
-				Err(InvalidCalendarDate)
-			} else {
-				Ok(CivilDate.{ year: fields.year, month: fields.month, day: fields.day })
-			}
-		}
-
-		## The original Gregorian components.
-		parts : CivilDate -> { year : U16, month : U8, day : U8 }
-		parts = |date| { year: date.year, month: date.month, day: date.day }
-
-		## ISO date text for interchange and app-defined summaries.
-		to_iso : CivilDate -> Str
-		to_iso = |date| "${date.year.to_str()}-${two_digits(date.month)}-${two_digits(date.day)}"
-
-		is_eq : CivilDate, CivilDate -> Bool
-		is_eq = |a, b| a.parts() == b.parts()
-	}
-
-	## An optional Gregorian civil date.
-	DateSelection : [NoDate, Date(CivilDate)]
-
-	## An optional inclusive bound on selectable dates (`NoLimit` keeps the supported range end).
-	DateLimit : [NoLimit, Limit(CivilDate)]
-
-	DatePickerProps(ctx) := {
-		label : Signal(ctx, Str),
-		on_change : HandlerOf(ctx, DateSelection),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		min : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
-		max : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
-		today : Signal(ctx, DateSelection) ?? Engine.const(NoDate),
-		placeholder : Str ?? "YYYY-MM-DD",
-		reference : Str ?? "",
-	}
-
-	## Enter an optional Gregorian date from 1753 through 9999 in ISO
-	## YYYY-MM-DD format. Enter or leaving the field commits a valid date.
-	## An empty field clears it. Escape discards the draft. Choose date
-	## opens a keyboard-navigable calendar for the same value.
-	date_field : Signal(ctx, DateSelection), DatePickerProps(ctx) -> Elem(ctx)
-	date_field = |value, props| FluentPickers.hosted_date_picker(
-		value.map(fluent_date_selection),
-		{
-			label: props.label,
-			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_date_selection(next)),
-			enabled: props.enabled,
-			min: props.min.map(fluent_date_limit),
-			max: props.max.map(fluent_date_limit),
-			today: props.today.map(fluent_date_selection),
-			placeholder: props.placeholder,
-			reference: props.reference,
-		},
-	)
-
-	## Enter an optional Gregorian civil date. See `date_field`.
-	date_picker : Signal(ctx, DateSelection), DatePickerProps(ctx) -> Elem(ctx)
-	date_picker = date_field
-
-	## A local clock reading with minute precision.
-	CivilTime := { hour : U8, minute : U8 }.{
-		from_parts : { hour : U8, minute : U8 } -> Try(CivilTime, [InvalidClockTime])
-		from_parts = |fields|
-			if fields.hour < 24 and fields.minute < 60 {
-				Ok(CivilTime.{ hour: fields.hour, minute: fields.minute })
-			} else {
-				Err(InvalidClockTime)
-			}
-
-		parts : CivilTime -> { hour : U8, minute : U8 }
-		parts = |time| { hour: time.hour, minute: time.minute }
-
-		## 24-hour time text with minutes for interchange and app-defined summaries.
-		to_iso : CivilTime -> Str
-		to_iso = |time| "${two_digits(time.hour)}:${two_digits(time.minute)}"
-
-		is_eq : CivilTime, CivilTime -> Bool
-		is_eq = |a, b| a.parts() == b.parts()
-	}
-
-	## An optional time of day without a timezone or offset.
-	TimeSelection : [NoTime, Time(CivilTime)]
-
-	TimePickerProps(ctx) := {
-		label : Signal(ctx, Str),
-		on_change : HandlerOf(ctx, TimeSelection),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		minute_increment : U8 ?? 1,
-		use_24_hour : Bool ?? Bool.True,
-		placeholder : Str ?? "HH:MM",
-		reference : Str ?? "",
-	}
-
-	## Enter an optional local clock time in 24-hour HH:MM or 12-hour h:MM AM/PM
-	## format. Enter or leaving the field commits a valid time. An empty field
-	## clears it. Escape discards the draft. Choose time opens a keyboard-navigable
-	## time picker for the same value.
-	time_field : Signal(ctx, TimeSelection), TimePickerProps(ctx) -> Elem(ctx)
-	time_field = |value, props| FluentPickers.hosted_time_picker(
-		value.map(fluent_time_selection),
-		{
-			label: props.label,
-			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_time_selection(next)),
-			enabled: props.enabled,
-			minute_increment: props.minute_increment,
-			use_24_hour: props.use_24_hour,
-			placeholder: props.placeholder,
-			reference: props.reference,
-		},
-	)
-
-	## Enter an optional local clock time. See `time_field`.
-	time_picker : Signal(ctx, TimeSelection), TimePickerProps(ctx) -> Elem(ctx)
-	time_picker = time_field
-
-	## Presentation progress for work with optional measurable counts.
-	Progress := [Idle, Indeterminate, Determinate({ completed : U64, total : U64 })]
-
-	ProgressBarProps(ctx) := {
-		label : Signal(ctx, Str),
-		height : U32 ?? 16,
-		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
-	}
-
-	## Show a Fluent 2 progress indicator. Idle keeps its space and hides the indicator.
-	progress_bar : Signal(ctx, Progress), ProgressBarProps(ctx) -> Elem(ctx)
-	progress_bar = |progress, props| FluentControls.hosted_progress_bar(
-		progress.map(fluent_progress),
-		{
-			label: props.label,
-			height: props.height,
-			tone: props.tone,
-		},
-	)
-
-	ProgressRingProps(ctx) := {
-		label : Signal(ctx, Str),
-		size : U32 ?? 32,
-		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
-	}
-
-	## Show a Fluent 2 progress ring (32 DIPs by default, 16 at least). Idle
-	## keeps its space and hides the ring; Indeterminate spins it.
-	progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx) -> Elem(ctx)
-	progress_ring = |progress, props| FluentControls.hosted_progress_ring(
-		progress.map(fluent_progress),
-		{
-			label: props.label,
-			size: props.size,
-			tone: props.tone,
-		},
-	)
-
-	## Read-only surfaces stay out of keyboard traversal by default.
-	SurfaceInput(ctx) := [ReadOnly, Interactive(SurfaceInputProps(ctx))]
-
-	SurfaceInputProps(ctx) := {
-		pointer : [NoPointer, Pointer(PointerProps(ctx))] ?? NoPointer,
-		keys : [NoKeys, FocusedKeys(FocusedKeyProps(ctx))] ?? NoKeys,
-	}
-
-	PointerProps(ctx) := {
-		zone : Str,
-		down : [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] ?? NoHandler,
-		move : [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] ?? NoHandler,
-		up : [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] ?? NoHandler,
-		cancel : [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] ?? NoHandler,
-		capture : [NoCapture, CaptureOnPress] ?? NoCapture,
-		move_policy : [EveryMove, LatestMove] ?? EveryMove,
-	}
-
-	FocusedKeyProps(ctx) := { key : Engine.KeyProps(ctx), handle : HandlerOf(ctx, Engine.Key) }
-
-	## Apply input declarations to a custom surface's element.
-	surface_input : SurfaceInput(ctx) -> List(Engine.Attr(ctx))
-	surface_input = |input| match input {
-		ReadOnly => []
-		Interactive(props) => {
-			pointer = match props.pointer {
-				NoPointer => []
-				Pointer(binding) => {
-					down = match (binding.down, binding.capture) {
-						(Handle(handler), CaptureOnPress) => [Engine.on_pointer_capture(handler)]
-						(Handle(handler), NoCapture) => [Engine.on_pointer(Down, handler)]
-						(NoHandler, _) => []
-					}
-					move = match (binding.move, binding.move_policy) {
-						(Handle(handler), LatestMove) => [Engine.on_pointer_paced(handler)]
-						(Handle(handler), EveryMove) => [Engine.on_pointer(Move, handler)]
-						(NoHandler, _) => []
-					}
-					[Engine.prop(Engine.Prop.pointer_zone, binding.zone)]
-						.concat(down).concat(move)
-						.concat(pointer_handler(Up, binding.up))
-						.concat(pointer_handler(Cancel, binding.cancel))
-				}
-			}
-			match props.keys {
-				NoKeys => pointer
-				FocusedKeys(binding) => pointer.append(Engine.on_key(binding.key, binding.handle))
-			}
-		}
-	}
 
 	SliderProps(ctx) := {
 		label : Signal(ctx, Str),
@@ -1106,46 +1176,9 @@ Ui := [].{
 	## The selected option, if any.
 	Selection := [NoSelection, Selected(Str)]
 
-	## The key of one option of a combo box or list box. Keys are unique
-	## and nonempty among the options of one control.
-	OptionProps(ctx) := { key : Signal(ctx, Str) }
-
-	## One option of a combo box or list box, shown with `label`. A label
-	## change replaces only this option in the native list.
-	option : Signal(ctx, Str), OptionProps(ctx) -> Elem(ctx)
-	option = |label, props|
-		Engine.element("ui-choice", [Engine.attr_s("key", props.key), Engine.attr_s("label", label)], [])
-
-	## A fixed list of options, in order.
-	options : List(Choice) -> Elem(ctx)
-	options = |choices| options_s(Engine.const(choices))
-
-	## Options that follow a list, matched by key across changes. Prefer
-	## `rows_by` with `option` when the options live in an `Engine.table`.
-	options_s : Signal(ctx, List(Choice)) -> Elem(ctx)
-	options_s = |choices|
-		Engine.each(
-			choices.map(|items| items.map(|item| { key: item.key, label: item.label })),
-			|choice| choice.key,
-			|row| {
-				choice = row.item()
-				Ui.option(choice.map(|item| item.label), { key: choice.map(|item| item.key) })
-			},
-		)
-
-	## Draw one element per row of a table, ordered by `sort` and then by
-	## key: the common case of `Engine.table_view` that keeps every row.
-	## A write to some rows costs those rows. Use it for the options of a
-	## combo box or list box, the rows of a list view or data grid, and the
-	## nodes of a tree view.
-	rows_by : Engine.Cell(st, Engine.Table(k, v)), (k, v -> s), (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Elem(Engine.ViewRow(ctx, k))) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, k.order_relative_to : k, k -> [Before, Same, After], s.order_relative_to : s, s -> [Before, Same, After]]
-	rows_by = |table, sort, template|
-		Engine.table_view(
-			table,
-			{ query: Engine.const({}), plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort }), window: Engine.const(Engine.every_row) },
-			template,
-		)
+	## Whether a control's label renders visibly above it or serves assistive
+	## technology and specs only.
+	LabelVisibility : [Visible, AccessibleOnly]
 
 	ComboBoxProps(ctx) := {
 		label : Signal(ctx, Str),
@@ -1206,15 +1239,6 @@ Ui := [].{
 
 	RadioProps(ctx) := { enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True) }
 
-	## A radio button for `radio_group`. A disabled radio cannot be chosen,
-	## and a disabled group disables every radio.
-	radio : Str, Signal(ctx, Str), RadioProps(ctx) -> Radio(ctx)
-	radio = |key, label, props| Radio.{ key, label, enabled: props.enabled }
-
-	## Radio buttons with fixed labels, always available.
-	radios : List(Choice) -> List(Radio(ctx))
-	radios = |choices| fresh_map(choices, |choice| Ui.radio(choice.key, Engine.const(choice.label), {}))
-
 	RadioGroupProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Str),
@@ -1242,98 +1266,170 @@ Ui := [].{
 		),
 	)
 
-	## A keyed tree item with an optional icon before its label. The list
-	## order defines the order of siblings.
-	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon ?? NoIcon }
+	## A Gregorian calendar date in the inclusive range 1753-01-01 through 9999-12-31.
+	CivilDate := { year : U16, month : U8, day : U8 }.{
 
-	Expansion : [Expanded, Collapsed]
-	TreeExpansion : { key : Str, expansion : Expansion }
+		## Construct a date without applying a locale, offset or timezone.
+		from_parts : { year : U16, month : U8, day : U8 } -> Try(CivilDate, [YearOutOfRange, InvalidCalendarDate])
+		from_parts = |fields| {
+			if (fields.year < 1753 or fields.year > 9999) return Err(YearOutOfRange)
+			leap = fields.year % 4 == 0 and (fields.year % 100 != 0 or fields.year % 400 == 0)
+			limit = match fields.month {
+				1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+				4 | 6 | 9 | 11 => 30
+				2 => if (leap) 29 else 28
+				_ => 0
+			}
+			if fields.day == 0 or fields.day > limit {
+				Err(InvalidCalendarDate)
+			} else {
+				Ok(CivilDate.{ year: fields.year, month: fields.month, day: fields.day })
+			}
+		}
 
-	## A tree node's key, its parent, whether it is expanded, and an optional
-	## icon. Keys are unique and nonempty, and a parent names another node of
-	## the tree.
-	TreeNodeProps(ctx) := {
-		key : Signal(ctx, Str),
-		parent : Signal(ctx, [Root, ChildOf(Str)]),
-		expanded : Signal(ctx, Bool) ?? Engine.const(Bool.False),
-		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		## The original Gregorian components.
+		parts : CivilDate -> { year : U16, month : U8, day : U8 }
+		parts = |date| { year: date.year, month: date.month, day: date.day }
+
+		## ISO date text for interchange and app-defined summaries.
+		to_iso : CivilDate -> Str
+		to_iso = |date| "${date.year.to_str()}-${two_digits(date.month)}-${two_digits(date.day)}"
+
+		is_eq : CivilDate, CivilDate -> Bool
+		is_eq = |a, b| a.parts() == b.parts()
 	}
 
-	## One node of a tree view, shown with `label`. Nodes are flat children
-	## of the tree: each names its parent, and siblings keep the order in
-	## which the tree's children list them. An icon is a Segoe Fluent glyph
-	## or an `.ico` asset drawn before the label; it is decorative, so the
-	## node's accessible name stays its label. A label, icon or expansion
-	## change updates only this node.
-	tree_node : Signal(ctx, Str), TreeNodeProps(ctx) -> Elem(ctx)
-	tree_node = |label, props| tree_node_element(label, props.key, props.parent, props.expanded, props.icon.map(command_icon_path))
+	## An optional Gregorian civil date.
+	DateSelection : [NoDate, Date(CivilDate)]
 
-	## Tree nodes that follow a list and an expanded set, matched by key
-	## across changes. Prefer `rows_by` with `tree_node` when the nodes live
-	## in an `Engine.table`.
-	tree_nodes : Signal(ctx, List(TreeNode)), Signal(ctx, Set(Str)) -> Elem(ctx)
-	tree_nodes = |nodes, expanded| {
-		rows = { nodes, expanded }.Signal.map(
-			|{ nodes: items, expanded: open }|
-				items.map(|item| { key: item.key, label: item.label, parent: item.parent, icon: command_icon_path(item.icon), expanded: open.contains(item.key) }),
-		)
-		Engine.each(
-			rows,
-			|item| item.key,
-			|row| {
-				node = row.item()
-				tree_node_element(
-					node.map(|item| item.label),
-					node.map(|item| item.key),
-					node.map(|item| item.parent),
-					node.map(|item| item.expanded),
-					node.map(|item| item.icon),
-				)
-			},
-		)
-	}
+	## An optional inclusive bound on selectable dates (`NoLimit` keeps the supported range end).
+	DateLimit : [NoLimit, Limit(CivilDate)]
 
-	## A nested tree written in the program: a branch has a key, a label
-	## and children, and a leaf a key and a label.
-	TreeLiteral := [Branch(Str, Str, List(TreeLiteral)), Leaf(Str, Str)]
-
-	## Fixed tree nodes from a nested literal, with the branches whose keys
-	## `expanded` holds open. Expansion is controlled: keep the set in state
-	## and update it from the tree view's `on_expand`.
-	tree_literal : List(TreeLiteral), Signal(ctx, Set(Str)) -> Elem(ctx)
-	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), expanded)
-
-	## Whether a control's label renders visibly above it or serves assistive
-	## technology and specs only.
-	LabelVisibility : [Visible, AccessibleOnly]
-
-	TreeViewProps(ctx) := {
+	DatePickerProps(ctx) := {
 		label : Signal(ctx, Str),
-		selected : Signal(ctx, Selection),
-		on_select : HandlerOf(ctx, Selection),
-		on_expand : HandlerOf(ctx, TreeExpansion),
+		on_change : HandlerOf(ctx, DateSelection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		visible_rows : U32 ?? 8,
-		height : ControlHeight ?? AutoRows,
-		label_visibility : LabelVisibility ?? Visible,
+		min : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
+		max : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
+		today : Signal(ctx, DateSelection) ?? Engine.const(NoDate),
+		placeholder : Str ?? "YYYY-MM-DD",
+		reference : Str ?? "",
 	}
 
-	## A tree with controlled selection and expansion. Its nodes are its
-	## children: `tree_nodes`, `tree_literal`, or `tree_node` rows.
-	tree_view : TreeViewProps(ctx), Elem(ctx) -> Elem(ctx)
-	tree_view = |props, nodes| FluentCollections.hosted_tree_view(
+	## Enter an optional Gregorian civil date. See `date_field`.
+	date_picker : Signal(ctx, DateSelection), DatePickerProps(ctx) -> Elem(ctx)
+	date_picker = date_field
+
+	## Enter an optional Gregorian date from 1753 through 9999 in ISO
+	## YYYY-MM-DD format. Enter or leaving the field commits a valid date.
+	## An empty field clears it. Escape discards the draft. Choose date
+	## opens a keyboard-navigable calendar for the same value.
+	date_field : Signal(ctx, DateSelection), DatePickerProps(ctx) -> Elem(ctx)
+	date_field = |value, props| FluentPickers.hosted_date_picker(
+		value.map(fluent_date_selection),
 		{
 			label: props.label,
-			selected: props.selected.map(fluent_selection),
-			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
-			on_toggle: props.on_expand,
+			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_date_selection(next)),
 			enabled: props.enabled,
-			visible_rows: props.visible_rows,
-			height: props.height,
-			extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
+			min: props.min.map(fluent_date_limit),
+			max: props.max.map(fluent_date_limit),
+			today: props.today.map(fluent_date_selection),
+			placeholder: props.placeholder,
+			reference: props.reference,
 		},
-		nodes,
 	)
+
+	## A local clock reading with minute precision.
+	CivilTime := { hour : U8, minute : U8 }.{
+		from_parts : { hour : U8, minute : U8 } -> Try(CivilTime, [InvalidClockTime])
+		from_parts = |fields|
+			if fields.hour < 24 and fields.minute < 60 {
+				Ok(CivilTime.{ hour: fields.hour, minute: fields.minute })
+			} else {
+				Err(InvalidClockTime)
+			}
+
+		parts : CivilTime -> { hour : U8, minute : U8 }
+		parts = |time| { hour: time.hour, minute: time.minute }
+
+		## 24-hour time text with minutes for interchange and app-defined summaries.
+		to_iso : CivilTime -> Str
+		to_iso = |time| "${two_digits(time.hour)}:${two_digits(time.minute)}"
+
+		is_eq : CivilTime, CivilTime -> Bool
+		is_eq = |a, b| a.parts() == b.parts()
+	}
+
+	## An optional time of day without a timezone or offset.
+	TimeSelection : [NoTime, Time(CivilTime)]
+
+	TimePickerProps(ctx) := {
+		label : Signal(ctx, Str),
+		on_change : HandlerOf(ctx, TimeSelection),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		minute_increment : U8 ?? 1,
+		use_24_hour : Bool ?? Bool.True,
+		placeholder : Str ?? "HH:MM",
+		reference : Str ?? "",
+	}
+
+	## Enter an optional local clock time. See `time_field`.
+	time_picker : Signal(ctx, TimeSelection), TimePickerProps(ctx) -> Elem(ctx)
+	time_picker = time_field
+
+	## Enter an optional local clock time in 24-hour HH:MM or 12-hour h:MM AM/PM
+	## format. Enter or leaving the field commits a valid time. An empty field
+	## clears it. Escape discards the draft. Choose time opens a keyboard-navigable
+	## time picker for the same value.
+	time_field : Signal(ctx, TimeSelection), TimePickerProps(ctx) -> Elem(ctx)
+	time_field = |value, props| FluentPickers.hosted_time_picker(
+		value.map(fluent_time_selection),
+		{
+			label: props.label,
+			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_time_selection(next)),
+			enabled: props.enabled,
+			minute_increment: props.minute_increment,
+			use_24_hour: props.use_24_hour,
+			placeholder: props.placeholder,
+			reference: props.reference,
+		},
+	)
+
+	## The key of one option of a combo box or list box. Keys are unique
+	## and nonempty among the options of one control.
+	OptionProps(ctx) := { key : Signal(ctx, Str) }
+
+	## One option of a combo box or list box, shown with `label`. A label
+	## change replaces only this option in the native list.
+	option : Signal(ctx, Str), OptionProps(ctx) -> Elem(ctx)
+	option = |label, props|
+		Engine.element("ui-choice", [Engine.attr_s("key", props.key), Engine.attr_s("label", label)], [])
+
+	## A fixed list of options, in order.
+	options : List(Choice) -> Elem(ctx)
+	options = |choices| options_s(Engine.const(choices))
+
+	## Options that follow a list, matched by key across changes. Prefer
+	## `rows_by` with `option` when the options live in an `Engine.table`.
+	options_s : Signal(ctx, List(Choice)) -> Elem(ctx)
+	options_s = |choices|
+		Engine.each(
+			choices.map(|items| items.map(|item| { key: item.key, label: item.label })),
+			|choice| choice.key,
+			|row| {
+				choice = row.item()
+				Ui.option(choice.map(|item| item.label), { key: choice.map(|item| item.key) })
+			},
+		)
+
+	## A radio button for `radio_group`. A disabled radio cannot be chosen,
+	## and a disabled group disables every radio.
+	radio : Str, Signal(ctx, Str), RadioProps(ctx) -> Radio(ctx)
+	radio = |key, label, props| Radio.{ key, label, enabled: props.enabled }
+
+	## Radio buttons with fixed labels, always available.
+	radios : List(Choice) -> List(Radio(ctx))
+	radios = |choices| fresh_map(choices, |choice| Ui.radio(choice.key, Engine.const(choice.label), {}))
 
 	## An optional pill badge shown beside a tab's label.
 	TabBadge : [NoBadge, Badge(Str)]
@@ -1351,23 +1447,6 @@ Ui := [].{
 		badge : Signal(ctx, TabBadge),
 		icon : Signal(ctx, CommandIcon),
 	}
-
-	## A tab for `tabs`. A label change renames only this tab.
-	tab : Str, Signal(ctx, Str) -> Tab(ctx)
-	tab = |key, label| Ui.tab_with(key, label, {})
-
-	## A tab with an optional count badge and/or icon.
-	tab_with : Str, Signal(ctx, Str), TabProps(ctx) -> Tab(ctx)
-	tab_with = |key, label, props| Tab.{
-		key,
-		label,
-		badge: props.badge,
-		icon: props.icon,
-	}
-
-	## Tabs with fixed labels.
-	tab_list : List(Choice) -> List(Tab(ctx))
-	tab_list = |choices| fresh_map(choices, |choice| Ui.tab(choice.key, Engine.const(choice.label)))
 
 	## Visual style for a native tab strip.
 	TabStyle : [Underline, Segmented]
@@ -1415,76 +1494,22 @@ Ui := [].{
 		)
 	}
 
-	## Visual style for a file drop target.
-	DropTargetStyle : [DropZone, Borderless]
+	## A tab for `tabs`. A label change renames only this tab.
+	tab : Str, Signal(ctx, Str) -> Tab(ctx)
+	tab = |key, label| Ui.tab_with(key, label, {})
 
-	## A labeled area that receives Explorer file drops.
-	FileDropTargetProps(ctx) := {
-		label : Signal(ctx, Str),
-		on_files : Engine.FilesHandler(ctx),
-		style : DropTargetStyle ?? DropZone,
-		label_visibility : LabelVisibility ?? Visible,
-		radius : U32 ?? 8,
+	## A tab with an optional count badge and/or icon.
+	tab_with : Str, Signal(ctx, Str), TabProps(ctx) -> Tab(ctx)
+	tab_with = |key, label, props| Tab.{
+		key,
+		label,
+		badge: props.badge,
+		icon: props.icon,
 	}
 
-	## Mount content inside a native file drop target.
-	file_drop_target : FileDropTargetProps(ctx), Elem(ctx) -> Elem(ctx)
-	file_drop_target = |props, content| FluentLayout.hosted_file_drop_target(
-		{
-			label: props.label,
-			on_files: props.on_files,
-			style: props.style,
-			label_visibility: props.label_visibility,
-			radius: props.radius,
-		},
-		content,
-	)
-
-	## A display label and allowed file extensions (without leading dots) for a file picker.
-	FileFilter : Files.FileFilter
-
-	## Receive handles for the files selected by the user.
-	FileButtonProps(ctx) := {
-		on_files : Engine.FilesHandler(ctx),
-		selection : [SingleFile, MultipleFiles] ?? SingleFile,
-		filters : List(FileFilter) ?? [],
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
-		emphasis : ButtonEmphasis ?? Standard,
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
-	}
-
-	## Open the system file picker.
-	file_button : Signal(ctx, Str), FileButtonProps(ctx) -> Elem(ctx)
-	file_button = |title, props| {
-		base = [
-			Engine.attr("multiple", bool_word(props.selection == MultipleFiles)),
-			Engine.on_files(Change, props.on_files),
-		]
-		encoded = encode_file_filters(props.filters)
-		extra_attrs = if encoded.is_empty() {
-			base
-		} else {
-			base.append(Engine.attr("filters", encoded))
-		}
-		FluentControls.hosted_host_button(
-			title,
-			{
-				spec_kind: "file-button",
-				enabled: props.enabled,
-				icon: props.icon,
-				emphasis: props.emphasis,
-				tooltip: props.tooltip,
-				extra_attrs,
-			},
-		)
-	}
-
-	FolderButtonProps(ctx) : Files.FolderButtonProps(ctx)
-
-	## Open the system folder picker. Cancelling preserves the current selection.
-	folder_button : Signal(ctx, Str), FolderButtonProps(ctx) -> Elem(ctx)
-	folder_button = Files.folder_button
+	## Tabs with fixed labels.
+	tab_list : List(Choice) -> List(Tab(ctx))
+	tab_list = |choices| fresh_map(choices, |choice| Ui.tab(choice.key, Engine.const(choice.label)))
 
 	## How a report column chooses its width.
 	ColumnWidth : [Auto, Fixed(U32), Fill, Weighted(U32)]
@@ -1674,10 +1699,202 @@ Ui := [].{
 		Engine.element("ui-grid-cell", attrs.concat(edit), [Engine.text_s(value)])
 	}
 
-	## Texture input for a shader's t0 or t1 slot.
-	ShaderTexture := [NoTexture, AssetTexture(Str), RasterTexture(Raster)]
+	## A keyed tree item with an optional icon before its label. The list
+	## order defines the order of siblings.
+	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon ?? NoIcon }
 
-	ShaderParameter := { name : Str, value : F32 }
+	Expansion : [Expanded, Collapsed]
+
+	TreeExpansion : { key : Str, expansion : Expansion }
+
+	## A tree node's key, its parent, whether it is expanded, and an optional
+	## icon. Keys are unique and nonempty, and a parent names another node of
+	## the tree.
+	TreeNodeProps(ctx) := {
+		key : Signal(ctx, Str),
+		parent : Signal(ctx, [Root, ChildOf(Str)]),
+		expanded : Signal(ctx, Bool) ?? Engine.const(Bool.False),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+	}
+
+	## A nested tree written in the program: a branch has a key, a label
+	## and children, and a leaf a key and a label.
+	TreeLiteral := [Branch(Str, Str, List(TreeLiteral)), Leaf(Str, Str)]
+
+	TreeViewProps(ctx) := {
+		label : Signal(ctx, Str),
+		selected : Signal(ctx, Selection),
+		on_select : HandlerOf(ctx, Selection),
+		on_expand : HandlerOf(ctx, TreeExpansion),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		visible_rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
+		label_visibility : LabelVisibility ?? Visible,
+	}
+
+	## A tree with controlled selection and expansion. Its nodes are its
+	## children: `tree_nodes`, `tree_literal`, or `tree_node` rows.
+	tree_view : TreeViewProps(ctx), Elem(ctx) -> Elem(ctx)
+	tree_view = |props, nodes| FluentCollections.hosted_tree_view(
+		{
+			label: props.label,
+			selected: props.selected.map(fluent_selection),
+			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
+			on_toggle: props.on_expand,
+			enabled: props.enabled,
+			visible_rows: props.visible_rows,
+			height: props.height,
+			extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
+		},
+		nodes,
+	)
+
+	## One node of a tree view, shown with `label`. Nodes are flat children
+	## of the tree: each names its parent, and siblings keep the order in
+	## which the tree's children list them. An icon is a Segoe Fluent glyph
+	## or an `.ico` asset drawn before the label; it is decorative, so the
+	## node's accessible name stays its label. A label, icon or expansion
+	## change updates only this node.
+	tree_node : Signal(ctx, Str), TreeNodeProps(ctx) -> Elem(ctx)
+	tree_node = |label, props| tree_node_element(label, props.key, props.parent, props.expanded, props.icon.map(command_icon_path))
+
+	## Tree nodes that follow a list and an expanded set, matched by key
+	## across changes. Prefer `rows_by` with `tree_node` when the nodes live
+	## in an `Engine.table`.
+	tree_nodes : Signal(ctx, List(TreeNode)), Signal(ctx, Set(Str)) -> Elem(ctx)
+	tree_nodes = |nodes, expanded| {
+		rows = { nodes, expanded }.Signal.map(
+			|{ nodes: items, expanded: open }|
+				items.map(|item| { key: item.key, label: item.label, parent: item.parent, icon: command_icon_path(item.icon), expanded: open.contains(item.key) }),
+		)
+		Engine.each(
+			rows,
+			|item| item.key,
+			|row| {
+				node = row.item()
+				tree_node_element(
+					node.map(|item| item.label),
+					node.map(|item| item.key),
+					node.map(|item| item.parent),
+					node.map(|item| item.expanded),
+					node.map(|item| item.icon),
+				)
+			},
+		)
+	}
+
+	## Fixed tree nodes from a nested literal, with the branches whose keys
+	## `expanded` holds open. Expansion is controlled: keep the set in state
+	## and update it from the tree view's `on_expand`.
+	tree_literal : List(TreeLiteral), Signal(ctx, Set(Str)) -> Elem(ctx)
+	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), expanded)
+
+	## Draw one element per row of a table, ordered by `sort` and then by
+	## key: the common case of `Engine.table_view` that keeps every row.
+	## A write to some rows costs those rows. Use it for the options of a
+	## combo box or list box, the rows of a list view or data grid, and the
+	## nodes of a tree view.
+	rows_by : Engine.Cell(st, Engine.Table(k, v)), (k, v -> s), (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Elem(Engine.ViewRow(ctx, k))) -> Elem(ctx)
+		where [ctx.store : () -> Engine.Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, k.order_relative_to : k, k -> [Before, Same, After], s.order_relative_to : s, s -> [Before, Same, After]]
+	rows_by = |table, sort, template|
+		Engine.table_view(
+			table,
+			{ query: Engine.const({}), plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort }), window: Engine.const(Engine.every_row) },
+			template,
+		)
+
+	## Receive handles for the files selected by the user.
+	FileButtonProps(ctx) := {
+		on_files : Engine.FilesHandler(ctx),
+		selection : [SingleFile, MultipleFiles] ?? SingleFile,
+		filters : List(Files.FileFilter) ?? [],
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## Open the system file picker.
+	file_button : Signal(ctx, Str), FileButtonProps(ctx) -> Elem(ctx)
+	file_button = |title, props| {
+		base = [
+			Engine.attr("multiple", bool_word(props.selection == MultipleFiles)),
+			Engine.on_files(Change, props.on_files),
+		]
+		encoded = encode_file_filters(props.filters)
+		extra_attrs = if encoded.is_empty() {
+			base
+		} else {
+			base.append(Engine.attr("filters", encoded))
+		}
+		FluentControls.hosted_host_button(
+			title,
+			{
+				spec_kind: "file-button",
+				enabled: props.enabled,
+				icon: props.icon,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+				extra_attrs,
+			},
+		)
+	}
+
+	FolderButtonProps(ctx) := {
+		on_folder : HandlerOf(ctx, Files.FolderSelection),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## Open the system folder picker. Cancelling preserves the current selection.
+	folder_button : Signal(ctx, Str), FolderButtonProps(ctx) -> Elem(ctx)
+	folder_button = |title, props| {
+		handler = props.on_folder.from_payload_by(
+			Engine.const({}),
+			|_, { files, refused }| match (files, refused) {
+				([file], 0) => FolderChosen(FilesInternal.folder_from_file(file))
+				_ => FolderRefused(Unavailable)
+			},
+		)
+		FluentControls.hosted_host_button(
+			title,
+			{
+				spec_kind: "folder-button",
+				enabled: props.enabled,
+				icon: props.icon,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+				extra_attrs: [Engine.on_files(Change, handler)],
+			},
+		)
+	}
+
+	## Visual style for a file drop target.
+	DropTargetStyle : [DropZone, Borderless]
+
+	## A labeled area that receives Explorer file drops.
+	FileDropTargetProps(ctx) := {
+		label : Signal(ctx, Str),
+		on_files : Engine.FilesHandler(ctx),
+		style : DropTargetStyle ?? DropZone,
+		label_visibility : LabelVisibility ?? Visible,
+		radius : U32 ?? 8,
+	}
+
+	## Mount content inside a native file drop target.
+	file_drop_target : FileDropTargetProps(ctx), Elem(ctx) -> Elem(ctx)
+	file_drop_target = |props, content| FluentLayout.hosted_file_drop_target(
+		{
+			label: props.label,
+			on_files: props.on_files,
+			style: props.style,
+			label_visibility: props.label_visibility,
+			radius: props.radius,
+		},
+		content,
+	)
 
 	## Describe an informative graphic or omit a decorative graphic from accessibility views.
 	GraphicDescription(ctx) := [Described(GraphicDescriptionProps(ctx)), Decorative]
@@ -1687,51 +1904,25 @@ Ui := [].{
 		details : Signal(ctx, [NoDetails, Details(Str)]) ?? Engine.const(NoDetails),
 	}
 
-	## A horizontal dimension in device-independent pixels, or all available width.
-	Width := [Fixed(U32), Fill].{
-		from_numeral : Numeral -> Try(Width, [InvalidNumeral(Str)])
-		from_numeral = |numeral| {
-			dip = U32.from_numeral(numeral)?
-			Ok(Width.Fixed(dip))
-		}
+	## Read-only surfaces stay out of keyboard traversal by default.
+	SurfaceInput(ctx) := [ReadOnly, Interactive(SurfaceInputProps(ctx))]
 
-		is_eq : Width, Width -> Bool
-		is_eq = |left, right| match (left, right) {
-			(Fixed(a), Fixed(b)) => a == b
-			(Fill, Fill) => Bool.True
-			_ => Bool.False
-		}
+	SurfaceInputProps(ctx) := {
+		pointer : [NoPointer, Pointer(PointerProps(ctx))] ?? NoPointer,
+		keys : [NoKeys, FocusedKeys(FocusedKeyProps(ctx))] ?? NoKeys,
 	}
 
-	ShaderViewProps(ctx) := {
-		description : GraphicDescription(ctx),
-		shader : Str,
-		width : Width,
-		height : U32,
-		texture : Signal(ctx, ShaderTexture) ?? Engine.const(NoTexture),
-		second_texture : Signal(ctx, ShaderTexture) ?? Engine.const(NoTexture),
-		parameters : Signal(ctx, List(ShaderParameter)) ?? Engine.const([]),
-		sampling : [Nearest, Linear] ?? Linear,
-		input : SurfaceInput(ctx) ?? ReadOnly,
+	PointerProps(ctx) := {
+		zone : Str,
+		down : [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] ?? NoHandler,
+		move : [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] ?? NoHandler,
+		up : [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] ?? NoHandler,
+		cancel : [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] ?? NoHandler,
+		capture : [NoCapture, CaptureOnPress] ?? NoCapture,
+		move_policy : [EveryMove, LatestMove] ?? EveryMove,
 	}
 
-	## Draw one precompiled ps_5_0 pixel shader into a native child view.
-	shader_view : ShaderViewProps(ctx) -> Elem(ctx)
-	shader_view = |props| FluentLayout.hosted_shader_view({
-		description: fluent_graphic_description(props.description),
-		shader: props.shader,
-		width: match props.width {
-			Fixed(dip) => Fixed(dip)
-			Fill => Fill
-		},
-		height: props.height,
-		texture: props.texture.map(shader_texture),
-		second_texture: props.second_texture.map(shader_texture),
-		parameters: props.parameters.map(fluent_shader_parameters),
-		sampling: props.sampling,
-		extra_attrs: Ui.surface_input(props.input),
-		attachments: [shader_raster("0", props.texture), shader_raster("1", props.second_texture)],
-	})
+	FocusedKeyProps(ctx) := { key : Engine.KeyProps(ctx), handle : HandlerOf(ctx, Engine.Key) }
 
 	## An image's accessible label and dimensions in device-independent pixels.
 	AssetImageProps(ctx) := { description : GraphicDescription(ctx), width : U32, height : U32, fit : [Stretch, Contain] ?? Stretch }
@@ -1761,6 +1952,31 @@ Ui := [].{
 	RasterError : [InvalidDimensions, InvalidBytes, TooLarge, UnsupportedFormat, Unreadable, DecodeFailed, Unavailable, TimedOut, Refused]
 
 	RasterProps : { width : U32, height : U32, rgba : List(U8) }
+
+	ImageSource : [NoImage, RasterImage(Raster)]
+
+	ImageProps(ctx) := {
+		description : GraphicDescription(ctx),
+		width : U32,
+		height : U32,
+		fit : [Stretch, Contain] ?? Stretch,
+		input : SurfaceInput(ctx) ?? ReadOnly,
+	}
+
+	## Show immutable app-produced or decoded raster data.
+	image : Signal(ctx, ImageSource), ImageProps(ctx) -> Elem(ctx)
+	image = |source, props| {
+		raster_input = with_raster_binding(source, |bind, attachment| Engine.element("ui-image-raster", [bind], [attachment]))
+		FluentLayout.hosted_image({
+			description: fluent_graphic_description(props.description),
+			width: props.width,
+			height: props.height,
+			fit: props.fit,
+			present: source.map(|current| current != NoImage),
+			extra_attrs: surface_input(props.input),
+			attachments: [raster_input],
+		})
+	}
 
 	## Validate a top-down row-major raster before it can be displayed.
 	raster : RasterProps -> Try(Raster, RasterError)
@@ -1794,757 +2010,88 @@ Ui := [].{
 		)
 	}
 
-	ImageSource : [NoImage, RasterImage(Raster)]
-	ImageProps(ctx) := {
+	## Texture input for a shader's t0 or t1 slot.
+	ShaderTexture := [NoTexture, AssetTexture(Str), RasterTexture(Raster)]
+
+	ShaderParameter := { name : Str, value : F32 }
+
+	ShaderViewProps(ctx) := {
 		description : GraphicDescription(ctx),
-		width : U32,
+		shader : Str,
+		width : Width,
 		height : U32,
-		fit : [Stretch, Contain] ?? Stretch,
+		texture : Signal(ctx, ShaderTexture) ?? Engine.const(NoTexture),
+		second_texture : Signal(ctx, ShaderTexture) ?? Engine.const(NoTexture),
+		parameters : Signal(ctx, List(ShaderParameter)) ?? Engine.const([]),
+		sampling : [Nearest, Linear] ?? Linear,
 		input : SurfaceInput(ctx) ?? ReadOnly,
 	}
 
-	## Show immutable app-produced or decoded raster data.
-	image : Signal(ctx, ImageSource), ImageProps(ctx) -> Elem(ctx)
-	image = |source, props| {
-		raster_input = Ui.with_raster_binding(source, |bind, attachment| Engine.element("ui-image-raster", [bind], [attachment]))
-		FluentLayout.hosted_image({
-			description: fluent_graphic_description(props.description),
-			width: props.width,
-			height: props.height,
-			fit: props.fit,
-			present: source.map(|current| current != NoImage),
-			extra_attrs: Ui.surface_input(props.input),
-			attachments: [raster_input],
-		})
-	}
-
-	## Bind raster data to a native image or shader slot through a host service command.
-	with_raster_binding : Signal(ctx, ImageSource), (Engine.Attr(Engine.In(ctx, U64)), Elem(Engine.In(ctx, U64)) -> Elem(Engine.In(ctx, U64))) -> Elem(ctx)
-	with_raster_binding = |source, build| Engine.state(
-		0.U64,
-		|local| {
-			update = { binding: local.signal(), source: source.lift() }.Engine.Signal
-			bind = Engine.on("roc-raster-bind", local.set_value(|_, token| U64.from_str(token) ?? 0))
-			attachment = Engine.watch(
-				update,
-				|{ binding, source: current }| if (binding == 0) [] else [Engine.command(bind_raster_command(binding, current))],
-				Engine.ignore({}),
-			)
-			build(bind, attachment)
+	## Draw one precompiled ps_5_0 pixel shader into a native child view.
+	shader_view : ShaderViewProps(ctx) -> Elem(ctx)
+	shader_view = |props| FluentLayout.hosted_shader_view({
+		description: fluent_graphic_description(props.description),
+		shader: props.shader,
+		width: match props.width {
+			Fixed(dip) => Fixed(dip)
+			Fill => Fill
 		},
-	)
-
-	## A colour with straight (unpremultiplied) alpha.
-	Rgba : SystemFacts.Rgba
-
-	## An opaque colour.
-	rgb : U8, U8, U8 -> Rgba
-	rgb = SystemFacts.rgb
-
-	## A colour with alpha, where `255` is opaque.
-	rgba : U8, U8, U8, U8 -> Rgba
-	rgba = SystemFacts.rgba
-
-	## Validated immutable planar vector geometry (RGEO v1) for `Shapes`
-	## layers and the symbol of `Symbols` layers.
-	Geometry : Geometry.Geometry
-
-	## Why geometry was refused.
-	GeometryError : Geometry.GeometryError
-
-	## Why an SVG path string was refused.
-	SvgParseError : Geometry.SvgParseError
-
-	## An axis-aligned rectangle in world units (`w >= 0`, `h >= 0`).
-	WorldRect : Geometry.WorldRect
-
-	## One path command of a geometry feature.
-	PathEl : Geometry.PathEl
-
-	## One feature: a mark id and its path.
-	Feature : Geometry.Feature
-
-	## One feature given as an SVG path string.
-	SvgFeature : Geometry.SvgFeature
-
-	## The world rectangle at (`x`, `y`) with size `w` by `h`.
-	world_rect : F32, F32, F32, F32 -> WorldRect
-	world_rect = |x, y, w, h| Geometry.WorldRect.{ x, y, w, h }
-
-	## Build geometry from typed features, one mark per feature.
-	geometry : List(Feature) -> Try(Geometry, GeometryError)
-	geometry = Geometry.build
-
-	## Build geometry from SVG path strings, one mark per feature.
-	geometry_from_svg : List(SvgFeature) -> Try(Geometry, GeometryError)
-	geometry_from_svg = Geometry.from_svg
-
-	## Validate RGEO v1 bytes produced ahead of time.
-	geometry_from_bytes : List(U8) -> Try(Geometry, GeometryError)
-	geometry_from_bytes = Geometry.from_bytes
-
-	## A single-feature circular arc; `sweep` is in turns (`0` to `1`),
-	## clockwise from 12 o'clock.
-	geometry_arc : { cx : F32, cy : F32, r : F32, start : F32, sweep : F32 } -> Try(Geometry, GeometryError)
-	geometry_arc = Geometry.arc
-
-	## A circle of diameter 1 centred on the origin, for `Symbols` layers.
-	unit_circle : Geometry
-	unit_circle = Geometry.unit_circle
-
-	## A square of side 1 centred on the origin, for `Symbols` layers.
-	unit_square : Geometry
-	unit_square = Geometry.unit_square
-
-	## Where geometry comes from: inline, a packaged asset file, or a file
-	## the user gave.
-	GeometrySource : Primitive.GeometrySource
-
-	## The view of a canvas relative to its fitted rest view: a translation in
-	## DIPs and a zoom factor.
-	Viewport : Primitive.Viewport
-
-	## The fitted rest view (no pan, scale 1).
-	viewport_rest : Viewport
-	viewport_rest = Primitive.Viewport.rest
-
-	## Stage of a viewport gesture.
-	ViewportPhase : Primitive.ViewportPhase
-
-	## Input that moved the viewport.
-	ViewportSource : Primitive.ViewportSource
-
-	## A viewport the host previews during a gesture. Commit it by setting
-	## the canvas's viewport signal.
-	ViewportChange : Primitive.ViewportChange
-
-	## Why a `viewport-change` payload could not be read.
-	ViewportDecodeError : Primitive.ViewportDecodeError
-
-	## How a committed viewport reaches the screen: at once or animated.
-	ViewportMotion : Primitive.ViewportMotion
-
-	## Whether panning stops at the world rectangle.
-	PanBounds : Primitive.PanBounds
-
-	## What the mouse wheel does over a canvas.
-	WheelMode : Primitive.WheelMode
-
-	## How the world rectangle maps into the canvas.
-	CanvasFit : Primitive.CanvasFit
-
-	## Whether world +Y points down (screen) or up (charts and maps).
-	CanvasYAxis : Primitive.CanvasYAxis
-
-	## Whether the host may cache world layers as pixels while panning.
-	CanvasCache : Primitive.CanvasCache
-
-	## Pointer device behind a mark event.
-	PointerKind : Primitive.PointerKind
-
-	## Modifier keys held during an event.
-	KeyMods : Primitive.KeyMods
-
-	## Kind of a mark event.
-	MarkEventKind : Primitive.MarkEventKind
-
-	## A pointer, keyboard or UI Automation event on one mark.
-	MarkEvent : Primitive.MarkEvent
-
-	## Why a mark event payload could not be read.
-	MarkDecodeError : Primitive.MarkDecodeError
-
-	## Why the host refused a layer's binary column.
-	BufferError : Primitive.BufferError
-
-	## The refused buffer slot and the reason.
-	BufferErrorEvent : Primitive.BufferErrorEvent
-
-	## Why a buffer error payload could not be read.
-	BufferErrorDecodeError : Primitive.BufferErrorDecodeError
-
-	## A column that is constant across marks or given per mark.
-	Channel(ctx, a) : Primitive.Channel(ctx, a)
-
-	## A mark's colour, or none.
-	MarkColor : Primitive.MarkColor
-
-	## A linear or radial gradient fill.
-	Gradient : Primitive.Gradient
-
-	## One colour stop of a gradient.
-	GradientStop : Primitive.GradientStop
-
-	## Colours the host shows on the hovered mark without a Roc turn.
-	HoverStyle : Primitive.HoverStyle
-
-	## The marks a layer draws: shapes, rects, lines, symbols or labels.
-	LayerKind(ctx) : Primitive.LayerKind(ctx)
-
-	## The columns of a `Symbols` layer.
-	SymbolMarks(ctx) : Primitive.SymbolMarks(ctx)
-
-	## The columns of a `Labels` layer.
-	LabelMarks(ctx) : Primitive.LabelMarks(ctx)
-
-	## Which point of a label's box sits on its anchor.
-	LabelAnchor : Primitive.LabelAnchor
-
-	## Which labels win where labels overlap.
-	LabelPriority(ctx) : Primitive.LabelPriority(ctx)
-
-	## Units of a symbol's size.
-	SizeSpace : Primitive.SizeSpace
-
-	## Which marks are drawn.
-	Visibility : Primitive.Visibility
-
-	## The order marks are drawn in.
-	MarkOrder : Primitive.MarkOrder
-
-	## The ids mark events report.
-	MarkIds(ctx) : Primitive.MarkIds(ctx)
-
-	## Whether a layer's marks are exposed to assistive technology.
-	LayerA11y(ctx) : Primitive.LayerA11y(ctx)
-
-	## Whether a layer follows the viewport or stays fixed on screen.
-	LayerSpace : Primitive.LayerSpace
-
-	## Which part of a mark takes the pointer.
-	PickMode : Primitive.PickMode
-
-	## How stroke segments join.
-	StrokeJoin : Primitive.StrokeJoin
-
-	## How open stroke ends are drawn.
-	StrokeCap : Primitive.StrokeCap
-
-	## Which regions of a self-intersecting path are filled.
-	FillRule : Primitive.FillRule
-
-	## Whether stroke width is in DIPs or world units.
-	StrokeScaling : Primitive.StrokeScaling
-
-	## One layer of marks on a canvas: a key, a kind with its columns, and
-	## its style and behaviour. Columns of up to 256 marks travel as
-	## attributes and larger ones as binary buffers.
-	CanvasLayer(ctx) : Primitive.LayerProps(ctx)
-
-	## Colours for data: eight colour-blind-safe categorical hues and
-	## five-step sequential and diverging ramps.
-	DataVizTokens : FluentTokens.DataVizTokens
-
-	## The data colours of the light or dark Fluent scheme. Under High
-	## Contrast the host draws layers in system colours unless a layer sets
-	## `preserve_color_in_high_contrast`.
-	data_viz : [Light, Dark] -> DataVizTokens
-	data_viz = |scheme| match scheme {
-		Light => FluentTokens.default_light.data_viz
-		Dark => FluentTokens.default_dark.data_viz
-	}
-
-	## The categorical hue for series `index`, repeating after eight.
-	data_viz_hue : DataVizTokens, U64 -> Rgba
-	data_viz_hue = FluentTokens.categorical
-
-	## Observed content box size of a canvas (`{ width : U32, height : U32 }` in DIPs).
-	CanvasSize : Layout.Size
-
-	## Decoded pointer event on a canvas (`x_frac`, `y_frac`, `x_dip`, `y_dip`, `button`).
-	PointerEvent : Primitive.PointerEvent
-
-	## Why a canvas pointer event payload could not be read.
-	PointerDecodeError : Primitive.PointerDecodeError
-
-	## Whether a canvas takes gestures and keyboard focus.
-	CanvasInteraction(ctx) : [ReadOnly, Interactive(CanvasInteractionProps(ctx))]
-
-	## An interactive canvas: Tab focuses it, gestures preview a viewport on
-	## the host and report it through `on_viewport`, and the app commits by
-	## setting `viewport`. With neither `pan` nor `zoom` gestures do nothing.
-	CanvasInteractionProps(ctx) := {
-		viewport : Signal(ctx, Viewport) ?? Engine.const(Primitive.Viewport.rest),
-		on_viewport : [NoHandler, Handle(HandlerOf(ctx, Try(ViewportChange, ViewportDecodeError)))] ?? NoHandler,
-		motion : ViewportMotion ?? Instant,
-		zoom : [NoZoom, Zoom({ min : F32, max : F32 })] ?? NoZoom,
-		pan : [NoPan, Pan(PanBounds)] ?? NoPan,
-		wheel : WheelMode ?? CtrlWheelZooms,
-		inertia : Bool ?? Bool.True,
-
-		## Receives enter, leave, press, click, context and focus events on marks.
-		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
-
-		## Receives canvas-level pointer move events in normalized (`0..1`) and DIP coordinates.
-		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
-
-		## Receives canvas-level pointer press events.
-		on_pointer_down : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
-
-		## Receives canvas-level pointer release events.
-		on_pointer_up : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
-
-		## Receives `True` when the pointer enters the canvas and `False` when it leaves.
-		on_hover_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
-	}
-
-	## A world-space drawing surface. `world` is the rectangle visible at
-	## rest. A described read-only canvas is an image; a described
-	## interactive one is a graphics document whose labelled layers expose
-	## their marks. `a11y_threshold` caps the marks exposed at once (at most
-	## 2000). Set `test_id` to locate the canvas in specs with `(test-id ...)`.
-	CanvasProps(ctx) := {
-		description : GraphicDescription(ctx),
-		width : Width ?? Fill,
-		height : SizeSpec ?? Fixed(320),
-		world : Signal(ctx, WorldRect),
-		fit : CanvasFit ?? Contain,
-		y_axis : CanvasYAxis ?? YDown,
-		interaction : CanvasInteraction(ctx) ?? ReadOnly,
-		cache : CanvasCache ?? AutoCache,
-		a11y_threshold : U32 ?? 500,
-		test_id : Str ?? "",
-		on_size : [NoHandler, Handle(HandlerOf(ctx, CanvasSize))] ?? NoHandler,
-	}
-
-	## Draw layers of marks in world space. All world-space layers paint
-	## first, in list order, then all screen-space layers, in list order, so
-	## a screen-space layer always paints above every world-space one. The
-	## focused mark gets the Fluent focus ring.
-	canvas : CanvasProps(ctx), List(CanvasLayer(ctx)) -> Elem(ctx)
-	canvas = |props, layers| {
-		specs = layers.map(Primitive.layer_spec)
-		layout = Engine.const(canvas_layout(props.width, props.height))
-		role = match props.interaction {
-			ReadOnly => Image
-			Interactive(_) => GraphicsDocument
-		}
-		a11y = canvas_a11y(props.description, role)
-		test_id_attrs = if (props.test_id == "") [] else [Engine.test_id(props.test_id)]
-		size_attrs = match props.on_size {
-			NoHandler => []
-			Handle(handler) => [Engine.on_size(handler)]
-		}
-		extra_attrs = test_id_attrs.concat(size_attrs)
-		mounted = specs.map(Primitive.mount_layer)
-		match props.interaction {
-			ReadOnly =>
-				Primitive.canvas(
-					{
-						world: props.world,
-						fit: props.fit,
-						y_axis: props.y_axis,
-						cache: props.cache,
-						a11y_threshold: props.a11y_threshold,
-						layout,
-						a11y,
-						extra_attrs,
-					},
-					mounted,
-				)
-			Interactive(policy) =>
-				Primitive.canvas(
-					{
-						world: props.world,
-						fit: props.fit,
-						y_axis: props.y_axis,
-						viewport: policy.viewport,
-						viewport_motion: policy.motion,
-						interaction: Primitive.Interaction.{ pan: policy.pan, zoom: policy.zoom, wheel: policy.wheel, inertia: policy.inertia },
-						cache: props.cache,
-						a11y_threshold: props.a11y_threshold,
-						layout,
-						a11y,
-						input: {
-							focusable: Engine.const(Bool.True),
-							on_pointer_move: policy.on_pointer_move,
-							on_pointer_down: policy.on_pointer_down,
-							on_pointer_up: policy.on_pointer_up,
-							on_hover_change: policy.on_hover_change,
-						},
-						on_mark: policy.on_mark,
-						on_viewport: policy.on_viewport,
-						extra_attrs,
-					},
-					mounted,
-				)
-		}
-	}
-
-	## One column of a canvas's companion table: one text per mark.
-	CanvasTableColumn(ctx) := {
-		key : Str,
-		heading : Str,
-		values : Signal(ctx, List(Str)),
-		width : ColumnWidth ?? Auto,
-		align : [Start, Center, End] ?? Start,
-		numerals : [Proportional, Tabular] ?? Proportional,
-	}
-
-	## A table of the data a canvas draws, one row per mark. Row keys are
-	## the mark ids as text (`ids`, or the row index), so a selection or
-	## activation names the same mark that mark events report. Pass the
-	## layer's ids for `Shapes` layers, whose marks default to their feature
-	## ids. A repeated id keeps its first row.
-	CanvasDataTableProps(ctx) := {
-		label : Signal(ctx, Str),
-		columns : List(CanvasTableColumn(ctx)),
-		ids : [DefaultIds, Ids(Signal(ctx, List(U32)))] ?? DefaultIds,
-		selected : Signal(ctx, Selection) ?? Engine.const(NoSelection),
-		on_select : HandlerOf(ctx, Selection),
-		on_activate : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-		visible_rows : U32 ?? 8,
-		height : ControlHeight ?? AutoRows,
-		density : RowDensity ?? Standard,
-		label_visibility : LabelVisibility ?? Visible,
-	}
-
-	## The screen-reader-first view of a canvas's data: a list view built
-	## from the same column signals, to show beside the canvas or behind a
-	## toggle.
-	canvas_data_table : CanvasDataTableProps(ctx) -> Elem(ctx)
-	canvas_data_table = |props| {
-		values = props.columns.fold(
-			Engine.const([]),
-			|acc, column| { acc, next: column.values }.Engine.Signal.map(|{ acc: lists, next }| lists.append(next)),
-		)
-		ids = match props.ids {
-			DefaultIds => Engine.const(DefaultIds)
-			Ids(list) => list.map(|current| Ids(current))
-		}
-		rows = { values, ids }.Engine.Signal.map(|{ values: lists, ids: keys }| canvas_table_rows(lists, keys))
-		column_keys = props.columns.map(|column| column.key)
-		Ui.list_view(
-			{
-				label: props.label,
-				columns: props.columns.map(|column| Column.{ key: column.key, heading: column.heading, width: column.width, align: column.align, numerals: column.numerals }),
-				selected: props.selected,
-				on_select: props.on_select,
-				on_activate: props.on_activate,
-				visible_rows: props.visible_rows,
-				height: props.height,
-				density: props.density,
-				label_visibility: props.label_visibility,
-			},
-			[
-				Engine.each(
-					rows,
-					|row| row.key,
-					|row| {
-						item = row.item()
-						Ui.list_row(
-							{ key: item.map(|current| current.key) },
-							column_keys.map_with_index(|key, index| Ui.list_cell(item.map(|current| current.cells.get(index) ?? ""), { column: key })),
-						)
-					},
-				),
-			],
-		)
-	}
-
-	## One selectable action inside a dropdown or context menu.
-	MenuActionProps(ctx) := {
-		key : Str,
-		label : Signal(ctx, Str),
-		shortcut : Str ?? "",
-		icon : CommandIcon ?? NoIcon,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		checked : Signal(ctx, Bool) ?? Engine.const(Bool.False),
-		on_select : HandlerOf(ctx, {}),
-	}
-
-	## One checkable toggle item inside a dropdown or context menu.
-	MenuToggleProps(ctx) := {
-		key : Str,
-		label : Signal(ctx, Str),
-		checked : Signal(ctx, Bool),
-		on_toggle : HandlerOf(ctx, Bool),
-		shortcut : Str ?? "",
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-	}
-
-	## One item that opens a cascading submenu inside a dropdown or context menu.
-	MenuSubmenuProps(ctx) := {
-		key : Str,
-		label : Signal(ctx, Str),
-		items : List(MenuItem(ctx)),
-		icon : CommandIcon ?? NoIcon,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-	}
-
-	## An action, checkable toggle, cascading submenu, or horizontal separator inside a popup menu.
-	MenuItem(ctx) := [
-		MenuAction(MenuActionProps(ctx)),
-		MenuToggle(MenuToggleProps(ctx)),
-		MenuSubmenu(MenuSubmenuProps(ctx)),
-		MenuSeparator,
-	]
-
-	## Where a `Ui.flyout` or `Ui.tooltip` is placed relative to its anchor.
-	OverlayPlacement : FluentOverlays.Placement
-
-	## Configuration for a light-dismissing Fluent 2 flyout anchored to a trigger element.
-	FlyoutProps(ctx) := {
-		trigger : Elem(ctx),
-		content : Elem(ctx),
-		open : Signal(ctx, Bool),
-		on_open_change : HandlerOf(ctx, Bool),
-		label : Signal(ctx, Str) ?? Engine.const(""),
-		placement : OverlayPlacement ?? Top,
-	}
-
-	## Mount a trigger element with a Fluent 2 flyout popup anchored to it.
-	## Outside clicks and Escape notify `on_open_change` with `Bool.False`.
-	flyout : FlyoutProps(ctx) -> Elem(ctx)
-	flyout = |props| {
-		on_dismiss = props.on_open_change.from_payload_by(Engine.const({}), |_, _| Bool.False)
-		surface = FluentOverlays.hosted_flyout(
-			{
-				open: props.open,
-				on_dismiss,
-				label: props.label,
-				placement: props.placement,
-			},
-			props.content,
-		)
-		Primitive.static_box(
-			{
-				extra_attrs: [Engine.attr("spec-kind", "flyout-anchor")],
-			},
-			[props.trigger, surface],
-		)
-	}
-
-	## Whether a standalone tooltip appears automatically on hover/focus or is controlled by a signal.
-	TooltipVisibility(ctx) : FluentOverlays.TooltipVisibility(ctx)
-
-	## Configuration for a standalone Fluent 2 tooltip attached to any element.
-	TooltipProps(ctx) := {
-		text : Signal(ctx, Str),
-		visibility : TooltipVisibility(ctx) ?? Automatic,
-		placement : OverlayPlacement ?? Top,
-		show_delay_ms : U32 ?? 800,
-		reshow_delay_ms : U32 ?? 600,
-	}
-
-	## Attach a Fluent 2 tooltip to any element (such as a KPI value, badge, icon, or legend).
-	tooltip : TooltipProps(ctx), Elem(ctx) -> Elem(ctx)
-	tooltip = |props, owner| FluentOverlays.hosted_tooltip(
-		{
-			text: props.text,
-			visibility: props.visibility,
-			placement: props.placement,
-			show_delay_ms: props.show_delay_ms,
-			reshow_delay_ms: props.reshow_delay_ms,
-		},
-		owner,
-	)
-
-	## Availability, emphasis and tooltip of a dropdown menu button.
-	MenuButtonProps(ctx) := {
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		emphasis : ButtonEmphasis ?? Standard,
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
-	}
-
-	## A push button with a trailing chevron that opens a Fluent 2 popup menu.
-	menu_button : Signal(ctx, Str), MenuButtonProps(ctx), List(MenuItem(ctx)) -> Elem(ctx)
-	menu_button = |title, props, items|
-		FluentOverlays.hosted_uncontrolled_menu_button(
-			title,
-			{
-				enabled: props.enabled,
-				emphasis: props.emphasis,
-				tooltip: props.tooltip,
-			},
-			fresh_map(items, fluent_menu_item),
-		)
-
-	## Attach a right-click and Shift+F10 Fluent 2 context menu to a child subtree.
-	context_menu : List(MenuItem(ctx)), Elem(ctx) -> Elem(ctx)
-	context_menu = |items, content|
-		FluentOverlays.hosted_uncontrolled_context_menu(
-			fresh_map(items, fluent_menu_item),
-			content,
-		)
-
-	## Semantic tone of a standalone pill badge.
-	BadgeProps(ctx) := {
-		tone : Signal(ctx, SemanticTone) ?? Engine.const(Accent),
-	}
-
-	## A compact rounded pill badge with semantic coloring.
-	badge : Signal(ctx, Str), BadgeProps(ctx) -> Elem(ctx)
-	badge = |label, props| FluentControls.hosted_badge(
-		label,
-		{ tone: props.tone },
-	)
-
-	## Severity level of an inline notification banner.
-	InfoBarSeverity : [Informational, Positive, Warning, Critical]
-
-	## Optional action button inside an inline notification banner.
-	InfoBarAction(ctx) := [NoAction, Action({ label : Signal(ctx, Str), on_press : HandlerOf(ctx, Engine.Click) })]
-
-	## Configuration for a Fluent inline notification banner.
-	InfoBarProps(ctx) := {
-		severity : Signal(ctx, InfoBarSeverity) ?? Engine.const(Informational),
-		title : Signal(ctx, Str),
-		message : Signal(ctx, Str) ?? Engine.const(""),
-		dismiss : [NonDismissible, Dismissible(HandlerOf(ctx, {}))] ?? NonDismissible,
-		action : InfoBarAction(ctx) ?? NoAction,
-	}
-
-	## A Fluent inline notification banner with severity styling, optional action and optional dismiss button.
-	info_bar : InfoBarProps(ctx) -> Elem(ctx)
-	info_bar = |props| {
-		action : FluentControls.InfoBarAction(_)
-		action = match props.action {
-			NoAction => NoAction
-			Action(act) => Action({ label: act.label, on_press: act.on_press })
-		}
-		FluentControls.hosted_info_bar({
-			severity: props.severity,
-			title: props.title,
-			message: props.message,
-			dismiss: props.dismiss,
-			action,
-		})
-	}
-
-	## Action, availability and tooltip of an accessible hyperlink.
-	LinkProps(ctx) := {
-		on_press : HandlerOf(ctx, Engine.Click),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		tooltip : Signal(ctx, Str) ?? Engine.const(""),
-	}
-
-	## A keyboard-focusable accessible hyperlink button.
-	link : Signal(ctx, Str), LinkProps(ctx) -> Elem(ctx)
-	link = |label, props| FluentControls.hosted_link(
-		label,
-		{
-			on_press: props.on_press,
-			enabled: props.enabled,
-			tooltip: props.tooltip,
-		},
-	)
-
-	## Header, expansion state and toggle handler of a collapsible accordion card.
-	ExpanderProps(ctx) := {
-		title : Signal(ctx, Str),
-		subtitle : Signal(ctx, Str) ?? Engine.const(""),
-		expanded : Signal(ctx, Bool),
-		on_toggle : HandlerOf(ctx, Bool),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-	}
-
-	## A Fluent Windows 11 settings accordion card whose header toggles its body.
-	expander : ExpanderProps(ctx), Elem(ctx) -> Elem(ctx)
-	expander = |props, body| {
-		header = FluentControls.hosted_expander_header({
-			title: props.title,
-			subtitle: props.subtitle,
-			expanded: props.expanded,
-			on_toggle: props.on_toggle,
-			enabled: props.enabled,
-		})
-		body_section = Engine.when(
-			props.expanded,
-			|| Ui.panel({ surface: Inset, border: Subtle, padding: 16, width: Fill, radius: 4 }, body),
-			|| Ui.empty(),
-		)
-		FluentLayout.hosted_vstack({ spacing: 0, padding: 0, align: Stretch }, [header, body_section])
-	}
-
-	## Configuration for a Fluent search input with clear button and submit handler.
-	SearchBoxProps(ctx) := {
-		label : Signal(ctx, Str),
-		placeholder : Str ?? "Search...",
-		on_input : HandlerOf(ctx, Str),
-		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-	}
-
-	## A Fluent search field with clear button, search button, Escape-to-clear and Enter-to-submit.
-	search_box : Signal(ctx, Str), SearchBoxProps(ctx) -> Elem(ctx)
-	search_box = |value, props| FluentControls.hosted_search_box(
-		value,
-		{
-			label: props.label,
-			placeholder: props.placeholder,
-			on_input: props.on_input,
-			on_submit: props.on_submit,
-			enabled: props.enabled,
-		},
-	)
-
+		height: props.height,
+		texture: props.texture.map(shader_texture),
+		second_texture: props.second_texture.map(shader_texture),
+		parameters: props.parameters.map(fluent_shader_parameters),
+		sampling: props.sampling,
+		extra_attrs: surface_input(props.input),
+		attachments: [shader_raster("0", props.texture), shader_raster("1", props.second_texture)],
+	})
 }
 
-## A canvas fills its width or takes a fixed one; a natural height is 320
-## DIPs because a canvas has no content size of its own.
-canvas_layout : Ui.Width, Ui.SizeSpec -> Primitive.Layout
-canvas_layout = |width, height| {
-	w = match width {
-		Fixed(dip) => Px(dip.to_f32())
-		Fill => Pct(100.0)
-	}
-	match height {
-		Fixed(dip) => Primitive.Layout.{ w, h: Px(dip.to_f32()) }
-		Natural => Primitive.Layout.{ w, h: Px(320.0) }
-		Fill => Primitive.Layout.{ w, h: Pct(100.0), grow: 1.0 }
-	}
-}
-
-## A decorative canvas is hidden; a described one is an image or a
-## graphics document named by its label.
-canvas_a11y : Ui.GraphicDescription(ctx), Primitive.Role -> Signal(ctx, Primitive.A11y)
-canvas_a11y = |description, role| match description {
-	Decorative => Engine.const(Primitive.A11y.{ hidden: Bool.True })
-	Described(props) =>
-		{ label: props.label, details: props.details }.Engine.Signal.map(
-			|{ label, details }| Primitive.A11y.{
-				role: Role(role),
-				name: label,
-				description: match details {
-					NoDetails => ""
-					Details(text) => text
-				},
-			},
-		)
-}
-
-## Rows of a companion table: one per id (dropping repeats) or, without
-## ids, one per entry of the longest column. Short columns leave cells
-## empty.
-canvas_table_rows : List(List(Str)), [DefaultIds, Ids(List(U32))] -> List({ key : Str, cells : List(Str) })
-canvas_table_rows = |columns, ids| {
-	cells_at = |index| columns.map(|column| column.get(index) ?? "")
-	match ids {
-		DefaultIds => {
-			count = columns.fold(0, |most, column| most.max(column.len()))
-			var $rows = List.with_capacity(count)
-			for index in 0.U64..<count {
-				$rows = $rows.append({ key: index.to_str(), cells: cells_at(index) })
-			}
-			$rows
-		}
-		Ids(list) => {
-			var $seen = Set.empty()
-			var $rows = List.with_capacity(list.len())
-			var $index = 0.U64
-			for id in list {
-				key = id.to_str()
-				if !$seen.contains(key) {
-					$seen = $seen.insert(key)
-					$rows = $rows.append({ key, cells: cells_at($index) })
+## Apply input declarations to a custom surface's element.
+surface_input : Ui.SurfaceInput(ctx) -> List(Engine.Attr(ctx))
+surface_input = |input| match input {
+	ReadOnly => []
+	Interactive(props) => {
+		pointer = match props.pointer {
+			NoPointer => []
+			Pointer(binding) => {
+				down = match (binding.down, binding.capture) {
+					(Handle(handler), CaptureOnPress) => [Engine.on_pointer_capture(handler)]
+					(Handle(handler), NoCapture) => [Engine.on_pointer(Down, handler)]
+					(NoHandler, _) => []
 				}
-				$index = $index + 1
+				move = match (binding.move, binding.move_policy) {
+					(Handle(handler), LatestMove) => [Engine.on_pointer_paced(handler)]
+					(Handle(handler), EveryMove) => [Engine.on_pointer(Move, handler)]
+					(NoHandler, _) => []
+				}
+				[Engine.prop(Engine.Prop.pointer_zone, binding.zone)]
+					.concat(down).concat(move)
+					.concat(pointer_handler(Up, binding.up))
+					.concat(pointer_handler(Cancel, binding.cancel))
 			}
-			$rows
+		}
+		match props.keys {
+			NoKeys => pointer
+			FocusedKeys(binding) => pointer.append(Engine.on_key(binding.key, binding.handle))
 		}
 	}
 }
+
+## Bind raster data to a native image or shader slot through a host service command.
+with_raster_binding : Signal(ctx, Ui.ImageSource), (Engine.Attr(Engine.In(ctx, U64)), Elem(Engine.In(ctx, U64)) -> Elem(Engine.In(ctx, U64))) -> Elem(ctx)
+with_raster_binding = |source, build| Engine.state(
+	0.U64,
+	|local| {
+		update = { binding: local.signal(), source: source.lift() }.Engine.Signal
+		bind = Engine.on("roc-raster-bind", local.set_value(|_, token| U64.from_str(token) ?? 0))
+		attachment = Engine.watch(
+			update,
+			|{ binding, source: current }| if (binding == 0) [] else [Engine.command(bind_raster_command(binding, current))],
+			Engine.ignore({}),
+		)
+		build(bind, attachment)
+	},
+)
 
 fluent_padding : Ui.Padding -> FluentLayout.Padding
 fluent_padding = |padding| match padding {
@@ -3586,7 +3133,7 @@ shader_raster = |slot, texture| {
 			_ => NoImage
 		},
 	)
-	Ui.with_raster_binding(source, |binding, attachment|
+	with_raster_binding(source, |binding, attachment|
 		Engine.element("ui-shader-raster", [Engine.attr("slot", slot), binding], [attachment]))
 }
 
@@ -3618,7 +3165,7 @@ fluent_text_props = |props| {
 	width: props.width,
 }
 
-encode_file_filters : List(Ui.FileFilter) -> Str
+encode_file_filters : List(Files.FileFilter) -> Str
 encode_file_filters = |filters| {
 	var $lines = []
 	for filter in filters {
@@ -3863,123 +3410,6 @@ expect {
 		},
 	)
 	Bool.True
-}
-
-## Companion table rows: one per mark index without ids, one per first-seen id with ids, empty cells for short columns.
-expect {
-	by_index = canvas_table_rows([["North", "South", "East"], ["12", "7"]], DefaultIds)
-	by_id = canvas_table_rows([["North", "South", "Again"], ["12", "7", "1"]], Ids([40, 41, 40]))
-	by_index == [{ key: "0", cells: ["North", "12"] }, { key: "1", cells: ["South", "7"] }, { key: "2", cells: ["East", ""] }]
-		and by_id == [{ key: "40", cells: ["North", "12"] }, { key: "41", cells: ["South", "7"] }]
-		and canvas_table_rows([], DefaultIds) == []
-}
-
-## Canvas sizes map onto layout, and a described canvas is an image or a graphics document by its interaction.
-expect {
-	fixed = canvas_layout(Fixed(200), Fixed(120))
-	natural = canvas_layout(Fill, Natural)
-	filled = canvas_layout(Fill, Fill)
-	fixed.w == Px(200.0)
-		and fixed.h == Px(120.0)
-		and natural.w == Pct(100.0)
-		and natural.h == Px(320.0)
-		and filled.grow == 1.0
-}
-
-## Read-only and interactive canvases with every layer kind, and a companion data table, compose and mount.
-expect {
-	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
-				{ viewport: Ui.viewport_rest, selected: NoSelection },
-				|local| {
-					on_viewport = local.set_value(
-						|s, change| match change {
-							Ok(current) => { ..s, viewport: current.viewport }
-							Err(_) => s
-						},
-					)
-					on_mark = local.set_value(|s, _| s)
-					on_select = local.set_value(|s, selection| { ..s, selected: selection })
-					palette = Ui.data_viz(Light)
-					regions = Ui.geometry_from_svg([{ id: 10, d: "M0 0 L4 0 L4 4 Z" }, { id: 11, d: "M5 5 L9 5 L9 9 Z" }]) ?? Ui.unit_square
-					Ui.vstack(
-						{},
-						[
-							Ui.canvas(
-								{
-									description: Decorative,
-									height: Fixed(48),
-									world: Engine.const(Ui.world_rect(0.0, 0.0, 3.0, 1.0)),
-									fit: Fill,
-								},
-								[
-									{
-										key: "spark",
-										kind: Lines({ x: Engine.const([0.0, 1.0, 2.0, 3.0]), y: Engine.const([0.2, 0.8, 0.4, 0.9]), runs: Engine.const([4]) }),
-										stroke: Same(Engine.const(Color(Ui.data_viz_hue(palette, 0)))),
-									},
-								],
-							),
-							Ui.canvas(
-								{
-									description: Described({ label: Engine.const("Sales by region"), details: Engine.const(Details("Two regions and three sites")) }),
-									world: Engine.const(Ui.world_rect(0.0, 0.0, 10.0, 10.0)),
-									y_axis: YUp,
-									interaction: Interactive({
-										viewport: local.signal().map(|s| s.viewport),
-										on_viewport: Handle(on_viewport),
-										motion: Animate({ duration_ms: 250, ease: EaseOut }),
-										zoom: Zoom({ min: 1.0, max: 64.0 }),
-										pan: Pan(ClampToWorld),
-										on_mark: Handle(on_mark),
-									}),
-									a11y_threshold: 200,
-								},
-								[
-									{
-										key: "regions",
-										kind: Shapes(Engine.const(InlineGeometry(regions))),
-										fill: PerMark(Engine.const([Color(palette.categorical_1), Color(palette.categorical_2)])),
-										pick: PickFill,
-										preserve_color_in_high_contrast: Bool.True,
-										a11y: Labelled({ name: "Regions", role_description: "region", labels: Engine.const(["North", "South"]) }),
-									},
-									{
-										key: "bars",
-										kind: Rects({ x: Engine.const([1.0, 2.0]), y: Same(Engine.const(0.0)), w: Same(Engine.const(0.5)), h: PerMark(Engine.const([3.0, 5.0])) }),
-										fill_gradient: Engine.const(Gradient(Linear({ angle_deg: 90.0, stops: [{ color: Ui.rgb(255, 255, 255), offset: 0.0 }, { color: Ui.rgba(0, 0, 0, 200), offset: 1.0 }] }))),
-									},
-									{
-										key: "sites",
-										kind: Symbols({ symbol: Engine.const(InlineGeometry(Ui.unit_circle)), x: Engine.const([2.0, 5.0, 8.0]), y: Engine.const([2.0, 5.0, 8.0]), size: Same(Engine.const(8.0)) }),
-										fill: Same(Engine.const(Color(palette.categorical_3))),
-										pick: PickFill,
-									},
-									{
-										key: "names",
-										kind: Labels({ x: Engine.const([2.0, 5.0, 8.0]), y: Engine.const([2.0, 5.0, 8.0]), text: Engine.const(["A", "B", "C"]), anchor: Bottom, offset_y: -6.0 }),
-										fill: Same(Engine.const(Color(Ui.rgb(32, 32, 32)))),
-									},
-								],
-							),
-							Ui.canvas_data_table({
-								label: Engine.const("Regions"),
-								columns: [
-									{ key: "name", heading: "Region", values: Engine.const(["North", "South"]) },
-									{ key: "sales", heading: "Sales", values: Engine.const(["12", "7"]), align: End, numerals: Tabular },
-								],
-								ids: Ids(Engine.const([10, 11])),
-								selected: local.signal().map(|s| s.selected),
-								on_select,
-							}),
-						],
-					)
-				},
-			),
-		),
-	)
-	bytes > 0
 }
 
 ui_mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
@@ -4419,25 +3849,6 @@ expect {
 			Ui.text(Engine.const("Scrollable")),
 		),
 	)
-	canvas_bytes = ui_mount_wire_bytes(
-		|| Engine.state(
-			{ w: 0.U32, hovered: Bool.False },
-			|local| Ui.canvas(
-				{
-					description: Described({ label: Engine.const("Plot") }),
-					world: Engine.const(Ui.world_rect(0.0, 0.0, 10.0, 10.0)),
-					on_size: Handle(local.set_value(|s, sz| { ..s, w: sz.width })),
-					interaction: Interactive({
-						on_pointer_move: Handle(local.set_value(|s, _| s)),
-						on_pointer_down: Handle(local.set_value(|s, _| s)),
-						on_pointer_up: Handle(local.set_value(|s, _| s)),
-						on_hover_change: Handle(local.set_value(|s, hovered| { ..s, hovered })),
-					}),
-				},
-				[],
-			),
-		),
-	)
 	lob_bytes = ui_mount_wire_bytes(
 		|| Engine.state(
 			{ text: "INV-100", selected: NoSelection },
@@ -4489,11 +3900,6 @@ expect {
 		and ui_wire_contains(scroll_bytes, "120")
 		and ui_wire_contains(scroll_bytes, "layout-max-h")
 		and ui_wire_contains(scroll_bytes, "480")
-		and ui_wire_contains(canvas_bytes, "size")
-		and ui_wire_contains(canvas_bytes, "pointer-move")
-		and ui_wire_contains(canvas_bytes, "pointer-down")
-		and ui_wire_contains(canvas_bytes, "pointer-up")
-		and ui_wire_contains(canvas_bytes, "hover-change")
 		and ui_wire_contains(lob_bytes, "edit-read-only")
 		and ui_wire_contains(lob_bytes, "a11y-read-only")
 		and ui_wire_contains(lob_bytes, "focus")
@@ -4537,7 +3943,7 @@ expect {
 		),
 	)
 
-	Ui.encode_a11y_announce(worker_ev) == "3|polite|action-completed|roc.worker.reconcile|Reconciliation complete"
+	FluentLayout.encode_a11y_announce(worker_ev) == "3|polite|action-completed|roc.worker.reconcile|Reconciliation complete"
 		and ui_wire_contains(assertive_status, "a11y-live")
 		and ui_wire_contains(assertive_status, "assertive")
 		and !ui_wire_contains(quiet_status, "a11y-live")
@@ -4611,4 +4017,26 @@ expect {
 		and ui_wire_contains(with_footer_bytes, "@dialog.fill")
 		and ui_wire_contains(with_footer_bytes, "@dialog.footer")
 		and !ui_wire_contains(with_footer_bytes, "@layer.default")
+}
+
+## Folder button accepts defaulted props as well as explicit enabled, icon, and emphasis options.
+expect {
+	_ = Engine.state(
+		{},
+		|local| {
+			on_folder = local.set_value(|_, _| {})
+			defaulted = Ui.folder_button(Engine.const("Pick folder"), { on_folder: on_folder })
+			styled = Ui.folder_button(
+				Engine.const("Choose & Open"),
+				{
+					on_folder,
+					enabled: Engine.const(Bool.False),
+					icon: Engine.const(IconGlyph(Folder)),
+					emphasis: Critical,
+				},
+			)
+			Ui.vstack({}, [defaulted, styled])
+		},
+	)
+	Bool.True
 }

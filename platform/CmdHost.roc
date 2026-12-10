@@ -1,4 +1,4 @@
-## The hosted functions behind `Win.Cmd`. Only `Cmd.roc` imports this
+## The hosted functions behind `Cmd`. Only `Cmd.roc` imports this
 ## module, so an app reaches them only through code that runs a program;
 ## an app that does not use `Cmd` links none of them (D11). They are not
 ## in the job effects record (`Effects.job`) every app's worker entry

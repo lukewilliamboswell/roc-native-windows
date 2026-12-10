@@ -1,4 +1,4 @@
-//! TCP and TLS for worker tasks: `Win.Tcp`.
+//! TCP and TLS for worker tasks: `Tcp`.
 //!
 //! The hosted functions here are bound only to `platform/TcpHost.roc`,
 //! which only `platform/Tcp.roc` imports, so an app that never names
@@ -82,10 +82,10 @@ mod kind {
     pub(super) const CLOSE: u16 = 68;
 }
 
-/// Whether the app registered `Win.Features.tcp` (its install step ran).
+/// Whether the app registered `Grants.tcp` (its install step ran).
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
-/// `Win.Features.tcp`: validate and seal the endpoints, and make the
+/// `Grants.tcp`: validate and seal the endpoints, and make the
 /// connection kind's table, at startup.
 #[unsafe(no_mangle)]
 extern "C" fn roc_windows_register_tcp(endpoints: RocList) -> u8 {

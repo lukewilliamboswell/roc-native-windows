@@ -1,4 +1,4 @@
-//! The grant table: which native features the app's `native` registrations
+//! The grant table: which native capabilities the app's `grants` registrations
 //! link, and what they may reach.
 //!
 //! The startup pass opens a [`Startup`] table; each registration adds one
@@ -25,13 +25,13 @@ pub const BAD_GRANT: u8 = 2;
 pub enum Grant {
     /// The feature reaches nothing outside the app on its own.
     None,
-    /// The encoded origins of `Win.Features.http({ origins })`.
+    /// The encoded origins of `Grants.http({ origins })`.
     Http(Vec<u8>),
-    /// The encoded endpoints of `Win.Features.tcp({ endpoints })`.
+    /// The encoded endpoints of `Grants.tcp({ endpoints })`.
     Tcp(Vec<u8>),
 }
 
-/// A native feature an app can register through `Win.Features`. The
+/// A native capability an app can register through `Grants`. The
 /// numbers are stable (`docs/allocations.adoc`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u8)]
@@ -45,7 +45,7 @@ pub enum Feature {
     Taskbar = 7,
     Workers = 8,
     Tcp = 16,
-    /// Run other programs (`Win.Cmd`). It carries no grant: with it the app,
+    /// Run other programs (`Cmd`). It carries no grant: with it the app,
     /// and every dependency it has, may run any program (D16).
     Cmd = 24,
 }
@@ -64,7 +64,7 @@ impl Feature {
         Self::Cmd,
     ];
 
-    /// The name after `Win.Features.` in the app's `native` list.
+    /// The name after `Grants.` in the app's `grants` list.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Clipboard => "clipboard",
@@ -83,7 +83,7 @@ impl Feature {
 
 impl fmt::Display for Feature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Win.Features.{}", self.name())
+        write!(f, "Grants.{}", self.name())
     }
 }
 
@@ -197,7 +197,7 @@ impl Startup {
 /// Why the startup pass stopped the app.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StartupError {
-    /// The registration at `entry` (1-based) of `native` was refused.
+    /// The registration at `entry` (1-based) of `grants` was refused.
     Refused {
         entry: usize,
         feature: Feature,
@@ -217,21 +217,21 @@ impl fmt::Display for StartupError {
                 refusal,
             } => write!(
                 f,
-                "native entry {entry}, {feature}, cannot be registered: {refusal}"
+                "grants entry {entry}, {feature}, cannot be registered: {refusal}"
             ),
             Self::Mismatch {
                 entry,
                 reported: Some(code),
             } => write!(
                 f,
-                "native entry {entry} reported code {code} for a registration the host did not refuse"
+                "grants entry {entry} reported code {code} for a registration the host did not refuse"
             ),
             Self::Mismatch {
                 entry,
                 reported: None,
             } => write!(
                 f,
-                "native entry {entry} reached the host but the platform reported no result for it"
+                "grants entry {entry} reached the host but the platform reported no result for it"
             ),
         }
     }
@@ -252,12 +252,12 @@ impl Grants {
         self.features.contains(&feature)
     }
 
-    /// The HTTP origins the app granted; none without `Win.Features.http`.
+    /// The HTTP origins the app granted; none without `Grants.http`.
     pub fn http(&self) -> &Policy {
         &self.http
     }
 
-    /// The TCP endpoints the app granted; none without `Win.Features.tcp`.
+    /// The TCP endpoints the app granted; none without `Grants.tcp`.
     pub fn tcp(&self) -> &tcp::Policy {
         &self.tcp
     }
@@ -317,7 +317,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "native entry 3, Win.Features.files, cannot be registered: it is listed more than once; list each feature once"
+            "grants entry 3, Grants.files, cannot be registered: it is listed more than once; list each feature once"
         );
     }
 
@@ -381,7 +381,7 @@ mod tests {
         let error = startup.seal(&[REGISTERED, BAD_GRANT]).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "native entry 2, Win.Features.http, cannot be registered: \"https://a.test/path\" is not an exact origin; write a scheme, an ASCII DNS name or IPv4 address, and an optional port, such as \"https://api.example.com\""
+            "grants entry 2, Grants.http, cannot be registered: \"https://a.test/path\" is not an exact origin; write a scheme, an ASCII DNS name or IPv4 address, and an optional port, such as \"https://api.example.com\""
         );
 
         // A second http entry is refused even when its origins differ, so
@@ -435,7 +435,7 @@ mod tests {
         assert_eq!(refusal.code(), BAD_GRANT);
         assert_eq!(
             startup.seal(&[BAD_GRANT]).unwrap_err().to_string(),
-            "native entry 1, Win.Features.tcp, cannot be registered: AnyHostOn(0) needs a port from 1 through 65535"
+            "grants entry 1, Grants.tcp, cannot be registered: AnyHostOn(0) needs a port from 1 through 65535"
         );
         let mut startup = Startup::default();
         assert!(startup.register(Feature::Tcp, Grant::None).is_err());
@@ -450,10 +450,7 @@ mod tests {
     fn feature_numbers_and_names_are_stable() {
         let numbers: Vec<u8> = Feature::ALL.iter().map(|feature| *feature as u8).collect();
         assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 16, 24]);
-        assert_eq!(Feature::Cmd.to_string(), "Win.Features.cmd");
-        assert_eq!(
-            Feature::ImageCodecs.to_string(),
-            "Win.Features.image_codecs"
-        );
+        assert_eq!(Feature::Cmd.to_string(), "Grants.cmd");
+        assert_eq!(Feature::ImageCodecs.to_string(), "Grants.image_codecs");
     }
 }
