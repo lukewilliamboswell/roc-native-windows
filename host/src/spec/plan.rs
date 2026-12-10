@@ -283,6 +283,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_resize_window_step() {
+        let source = plan(&[
+            PROTOCOL,
+            "test",
+            "responsive",
+            "1",
+            "2",
+            "3",
+            "resize-window",
+            "800",
+            "700",
+        ]);
+        let parsed = Plan::read(&source).unwrap();
+        assert_eq!(parsed.steps.len(), 1);
+        assert_eq!(parsed.steps[0].command, "resize-window");
+        assert_eq!(parsed.steps[0].args, ["800", "700"]);
+    }
+
+    #[test]
     fn rejects_incompatible_and_incomplete_plans() {
         for fields in [
             &["v0", "test", "bad"][..],

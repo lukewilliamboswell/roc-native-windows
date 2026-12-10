@@ -800,10 +800,11 @@ impl Surface {
             .collect();
         let scale = self.dpi as f32 / 96.0;
         let scene_host = &self.scene_host;
+        let owner_hwnd = self.window;
         self.overlays.sync_from_wire(
             tree,
             &keys,
-            |key| resolve_overlay_anchor_rect(tree, key, scene_host),
+            |key| resolve_overlay_anchor_rect(tree, key, scene_host, owner_hwnd),
             scale,
         )
     }
@@ -1132,11 +1133,28 @@ fn validate_pure_primitive(tree: &Tree, key: Key) -> Result<()> {
     Ok(())
 }
 
+/// Parse `"x,y,w,h"` DIP anchor rect allowing `w == 0 || h == 0` point anchors.
+fn parse_anchor_rect_dip(raw: &str) -> Option<[f32; 4]> {
+    let mut parts = raw.split(',');
+    let x = parts.next()?.trim().parse::<f32>().ok()?;
+    let y = parts.next()?.trim().parse::<f32>().ok()?;
+    let w = parts.next()?.trim().parse::<f32>().ok()?;
+    let h = parts.next()?.trim().parse::<f32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
+        return None;
+    }
+    Some([x, y, w, h])
+}
+
 /// Resolve the anchor screen `RECT` for an overlay or plain tooltip `key`.
 fn resolve_overlay_anchor_rect(
     tree: &Tree,
     key: Key,
     scene_host: &Option<crate::scene::SceneHandle>,
+    owner_hwnd: HWND,
 ) -> Option<RECT> {
     if !tree.contains(key) {
         return None;
@@ -1159,11 +1177,157 @@ fn resolve_overlay_anchor_rect(
             }
             cur = tree.parent(p);
         }
-        cur?
+        cur
     } else {
-        key
+        Some(key)
     };
     let host = scene_host.as_ref()?;
     let h = host.inner().try_borrow().ok()?;
-    h.node_screen_rect(host_scene::NodeId(anchor_key as u64))
+    if let Some([x, y, w, height]) = node
+        .attr("overlay-anchor-rect")
+        .and_then(parse_anchor_rect_dip)
+    {
+        let scale = h.scale().max(0.25);
+        let (origin_x, origin_y) =
+            if node.attr("overlay-anchor-space").map(str::trim) == Some("window") {
+                if owner_hwnd.is_null() {
+                    return None;
+                }
+                let mut origin = POINT { x: 0, y: 0 };
+                // SAFETY: `ClientToScreen` converts the live owner client origin to screen pixels.
+                if unsafe { ClientToScreen(owner_hwnd, &mut origin) } == 0 {
+                    return None;
+                }
+                (origin.x, origin.y)
+            } else {
+                let base = h.node_screen_rect(host_scene::NodeId(anchor_key? as u64))?;
+                (base.left, base.top)
+            };
+        return Some(RECT {
+            left: origin_x + (x * scale).round() as i32,
+            top: origin_y + (y * scale).round() as i32,
+            right: origin_x + ((x + w) * scale).round() as i32,
+            bottom: origin_y + ((y + height) * scale).round() as i32,
+        });
+    }
+    h.node_screen_rect(host_scene::NodeId(anchor_key? as u64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_anchor_rect_dip_allows_point_anchors_and_rejects_invalid() {
+        assert_eq!(
+            parse_anchor_rect_dip("120,48,0,0"),
+            Some([120.0, 48.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            parse_anchor_rect_dip(" 10.5 , 20.25 , 80 , 32 "),
+            Some([10.5, 20.25, 80.0, 32.0])
+        );
+        assert_eq!(parse_anchor_rect_dip("10,20,-1,32"), None);
+        assert_eq!(parse_anchor_rect_dip("10,20,80,-5"), None);
+        assert_eq!(parse_anchor_rect_dip("10,20,80"), None);
+        assert_eq!(parse_anchor_rect_dip("10,20,80,32,0"), None);
+        assert_eq!(parse_anchor_rect_dip("NaN,20,80,32"), None);
+        assert_eq!(parse_anchor_rect_dip("inf,20,80,32"), None);
+    }
+
+    #[test]
+    fn resolve_overlay_anchor_rect_scales_parent_and_window_point_anchors() {
+        use crate::scene::SceneHandle;
+        use crate::wire_builder::Commands;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::core::w;
+
+        // SAFETY: Built-in `STATIC` class requires no registration; destroyed at test end.
+        let owner = unsafe {
+            CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("Anchor Rect Test"),
+                WS_POPUP,
+                100,
+                100,
+                400,
+                300,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null(),
+            )
+        };
+        assert!(!owner.is_null(), "create test window");
+        let mut tree = Tree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-w", Some("400"))
+            .attr(1, "layout-h", Some("300"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "layout-margin", Some("20,0,0,30"))
+            .attr(2, "layout-w", Some("200"))
+            .attr(2, "layout-h", Some("150"))
+            .element(3, 2, 0, "prim-box")
+            .attr(3, "overlay-kind", Some("tooltip"))
+            .attr(3, "overlay-open", Some("true"))
+            .attr(3, "overlay-placement", Some("top"))
+            .attr(3, "overlay-anchor-rect", Some("40,50,0,0"))
+            .attr(3, "overlay-anchor-space", Some("parent"))
+            .element(4, 2, 0, "prim-box")
+            .attr(4, "overlay-kind", Some("flyout"))
+            .attr(4, "overlay-open", Some("true"))
+            .attr(4, "overlay-placement", Some("bottom-end"))
+            .attr(4, "overlay-anchor-rect", Some("10,20,60,30"))
+            .attr(4, "overlay-anchor-space", Some("window"));
+        c.apply(&mut tree).expect("apply tree");
+
+        let root_key = tree.key(1).unwrap();
+        let parent_key = tree.key(2).unwrap();
+        let tip_key = tree.key(3).unwrap();
+        let fly_key = tree.key(4).unwrap();
+
+        let handle = SceneHandle::new(owner, false, "Anchor Rect Test");
+        {
+            let mut h = handle.borrow_mut();
+            h.set_dpi(144); // 1.5x scale
+            let _ = h.sync_wire_tree(&tree, root_key).expect("sync scene");
+            h.layout_to_client();
+        }
+        let parent_rect = handle
+            .inner()
+            .borrow()
+            .node_screen_rect(host_scene::NodeId(parent_key as u64))
+            .expect("parent screen rect");
+        let mut client_origin = POINT { x: 0, y: 0 };
+        // SAFETY: `owner` is a live window on this UI thread.
+        unsafe {
+            ClientToScreen(owner, &mut client_origin);
+        }
+
+        let scene_opt = Some(handle);
+        let tip_anchor = resolve_overlay_anchor_rect(&tree, tip_key, &scene_opt, owner)
+            .expect("parent-space point anchor");
+        // 40 * 1.5 = 60, 50 * 1.5 = 75, point anchor w=0, h=0
+        assert_eq!(tip_anchor.left, parent_rect.left + 60);
+        assert_eq!(tip_anchor.top, parent_rect.top + 75);
+        assert_eq!(tip_anchor.right, tip_anchor.left);
+        assert_eq!(tip_anchor.bottom, tip_anchor.top);
+
+        let fly_anchor = resolve_overlay_anchor_rect(&tree, fly_key, &scene_opt, owner)
+            .expect("window-space box anchor");
+        // 10 * 1.5 = 15, 20 * 1.5 = 30, (10+60)*1.5 = 105, (20+30)*1.5 = 75
+        assert_eq!(fly_anchor.left, client_origin.x + 15);
+        assert_eq!(fly_anchor.top, client_origin.y + 30);
+        assert_eq!(fly_anchor.right, client_origin.x + 105);
+        assert_eq!(fly_anchor.bottom, client_origin.y + 75);
+
+        drop(scene_opt);
+        // SAFETY: Destroying our own test window.
+        unsafe {
+            DestroyWindow(owner);
+        }
+    }
 }

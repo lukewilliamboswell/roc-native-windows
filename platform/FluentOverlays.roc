@@ -19,7 +19,39 @@ FluentOverlays := [].{
 	OverlayKind : [Menu, Flyout, Tooltip, Dialog]
 
 	## Where the host places an overlay relative to its anchor (`overlay-placement`).
-	Placement : [BottomStart, Bottom, Top, RightStart, Auto, Cursor, Center]
+	Placement : [
+		TopStart,
+		Top,
+		TopEnd,
+		BottomStart,
+		Bottom,
+		BottomEnd,
+		LeftStart,
+		Left,
+		RightStart,
+		Right,
+		Auto,
+		Cursor,
+		Center,
+	]
+
+	## Virtual anchor box in DIPs for coordinate-anchored overlays
+	## (`overlay-anchor-rect`). Zero `w` or `h` represents a point anchor
+	## (for example a chart crosshair or hovered mark coordinate).
+	AnchorRect := {
+		x : F32,
+		y : F32,
+		w : F32 ?? 0.0,
+		h : F32 ?? 0.0,
+	}.{
+		is_eq : _
+	}
+
+	## Coordinate origin of an [AnchorRect] (`overlay-anchor-space`).
+	AnchorSpace : [ParentSpace, WindowSpace]
+
+	## Width preset for a modal Fluent 2 ContentDialog.
+	DialogSize : [Compact, Standard, Wide, Max]
 
 	## Material behind an overlay surface (`overlay-backdrop`).
 	Backdrop : [Acrylic, Solid, Smoke]
@@ -173,13 +205,40 @@ FluentOverlays := [].{
 		reshow_delay_ms : U32 ?? 600,
 	}
 
-	## Props for `FluentOverlays.dialog`, matching `Ui.DialogProps`.
+	## Props for `FluentOverlays.hosted_anchored_tooltip`: a click-through,
+	## non-focusable Fluent 2 Acrylic tooltip anchored to a reactive [AnchorRect].
+	AnchoredTooltipProps(ctx) := {
+		open : Signal(ctx, Bool),
+		anchor : Signal(ctx, AnchorRect),
+		space : AnchorSpace ?? ParentSpace,
+		placement : Placement ?? Top,
+		gap_dip : U32 ?? 8,
+		label : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## Props for `FluentOverlays.hosted_anchored_flyout`: a focusable,
+	## light-dismissing Fluent 2 Acrylic flyout anchored to a reactive [AnchorRect].
+	AnchoredFlyoutProps(ctx) := {
+		open : Signal(ctx, Bool),
+		anchor : Signal(ctx, AnchorRect),
+		on_dismiss : HandlerOf(ctx, {}),
+		space : AnchorSpace ?? ParentSpace,
+		placement : Placement ?? Top,
+		gap_dip : U32 ?? 8,
+		label : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## Props for `FluentOverlays.dialog` and `FluentOverlays.hosted_dialog`.
 	DialogProps(ctx) := {
 		title : Signal(ctx, Str),
 		open : Signal(ctx, Bool),
 		on_close_request : HandlerOf(ctx, {}),
 		subtitle : Signal(ctx, Str) ?? Engine.const(""),
 		footer : [NoFooter, Footer(Elem(ctx))] ?? NoFooter,
+		size : DialogSize ?? Standard,
+		dismiss_on_outside : Bool ?? Bool.False,
+		initial_focus : Str ?? "",
+		return_focus : Str ?? "",
 	}
 
 	## `HKCU\Control Panel\Desktop\MenuShowDelay` default: hover delay before a submenu opens.
@@ -604,6 +663,71 @@ FluentOverlays := [].{
 		)
 	}
 
+	## Self-hosted coordinate-anchored Fluent 2 ToolTip styled with host-resolved
+	## `@tooltip.*` tokens. Accepts an arbitrary `Elem(ctx)` body (e.g. a
+	## multi-series chart crosshair readout), is click-through (`WS_EX_TRANSPARENT`),
+	## and repositions smoothly at 60 fps without recreating its popup HWND.
+	hosted_anchored_tooltip : AnchoredTooltipProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_anchored_tooltip = |props, content| Primitive.static_box(
+		{
+			layout: Primitive.Layout.{
+				dir: Column,
+				pos: Absolute,
+				inset: placement_inset(props.placement),
+				pad: Primitive.Edges.{ top: 6.0, right: 9.0, bottom: 8.0, left: 9.0 },
+				max_w: Px(320.0),
+			},
+			paint: Primitive.Paint.{
+				fill_token: "@tooltip.fill",
+				border_token: "@tooltip.border",
+				border_width: Uniform(1.0),
+				radius: 4.0,
+			},
+			a11y: Primitive.A11y.{ role: Role(Tooltip) },
+			extra_attrs: hosted_overlay_root_attrs(Tooltip, props.open, props.placement)
+				.concat([
+					Engine.attr("spec-kind", "tooltip"),
+					Engine.attr("tooltip-trigger", "controlled"),
+					Engine.attr_s("overlay-anchor-rect", props.anchor.map(FluentOverlays.encode_anchor_rect)),
+					Engine.attr("overlay-anchor-space", FluentOverlays.encode_anchor_space(props.space)),
+					Engine.attr("overlay-gap-dip", props.gap_dip.to_str()),
+					Engine.attr_s("a11y-name", props.label),
+				]),
+		},
+		[Engine.when(props.open, || content, || empty_elem())],
+	)
+
+	## Self-hosted coordinate-anchored Fluent 2 Flyout styled with host-resolved
+	## `@menu.*` tokens. Focusable and light-dismissing on outside clicks or Escape,
+	## suitable for chart mark drill-down popovers and canvas inspectors.
+	hosted_anchored_flyout : AnchoredFlyoutProps(ctx), Elem(ctx) -> Elem(ctx)
+	hosted_anchored_flyout = |props, content| {
+		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		Primitive.static_box(
+			{
+				layout: flyout_open_layout(placement_inset(props.placement)),
+				paint: Primitive.Paint.{
+					fill_token: "@menu.fill",
+					border_token: "@menu.border",
+					border_width: Uniform(1.0),
+					radius: 8.0,
+					clip: Bool.True,
+				},
+				a11y: Primitive.A11y.{ role: Role(Group) },
+				extra_attrs: hosted_overlay_root_attrs(Flyout, props.open, props.placement)
+					.concat([
+						Engine.attr("spec-kind", "flyout"),
+						Engine.attr_s("overlay-anchor-rect", props.anchor.map(FluentOverlays.encode_anchor_rect)),
+						Engine.attr("overlay-anchor-space", FluentOverlays.encode_anchor_space(props.space)),
+						Engine.attr("overlay-gap-dip", props.gap_dip.to_str()),
+						Engine.attr_s("a11y-name", props.label),
+						Engine.on("overlay-dismiss", dismiss),
+					]),
+			},
+			[Engine.when(props.open, || content, || empty_elem())],
+		)
+	}
+
 	## Pure-Roc Fluent 2 ContentDialog (`dialog.md`): modal, centred over a
 	## `background.smoke.default` smoke layer, 320..548 wide and 184..756 tall,
 	## radius 8, 1 DIP `stroke.surface.default` border (2 DIP `windowText` in HC),
@@ -631,16 +755,48 @@ FluentOverlays := [].{
 		Dialog => "dialog"
 	}
 
-	## Encode a [Placement] as its `overlay-placement` wire word.
+	## Encode a [Placement] as its canonical `overlay-placement` wire word.
 	encode_placement : Placement -> Str
 	encode_placement = |placement| match placement {
+		TopStart => "top-start"
+		Top => "top"
+		TopEnd => "top-end"
 		BottomStart => "bottom-start"
 		Bottom => "bottom"
-		Top => "top"
+		BottomEnd => "bottom-end"
+		LeftStart => "left-start"
+		Left => "left"
 		RightStart => "right-start"
+		Right => "right"
 		Auto => "auto"
 		Cursor => "cursor"
 		Center => "center"
+	}
+
+	## Encode an [AnchorRect] as its `overlay-anchor-rect` wire string (`"x,y,w,h"`),
+	## clamping negative sizes to `0`.
+	encode_anchor_rect : AnchorRect -> Str
+	encode_anchor_rect = |rect| {
+		w = if (rect.w < 0.0) 0.0 else rect.w
+		h = if (rect.h < 0.0) 0.0 else rect.h
+		"${rect.x.to_str()},${rect.y.to_str()},${w.to_str()},${h.to_str()}"
+	}
+
+	## Encode an [AnchorSpace] as its `overlay-anchor-space` wire word.
+	encode_anchor_space : AnchorSpace -> Str
+	encode_anchor_space = |space| match space {
+		ParentSpace => "parent"
+		WindowSpace => "window"
+	}
+
+	## Minimum and maximum width bounds in DIPs for a [DialogSize] preset.
+	## The host additionally clamps dialogs to `owner_client_rect.inset(12 * scale)`.
+	dialog_size_bounds : DialogSize -> { min_w : U32, max_w : U32 }
+	dialog_size_bounds = |size| match size {
+		Compact => { min_w: 320, max_w: 360 }
+		Standard => { min_w: 320, max_w: 548 }
+		Wide => { min_w: 480, max_w: 760 }
+		Max => { min_w: 480, max_w: 1200 }
 	}
 
 	## Encode a [Backdrop] as its `overlay-backdrop` wire word.
@@ -895,9 +1051,10 @@ hosted_overlay_root_attrs = |kind, open, placement| [
 ## The overlay host replaces it with monitor-aware placement.
 placement_inset : FluentOverlays.Placement -> Primitive.Insets
 placement_inset = |placement| match placement {
-	BottomStart | Bottom => Primitive.Insets.{ top: Pct(100.0), left: Px(0.0) }
-	Top => Primitive.Insets.{ bottom: Pct(100.0), left: Px(0.0) }
-	RightStart => Primitive.Insets.{ top: Px(0.0), left: Pct(100.0) }
+	BottomStart | Bottom | BottomEnd => Primitive.Insets.{ top: Pct(100.0), left: Px(0.0) }
+	TopStart | Top | TopEnd => Primitive.Insets.{ bottom: Pct(100.0), left: Px(0.0) }
+	RightStart | Right => Primitive.Insets.{ top: Px(0.0), left: Pct(100.0) }
+	LeftStart | Left => Primitive.Insets.{ top: Px(0.0), right: Pct(100.0) }
 	Auto | Cursor | Center => Primitive.Insets.{ top: Px(0.0), left: Px(0.0) }
 }
 
@@ -937,14 +1094,14 @@ flyout_open_layout = |inset| Primitive.Layout.{
 	max_h: Px(758.0),
 }
 
-## ContentDialog (`dialog.md` §1): min 320 x 184, max 548 x 756.
-dialog_open_layout : Primitive.Insets -> Primitive.Layout
-dialog_open_layout = |inset| Primitive.Layout.{
+## ContentDialog (`dialog.md` §1) with configurable `min_w`/`max_w` bounds.
+dialog_open_layout_sized : Primitive.Insets, U32, U32 -> Primitive.Layout
+dialog_open_layout_sized = |inset, min_w, max_w| Primitive.Layout.{
 	dir: Column,
 	pos: Absolute,
 	inset,
-	min_w: Px(320.0),
-	max_w: Px(548.0),
+	min_w: Px(min_w.to_f32()),
+	max_w: Px(max_w.to_f32()),
 	min_h: Px(184.0),
 	max_h: Px(756.0),
 }
@@ -2431,14 +2588,72 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 hosted_dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx) -> Elem(ctx)
 hosted_dialog_view = |props, content| {
 	close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
-	has_footer = match props.footer {
-		NoFooter => Bool.False
-		Footer(_) => Bool.True
-	}
+	bounds = FluentOverlays.dialog_size_bounds(props.size)
 	has_subtitle = props.subtitle.map(|text| !text.is_empty())
 	title_elem = Primitive.static_text(
 		props.title,
-		{ style: Primitive.TextPaint.{ text_style: "subtitle", text_tone: "primary" } },
+		{
+			layout: Primitive.Layout.{ grow: 1.0, min_w: Px(0.0) },
+			style: Primitive.TextPaint.{ text_style: "subtitle", text_tone: "primary" },
+		},
+	)
+	close_button = if props.dismiss_on_outside {
+		Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Row,
+					w: Px(32.0),
+					h: Px(32.0),
+					align: Center,
+					justify: Center,
+					shrink: 0.0,
+				},
+				paint: Primitive.Paint.{
+					fill_token: "@subtle.transparent",
+					hover_fill: "@subtle.secondary",
+					pressed_fill: "@subtle.tertiary",
+					focus_border: "@stroke.focus.outer",
+					radius: 4.0,
+				},
+				a11y: Primitive.A11y.{ role: Role(Button), name: "Close dialog" },
+				input: {
+					focusable: Focusable,
+					capture_pointer: CaptureOnPress,
+					on_click: OnClickRaw(close),
+				},
+				extra_attrs: [
+					Engine.attr("spec-kind", "dialog-close"),
+					Engine.attr("a11y-actions", "click,focus"),
+				],
+			},
+			[
+				Primitive.static_text_literal(
+					"\u(E8BB)",
+					{
+						style: Primitive.TextPaint.{
+							font_family: "Segoe Fluent Icons",
+							font_size: 12.0,
+							color_token: "@text.primary",
+							align: Center,
+							wrap: NoWrap,
+						},
+					},
+				),
+			],
+		)
+	} else {
+		empty_elem()
+	}
+	title_row = Primitive.static_box(
+		{
+			layout: Primitive.Layout.{
+				dir: Row,
+				justify: Between,
+				align: Start,
+				gap: 12.0,
+			},
+		},
+		[title_elem, close_button],
 	)
 	subtitle_elem = Engine.when(
 		has_subtitle,
@@ -2449,39 +2664,52 @@ hosted_dialog_view = |props, content| {
 		|| empty_elem(),
 	)
 	header = Primitive.static_box(
-		{ layout: Primitive.Layout.{ dir: Column, gap: 4.0 } },
-		[title_elem, subtitle_elem],
-	)
-	content_area = Primitive.static_box(
 		{
 			layout: Primitive.Layout.{
 				dir: Column,
-				gap: 12.0,
-				pad: Primitive.edges_all(24.0),
-				grow: 1.0,
+				gap: 4.0,
+				shrink: 0.0,
+				pad: Primitive.Edges.{ top: 24.0, right: 24.0, bottom: 12.0, left: 24.0 },
 			},
-			paint: Primitive.Paint.{
-				fill_token: "@dialog.content",
-				border_token: if (has_footer) "@dialog.separator" else "",
-				border_width: PerEdge(Primitive.Edges.{ bottom: if (has_footer) 1.0 else 0.0 }),
-			},
+			paint: Primitive.Paint.{ fill_token: "@dialog.content" },
+			extra_attrs: [Engine.attr("spec-kind", "dialog-header")],
 		},
-		[header, content],
+		[title_row, subtitle_elem],
+	)
+	scroll_body = Primitive.static_scroll(
+		{
+			axis: Y,
+			layout: Primitive.Layout.{
+				dir: Column,
+				grow: 1.0,
+				min_h: Px(0.0),
+				pad: Primitive.Edges.{ top: 0.0, right: 24.0, bottom: 24.0, left: 24.0 },
+			},
+			paint: Primitive.Paint.{ fill_token: "@dialog.content" },
+			extra_attrs: [Engine.attr("spec-kind", "dialog-body")],
+		},
+		[content],
 	)
 	areas = match props.footer {
-		NoFooter => [content_area]
+		NoFooter => [header, scroll_body]
 		Footer(footer) => [
-			content_area,
+			header,
+			scroll_body,
 			Primitive.static_box(
 				{
 					layout: Primitive.Layout.{
 						dir: Row,
 						gap: 8.0,
+						shrink: 0.0,
 						pad: Primitive.edges_all(24.0),
 						align: Center,
 						justify: End,
 					},
-					paint: Primitive.Paint.{ fill_token: "@dialog.footer" },
+					paint: Primitive.Paint.{
+						fill_token: "@dialog.footer",
+						border_token: "@dialog.separator",
+						border_width: PerEdge(Primitive.Edges.{ top: 1.0 }),
+					},
 					extra_attrs: [Engine.attr("spec-kind", "dialog-footer")],
 				},
 				[footer],
@@ -2490,12 +2718,29 @@ hosted_dialog_view = |props, content| {
 	}
 	body = Engine.when(
 		props.open,
-		|| Primitive.static_box({ layout: Primitive.Layout.{ dir: Column, grow: 1.0 } }, areas),
+		|| Primitive.static_box({ layout: Primitive.Layout.{ dir: Column, grow: 1.0, min_h: Px(0.0) } }, areas),
 		|| empty_elem(),
 	)
+	children = if props.initial_focus.is_empty() and props.return_focus.is_empty() {
+		[body]
+	} else {
+		focus_sync = Engine.watch_changes(
+			props.open,
+			|is_open|
+				if is_open and !props.initial_focus.is_empty() {
+					[Engine.command(Focus(props.initial_focus))]
+				} else if !is_open and !props.return_focus.is_empty() {
+					[Engine.command(Focus(props.return_focus))]
+				} else {
+					[]
+				},
+			Engine.ignore({}),
+		)
+		[body, focus_sync]
+	}
 	Primitive.static_box(
 		{
-			layout: dialog_open_layout(placement_inset(Center)),
+			layout: dialog_open_layout_sized(placement_inset(Center), bounds.min_w, bounds.max_w),
 			paint: Primitive.Paint.{
 				fill_token: "@dialog.fill",
 				border_token: "@dialog.border",
@@ -2504,25 +2749,33 @@ hosted_dialog_view = |props, content| {
 				clip: Bool.True,
 			},
 			a11y: Primitive.A11y.{ role: Role(Dialog) },
-			extra_attrs: hosted_overlay_root_attrs(Dialog, props.open, Center)
-				.concat([
-					Engine.attr("spec-kind", "dialog"),
-					Engine.attr("a11y-modal", "true"),
-					Engine.attr_s("a11y-name", props.title),
-					Engine.attr_s("dialog-title", props.title),
-					Engine.attr_s("dialog-subtitle", props.subtitle),
-					Engine.attr("overlay-smoke", "@smoke"),
-					Engine.on("overlay-dismiss", close),
-					Engine.on("close-request", close),
-				]),
+			extra_attrs: [
+				Engine.attr("overlay-kind", "dialog"),
+				Engine.attr_s("overlay-open", props.open.map(bool_word)),
+				Engine.attr("overlay-placement", "center"),
+				Engine.attr("overlay-backdrop", "smoke"),
+				Engine.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
+				Engine.attr("overlay-modal", "true"),
+				Engine.attr("overlay-min-w", bounds.min_w.to_str()),
+				Engine.attr("overlay-max-w", bounds.max_w.to_str()),
+				Engine.attr("spec-kind", "dialog"),
+				Engine.attr("a11y-modal", "true"),
+				Engine.attr_s("a11y-name", props.title),
+				Engine.attr_s("dialog-title", props.title),
+				Engine.attr_s("dialog-subtitle", props.subtitle),
+				Engine.attr("overlay-smoke", "@smoke"),
+				Engine.on("overlay-dismiss", close),
+				Engine.on("close-request", close),
+			],
 		},
-		[body],
+		children,
 	)
 }
 
 dialog_view : FluentOverlays.DialogProps(ctx), Elem(ctx), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 dialog_view = |props, content, tokens| {
 	close = props.on_close_request.from_payload_by(Engine.const({}), |_, _| {})
+	bounds = FluentOverlays.dialog_size_bounds(props.size)
 	has_footer = match props.footer {
 		NoFooter => Bool.False
 		Footer(_) => Bool.True
@@ -2592,13 +2845,16 @@ dialog_view = |props, content, tokens| {
 	)
 	Primitive.box(
 		{
-			layout: props.open.map(|open| overlay_layout(open, Center, dialog_open_layout)),
+			layout: props.open.map(|open| overlay_layout(open, Center, |inset| dialog_open_layout_sized(inset, bounds.min_w, bounds.max_w))),
 			paint: { open: props.open, tokens }.Engine.Signal.map(
 				|{ open, tokens: t }| surface_paint(open, t.dialog.fill, t.dialog.border, t.dialog.border_width, 8.0, Bool.True),
 			),
 			a11y: props.title.map(|name| Primitive.A11y.{ role: Role(Dialog), name }),
 			extra_attrs: overlay_root_attrs(Dialog, props.open, Center, tokens)
 				.concat([
+					Engine.attr("overlay-dismiss-on-outside", bool_word(props.dismiss_on_outside)),
+					Engine.attr("overlay-min-w", bounds.min_w.to_str()),
+					Engine.attr("overlay-max-w", bounds.max_w.to_str()),
 					Engine.attr("spec-kind", "dialog"),
 					Engine.attr("a11y-modal", "true"),
 					Engine.attr_s("overlay-smoke", tokens.map(|t| FluentTokens.format_rgba(t.dialog.smoke))),
@@ -3139,6 +3395,113 @@ expect {
 		and sub_toggled_off.open == []
 		and sub_disabled.open == []
 		and sub_ignored.open == []
+}
+
+## All 12 canonical placements, coordinate anchor encoders, `DialogSize` presets,
+## coordinate-anchored tooltips/flyouts, and the 3-region upgraded `hosted_dialog`
+## encode and mount cleanly.
+expect {
+	placements = [
+		TopStart,
+		Top,
+		TopEnd,
+		BottomStart,
+		Bottom,
+		BottomEnd,
+		LeftStart,
+		Left,
+		RightStart,
+		Right,
+		Auto,
+		Cursor,
+		Center,
+	]
+	encoded_placements = placements.map(FluentOverlays.encode_placement)
+	expected_placements = [
+		"top-start",
+		"top",
+		"top-end",
+		"bottom-start",
+		"bottom",
+		"bottom-end",
+		"left-start",
+		"left",
+		"right-start",
+		"right",
+		"auto",
+		"cursor",
+		"center",
+	]
+	pt = FluentOverlays.AnchorRect.{ x: 120.0, y: 48.0 }
+	box = FluentOverlays.AnchorRect.{ x: 10.0, y: 20.0, w: 80.0, h: 32.0 }
+	neg = FluentOverlays.AnchorRect.{ x: 5.0, y: 6.0, w: -4.0, h: -2.0 }
+	size_bounds = [Compact, Standard, Wide, Max].map(FluentOverlays.dialog_size_bounds)
+	mounted = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				{ open: Bool.True, anchor: pt },
+				|local| {
+					open = local.signal().map(|s| s.open)
+					anchor = local.signal().map(|s| s.anchor)
+					close = local.set_value(|s, _| { ..s, open: Bool.False })
+					Primitive.static_box(
+						{ layout: { dir: Column, gap: 8.0 } },
+						[
+							FluentOverlays.hosted_anchored_tooltip(
+								{
+									open,
+									anchor,
+									space: ParentSpace,
+									placement: TopEnd,
+									gap_dip: 8,
+									label: Engine.const("Crosshair readout"),
+								},
+								Primitive.static_text_literal("Series A: 42.5", {}),
+							),
+							FluentOverlays.hosted_anchored_flyout(
+								{
+									open,
+									anchor,
+									on_dismiss: close,
+									space: WindowSpace,
+									placement: LeftStart,
+									gap_dip: 6,
+									label: Engine.const("Point drill-down"),
+								},
+								Primitive.static_text_literal("Inspect point", {}),
+							),
+							FluentOverlays.hosted_dialog(
+								{
+									title: Engine.const("Export Workspace"),
+									subtitle: Engine.const("Choose output format and options."),
+									open,
+									on_close_request: close,
+									size: Wide,
+									dismiss_on_outside: Bool.True,
+									initial_focus: "export-confirm",
+									return_focus: "export-trigger",
+									footer: Footer(Primitive.static_text_literal("Export", {})),
+								},
+								Primitive.static_text_literal("Scrollable dialog body content", {}),
+							),
+						],
+					)
+				},
+			),
+		),
+	)
+	encoded_placements == expected_placements
+		and FluentOverlays.encode_anchor_rect(pt) == "120,48,0,0"
+		and FluentOverlays.encode_anchor_rect(box) == "10,20,80,32"
+		and FluentOverlays.encode_anchor_rect(neg) == "5,6,0,0"
+		and [ParentSpace, WindowSpace].map(FluentOverlays.encode_anchor_space) == ["parent", "window"]
+		and size_bounds == [
+			{ min_w: 320, max_w: 360 },
+			{ min_w: 320, max_w: 548 },
+			{ min_w: 480, max_w: 760 },
+			{ min_w: 480, max_w: 1200 },
+		]
+		and mounted > 0
 }
 
 aquatic_palette : SystemFacts.ContrastPalette

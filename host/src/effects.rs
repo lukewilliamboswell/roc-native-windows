@@ -44,6 +44,7 @@ use windows_sys::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::clipboard;
+use crate::media_query::{MediaSnapshot, ParsedMediaQuery};
 use crate::observe::{self, Detail, EffectEvent};
 use crate::regional::{self, Snapshot, Unsampled};
 use crate::spec::effects::{self as spec_effects, Simulated};
@@ -67,6 +68,10 @@ const ENVIRONMENT_TIMED_OUT: u16 = 82;
 /// An environment refresh the host could not run: its work queue was full
 /// or the sampler ended without an answer.
 const ENVIRONMENT_REFUSED: u16 = 83;
+/// Service kind for subscribing to a declared media query (`Environment.media_kind`).
+const MEDIA_SERVICE_KIND: u16 = 16;
+/// Answer tag for a media query match update (`Environment.media_answer`).
+const MEDIA_ANSWER_TAG: u16 = 22;
 /// How long a live environment sampler may run before it times out.
 const ENVIRONMENT_TIMEOUT_MS: u32 = 15_000;
 /// The upper bound on jobs admitted at once. Live apps reserve one core for
@@ -754,6 +759,12 @@ impl SpecState {
     }
 }
 
+/// One active `Engine.media_changes` subscription (service kind 16).
+struct MediaSub {
+    parsed: ParsedMediaQuery,
+    last_sent: bool,
+}
+
 pub(crate) struct Effects {
     /// The epoch of `System.monotonic`'s marks: the process's, which a
     /// job's `System.monotonic_ms!` shares (N5).
@@ -775,6 +786,10 @@ pub(crate) struct Effects {
     workers: Option<worker_coordinator::WorkerCoordinator>,
     /// Active `Worker.capacity` subscriptions (kind 23, rate-limited <= 4/sec).
     capacity_subs: HashMap<u32, CapacitySub>,
+    /// Current live window & OS media snapshot for Boot Section 6 and kind-16 subscriptions.
+    media_snapshot: MediaSnapshot,
+    /// Active `Engine.media_changes` subscriptions (kind 16, edge-triggered only).
+    media_subs: HashMap<u32, MediaSub>,
     /// The delivery queues of open streaming requests (kind 184).
     streams: streams::Streams,
     timers: HashMap<u32, Timer>,
@@ -822,6 +837,8 @@ impl Effects {
             admitted: Arc::default(),
             workers: None,
             capacity_subs: HashMap::new(),
+            media_snapshot: MediaSnapshot::default(),
+            media_subs: HashMap::new(),
             streams: streams::Streams::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
@@ -838,6 +855,42 @@ impl Effects {
             kinds: HashMap::new(),
             pool: pool::Pool::new(lower_worker_thread_priority),
         })
+    }
+
+    pub(crate) fn media_snapshot(&self) -> MediaSnapshot {
+        self.media_snapshot
+    }
+
+    pub(crate) fn set_media_snapshot(&mut self, snapshot: MediaSnapshot) {
+        self.media_snapshot = snapshot;
+    }
+
+    /// Update the live media snapshot and emit `service_answer(false, 22, 0, &[matched])`
+    /// only for active subscriptions whose boolean match actually flipped.
+    /// Returns `true` if at least one subscription update was sent.
+    pub(crate) fn update_media_snapshot(&mut self, next: MediaSnapshot) -> bool {
+        if self.media_snapshot == next {
+            return false;
+        }
+        self.media_snapshot = next;
+        let mut changed = Vec::new();
+        for (&id, sub) in &mut self.media_subs {
+            let matched = sub.parsed.matches(&next);
+            if matched != sub.last_sent {
+                sub.last_sent = matched;
+                changed.push((id, matched));
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        for (id, matched) in changed {
+            self.answer(
+                id,
+                service_answer(false, MEDIA_ANSWER_TAG, 0, &[u8::from(matched)]),
+            );
+        }
+        true
     }
 
     pub(crate) fn spec(&self) -> Result<&SpecState> {
@@ -1536,6 +1589,7 @@ impl Effects {
         };
         let timer = self.timers.remove(&id);
         let cap_sub = self.capacity_subs.remove(&id).is_some();
+        let media_sub = self.media_subs.remove(&id).is_some();
         self.streams.close(id);
         let worker_cancelled = self
             .workers
@@ -1545,6 +1599,7 @@ impl Effects {
             && (simulated
                 || timer.is_some()
                 || cap_sub
+                || media_sub
                 || worker_cancelled
                 || self.flights.contains_key(&id))
         {
@@ -1606,10 +1661,11 @@ impl Effects {
         /// the delivery of their answers.
         const KEEP: usize = 1024;
         if self.kinds.len() >= 4 * KEEP {
-            let (flights, timers, cap_subs, workers) = (
+            let (flights, timers, cap_subs, media_subs, workers) = (
                 &self.flights,
                 &self.timers,
                 &self.capacity_subs,
+                &self.media_subs,
                 &self.workers,
             );
             self.kinds.retain(|&known, _| {
@@ -1617,6 +1673,7 @@ impl Effects {
                     || flights.contains_key(&known)
                     || timers.contains_key(&known)
                     || cap_subs.contains_key(&known)
+                    || media_subs.contains_key(&known)
                     || workers.as_ref().is_some_and(|w| w.has_live(known))
             });
         }
@@ -2142,7 +2199,37 @@ impl Effects {
                     move |stop, _| Outcome::Bytes((operations.run)(task, stop)),
                 );
             }
-            16 | 18 => {
+            MEDIA_SERVICE_KIND => {
+                if !handles.is_empty() {
+                    return Err("media subscription takes no handles".into());
+                }
+                let query = reader.string()?;
+                if !reader.done() {
+                    return Err("media subscription has trailing bytes".into());
+                }
+                if !self.declarations.media_queries.iter().any(|q| q == query) {
+                    return Err(format!("undeclared media query {query:?}"));
+                }
+                let parsed = ParsedMediaQuery::parse(query);
+                let matched = parsed.matches(&self.media_snapshot);
+                self.media_subs.insert(
+                    id,
+                    MediaSub {
+                        parsed,
+                        last_sent: matched,
+                    },
+                );
+                // Subscription stays live until cancelled; do not log it as a
+                // completed synchronous request.
+                if self.request == Some((id, MEDIA_SERVICE_KIND)) {
+                    self.request = None;
+                }
+                self.answer(
+                    id,
+                    service_answer(false, MEDIA_ANSWER_TAG, 0, &[u8::from(matched)]),
+                );
+            }
+            18 => {
                 reader.string()?;
             }
             _ => return Err(format!("unsupported effect kind {kind}")),
@@ -2182,10 +2269,12 @@ impl Effects {
         let local = sampled(false, &declarations.local_keys);
         let session = sampled(true, &declarations.session_keys);
         let env = self.env.clone();
+        let media = self.media_snapshot;
         let encode = move |facts: std::result::Result<Snapshot, Unsampled>| match facts {
             Ok(facts) => {
                 let body = declarations.environment(
                     &facts,
+                    &media,
                     |is_session, key| {
                         if is_session {
                             session.get(key)
@@ -4040,5 +4129,174 @@ offset 100 60",
         assert_eq!(pairs.str().unwrap(), "APP_EMPTY");
         assert_eq!(pairs.str().unwrap(), "");
         assert!(pairs.done());
+    }
+
+    #[test]
+    fn media_subscription_emits_initial_and_only_on_boolean_edge_flips() {
+        let declarations = Declarations {
+            media_queries: vec![
+                "(min-width: 1008px)".into(),
+                "(min-width: 640px)".into(),
+                "(prefers-color-scheme: dark)".into(),
+            ],
+            ..Declarations::default()
+        };
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, declarations).unwrap();
+        effects.set_media_snapshot(MediaSnapshot {
+            width_dip: 1280.0,
+            height_dip: 800.0,
+            dark: false,
+            reduced_motion: false,
+            forced_colors: false,
+        });
+
+        let encode_query = |q: &str| {
+            let mut bytes = Vec::new();
+            crate::wire::put_str(&mut bytes, q);
+            bytes
+        };
+
+        // Undeclared query, handle-bearing, and trailing-byte requests are rejected.
+        let undeclared = encode_query("(min-width: 500px)");
+        assert!(
+            effects
+                .start(
+                    99,
+                    MEDIA_SERVICE_KIND,
+                    0,
+                    &[],
+                    &mut Reader::new(&undeclared)
+                )
+                .is_err()
+        );
+        let declared_q1 = encode_query("(min-width: 1008px)");
+        assert!(
+            effects
+                .start(
+                    98,
+                    MEDIA_SERVICE_KIND,
+                    0,
+                    &[1],
+                    &mut Reader::new(&declared_q1)
+                )
+                .is_err()
+        );
+        let mut trailing = declared_q1.clone();
+        trailing.push(0);
+        assert!(
+            effects
+                .start(97, MEDIA_SERVICE_KIND, 0, &[], &mut Reader::new(&trailing))
+                .is_err()
+        );
+
+        // Subscribe to two breakpoints; each immediately emits its initial match.
+        effects
+            .start(
+                1,
+                MEDIA_SERVICE_KIND,
+                0,
+                &[],
+                &mut Reader::new(&declared_q1),
+            )
+            .unwrap();
+        let declared_q2 = encode_query("(min-width: 640px)");
+        effects
+            .start(
+                2,
+                MEDIA_SERVICE_KIND,
+                0,
+                &[],
+                &mut Reader::new(&declared_q2),
+            )
+            .unwrap();
+        let initial = answers(&mut effects, &receive, 2);
+        assert_eq!(
+            initial.get(&1),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[1]))
+        );
+        assert_eq!(
+            initial.get(&2),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[1]))
+        );
+
+        // Dragging within the same breakpoint band emits zero messages (0 Roc turns).
+        for width in [1200.0_f32, 1120.0, 1040.0, 1008.0] {
+            let changed = effects.update_media_snapshot(MediaSnapshot {
+                width_dip: width,
+                height_dip: 800.0,
+                dark: false,
+                reduced_motion: false,
+                forced_colors: false,
+            });
+            assert!(!changed, "no boolean flipped at {width} DIP");
+            assert!(receive.try_recv().is_err());
+        }
+
+        // Crossing 1008 -> 996 flips only subscription 1.
+        assert!(effects.update_media_snapshot(MediaSnapshot {
+            width_dip: 996.0,
+            height_dip: 800.0,
+            dark: false,
+            reduced_motion: false,
+            forced_colors: false,
+        }));
+        let crossed_1008 = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            crossed_1008.get(&1),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[0]))
+        );
+        assert!(receive.try_recv().is_err());
+
+        // Crossing 640 -> 520 flips only subscription 2.
+        assert!(effects.update_media_snapshot(MediaSnapshot {
+            width_dip: 520.0,
+            height_dip: 800.0,
+            dark: true,
+            reduced_motion: false,
+            forced_colors: false,
+        }));
+        let crossed_640 = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            crossed_640.get(&2),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[0]))
+        );
+        assert!(receive.try_recv().is_err());
+
+        // Cancelling subscription 1 silences future flips for it while keeping 2 alive.
+        effects.cancel(1);
+        assert!(effects.update_media_snapshot(MediaSnapshot {
+            width_dip: 1280.0,
+            height_dip: 800.0,
+            dark: true,
+            reduced_motion: false,
+            forced_colors: false,
+        }));
+        let resumed = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            resumed.get(&2),
+            Some(&service_answer(false, MEDIA_ANSWER_TAG, 0, &[1]))
+        );
+        assert!(!resumed.contains_key(&1));
+        assert!(receive.try_recv().is_err());
+
+        // Live environment refresh (kind 22) reflects updated Section 6 flags.
+        let mut options = spec_options(1);
+        options.live_time = false;
+        effects.configure_spec(options).unwrap();
+        effects.start(3, 22, 0, &[], &mut Reader::new(&[])).unwrap();
+        let snap_reply = answers(&mut effects, &receive, 1);
+        let bytes = snap_reply.get(&3).unwrap();
+        let mut frame = Reader::new(&bytes[12..]);
+        let mut section_6 = None;
+        while !frame.done() {
+            let tag = frame.u8().unwrap();
+            let len = frame.u32().unwrap() as usize;
+            let body = frame.raw(len).unwrap();
+            if tag == 6 {
+                section_6 = Some(body);
+            }
+        }
+        assert_eq!(section_6, Some(&[1u8, 1, 1][..]));
     }
 }

@@ -1365,6 +1365,11 @@ spec_step = |expr| {
 			Ok(parts.append(low_val).append(high_val))
 		}
 		("close-window", [locator]) => spec_native_surface(locator, "window")
+		("resize-window", [width, height]) => {
+			w = spec_number(width, "window width in DIPs", 1, 16384)?
+			h = spec_number(height, "window height in DIPs", 1, 16384)?
+			Ok([w, h])
+		}
 		("dismiss", [locator]) => spec_native_surface(locator, "dialog")
 		("expect-clipboard", [count, Quoted(value, _)]) =>
 			spec_number(count, "clipboard writes", 0, 4294967295).map_ok(|number| [number, value])
@@ -3485,6 +3490,23 @@ expect {
 expect merge_resources([display_name_resource("One")], [display_name_resource("Two")]).is_err()
 
 expect spec_parse("test.scm", "(test \"a\" (steps (fill (within (window \"Main\") (within (dialog \"Notes\") (text-area \"Notes\"))) \"draft\") (dismiss (dialog \"Notes\")) (screenshot (window \"Main\") \"frame\") (close-window (window \"Main\")) (expect-exit)))").is_ok()
+
+## `resize-window` accepts positive DIP client dimensions in 1..=16384 and rejects invalid sizes.
+expect {
+	valid = spec_parse("responsive.scm", "(test \"a\" (steps (resize-window 800 700) (resize-window 520 700)))")
+	invalid = [
+		"(test \"a\" (steps (resize-window 0 700)))",
+		"(test \"a\" (steps (resize-window 800 0)))",
+		"(test \"a\" (steps (resize-window 16385 700)))",
+		"(test \"a\" (steps (resize-window 800)))",
+		"(test \"a\" (steps (resize-window \"800\" \"700\")))",
+	]
+	match valid {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields)) == [("resize-window", ["800", "700"]), ("resize-window", ["520", "700"])]
+		Err(_) => Bool.False
+	}
+		and invalid.all(|source| spec_parse("responsive.scm", source).is_err())
+}
 
 expect {
 	invalid = [
