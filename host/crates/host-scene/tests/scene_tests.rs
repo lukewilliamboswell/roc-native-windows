@@ -351,7 +351,7 @@ fn visible_scroll_range_and_scroll_to_clamp() {
     scene.layout(200.0, 100.0, 1.0);
     assert_eq!(scene.visible_scroll_range(scroll), Some((250.0, 100.0)));
     assert_eq!(scene.node(tall).unwrap().abs_rect.y0, -250.0);
-    let scroll_ys = |events: Vec<SceneEvent>| -> Vec<f32> {
+    let scroll_ys = |events: Vec<SceneEvent>| -> Vec<f64> {
         events
             .into_iter()
             .filter_map(|e| match e {
@@ -379,7 +379,7 @@ fn visible_scroll_range_and_scroll_to_clamp() {
 
     // No change, non-finite, and non-scroll targets emit nothing.
     scene.scroll_to(scroll, 0.0, 400.0);
-    scene.scroll_to(scroll, 0.0, f32::NAN);
+    scene.scroll_to(scroll, 0.0, f64::NAN);
     scene.scroll_to(tall, 0.0, 10.0);
     assert!(scene.drain_events().is_empty());
     assert_eq!(scene.visible_scroll_range(tall), None);
@@ -1274,7 +1274,7 @@ fn layout_grid_fixed_columns_and_dual_axis_gaps() {
     let mut scene = Scene::new();
     // 3 columns with 10 DIP col-gap inside 320 DIP -> each column is (320 - 20) / 3 = 100 DIP.
     let grid = make_box(&mut scene, 1, "320", "auto");
-    scene.set_attr(grid, "layout-grid-columns", "fixed:3");
+    scene.set_attr(grid, "layout-grid-tracks", "repeat(3,minmax(0px,1fr))");
     scene.set_attr(grid, "layout-col-gap", "10");
     scene.set_attr(grid, "layout-row-gap", "20");
 
@@ -1315,14 +1315,18 @@ fn layout_grid_fixed_columns_and_dual_axis_gaps() {
     assert!((r3.width() - 100.0).abs() < 0.1 && (r4.width() - 100.0).abs() < 0.1);
     assert!((scene.node(grid).unwrap().abs_rect.height() - 110.0).abs() < 0.1);
 
-    // Invalid or empty grid-columns clears back to GridColumns::None.
-    for invalid in ["fixed:0", "auto-fill:0", "auto-fill:-10", "bogus", ""] {
-        scene.set_attr(grid, "layout-grid-columns", "fixed:3");
-        scene.set_attr(grid, "layout-grid-columns", invalid);
-        assert_eq!(
-            scene.node(grid).unwrap().layout_props.grid_columns,
-            host_scene::types::GridColumns::None,
-            "invalid value {invalid:?} should clear grid_columns"
+    // Invalid or empty grid-tracks clears back to empty.
+    for invalid in ["repeat(0,1fr)", "minmax(-5px,1fr)", "bogus", ""] {
+        scene.set_attr(grid, "layout-grid-tracks", "repeat(3,1fr)");
+        scene.set_attr(grid, "layout-grid-tracks", invalid);
+        assert!(
+            scene
+                .node(grid)
+                .unwrap()
+                .layout_props
+                .grid_tracks
+                .is_empty(),
+            "invalid value {invalid:?} should clear grid_tracks"
         );
     }
 }
@@ -1332,7 +1336,11 @@ fn layout_grid_auto_fill_reflows_with_available_width() {
     let mut scene = Scene::new();
     let root = make_box(&mut scene, 1, "100%", "100%");
     let grid = make_box(&mut scene, 2, "100%", "auto");
-    scene.set_attr(grid, "layout-grid-columns", "auto-fill:120");
+    scene.set_attr(
+        grid,
+        "layout-grid-tracks",
+        "repeat(auto-fill,minmax(120px,1fr))",
+    );
     scene.set_attr(grid, "layout-col-gap", "10");
     scene.set_attr(grid, "layout-row-gap", "12");
 

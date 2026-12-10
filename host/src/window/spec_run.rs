@@ -1040,6 +1040,8 @@ impl App {
             ("wheel" | "ctrl-wheel" | "pinch" | "drag" | "expect-canvas-pixel", _) => {
                 self.control_step(step)
             }
+            ("scroll-to-index" | "expect-window", _) => self.control_step(step),
+            ("drag-drop", _) => self.spec_drag_drop_step(step),
             _ => Err("unknown step or invalid arguments".into()),
         }
     }
@@ -1260,6 +1262,25 @@ impl App {
             }
             ("wheel" | "ctrl-wheel" | "pinch" | "drag", _) => {
                 self.spec_canvas_gesture(&surface, key, step.command, args)
+            }
+            ("scroll-to-index", [index]) => {
+                let idx: u64 = number(index)?;
+                let host = self.spec_scene_host(&surface, key)?;
+                let events = {
+                    let mut host = host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+                    host.spec_scroll_to_index(host_scene::NodeId(key as u64), idx)?;
+                    host.drain_wire_events()
+                };
+                self.deliver_scene_events(events)
+            }
+            ("expect-window", [start, count, total]) => {
+                let expected: (u64, u64, u64) = (number(start)?, number(count)?, number(total)?);
+                let host = self.spec_scene_host(&surface, key)?;
+                let actual = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .spec_virtual_window(host_scene::NodeId(key as u64))?;
+                expect(actual, expected)
             }
             ("expect-canvas-pixel", [x, y, hex, tolerance]) => {
                 let host = self.spec_scene_host(&surface, key)?;
@@ -1563,6 +1584,42 @@ impl App {
             .filter(holds)
             .or_else(|| crate::scene::surface_bridge::find_host_containing_node(node))
             .ok_or_else(|| "the locator does not name a primitive in a scene".into())
+    }
+
+    /// `(drag-drop SRC_LOCATOR DST_LOCATOR PLACEMENT)` (`before | after | inside`):
+    /// drives the deterministic `host-scene` in-scene drag-and-drop sequence.
+    fn spec_drag_drop_step(&mut self, step: &Step<'_>) -> Result<()> {
+        let (src_loc, rest) = Locator::read(&step.args)?;
+        let (dst_loc, rest) = Locator::read(rest)?;
+        let [placement_word] = rest else {
+            return Err(
+                "drag-drop expects source locator, destination locator, and placement".into(),
+            );
+        };
+        let placement = match *placement_word {
+            "before" => host_scene::DropPlacement::Before,
+            "after" => host_scene::DropPlacement::After,
+            "inside" => host_scene::DropPlacement::Inside,
+            _ => return Err("drag-drop placement must be before, after, or inside".into()),
+        };
+        let (src_surface, src_key) = self.one_control(&src_loc)?;
+        let (dst_surface, dst_key) = self.one_control(&dst_loc)?;
+        self.prepare_surface(&src_surface, true)?;
+        let src_host = self.spec_scene_host(&src_surface, src_key)?;
+        let dst_host = self.spec_scene_host(&dst_surface, dst_key)?;
+        if !Rc::ptr_eq(&src_host, &dst_host) {
+            return Err("drag-drop source and destination must be in the same scene".into());
+        }
+        let events = {
+            let mut host = src_host.try_borrow_mut().map_err(|_| "the scene is busy")?;
+            host.spec_drag_drop(
+                host_scene::NodeId(src_key as u64),
+                host_scene::NodeId(dst_key as u64),
+                placement,
+            )?;
+            host.drain_wire_events()
+        };
+        self.deliver_scene_events(events)
     }
 
     /// `wheel`, `ctrl-wheel`, `pinch` and `drag` on a primitive: drive its

@@ -226,8 +226,8 @@ impl A11yShellInner {
             let Some(node) = scroll_node else {
                 continue;
             };
-            let view_w = node.abs_rect.width().max(0.0) as f32;
-            let view_h = node.abs_rect.height().max(0.0) as f32;
+            let view_w = node.abs_rect.width().max(0.0);
+            let view_h = node.abs_rect.height().max(0.0);
             let (allow_x, allow_y) = match node.scroll_props.axis {
                 ScrollAxis::Y => (false, true),
                 ScrollAxis::X => (true, false),

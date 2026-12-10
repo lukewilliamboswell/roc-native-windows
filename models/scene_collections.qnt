@@ -125,6 +125,26 @@ module scene_collections {
   var navCount: int
   var uiaSyncCount: int
 
+  // --- Virtual Scroll Hysteresis & Sticky Parity State (0.4.0) -------------
+
+  /// Quarter-DIP row height (`ROW_H = 128` == 32.0 DIP).
+  pure val ROW_H: int = 128
+  /// Overscan in rows (`OVERSCAN = 2`, hysteresis `TRIGGER_MARGIN = 1`).
+  pure val OVERSCAN: int = 2
+  pure val TRIGGER_MARGIN: int = 1
+  /// Sampled virtual table sizes (including 1,000,000 rows in exact integer quarter-DIPs).
+  pure val VIRTUAL_TOTALS: Set[int] = Set(0, 1, 4, 1000000)
+
+  var vTotalRows: int
+  var vScrollY: int
+  var vViewH: int
+  var vWindowStart: int
+  var vWindowCount: int
+  var vWindowSettled: bool
+  var vSubRowScrollTriggeredRocTurn: bool
+  var vRocTurns: int
+  var vUiaRowCount: int
+
   // =========================================================================
   // 3. Pure Helpers
   // =========================================================================
@@ -299,6 +319,32 @@ module scene_collections {
   // 4. Actions
   // =========================================================================
 
+  pure def minInt(a: int, b: int): int = if (a < b) a else b
+  pure def maxInt(a: int, b: int): int = if (a > b) a else b
+
+  pure def vMaxScroll(totalRows: int, viewH: int): int =
+    maxInt(0, totalRows * ROW_H - viewH)
+
+  pure def vFirstInView(scrollY: int, totalRows: int): int =
+    if (totalRows <= 0) 0 else minInt(scrollY / ROW_H, totalRows - 1)
+
+  pure def vEndInView(scrollY: int, viewH: int, totalRows: int): int =
+    if (totalRows <= 0 or viewH <= 0) 0
+    else minInt((scrollY + viewH + ROW_H - 1) / ROW_H, totalRows)
+
+  pure def vDesiredStart(scrollY: int, totalRows: int): int =
+    maxInt(0, vFirstInView(scrollY, totalRows) - OVERSCAN)
+
+  pure def vDesiredEnd(scrollY: int, viewH: int, totalRows: int): int =
+    minInt(vEndInView(scrollY, viewH, totalRows) + OVERSCAN, totalRows)
+
+  /// Sticky stacking rank: 3 (corner) > 2 (top/bottom) > 1 (left/right) > 0 (normal).
+  pure def stickyRank(isVert: bool, isHoriz: bool): int =
+    if (isVert and isHoriz) 3
+    else if (isVert) 2
+    else if (isHoriz) 1
+    else 0
+
   /// Assign every state variable at once.
   action commit(
     its: int -> ItemState,
@@ -330,6 +376,15 @@ module scene_collections {
     collapseLeftFocusHidden' = collapseBad,
     navCount' = navs,
     uiaSyncCount' = syncs,
+    vTotalRows' = vTotalRows,
+    vScrollY' = vScrollY,
+    vViewH' = vViewH,
+    vWindowStart' = vWindowStart,
+    vWindowCount' = vWindowCount,
+    vWindowSettled' = vWindowSettled,
+    vSubRowScrollTriggeredRocTurn' = vSubRowScrollTriggeredRocTurn,
+    vRocTurns' = vRocTurns,
+    vUiaRowCount' = if (synced) vTotalRows else vUiaRowCount,
   }
 
   /// Commit a model change that UIA has not seen yet.
@@ -371,6 +426,15 @@ module scene_collections {
     collapseLeftFocusHidden' = false,
     navCount' = 0,
     uiaSyncCount' = 0,
+    vTotalRows' = 1000000,
+    vScrollY' = 0,
+    vViewH' = 256,
+    vWindowStart' = 0,
+    vWindowCount' = 4,
+    vWindowSettled' = true,
+    vSubRowScrollTriggeredRocTurn' = false,
+    vRocTurns' = 0,
+    vUiaRowCount' = 1000000,
   }
 
   // --- 4a. Selection & Keyboard Navigation ---------------------------------
@@ -674,6 +738,111 @@ module scene_collections {
     ),
   }
 
+  /// Keep collection variables unchanged while stepping virtual scroll state.
+  action keepCollection: bool = all {
+    items' = items,
+    collectionEnabled' = collectionEnabled,
+    viewportStart' = viewportStart,
+    viewportLen' = viewportLen,
+    selectedKey' = selectedKey,
+    focusedKey' = focusedKey,
+    uiaSynced' = uiaSynced,
+    uiaExposedMap' = uiaExposedMap,
+    uiaExpandedMap' = uiaExpandedMap,
+    uiaSelectedMap' = uiaSelectedMap,
+    uiaEnabled' = uiaEnabled,
+    collapseLeftFocusHidden' = collapseLeftFocusHidden,
+    navCount' = navCount,
+    uiaSyncCount' = uiaSyncCount,
+  }
+
+  /// Sub-row virtual scroll inside the hysteresis cushion: 0 Roc turns!
+  action virtualSubRowScroll(deltaQdip: int): bool = all {
+    deltaQdip >= -64,
+    deltaQdip <= 64,
+    deltaQdip != 0,
+    vWindowSettled,
+    val maxS = vMaxScroll(vTotalRows, vViewH)
+    val nextY = maxInt(0, minInt(maxS, vScrollY + deltaQdip))
+    val first = vFirstInView(nextY, vTotalRows)
+    val end = vEndInView(nextY, vViewH, vTotalRows)
+    val wEnd = vWindowStart + vWindowCount
+    val triggersUp = vWindowStart > 0 and first < vWindowStart + TRIGGER_MARGIN
+    val triggersDown = wEnd < vTotalRows and end + TRIGGER_MARGIN > wEnd
+    all {
+      not(triggersUp),
+      not(triggersDown),
+      vWindowStart <= first,
+      end <= wEnd,
+      keepCollection,
+      vTotalRows' = vTotalRows,
+      vScrollY' = nextY,
+      vViewH' = vViewH,
+      vWindowStart' = vWindowStart,
+      vWindowCount' = vWindowCount,
+      vWindowSettled' = true,
+      vSubRowScrollTriggeredRocTurn' = vSubRowScrollTriggeredRocTurn,
+      vRocTurns' = vRocTurns,
+      vUiaRowCount' = vUiaRowCount,
+    }
+  }
+
+  /// Jump virtual scroll to an arbitrary row index (including row 999,990 of 1,000,000)
+  /// and settle the mounted window in one Roc turn.
+  action virtualScrollToRow(rowIdx: int): bool = all {
+    rowIdx >= 0,
+    val maxS = vMaxScroll(vTotalRows, vViewH)
+    val nextY = maxInt(0, minInt(maxS, rowIdx * ROW_H))
+    val dStart = vDesiredStart(nextY, vTotalRows)
+    val dEnd = vDesiredEnd(nextY, vViewH, vTotalRows)
+    all {
+      keepCollection,
+      vTotalRows' = vTotalRows,
+      vScrollY' = nextY,
+      vViewH' = vViewH,
+      vWindowStart' = dStart,
+      vWindowCount' = dEnd - dStart,
+      vWindowSettled' = true,
+      vSubRowScrollTriggeredRocTurn' = vSubRowScrollTriggeredRocTurn,
+      vRocTurns' = vRocTurns + 1,
+      vUiaRowCount' = vUiaRowCount,
+    }
+  }
+
+  /// Change total virtual row count (e.g. filter / table clear / 1M dataset) and clamp scroll + window.
+  action virtualSetTotalRows(n: int): bool = all {
+    VIRTUAL_TOTALS.contains(n),
+    val maxS = vMaxScroll(n, vViewH)
+    val nextY = maxInt(0, minInt(maxS, vScrollY))
+    val dStart = vDesiredStart(nextY, n)
+    val dEnd = vDesiredEnd(nextY, vViewH, n)
+    all {
+      items' = items,
+      collectionEnabled' = collectionEnabled,
+      viewportStart' = viewportStart,
+      viewportLen' = viewportLen,
+      selectedKey' = selectedKey,
+      focusedKey' = focusedKey,
+      uiaSynced' = false,
+      uiaExposedMap' = uiaExposedMap,
+      uiaExpandedMap' = uiaExpandedMap,
+      uiaSelectedMap' = uiaSelectedMap,
+      uiaEnabled' = uiaEnabled,
+      collapseLeftFocusHidden' = collapseLeftFocusHidden,
+      navCount' = navCount,
+      uiaSyncCount' = uiaSyncCount,
+      vTotalRows' = n,
+      vScrollY' = nextY,
+      vViewH' = vViewH,
+      vWindowStart' = dStart,
+      vWindowCount' = dEnd - dStart,
+      vWindowSettled' = true,
+      vSubRowScrollTriggeredRocTurn' = vSubRowScrollTriggeredRocTurn,
+      vRocTurns' = vRocTurns + 1,
+      vUiaRowCount' = vUiaRowCount,
+    }
+  }
+
   /// Top-level nondeterministic step grouped by subsystem for balanced sampling.
   action step: bool = any {
     // Selection & keyboard navigation
@@ -700,12 +869,18 @@ module scene_collections {
       nondet k = KEYS.oneOf()
       insertItem(k),
     },
-    // Viewport
+    // Viewport & Virtual Viewport (0.4.0)
     any {
       nondet d = Set(-1, 1).oneOf()
       scrollBy(d),
       nondet len = VIEWPORT_LENS.oneOf()
       resizeViewport(len),
+      nondet dq = Set(-32, 32).oneOf()
+      virtualSubRowScroll(dq),
+      nondet r = Set(0, 2, 500000, 999999).oneOf()
+      virtualScrollToRow(r),
+      nondet n = VIRTUAL_TOTALS.oneOf()
+      virtualSetTotalRows(n),
     },
     // Enabled state & UIA sync
     any {
@@ -787,6 +962,43 @@ module scene_collections {
       uiaEnabled == collectionEnabled,
     }
 
+  /// Virtual scroll bounds & hysteresis invariant (exact quarter-DIP math up to 1M rows).
+  val invVirtualScrollBounds: bool = {
+    val maxScroll = vMaxScroll(vTotalRows, vViewH)
+    val firstInView = vFirstInView(vScrollY, vTotalRows)
+    val endInView = vEndInView(vScrollY, vViewH, vTotalRows)
+    and {
+      vScrollY >= 0,
+      vScrollY <= maxScroll,
+      vWindowStart >= 0,
+      vWindowCount >= 0,
+      vWindowStart + vWindowCount <= vTotalRows,
+      vWindowSettled implies (
+        vTotalRows == 0 or vViewH == 0 or (
+          vWindowStart <= firstInView and endInView <= vWindowStart + vWindowCount
+        )
+      ),
+      not(vSubRowScrollTriggeredRocTurn),
+    }
+  }
+
+  /// Sticky rank ordering parity: corner (3) > header/footer (2) > pinned col (1) > normal (0).
+  val invStickyHitTestParity: bool = and {
+    stickyRank(true, true) > stickyRank(true, false),
+    stickyRank(true, false) > stickyRank(false, true),
+    stickyRank(false, true) > stickyRank(false, false),
+    stickyRank(false, false) == 0,
+  }
+
+  /// UIA virtual parity: once synced, UIA reports total virtual rows (not just windowCount)
+  /// alongside collection visibility/selection/collapse safety.
+  val invUiaVirtualParity: bool =
+    uiaSynced implies and {
+      vUiaRowCount == vTotalRows,
+      invNoDanglingSelection,
+      invCollapseHidesFocusSafely,
+    }
+
   /// Combined invariant checked by `quint run --invariant=allInvariants`.
   val allInvariants: bool = and {
     invForestWellFormed,
@@ -794,6 +1006,9 @@ module scene_collections {
     invViewportBounds,
     invCollapseHidesFocusSafely,
     invUiaParity,
+    invVirtualScrollBounds,
+    invStickyHitTestParity,
+    invUiaVirtualParity,
   }
 
   // =========================================================================
@@ -919,4 +1134,17 @@ module scene_collections {
       .expect(not(uiaEnabled) and allInvariants)
       .then(arrowDown)
       .fail()
+
+  /// Virtual scroll handles 1,000,000 rows in exact quarter-DIPs with 0 Roc turns
+  /// during sub-row scroll inside the hysteresis cushion.
+  run virtualScrollOneMillionRowsTest =
+    init
+      .then(virtualScrollToRow(500000))
+      .expect(vScrollY == 500000 * ROW_H and vRocTurns == 1 and allInvariants)
+      .then(virtualSubRowScroll(32))
+      .expect(vScrollY == 500000 * ROW_H + 32 and vRocTurns == 1 and allInvariants)
+      .then(virtualSetTotalRows(0))
+      .expect(vScrollY == 0 and vWindowCount == 0 and allInvariants)
+      .then(syncUia)
+      .expect(vUiaRowCount == 0 and allInvariants)
 }

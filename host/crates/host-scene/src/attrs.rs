@@ -3,19 +3,36 @@
 use kurbo::{Point, Rect};
 use peniko::Color;
 use taffy::style::{
-    AlignItems, AlignSelf, Dimension, Display, FlexDirection, FlexWrap, JustifyContent,
-    LengthPercentage, LengthPercentageAuto, Position, RepetitionCount, Style,
+    AlignItems, AlignSelf, Dimension, Display, FlexDirection, FlexWrap, GridTemplateComponent,
+    JustifyContent, LengthPercentage, LengthPercentageAuto, MaxTrackSizingFunction,
+    MinTrackSizingFunction, Position, RepetitionCount, Style, TrackSizingFunction,
 };
-use taffy::style_helpers::{auto, fr, length, minmax, percent, repeat};
+use taffy::style_helpers::{
+    auto, fr, length, line, max_content, min_content, minmax, percent, repeat, span,
+};
 
 use crate::transition::{Easing, TransitionProp, TransitionSpec};
 use crate::types::{
     A11yActions, A11yAnnouncement, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort,
-    AnnouncementKind, AnnouncementPoliteness, CapturePolicy, CursorKind, EdgeWidths,
-    ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule, GridColumns,
-    ImageFit, InputMode, LayoutDir, NodeId, PickMode, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind,
-    StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
+    AnnouncementKind, AnnouncementPoliteness, CapturePolicy, CursorKind, DragAxis, DragGhost,
+    DropAxis, DropModes, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping,
+    ElevationStop, FillRule, ImageFit, InputMode, LayoutDir, NodeId, PickMode, ScrollAxis,
+    ScrollbarMode, ShadowLayer, ShapeBar, ShapeKind, StickyEdges, StrokeCap, StrokeJoin,
+    StrokeScaling, TextAlign, TextWrap, Transform2D,
 };
+
+/// Maximum number of explicit CSS Grid tracks accepted in `layout-grid-tracks`
+/// / `layout-grid-row-tracks`.
+pub const MAX_GRID_TRACKS: usize = 128;
+
+/// Maximum exact IEEE-754 `f64` integer row count (`2^53 - 1`) accepted for `virtual-count`.
+pub const MAX_VIRTUAL_COUNT: u64 = 9_007_199_254_740_991;
+
+/// Maximum `virtual-overscan` row count.
+pub const MAX_VIRTUAL_OVERSCAN: u32 = 64;
+
+/// Default `virtual-overscan` row count.
+pub const DEFAULT_VIRTUAL_OVERSCAN: u32 = 6;
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
 pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI Variable Text";
@@ -49,8 +66,20 @@ pub struct LayoutProps {
     /// container whose available width is below this lays out as a column.
     /// `0` disables the breakpoint.
     pub stack_below: f32,
-    /// CSS Grid column track specification (`layout-grid-columns`).
-    pub grid_columns: GridColumns,
+    /// Explicit CSS Grid column track list (`layout-grid-tracks`).
+    pub grid_tracks: Vec<GridTemplateComponent<String>>,
+    /// Explicit CSS Grid row track list (`layout-grid-row-tracks`).
+    pub grid_row_tracks: Vec<GridTemplateComponent<String>>,
+    /// 1-based CSS Grid column line start (`layout-grid-col-start`, `1..=128`).
+    pub grid_col_start: Option<i16>,
+    /// CSS Grid column span (`layout-grid-col-span`, `1..=128`).
+    pub grid_col_span: Option<u16>,
+    /// 1-based CSS Grid row line start (`layout-grid-row-start`, `1..=128`).
+    pub grid_row_start: Option<i16>,
+    /// CSS Grid row span (`layout-grid-row-span`, `1..=128`).
+    pub grid_row_span: Option<u16>,
+    /// Sticky positioning axes (`layout-sticky`).
+    pub sticky: StickyEdges,
     /// Explicit vertical gap between rows (`layout-row-gap`); falls back to `gap`.
     pub row_gap: Option<f32>,
     /// Explicit horizontal gap between columns (`layout-col-gap`); falls back to `gap`.
@@ -80,7 +109,13 @@ impl Default for LayoutProps {
             inset: [auto(), auto(), auto(), auto()],
             wrap: false,
             stack_below: 0.0,
-            grid_columns: GridColumns::None,
+            grid_tracks: Vec::new(),
+            grid_row_tracks: Vec::new(),
+            grid_col_start: None,
+            grid_col_span: None,
+            grid_row_start: None,
+            grid_row_span: None,
+            sticky: StickyEdges::default(),
             row_gap: None,
             col_gap: None,
         }
@@ -88,6 +123,13 @@ impl Default for LayoutProps {
 }
 
 impl LayoutProps {
+    /// True if this node is an explicit CSS Grid container (`layout-grid-tracks`
+    /// or `layout-grid-row-tracks` is non-empty).
+    #[must_use]
+    pub fn is_grid(&self) -> bool {
+        !self.grid_tracks.is_empty() || !self.grid_row_tracks.is_empty()
+    }
+
     /// Convert these properties into a `taffy::Style`, given whether this node's
     /// parent is a `LayoutDir::Stack` container and whether this node has borders.
     #[must_use]
@@ -101,6 +143,31 @@ impl LayoutProps {
             LayoutDir::Row => (Display::Flex, FlexDirection::Row),
             LayoutDir::Column => (Display::Flex, FlexDirection::Column),
             LayoutDir::Stack => (Display::Grid, FlexDirection::Column),
+        };
+
+        // Sticky nodes occupy normal-flow geometry in Taffy (Position::Relative
+        // with auto Taffy inset); `self.inset` is applied during the post-layout
+        // sticky scrollport clamping pass.
+        let (taffy_pos, taffy_inset) = if self.sticky.is_sticky() {
+            (
+                Position::Relative,
+                taffy::Rect {
+                    top: auto(),
+                    right: auto(),
+                    bottom: auto(),
+                    left: auto(),
+                },
+            )
+        } else {
+            (
+                self.pos,
+                taffy::Rect {
+                    top: self.inset[0],
+                    right: self.inset[1],
+                    bottom: self.inset[2],
+                    left: self.inset[3],
+                },
+            )
         };
 
         let mut style = Style {
@@ -150,38 +217,31 @@ impl LayoutProps {
                 width: self.max_width,
                 height: self.max_height,
             },
-            position: self.pos,
-            inset: taffy::Rect {
-                top: self.inset[0],
-                right: self.inset[1],
-                bottom: self.inset[2],
-                left: self.inset[3],
-            },
+            position: taffy_pos,
+            inset: taffy_inset,
             ..Default::default()
         };
 
-        match self.grid_columns {
-            GridColumns::None => {}
-            GridColumns::Fixed(n) => {
-                style.display = Display::Grid;
-                style.grid_template_columns = vec![repeat(
-                    RepetitionCount::Count(n),
-                    vec![minmax(length(0.0), fr(1.0))],
-                )];
-                if style.align_items == AlignItems::default() {
-                    style.align_items = AlignItems::STRETCH;
-                }
+        if self.is_grid() {
+            style.display = Display::Grid;
+            style.grid_template_columns = self.grid_tracks.clone();
+            style.grid_template_rows = self.grid_row_tracks.clone();
+            if style.align_items == AlignItems::default() {
+                style.align_items = AlignItems::STRETCH;
             }
-            GridColumns::AutoFill(min_w) => {
-                style.display = Display::Grid;
-                style.grid_template_columns = vec![repeat(
-                    RepetitionCount::AutoFill,
-                    vec![minmax(length(min_w), fr(1.0))],
-                )];
-                if style.align_items == AlignItems::default() {
-                    style.align_items = AlignItems::STRETCH;
-                }
-            }
+        }
+
+        if let Some(col_start) = self.grid_col_start {
+            style.grid_column.start = line(col_start);
+        }
+        if let Some(col_span) = self.grid_col_span {
+            style.grid_column.end = span(col_span);
+        }
+        if let Some(row_start) = self.grid_row_start {
+            style.grid_row.start = line(row_start);
+        }
+        if let Some(row_span) = self.grid_row_span {
+            style.grid_row.end = span(row_span);
         }
 
         if clip_overflow {
@@ -191,14 +251,14 @@ impl LayoutProps {
             };
         }
 
-        if parent_is_stack && self.pos == Position::Relative {
+        if parent_is_stack && taffy_pos == Position::Relative {
             style.grid_row = taffy::Line {
-                start: taffy::style_helpers::line(1),
-                end: taffy::style_helpers::line(2),
+                start: line(1),
+                end: line(2),
             };
             style.grid_column = taffy::Line {
-                start: taffy::style_helpers::line(1),
-                end: taffy::style_helpers::line(2),
+                start: line(1),
+                end: line(2),
             };
         }
 
@@ -405,9 +465,104 @@ impl ShapeProps {
 }
 
 /// Scroll container properties (`prim-scroll`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScrollProps {
     pub axis: ScrollAxis,
+    pub scrollbar_mode: ScrollbarMode,
+    /// Total logical rows in virtual viewport mode (`virtual-count`).
+    pub virtual_count: Option<u64>,
+    /// Fixed row height in logical DIPs (`virtual-row-height`, `>= 1.0`).
+    pub virtual_row_height: Option<f64>,
+    /// First mounted row index matching `Engine.Window.start` (`virtual-window-start`).
+    pub virtual_window_start: u64,
+    /// Rows materialized above and below the visible band (`virtual-overscan`, `0..=64`).
+    pub virtual_overscan: u32,
+    /// Optional target name for `ServiceCommand(122)` (`scroll-target`).
+    pub scroll_target: Option<String>,
+}
+
+impl Default for ScrollProps {
+    fn default() -> Self {
+        Self {
+            axis: ScrollAxis::Y,
+            scrollbar_mode: ScrollbarMode::Overlay,
+            virtual_count: None,
+            virtual_row_height: None,
+            virtual_window_start: 0,
+            virtual_overscan: DEFAULT_VIRTUAL_OVERSCAN,
+            scroll_target: None,
+        }
+    }
+}
+
+impl ScrollProps {
+    /// True when this `prim-scroll` is operating in Virtual Viewport Mode
+    /// (`virtual-row-height >= 1.0` and `virtual-count` is set).
+    #[must_use]
+    pub fn is_virtual(&self) -> bool {
+        self.virtual_row_height.is_some_and(|h| h >= 1.0) && self.virtual_count.is_some()
+    }
+}
+
+/// In-scene drag source properties (`drag-*` wire attributes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DragProps {
+    /// Non-empty item key (`drag-source`, `<= 512` bytes); `None` disables dragging.
+    pub source: Option<String>,
+    /// Drag channel token (`drag-channel`, default `"default"`).
+    pub channel: String,
+    /// Pointer movement threshold in DIPs before drag begins (`drag-threshold`, default `4.0`).
+    pub threshold: f32,
+    /// Floating ghost movement axis constraint (`drag-axis`).
+    pub axis: DragAxis,
+    /// Visual representation drawn by `host-scene` while dragging (`drag-ghost`).
+    pub ghost: DragGhost,
+}
+
+impl Default for DragProps {
+    fn default() -> Self {
+        Self {
+            source: None,
+            channel: "default".to_owned(),
+            threshold: 4.0,
+            axis: DragAxis::Both,
+            ghost: DragGhost::Clone,
+        }
+    }
+}
+
+/// In-scene drop zone properties (`drop-*` wire attributes).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropProps {
+    /// Non-empty target key (`drop-zone`, `<= 512` bytes); `None` disables drop targeting.
+    pub zone: Option<String>,
+    /// Accepted drag channels (`drop-accepts`); `"*"` accepts any channel.
+    pub accepts: Vec<String>,
+    /// Allowed discrete drop placements (`drop-modes`).
+    pub modes: DropModes,
+    /// Axis used to split the drop box into `Before` / `Inside` / `After` (`drop-axis`).
+    pub axis: DropAxis,
+}
+
+impl Default for DropProps {
+    fn default() -> Self {
+        Self {
+            zone: None,
+            accepts: Vec::new(),
+            modes: DropModes::default(),
+            axis: DropAxis::Auto,
+        }
+    }
+}
+
+impl DropProps {
+    /// True if this drop zone accepts `channel` (`"*"` or exact match) and has a non-empty key and mode.
+    #[must_use]
+    pub fn accepts_channel(&self, channel: &str) -> bool {
+        self.zone.is_some()
+            && !self.modes.is_empty()
+            && self.accepts.iter().any(|c| c == "*" || c == channel)
+    }
 }
 
 /// Text-edit primitive properties (`prim-text-edit`).
@@ -741,27 +896,339 @@ pub fn parse_inset(value: &str) -> Option<[LengthPercentageAuto; 4]> {
     }
 }
 
-/// Parse `layout-grid-columns` (`fixed:<N>` with `N >= 1` or `auto-fill:<min_w>` with `min_w > 0`).
+/// Parse `scrollbar-mode` (`overlay` | `gutter` | `hidden`).
 #[must_use]
-pub fn parse_grid_columns(value: &str) -> GridColumns {
+pub fn parse_scrollbar_mode(value: &str) -> ScrollbarMode {
+    match value.trim() {
+        "gutter" => ScrollbarMode::Gutter,
+        "hidden" => ScrollbarMode::Hidden,
+        _ => ScrollbarMode::Overlay,
+    }
+}
+
+/// Parse `virtual-count` (decimal `u64`, clamped to `MAX_VIRTUAL_COUNT`).
+#[must_use]
+pub fn parse_virtual_count(value: &str) -> Option<u64> {
     let trimmed = value.trim();
-    if let Some(rest) = trimmed.strip_prefix("fixed:") {
-        if let Ok(n) = rest.trim().parse::<u16>()
-            && n >= 1
-        {
-            return GridColumns::Fixed(n);
-        }
-        return GridColumns::None;
+    if trimmed.is_empty() {
+        return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("auto-fill:") {
-        if let Some(min_w) = parse_f32(rest)
-            && min_w > 0.0
-        {
-            return GridColumns::AutoFill(min_w);
-        }
-        return GridColumns::None;
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .map(|n| n.min(MAX_VIRTUAL_COUNT))
+}
+
+/// Parse `virtual-row-height` (finite `f64 >= 1.0`).
+#[must_use]
+pub fn parse_virtual_row_height(value: &str) -> Option<f64> {
+    parse_f64(value).filter(|&h| h >= 1.0)
+}
+
+/// Parse `virtual-overscan` (`0..=64`).
+#[must_use]
+pub fn parse_virtual_overscan(value: &str) -> Option<u32> {
+    value
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .map(|n| n.min(MAX_VIRTUAL_OVERSCAN))
+}
+
+/// Parse `layout-sticky` (`none` | `top` | `bottom` | `left` | `right` |
+/// `top-left` | `top-right` | `bottom-left` | `bottom-right`).
+#[must_use]
+pub fn parse_sticky(value: &str) -> StickyEdges {
+    match value.trim() {
+        "top" => StickyEdges {
+            top: true,
+            ..StickyEdges::default()
+        },
+        "bottom" => StickyEdges {
+            bottom: true,
+            ..StickyEdges::default()
+        },
+        "left" => StickyEdges {
+            left: true,
+            ..StickyEdges::default()
+        },
+        "right" => StickyEdges {
+            right: true,
+            ..StickyEdges::default()
+        },
+        "top-left" => StickyEdges {
+            top: true,
+            left: true,
+            ..StickyEdges::default()
+        },
+        "top-right" => StickyEdges {
+            top: true,
+            right: true,
+            ..StickyEdges::default()
+        },
+        "bottom-left" => StickyEdges {
+            bottom: true,
+            left: true,
+            ..StickyEdges::default()
+        },
+        "bottom-right" => StickyEdges {
+            bottom: true,
+            right: true,
+            ..StickyEdges::default()
+        },
+        _ => StickyEdges::default(),
     }
-    GridColumns::None
+}
+
+/// Parse `layout-grid-col-start` / `layout-grid-row-start` (`1..=128`).
+#[must_use]
+pub fn parse_grid_line(value: &str) -> Option<i16> {
+    let n = value.trim().parse::<i16>().ok()?;
+    (1..=MAX_GRID_TRACKS as i16).contains(&n).then_some(n)
+}
+
+/// Parse `layout-grid-col-span` / `layout-grid-row-span` (`1..=128`).
+#[must_use]
+pub fn parse_grid_span(value: &str) -> Option<u16> {
+    let n = value.trim().parse::<u16>().ok()?;
+    (1..=MAX_GRID_TRACKS as u16).contains(&n).then_some(n)
+}
+
+/// Split space-separated CSS Grid track tokens while keeping parenthesized
+/// expressions (`minmax(...)`, `repeat(...)`) intact even when they contain spaces.
+fn split_grid_track_tokens(input: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (i, ch) in input.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(s) = start.take() {
+                    tokens.push(&input[s..i]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&input[s..]);
+    }
+    tokens
+}
+
+/// Split comma-separated arguments at parenthesis depth 0.
+fn split_top_level_comma(input: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    for (i, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                return Some((input[..i].trim(), input[i + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_min_track_fn(token: &str) -> Option<MinTrackSizingFunction> {
+    let s = token.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        return Some(auto());
+    }
+    if s.eq_ignore_ascii_case("min-content") {
+        return Some(min_content());
+    }
+    if s.eq_ignore_ascii_case("max-content") {
+        return Some(max_content());
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = parse_f32(pct)?;
+        return (p >= 0.0).then(|| percent(p / 100.0));
+    }
+    let px = s.strip_suffix("px").unwrap_or(s);
+    let v = parse_f32(px)?;
+    (v >= 0.0).then(|| length(v))
+}
+
+fn parse_max_track_fn(token: &str) -> Option<MaxTrackSizingFunction> {
+    let s = token.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        return Some(auto());
+    }
+    if s.eq_ignore_ascii_case("min-content") {
+        return Some(min_content());
+    }
+    if s.eq_ignore_ascii_case("max-content") {
+        return Some(max_content());
+    }
+    if let Some(fr_str) = s.strip_suffix("fr") {
+        let v = parse_f32(fr_str)?;
+        return (v >= 0.0).then(|| fr(v));
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = parse_f32(pct)?;
+        return (p >= 0.0).then(|| percent(p / 100.0));
+    }
+    let px = s.strip_suffix("px").unwrap_or(s);
+    let v = parse_f32(px)?;
+    (v >= 0.0).then(|| length(v))
+}
+
+fn parse_simple_track(token: &str) -> Option<TrackSizingFunction> {
+    let s = token.trim();
+    if let Some(inner) = s.strip_prefix("minmax(").and_then(|r| r.strip_suffix(')')) {
+        let (min_tok, max_tok) = split_top_level_comma(inner)?;
+        return Some(minmax(
+            parse_min_track_fn(min_tok)?,
+            parse_max_track_fn(max_tok)?,
+        ));
+    }
+    if s.eq_ignore_ascii_case("auto") {
+        return Some(minmax(auto(), auto()));
+    }
+    if s.eq_ignore_ascii_case("min-content") {
+        return Some(minmax(min_content(), min_content()));
+    }
+    if s.eq_ignore_ascii_case("max-content") {
+        return Some(minmax(max_content(), max_content()));
+    }
+    if let Some(fr_str) = s.strip_suffix("fr") {
+        let v = parse_f32(fr_str)?;
+        return (v >= 0.0).then(|| minmax(auto(), fr(v)));
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = parse_f32(pct)?;
+        return (p >= 0.0).then(|| minmax(percent(p / 100.0), percent(p / 100.0)));
+    }
+    let px = s.strip_suffix("px").unwrap_or(s);
+    let v = parse_f32(px)?;
+    (v >= 0.0).then(|| minmax(length(v), length(v)))
+}
+
+/// Parse `layout-grid-tracks` / `layout-grid-row-tracks`: space-separated CSS
+/// Grid track functions (`px`, `%`, `fr`, `auto`, `min-content`, `max-content`,
+/// `minmax(min,max)`, `repeat(N|auto-fill|auto-fit,track)`), capped at 128 tracks.
+/// Malformed tokens are skipped cleanly without panicking.
+#[must_use]
+pub fn parse_grid_tracks(value: &str) -> Vec<GridTemplateComponent<String>> {
+    let mut tracks = Vec::new();
+    for tok in split_grid_track_tokens(value) {
+        if tracks.len() >= MAX_GRID_TRACKS {
+            break;
+        }
+        if let Some(inner) = tok
+            .strip_prefix("repeat(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            let Some((count_tok, track_tok)) = split_top_level_comma(inner) else {
+                continue;
+            };
+            let Some(track) = parse_simple_track(track_tok) else {
+                continue;
+            };
+            let rep = if count_tok.eq_ignore_ascii_case("auto-fill") {
+                RepetitionCount::AutoFill
+            } else if count_tok.eq_ignore_ascii_case("auto-fit") {
+                RepetitionCount::AutoFit
+            } else if let Ok(n) = count_tok.parse::<u16>()
+                && n >= 1
+            {
+                RepetitionCount::Count(n.min(MAX_GRID_TRACKS as u16))
+            } else {
+                continue;
+            };
+            tracks.push(repeat(rep, vec![track]));
+        } else if let Some(track) = parse_simple_track(tok) {
+            tracks.push(GridTemplateComponent::Single(track));
+        }
+    }
+    tracks
+}
+
+/// Parse `drag-axis` (`both` | `x` | `y`).
+#[must_use]
+pub fn parse_drag_axis(value: &str) -> DragAxis {
+    match value.trim() {
+        "x" => DragAxis::Horizontal,
+        "y" => DragAxis::Vertical,
+        _ => DragAxis::Both,
+    }
+}
+
+/// Parse `drag-ghost` (`clone` | `pill:<label>` | `none`).
+#[must_use]
+pub fn parse_drag_ghost(value: &str) -> DragGhost {
+    let trimmed = value.trim();
+    if trimmed == "none" {
+        return DragGhost::None;
+    }
+    if let Some(label) = trimmed.strip_prefix("pill:") {
+        return DragGhost::Pill(label.to_owned());
+    }
+    DragGhost::Clone
+}
+
+/// Parse `drop-accepts` (comma-separated channel tokens or `"*"`).
+#[must_use]
+pub fn parse_drop_accepts(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Parse `drop-modes` (comma-separated subset of `before,after,inside`; empty -> default `before,after`).
+#[must_use]
+pub fn parse_drop_modes(value: &str) -> DropModes {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return DropModes::default();
+    }
+    let mut modes = DropModes {
+        before: false,
+        after: false,
+        inside: false,
+    };
+    for part in trimmed.split(',') {
+        match part.trim() {
+            "before" => modes.before = true,
+            "after" => modes.after = true,
+            "inside" => modes.inside = true,
+            _ => {}
+        }
+    }
+    if modes.is_empty() {
+        DropModes::default()
+    } else {
+        modes
+    }
+}
+
+/// Parse `drop-axis` (`auto` | `x` | `y`).
+#[must_use]
+pub fn parse_drop_axis(value: &str) -> DropAxis {
+    match value.trim() {
+        "x" => DropAxis::Horizontal,
+        "y" => DropAxis::Vertical,
+        _ => DropAxis::Auto,
+    }
 }
 
 /// Parse `layout-align` (`start` | `center` | `end` | `stretch`).

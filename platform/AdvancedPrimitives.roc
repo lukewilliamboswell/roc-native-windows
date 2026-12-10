@@ -34,8 +34,27 @@ AdvancedPrimitives := [].{
 	## Positioning mode (`Relative` or `Absolute`).
 	Position : Primitive.Position
 
-	## CSS Grid column track specification (`NoGrid`, `FixedColumns`, `AutoFill`).
-	GridColumns : Primitive.GridColumns
+	## Minimum track sizing function inside `MinMax`.
+	GridTrackMin : Primitive.GridTrackMin
+
+	## Maximum track sizing function inside `MinMax`.
+	GridTrackMax : Primitive.GridTrackMax
+
+	## Track sizing function valid inside `repeat(...)`.
+	GridTrackSimple : Primitive.GridTrackSimple
+
+	## One CSS Grid track sizing function (`layout-grid-tracks` / `layout-grid-row-tracks`).
+	GridTrack : Primitive.GridTrack
+
+	## Optional 1-based explicit grid line placement (`AutoPlace` or `Line(U16)`).
+	GridLine : Primitive.GridLine
+
+	## Sticky pinning edges within the nearest enclosing `prim-scroll` (`layout-sticky`).
+	StickyEdge : Primitive.StickyEdge
+
+	## Encode a list of typed `GridTrack`s into the `layout-grid-tracks` wire grammar.
+	encode_grid_tracks : List(GridTrack) -> Str
+	encode_grid_tracks = Primitive.encode_grid_tracks
 
 	## Layout properties shared by primitive elements.
 	Layout : Primitive.Layout
@@ -734,6 +753,419 @@ AdvancedPrimitives := [].{
 	## Attach an `a11y-announce` live-region attribute to a custom primitive.
 	announce_attr : Signal(ctx, AnnouncementEvent) -> Attr(ctx)
 	announce_attr = FluentLayout.announce_attr
+
+	# --- Virtual Scroll Viewport, CSS Grid Containers, Sticky & In-Scene DnD ---
+
+	## Visual policy for native Fluent 2 scrollbars on `prim-scroll`.
+	ScrollbarMode : Primitive.ScrollbarMode
+
+	## Vertical alignment when jumping to a row index via `scroll_to_index`.
+	ScrollAlign : Primitive.ScrollAlign
+
+	## Motion policy for programmatic scroll commands.
+	ScrollBehavior : Primitive.ScrollBehavior
+
+	## Discrete window update emitted by `prim-scroll` only when the visible
+	## band crosses the overscan hysteresis threshold (0 turns during sub-row scroll).
+	ViewportWindowEvent : Primitive.ViewportWindowEvent
+
+	## Field within a `viewport-window` payload that failed to decode.
+	ViewportWindowField : Primitive.ViewportWindowField
+
+	## Structured decode error for `viewport-window` wire payloads.
+	ViewportWindowError : Primitive.ViewportWindowError
+
+	## Initial configuration for `VirtualViewport.init`.
+	VirtualViewportInit := { initial_count : U64 ?? 32 }
+
+	## Opaque virtual viewport state storing the active `Engine.Window` slice
+	## and last observed viewport metrics.
+	VirtualViewport :: {
+		start : U64,
+		count : U64,
+		total : U64,
+		scroll_y : F64,
+		view_height : F64,
+	}.{
+
+		## Initial viewport before first host measurement (`initial_count` rows
+		## mounted at offset 0 so first paint is never blank).
+		init : VirtualViewportInit -> VirtualViewport
+		init = |{ initial_count }| VirtualViewport.(
+			{
+				start: 0,
+				count: initial_count,
+				total: 0,
+				scroll_y: 0.0,
+				view_height: 0.0,
+			},
+		)
+
+		## Active window to pass directly to `Engine.table_view_counted` or
+		## `Engine.ordered_view_counted`.
+		window : VirtualViewport -> Engine.Window
+		window = |VirtualViewport.(state)| { start: state.start, count: state.count }
+
+		## Mounted window start index to pass as `virtual_window_start`.
+		window_start : VirtualViewport -> U64
+		window_start = |VirtualViewport.(state)| state.start
+
+		## Total row count last reported by the viewport.
+		total_rows : VirtualViewport -> U64
+		total_rows = |VirtualViewport.(state)| state.total
+
+		## Apply a decoded `ViewportWindowEvent`.
+		apply_event : VirtualViewport, ViewportWindowEvent -> VirtualViewport
+		apply_event = |VirtualViewport.(_), ev| VirtualViewport.(
+			{
+				start: ev.start,
+				count: ev.count,
+				total: ev.total,
+				scroll_y: ev.scroll_y,
+				view_height: ev.view_height,
+			},
+		)
+
+		## Structural equality for signal pruning.
+		is_eq : VirtualViewport, VirtualViewport -> Bool
+		is_eq = |VirtualViewport.(a), VirtualViewport.(b)|
+			a.start == b.start
+				and a.count == b.count
+				and a.total == b.total
+				and a.scroll_y == b.scroll_y
+				and a.view_height == b.view_height
+	}
+
+	## Props for `Advanced.Primitives.virtual_scroll`.
+	VirtualScrollProps(ctx) := {
+		## Unique target name for `scroll_to_index` / `scroll_to_offset` commands.
+		target : Str ?? "",
+		axis : ScrollAxis ?? Both,
+		scrollbar : ScrollbarMode ?? Gutter,
+
+		## Fixed row height in logical DIPs (`>= 1.0`).
+		row_height : Signal(ctx, F32),
+
+		## Current mounted window start (matches the `Engine.Window.start` passed
+		## to `Engine.table_view_counted`).
+		window_start : Signal(ctx, U64),
+
+		## Rows materialized above and below the visible band (default 6;
+		## hysteresis trigger margin = `overscan // 2`).
+		overscan : U32 ?? 6,
+
+		## Optional explicit count override when NOT using `table_view_counted`
+		## as a direct child. Default `FromCountedChild` lets `table_view_counted`
+		## write `virtual-count` directly onto this element.
+		total_count : [FromCountedChild, ExplicitCount(Signal(ctx, U64))] ?? FromCountedChild,
+		layout : Layout ?? { grow: 1.0, min_h: Px(0.0), fill_w: Bool.True },
+		paint : Paint ?? {},
+		a11y : Signal(ctx, A11y) ?? Engine.const({}),
+		on_window : HandlerOf(ctx, Try(ViewportWindowEvent, ViewportWindowError)),
+		extra_attrs : List(Attr(ctx)) ?? [],
+		test_id : Str ?? "",
+	}
+
+	## Emit a virtualized `prim-scroll` viewport. Place any sticky top header,
+	## a direct `Engine.table_view_counted(..., "virtual-count", ...)` child,
+	## and any sticky bottom summary row inside `children`.
+	virtual_scroll : VirtualScrollProps(ctx), List(Elem(ctx)) -> Elem(ctx)
+	virtual_scroll = |props, children| {
+		var $attrs = Primitive.static_layout_attrs(props.layout)
+		$attrs = $attrs.concat(Primitive.static_paint_attrs(to_prim_paint(props.paint)))
+		if props.axis != Y {
+			$attrs = $attrs.append(Engine.attr("scroll-axis", Primitive.encode_scroll_axis(props.axis)))
+		}
+		if props.scrollbar != Overlay {
+			$attrs = $attrs.append(Engine.attr("scrollbar-mode", Primitive.encode_scrollbar_mode(props.scrollbar)))
+		}
+		if !props.target.is_empty() {
+			$attrs = $attrs.append(Engine.attr("scroll-target", props.target))
+		}
+		$attrs = $attrs.append(Engine.attr_s("virtual-row-height", props.row_height.map(|h| h.to_str())))
+		$attrs = $attrs.append(Engine.attr_s("virtual-window-start", props.window_start.map(|s| s.to_str())))
+		if props.overscan != 6 {
+			$attrs = $attrs.append(Engine.attr("virtual-overscan", props.overscan.min(64).to_str()))
+		}
+		match props.total_count {
+			FromCountedChild => {}
+			ExplicitCount(sig) => {
+				$attrs = $attrs.append(Engine.attr_s("virtual-count", sig.map(|c| c.to_str())))
+			}
+		}
+		$attrs = $attrs.append(Engine.on("viewport-window", props.on_window.from_payload_by(Engine.const({}), |_, p| Primitive.decode_viewport_window(p))))
+		$attrs = $attrs.concat(Primitive.a11y_attrs(props.a11y))
+		$attrs = $attrs.concat(box_extra_attrs(props.paint.state_inherit, props.test_id))
+		$attrs = $attrs.concat(props.extra_attrs)
+		Engine.element("prim-scroll", $attrs, children)
+	}
+
+	## Programmatic scroll command (ServiceCommand kind 122) targeting a
+	## `virtual_scroll` by its `target` name.
+	ScrollToIndexProps : Primitive.ScrollToIndexProps
+
+	scroll_to_index : ScrollToIndexProps -> Engine.Command
+	scroll_to_index = Primitive.scroll_to_index_command
+
+	## Programmatic `f64` pixel scroll command (ServiceCommand kind 122).
+	ScrollToOffsetProps : Primitive.ScrollToOffsetProps
+
+	scroll_to_offset : ScrollToOffsetProps -> Engine.Command
+	scroll_to_offset = Primitive.scroll_to_offset_command
+
+	## Programmatic relative `f64` delta scroll command (ServiceCommand kind 122).
+	ScrollByDeltaProps : Primitive.ScrollByDeltaProps
+
+	scroll_by_delta : ScrollByDeltaProps -> Engine.Command
+	scroll_by_delta = Primitive.scroll_by_delta_command
+
+	## Layout & placement properties for a CSS Grid container (`prim-box`).
+	GridContainerProps(ctx) := {
+		columns : Signal(ctx, List(GridTrack)),
+		rows : Signal(ctx, List(GridTrack)) ?? Engine.const([]),
+		column_gap : F32 ?? 0.0,
+		row_gap : F32 ?? 0.0,
+		sticky : StickyEdge ?? NotSticky,
+		sticky_inset : Signal(ctx, Insets) ?? Engine.const({}),
+		fill_token : Str ?? "",
+		border_token : Str ?? "",
+		a11y : Signal(ctx, A11y) ?? Engine.const({}),
+		extra_attrs : List(Attr(ctx)) ?? [],
+		test_id : Str ?? "",
+	}
+
+	## Emit a CSS Grid container `prim-box` driven by `layout-grid-tracks`.
+	grid_container : GridContainerProps(ctx), List(Elem(ctx)) -> Elem(ctx)
+	grid_container = |props, children| {
+		var $attrs = [
+			Engine.attr_presence("layout-grid-tracks", props.columns.map(Primitive.encode_grid_tracks_presence)),
+			Engine.attr_presence("layout-grid-row-tracks", props.rows.map(Primitive.encode_grid_tracks_presence)),
+		]
+		if props.column_gap > 0.0 {
+			$attrs = $attrs.append(Engine.attr("layout-col-gap", props.column_gap.to_str()))
+		}
+		if props.row_gap > 0.0 {
+			$attrs = $attrs.append(Engine.attr("layout-row-gap", props.row_gap.to_str()))
+		}
+		match Primitive.encode_sticky_edge(props.sticky) {
+			Absent => {}
+			Present(edge) => {
+				$attrs = $attrs.append(Engine.attr("layout-sticky", edge))
+				$attrs = $attrs.append(Engine.attr_presence("layout-inset", props.sticky_inset.map(optional_insets)))
+			}
+		}
+		if !props.fill_token.is_empty() {
+			$attrs = $attrs.append(Engine.attr("fill", props.fill_token))
+		}
+		if !props.border_token.is_empty() {
+			$attrs = $attrs.append(Engine.attr("border-color", props.border_token))
+		}
+		$attrs = $attrs.concat(Primitive.a11y_attrs(props.a11y))
+		$attrs = append_test_id($attrs, props.test_id)
+		$attrs = $attrs.concat(props.extra_attrs)
+		Engine.element("prim-box", $attrs, children)
+	}
+
+	## Placement and sticky pinning for a child inside a `grid_container`.
+	GridItemProps(ctx) := {
+		col_start : GridLine ?? AutoPlace,
+		col_span : U16 ?? 1,
+		row_start : GridLine ?? AutoPlace,
+		row_span : U16 ?? 1,
+		sticky : Signal(ctx, StickyEdge) ?? Engine.const(NotSticky),
+		sticky_inset : Signal(ctx, Insets) ?? Engine.const({}),
+		fill_token : Str ?? "",
+		a11y : Signal(ctx, A11y) ?? Engine.const({}),
+		extra_attrs : List(Attr(ctx)) ?? [],
+		test_id : Str ?? "",
+	}
+
+	## Emit a grid item `prim-box` with explicit line/span placement and optional sticky pinning.
+	grid_item : GridItemProps(ctx), List(Elem(ctx)) -> Elem(ctx)
+	grid_item = |props, children| {
+		var $attrs = []
+		match props.col_start {
+			AutoPlace => {}
+			Line(n) => {
+				if n >= 1 {
+					$attrs = $attrs.append(Engine.attr("layout-grid-col-start", n.to_str()))
+				}
+			}
+		}
+		if props.col_span > 1 {
+			$attrs = $attrs.append(Engine.attr("layout-grid-col-span", props.col_span.to_str()))
+		}
+		match props.row_start {
+			AutoPlace => {}
+			Line(n) => {
+				if n >= 1 {
+					$attrs = $attrs.append(Engine.attr("layout-grid-row-start", n.to_str()))
+				}
+			}
+		}
+		if props.row_span > 1 {
+			$attrs = $attrs.append(Engine.attr("layout-grid-row-span", props.row_span.to_str()))
+		}
+		$attrs = $attrs.append(Engine.attr_presence("layout-sticky", props.sticky.map(Primitive.encode_sticky_edge)))
+		$attrs = $attrs.append(Engine.attr_presence("layout-inset", props.sticky_inset.map(optional_insets)))
+		if !props.fill_token.is_empty() {
+			$attrs = $attrs.append(Engine.attr("fill", props.fill_token))
+		}
+		$attrs = $attrs.concat(Primitive.a11y_attrs(props.a11y))
+		$attrs = append_test_id($attrs, props.test_id)
+		$attrs = $attrs.concat(props.extra_attrs)
+		Engine.element("prim-box", $attrs, children)
+	}
+
+	## Props for `Advanced.Primitives.sticky_box` (a sticky-pinned `prim-box`).
+	StickyBoxProps(ctx) := {
+		sticky : StickyEdge,
+		inset : Insets ?? {},
+		layout : Layout ?? {},
+		paint : Paint ?? {},
+		a11y : A11y ?? {},
+		extra_attrs : List(Attr(ctx)) ?? [],
+		test_id : Str ?? "",
+	}
+
+	## Emit a sticky-pinned `prim-box` anchored inside its nearest enclosing `prim-scroll`.
+	sticky_box : StickyBoxProps(ctx), List(Elem(ctx)) -> Elem(ctx)
+	sticky_box = |props, children| {
+		base_layout = props.layout
+		merged_layout = { ..base_layout, sticky: props.sticky, inset: props.inset }
+		Primitive.static_box(
+			{
+				layout: merged_layout,
+				paint: to_prim_paint(props.paint),
+				a11y: props.a11y,
+				extra_attrs: box_extra_attrs(props.paint.state_inherit, props.test_id).concat(props.extra_attrs),
+			},
+			children,
+		)
+	}
+
+	## Movement constraint for the floating drag ghost.
+	DragAxis : Primitive.DragAxis
+
+	## Visual representation drawn by `host-scene` while dragging.
+	DragGhost : Primitive.DragGhost
+
+	## Discrete drop slot relative to the hovered `drop_zone`.
+	DropPlacement : Primitive.DropPlacement
+
+	## Allowed drop placements on a `drop_zone`.
+	DropModes : Primitive.DropModes
+
+	## Axis used to split a `drop_zone` into `Before` / `Inside` / `After`.
+	DropAxis : Primitive.DropAxis
+
+	## Payload emitted on `drag-start`.
+	DragStartEvent : Primitive.DragStartEvent
+
+	## Payload emitted on `drag-over` (discrete — only when target or placement changes).
+	DragOverEvent : Primitive.DragOverEvent
+
+	## Payload emitted on `drop`.
+	DropEvent : Primitive.DropEvent
+
+	## Payload emitted on `drag-end`.
+	DragEndEvent : Primitive.DragEndEvent
+
+	## Structured decode error for drag-and-drop wire payloads.
+	DragDropError : Primitive.DragDropError
+
+	## Drag source capability attached to any `prim-box` via `extra_attrs` or `draggable`.
+	DragSourceProps(ctx) := {
+		key : Signal(ctx, Str),
+		channel : Str,
+		threshold_dip : F32 ?? 4.0,
+		axis : DragAxis ?? BothAxes,
+		ghost : DragGhost ?? CloneNode,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_drag_start : [Ignore, Handle(HandlerOf(ctx, Try(DragStartEvent, DragDropError)))] ?? Ignore,
+		on_drag_end : [Ignore, Handle(HandlerOf(ctx, Try(DragEndEvent, DragDropError)))] ?? Ignore,
+	}
+
+	## Drop zone capability attached to any `prim-box` via `extra_attrs` or `drop_zone`.
+	DropZoneProps(ctx) := {
+		key : Signal(ctx, Str),
+		accepts : List(Str),
+		modes : DropModes ?? BeforeAfter,
+		axis : DropAxis ?? AutoAxis,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_drag_over : [Ignore, Handle(HandlerOf(ctx, Try(DragOverEvent, DragDropError)))] ?? Ignore,
+		on_drop : HandlerOf(ctx, Try(DropEvent, DragDropError)),
+	}
+
+	## Produce `Attr(ctx)` entries to make any primitive box a drag source.
+	drag_source_attrs : DragSourceProps(ctx) -> List(Attr(ctx))
+	drag_source_attrs = |props| {
+		var $attrs = [
+			Engine.attr_presence(
+				"drag-source",
+				{ key: props.key, enabled: props.enabled }.Engine.Signal.map(|{ key, enabled }| if (enabled and !key.is_empty()) Present(key) else Absent),
+			),
+		]
+		if !props.channel.is_empty() and props.channel != "default" {
+			$attrs = $attrs.append(Engine.attr("drag-channel", props.channel))
+		}
+		if props.threshold_dip != 4.0 {
+			$attrs = $attrs.append(Engine.attr("drag-threshold", props.threshold_dip.max(0.0).to_str()))
+		}
+		if props.axis != BothAxes {
+			$attrs = $attrs.append(Engine.attr("drag-axis", Primitive.encode_drag_axis(props.axis)))
+		}
+		if props.ghost != CloneNode {
+			$attrs = $attrs.append(Engine.attr("drag-ghost", Primitive.encode_drag_ghost(props.ghost)))
+		}
+		match props.on_drag_start {
+			Ignore => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("drag-start", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_drag_start(p))))
+			}
+		}
+		match props.on_drag_end {
+			Ignore => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("drag-end", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_drag_end(p))))
+			}
+		}
+		$attrs
+	}
+
+	## Produce `Attr(ctx)` entries to make any primitive box a drop zone.
+	drop_zone_attrs : DropZoneProps(ctx) -> List(Attr(ctx))
+	drop_zone_attrs = |props| {
+		var $attrs = [
+			Engine.attr_presence(
+				"drop-zone",
+				{ key: props.key, enabled: props.enabled }.Engine.Signal.map(|{ key, enabled }| if (enabled and !key.is_empty()) Present(key) else Absent),
+			),
+			Engine.attr("drop-accepts", Str.join_with(props.accepts, ",")),
+		]
+		if props.modes != BeforeAfter {
+			$attrs = $attrs.append(Engine.attr("drop-modes", Primitive.encode_drop_modes(props.modes)))
+		}
+		if props.axis != AutoAxis {
+			$attrs = $attrs.append(Engine.attr("drop-axis", Primitive.encode_drop_axis(props.axis)))
+		}
+		match props.on_drag_over {
+			Ignore => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("drag-over", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_drag_over(p))))
+			}
+		}
+		$attrs = $attrs.append(Engine.on("drop", props.on_drop.from_payload_by(Engine.const({}), |_, p| Primitive.decode_drop(p))))
+		$attrs
+	}
+
+	## Wrap `children` in a draggable `prim-box`.
+	draggable : DragSourceProps(ctx), List(Elem(ctx)) -> Elem(ctx)
+	draggable = |props, children| Engine.element("prim-box", AdvancedPrimitives.drag_source_attrs(props), children)
+
+	## Wrap `children` in a `drop-zone` `prim-box`.
+	drop_zone : DropZoneProps(ctx), List(Elem(ctx)) -> Elem(ctx)
+	drop_zone = |props, children| Engine.element("prim-box", AdvancedPrimitives.drop_zone_attrs(props), children)
 }
 
 # --- Private Wire Encoders & Conversion Helpers ---
@@ -1329,6 +1761,10 @@ canvas_extra_attrs = |paint, test_id| {
 	append_solid_attr($out, "focus-color", paint.states.focus_color)
 }
 
+optional_insets : Primitive.Insets -> [Absent, Present(Str)]
+optional_insets = |ins|
+	if (ins.top == Auto and ins.right == Auto and ins.bottom == Auto and ins.left == Auto) Absent else Present(Primitive.encode_insets(ins))
+
 # --- Tests ---
 
 mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
@@ -1910,4 +2346,87 @@ expect {
 		and spinning_shape == expected_shape
 		and asset_img == expected_img
 		and edit_bytes == expected_edit
+}
+
+## Opaque VirtualViewport tracks initial window, apply_event updates, and equality pruning.
+expect {
+	vp0 = AdvancedPrimitives.VirtualViewport.init({})
+	vp1 = AdvancedPrimitives.VirtualViewport.init({ initial_count: 16 })
+	ev = Primitive.ViewportWindowEvent.{ start: 100, count: 24, total: 100000, scroll_y: 3200.5, view_height: 640.0 }
+	vp2 = vp0.apply_event(ev)
+	vp0.window() == { start: 0, count: 32 }
+		and vp0.window_start() == 0
+		and vp0.total_rows() == 0
+		and vp1.window() == { start: 0, count: 16 }
+		and vp2.window() == { start: 100, count: 24 }
+		and vp2.window_start() == 100
+		and vp2.total_rows() == 100000
+		and vp2 == vp0.apply_event(ev)
+		and vp2 != vp0
+}
+
+## Virtual scroll, CSS Grid container/item, sticky_box, draggable, and drop_zone compose and mount cleanly.
+expect {
+	mounted = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				AdvancedPrimitives.VirtualViewport.init({ initial_count: 20 }),
+				|vp| {
+					on_win = vp.set_value(
+						|cur, res| match res {
+							Ok(ev) => cur.apply_event(ev)
+							Err(_) => cur
+						},
+					)
+					on_drop = vp.set_value(|cur, _| cur)
+					_cmd1 = AdvancedPrimitives.scroll_to_index({ target: "grid-1", index: 5000, align: Center, behavior: Smooth })
+					_cmd2 = AdvancedPrimitives.scroll_to_offset({ target: "grid-1", y: Offset(1024.5) })
+					_cmd3 = AdvancedPrimitives.scroll_by_delta({ target: "grid-1", dy: 64.0 })
+					AdvancedPrimitives.virtual_scroll(
+						{
+							target: "grid-1",
+							axis: Both,
+							scrollbar: Gutter,
+							row_height: Engine.const(32.0),
+							window_start: vp.signal().map(|s| s.window_start()),
+							total_count: ExplicitCount(Engine.const(100000)),
+							on_window: on_win,
+							test_id: "vs-1",
+						},
+						[
+							AdvancedPrimitives.sticky_box(
+								{ sticky: StickyTop, inset: { top: Px(0.0) }, test_id: "hdr" },
+								[
+									AdvancedPrimitives.grid_container(
+										{
+											columns: Engine.const([Px(36.0), MinMax(MinPx(120.0), MaxFr(1.0)), Fr(1.0)]),
+											column_gap: 8.0,
+											fill_token: "@grid.header.bg",
+										},
+										[
+											AdvancedPrimitives.grid_item(
+												{ col_span: 2, sticky: Engine.const(StickyTopLeft) },
+												[AdvancedPrimitives.text_literal("Header", {})],
+											),
+										],
+									),
+								],
+							),
+							AdvancedPrimitives.draggable(
+								{ key: Engine.const("row-1"), channel: "rows", axis: VerticalOnly, ghost: CompactPill("Row 1") },
+								[
+									AdvancedPrimitives.drop_zone(
+										{ key: Engine.const("row-1"), accepts: ["rows"], modes: BeforeAfterInside, axis: VerticalSplit, on_drop },
+										[AdvancedPrimitives.text_literal("Row 1", {})],
+									),
+								],
+							),
+						],
+					)
+				},
+			),
+		),
+	)
+	mounted > 0
+		and AdvancedPrimitives.encode_grid_tracks([Px(36.0), MinMax(MinPx(80.0), MaxFr(1.0))]) == "36px minmax(80px,1fr)"
 }

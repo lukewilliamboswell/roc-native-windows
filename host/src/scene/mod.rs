@@ -39,8 +39,9 @@ use std::time::Instant;
 use accesskit_windows::QueuedEvents;
 use host_a11y::{ScrollAmount as HostScrollAmount, VirtualCollectionSnapshot};
 use host_scene::{
-    A11yAnnouncement, A11yRole, CursorKind, GestureSource, Key as SceneKey, Modifiers, NodeId,
-    NodeKind, PointerButton, PointerKind, Scene, SceneEvent, ViewportGesture, ViewportPhase,
+    A11yAnnouncement, A11yRole, CursorKind, DropAxis, DropPlacement, GestureSource,
+    Key as SceneKey, LayoutDir, Modifiers, NodeId, NodeKind, PointerButton, PointerKind, Scene,
+    SceneChromeColors, SceneEvent, ScrollAlign, ScrollBehavior, ViewportGesture, ViewportPhase,
 };
 use windows::Win32::UI::Accessibility::IRawElementProviderSimple;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -489,6 +490,62 @@ impl CollectionWidget {
     }
 }
 
+/// Decoded `ServiceCommand` kind `122` (`scene_scroll`) payload queued on
+/// `Window` and executed post-layout in `flush_with_focus`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SceneScrollCommand {
+    ToIndex {
+        target: String,
+        index: u64,
+        align: ScrollAlign,
+        behavior: ScrollBehavior,
+    },
+    ToOffset {
+        target: String,
+        x: Option<f64>,
+        y: Option<f64>,
+        behavior: ScrollBehavior,
+    },
+    ByDelta {
+        target: String,
+        dx: f64,
+        dy: f64,
+        behavior: ScrollBehavior,
+    },
+}
+
+impl SceneScrollCommand {
+    pub(crate) fn target(&self) -> &str {
+        match self {
+            Self::ToIndex { target, .. }
+            | Self::ToOffset { target, .. }
+            | Self::ByDelta { target, .. } => target,
+        }
+    }
+}
+
+fn chrome_colors_from_tokens(tokens: &SceneTokens) -> SceneChromeColors {
+    let pick = |name: &str, fallback| {
+        tokens
+            .resolve_rgba(name)
+            .map_or(fallback, |c| SceneChromeColors::rgba8(c.r, c.g, c.b, c.a))
+    };
+    let d = SceneChromeColors::default();
+    SceneChromeColors {
+        scroll_thumb: pick("scroll.thumb", d.scroll_thumb),
+        scroll_thumb_hover: pick("scroll.thumb.hover", d.scroll_thumb_hover),
+        scroll_thumb_pressed: pick("scroll.thumb.pressed", d.scroll_thumb_pressed),
+        scroll_track: pick("scroll.track", d.scroll_track),
+        sticky_shadow: pick("grid.sticky.shadow", d.sticky_shadow),
+        sticky_hairline: tokens.contrast_palette.is_some(),
+        dnd_indicator: pick("dnd.indicator", d.dnd_indicator),
+        dnd_target_fill: pick("dnd.target.fill", d.dnd_target_fill),
+        dnd_ghost_border: pick("dnd.ghost.border", d.dnd_ghost_border),
+        dnd_ghost_bg: pick("card.elevated", d.dnd_ghost_bg),
+        dnd_ghost_text: pick("text.primary", d.dnd_ghost_text),
+    }
+}
+
 /// Retained Win32 host pairing `host_scene::Scene`, `host_a11y::A11yTree`,
 /// `Compositor`, `A11yShell`, and `IcuWordBreaker` for a single `HWND`.
 pub(crate) struct SceneHost {
@@ -540,6 +597,9 @@ pub(crate) struct SceneHost {
     /// Maps synced scene nodes inside a `spec-kind="context-menu"` subtree to
     /// their enclosing cursor-placed menu overlay `WireKey`.
     context_menu_targets: HashMap<NodeId, WireKey>,
+    /// Maps `scroll-target="<name>"` strings on live `prim-scroll` nodes to
+    /// their `NodeId` for O(1) `ServiceCommand(122)` dispatch.
+    scroll_targets: HashMap<String, NodeId>,
     /// Tracks a `DataGridWidget` whose inline editor was just opened by a
     /// printable `WM_KEYDOWN` so the paired `WM_CHAR` updates the single-char
     /// draft (capturing Shift/layout casing) instead of duplicating it.
@@ -567,6 +627,9 @@ impl SceneHost {
             unsafe { GetDpiForWindow(hwnd) }.max(96)
         };
 
+        let tokens = SceneTokens::default_light();
+        scene.set_chrome_colors(chrome_colors_from_tokens(&tokens));
+
         Self {
             hwnd,
             scene,
@@ -591,7 +654,7 @@ impl SceneHost {
             loaded_font_assets: HashSet::new(),
             synced_nodes: HashMap::new(),
             synced_attrs: HashMap::new(),
-            tokens: SceneTokens::default_light(),
+            tokens,
             tokenized_nodes: HashSet::new(),
             node_density: HashMap::new(),
             choices: HashMap::new(),
@@ -603,6 +666,7 @@ impl SceneHost {
             split_panes: HashMap::new(),
             split_targets: HashMap::new(),
             context_menu_targets: HashMap::new(),
+            scroll_targets: HashMap::new(),
             grid_opened_by_keydown_char: None,
             open_combo_popup: None,
             pending_wire_events: Vec::new(),
@@ -670,6 +734,8 @@ impl SceneHost {
         self.scene.set_reduced_motion(self.tokens.reduced_motion);
         self.scene
             .set_forced_colors(self.tokens.contrast_palette.map(|p| p.forced_colors()));
+        self.scene
+            .set_chrome_colors(chrome_colors_from_tokens(&self.tokens));
 
         if density_changed && let Some(root) = self.scene.root() {
             self.recompute_subtree_density(root, self.tokens.density, false);
@@ -957,6 +1023,7 @@ impl SceneHost {
             self.synced_attrs.remove(&id);
             self.tokenized_nodes.remove(&id);
             self.node_density.remove(&id);
+            self.scroll_targets.retain(|_, v| *v != id);
         }
 
         let root_id = NodeId(root_key as u64);
@@ -1483,6 +1550,7 @@ impl SceneHost {
             self.tokenized_nodes.remove(&id);
         }
         self.synced_attrs.insert(id, next_attrs);
+        self.update_scroll_target_index(id);
 
         if kind == NodeKind::Text {
             let text = tree.caption(key);
@@ -1884,6 +1952,74 @@ impl SceneHost {
             }
             self.scene.layout(logical_w, logical_h, scale);
         }
+        self.drain_scene_work_counters();
+    }
+
+    fn drain_scene_work_counters(&mut self) {
+        let shifts = self.scene.take_virtual_window_shifts();
+        if shifts > 0 {
+            crate::work::add(crate::work::Op::VirtualWindowShift, shifts);
+        }
+        let sticky = self.scene.take_sticky_resolves();
+        if sticky > 0 {
+            crate::work::add(crate::work::Op::StickyResolve, sticky);
+        }
+        let dnd = self.scene.take_dnd_hit_tests();
+        if dnd > 0 {
+            crate::work::add(crate::work::Op::DndHitTest, dnd);
+        }
+    }
+
+    pub(super) fn update_scroll_target_index(&mut self, id: NodeId) {
+        self.scroll_targets.retain(|_, v| *v != id);
+        if let Some(node) = self.scene.node(id)
+            && node.kind == NodeKind::Scroll
+            && let Some(target) = node.scroll_props.scroll_target.as_ref()
+        {
+            self.scroll_targets.insert(target.clone(), id);
+        }
+    }
+
+    pub(crate) fn has_scroll_target(&self, target: &str) -> bool {
+        self.scroll_targets.contains_key(target)
+    }
+
+    pub(crate) fn execute_scroll_command(&mut self, cmd: &SceneScrollCommand) -> bool {
+        let Some(&node_id) = self.scroll_targets.get(cmd.target()) else {
+            return false;
+        };
+        if !self.scene.is_live_in_tree(node_id) {
+            return false;
+        }
+        self.scene
+            .set_now_ms(self.start_instant.elapsed().as_millis() as u64);
+        match cmd {
+            SceneScrollCommand::ToIndex {
+                index,
+                align,
+                behavior,
+                ..
+            } => {
+                self.scene
+                    .scroll_to_index(node_id, *index, *align, *behavior);
+            }
+            SceneScrollCommand::ToOffset { x, y, behavior, .. } => {
+                self.scene.scroll_to_offset(node_id, *x, *y, *behavior);
+            }
+            SceneScrollCommand::ByDelta {
+                dx, dy, behavior, ..
+            } => {
+                self.scene.scroll_by_delta(node_id, *dx, *dy, *behavior);
+            }
+        }
+        self.drain_scene_work_counters();
+        self.collect_scene_events();
+        self.sync_animation_timer();
+        let _ = self.present_with_inset_if_dirty();
+        if !self.pending_wire_events.is_empty() {
+            notify_root(self.hwnd);
+        }
+        true
     }
 
     fn sync_collection_viewports(&mut self) -> bool {
@@ -2366,6 +2502,114 @@ impl SceneHost {
                 let _ = self.present_if_dirty();
             }
         }
+        self.scene
+            .pointer_up(b.0 as f32, b.1 as f32, PointerButton::Primary);
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `scroll-to-index`: scroll a virtual `prim-scroll` (or nearest
+    /// scrollable descendant) to logical row `index` immediately.
+    pub(crate) fn spec_scroll_to_index(&mut self, node: NodeId, index: u64) -> Result<()> {
+        self.spec_begin();
+        let scroll_id = self
+            .find_virtual_scroll_node(node)
+            .ok_or("locator does not name a virtual scroll viewport")?;
+        self.scene.scroll_to_index(
+            scroll_id,
+            index,
+            ScrollAlign::Start,
+            ScrollBehavior::Instant,
+        );
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `expect-window`: read the current `(start, count, total)` virtual
+    /// window of a virtual `prim-scroll` (or nearest scrollable descendant).
+    pub(crate) fn spec_virtual_window(&mut self, node: NodeId) -> Result<(u64, u64, u64)> {
+        self.spec_begin();
+        let scroll_id = self
+            .find_virtual_scroll_node(node)
+            .ok_or("locator does not name a virtual scroll viewport")?;
+        self.scene
+            .virtual_window(scroll_id)
+            .ok_or_else(|| "scroll viewport is not in virtual mode".into())
+    }
+
+    fn find_virtual_scroll_node(&self, start: NodeId) -> Option<NodeId> {
+        let mut stack = vec![start];
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(n) = self.scene.node(id) else {
+                continue;
+            };
+            if n.kind == NodeKind::Scroll && n.scroll_props.is_virtual() {
+                return Some(id);
+            }
+            for &cid in n.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        None
+    }
+
+    /// Spec `drag-drop`: deterministically press on `src`, cross drag-threshold,
+    /// hover over `dst` at the requested `DropPlacement` (`before | after | inside`),
+    /// and release primary button to emit `drag-start`, `drag-over`, `drop`, `drag-end`.
+    pub(crate) fn spec_drag_drop(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        placement: DropPlacement,
+    ) -> Result<()> {
+        self.spec_begin();
+        let a = self.spec_point(src, (0.5, 0.5))?;
+        let dst_node = self
+            .scene
+            .node(dst)
+            .ok_or("drop destination node is not in the scene")?;
+        let horizontal = match dst_node.drop_props.axis {
+            DropAxis::Horizontal => true,
+            DropAxis::Vertical => false,
+            DropAxis::Auto => dst_node
+                .parent
+                .and_then(|pid| self.scene.node(pid))
+                .is_some_and(|p| {
+                    p.layout_props.dir == LayoutDir::Row
+                        || (p.layout_props.is_grid()
+                            && !p.layout_props.grid_tracks.is_empty()
+                            && p.layout_props.grid_row_tracks.len() <= 1)
+                }),
+        };
+        let frac = match placement {
+            DropPlacement::Before => 0.1,
+            DropPlacement::Inside => 0.5,
+            DropPlacement::After => 0.9,
+        };
+        let target_frac = if horizontal { (frac, 0.5) } else { (0.5, frac) };
+        let b = self.spec_point(dst, target_frac)?;
+
+        self.scene
+            .pointer_down(a.0 as f32, a.1 as f32, PointerButton::Primary);
+        let threshold_pt = (a.0 + 10.0, a.1 + 10.0);
+        self.scene.pointer_move(
+            threshold_pt.0 as f32,
+            threshold_pt.1 as f32,
+            PointerButton::Primary,
+        );
+        self.scene.pointer_move(
+            ((a.0 + b.0) * 0.5) as f32,
+            ((a.1 + b.1) * 0.5) as f32,
+            PointerButton::Primary,
+        );
+        self.scene
+            .pointer_move(b.0 as f32, b.1 as f32, PointerButton::Primary);
         self.scene
             .pointer_up(b.0 as f32, b.1 as f32, PointerButton::Primary);
         self.spec_finish();
@@ -3840,6 +4084,7 @@ impl SceneHost {
         if picks > 0 {
             crate::work::add(crate::work::Op::Pick, picks);
         }
+        self.drain_scene_work_counters();
         let raw_events = self.scene.drain_events();
         let mut clicked_choice_nodes: HashSet<NodeId> = HashSet::new();
         let mut clicked_collection_nodes: HashSet<NodeId> = HashSet::new();
@@ -4010,6 +4255,78 @@ impl SceneHost {
                         payload: format!("{x},{y},{view_w},{view_h},{content_w},{content_h}"),
                     });
                 }
+                SceneEvent::ViewportWindow {
+                    node,
+                    start,
+                    count,
+                    total,
+                    scroll_y,
+                    view_height,
+                } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "viewport-window",
+                        payload: format!("{start},{count},{total},{scroll_y},{view_height}"),
+                    });
+                }
+                SceneEvent::DragStart {
+                    node,
+                    source_key,
+                    channel,
+                } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "drag-start",
+                        payload: format!("{source_key}\0{channel}"),
+                    });
+                }
+                SceneEvent::DragOver {
+                    node,
+                    source_key,
+                    target_key,
+                    channel,
+                    placement,
+                } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "drag-over",
+                        payload: format!(
+                            "{source_key}\0{target_key}\0{channel}\0{}",
+                            placement.as_str()
+                        ),
+                    });
+                }
+                SceneEvent::Drop {
+                    node,
+                    source_key,
+                    target_key,
+                    channel,
+                    placement,
+                } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "drop",
+                        payload: format!(
+                            "{source_key}\0{target_key}\0{channel}\0{}",
+                            placement.as_str()
+                        ),
+                    });
+                }
+                SceneEvent::DragEnd {
+                    node,
+                    source_key,
+                    channel,
+                    accepted,
+                } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "drag-end",
+                        payload: format!(
+                            "{source_key}\0{channel}\0{}",
+                            if accepted { "accepted" } else { "cancelled" }
+                        ),
+                    });
+                }
                 SceneEvent::Mark {
                     node,
                     kind,
@@ -4140,6 +4457,11 @@ impl SceneHost {
             | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
             | SceneEvent::Scroll { node, .. }
+            | SceneEvent::ViewportWindow { node, .. }
+            | SceneEvent::DragStart { node, .. }
+            | SceneEvent::DragOver { node, .. }
+            | SceneEvent::Drop { node, .. }
+            | SceneEvent::DragEnd { node, .. }
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
@@ -4324,6 +4646,11 @@ impl SceneHost {
             | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
             | SceneEvent::Scroll { node, .. }
+            | SceneEvent::ViewportWindow { node, .. }
+            | SceneEvent::DragStart { node, .. }
+            | SceneEvent::DragOver { node, .. }
+            | SceneEvent::Drop { node, .. }
+            | SceneEvent::DragEnd { node, .. }
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
@@ -4359,6 +4686,8 @@ impl SceneHost {
                 self.dispatch_collection_click(target);
             }
             SceneEvent::Scroll { y, view_h, .. } => {
+                let y = *y as f32;
+                let view_h = *view_h as f32;
                 let owner = match target {
                     CollectionTarget::ListScroll { owner } => {
                         let SceneHost {
@@ -4368,7 +4697,7 @@ impl SceneHost {
                             ..
                         } = self;
                         if let Some(CollectionWidget::ListView(lv)) = collections.get_mut(&owner) {
-                            lv.set_viewport(*y, *view_h, scene, collection_targets);
+                            lv.set_viewport(y, view_h, scene, collection_targets);
                         }
                         Some(owner)
                     }
@@ -4380,7 +4709,7 @@ impl SceneHost {
                             ..
                         } = self;
                         if let Some(CollectionWidget::TreeView(tv)) = collections.get_mut(&owner) {
-                            tv.set_viewport(*y, *view_h, scene, collection_targets);
+                            tv.set_viewport(y, view_h, scene, collection_targets);
                         }
                         Some(owner)
                     }
@@ -4392,7 +4721,7 @@ impl SceneHost {
                             ..
                         } = self;
                         if let Some(CollectionWidget::DataGrid(dg)) = collections.get_mut(&owner) {
-                            dg.set_viewport(*y, *view_h, scene, collection_targets);
+                            dg.set_viewport(y, view_h, scene, collection_targets);
                         }
                         Some(owner)
                     }
@@ -5002,19 +5331,22 @@ impl SceneHost {
                     n.scroll_y,
                     n.content_w,
                     n.content_h,
-                    n.abs_rect.width().max(0.0) as f32,
-                    n.abs_rect.height().max(0.0) as f32,
+                    n.abs_rect.width().max(0.0),
+                    n.abs_rect.height().max(0.0),
                 )
             })
         {
             let max_x = (content_w - view_w).max(0.0);
             let max_y = (content_h - view_h).max(0.0);
-            let next_x = horizontal.map_or(cur_x, |pct| ((pct / 100.0) as f32) * max_x);
-            let next_y = vertical.map_or(cur_y, |pct| ((pct / 100.0) as f32) * max_y);
+            let next_x = horizontal.map_or(cur_x, |pct| (pct / 100.0) * max_x);
+            let next_y = vertical.map_or(cur_y, |pct| (pct / 100.0) * max_y);
             self.scene.scroll_to(scroll_id, next_x, next_y);
-            let (y, vh) = self.scene.node(scroll_id).map_or((next_y, view_h), |n| {
-                (n.scroll_y, n.abs_rect.height() as f32)
-            });
+            let (y, vh) = self
+                .scene
+                .node(scroll_id)
+                .map_or((next_y as f32, view_h as f32), |n| {
+                    (n.scroll_y as f32, n.abs_rect.height() as f32)
+                });
             let SceneHost {
                 collections,
                 scene,
@@ -5045,12 +5377,12 @@ impl SceneHost {
             (
                 n.scroll_x,
                 n.scroll_y,
-                n.abs_rect.width().max(0.0) as f32,
-                n.abs_rect.height().max(0.0) as f32,
+                n.abs_rect.width().max(0.0),
+                n.abs_rect.height().max(0.0),
             )
         }) {
-            let delta = |amount: HostScrollAmount, view: f32| -> f32 {
-                let small = 48.0_f32;
+            let delta = |amount: HostScrollAmount, view: f64| -> f64 {
+                let small = 48.0_f64;
                 let large = (view * 0.85).max(small);
                 match amount {
                     HostScrollAmount::LargeDecrement => -large,
@@ -5063,9 +5395,12 @@ impl SceneHost {
             let next_x = (cur_x + delta(horizontal, view_w)).max(0.0);
             let next_y = (cur_y + delta(vertical, view_h)).max(0.0);
             self.scene.scroll_to(scroll_id, next_x, next_y);
-            let (y, vh) = self.scene.node(scroll_id).map_or((next_y, view_h), |n| {
-                (n.scroll_y, n.abs_rect.height() as f32)
-            });
+            let (y, vh) = self
+                .scene
+                .node(scroll_id)
+                .map_or((next_y as f32, view_h as f32), |n| {
+                    (n.scroll_y as f32, n.abs_rect.height() as f32)
+                });
             let SceneHost {
                 collections,
                 scene,
@@ -5094,6 +5429,11 @@ impl SceneHost {
             | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
             | SceneEvent::Scroll { node, .. }
+            | SceneEvent::ViewportWindow { node, .. }
+            | SceneEvent::DragStart { node, .. }
+            | SceneEvent::DragOver { node, .. }
+            | SceneEvent::Drop { node, .. }
+            | SceneEvent::DragEnd { node, .. }
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
@@ -5625,6 +5965,16 @@ fn default_attr_value(key: &str) -> &'static str {
         "text-align" => "start",
         "text-wrap" => "wrap",
         "scroll-axis" => "y",
+        "scrollbar-mode" => "overlay",
+        "virtual-window-start" => "0",
+        "virtual-overscan" => "6",
+        "layout-sticky" => "none",
+        "drag-channel" => "default",
+        "drag-threshold" => "4",
+        "drag-axis" => "both",
+        "drag-ghost" => "clone",
+        "drop-modes" => "before,after",
+        "drop-axis" => "auto",
         "image-fit" => "contain",
         "input-mode" | "edit-input-mode" => "plain",
         "font-size" => "14",
@@ -7037,5 +7387,115 @@ mod token_engine_tests {
                 .any(|ev| ev.event == "key-down"),
             "F6 landmark cycling must be host-internal without emitting key-down"
         );
+    }
+
+    #[test]
+    fn scene_host_scroll_targets_virtual_window_and_nul_dnd_wire_events() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-scroll");
+        cmd.attr(1, "layout-w", Some("300"));
+        cmd.attr(1, "layout-h", Some("200"));
+        cmd.attr(1, "scroll-axis", Some("y"));
+        cmd.attr(1, "scroll-target", Some("orders-grid"));
+        cmd.attr(1, "virtual-count", Some("10000"));
+        cmd.attr(1, "virtual-row-height", Some("32"));
+        cmd.attr(1, "virtual-window-start", Some("0"));
+        cmd.attr(1, "virtual-overscan", Some("4"));
+
+        cmd.element(2, 1, 0, "prim-box");
+        cmd.attr(2, "layout-w", Some("300"));
+        cmd.attr(2, "layout-h", Some("32"));
+        cmd.attr(2, "layout-sticky", Some("top"));
+
+        cmd.element(3, 1, 0, "prim-box");
+        cmd.attr(3, "layout-w", Some("300"));
+        cmd.attr(3, "layout-h", Some("32"));
+        cmd.attr(3, "drag-source", Some("row,a"));
+        cmd.attr(3, "drag-channel", Some("rows"));
+        cmd.attr(3, "drop-zone", Some("row,a"));
+        cmd.attr(3, "drop-accepts", Some("rows"));
+
+        cmd.element(4, 1, 0, "prim-box");
+        cmd.attr(4, "layout-w", Some("300"));
+        cmd.attr(4, "layout-h", Some("32"));
+        cmd.attr(4, "drag-source", Some("row,b"));
+        cmd.attr(4, "drag-channel", Some("rows"));
+        cmd.attr(4, "drop-zone", Some("row,b"));
+        cmd.attr(4, "drop-accepts", Some("rows"));
+
+        cmd.apply(&mut tree).unwrap();
+        let root_key = tree.key(1).unwrap();
+        let row_a = NodeId(tree.key(3).unwrap() as u64);
+        let row_b = NodeId(tree.key(4).unwrap() as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "VirtualDnD");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.layout_scene_with_splits(300.0, 200.0, 1.0);
+        assert!(host.has_scroll_target("orders-grid"));
+        assert!(!host.has_scroll_target("missing"));
+
+        // Drain initial hydration viewport-window event (comma-delimited).
+        let init_events = host.drain_wire_events();
+        assert!(
+            init_events
+                .iter()
+                .any(|ev| { ev.event == "viewport-window" && ev.payload.starts_with("0,") }),
+            "expected initial comma-delimited viewport-window event, got {init_events:?}"
+        );
+
+        // Execute ServiceCommand(122) ToIndex via SceneScrollCommand.
+        let before_work = crate::work::Work::now();
+        assert!(
+            host.execute_scroll_command(&super::SceneScrollCommand::ToIndex {
+                target: "orders-grid".to_owned(),
+                index: 500,
+                align: host_scene::ScrollAlign::Start,
+                behavior: host_scene::ScrollBehavior::Instant,
+            })
+        );
+        let win_events = host.drain_wire_events();
+        assert!(
+            win_events
+                .iter()
+                .any(|ev| ev.event == "viewport-window" && ev.payload.contains(",10000,16000,")),
+            "expected shifted viewport-window event at scroll_y=16000, got {win_events:?}"
+        );
+        let delta = crate::work::Work::since(before_work);
+        assert!(delta.get(crate::work::Op::VirtualWindowShift) >= 1);
+        assert!(delta.get(crate::work::Op::StickyResolve) >= 1);
+
+        // Scroll back to top and drive spec_drag_drop from row 3 -> row 4 (After).
+        assert!(
+            host.execute_scroll_command(&super::SceneScrollCommand::ToOffset {
+                target: "orders-grid".to_owned(),
+                x: None,
+                y: Some(0.0),
+                behavior: host_scene::ScrollBehavior::Instant,
+            })
+        );
+        let _ = host.drain_wire_events();
+
+        let before_dnd = crate::work::Work::now();
+        host.spec_drag_drop(row_a, row_b, host_scene::DropPlacement::After)
+            .unwrap();
+        let dnd_events = host.drain_wire_events();
+        assert!(
+            dnd_events
+                .iter()
+                .any(|ev| { ev.event == "drag-start" && ev.payload == "row,a\0rows" })
+        );
+        assert!(
+            dnd_events
+                .iter()
+                .any(|ev| { ev.event == "drop" && ev.payload == "row,a\0row,b\0rows\0after" })
+        );
+        assert!(
+            dnd_events
+                .iter()
+                .any(|ev| { ev.event == "drag-end" && ev.payload == "row,a\0rows\0accepted" })
+        );
+        let dnd_delta = crate::work::Work::since(before_dnd);
+        assert!(dnd_delta.get(crate::work::Op::DndHitTest) >= 1);
     }
 }

@@ -79,6 +79,64 @@ thread_local! {
     static FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
+fn decode_scene_scroll_command(body: &mut Reader<'_>) -> Result<crate::scene::SceneScrollCommand> {
+    use crate::scene::SceneScrollCommand;
+    use host_scene::{ScrollAlign, ScrollBehavior};
+
+    let mode = body.u8()?;
+    let target = body.str()?;
+    let decode_behavior = |b: u8| -> Result<ScrollBehavior> {
+        match b {
+            0 => Ok(ScrollBehavior::Instant),
+            1 => Ok(ScrollBehavior::Smooth),
+            _ => Err(format!("invalid scene_scroll behavior {b}")),
+        }
+    };
+    match mode {
+        0 => {
+            let index = body.u64()?;
+            let align = match body.u8()? {
+                0 => ScrollAlign::Nearest,
+                1 => ScrollAlign::Start,
+                2 => ScrollAlign::Center,
+                3 => ScrollAlign::End,
+                other => return Err(format!("invalid scene_scroll align {other}")),
+            };
+            let behavior = decode_behavior(body.u8()?)?;
+            Ok(SceneScrollCommand::ToIndex {
+                target,
+                index,
+                align,
+                behavior,
+            })
+        }
+        1 => {
+            let mask = body.u8()?;
+            let x = f64::from_bits(body.u64()?);
+            let y = f64::from_bits(body.u64()?);
+            let behavior = decode_behavior(body.u8()?)?;
+            Ok(SceneScrollCommand::ToOffset {
+                target,
+                x: (mask & 1 != 0).then_some(x),
+                y: (mask & 2 != 0).then_some(y),
+                behavior,
+            })
+        }
+        2 => {
+            let dx = f64::from_bits(body.u64()?);
+            let dy = f64::from_bits(body.u64()?);
+            let behavior = decode_behavior(body.u8()?)?;
+            Ok(SceneScrollCommand::ByDelta {
+                target,
+                dx,
+                dy,
+                behavior,
+            })
+        }
+        other => Err(format!("invalid scene_scroll mode {other}")),
+    }
+}
+
 struct App {
     executor: TurnExecutor,
     tree: Tree,
@@ -95,6 +153,8 @@ struct App {
     rasters: RasterBridge,
     /// Binary `prim-layer` buffers (service kind 121).
     buffers: BufferBridge,
+    /// Queued `ServiceCommand(122)` (`scene_scroll`) commands executed post-layout in `flush_with_focus`.
+    pending_scroll_commands: Vec<crate::scene::SceneScrollCommand>,
     delivered_system_facts: HashMap<Key, (u32, String)>,
     incoming: Receiver<Event>,
     private: VecDeque<Event>,
@@ -149,6 +209,7 @@ impl App {
             effects,
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
+            pending_scroll_commands: Vec::new(),
             delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),
@@ -711,6 +772,13 @@ impl App {
                             let command = BufferCommand::read(&handles, &mut body)?;
                             self.buffers.defer(command);
                         }
+                        122 => {
+                            if !handles.is_empty() {
+                                return Err("scene_scroll takes no handles".into());
+                            }
+                            let cmd = decode_scene_scroll_command(&mut body)?;
+                            self.pending_scroll_commands.push(cmd);
+                        }
                         _ => return Err(format!("unsupported service command {kind}")),
                     }
                     if !body.done() {
@@ -728,7 +796,11 @@ impl App {
         }
         self.wake();
         let structural = self.tree.structure_changed_since(structure) || listeners;
-        if self.batch.is_open() && !structural && references.is_empty() {
+        if self.batch.is_open()
+            && !structural
+            && references.is_empty()
+            && self.pending_scroll_commands.is_empty()
+        {
             self.unsynced = true;
             return Ok(());
         }
@@ -770,6 +842,9 @@ impl App {
         self.surface
             .sync_guarded(&self.tree, sync_changes, self.dirty.dirty_map())?;
         self.reconcile_input();
+        for cmd in std::mem::take(&mut self.pending_scroll_commands) {
+            let _ = crate::scene::surface_bridge::dispatch_scroll_command(&cmd);
+        }
         self.private.extend(bindings);
         self.private.extend(buffer_bindings);
         self.publish_buffers(buffers, &changes.changed)?;
@@ -3176,6 +3251,7 @@ mod turn_tests {
             effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
+            pending_scroll_commands: Vec::new(),
             delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),
@@ -4399,6 +4475,7 @@ mod turn_tests {
             effects: Effects::new(send, Declarations::default()).unwrap(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
+            pending_scroll_commands: Vec::new(),
             delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),
@@ -6206,6 +6283,7 @@ mod turn_tests {
             effects: Effects::new(send, Declarations::default()).unwrap(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
+            pending_scroll_commands: Vec::new(),
             delivered_system_facts: HashMap::new(),
             incoming,
             private: VecDeque::new(),

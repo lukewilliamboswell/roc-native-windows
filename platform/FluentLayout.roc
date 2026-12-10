@@ -854,9 +854,9 @@ FluentLayout := [].{
 	## Map grid props onto a `prim-box` CSS Grid layout with equal-height rows.
 	grid_layout : GridProps -> Primitive.Layout
 	grid_layout = |props| Primitive.Layout.{
-		grid_columns: match props.columns {
-			FixedColumns(count) => FixedColumns(count.max(1))
-			AutoFill({ min_width }) => AutoFill(min_width.max(1).to_f32())
+		grid_tracks: match props.columns {
+			FixedColumns(count) => [RepeatFixed(count.max(1).min(128).to_u16_wrap(), SimpleMinMax(MinPx(0.0), MaxFr(1.0)))]
+			AutoFill({ min_width }) => [RepeatAutoFill(SimpleMinMax(MinPx(min_width.max(1).to_f32()), MaxFr(1.0)))]
 		},
 		col_gap: props.column_gap.to_f32(),
 		row_gap: props.row_gap.to_f32(),
@@ -2448,10 +2448,10 @@ expect {
 			),
 		),
 	)
-	grid_fixed == Primitive.Layout.{ grid_columns: FixedColumns(3), col_gap: 16.0, row_gap: 8.0, pad: Primitive.edges_xy(12.0, 6.0), align: Stretch, fill_w: Bool.True }
-		and grid_clamped.grid_columns == FixedColumns(1)
-		and grid_auto == Primitive.Layout.{ grid_columns: AutoFill(140.0), col_gap: 10.0, row_gap: 14.0, align: Stretch, fill_w: Bool.True }
-		and grid_auto_clamped.grid_columns == AutoFill(1.0)
+	grid_fixed == Primitive.Layout.{ grid_tracks: [RepeatFixed(3, SimpleMinMax(MinPx(0.0), MaxFr(1.0)))], col_gap: 16.0, row_gap: 8.0, pad: Primitive.edges_xy(12.0, 6.0), align: Stretch, fill_w: Bool.True }
+		and grid_clamped.grid_tracks == [RepeatFixed(1, SimpleMinMax(MinPx(0.0), MaxFr(1.0)))]
+		and grid_auto == Primitive.Layout.{ grid_tracks: [RepeatAutoFill(SimpleMinMax(MinPx(140.0), MaxFr(1.0)))], col_gap: 10.0, row_gap: 14.0, align: Stretch, fill_w: Bool.True }
+		and grid_auto_clamped.grid_tracks == [RepeatAutoFill(SimpleMinMax(MinPx(1.0), MaxFr(1.0)))]
 		and wrap == Primitive.Layout.{ dir: Row, col_gap: 14.0, row_gap: 6.0, pad: Primitive.edges_all(4.0), align: Start, fill_w: Bool.True, wrap: Bool.True }
 		and wrap.gap == 0.0
 		and proportional.numerals == Proportional

@@ -70,24 +70,24 @@ impl ScrollAmount {
 /// Scroll container viewport and content metrics in logical DIPs for UIA `IScrollProvider`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScrollA11yMetrics {
-    pub scroll_x: f32,
-    pub scroll_y: f32,
-    pub content_w: f32,
-    pub content_h: f32,
-    pub view_w: f32,
-    pub view_h: f32,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub content_w: f64,
+    pub content_h: f64,
+    pub view_w: f64,
+    pub view_h: f64,
 }
 
 impl ScrollA11yMetrics {
     /// Maximum horizontal scroll offset in logical DIPs.
     #[must_use]
-    pub fn max_scroll_x(&self) -> f32 {
+    pub fn max_scroll_x(&self) -> f64 {
         (self.content_w - self.view_w).max(0.0)
     }
 
     /// Maximum vertical scroll offset in logical DIPs.
     #[must_use]
-    pub fn max_scroll_y(&self) -> f32 {
+    pub fn max_scroll_y(&self) -> f64 {
         (self.content_h - self.view_h).max(0.0)
     }
 
@@ -107,7 +107,7 @@ impl ScrollA11yMetrics {
     #[must_use]
     pub fn horizontal_view_size(&self) -> f64 {
         if self.content_w > 0.0 {
-            f64::from((self.view_w / self.content_w * 100.0).clamp(0.0, 100.0))
+            (self.view_w / self.content_w * 100.0).clamp(0.0, 100.0)
         } else {
             100.0
         }
@@ -117,7 +117,7 @@ impl ScrollA11yMetrics {
     #[must_use]
     pub fn vertical_view_size(&self) -> f64 {
         if self.content_h > 0.0 {
-            f64::from((self.view_h / self.content_h * 100.0).clamp(0.0, 100.0))
+            (self.view_h / self.content_h * 100.0).clamp(0.0, 100.0)
         } else {
             100.0
         }
@@ -127,14 +127,14 @@ impl ScrollA11yMetrics {
     #[must_use]
     pub fn horizontal_scroll_percent(&self) -> Option<f64> {
         let max_x = self.max_scroll_x();
-        (max_x > 0.5).then(|| f64::from((self.scroll_x / max_x * 100.0).clamp(0.0, 100.0)))
+        (max_x > 0.5).then(|| (self.scroll_x / max_x * 100.0).clamp(0.0, 100.0))
     }
 
     /// Current vertical scroll percentage (`0.0..=100.0`), or `None` when not scrollable.
     #[must_use]
     pub fn vertical_scroll_percent(&self) -> Option<f64> {
         let max_y = self.max_scroll_y();
-        (max_y > 0.5).then(|| f64::from((self.scroll_y / max_y * 100.0).clamp(0.0, 100.0)))
+        (max_y > 0.5).then(|| (self.scroll_y / max_y * 100.0).clamp(0.0, 100.0))
     }
 }
 

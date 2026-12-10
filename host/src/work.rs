@@ -107,6 +107,9 @@ ops! {
     ExposedStripPx = "exposed-strip-px",
     Pick = "pick",
     A11yVirtualNodes = "a11y-virtual-nodes",
+    VirtualWindowShift = "virtual-window-shift",
+    StickyResolve = "sticky-resolve",
+    DndHitTest = "dnd-hit-test",
 }
 
 const N: usize = Op::ALL.len();
