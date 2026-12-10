@@ -177,26 +177,57 @@ struct App {
     sentry: Option<Sentry>,
     /// Measures each sync for the sentry and the observatory.
     probes: recording::SyncProbes,
+    /// Browser/desktop leave guard (opcode 25); gates `Tray.quit`.
+    leave_guarded: bool,
+    /// Opt-in Windows system tray icon & menu host (`Grants.tray`).
+    tray: Option<crate::tray::TrayHandle>,
+    /// Opt-in primary single-instance mutex & `WM_COPYDATA` guard (`Grants.single_instance`).
+    single_instance: Option<crate::single_instance::SingleInstanceGuard>,
+    /// Monotonic epoch for live placement debounce timestamps.
+    started_instant: std::time::Instant,
     /// Test turns replace the Roc engine.
     #[cfg(test)]
     script: Option<Script>,
 }
 
 impl App {
-    fn start(window: OwnedWindow, options: Option<SpecOptions>) -> Result<Self> {
+    fn start(
+        window: OwnedWindow,
+        options: Option<SpecOptions>,
+        preloaded: Option<(
+            Declarations,
+            Option<crate::single_instance::SingleInstanceGuard>,
+        )>,
+    ) -> Result<Self> {
         let (send, incoming) = channel();
         let driven = options.is_some();
         crate::set_spec_active(driven);
         let pump = create_pump()?;
         let title = app_name();
         let display_settings = DisplaySettings::new();
-        // The startup pass: the app's registrations run here, before any
-        // other Roc code runs, before any effect exists, and before mount. It
-        // seals the grant table for the life of the process, and a bad or
-        // repeated registration stops startup.
-        crate::grants::startup(Engine::register)?;
-        let declarations = Declarations::decode(&Engine::declarations()?)?;
-        let effects = Effects::new(send, declarations.clone())?;
+        let (declarations, single_instance) = match preloaded {
+            Some(pair) => pair,
+            None => {
+                // The startup pass: the app's registrations run here, before any
+                // other Roc code runs, before any effect exists, and before mount. It
+                // seals the grant table for the life of the process, and a bad or
+                // repeated registration stops startup.
+                crate::grants::startup(Engine::register)?;
+                let declarations = Declarations::decode(&Engine::declarations()?)?;
+                (declarations, None)
+            }
+        };
+        let mut effects = Effects::new(send, declarations.clone())?;
+        effects.set_display_name(title.clone());
+        let tray_identity = crate::grants::single_instance_app_id()
+            .or_else(crate::grants::notifications_app_id)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| title.clone());
+        let tray = crate::tray::TrayHandle::new(driven, tray_identity)?;
         let mut app = Self {
             executor: TurnExecutor::default(),
             tree: Tree::new(),
@@ -230,22 +261,47 @@ impl App {
             idle_ticks: 0,
             sentry: sentry_enabled(driven).then(Sentry::default),
             probes: recording::SyncProbes::default(),
+            leave_guarded: false,
+            tray,
+            single_instance,
+            started_instant: std::time::Instant::now(),
             #[cfg(test)]
             script: None,
         };
         set_pump_window(app.pump.0);
-        if let Some(options) = options {
+        let raw_launch_args: Vec<String> = if let Some(options) = options {
+            let mut args = Vec::new();
+            if let Some(url) = &options.launch_url {
+                args.push(url.clone());
+            }
+            for path in &options.launch_files {
+                args.push(path.to_string_lossy().into_owned());
+            }
             app.effects.configure_spec(options)?;
-        }
+            args
+        } else {
+            std::env::args_os()
+                .skip(1)
+                .filter_map(|s| s.into_string().ok())
+                .collect()
+        };
+        let launch_policy = launch_policy_from_declarations(&declarations)?;
+        let classified =
+            host_desktop::launch::classify_launch_args(&raw_launch_args, &launch_policy);
+        let (launch_files_body, launch_handles) = app
+            .effects
+            .mint_launch_files(&classified.launch_files, classified.refused_count);
         let facts = app
             .effects
             .snapshot(true)
             .map_err(|fact| fact.to_string())?;
         let initial_media = app.compute_media_snapshot();
         app.effects.set_media_snapshot(initial_media);
-        let boot = declarations.boot(
+        let boot = declarations.boot_with_launch(
             &facts,
             &initial_media,
+            classified.url.as_deref(),
+            &launch_files_body,
             |session, key| app.effects.boot_value(session, key),
             |key| app.effects.boot_env(key),
         )?;
@@ -256,7 +312,10 @@ impl App {
         let output = {
             let _span = crate::work::span(crate::work::Span::Turn);
             crate::work::count(crate::work::Op::RocTurn);
-            app.executor.mount(&boot)?
+            let res = app.executor.mount(&boot, &launch_handles)?;
+            // Ownership of staged launch handles transferred into Roc on success.
+            let _ = launch_handles.take();
+            res
         };
         if let Some(turn) = turn {
             turn.finish(output.len());
@@ -544,6 +603,31 @@ impl App {
                 self.queue_dialog(dialog)?;
             }
         }
+        if self.effects.poll_desktop_events() && !self.driven {
+            self.surface.restore_primary_window(false);
+        }
+        if let Some(si) = self.single_instance.as_mut() {
+            let forwarded = si.poll();
+            for payload in forwarded {
+                self.effects.deliver_single_instance_activation(
+                    payload.url.as_deref(),
+                    &payload.files,
+                    0,
+                )?;
+                if !self.driven {
+                    self.surface.restore_primary_window(false);
+                }
+            }
+        }
+        if let Some(tray) = self.tray.as_mut() {
+            let polled = tray.poll()?;
+            for (tray_key, kind) in polled.tray_events {
+                self.deliver_control_event(tray_key, "tray-event", kind.wire_payload().to_owned())?;
+            }
+            if !polled.menu_events.is_empty() {
+                self.deliver_scene_events(polled.menu_events)?;
+            }
+        }
         let buffers = self.buffers.poll();
         if !buffers.is_empty() {
             self.publish_buffers(buffers, &BTreeSet::new())?;
@@ -673,7 +757,7 @@ impl App {
                     }
                 }
                 25 => {
-                    reader.u8()?; // A browser navigation guard.
+                    self.leave_guarded = reader.u8()? != 0;
                 }
                 28 => {
                     if reader.u8()? != 0 {
@@ -721,6 +805,33 @@ impl App {
                         self.handle_canvas_export_png(id, &handles, &mut body)?;
                     } else if kind == crate::effects::CANVAS_COPY_IMAGE_KIND {
                         self.handle_canvas_copy_image(id, &handles, &mut body)?;
+                    } else if matches!(kind, crate::print::KIND_SCENE | crate::print::KIND_PAGES) {
+                        let owner = self
+                            .surface
+                            .handle(self.surface.selected())
+                            .or_else(|| self.surface.legacy_handle())
+                            .unwrap_or(null_mut());
+                        let screen_tokens = self
+                            .surface
+                            .at(self.surface.selected())
+                            .map(|s| s.overlays().tokens().clone())
+                            .unwrap_or_else(crate::scene::tokens::SceneTokens::default_light);
+                        let viewport = (
+                            self.effects.media_snapshot().width_dip.max(320.0),
+                            self.effects.media_snapshot().height_dip.max(240.0),
+                        );
+                        if let Some(dialog) = self.effects.prepare_print(
+                            id,
+                            kind,
+                            owner,
+                            &handles,
+                            &mut body,
+                            &self.tree,
+                            &screen_tokens,
+                            viewport,
+                        )? {
+                            self.queue_dialog(dialog)?;
+                        }
                     } else {
                         self.effects
                             .start(id, kind, progress_ms, &handles, &mut body)?;
@@ -787,6 +898,30 @@ impl App {
                             let cmd = decode_scene_scroll_command(&mut body)?;
                             self.pending_scroll_commands.push(cmd);
                         }
+                        232 => {
+                            // `Tray.quit`: guard-aware quit. If `leave_guarded`, restore
+                            // the primary window and emit `"close-request"` so Roc can show
+                            // its unsaved-changes confirmation; otherwise shut down cleanly.
+                            if self.leave_guarded {
+                                self.surface.restore_primary_window(true);
+                                let primary = self.surface.selected();
+                                self.request_close(primary)?;
+                            } else {
+                                if let Some(tray) = &mut self.tray {
+                                    tray.shutdown();
+                                }
+                                self.surface.shutdown();
+                                self.finish_exit();
+                            }
+                        }
+                        233 => {
+                            // `Tray.force_quit`: immediate unconditional shutdown.
+                            if let Some(tray) = &mut self.tray {
+                                tray.shutdown();
+                            }
+                            self.surface.shutdown();
+                            self.finish_exit();
+                        }
                         _ => return Err(format!("unsupported service command {kind}")),
                     }
                     if !body.done() {
@@ -849,6 +984,31 @@ impl App {
         let sync_changes = (!full_sync()).then_some(&changes);
         self.surface
             .sync_guarded(&self.tree, sync_changes, self.dirty.dirty_map())?;
+        if let Some(tray) = self.tray.as_mut() {
+            let tray_decl = self.surface.tray_declaration();
+            let (tray_key, tokens, scale) = match tray_decl {
+                Some((win_id, key)) => {
+                    let tokens = self
+                        .surface
+                        .at(win_id)
+                        .map(|s| s.overlays().tokens().clone())
+                        .unwrap_or_else(crate::scene::tokens::SceneTokens::default_light);
+                    let dpi = self
+                        .surface
+                        .handle(win_id)
+                        .map(|h| unsafe { GetDpiForWindow(h) })
+                        .filter(|&d| d > 0)
+                        .unwrap_or(96);
+                    (Some(key), tokens, (dpi as f32) / 96.0)
+                }
+                None => (
+                    None,
+                    crate::scene::tokens::SceneTokens::default_light(),
+                    1.0,
+                ),
+            };
+            tray.sync(&self.tree, tray_key, &tokens, scale)?;
+        }
         self.reconcile_input();
         for cmd in std::mem::take(&mut self.pending_scroll_commands) {
             let _ = crate::scene::surface_bridge::dispatch_scroll_command(&cmd);
@@ -1161,6 +1321,9 @@ impl App {
 
     fn finish_exit(&mut self) {
         if self.exited() {
+            if let Some(tray) = &mut self.tray {
+                tray.shutdown();
+            }
             self.clear_input();
             self.held_input.clear();
             self.pending_events.clear();
@@ -1287,6 +1450,30 @@ impl App {
         };
         self.deliver_scene_events(vec![ev])?;
         Ok(true)
+    }
+
+    fn now_placement_ms(&self) -> u64 {
+        self.started_instant.elapsed().as_millis() as u64
+    }
+
+    fn deliver_window_placement(
+        &mut self,
+        id: Key,
+        placement: host_desktop::placement::WindowPlacement,
+    ) -> Result<()> {
+        let Some(wrapper) = self.surface.placement_target(&self.tree, id) else {
+            return Ok(());
+        };
+        let payload = format!(
+            "{},{},{},{},{},{}",
+            placement.x,
+            placement.y,
+            placement.width,
+            placement.height,
+            placement.mode.as_wire_str(),
+            placement.dpi
+        );
+        self.deliver_control_event(wrapper, "window-placement", payload)
     }
 
     fn deliver_control_event(
@@ -2074,6 +2261,24 @@ fn run() -> Result<i32> {
     let _com = crate::win32::com::Apartment::sta()
         .map_err(|error| format!("initialize Windows COM STA: {error}"))?;
     let _ole = crate::win32::com::Apartment::ole().ok();
+    let preloaded = if mode != ExecutionMode::Scenario {
+        crate::grants::startup(Engine::register)?;
+        let declarations = Declarations::decode(&Engine::declarations()?)?;
+        let raw_args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .filter_map(|s| s.into_string().ok())
+            .collect();
+        let launch_policy = launch_policy_from_declarations(&declarations)?;
+        match crate::single_instance::acquire_or_forward(false, &raw_args, &launch_policy)? {
+            crate::single_instance::StartupRole::Primary(guard) => Some((declarations, guard)),
+            crate::single_instance::StartupRole::SecondaryForwarded => {
+                stop_recording(mode, &Ok(0));
+                return Ok(0);
+            }
+        }
+    } else {
+        None
+    };
     register_class()?;
     let title = app_name();
     let window = create_window(&title)?;
@@ -2082,7 +2287,7 @@ fn run() -> Result<i32> {
             .ok_or("launch scenario executables through windows.roc test or record")?;
         spec_run::run(window, &PathBuf::from(path)).map(|()| 0)
     } else {
-        mount(window, None).and_then(|()| run_message_loop(mode))
+        mount_with_preloaded(window, None, preloaded).and_then(|()| run_message_loop(mode))
     };
     clear_app();
     crate::scene::compositor::reset_shared_dcomp();
@@ -2508,11 +2713,32 @@ fn route_key(message: &MSG) -> Result<(HWND, bool, bool)> {
     })
 }
 
+fn launch_policy_from_declarations(
+    declarations: &Declarations,
+) -> Result<host_desktop::launch::LaunchPolicy> {
+    Ok(host_desktop::launch::LaunchPolicy {
+        url_schemes: declarations.url_schemes.clone(),
+        accept_launch_files: declarations.accept_launch_files,
+        max_launch_files: host_desktop::launch::MAX_LAUNCH_FILES,
+    })
+}
+
 fn mount(window: OwnedWindow, options: Option<SpecOptions>) -> Result<()> {
+    mount_with_preloaded(window, options, None)
+}
+
+fn mount_with_preloaded(
+    window: OwnedWindow,
+    options: Option<SpecOptions>,
+    preloaded: Option<(
+        Declarations,
+        Option<crate::single_instance::SingleInstanceGuard>,
+    )>,
+) -> Result<()> {
     let (pending_a11y, pending_announcements) = APP.with(|state| {
         // The borrow suppresses synchronous notifications during mount.
         let mut state = state.borrow_mut();
-        let mut app = App::start(window, options)?;
+        let mut app = App::start(window, options, preloaded)?;
         let a11y = app.take_pending_a11y();
         let announcements = app.take_pending_announcements();
         *state = Some(app);
@@ -2844,6 +3070,9 @@ pub(crate) unsafe extern "system" fn window_proc(
         }
         match message {
             WM_CLOSE
+            | WM_ENDSESSION
+            | WM_SYSCOMMAND
+            | WM_MOVE
             | WM_COMMAND
             | WM_CONTEXTMENU
             | WM_NOTIFY
@@ -2915,10 +3144,68 @@ pub(crate) unsafe extern "system" fn window_proc(
                         }
                         match message {
                             WM_CLOSE => {
+                                if !app.driven
+                                    && let Some(placement) = app.surface.on_window_close_flush(id)
+                                {
+                                    app.deliver_window_placement(id, placement)?;
+                                }
                                 if let Some(surface) = app.surface.at_mut(id) {
                                     surface.overlays_mut().dismiss_all();
                                 }
                                 app.request_close(id)?;
+                            }
+                            WM_ENDSESSION => {
+                                if wparam != 0 {
+                                    if !app.driven
+                                        && let Some(placement) =
+                                            app.surface.on_window_close_flush(id)
+                                    {
+                                        let _ = app.deliver_window_placement(id, placement);
+                                    }
+                                    if let Some(tray) = &mut app.tray {
+                                        tray.shutdown();
+                                    }
+                                }
+                                return Ok(false);
+                            }
+                            WM_SYSCOMMAND => {
+                                if !app.driven
+                                    && (wparam & 0xFFF0) as u32 == SC_MINIMIZE
+                                    && let Some(wrapper) =
+                                        app.surface.minimize_target(&app.tree, id)
+                                {
+                                    app.deliver_control_event(
+                                        wrapper,
+                                        "minimize-request",
+                                        String::new(),
+                                    )?;
+                                    return Ok(true);
+                                }
+                                return Ok(false);
+                            }
+                            WM_MOVE => {
+                                if !app.driven {
+                                    let now_ms = app.now_placement_ms();
+                                    if let Some(placement) =
+                                        app.surface.on_placement_changed(id, now_ms)
+                                    {
+                                        app.deliver_window_placement(id, placement)?;
+                                    }
+                                }
+                                return Ok(false);
+                            }
+                            WM_TIMER
+                                if wparam
+                                    == host_desktop::placement::PLACEMENT_DEBOUNCE_TIMER_ID =>
+                            {
+                                if !app.driven {
+                                    let now_ms = app.now_placement_ms();
+                                    if let Some(placement) =
+                                        app.surface.on_placement_timer(id, now_ms)
+                                    {
+                                        app.deliver_window_placement(id, placement)?;
+                                    }
+                                }
                             }
                             WM_COMMAND
                                 if lparam == 0
@@ -2956,6 +3243,14 @@ pub(crate) unsafe extern "system" fn window_proc(
                                         app.sync_media_snapshot();
                                     }
                                 }
+                                if !app.driven {
+                                    let now_ms = app.now_placement_ms();
+                                    if let Some(placement) =
+                                        app.surface.on_placement_changed(id, now_ms)
+                                    {
+                                        app.deliver_window_placement(id, placement)?;
+                                    }
+                                }
                             }
                             WM_DPICHANGED => {
                                 let rect = &*(lparam as *const RECT);
@@ -2973,6 +3268,14 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 }
                                 app.surface.sync_icons(id);
                                 app.sync_system_facts()?;
+                                if !app.driven {
+                                    let now_ms = app.now_placement_ms();
+                                    if let Some(placement) =
+                                        app.surface.on_placement_changed(id, now_ms)
+                                    {
+                                        app.deliver_window_placement(id, placement)?;
+                                    }
+                                }
                             }
                             WM_DROPFILES if !app.driven => {
                                 let (point, files) = paths.unwrap_or_default();
@@ -2989,12 +3292,31 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 app.dirty.bump_focus();
                                 return Ok(false);
                             }
-                            WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
+                            WM_ENTERMENULOOP => {
                                 app.modal_depth = app.modal_depth.saturating_add(1);
                                 return Ok(false);
                             }
-                            WM_EXITMENULOOP | WM_EXITSIZEMOVE => {
+                            WM_ENTERSIZEMOVE => {
+                                app.modal_depth = app.modal_depth.saturating_add(1);
+                                if !app.driven {
+                                    app.surface.on_enter_size_move(id);
+                                }
+                                return Ok(false);
+                            }
+                            WM_EXITMENULOOP => {
                                 app.modal_depth = app.modal_depth.saturating_sub(1);
+                                return Ok(false);
+                            }
+                            WM_EXITSIZEMOVE => {
+                                app.modal_depth = app.modal_depth.saturating_sub(1);
+                                if !app.driven {
+                                    let now_ms = app.now_placement_ms();
+                                    if let Some(placement) =
+                                        app.surface.on_exit_size_move(id, now_ms)
+                                    {
+                                        app.deliver_window_placement(id, placement)?;
+                                    }
+                                }
                                 return Ok(false);
                             }
                             WM_CANCELMODE => {
@@ -3395,6 +3717,15 @@ mod turn_tests {
             ("TURN_COMPLETE", TURN_COMPLETE),
             ("SCENE_A11Y_ACTION", SCENE_A11Y_ACTION),
             ("SCENE_CHILD_EVENTS", crate::scene::SCENE_CHILD_EVENTS),
+            ("TRAY_CALLBACK", crate::tray::TRAY_CALLBACK),
+            (
+                "TRAY_MENU_DISMISS_SYNC",
+                crate::tray::TRAY_MENU_DISMISS_SYNC,
+            ),
+            (
+                "SINGLE_INSTANCE_WAKE",
+                crate::single_instance::SINGLE_INSTANCE_WAKE,
+            ),
         ];
         for (i, (name, id)) in ids.iter().enumerate() {
             for (other, other_id) in &ids[i + 1..] {
@@ -3472,6 +3803,10 @@ mod turn_tests {
             idle_ticks: 0,
             sentry: None,
             probes: recording::SyncProbes::default(),
+            leave_guarded: false,
+            tray: None,
+            single_instance: None,
+            started_instant: std::time::Instant::now(),
             script: Some(Box::new(|event| {
                 let mut out = vec![0];
                 if let Event::Turn {
@@ -4697,6 +5032,10 @@ mod turn_tests {
             idle_ticks: 0,
             sentry: None,
             probes: recording::SyncProbes::default(),
+            leave_guarded: false,
+            tray: None,
+            single_instance: None,
+            started_instant: std::time::Instant::now(),
             script: Some(Box::new(|_| vec![0])),
         };
 
@@ -6073,6 +6412,8 @@ mod turn_tests {
                 regional: crate::spec::regional::Regional::default(),
                 machine_id: None,
                 worker_limit: 4,
+                launch_url: None,
+                launch_files: Vec::new(),
             })
             .unwrap();
         let received = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u32, String)>::new()));
@@ -6506,6 +6847,10 @@ mod turn_tests {
             idle_ticks: 0,
             sentry: None,
             probes: recording::SyncProbes::default(),
+            leave_guarded: false,
+            tray: None,
+            single_instance: None,
+            started_instant: std::time::Instant::now(),
             script: None,
         };
         let spec_dir = std::env::temp_dir().join("roc-single-surface-spec-test");
@@ -6523,6 +6868,8 @@ mod turn_tests {
                 regional: crate::spec::regional::Regional::default(),
                 machine_id: None,
                 worker_limit: 4,
+                launch_url: None,
+                launch_files: Vec::new(),
             })
             .unwrap();
 

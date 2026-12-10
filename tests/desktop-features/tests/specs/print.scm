@@ -1,0 +1,15 @@
+(test "stubbed printing renders scene pixels on white paper and handles ranges and cancel"
+  (steps
+    (stub-print ok 2)
+    (click (button "Print Scene"))
+    (expect-text (test-id "print-result") "printed:1:2")
+    (expect-printed "Desktop Scene" 1 2)
+    (expect-print-pixel 1 0 0 "#FFFFFF")
+    (expect-print-pixel 1 550 750 "#CC2010")
+    (stub-print cancelled)
+    (click (button "Print Scene"))
+    (expect-text (test-id "print-result") "err:Cancelled")
+    (stub-print ok 1 "2")
+    (click (button "Print Pages"))
+    (expect-text (test-id "print-result") "printed:1:1")
+    (expect-printed "Desktop Pages" 1 1)))

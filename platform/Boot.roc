@@ -1,3 +1,6 @@
+import engine.EngineHost
+import FileInternal
+
 ## Boot environment facts and declaration limits for Windows programs. Neither
 ## an entry route nor the reactive store is needed to encode or decode these values.
 Boot := [].{
@@ -69,6 +72,7 @@ Boot := [].{
 		LanguageTooLong,
 		ZoneOffsetCountOutOfRange,
 		InvalidZone(ZoneError),
+		LaunchFiles(FileInternal.WireError),
 	]
 
 	## Reason a specific boot section failed validation or decoding.
@@ -92,6 +96,9 @@ Boot := [].{
 
 	## Validation errors for declared environment variable names.
 	EnvCatalogueError : [TooManyVars(Str), InvalidVarName(Str), DuplicateVar(Str)]
+
+	## Validation errors for declared custom URL schemes.
+	UrlSchemeCatalogueError : [TooManySchemes(Str), InvalidScheme(Str), ForbiddenScheme(Str), DuplicateScheme(Str)]
 
 	## Validation errors for boot storage and environment keys against declarations.
 	KeyCheckError : [UndeclaredLocalKey(Str), UndeclaredSessionKey(Str), UndeclaredEnvVar(Str)]
@@ -141,6 +148,15 @@ Boot := [].{
 		DuplicateVar(name) => "contract: environment variable ${Str.inspect(name)} is declared twice"
 	}
 
+	## Format a [UrlSchemeCatalogueError] for a contract diagnostic.
+	format_url_scheme_catalogue_error : UrlSchemeCatalogueError -> Str
+	format_url_scheme_catalogue_error = |err| match err {
+		TooManySchemes(scheme) => "contract: more than 16 declared URL schemes (scheme ${Str.inspect(scheme)} is over the bound)"
+		InvalidScheme(scheme) => "contract: URL scheme ${Str.inspect(scheme)} must be 2 to 32 ASCII bytes matching [a-z][a-z0-9+.-]*"
+		ForbiddenScheme(scheme) => "contract: URL scheme ${Str.inspect(scheme)} is reserved and cannot be claimed as a custom app scheme"
+		DuplicateScheme(scheme) => "contract: URL scheme ${Str.inspect(scheme)} is declared twice"
+	}
+
 	## Format a [KeyCheckError] for a contract diagnostic.
 	format_key_check_error : KeyCheckError -> Str
 	format_key_check_error = |err| match err {
@@ -178,6 +194,8 @@ Boot := [].{
 	## environment request samples again, and timers supply time through Fired.
 	Facts := {
 		url : Str ?? "/",
+		launch_files : List(FileInternal.File) ?? [],
+		launch_files_refused : U64 ?? 0,
 		storage : List((Str, Str)) ?? [],
 		online : Bool ?? True,
 		visible : Bool ?? True,
@@ -201,15 +219,32 @@ Boot := [].{
 	## `with_workers`. Defaults let a caller name only what differs. `zone_days`
 	## declares the zone probe span on each side of mount (default 366, at most
 	## 7305); zero requests only the offset at mount.
-	ProgramProps := { storage_keys : List(Str) ?? [], max_inflight : U64 ?? 32, media : List(Str) ?? [], zone_days : U16 ?? 366, session_keys : List(Str) ?? [], env_vars : List(Str) ?? [] }
+	ProgramProps := {
+		storage_keys : List(Str) ?? [],
+		max_inflight : U64 ?? 32,
+		media : List(Str) ?? [],
+		zone_days : U16 ?? 366,
+		session_keys : List(Str) ?? [],
+		env_vars : List(Str) ?? [],
+		url_schemes : List(Str) ?? [],
+		launch_files : [IgnoreLaunchFiles, AcceptLaunchFiles] ?? IgnoreLaunchFiles,
+	}
 
 	## Decode app-visible boot sections after the engine framing has been separated.
 	read_environment : List(U8), List(Str) -> Try(Facts, EnvironmentError)
-	read_environment = |bytes, queries| {
+	read_environment = |bytes, queries| Boot.read_environment_with_handles(bytes, queries, [])
+
+	## Decode app-visible boot sections alongside any staged cold-launch file handles
+	## (section 16 `launch-files`).
+	read_environment_with_handles : List(U8), List(Str), List(EngineHost.HostHandle) -> Try(Facts, EnvironmentError)
+	read_environment_with_handles = |bytes, queries, launch_handles| {
 		initial : Facts
 		initial = { media: queries.map(|query| (query, False)) }
 		var $boot = initial
 		if bytes.is_empty() {
+			if !launch_handles.is_empty() {
+				return Err(SectionError({ tag: 16, name: "launch-files", reason: MissingSection }))
+			}
 			return Ok($boot)
 		}
 		var $at = 0.U64
@@ -228,6 +263,19 @@ Boot := [].{
 			}
 			$boot = (section.read)($boot, bytes.sublist({ start, len: length.to_u64() })) ? |reason| SectionError({ tag: section.tag, name: section.name, reason: Body(reason) })
 			$at = start + length.to_u64()
+		}
+		if $at < bytes.len() and bytes.get($at) == Ok(16) {
+			length = boot_u32(bytes, $at + 1) ? |_| SectionError({ tag: 16, name: "launch-files", reason: TruncatedLength })
+			start = $at + 5
+			if length.to_u64() > bytes.len() - start {
+				return Err(SectionError({ tag: 16, name: "launch-files", reason: TruncatedBody }))
+			}
+			body = bytes.sublist({ start, len: length.to_u64() })
+			received = FileInternal.decode_received(body, launch_handles) ? |err| SectionError({ tag: 16, name: "launch-files", reason: Body(LaunchFiles(err)) })
+			$boot = { ..$boot, launch_files: received.files, launch_files_refused: received.refused }
+			$at = start + length.to_u64()
+		} else if !launch_handles.is_empty() {
+			return Err(SectionError({ tag: 16, name: "launch-files", reason: MissingSection }))
 		}
 		if $at != bytes.len() {
 			return Err(TrailingBytes)
@@ -259,7 +307,15 @@ Boot := [].{
 		body = boot.session.fold(put_u32([if (boot.session_available) 1 else 0], boot.session.len().to_u32_wrap()), |bytes, (key, value)| put_str(put_str(bytes, key), value))
 		session_bytes = put_section(zone_bytes, 11, body)
 		env_body = boot.env.fold(put_u32([], boot.env.len().to_u32_wrap()), |bytes, (key, value)| put_str(put_str(bytes, key), value))
-		put_section(session_bytes, 12, env_body)
+		with_env = put_section(session_bytes, 12, env_body)
+		launch_body = boot.launch_files.fold(
+			put_u32(put_u32([], boot.launch_files.len().to_u32_wrap()), boot.launch_files_refused.to_u32_wrap()),
+			|bytes, file| {
+				parts = FileInternal.file_parts(file)
+				put_str(put_str(put_u64(bytes, parts.size), parts.name), parts.mime)
+			},
+		)
+		put_section(with_env, 16, launch_body)
 	}
 
 	## The boot value of a declared storage key, or `Missing` if it has none.
@@ -291,6 +347,11 @@ Boot := [].{
 		Ok((_, matches)) => Ok(matches)
 		Err(_) => Err(Undeclared)
 	}
+
+	## The allowlisted custom-scheme launch URL passed to the application at startup,
+	## or `NoUrl` when launched normally (default location `"/"`).
+	boot_url : Facts -> Try(Str, [NoUrl])
+	boot_url = |boot| if (boot.url == "/" or boot.url.is_empty()) Err(NoUrl) else Ok(boot.url)
 
 	## Validate program text before mounting: at most 32 distinct nonempty
 	## media queries, each no longer than 256 UTF-8 bytes.
@@ -334,6 +395,33 @@ Boot := [].{
 		Ok(names)
 	}
 
+	## Validate declared custom URL schemes before mounting: at most 16 distinct
+	## lowercase ASCII schemes, 2 to 32 bytes matching `[a-z][a-z0-9+.-]*`,
+	## excluding built-in and dangerous OS/web schemes.
+	url_scheme_catalogue : List(Str) -> Try(List(Str), UrlSchemeCatalogueError)
+	url_scheme_catalogue = |schemes| {
+		var $seen = []
+		var $out = []
+		for scheme in schemes {
+			if $seen.len() >= 16 {
+				return Err(TooManySchemes(scheme))
+			}
+			lower = ascii_lower(scheme)
+			if !valid_url_scheme(lower) {
+				return Err(InvalidScheme(scheme))
+			}
+			if forbidden_url_schemes.contains(lower) {
+				return Err(ForbiddenScheme(lower))
+			}
+			if $seen.contains(lower) {
+				return Err(DuplicateScheme(lower))
+			}
+			$seen = $seen.append(lower)
+			$out = $out.append(lower)
+		}
+		Ok($out)
+	}
+
 	## Check storage and environment variable membership after parsing, while the
 	## declared key sets are available. The boot decoder never invents a key or value.
 	check_keys : Facts, { local_keys : List(Str), session_keys : List(Str), env_vars : List(Str) } -> Try({}, KeyCheckError)
@@ -366,6 +454,7 @@ format_section_body_error = |err| match err {
 	LanguageTooLong => "language exceeds 64 UTF-8 bytes"
 	ZoneOffsetCountOutOfRange => "expected 1 to 128 zone offsets"
 	InvalidZone(zone_err) => Boot.format_zone_error(zone_err)
+	LaunchFiles(wire_err) => FileInternal.format_wire_error(wire_err)
 }
 
 put_u32 : List(U8), U32 -> List(U8)
@@ -664,6 +753,42 @@ check_boot_keys = |boot, keys| {
 ascii_upper : Str -> Str
 ascii_upper = |text| Str.from_utf8(text.to_utf8().map(|byte| if (byte >= 'a' and byte <= 'z') byte - 32 else byte)) ?? crash "internal: Boot.ascii_upper: ASCII case conversion preserves UTF-8"
 
+ascii_lower : Str -> Str
+ascii_lower = |text| Str.from_utf8(text.to_utf8().map(|byte| if (byte >= 'A' and byte <= 'Z') byte + 32 else byte)) ?? crash "internal: Boot.ascii_lower: ASCII case conversion preserves UTF-8"
+
+forbidden_url_schemes : List(Str)
+forbidden_url_schemes = [
+	"http",
+	"https",
+	"file",
+	"ftp",
+	"ws",
+	"wss",
+	"data",
+	"javascript",
+	"vbscript",
+	"mailto",
+	"tel",
+	"ms-settings",
+	"ms-windows-store",
+	"shell",
+	"cmd",
+	"powershell",
+]
+
+valid_url_scheme : Str -> Bool
+valid_url_scheme = |scheme| {
+	bytes = scheme.to_utf8()
+	if bytes.len() < 2 or bytes.len() > 32 {
+		return False
+	}
+	first = bytes.get(0) ?? 0
+	if !(first >= 'a' and first <= 'z') {
+		return False
+	}
+	bytes.drop_first(1).all(|b| (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '+' or b == '.' or b == '-')
+}
+
 valid_env_name : Str -> Bool
 valid_env_name = |name| {
 	bytes = name.to_utf8()
@@ -887,3 +1012,36 @@ expect {
 
 read_default : List(U8) -> Try(Boot.Facts, Boot.EnvironmentError)
 read_default = |bytes| Boot.read_environment(bytes, [])
+
+## URL scheme catalogue normalizes case, caps count, and blocks forbidden OS/web schemes.
+expect {
+	var $full = []
+	for index in 0.U64..<16 {
+		$full = $full.append("s${index.to_str()}")
+	}
+	[
+		Boot.url_scheme_catalogue(["MyApp", "roc-todos+v2.1"]) == Ok(["myapp", "roc-todos+v2.1"]),
+		Boot.url_scheme_catalogue($full).is_ok(),
+		Boot.url_scheme_catalogue($full.append("s16")) == Err(TooManySchemes("s16")),
+		Boot.url_scheme_catalogue(["c"]) == Err(InvalidScheme("c")),
+		Boot.url_scheme_catalogue(["1bad"]) == Err(InvalidScheme("1bad")),
+		Boot.url_scheme_catalogue(["my_app"]) == Err(InvalidScheme("my_app")),
+		Boot.url_scheme_catalogue(["HTTPS"]) == Err(ForbiddenScheme("https")),
+		Boot.url_scheme_catalogue(["file"]) == Err(ForbiddenScheme("file")),
+		Boot.url_scheme_catalogue(["powershell"]) == Err(ForbiddenScheme("powershell")),
+		Boot.url_scheme_catalogue(["myapp", "MYAPP"]) == Err(DuplicateScheme("myapp")),
+	]
+		== List.repeat(True, 10)
+}
+
+## Boot section 16 decodes cold-launch file handles and refused count alongside handles.
+expect {
+	blob = EngineHost.handle_from_box(Box.box(0x1010001.U64))
+	file = FileInternal.blob_snapshot(blob, { name: "notes.txt", mime: "text/plain", size: 99 })
+	boot : Boot.Facts
+	boot = { url: "myapp://open", launch_files: [file], launch_files_refused: 2 }
+	encoded = Boot.write_environment(boot)
+	decoded = Boot.read_environment_with_handles(encoded, [], [blob])?
+	decoded == boot
+		and Boot.read_environment_with_handles(encoded, [], []).is_err()
+}

@@ -1532,6 +1532,8 @@ mod tests {
                 regional: Default::default(),
                 machine_id: None,
                 worker_limit: 2,
+                launch_url: None,
+                launch_files: Vec::new(),
             })
             .unwrap();
         if scheduler::env_budget_override_mib().is_none() {
@@ -1557,6 +1559,8 @@ mod tests {
                 regional: Default::default(),
                 machine_id: None,
                 worker_limit: 1,
+                launch_url: None,
+                launch_files: Vec::new(),
             })
             .unwrap();
 

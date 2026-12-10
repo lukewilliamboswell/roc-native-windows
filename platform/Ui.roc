@@ -12,6 +12,7 @@ import FluentPickers
 import IconInternal
 import Primitive
 import ServiceWire
+import Tray
 
 ## Native Fluent 2 Windows controls, layout containers, dialogs, and packaged assets.
 ##
@@ -20,6 +21,50 @@ import ServiceWire
 ## `Ui.hstack`, and display content with `Ui.text`, `Ui.button`, and `Ui.text_field`.
 Ui := [].{
 
+	## Visibility state of a top-level `Ui.window`.
+	## `Hidden` hides the window without destroying it (for example hide-to-tray),
+	## keeping `Engine.guard_leave` and the application running.
+	WindowVisibility : [Visible, Hidden, Minimized]
+
+	## Presentation mode reported by `on_placement_change`.
+	WindowMode : [Normal, Maximized, Minimized, Fullscreen]
+
+	## Normal restored geometry, mode, and effective monitor DPI reported by `on_placement_change`.
+	## `x` and `y` are virtual-screen physical pixels (matching `WindowStartup.At`);
+	## `width` and `height` are client DIPs in `1..=16384` (matching `WindowStartup.Size`).
+	WindowPlacement : {
+		x : I32,
+		y : I32,
+		width : U32,
+		height : U32,
+		mode : WindowMode,
+		dpi : U32,
+	}
+
+	## Decode a host `"window-placement"` payload (`"<x>,<y>,<width>,<height>,<mode>,<dpi>"`).
+	decode_window_placement : Str -> Try(WindowPlacement, [InvalidPlacementPayload])
+	decode_window_placement = |raw| match raw.split_on(",") {
+		[x_s, y_s, w_s, h_s, mode_s, dpi_s] => {
+			x = I32.from_str(x_s) ? |_| InvalidPlacementPayload
+			y = I32.from_str(y_s) ? |_| InvalidPlacementPayload
+			width = U32.from_str(w_s) ? |_| InvalidPlacementPayload
+			height = U32.from_str(h_s) ? |_| InvalidPlacementPayload
+			dpi = U32.from_str(dpi_s) ? |_| InvalidPlacementPayload
+			mode = match mode_s {
+				"normal" => Normal
+				"maximized" => Maximized
+				"minimized" => Minimized
+				"fullscreen" => Fullscreen
+				_ => return Err(InvalidPlacementPayload)
+			}
+			if width == 0 or width > 16384 or height == 0 or height > 16384 or dpi == 0 {
+				return Err(InvalidPlacementPayload)
+			}
+			Ok({ x, y, width, height, mode, dpi })
+		}
+		_ => Err(InvalidPlacementPayload)
+	}
+
 	WindowProps(ctx) := {
 		appearance : Signal(ctx, AppearanceProps) ?? Engine.const({}),
 		status_bar : [NoStatusBar, StatusBar(StatusBarProps(ctx))] ?? NoStatusBar,
@@ -27,6 +72,10 @@ Ui := [].{
 		title : Signal(ctx, WindowTitle) ?? Engine.const(AppTitle),
 		close : [UseDefaultClose, Handle(HandlerOf(ctx, {}))] ?? UseDefaultClose,
 		startup : WindowStartup ?? {},
+		visibility : Signal(ctx, WindowVisibility) ?? Engine.const(Visible),
+		on_minimize : [UseDefaultMinimize, Handle(HandlerOf(ctx, {}))] ?? UseDefaultMinimize,
+		on_placement_change : [IgnorePlacement, Handle(HandlerOf(ctx, WindowPlacement))] ?? IgnorePlacement,
+		tray : [NoTray, Tray(Tray.Props(ctx))] ?? NoTray,
 	}
 
 	## Apply placement once when a top-level window opens. At uses virtual-screen pixels.
@@ -113,11 +162,50 @@ Ui := [].{
 				),
 			]
 		}
+		tray_chrome = match props.tray {
+			NoTray => []
+			Tray(tray_props) => {
+				tray_menu = match tray_props.menu {
+					NoMenu => []
+					Menu(menu_props) => [
+						Engine.element(
+							"ui-tray-menu",
+							[],
+							[
+								FluentOverlays.hosted_menu_surface(
+									{
+										reference: "tray-menu-${tray_props.key}",
+										open: menu_props.open,
+										on_dismiss: menu_props.on_dismiss,
+										label: menu_props.label,
+										placement: Cursor,
+									},
+									menu_props.items,
+								),
+							],
+						),
+					]
+				}
+				[
+					Engine.element(
+						"ui-tray",
+						[
+							Engine.attr("tray-key", tray_props.key),
+							Engine.attr_s("tray-icon", tray_props.icon.map(Tray.encode_icon_source)),
+							Engine.attr_s("tray-tooltip", tray_props.tooltip),
+							tray_event_listener(tray_props.on_event),
+						],
+						tray_menu,
+					),
+				]
+			}
+		}
 		attrs = [
 			Engine.attr_s("appearance", props.appearance.map(appearance_word)),
 			Engine.attr_s("backdrop", props.appearance.map(|appearance| backdrop_word(appearance.backdrop))),
 			Engine.attr_s("taskbar-progress", props.taskbar_progress.map(progress_word)),
 			Engine.attr_s("window-title", props.title.map(window_title)),
+			Engine.attr_s("window-visibility", props.visibility.map(window_visibility_word)),
 			Engine.attr(
 				"startup-position",
 				match props.startup.position {
@@ -143,11 +231,19 @@ Ui := [].{
 				},
 			),
 		]
-		listeners = match props.close {
+		with_close = match props.close {
 			UseDefaultClose => attrs
 			Handle(handler) => attrs.append(close_listener(handler))
 		}
-		Engine.element("ui-window", listeners, [body].concat(chrome))
+		with_minimize = match props.on_minimize {
+			UseDefaultMinimize => with_close
+			Handle(handler) => with_close.append(minimize_listener(handler))
+		}
+		listeners = match props.on_placement_change {
+			IgnorePlacement => with_minimize
+			Handle(handler) => with_minimize.append(placement_listener(handler))
+		}
+		Engine.element("ui-window", listeners, [body].concat(chrome).concat(tray_chrome))
 	}
 
 	## Reference an asset declared in the app's assets.json catalog.
@@ -3134,8 +3230,36 @@ window_title = |title| match title {
 	Title(text) => "text:${text}"
 }
 
+window_visibility_word : Ui.WindowVisibility -> Str
+window_visibility_word = |vis| match vis {
+	Visible => "visible"
+	Hidden => "hidden"
+	Minimized => "minimized"
+}
+
 close_listener : HandlerOf(ctx, {}) -> Engine.Attr(ctx)
 close_listener = |handler| Engine.on("close-request", handler.from_payload_by(Engine.const({}), |_, _| {}))
+
+minimize_listener : HandlerOf(ctx, {}) -> Engine.Attr(ctx)
+minimize_listener = |handler| Engine.on("minimize-request", handler.from_payload_by(Engine.const({}), |_, _| {}))
+
+placement_listener : HandlerOf(ctx, Ui.WindowPlacement) -> Engine.Attr(ctx)
+placement_listener = |handler| Engine.on(
+	"window-placement",
+	handler.from_payload_by(
+		Engine.const({}),
+		|_, raw| Ui.decode_window_placement(raw) ?? crash "contract: malformed window-placement payload",
+	),
+)
+
+tray_event_listener : HandlerOf(ctx, Tray.Event) -> Engine.Attr(ctx)
+tray_event_listener = |handler| Engine.on(
+	"tray-event",
+	handler.from_payload_by(
+		Engine.const({}),
+		|_, raw| Tray.decode_event(raw) ?? crash "contract: malformed tray-event payload",
+	),
+)
 
 pointer_handler : [Down, Move, Up, Cancel], [NoHandler, Handle(HandlerOf(ctx, Engine.Pointer))] -> List(Engine.Attr(ctx))
 pointer_handler = |phase, binding| match binding {
@@ -4102,4 +4226,21 @@ expect {
 		and ui_wire_contains(bytes, "overlay-gap-dip")
 		and ui_wire_contains(bytes, "120,64,12,12")
 		and ui_wire_contains(bytes, "window")
+}
+
+## `Ui.decode_window_placement` parses negative multi-monitor coordinates and all four window modes,
+## while rejecting out-of-range DIP sizes, zero DPI, and malformed payloads.
+expect {
+	[
+		Ui.decode_window_placement("-1200,80,1024,720,maximized,144") == Ok({ x: -1200, y: 80, width: 1024, height: 720, mode: Maximized, dpi: 144 }),
+		Ui.decode_window_placement("0,0,800,600,normal,96") == Ok({ x: 0, y: 0, width: 800, height: 600, mode: Normal, dpi: 96 }),
+		Ui.decode_window_placement("10,-40,1280,720,minimized,120") == Ok({ x: 10, y: -40, width: 1280, height: 720, mode: Minimized, dpi: 120 }),
+		Ui.decode_window_placement("0,0,1920,1080,fullscreen,192") == Ok({ x: 0, y: 0, width: 1920, height: 1080, mode: Fullscreen, dpi: 192 }),
+		Ui.decode_window_placement("1,2,0,100,normal,96") == Err(InvalidPlacementPayload),
+		Ui.decode_window_placement("1,2,16385,100,normal,96") == Err(InvalidPlacementPayload),
+		Ui.decode_window_placement("1,2,100,100,normal,0") == Err(InvalidPlacementPayload),
+		Ui.decode_window_placement("1,2,100,100,bogus,96") == Err(InvalidPlacementPayload),
+		Ui.decode_window_placement("1,2,100") == Err(InvalidPlacementPayload),
+	]
+		== List.repeat(True, 9)
 }

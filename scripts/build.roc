@@ -31,7 +31,7 @@ variant_specs = [("examples/tcp", "tests/dev", "dev")]
 
 # Apps that exist only for their specs: checked, built and run with the
 # examples, never shipped. `cmd-ungranted` uses `Cmd` without the grant.
-test_apps = ["tests/native-input", "tests/cmd-ungranted"]
+test_apps = ["tests/native-input", "tests/cmd-ungranted", "tests/desktop-features"]
 
 windows_targets = [
 	{ roc: "x64mingw", rust: "x86_64-pc-windows-gnullvm", zig: "x86_64-windows-gnu" },
@@ -102,6 +102,7 @@ BuildError : [
 	UnexpectedD3dImports(Str),
 	UnexpectedTcpImports({ dll : Str, path : Str }),
 	UnexpectedProcessImports({ name : Str, path : Str }),
+	UnexpectedDesktopImports({ name : Str, path : Str }),
 	ZigVersionReadFailed(Str),
 	WrongZigVersion,
 	ZigProbeRunFailed(Str),
@@ -145,6 +146,7 @@ format_build_error = |err| match err {
 	UnexpectedD3dImports(path) => "Unexpected Direct3D import configuration: ${path}"
 	UnexpectedTcpImports({ dll, path }) => "Unexpected TCP import configuration (${dll}): ${path}"
 	UnexpectedProcessImports({ name, path }) => "Unexpected process launcher configuration (${name}): ${path}"
+	UnexpectedDesktopImports({ name, path }) => "Unexpected desktop integration import configuration (${name}): ${path}"
 	ZigVersionReadFailed(detail) => "Could not determine the Zig version: ${detail}"
 	WrongZigVersion => "Use Zig ${zig_version} for the Windows runtime"
 	ZigProbeRunFailed(detail) => "Could not run the Zig link probe: ${detail}"
@@ -521,7 +523,7 @@ check_glue! = |roc| {
 	step!("roc-stable", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
 }
 
-pure_crates = ["host-a11y", "host-cmd", "host-handles", "host-net", "host-policy", "host-reactor", "host-scene", "host-scheduler", "host-spec-io"]
+pure_crates = ["host-a11y", "host-cmd", "host-desktop", "host-handles", "host-net", "host-policy", "host-reactor", "host-scene", "host-scheduler", "host-spec-io"]
 
 # Pure workspace cores must never depend on `windows` or `windows-sys`
 # (directly or transitively) so they stay testable on every host OS.
@@ -754,7 +756,27 @@ build! = |roc| {
 	}
 	app_tool!(roc, "tests/native-input", ["build", "--target", "x64mingw", "--profile", "size"])?
 	check_linked_features!("tests/native-input/build/x64mingw/native-input.exe", "native-input")?
+	app_tool!(roc, "tests/desktop-features", ["build", "--target", "x64mingw", "--profile", "size"])?
+	check_linked_features!("tests/desktop-features/build/x64mingw/desktop-features.exe", "desktop-features")?
 	Ok({})
+}
+
+contains_utf16le : List(U8), Str -> Bool
+contains_utf16le = |haystack, ascii_needle| {
+	needle = ascii_needle.to_utf8().fold([], |acc, b| acc.append(b).append(0))
+	nlen = needle.len()
+	if nlen == 0 or nlen > haystack.len() {
+		return Bool.False
+	}
+	limit = haystack.len() - nlen + 1
+	var $i = 0.U64
+	while $i < limit {
+		if haystack.get($i) == needle.get(0) and haystack.sublist({ start: $i, len: nlen }) == needle {
+			return Bool.True
+		}
+		$i = $i + 1
+	}
+	Bool.False
 }
 
 check_linked_features! = |path, example| {
@@ -790,6 +812,31 @@ check_linked_features! = |path, example| {
 		if text.contains(name) != cmd {
 			return Err(UnexpectedProcessImports({ name, path }))
 		}
+	}
+	# Windows desktop integration features (Tray, Notifications, Print,
+	# SingleInstance) are vtable-gated behind their respective `Grants.*`
+	# entries (D11): only `tests/desktop-features` grants them here, so they
+	# must be linked there and dead-stripped from every other app (including
+	# `starter.exe`).
+	desktop = example == "desktop-features"
+	if dlls.contains("comdlg32.dll") != desktop {
+		return Err(UnexpectedDesktopImports({ name: "comdlg32.dll", path }))
+	}
+	for name in [
+		"Shell_NotifyIconW",
+		"SetCurrentProcessExplicitAppUserModelID",
+		"PrintDlgExW",
+		"StartDocW",
+		"CreateMutexExW",
+		"AllowSetForegroundWindow",
+	] {
+		if text.contains(name) != desktop {
+			return Err(UnexpectedDesktopImports({ name, path }))
+		}
+	}
+	toast_present = text.contains("ToastNotificationManager") or contains_utf16le(bytes, "ToastNotificationManager")
+	if toast_present != desktop {
+		return Err(UnexpectedDesktopImports({ name: "ToastNotificationManager", path }))
 	}
 	Ok({})
 }

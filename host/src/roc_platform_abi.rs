@@ -1543,6 +1543,24 @@ pub struct GrantHostHttpArgs {
     pub arg0: RocListWith<u8, false>,
 }
 
+/// Arguments for GrantHost.notifications!
+/// Roc signature: List(U8) => U8
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GrantHostNotificationsArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
+/// Arguments for GrantHost.single_instance!
+/// Roc signature: List(U8) => U8
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GrantHostSingleInstanceArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
 /// Arguments for GrantHost.tcp!
 /// Roc signature: List(U8) => U8
 /// Refcounted fields are owned by the hosted function.
@@ -1930,6 +1948,24 @@ unsafe extern "C" {
     /// Roc signature: {} => U8
     pub fn roc_windows_register_image_codecs() -> u8;
 
+    /// Hosted symbol for GrantHost.notifications!
+    /// Roc signature: List(U8) => U8
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    pub fn roc_windows_register_notifications(arg0: RocListWith<u8, false>) -> u8;
+
+    /// Hosted symbol for GrantHost.print!
+    /// Roc signature: {} => U8
+    pub fn roc_windows_register_print() -> u8;
+
+    /// Hosted symbol for GrantHost.single_instance!
+    /// Roc signature: List(U8) => U8
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    pub fn roc_windows_register_single_instance(arg0: RocListWith<u8, false>) -> u8;
+
     /// Hosted symbol for GrantHost.taskbar!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_taskbar() -> u8;
@@ -1940,6 +1976,10 @@ unsafe extern "C" {
     /// moved into storage or into the result:
     ///     unsafe { arg0.decref(roc_host); }
     pub fn roc_windows_register_tcp(arg0: RocListWith<u8, false>) -> u8;
+
+    /// Hosted symbol for GrantHost.tray!
+    /// Roc signature: {} => U8
+    pub fn roc_windows_register_tray() -> u8;
 
     /// Hosted symbol for GrantHost.workers!
     /// Roc signature: {} => U8
@@ -2117,7 +2157,7 @@ unsafe extern "C" {
     pub fn roc_engine_forget(arg0: *mut WorkerRuntimeKept);
 
     /// Entrypoint: init_for_host!
-    pub fn roc_engine_init(arg0: RocListWith<u8, false>) -> AnonStructF29a1b847614096c;
+    pub fn roc_engine_init(arg0: RocListWith<u8, false>, arg1: RocList<*mut u64>) -> AnonStructF29a1b847614096c;
 
     /// Entrypoint: keys_for_host
     pub fn roc_engine_keys() -> RocListWith<u8, false>;

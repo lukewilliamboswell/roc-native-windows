@@ -109,6 +109,26 @@ pub(crate) fn http_policy() -> Policy {
         .unwrap_or_default()
 }
 
+/// Whether the sealed grant table contains `feature`.
+#[cfg(test)]
+pub(crate) fn has(feature: Feature) -> bool {
+    sealed().is_some_and(|grants| grants.has(feature))
+}
+
+/// The notifications AppUserModelID granted by `Grants.notifications`, if any.
+pub(crate) fn notifications_app_id() -> Option<String> {
+    sealed()
+        .and_then(|grants| grants.notifications().app_id())
+        .map(str::to_owned)
+}
+
+/// The single-instance application identifier granted by `Grants.single_instance`, if any.
+pub(crate) fn single_instance_app_id() -> Option<String> {
+    sealed()
+        .and_then(|grants| grants.single_instance().app_id())
+        .map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

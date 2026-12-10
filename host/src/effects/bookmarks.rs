@@ -415,6 +415,8 @@ mod tests {
             regional: Default::default(),
             machine_id: None,
             worker_limit: 4,
+            launch_url: None,
+            launch_files: Vec::new(),
         }
     }
 

@@ -172,6 +172,8 @@ fn read_setup(
         regional: crate::spec::regional::Regional::default(),
         machine_id: None,
         worker_limit: 32,
+        launch_url: None,
+        launch_files: Vec::new(),
     };
     let mut size = (640, 520);
     for step in plan
@@ -221,6 +223,13 @@ fn read_setup(
                     return Err(step.problem("env name must be nonempty and contain no '=' or NUL"));
                 }
                 options.env.push(((*key).into(), (*value).into()));
+            }
+            ("setup-launch-url", [url]) => {
+                options.launch_url = Some((*url).to_owned());
+            }
+            ("setup-launch-file", [path]) => {
+                let resolved = fixture_path(path).map_err(parse)?;
+                options.launch_files.push(resolved);
             }
             ("setup-worker-pool", [count]) => {
                 options.worker_limit = number(count).map_err(parse)?;
@@ -850,6 +859,172 @@ impl App {
             ("resize-window", [width, height]) => {
                 self.spec_resize_window(number(width)?, number(height)?)
             }
+            ("move-window", [x, y]) => self.spec_move_window(number(x)?, number(y)?),
+            ("set-window-mode", [mode]) => self.spec_set_window_mode(mode),
+            ("tray-click", []) => self.spec_tray_event(crate::tray::TrayEventKind::Click),
+            ("tray-double-click", []) => {
+                self.spec_tray_event(crate::tray::TrayEventKind::DoubleClick)
+            }
+            ("tray-middle-click", []) => {
+                self.spec_tray_event(crate::tray::TrayEventKind::MiddleClick)
+            }
+            ("tray-context-menu", []) => {
+                self.spec_tray_event(crate::tray::TrayEventKind::ContextMenu)
+            }
+            ("tray-restart-explorer", []) => {
+                let tray = self
+                    .tray
+                    .as_mut()
+                    .ok_or("tray-restart-explorer requires Grants.tray")?;
+                tray.inject_taskbar_created();
+                self.poll()
+            }
+            ("expect-tray-tooltip", [want]) => {
+                let tray = self
+                    .tray
+                    .as_ref()
+                    .ok_or("expect-tray-tooltip requires Grants.tray")?;
+                let got = tray.current_tooltip().unwrap_or_default();
+                expect(got.as_str(), *want)
+            }
+            ("expect-window-hidden", []) => {
+                if !self.surface.is_primary_hidden_to_tray() {
+                    return Err("expected primary window to be hidden to tray".into());
+                }
+                Ok(())
+            }
+            ("expect-window-visible", []) => {
+                if self.surface.is_primary_hidden_to_tray() {
+                    return Err(
+                        "expected primary window to be visible, but it is hidden to tray".into(),
+                    );
+                }
+                Ok(())
+            }
+            ("expect-toast", [tag, title_sub]) => {
+                let tag_filter = (!tag.is_empty()).then_some(*tag);
+                let title_filter = (!title_sub.is_empty()).then_some(*title_sub);
+                let spec = self.effects.spec()?;
+                if spec.notifications.find(tag_filter, title_filter).is_none() {
+                    return Err(format!(
+                        "no pending toast matching tag={tag:?} title_contains={title_sub:?} (pending count: {})",
+                        spec.notifications.count()
+                    ));
+                }
+                Ok(())
+            }
+            ("expect-toast-count", [count]) => {
+                let want: usize = number(count)?;
+                expect(self.effects.spec()?.notifications.count(), want)
+            }
+            ("activate-toast", [tag, action_id]) => {
+                let action = (!action_id.is_empty()).then_some(*action_id);
+                self.effects
+                    .spec_mut()?
+                    .notifications
+                    .activate(tag, action)?;
+                self.poll()
+            }
+            ("dismiss-toast", [tag, reason]) => {
+                let parsed = crate::notifications::DismissReason::parse_spec(reason)
+                    .ok_or_else(|| format!("unknown toast dismiss reason {reason:?}"))?;
+                self.effects
+                    .spec_mut()?
+                    .notifications
+                    .dismiss_from_spec(tag, parsed)?;
+                self.poll()
+            }
+            ("set-notification-status", [status]) => {
+                let parsed = crate::notifications::NotificationStatus::parse_spec(status)
+                    .ok_or_else(|| format!("unknown notification status {status:?}"))?;
+                self.effects.spec_mut()?.notifications.set_status(parsed);
+                Ok(())
+            }
+            ("stub-print", ["ok", copies, range]) => {
+                let copies: u32 = number(copies)?;
+                let page_range = (!range.is_empty()).then(|| (*range).to_owned());
+                self.effects
+                    .spec_mut()?
+                    .printer
+                    .stub(crate::print::StubPrintOutcome::Ok {
+                        copies,
+                        page_range,
+                        dpi: 150,
+                    });
+                Ok(())
+            }
+            ("stub-print", ["cancelled"]) => {
+                self.effects
+                    .spec_mut()?
+                    .printer
+                    .stub(crate::print::StubPrintOutcome::Cancelled);
+                Ok(())
+            }
+            ("stub-print", ["unavailable"]) => {
+                self.effects
+                    .spec_mut()?
+                    .printer
+                    .stub(crate::print::StubPrintOutcome::PrinterUnavailable);
+                Ok(())
+            }
+            ("stub-print", ["spool-failed", code]) => {
+                let code: u32 = number(code)?;
+                self.effects
+                    .spec_mut()?
+                    .printer
+                    .stub(crate::print::StubPrintOutcome::SpoolFailed(code));
+                Ok(())
+            }
+            ("expect-printed", [doc_name, pages, copies]) => {
+                let spec = self.effects.spec()?;
+                let job = spec
+                    .printer
+                    .last_job()
+                    .ok_or("no print job has completed yet")?;
+                expect(job.doc_name.as_str(), *doc_name)?;
+                let want_pages: u32 = number(pages)?;
+                expect(job.pages_printed, want_pages)?;
+                if !copies.is_empty() {
+                    let want_copies: u32 = number(copies)?;
+                    expect(job.copies, want_copies)?;
+                }
+                Ok(())
+            }
+            ("expect-print-pixel", [page, x, y, hex]) => {
+                let page_num: u32 = number(page)?;
+                let px: u32 = number(x)?;
+                let py: u32 = number(y)?;
+                let (wr, wg, wb) = parse_spec_hex_rgb(hex)?;
+                let spec = self.effects.spec()?;
+                let job = spec
+                    .printer
+                    .last_job()
+                    .ok_or("no print job has completed yet")?;
+                let recorded = job
+                    .pages
+                    .iter()
+                    .find(|p| p.page_number == page_num)
+                    .ok_or_else(|| format!("printed job has no page {page_num}"))?;
+                if px >= recorded.width || py >= recorded.height {
+                    return Err(format!(
+                        "pixel ({px}, {py}) out of bounds for printed page {}x{}",
+                        recorded.width, recorded.height
+                    ));
+                }
+                let idx = (py as usize * recorded.width as usize + px as usize) * 4;
+                let (gb, gg, gr) = (
+                    recorded.bgra[idx],
+                    recorded.bgra[idx + 1],
+                    recorded.bgra[idx + 2],
+                );
+                if (gr, gg, gb) != (wr, wg, wb) {
+                    return Err(format!(
+                        "printed pixel at ({px}, {py}) was #{gr:02X}{gg:02X}{gb:02X}, expected #{wr:02X}{wg:02X}{wb:02X}"
+                    ));
+                }
+                Ok(())
+            }
+            ("second-instance", args) => self.spec_second_instance(args),
             ("folder", []) => Ok(()),
             ("folder", [name]) => self.spec_folder(name),
             ("clipboard-busy", []) => {
@@ -912,14 +1087,23 @@ impl App {
                 true,
             ),
             ("advance-time", [milliseconds]) => {
-                self.effects
-                    .spec_mut()?
-                    .simulated
-                    .advance(number(milliseconds)?)?;
+                let delta: i64 = number(milliseconds)?;
+                let now_ms = {
+                    let spec = self.effects.spec_mut()?;
+                    spec.simulated.advance(delta)?;
+                    if let Ok(delta_u64) = u64::try_from(delta) {
+                        spec.notifications.advance_time_ms(delta_u64);
+                    }
+                    spec.simulated.mono
+                };
                 while self.effects.expire_simulated_http() {
                     self.poll()?;
                 }
-                Ok(())
+                let placements = self.surface.spec_advance_placement_timers(now_ms);
+                for (id, placement) in placements {
+                    self.deliver_window_placement(id, placement)?;
+                }
+                self.poll()
             }
             // Deliver every live interval's tick, then pump once, as
             // production does when completions queue between ticks.
@@ -1078,6 +1262,108 @@ impl App {
             target.resize(&self.tree)?;
         }
         self.sync_media_snapshot();
+        let now_ms = self.effects.spec()?.simulated.mono;
+        if let Some(placement) = self.surface.spec_update_placement(
+            surface.id,
+            |mut p| {
+                p.width = width_dip;
+                p.height = height_dip;
+                p
+            },
+            now_ms,
+        ) {
+            self.deliver_window_placement(surface.id, placement)?;
+        }
+        self.poll()
+    }
+
+    fn spec_move_window(&mut self, x: i32, y: i32) -> Result<()> {
+        let surface = self
+            .surface
+            .all()
+            .into_iter()
+            .find(|s| !s.is_dialog)
+            .ok_or("move-window requires an open top-level window")?;
+        let now_ms = self.effects.spec()?.simulated.mono;
+        if let Some(placement) = self.surface.spec_update_placement(
+            surface.id,
+            |mut p| {
+                p.x = x;
+                p.y = y;
+                p
+            },
+            now_ms,
+        ) {
+            self.deliver_window_placement(surface.id, placement)?;
+        }
+        self.poll()
+    }
+
+    fn spec_set_window_mode(&mut self, mode: &str) -> Result<()> {
+        let surface = self
+            .surface
+            .all()
+            .into_iter()
+            .find(|s| !s.is_dialog)
+            .ok_or("set-window-mode requires an open top-level window")?;
+        let parsed = match mode {
+            "normal" => host_desktop::placement::WindowMode::Normal,
+            "maximized" => host_desktop::placement::WindowMode::Maximized,
+            "minimized" => host_desktop::placement::WindowMode::Minimized,
+            "fullscreen" => host_desktop::placement::WindowMode::Fullscreen,
+            _ => return Err(format!("unknown window mode {mode:?}")),
+        };
+        if parsed == host_desktop::placement::WindowMode::Minimized
+            && let Some(wrapper) = self.surface.minimize_target(&self.tree, surface.id)
+        {
+            self.deliver_control_event(wrapper, "minimize-request", String::new())?;
+            return self.poll();
+        }
+        let now_ms = self.effects.spec()?.simulated.mono;
+        if let Some(placement) = self.surface.spec_update_placement(
+            surface.id,
+            |mut p| {
+                p.mode = parsed;
+                p
+            },
+            now_ms,
+        ) {
+            self.deliver_window_placement(surface.id, placement)?;
+        }
+        self.poll()
+    }
+
+    fn spec_tray_event(&mut self, kind: crate::tray::TrayEventKind) -> Result<()> {
+        let tray = self
+            .tray
+            .as_mut()
+            .ok_or("tray spec step requires Grants.tray")?;
+        tray.inject_event(kind, Some((200, 200)));
+        self.poll()
+    }
+
+    fn spec_second_instance(&mut self, raw_args: &[&str]) -> Result<()> {
+        let policy = super::launch_policy_from_declarations(self.effects.declarations())?;
+        let mut resolved_args = Vec::with_capacity(raw_args.len());
+        for &arg in raw_args {
+            // Leave URIs (scheme:...) untouched; resolve relative file fixtures to real paths.
+            let is_uri = arg
+                .find(':')
+                .is_some_and(|i| i >= host_desktop::launch::MIN_SCHEME_LEN);
+            if is_uri {
+                resolved_args.push(arg.to_owned());
+            } else if let Ok(path) = fixture_path(arg) {
+                resolved_args.push(path.to_string_lossy().into_owned());
+            } else {
+                resolved_args.push(arg.to_owned());
+            }
+        }
+        let classified = host_desktop::launch::classify_launch_args(&resolved_args, &policy);
+        self.effects.deliver_single_instance_activation(
+            classified.url.as_deref(),
+            &classified.launch_files,
+            classified.refused_count,
+        )?;
         self.poll()
     }
 
@@ -2342,6 +2628,25 @@ fn expect<T: PartialEq + Debug>(actual: T, expected: T) -> Result<()> {
     } else {
         Err(format!("expected {expected:?}, observed {actual:?}"))
     }
+}
+
+fn parse_spec_hex_rgb(raw: &str) -> Result<(u8, u8, u8)> {
+    let hex = raw
+        .trim()
+        .strip_prefix('#')
+        .ok_or_else(|| format!("expected #RRGGBB color hex, got {raw:?}"))?;
+    if hex.len() != 6 && hex.len() != 8 {
+        return Err(format!(
+            "expected #RRGGBB or #RRGGBBAA color hex, got {raw:?}"
+        ));
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16)
+        .map_err(|_| format!("invalid red hex component in {raw:?}"))?;
+    let g = u8::from_str_radix(&hex[2..4], 16)
+        .map_err(|_| format!("invalid green hex component in {raw:?}"))?;
+    let b = u8::from_str_radix(&hex[4..6], 16)
+        .map_err(|_| format!("invalid blue hex component in {raw:?}"))?;
+    Ok((r, g, b))
 }
 
 #[cfg(test)]

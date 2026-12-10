@@ -1148,6 +1148,12 @@ Engine := [].{
 	boot_media : Boot, Str -> Try(Bool, [Undeclared])
 	boot_media = HostBoot.boot_media
 
+	## The allowlisted custom-scheme URL passed when launching the app, or `NoUrl`
+	## when launched normally (or when the argument's scheme was not declared in
+	## `ProgramProps.url_schemes`).
+	boot_url : Boot -> Try(Str, [NoUrl])
+	boot_url = HostBoot.boot_url
+
 	## A signal that never changes. It reads no state or cell, so it triggers no refresh.
 	const : a -> Signal(ctx, a)
 	const = SharedEngine.const

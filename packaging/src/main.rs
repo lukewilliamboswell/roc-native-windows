@@ -26,11 +26,29 @@ fn main() -> ExitCode {
     }
 }
 
-const USAGE: &str =
-    "usage: roc-windows-msi TARGET NAME ID VERSION PUBLISHER STAGE OUTPUT [DISPLAY_NAME]";
+const USAGE: &str = "usage: roc-windows-msi TARGET NAME ID VERSION PUBLISHER STAGE OUTPUT [DISPLAY_NAME] [--aumid AUMID]";
 
 fn run() -> Result<()> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let raw_args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let text = |arg: &OsStr| {
+        arg.to_str()
+            .map(str::to_owned)
+            .ok_or("expected UTF-8 installer metadata")
+    };
+    let mut positional = Vec::new();
+    let mut aumid: Option<String> = None;
+    let mut iter = raw_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--aumid" {
+            if aumid.is_some() {
+                return Err(USAGE.into());
+            }
+            let val = iter.next().ok_or(USAGE)?;
+            aumid = Some(text(val)?);
+        } else {
+            positional.push(text(arg)?);
+        }
+    }
     let [
         target,
         name,
@@ -40,48 +58,39 @@ fn run() -> Result<()> {
         stage,
         output,
         optional @ ..,
-    ] = args.as_slice()
+    ] = positional.as_slice()
     else {
         return Err(USAGE.into());
     };
     if optional.len() > 1 {
         return Err(USAGE.into());
     }
-    let text = |arg: &OsStr| {
-        arg.to_str()
-            .map(str::to_owned)
-            .ok_or("expected UTF-8 installer metadata")
-    };
-    let target = text(target)?;
     let arch = match target.as_str() {
         "x64mingw" => MsiArch::X86_64,
         "arm64mingw" => MsiArch::Aarch64,
         _ => return Err(format!("unknown Windows target {target}").into()),
     };
-    let name = text(name)?;
-    let identifier = text(identifier)?;
-    let version = text(version)?;
-    let publisher = text(publisher)?;
-    let display_name = optional.first().map(|arg| text(arg)).transpose()?;
+    let display_name = optional.first().map(String::as_str);
     let spec = spec(
         arch,
-        &name,
-        display_name.as_deref(),
-        &identifier,
-        &version,
-        &publisher,
+        name,
+        display_name,
+        identifier,
+        version,
+        publisher,
         Path::new(stage),
+        aumid.as_deref(),
     )?;
-    build(&spec, Path::new(output))
+    build(&spec, Path::new(output), aumid.as_deref())
 }
 
-fn build(spec: &MsiSpec, output: &Path) -> Result<()> {
+fn build(spec: &MsiSpec, output: &Path, aumid: Option<&str>) -> Result<()> {
     embala_msi::build(spec, output)?;
     let file = fs::OpenOptions::new().read(true).write(true).open(output)?;
     let mut package = msi::Package::open(file)?;
     // ARM64 requires Windows Installer schema 500. Embala 0.15 writes 200.
     package.summary_info_mut().set_page_count(500);
-    configure_install(&mut package, &spec.identifier)?;
+    configure_install(&mut package, &spec.identifier, &spec.display_name, aumid)?;
     package.flush()?;
     let tables = table_order::schema(&package);
     drop(package);
@@ -89,7 +98,12 @@ fn build(spec: &MsiSpec, output: &Path) -> Result<()> {
     Ok(())
 }
 
-fn configure_install(package: &mut msi::Package<File>, identifier: &str) -> Result<()> {
+fn configure_install(
+    package: &mut msi::Package<File>,
+    identifier: &str,
+    display_name: &str,
+    aumid: Option<&str>,
+) -> Result<()> {
     // Keep both filesystem locations stable when the app's display name changes.
     // Supply a short alias for Windows Installer's Directory table.
     let digest = format!("{:x}", Sha256::digest(identifier));
@@ -129,6 +143,37 @@ fn configure_install(package: &mut msi::Package<File>, identifier: &str) -> Resu
         Value::Str("AppProgramMenuFolder".into()),
         Value::Str("ShortcutComponent".into()),
     ]))?;
+    if let Some(aumid) = aumid {
+        // Bind `PKEY_AppUserModel_ID` on the Start Menu shortcut so Windows 11
+        // routes Action Center toast notifications and taskbar grouping to this app.
+        package.create_table(
+            "MsiShortcutProperty",
+            vec![
+                Column::build("MsiShortcutProperty")
+                    .primary_key()
+                    .id_string(72),
+                Column::build("Shortcut_").id_string(72),
+                Column::build("PropertyKey").string(255),
+                Column::build("PropVariantValue").nullable().string(255),
+            ],
+        )?;
+        package.insert_rows(Insert::into("MsiShortcutProperty").row(vec![
+            Value::Str("AppShortcutAumid".into()),
+            Value::Str("AppShortcut".into()),
+            Value::Str("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5".into()),
+            Value::Str(aumid.to_owned()),
+        ]))?;
+        // Register the AUMID's user-visible DisplayName under HKCU so Action Center
+        // labels notifications cleanly immediately after install.
+        package.insert_rows(Insert::into("Registry").row(vec![
+            Value::Str("AppAumidDisplayName".into()),
+            Value::Int(1), // msidbRegistryRootCurrentUser (HKCU)
+            Value::Str(format!(r"Software\Classes\AppUserModelId\{aumid}")),
+            Value::Str("DisplayName".into()),
+            Value::Str(display_name.to_owned()),
+            Value::Str("ShortcutComponent".into()),
+        ]))?;
+    }
 
     // The moved resources need new component codes. Retain the UpgradeCode
     // so Windows Installer can replace packages built with the old layout.
@@ -163,6 +208,7 @@ fn configure_install(package: &mut msi::Package<File>, identifier: &str) -> Resu
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spec(
     arch: MsiArch,
     name: &str,
@@ -171,9 +217,10 @@ fn spec(
     version: &str,
     publisher: &str,
     stage: &Path,
+    aumid: Option<&str>,
 ) -> Result<MsiSpec> {
     let display_name = display_name.unwrap_or(name);
-    validate_metadata(name, display_name, identifier, version, publisher)?;
+    validate_metadata(name, display_name, identifier, version, publisher, aumid)?;
     let mut files = Vec::new();
     let main_executable = format!("{name}.exe");
     add_file(stage, &main_executable, &mut files)?;
@@ -211,6 +258,11 @@ fn spec(
         hash.update(b"display_name\0");
         hash.update((display_name.len() as u64).to_le_bytes());
         hash.update(display_name);
+    }
+    if let Some(aumid) = aumid {
+        hash.update(b"aumid\0");
+        hash.update((aumid.len() as u64).to_le_bytes());
+        hash.update(aumid);
     }
     for file in &files {
         hash.update((file.dest.len() as u64).to_le_bytes());
@@ -262,6 +314,7 @@ fn validate_metadata(
     identifier: &str,
     version: &str,
     publisher: &str,
+    aumid: Option<&str>,
 ) -> Result<()> {
     if !valid_segment(name) || name.len() > 64 || name.contains(['[', ']', '|']) {
         return Err(
@@ -306,7 +359,33 @@ fn validate_metadata(
             "--app-version must be MAJOR.MINOR.PATCH within MSI limits (255.255.65535)".into(),
         );
     }
+    if let Some(aumid) = aumid
+        && !valid_aumid(aumid)
+    {
+        return Err(
+            "--aumid must be 2 to 4 dot-separated ASCII segments (3..=128 bytes), such as Acme.TodoApp"
+                .into(),
+        );
+    }
     Ok(())
+}
+
+fn valid_aumid(aumid: &str) -> bool {
+    if !(3..=128).contains(&aumid.len()) || !aumid.is_ascii() {
+        return false;
+    }
+    let segments = aumid.split('.').collect::<Vec<_>>();
+    if !(2..=4).contains(&segments.len()) {
+        return false;
+    }
+    segments.iter().all(|seg| {
+        let bytes = seg.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1..]
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
 }
 
 fn valid_segment(segment: &str) -> bool {
@@ -417,6 +496,7 @@ mod tests {
             "1.2.3",
             "Example",
             dir,
+            None,
         )
         .unwrap();
         assert_eq!(default_name.display_name, "demo");
@@ -431,14 +511,15 @@ mod tests {
                 "1.2.3",
                 "Example",
                 dir,
+                None,
             )
             .unwrap();
             let output = dir.join(format!("{}.msi", arch.template()));
-            build(&input, &output).unwrap();
+            build(&input, &output, None).unwrap();
             #[cfg(windows)]
             assert_windows_installer_opens_database(&output);
             let first = fs::read(&output).unwrap();
-            build(&input, &output).unwrap();
+            build(&input, &output, None).unwrap();
             assert_eq!(first, fs::read(&output).unwrap());
 
             let mut package = Package::open(Cursor::new(first)).unwrap();
@@ -555,10 +636,11 @@ mod tests {
             "1.2.3",
             "Example",
             dir,
+            None,
         )
         .unwrap();
         let output = dir.join("other.msi");
-        build(&other_app, &output).unwrap();
+        build(&other_app, &output, None).unwrap();
         let mut other = Package::open(File::open(output).unwrap()).unwrap();
         let (install_dir, start_menu_group) = directory_names(&mut other);
         assert!(install_dir.ends_with("|roc-con.example.other"));
@@ -593,7 +675,8 @@ mod tests {
     fn validates_the_display_name_before_packaging() {
         for name in ["", "Invalid/Name", "Unclosed [", "COM1", "Non-ASCII é"] {
             assert!(
-                validate_metadata("demo", name, "org.example.demo", "1.2.3", "Example").is_err()
+                validate_metadata("demo", name, "org.example.demo", "1.2.3", "Example", None)
+                    .is_err()
             );
         }
         assert!(
@@ -602,10 +685,107 @@ mod tests {
                 "Reading List",
                 "org.example.demo",
                 "1.2.3",
-                "Example"
+                "Example",
+                Some("Acme.ReadingList")
             )
             .is_ok()
         );
+        for bad_aumid in ["", "Single", "A.B.C.D.E", "1Bad.App", "Acme.Bad/Id"] {
+            assert!(
+                validate_metadata(
+                    "demo",
+                    "Reading List",
+                    "org.example.demo",
+                    "1.2.3",
+                    "Example",
+                    Some(bad_aumid)
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn aumid_writes_shortcut_property_and_hkcu_registry_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "roc-windows-msi-aumid-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let cleanup = Cleanup(dir);
+        let dir = &cleanup.0;
+        fs::write(dir.join("demo.exe"), b"demo program").unwrap();
+
+        let aumid = "Acme.TodoApp";
+        let with_aumid = spec(
+            MsiArch::X86_64,
+            "demo",
+            Some("Todo App"),
+            "org.example.demo",
+            "1.0.0",
+            "Acme",
+            dir,
+            Some(aumid),
+        )
+        .unwrap();
+        let without_aumid = spec(
+            MsiArch::X86_64,
+            "demo",
+            Some("Todo App"),
+            "org.example.demo",
+            "1.0.0",
+            "Acme",
+            dir,
+            None,
+        )
+        .unwrap();
+        assert_ne!(with_aumid.version, without_aumid.version);
+
+        let output = dir.join("aumid.msi");
+        build(&with_aumid, &output, Some(aumid)).unwrap();
+        #[cfg(windows)]
+        assert_windows_installer_opens_database(&output);
+        let first = fs::read(&output).unwrap();
+        build(&with_aumid, &output, Some(aumid)).unwrap();
+        assert_eq!(first, fs::read(&output).unwrap());
+
+        let mut package = Package::open(Cursor::new(first)).unwrap();
+        let props = package
+            .select_rows(Select::table("MsiShortcutProperty"))
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert_eq!(props.len(), 1);
+        assert_eq!(
+            props[0]["MsiShortcutProperty"].as_str(),
+            Some("AppShortcutAumid")
+        );
+        assert_eq!(props[0]["Shortcut_"].as_str(), Some("AppShortcut"));
+        assert_eq!(
+            props[0]["PropertyKey"].as_str(),
+            Some("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5")
+        );
+        assert_eq!(props[0]["PropVariantValue"].as_str(), Some(aumid));
+
+        let regs = package
+            .select_rows(Select::table("Registry"))
+            .unwrap()
+            .collect::<Vec<_>>();
+        let aumid_reg = regs
+            .iter()
+            .find(|r| r["Registry"].as_str() == Some("AppAumidDisplayName"))
+            .expect("AppAumidDisplayName registry row");
+        assert_eq!(aumid_reg["Root"].as_int(), Some(1));
+        assert_eq!(
+            aumid_reg["Key"].as_str(),
+            Some(r"Software\Classes\AppUserModelId\Acme.TodoApp")
+        );
+        assert_eq!(aumid_reg["Name"].as_str(), Some("DisplayName"));
+        assert_eq!(aumid_reg["Value"].as_str(), Some("Todo App"));
+        assert_eq!(aumid_reg["Component_"].as_str(), Some("ShortcutComponent"));
     }
 
     struct Cleanup(std::path::PathBuf);

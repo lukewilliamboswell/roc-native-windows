@@ -9,4 +9,6 @@
 pub mod context;
 pub mod grants;
 pub mod http;
+pub mod notifications;
+pub mod single_instance;
 pub mod tcp;

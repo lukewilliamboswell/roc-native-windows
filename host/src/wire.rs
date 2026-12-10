@@ -164,6 +164,12 @@ pub(crate) struct Declarations {
     /// Declared worker memory budget in MiB, or 0 for `Auto` (section 15).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) worker_budget_mib: u32,
+    /// Declared custom URL scheme allowlist (section 16).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) url_schemes: host_desktop::launch::SchemeAllowlist,
+    /// Whether cold/warm Explorer launch file arguments are accepted (section 16).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) accept_launch_files: bool,
 }
 
 impl Declarations {
@@ -194,41 +200,56 @@ impl Declarations {
                 return Err(format!("unread data in declaration {tag}"));
             }
         }
-        if !reader.done() {
+        while !reader.done() {
             let tag = reader.u8()?;
-            if tag != 15 {
-                return Err(format!("expected declaration 15, got {tag}"));
-            }
             let len = reader.u32()? as usize;
             let section = reader.raw(len)?;
             let mut body = Reader::new(section);
-            let mib = body.u32()?;
-            if !body.done() {
-                return Err("unread data in declaration 15".into());
+            match tag {
+                15 => {
+                    let mib = body.u32()?;
+                    if !body.done() {
+                        return Err("unread data in declaration 15".into());
+                    }
+                    if mib > MAX_WORKER_BUDGET_MIB {
+                        return Err(format!(
+                            "worker budget {mib} MiB exceeds {MAX_WORKER_BUDGET_MIB} MiB (1 TiB)"
+                        ));
+                    }
+                    out.worker_budget_mib = mib;
+                }
+                16 => {
+                    let schemes = read_strings(&mut body)?;
+                    let flag = body.u8()?;
+                    if flag > 1 {
+                        return Err(format!(
+                            "invalid accept_launch_files flag {flag} in declaration 16"
+                        ));
+                    }
+                    if !body.done() {
+                        return Err("unread data in declaration 16".into());
+                    }
+                    out.url_schemes = host_desktop::launch::SchemeAllowlist::from_declared(schemes)
+                        .map_err(|err| format!("invalid url_schemes in declaration 16: {err}"))?;
+                    out.accept_launch_files = flag == 1;
+                }
+                other => return Err(format!("unexpected declaration section {other}")),
             }
-            if mib > MAX_WORKER_BUDGET_MIB {
-                return Err(format!(
-                    "worker budget {mib} MiB exceeds {MAX_WORKER_BUDGET_MIB} MiB (1 TiB)"
-                ));
-            }
-            out.worker_budget_mib = mib;
-        }
-        if !reader.done() {
-            return Err("unread data after declarations".into());
         }
         Ok(out)
     }
 
-    pub(crate) fn environment(
+    fn environment_core(
         &self,
         snapshot: &Snapshot,
         media: &MediaSnapshot,
+        launch_url: Option<&str>,
         mut lookup: impl FnMut(bool, &str) -> Option<String>,
         env_lookup: impl FnMut(&str) -> Option<String>,
     ) -> Vec<u8> {
         let mut result = Vec::new();
         let mut url = Vec::new();
-        put_str(&mut url, "/");
+        put_str(&mut url, launch_url.unwrap_or("/"));
         put_section(&mut result, 1, &url);
         put_section(
             &mut result,
@@ -271,6 +292,20 @@ impl Declarations {
         result
     }
 
+    pub(crate) fn environment(
+        &self,
+        snapshot: &Snapshot,
+        media: &MediaSnapshot,
+        lookup: impl FnMut(bool, &str) -> Option<String>,
+        env_lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Vec<u8> {
+        let mut result = self.environment_core(snapshot, media, None, lookup, env_lookup);
+        // Runtime environment snapshots carry no launch-file handles (count=0, refused=0).
+        put_section(&mut result, 16, &[0; 8]);
+        result
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn boot(
         &self,
         snapshot: &Snapshot,
@@ -278,7 +313,19 @@ impl Declarations {
         lookup: impl FnMut(bool, &str) -> Option<String>,
         env_lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Vec<u8>> {
-        let mut result = self.environment(snapshot, media, lookup, env_lookup);
+        self.boot_with_launch(snapshot, media, None, &[0; 8], lookup, env_lookup)
+    }
+
+    pub(crate) fn boot_with_launch(
+        &self,
+        snapshot: &Snapshot,
+        media: &MediaSnapshot,
+        launch_url: Option<&str>,
+        launch_files_body: &[u8],
+        lookup: impl FnMut(bool, &str) -> Option<String>,
+        env_lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Vec<u8>> {
+        let mut result = self.environment_core(snapshot, media, launch_url, lookup, env_lookup);
         let mut startup = Reader::new(&self.startup);
         match startup.u8()? {
             0 => {
@@ -296,6 +343,8 @@ impl Declarations {
             }
             profile => return Err(format!("unknown startup profile {profile}")),
         }
+        // Section 16 follows sections 13 and 14 so tag numbers remain strictly ascending.
+        put_section(&mut result, 16, launch_files_body);
         Ok(result)
     }
 }
@@ -2103,7 +2152,7 @@ mod tests {
                 assert!(values.done());
             }
         }
-        assert_eq!(tags, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+        assert_eq!(tags, [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16]);
 
         let build_declarations = |env_names: &[&str]| {
             let mut env_body = (env_names.len() as u32).to_le_bytes().to_vec();

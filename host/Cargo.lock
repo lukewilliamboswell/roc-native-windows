@@ -789,6 +789,7 @@ dependencies = [
  "gif",
  "host-a11y",
  "host-cmd",
+ "host-desktop",
  "host-handles",
  "host-net",
  "host-policy",
