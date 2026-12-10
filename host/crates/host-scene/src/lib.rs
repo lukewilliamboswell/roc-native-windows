@@ -25,17 +25,19 @@ pub use attrs::{
 };
 pub use buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, prepare_layer_buffer};
 pub use canvas::{
-    CanvasFit, CanvasProps, CanvasTransform, Column, ForcedColors, LabelAnchor, LayerKind,
-    LayerPick, LayerProps, LayerSpace, MarkSpace, ResolvedLayer, SizeSpace, Viewport, Visibility,
-    YAxis, place_labels,
+    BRUSH_STYLE_DEFAULT, CanvasFit, CanvasProps, CanvasTransform, Column, ForcedColors,
+    ImageSampling, LabelAnchor, LayerKind, LayerPick, LayerProps, LayerSpace, MAX_IMAGE_QUADS,
+    MarkSpace, ResolvedLayer, SCALE_BAR_STYLE_DEFAULT, ScaleBarAnchor, ScaleBarProps,
+    ScaleBarUnits, SizeSpace, Viewport, Visibility, YAxis, parse_scale_bar, place_labels,
 };
 pub use geometry::{GeometryError, PreparedFeature, PreparedGeometry, PreparedLod};
 pub use layer_cache::{
     CacheComposite, LAYER_CACHE_MAX_PX, LayerCacheDecision, LayerCacheKey, LayerCacheStats,
 };
 pub use render::{
-    DamageRender, FULL_FRAME_DAMAGE_RATIO, PixelRect, RenderedFrame, SceneRenderer,
-    flip_upload_rects,
+    DamageRender, ExportError, FULL_FRAME_DAMAGE_RATIO, MAX_EXPORT_DIM, MAX_EXPORT_PIXELS,
+    PixelRect, RenderedFrame, ScaleBarEntry, ScaleBarLayout, SceneRenderer, compute_scale_bar,
+    flip_upload_rects, nice_125,
 };
 pub use scene::{A11yMark, Scene, SceneNode};
 pub use spatial::{PackedRTree, SpatialIndex, UniformGridIndex};
@@ -55,6 +57,8 @@ pub use types::{
     StrokeScaling, TextAlign, TextWrap, Transform2D,
 };
 pub use viewport::{
-    GestureSource, GestureState, Interaction, ViewportChange, ViewportFrame, ViewportGesture,
-    ViewportPhase, ViewportState, WheelMode,
+    AxisLock, BrushAxis, BrushRect, BrushState, DEFAULT_LASSO_STEP_DIP, DragMode, GestureSource,
+    GestureState, Interaction, LassoState, MAX_LASSO_VERTICES, MIN_BRUSH_SPAN_DIP,
+    SelectionGesture, ViewportChange, ViewportFrame, ViewportGesture, ViewportPhase, ViewportState,
+    WheelMode,
 };

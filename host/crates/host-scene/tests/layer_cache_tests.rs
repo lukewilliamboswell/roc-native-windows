@@ -258,7 +258,7 @@ proptest! {
             radius,
             ..Chart::default()
         };
-        let vp = format!("{},{},{}", viewport.0, viewport.1, viewport.2);
+        let vp = format!("{},{},{},{}", viewport.0, viewport.1, viewport.2, viewport.2);
         let mut cached = chart(&c);
         cached.set_attr(CANVAS, "canvas-viewport", &vp);
         let mut plain = chart(&Chart { cache: false, ..c.clone() });
@@ -350,7 +350,10 @@ fn pan_hits_the_cache_and_rest_rerasterizes_crisp() {
     plain.set_attr(
         CANVAS,
         "canvas-viewport",
-        &format!("{},{},{}", viewport.tx, viewport.ty, viewport.scale),
+        &format!(
+            "{},{},{},{}",
+            viewport.tx, viewport.ty, viewport.scale_x, viewport.scale_y
+        ),
     );
     let direct = plain.render_bgra_premul(160, 120).pixels;
     let off = panned
@@ -398,8 +401,19 @@ fn zoom_scales_the_cache_within_a_bucket_and_misses_across() {
     let d = r.render_damage_bgra(&mut scene, 160, 120);
     assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (0, 1));
     let decision = r.layer_cache_decision(CANVAS).expect("cached");
-    assert_eq!(decision.current.scale_bucket, 1);
-    assert_eq!(decision.cached.map(|k| k.scale_bucket), Some(0));
+    assert_eq!(
+        (
+            decision.current.scale_x_bucket,
+            decision.current.scale_y_bucket
+        ),
+        (1, 1)
+    );
+    assert_eq!(
+        decision
+            .cached
+            .map(|k| (k.scale_x_bucket, k.scale_y_bucket)),
+        Some((0, 0))
+    );
     scene.clear_damage();
 
     // Zooming out within the bucket would expose uncached edges: miss.

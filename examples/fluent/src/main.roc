@@ -1490,9 +1490,9 @@ graphics_page = || {
 			Linear({
 				angle_deg: 135.0,
 				stops: [
-					{ offset: 0.0, color: Canvas.rgba(c.red, c.green, c.blue, if (dark) 92 else 56) },
-					{ offset: 0.55, color: Canvas.rgba(c.red, c.green, c.blue, if (dark) 42 else 24) },
-					{ offset: 1.0, color: Canvas.rgba(c.red, c.green, c.blue, 8) },
+					Canvas.color_stop(Canvas.rgba(c.red, c.green, c.blue, if (dark) 92 else 56), 0.0),
+					Canvas.color_stop(Canvas.rgba(c.red, c.green, c.blue, if (dark) 42 else 24), 0.55),
+					Canvas.color_stop(Canvas.rgba(c.red, c.green, c.blue, 8), 1.0),
 				],
 			}),
 		),
@@ -1502,8 +1502,8 @@ graphics_page = || {
 			Linear({
 				angle_deg: 90.0,
 				stops: [
-					{ offset: 0.0, color: Canvas.rgba(c.red, c.green, c.blue, if (dark) 220 else 210) },
-					{ offset: 1.0, color: Canvas.rgba(c.red, c.green, c.blue, if (dark) 64 else 48) },
+					Canvas.color_stop(Canvas.rgba(c.red, c.green, c.blue, if (dark) 220 else 210), 0.0),
+					Canvas.color_stop(Canvas.rgba(c.red, c.green, c.blue, if (dark) 64 else 48), 1.0),
 				],
 			}),
 		),
@@ -1567,7 +1567,7 @@ graphics_page = || {
 									runs: Engine.const([2, 2, 2]),
 								}),
 								stroke: Same(grid_color),
-								stroke_width: 1.0,
+								stroke_width: Same(Engine.const(1.0)),
 							},
 							{
 								key: "elevation-bars",
@@ -1587,7 +1587,7 @@ graphics_page = || {
 									runs: Engine.const([4]),
 								}),
 								stroke: Same(edge_color),
-								stroke_width: 2.5,
+								stroke_width: Same(Engine.const(2.5)),
 								join: Round,
 								cap: Round,
 							},
@@ -1600,7 +1600,7 @@ graphics_page = || {
 									size: Same(Engine.const(42.0)),
 								}),
 								stroke: Same(accent_rgba),
-								stroke_width: 3.0,
+								stroke_width: Same(Engine.const(3.0)),
 							},
 							{
 								key: "nodes",
@@ -1612,7 +1612,7 @@ graphics_page = || {
 								}),
 								fill: Same(accent_rgba),
 								stroke: Same(paper_color),
-								stroke_width: 2.5,
+								stroke_width: Same(Engine.const(2.5)),
 								pick: PickFill,
 								a11y: Labelled({ name: "Pipeline stages", role_description: "stage", labels: Engine.const(nodes.map(|n| n.label)) }),
 							},
@@ -1653,7 +1653,7 @@ graphics_page = || {
 										{ text: design.label_strong },
 									),
 									Ui.text_with(
-										viewport.map(|v| "Viewport: ${GalleryData.format_zoom(v.scale)} · Pan (${GalleryData.format_pan(v.tx)}, ${GalleryData.format_pan(v.ty)})"),
+										viewport.map(|v| "Viewport: ${GalleryData.format_zoom(v.scale_x)} · Pan (${GalleryData.format_pan(v.tx)}, ${GalleryData.format_pan(v.ty)})"),
 										design.mono_caption,
 									),
 								],
@@ -1667,7 +1667,7 @@ graphics_page = || {
 											emphasis: Standard,
 											icon: Engine.const(IconGlyph(Search)),
 											tooltip: Engine.const("Animate smoothly to 1.5x zoom"),
-											on_press: Engine.handle(|_| [cells.canvas_view.set({ tx: -90.0, ty: -36.0, scale: 1.5 })]),
+											on_press: Engine.handle(|_| [cells.canvas_view.set({ tx: -90.0, ty: -36.0, scale_x: 1.5, scale_y: 1.5 })]),
 										},
 									),
 									Ui.button(

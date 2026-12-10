@@ -1205,7 +1205,7 @@ fn symbols_and_labels_marks_expose_their_drawn_bounds() {
         ("layout-h", "100"),
         ("canvas-world", "0,0,2,1"),
         ("canvas-fit", "fill"),
-        ("canvas-viewport", "0,0,2"),
+        ("canvas-viewport", "0,0,2,2"),
         ("a11y-name", "Map"),
     ] {
         scene.set_attr(chart, k, v);

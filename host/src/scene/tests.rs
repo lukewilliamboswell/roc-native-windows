@@ -1805,11 +1805,11 @@ fn canvas_drags_report_viewport_changes_on_the_wire() {
         .collect();
     assert_eq!(
         changes.first().map(String::as_str),
-        Some("begin,0,0,1,pointer,false")
+        Some("begin,0,0,1,1,pointer,false")
     );
     assert_eq!(
         changes.last().map(String::as_str),
-        Some("end,30,0,1,pointer,false")
+        Some("end,30,0,1,1,pointer,false")
     );
 }
 
@@ -1836,7 +1836,7 @@ fn uia_mark_actions_reach_the_wire() {
     assert_eq!(actions, ["mark:q:4:click"]);
 }
 
-/// `viewport-change` payloads of canvas 1, as `(phase, tx, ty, scale, source)`.
+/// `viewport-change` payloads of canvas 1, as `(phase, tx, ty, scale_x, source)`.
 fn viewport_changes(host: &mut SceneHost) -> Vec<(String, f64, f64, f64, String)> {
     host.drain_wire_events()
         .into_iter()
@@ -1848,7 +1848,7 @@ fn viewport_changes(host: &mut SceneHost) -> Vec<(String, f64, f64, f64, String)
                 f[1].parse().unwrap(),
                 f[2].parse().unwrap(),
                 f[3].parse().unwrap(),
-                f[4].to_owned(),
+                f[5].to_owned(),
             )
         })
         .collect()

@@ -675,7 +675,7 @@ mod viewport {
                     Action::Commit(tx, level) => {
                         let live = s.gesture.is_live();
                         let before = s.preview;
-                        let v = Viewport { tx: f64::from(tx), ty: 0.0, scale: scale(level) };
+                        let v = Viewport::uniform(f64::from(tx), 0.0, scale(level));
                         let echo = s.emitted().iter().any(|e| same_viewport(*e, v));
                         s.commit(v, &policy, motion, &f, now, &mut out);
                         // An echoed commit never moves a live preview.
@@ -714,7 +714,8 @@ mod viewport {
                     GestureState::Active { .. } | GestureState::Animating { .. } => {}
                 }
                 // invViewportClamped
-                prop_assert!(s.preview.scale >= 0.5 - 1e-9 && s.preview.scale <= 2.0 + 1e-9);
+                prop_assert!(s.preview.scale_x >= 0.5 - 1e-9 && s.preview.scale_x <= 2.0 + 1e-9);
+                prop_assert!(s.preview.scale_y >= 0.5 - 1e-9 && s.preview.scale_y <= 2.0 + 1e-9);
                 if clamp {
                     prop_assert!(same_viewport(s.preview, clamp_viewport(s.preview, &policy, &f)));
                 }
@@ -867,7 +868,8 @@ mod cache {
                             prop_assert_eq!(k.content_rev, d.current.content_rev);
                             prop_assert_eq!((k.width_px, k.height_px), (d.current.width_px, d.current.height_px));
                             prop_assert_eq!(k.dpi_bits, d.current.dpi_bits);
-                            prop_assert_eq!(k.scale_bucket, d.current.scale_bucket);
+                            prop_assert_eq!(k.scale_x_bucket, d.current.scale_x_bucket);
+                            prop_assert_eq!(k.scale_y_bucket, d.current.scale_y_bucket);
                             if !live {
                                 prop_assert_eq!(d.composite, Some(CacheComposite::Exact));
                             }
@@ -882,7 +884,7 @@ mod cache {
                             let mut plain = scene(false, size, dpi, fill);
                             plain.set_attr(OVERLAY, "layer-x", &overlay_x.to_string());
                             let v = s.node(CANVAS).expect("canvas").live_viewport();
-                            plain.set_attr(CANVAS, "canvas-viewport", &format!("{},{},{}", v.tx, v.ty, v.scale));
+                            plain.set_attr(CANVAS, "canvas-viewport", &format!("{},{},{},{}", v.tx, v.ty, v.scale_x, v.scale_y));
                             prop_assert!(bgra == plain.render_bgra_premul(w, h).pixels.as_slice());
                         }
                     }

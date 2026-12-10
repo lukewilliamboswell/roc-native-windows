@@ -5,7 +5,7 @@ Readout := [].{
 
 	## A viewport as its zoom and its pan in whole DIPs.
 	viewport : Canvas.Viewport -> Str
-	viewport = |v| "Zoom ${Readout.fixed2(v.scale.to_f64())}x, pan ${whole(v.tx.to_f64())}, ${whole(v.ty.to_f64())}"
+	viewport = |v| "Zoom ${Readout.fixed2(v.scale_x.to_f64())}x, pan ${whole(v.tx.to_f64())}, ${whole(v.ty.to_f64())}"
 
 	## A number with two decimal places.
 	fixed2 : F64 -> Str

@@ -864,6 +864,64 @@ impl SceneHost {
         self.scene.image_natural_size(id)
     }
 
+    /// Attach a premultiplied RGBA8 bitmap to a `LayerKind::Images` layer by `image_id`.
+    #[allow(dead_code)]
+    pub(crate) fn set_layer_image_premul_rgba(
+        &mut self,
+        layer: NodeId,
+        image_id: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> bool {
+        let ok = self
+            .scene
+            .set_layer_image_premul_rgba(layer, image_id, width, height, pixels);
+        if ok {
+            let _ = self.present_if_dirty();
+        }
+        ok
+    }
+
+    /// Render a single retained canvas (or other node) into an isolated
+    /// off-screen premultiplied RGBA8 buffer at `scale`× without mutating the
+    /// live retained frame or `LayerCaches`.
+    pub(crate) fn render_node_rgba(
+        &mut self,
+        key: WireKey,
+        scale: f32,
+        bg_rgba: u32,
+        include_screen_layers: bool,
+    ) -> std::result::Result<host_scene::RenderedFrame, host_scene::ExportError> {
+        let id = NodeId(key as u64);
+        let bg = (bg_rgba != 0).then(|| host_scene::canvas::unpack_color(bg_rgba));
+        self.scene
+            .render_node_rgba(id, scale, bg, include_screen_layers)
+    }
+
+    /// Visible mark count on layer `layer_key` inside canvas `key` (for
+    /// `(expect-mark-count ...)`).
+    pub(crate) fn canvas_layer_visible_mark_count(
+        &mut self,
+        key: WireKey,
+        layer_key: &str,
+    ) -> Option<usize> {
+        self.scene
+            .canvas_layer_visible_mark_count(NodeId(key as u64), layer_key)
+    }
+
+    /// Accessible label of mark `mark_id` on layer `layer_key` inside canvas
+    /// `key` (for `(expect-a11y-label ...)`).
+    pub(crate) fn canvas_mark_a11y_label(
+        &mut self,
+        key: WireKey,
+        layer_key: &str,
+        mark_id: u32,
+    ) -> Option<String> {
+        self.scene
+            .canvas_mark_a11y_label(NodeId(key as u64), layer_key, mark_id)
+    }
+
     /// Return the current primary pane size in DIPs for an uncontrolled `split-pane`.
     #[allow(dead_code)]
     pub(crate) fn split_pane_primary_size(&self, owner: NodeId) -> Option<f32> {
@@ -1382,12 +1440,25 @@ impl SceneHost {
                     effective_attrs.insert(k.clone(), v.clone());
                 }
             }
-        } else if kind == NodeKind::Canvas && !has_non_empty(&effective_attrs, "canvas-focus-ring")
-        {
-            effective_attrs.insert(
-                "canvas-focus-ring".to_owned(),
-                "@stroke.focus.outer;@stroke.focus.inner".to_owned(),
-            );
+        } else if kind == NodeKind::Canvas {
+            if !has_non_empty(&effective_attrs, "canvas-focus-ring") {
+                effective_attrs.insert(
+                    "canvas-focus-ring".to_owned(),
+                    "@stroke.focus.outer;@stroke.focus.inner".to_owned(),
+                );
+            }
+            if !has_non_empty(&effective_attrs, "canvas-brush-style") {
+                effective_attrs.insert(
+                    "canvas-brush-style".to_owned(),
+                    "@viz.brush.fill;@viz.brush.stroke".to_owned(),
+                );
+            }
+            if !has_non_empty(&effective_attrs, "canvas-scale-bar-style") {
+                effective_attrs.insert(
+                    "canvas-scale-bar-style".to_owned(),
+                    "@map.scalebar.bg;@map.scalebar.ink;@stroke.card.default".to_owned(),
+                );
+            }
         }
 
         let mut next_attrs = BTreeMap::new();
@@ -2368,6 +2439,99 @@ impl SceneHost {
         }
         self.scene
             .pointer_up(b.0 as f32, b.1 as f32, PointerButton::Primary);
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `shift-drag`: a `Shift`-modified primary-button drag from `from`
+    /// to `to` (permille fractions) exercising host rectangle brushing.
+    pub(crate) fn spec_shift_drag(
+        &mut self,
+        node: NodeId,
+        from: (f64, f64),
+        to: (f64, f64),
+        steps: u32,
+    ) -> Result<()> {
+        self.spec_begin();
+        let a = self.spec_point(node, from)?;
+        let b = self.spec_point(node, to)?;
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        self.scene.set_input_modifiers(shift);
+        self.scene
+            .pointer_down(a.0 as f32, a.1 as f32, PointerButton::Primary);
+        let total = steps.max(1);
+        for step in 1..=total {
+            let t = f64::from(step) / f64::from(total);
+            self.scene.pointer_move(
+                (a.0 + (b.0 - a.0) * t) as f32,
+                (a.1 + (b.1 - a.1) * t) as f32,
+                PointerButton::Primary,
+            );
+            if total > 1 {
+                let _ = self.present_if_dirty();
+            }
+        }
+        self.scene
+            .pointer_up(b.0 as f32, b.1 as f32, PointerButton::Primary);
+        self.scene.set_input_modifiers(Modifiers::default());
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `alt-lasso`: an `Alt`-modified primary-button freehand polygon
+    /// lasso across permille vertex fractions `points` (`len >= 3`).
+    pub(crate) fn spec_alt_lasso(&mut self, node: NodeId, points: &[(f64, f64)]) -> Result<()> {
+        if points.len() < 3 {
+            return Err("alt-lasso requires at least 3 vertices".into());
+        }
+        self.spec_begin();
+        let mut dip_pts = Vec::with_capacity(points.len());
+        for &pt in points {
+            dip_pts.push(self.spec_point(node, pt)?);
+        }
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        self.scene.set_input_modifiers(alt);
+        let first = dip_pts[0];
+        self.scene
+            .pointer_down(first.0 as f32, first.1 as f32, PointerButton::Primary);
+        for &(x, y) in &dip_pts[1..] {
+            self.scene
+                .pointer_move(x as f32, y as f32, PointerButton::Primary);
+            let _ = self.present_if_dirty();
+        }
+        let last = *dip_pts.last().unwrap();
+        self.scene
+            .pointer_up(last.0 as f32, last.1 as f32, PointerButton::Primary);
+        self.scene.set_input_modifiers(Modifiers::default());
+        self.spec_finish();
+        Ok(())
+    }
+
+    /// Spec `click-mark`: resolve mark `mark_id` on `layer_key` via
+    /// `CanvasTransform` and dispatch a real primary click at its projected
+    /// DIP centre.
+    pub(crate) fn spec_click_mark(
+        &mut self,
+        node: NodeId,
+        layer_key: &str,
+        mark_id: u32,
+    ) -> Result<()> {
+        self.spec_begin();
+        let pt = self
+            .scene
+            .canvas_mark_center_dip(node, layer_key, mark_id)
+            .ok_or_else(|| format!("mark {mark_id} on layer {layer_key:?} not found"))?;
+        let (x, y) = (pt.x as f32, pt.y as f32);
+        self.scene.set_input_modifiers(Modifiers::default());
+        self.scene.pointer_move(x, y, PointerButton::None);
+        self.scene.pointer_down(x, y, PointerButton::Primary);
+        self.scene.pointer_up(x, y, PointerButton::Primary);
         self.spec_finish();
         Ok(())
     }
@@ -4049,15 +4213,83 @@ impl SceneHost {
                         node: node.0 as WireKey,
                         event: "viewport-change",
                         payload: format!(
-                            "{},{},{},{},{},{}",
+                            "{},{},{},{},{},{},{}",
                             change.phase.word(),
                             v.tx,
                             v.ty,
-                            v.scale,
+                            v.scale_x,
+                            v.scale_y,
                             change.source.word(),
                             change.momentum
                         ),
                     });
+                }
+                SceneEvent::BrushChange {
+                    node,
+                    phase,
+                    rect,
+                    mods,
+                } => {
+                    if !is_effectively_disabled(&self.scene, node) {
+                        let axis = rect.axis.map_or("xy", host_scene::BrushAxis::word);
+                        let w = rect.world;
+                        let d = rect.dip;
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "brush-change",
+                            payload: format!(
+                                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                                phase.word(),
+                                axis,
+                                w.x0,
+                                w.y0,
+                                w.x1,
+                                w.y1,
+                                d.x0,
+                                d.y0,
+                                d.x1,
+                                d.y1,
+                                format_mods(mods),
+                            ),
+                        });
+                    }
+                }
+                SceneEvent::LassoChange {
+                    node,
+                    phase,
+                    world_points,
+                    dip_points,
+                    mods,
+                } => {
+                    if !is_effectively_disabled(&self.scene, node) {
+                        let mut world_str = String::new();
+                        for (idx, p) in world_points.iter().enumerate() {
+                            if idx > 0 {
+                                world_str.push(';');
+                            }
+                            use std::fmt::Write;
+                            let _ = write!(world_str, "{},{}", p.x, p.y);
+                        }
+                        let mut dip_str = String::new();
+                        for (idx, p) in dip_points.iter().enumerate() {
+                            if idx > 0 {
+                                dip_str.push(';');
+                            }
+                            use std::fmt::Write;
+                            let _ = write!(dip_str, "{},{}", p.x, p.y);
+                        }
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "lasso-change",
+                            payload: format!(
+                                "{}|{}|{}|{}",
+                                phase.word(),
+                                world_str,
+                                dip_str,
+                                format_mods(mods),
+                            ),
+                        });
+                    }
                 }
                 SceneEvent::Size {
                     node,
@@ -4144,6 +4376,8 @@ impl SceneHost {
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
             | SceneEvent::ViewportChange { node, .. }
+            | SceneEvent::BrushChange { node, .. }
+            | SceneEvent::LassoChange { node, .. }
             | SceneEvent::Size { node, .. } => *node,
         };
         if !is_synth_choice_node(node) {
@@ -4328,6 +4562,8 @@ impl SceneHost {
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
             | SceneEvent::ViewportChange { node, .. }
+            | SceneEvent::BrushChange { node, .. }
+            | SceneEvent::LassoChange { node, .. }
             | SceneEvent::Size { node, .. } => *node,
         };
         let container_owner = self
@@ -5098,6 +5334,8 @@ impl SceneHost {
             | SceneEvent::Mark { node, .. }
             | SceneEvent::BufferError { node, .. }
             | SceneEvent::ViewportChange { node, .. }
+            | SceneEvent::BrushChange { node, .. }
+            | SceneEvent::LassoChange { node, .. }
             | SceneEvent::Size { node, .. } => *node,
         };
         if !is_synth_split_node(node) {
@@ -5480,6 +5718,7 @@ fn is_color_attr(key: &str) -> bool {
             | "layer-hover-fill"
             | "layer-hover-stroke"
             | "canvas-brush-style"
+            | "canvas-scale-bar-style"
             | "canvas-focus-ring"
     )
 }

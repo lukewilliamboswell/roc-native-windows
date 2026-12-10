@@ -86,7 +86,7 @@ view = || {
 				"regions" => current.map
 				_ => current.series
 			}
-			"Zoom ${Readout.fixed2(v.scale.to_f64())}x"
+			"Zoom ${Readout.fixed2(v.scale_x.to_f64())}x"
 		},
 	)
 	Ui.window(
@@ -187,12 +187,12 @@ series_page = || {
 	viewport = cells.series_view.signal()
 	line = viewport.map(
 		|v| {
-			range = Series.visible_range(v.tx, v.scale)
+			range = Series.visible_range(v.tx, v.scale_x)
 			Series.decimate(Series.samples, range.first, range.last, Series.buckets)
 		},
 	)
-	ticks = viewport.map(|v| Series.ticks(v.tx, v.scale))
-	window = viewport.map(|v| Series.window(v.tx, v.scale))
+	ticks = viewport.map(|v| Series.ticks(v.tx, v.scale_x))
+	window = viewport.map(|v| Series.window(v.tx, v.scale_x))
 	spark = Series.sparkline(Series.samples)
 	w = Series.chart_width
 	h = Series.chart_height
@@ -229,9 +229,9 @@ series_page = || {
 									Linear({
 										angle_deg: 90.0,
 										stops: [
-											{ offset: 0.0, color: Canvas.rgba(0x00, 0x9A, 0x70, 0x38) },
-											{ offset: 0.5, color: Canvas.rgba(0x00, 0x9A, 0x70, 0x1E) },
-											{ offset: 1.0, color: Canvas.rgba(0x00, 0x9A, 0x70, 0x0A) },
+											Canvas.color_stop(Canvas.rgba(0x00, 0x9A, 0x70, 0x38), 0.0),
+											Canvas.color_stop(Canvas.rgba(0x00, 0x9A, 0x70, 0x1E), 0.5),
+											Canvas.color_stop(Canvas.rgba(0x00, 0x9A, 0x70, 0x0A), 1.0),
 										],
 									}),
 								),
@@ -241,7 +241,7 @@ series_page = || {
 							key: "readings",
 							kind: Lines({ x: line.map(|l| l.x), y: line.map(|l| l.y), runs: line.map(|l| [l.x.len().to_u32_wrap()]) }),
 							stroke: Same(Engine.const(Color(palette.categorical_5))),
-							stroke_width: 1.5,
+							stroke_width: Same(Engine.const(1.5)),
 							join: Round,
 						},
 						strip("axis", w, Series.axis_height, colors.axis_strip),
@@ -281,7 +281,7 @@ series_page = || {
 								Ui.text_with(
 									viewport.map(
 										|v| {
-											range = Series.visible_range(v.tx, v.scale)
+											range = Series.visible_range(v.tx, v.scale_x)
 											"Samples ${range.first.to_str()} to ${range.last.to_str()}"
 										},
 									),
@@ -377,7 +377,7 @@ graph_page = || {
 							key: "edges",
 							kind: Lines({ x: Engine.const(lines.x), y: Engine.const(lines.y), runs: Engine.const(lines.runs) }),
 							stroke: Same(Engine.const(Color(colors.edge_ink))),
-							stroke_width: 2.0,
+							stroke_width: Same(Engine.const(2.0)),
 							stroke_scaling: Screen,
 							cap: Round,
 						},
@@ -390,7 +390,7 @@ graph_page = || {
 								size: Same(Engine.const(40.0)),
 							}),
 							stroke: Same(Engine.const(Color(colors.highlight))),
-							stroke_width: 3.0,
+							stroke_width: Same(Engine.const(3.0)),
 						},
 						{
 							key: "nodes",
@@ -402,7 +402,7 @@ graph_page = || {
 							}),
 							fill: PerMark(Engine.const(nodes.map(|node| Color(Canvas.data_viz_hue(palette, node.group))))),
 							stroke: Same(Engine.const(Color(colors.paper))),
-							stroke_width: 2.0,
+							stroke_width: Same(Engine.const(2.0)),
 							hover: Engine.const({ stroke: Color(colors.highlight) }),
 							pick: PickFill,
 							preserve_color_in_high_contrast: Bool.True,
@@ -531,7 +531,7 @@ regions_page = || {
 							fill: PerMark(Engine.const(fills)),
 							opacity: PerMark(region_opacities),
 							stroke: Same(Engine.const(Color(colors.paper))),
-							stroke_width: 1.5,
+							stroke_width: Same(Engine.const(1.5)),
 							join: Round,
 							hover: Engine.const({ stroke: Color(colors.ink) }),
 							pick: PickFill,
@@ -542,7 +542,7 @@ regions_page = || {
 							key: "selected-outline",
 							kind: Shapes(Engine.const(geometry)),
 							stroke: Same(Engine.const(Color(colors.highlight))),
-							stroke_width: 3.0,
+							stroke_width: Same(Engine.const(3.0)),
 							join: Round,
 							visible: selected_ids,
 						},

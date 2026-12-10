@@ -108,6 +108,9 @@ struct App {
     display_settings: DisplaySettings,
     /// A deferred turn changed the tree since the last native sync.
     unsynced: bool,
+    /// Nesting depth of user-initiated gesture turns (click, key, pointer-up,
+    /// a11y action), used to authorize clipboard image copy requests (kind 64).
+    user_gesture_depth: u32,
     pump_armed: bool,
     idle_ticks: u8,
     /// Names disproportionate syncs in a running app; see `sentry_enabled`.
@@ -161,6 +164,7 @@ impl App {
             driven,
             display_settings,
             unsynced: false,
+            user_gesture_depth: 0,
             pump_armed: true,
             idle_ticks: 0,
             sentry: sentry_enabled(driven).then(Sentry::default),
@@ -652,6 +656,10 @@ impl App {
                         {
                             self.queue_dialog(dialog)?;
                         }
+                    } else if kind == crate::effects::CANVAS_EXPORT_PNG_KIND {
+                        self.handle_canvas_export_png(id, &handles, &mut body)?;
+                    } else if kind == crate::effects::CANVAS_COPY_IMAGE_KIND {
+                        self.handle_canvas_copy_image(id, &handles, &mut body)?;
                     } else {
                         self.effects
                             .start(id, kind, progress_ms, &handles, &mut body)?;
@@ -1213,8 +1221,136 @@ impl App {
         value: String,
     ) -> Result<()> {
         if let Some(turn) = self.control_turn(key, event_name, value)? {
-            self.deliver(turn)?;
+            let is_gesture = matches!(
+                event_name,
+                "click"
+                    | "pointer-down"
+                    | "pointer-up"
+                    | "key-down"
+                    | "key-up"
+                    | "a11y-action"
+                    | "activate"
+                    | "press"
+                    | "mark-click"
+                    | "mark-press"
+            );
+            if is_gesture {
+                self.user_gesture_depth += 1;
+            }
+            let result = self.deliver(turn);
+            if is_gesture {
+                self.user_gesture_depth = self.user_gesture_depth.saturating_sub(1);
+            }
+            result?;
             self.drain_private()?;
+        }
+        Ok(())
+    }
+
+    fn find_canvas_by_ref(&self, ref_name: &str) -> Option<Key> {
+        if ref_name.is_empty() {
+            return None;
+        }
+        for key in self.tree.tagged("prim-canvas") {
+            let node = self.tree.node(key);
+            if node.attr("canvas-ref") == Some(ref_name)
+                || node.attr("test-id") == Some(ref_name)
+                || node.attr("a11y-id") == Some(ref_name)
+            {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn render_canvas_by_ref(
+        &self,
+        ref_name: &str,
+        scale: f32,
+        bg_rgba: u32,
+        include_screen_layers: bool,
+    ) -> std::result::Result<host_scene::RenderedFrame, u8> {
+        let key = self.find_canvas_by_ref(ref_name).ok_or(1u8)?;
+        let node = host_scene::NodeId(key as u64);
+        let host = crate::scene::surface_bridge::find_host_containing_node(node).ok_or(5u8)?;
+        let mut host = host.try_borrow_mut().map_err(|_| 5u8)?;
+        host.render_node_rgba(key, scale, bg_rgba, include_screen_layers)
+            .map_err(|err| match err {
+                host_scene::ExportError::NotFound => 1,
+                host_scene::ExportError::EmptyBounds => 2,
+                host_scene::ExportError::TooLarge => 3,
+            })
+    }
+
+    fn handle_canvas_export_png(
+        &mut self,
+        id: u32,
+        handles: &[u64],
+        body: &mut Reader<'_>,
+    ) -> Result<()> {
+        if !handles.is_empty() {
+            return Err("canvas export png takes no handles".into());
+        }
+        let ref_name = body.string()?.to_owned();
+        let scale = f32::from_le_bytes(body.raw(4)?.try_into().unwrap());
+        let bg_rgba = body.u32()?;
+        let include_screen = body.u8()? != 0;
+        match self.render_canvas_by_ref(&ref_name, scale, bg_rgba, include_screen) {
+            Ok(frame) => self.effects.spawn_canvas_export_png(id, frame),
+            Err(code) => self.effects.canvas_export_png_err(id, code),
+        }
+        Ok(())
+    }
+
+    fn handle_canvas_copy_image(
+        &mut self,
+        id: u32,
+        handles: &[u64],
+        body: &mut Reader<'_>,
+    ) -> Result<()> {
+        if !handles.is_empty() {
+            return Err("canvas copy image takes no handles".into());
+        }
+        let mode = body.u8()?;
+        let owner = self
+            .surface
+            .handle(self.surface.selected())
+            .or_else(|| self.surface.legacy_handle())
+            .unwrap_or(null_mut());
+        match mode {
+            0 => {
+                let ref_name = body.string()?.to_owned();
+                let scale = f32::from_le_bytes(body.raw(4)?.try_into().unwrap());
+                let bg_rgba = body.u32()?;
+                let include_screen = body.u8()? != 0;
+                if self.user_gesture_depth == 0 {
+                    self.effects.canvas_copy_image_err(id, 1);
+                    return Ok(());
+                }
+                match self.render_canvas_by_ref(&ref_name, scale, bg_rgba, include_screen) {
+                    Ok(frame) => match self.effects.copy_image_frame(owner, &frame) {
+                        Ok(()) => self.effects.canvas_copy_image_ok(id),
+                        Err(code) => self.effects.canvas_copy_image_err(id, code),
+                    },
+                    Err(1) => self.effects.canvas_copy_image_err(id, 5), // NotFound
+                    Err(3) => self.effects.canvas_copy_image_err(id, 3), // TooLarge
+                    Err(2) => self.effects.canvas_copy_image_err(id, 4), // InvalidImage / EmptyBounds
+                    Err(_) => self.effects.canvas_copy_image_err(id, 2), // Unavailable
+                }
+            }
+            1 => {
+                let len = body.u32()? as usize;
+                let png = body.raw(len)?.to_vec();
+                if self.user_gesture_depth == 0 {
+                    self.effects.canvas_copy_image_err(id, 1);
+                    return Ok(());
+                }
+                match self.effects.copy_image_png_bytes(owner, &png) {
+                    Ok(()) => self.effects.canvas_copy_image_ok(id),
+                    Err(code) => self.effects.canvas_copy_image_err(id, code),
+                }
+            }
+            other => return Err(format!("unknown canvas copy image mode {other}")),
         }
         Ok(())
     }
@@ -1300,7 +1436,74 @@ impl App {
         }
     }
 
+    fn find_scene_host_copy_canvas(
+        &self,
+        mut key: crate::wire::Key,
+    ) -> Option<(crate::wire::Key, String)> {
+        loop {
+            if !self.tree.contains(key) {
+                return None;
+            }
+            let node = self.tree.node(key);
+            if !matches!(&node.kind, crate::wire::Kind::Element(tag) if crate::scene::is_primitive_tag(tag))
+            {
+                return None;
+            }
+            if let Some(spec) = node.attr("host-copy-canvas") {
+                return Some((key, spec.to_owned()));
+            }
+            key = self.tree.parent(key)?;
+        }
+    }
+
+    fn copy_canvas_from_button(&mut self, owner: HWND, spec: &str) -> &'static str {
+        let mut parts = spec.split(';');
+        let ref_name = parts.next().unwrap_or("").trim();
+        let scale = parts
+            .next()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(2.0);
+        let bg_rgba = parts
+            .next()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let include_screen = parts.next().is_none_or(|s| s.trim() != "0");
+        match self.render_canvas_by_ref(ref_name, scale, bg_rgba, include_screen) {
+            Ok(frame) => match self.effects.copy_image_frame(owner, &frame) {
+                Ok(()) => "copied",
+                Err(1) => "not-allowed",
+                Err(3) => "too-large",
+                Err(4) => "invalid",
+                Err(_) => "unavailable",
+            },
+            Err(1) => "not-found",
+            Err(3) => "too-large",
+            Err(2) => "invalid",
+            Err(_) => "unavailable",
+        }
+    }
+
     fn invoke_scene_click(&mut self, key: crate::wire::Key) -> Result<()> {
+        if let Some((copy_key, spec)) = self.find_scene_host_copy_canvas(key) {
+            let owner = self
+                .surface
+                .for_key(&self.tree, copy_key)
+                .unwrap_or_else(|| self.surface.selected());
+            if self.window_blocked(owner)
+                || self
+                    .surface
+                    .at(owner)
+                    .is_some_and(|s| s.spec_disabled(&self.tree, copy_key).unwrap_or(false))
+            {
+                return Ok(());
+            }
+            let Some(hwnd) = self.surface.handle(owner) else {
+                return Ok(());
+            };
+            let report = self.copy_canvas_from_button(hwnd, &spec);
+            return self.deliver_control_event(copy_key, "host-copy-result", report.into());
+        }
         if let Some((copy_key, text)) = self.find_scene_host_copy(key) {
             let owner = self
                 .surface
@@ -3188,6 +3391,7 @@ mod turn_tests {
             driven: true,
             display_settings: DisplaySettings::new(),
             unsynced: false,
+            user_gesture_depth: 0,
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -4411,6 +4615,7 @@ mod turn_tests {
             driven: true,
             display_settings: DisplaySettings::new(),
             unsynced: false,
+            user_gesture_depth: 0,
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -6155,14 +6360,14 @@ mod turn_tests {
         // Bad geometry is refused, and the layer keeps its geometry.
         let mut update = vec![0];
         bind_buffer(&mut update, layer as u64, 0, b"RGEO");
-        bind_buffer(&mut update, layer as u64, 15, &[]);
+        bind_buffer(&mut update, layer as u64, 18, &[]);
         app.apply(&update).unwrap();
         app.drain_private().unwrap();
         poll_until(&mut app, |app| app.buffers.ready());
         app.drain_private().unwrap();
         assert_eq!(
             *errors.borrow(),
-            ["3:non-finite", "15:unknown-slot", "0:invalid-bytes"]
+            ["3:non-finite", "18:unknown-slot", "0:invalid-bytes"]
         );
         let kept = crate::scene::buffers::layer_geometry(layer).unwrap();
         assert!(std::sync::Arc::ptr_eq(&geometry, &kept));
@@ -6218,6 +6423,7 @@ mod turn_tests {
             driven: true,
             display_settings: DisplaySettings::new(),
             unsynced: false,
+            user_gesture_depth: 0,
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::geometry::{GeometryError, MAX_BUFFER_BYTES, PreparedGeometry};
 
 /// Highest valid `prim-layer` slot.
-pub const MAX_LAYER_SLOT: u16 = 14;
+pub const MAX_LAYER_SLOT: u16 = 17;
 
 /// `prim-layer` slot ids (see the slot table in the canvas docs).
 pub mod slot {
@@ -45,6 +45,12 @@ pub mod slot {
     pub const IDS: u16 = 13;
     /// UTF-8 string arena (labels or text).
     pub const LABELS: u16 = 14;
+    /// `f32` stroke width (finite, `>= 0.0`) per mark.
+    pub const STROKE_WIDTH: u16 = 15;
+    /// `u32` dash palette index per mark.
+    pub const STROKE_DASH: u16 = 16;
+    /// `u32` symbol atlas feature index per mark.
+    pub const SYMBOL_INDEX: u16 = 17;
 }
 
 /// Why a buffer update was refused (`buffer-error` payload word).
@@ -97,9 +103,9 @@ pub enum PreparedBuffer {
     Geometry(Arc<PreparedGeometry>),
     /// Slots 1 and 2: packed `0xRRGGBBAA`.
     Colors(Arc<[u32]>),
-    /// Slots 3–6 and 8–10.
+    /// Slots 3–6, 8–10, and 15.
     Floats(Arc<[f32]>),
-    /// Slots 7, 12 and 13.
+    /// Slots 7, 12, 13, 16, and 17.
     Indices(Arc<[u32]>),
     /// Slot 11: LSB-first bitset.
     Bits(Arc<[u8]>),
@@ -125,10 +131,10 @@ impl PreparedBuffer {
 ///
 /// # Errors
 ///
-/// [`BufferErrorCode::UnknownSlot`] past slot 14, `TooLarge` past 32 MiB,
-/// `InvalidBytes` for a length that is not a whole number of elements or a
-/// malformed arena, `NonFinite` for NaN or infinite floats, and the mapped
-/// geometry error for slot 0.
+/// [`BufferErrorCode::UnknownSlot`] past slot 17, `TooLarge` past 32 MiB,
+/// `InvalidBytes` for a length that is not a whole number of elements,
+/// negative stroke widths, or a malformed arena, `NonFinite` for NaN or
+/// infinite floats, and the mapped geometry error for slot 0.
 pub fn prepare_layer_buffer(slot: u16, bytes: &[u8]) -> Result<PreparedBuffer, BufferErrorCode> {
     if slot > MAX_LAYER_SLOT {
         return Err(BufferErrorCode::UnknownSlot);
@@ -141,9 +147,21 @@ pub fn prepare_layer_buffer(slot: u16, bytes: &[u8]) -> Result<PreparedBuffer, B
             PreparedGeometry::decode(bytes)?,
         ))),
         slot::FILL | slot::STROKE => Ok(PreparedBuffer::Colors(words(bytes)?.into())),
-        slot::RUNS | slot::ORDER | slot::IDS => Ok(PreparedBuffer::Indices(words(bytes)?.into())),
+        slot::RUNS | slot::ORDER | slot::IDS | slot::STROKE_DASH | slot::SYMBOL_INDEX => {
+            Ok(PreparedBuffer::Indices(words(bytes)?.into()))
+        }
         slot::VISIBLE => Ok(PreparedBuffer::Bits(bytes.into())),
         slot::LABELS => Ok(PreparedBuffer::Strings(string_arena(bytes)?.into())),
+        slot::STROKE_WIDTH => {
+            let floats: Vec<f32> = words(bytes)?.into_iter().map(f32::from_bits).collect();
+            if floats.iter().any(|f| !f.is_finite()) {
+                return Err(BufferErrorCode::NonFinite);
+            }
+            if floats.iter().any(|&f| f < 0.0) {
+                return Err(BufferErrorCode::InvalidBytes);
+            }
+            Ok(PreparedBuffer::Floats(floats.into()))
+        }
         _ => {
             let floats: Vec<f32> = words(bytes)?.into_iter().map(f32::from_bits).collect();
             if floats.iter().any(|f| !f.is_finite()) {
@@ -248,13 +266,41 @@ mod tests {
             panic!("strings");
         };
         assert_eq!(&*s, &["a".to_owned(), String::new(), "東京".to_owned()]);
+        let sw_bytes: Vec<u8> = [0.0f32, 1.5, 4.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let Ok(PreparedBuffer::Floats(sw)) = prepare_layer_buffer(slot::STROKE_WIDTH, &sw_bytes)
+        else {
+            panic!("stroke width floats");
+        };
+        assert_eq!(&*sw, &[0.0, 1.5, 4.0]);
+        let idx_bytes: Vec<u8> = [0u32, 2, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let Ok(PreparedBuffer::Indices(di)) = prepare_layer_buffer(slot::STROKE_DASH, &idx_bytes)
+        else {
+            panic!("stroke dash indices");
+        };
+        assert_eq!(&*di, &[0, 2, 1]);
+        let Ok(PreparedBuffer::Indices(si)) = prepare_layer_buffer(slot::SYMBOL_INDEX, &idx_bytes)
+        else {
+            panic!("symbol indices");
+        };
+        assert_eq!(&*si, &[0, 2, 1]);
     }
 
     #[test]
     fn bad_buffers_are_typed_errors() {
         assert_eq!(
-            prepare_layer_buffer(15, &[]).unwrap_err(),
+            prepare_layer_buffer(18, &[]).unwrap_err(),
             BufferErrorCode::UnknownSlot
+        );
+        assert_eq!(
+            prepare_layer_buffer(slot::STROKE_WIDTH, &(-0.5f32).to_le_bytes()).unwrap_err(),
+            BufferErrorCode::InvalidBytes
+        );
+        assert_eq!(
+            prepare_layer_buffer(slot::STROKE_WIDTH, &f32::INFINITY.to_le_bytes()).unwrap_err(),
+            BufferErrorCode::NonFinite
         );
         assert_eq!(
             prepare_layer_buffer(slot::X, &[0; 3]).unwrap_err(),
@@ -278,7 +324,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn arbitrary_bytes_never_panic(slot in 0u16..20, bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
+        fn arbitrary_bytes_never_panic(slot in 0u16..24, bytes in proptest::collection::vec(any::<u8>(), 0..256)) {
             let _ = prepare_layer_buffer(slot, &bytes);
         }
     }

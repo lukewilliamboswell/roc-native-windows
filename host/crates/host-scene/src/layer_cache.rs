@@ -41,8 +41,10 @@ pub const LAYER_CACHE_MAX_PX: u16 = 4096;
 pub struct LayerCacheKey {
     /// Combined content revision of the canvas's world layers.
     pub content_rev: u64,
-    /// `floor(log2(viewport scale))`: the 2x zoom bucket.
-    pub scale_bucket: i32,
+    /// `floor(log2(viewport scale_x))`: the 2x horizontal zoom bucket.
+    pub scale_x_bucket: i32,
+    /// `floor(log2(viewport scale_y))`: the 2x vertical zoom bucket.
+    pub scale_y_bucket: i32,
     pub width_px: u16,
     pub height_px: u16,
     /// Bits of the DPI scale.
@@ -99,7 +101,8 @@ pub struct LayerCacheDecision {
 /// What `prepare` needs to know about a canvas this frame.
 pub(crate) struct CachePlan {
     pub content_rev: u64,
-    pub scale: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
     pub dpi: f32,
     pub live: bool,
     /// The canvas's layout space (DIPs) to device pixels.
@@ -108,6 +111,12 @@ pub(crate) struct CachePlan {
     pub transform: CanvasTransform,
     /// The canvas content box in layout space.
     pub content: Rect,
+    /// Shared clip rect across all world layers in layout space, if every
+    /// world layer clips to the same inner plot area (e.g. a chart `plot_rect`).
+    pub clip_rect: Option<Rect>,
+    /// Whether `Panned` pixel-shift reuse is safe (disabled when a canvas
+    /// mixes clipped and unclipped world layers).
+    pub allow_pan_shift: bool,
 }
 
 /// The cached pixels placed for this frame.
@@ -198,10 +207,12 @@ impl LayerCaches {
         self.entries.get(&canvas).map(|e| e.decision)
     }
 
-    /// The device pixels the canvas's raster covers: its content box,
-    /// clipped to the frame. `None` when empty or over the size cap.
+    /// The device pixels the canvas's raster covers: its shared world clip
+    /// rect (or full content box), clipped to the frame. `None` when empty or
+    /// over the size cap.
     fn region(&self, plan: &CachePlan) -> Option<(i32, i32, u16, u16)> {
-        let dev = plan.canvas_to_device.transform_rect_bbox(plan.content);
+        let area = plan.clip_rect.unwrap_or(plan.content);
+        let dev = plan.canvas_to_device.transform_rect_bbox(area);
         if !dev.is_finite() {
             return None;
         }
@@ -238,7 +249,8 @@ impl LayerCaches {
         }
         let key = LayerCacheKey {
             content_rev: plan.content_rev,
-            scale_bucket: scale_bucket(plan.scale),
+            scale_x_bucket: scale_bucket(plan.scale_x),
+            scale_y_bucket: scale_bucket(plan.scale_y),
             width_px: w,
             height_px: h,
             dpi_bits: plan.dpi.to_bits(),
@@ -323,6 +335,9 @@ impl LayerCaches {
         let [a, b, c, d, tx, ty] = delta.as_coeffs();
         let near = |v: f64, to: f64| (v - to).abs() <= 1e-9;
         if near(a, 1.0) && near(b, 0.0) && near(c, 0.0) && near(d, 1.0) {
+            if !plan.allow_pan_shift {
+                return None;
+            }
             let (dx, dy) = (tx.round(), ty.round());
             let (w, h) = (f64::from(e.key.width_px), f64::from(e.key.height_px));
             if dx.abs() >= w || dy.abs() >= h {

@@ -811,10 +811,27 @@ pub enum SceneEvent {
         code: crate::buffer::BufferErrorCode,
     },
     /// The live viewport of a `prim-canvas` moved (`viewport-change`,
-    /// payload `<phase>,<tx>,<ty>,<scale>,<source>,<momentum>`).
+    /// payload `<phase>,<tx>,<ty>,<scale_x>,<scale_y>,<source>,<momentum>`).
     ViewportChange {
         node: NodeId,
         change: crate::viewport::ViewportChange,
+    },
+    /// Host brush-drag selection changed (`brush-change`,
+    /// payload `phase|axis|x0_w|y0_w|x1_w|y1_w|x0_d|y0_d|x1_d|y1_d|mods`).
+    BrushChange {
+        node: NodeId,
+        phase: crate::viewport::ViewportPhase,
+        rect: crate::viewport::BrushRect,
+        mods: Modifiers,
+    },
+    /// Host freehand lasso selection changed (`lasso-change`,
+    /// payload `phase|world_points|dip_points|mods`).
+    LassoChange {
+        node: NodeId,
+        phase: crate::viewport::ViewportPhase,
+        world_points: Vec<kurbo::Point>,
+        dip_points: Vec<kurbo::Point>,
+        mods: Modifiers,
     },
     /// The laid-out logical DIP size of a size-observing node changed (`size`,
     /// payload `<width>,<height>`).
