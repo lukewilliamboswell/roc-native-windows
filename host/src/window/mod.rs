@@ -4011,7 +4011,10 @@ mod turn_tests {
                 .surface
                 .at(crate::wire::ROOT)
                 .unwrap()
-                .verify_matches(reference.surface.at(crate::wire::ROOT).unwrap());
+                .verify_matches(
+                    reference.surface.at(crate::wire::ROOT).unwrap(),
+                    &coalesced.tree,
+                );
             assert!(differences.is_empty(), "{context}: {differences:#?}");
         }
     }
@@ -5059,53 +5062,48 @@ mod turn_tests {
         apply_cmds(&mut app, mount);
 
         let w1 = app.tree.key(10).unwrap();
-        let w2 = app.tree.key(20).unwrap();
+        let _w2 = app.tree.key(20).unwrap();
         let w1_hwnd = app.surface.handle(w1).unwrap();
         app.select_surface(w1).unwrap();
         assert_eq!(app.surface.selected(), w1);
 
-        // Opening a modal dialog on selected W1 moves selection off blocked W1 onto D1.
+        // Opening a modal OverlayBridge dialog on selected W1 marks W1 blocked in spec_surfaces
+        // and exposes the dialog as an overlay surface owned by W1.
         let mut open_modal = Commands::new();
         open_modal
-            .element(30, 12, 0, "ui-dialog")
+            .element(30, 12, 0, "prim-box")
+            .attr(30, "overlay-kind", Some("dialog"))
+            .attr(30, "overlay-open", Some("true"))
+            .attr(30, "overlay-modal", Some("true"))
             .attr(30, "dialog-title", Some("Confirm"))
-            .listen(30, 30, "close-request")
-            .element(31, 30, 0, "ui-dialog-content")
-            .element(32, 31, 0, "prim-text");
+            .listen(30, 30, "overlay-dismiss")
+            .element(32, 30, 0, "prim-text");
         apply_cmds(&mut app, open_modal);
 
         let d1 = app.tree.key(30).unwrap();
-        let d1_hwnd = app.surface.handle(d1).unwrap();
-        assert_eq!(app.surface.selected(), d1);
-        assert!(app.surface.blocked(w1));
-        assert_eq!(unsafe { IsWindowEnabled(w1_hwnd) }, 0);
-        assert_ne!(unsafe { IsWindowEnabled(d1_hwnd) }, 0);
+        assert!(
+            app.surface
+                .at(w1)
+                .is_some_and(|s| s.has_modal_overlay(&app.tree))
+        );
+        let surfaces = app.spec_surfaces();
+        assert!(surfaces.iter().any(|s| s.id == w1 && s.blocked));
+        assert!(
+            surfaces
+                .iter()
+                .any(|s| s.id == d1 && s.is_dialog && s.owner == Some(w1) && s.title == "Confirm")
+        );
 
-        // Selecting W2 and then unmounting W2 while W1 is blocked by D1 must select D1, not W1.
-        app.select_surface(w2).unwrap();
-        assert_eq!(app.surface.selected(), w2);
-        let mut close_w2 = Commands::new();
-        close_w2.remove(20);
-        apply_cmds(&mut app, close_w2);
-        assert_eq!(app.surface.selected(), d1);
-        assert!(!app.surface.blocked(app.surface.selected()));
-
-        // Remount W2 as another window, keep D1 selected, then close D1:
-        // selection returns to D1's restored owner W1 and re-enables W1.
-        let mut remount_w2 = Commands::new();
-        remount_w2
-            .element(40, 1, 0, "ui-window")
-            .listen(40, 40, "close-request")
-            .element(41, 40, 0, "ui-window-content")
-            .element(42, 41, 0, "prim-box");
-        apply_cmds(&mut app, remount_w2);
-        assert_eq!(app.surface.selected(), d1);
-
+        // Closing the modal dialog clears the modal block on W1.
         let mut close_d1 = Commands::new();
-        close_d1.remove(30);
+        close_d1.attr(30, "overlay-open", Some("false"));
         apply_cmds(&mut app, close_d1);
-        assert_eq!(app.surface.selected(), w1);
-        assert!(!app.surface.blocked(w1));
+        assert!(
+            !app.surface
+                .at(w1)
+                .is_some_and(|s| s.has_modal_overlay(&app.tree))
+        );
+        assert!(app.spec_surfaces().iter().all(|s| !s.is_dialog));
         assert_ne!(unsafe { IsWindowEnabled(w1_hwnd) }, 0);
     }
 
@@ -7317,26 +7315,32 @@ mod turn_tests {
         assert_eq!((received.borrow()[0].0, received.borrow()[0].1), (10, 101));
         received.borrow_mut().clear();
 
-        // 6. Modal-blocked window guard: mounting a `ui-dialog` blocks the owner window.
+        // 6. Modal-blocked window guard: mounting a modal OverlayBridge dialog blocks document keys.
         APP.with(|state| {
             let mut st = state.borrow_mut();
             let app = st.as_mut().unwrap();
             let mut open_dialog = Commands::new();
             open_dialog
-                .element(500, 3, 0, "ui-dialog")
+                .element(500, 3, 0, "prim-box")
+                .attr(500, "overlay-kind", Some("dialog"))
+                .attr(500, "overlay-open", Some("true"))
+                .attr(500, "overlay-modal", Some("true"))
                 .attr(500, "dialog-title", Some("Modal"))
-                .listen(500, 501, "close-request")
-                .element(501, 500, 0, "ui-dialog-content")
-                .element(502, 501, 0, "prim-box");
+                .listen(500, 501, "overlay-dismiss")
+                .element(502, 500, 0, "prim-box");
             apply_cmds(app, open_dialog).unwrap();
-            assert!(app.window_blocked(ROOT));
+            assert!(
+                app.surface
+                    .at(ROOT)
+                    .is_some_and(|s| s.has_modal_overlay(&app.tree))
+            );
             assert!(
                 !app.dispatch_document_key(ROOT, Phase::KeyDown, VK_F5, 0, 0, false, false)
                     .unwrap()
             );
         });
         let (_, _, blocked_handled) = route_key(&f5_msg).unwrap();
-        assert!(blocked_handled);
+        assert!(!blocked_handled);
         assert!(
             received.borrow().is_empty(),
             "modal-blocked window must NOT deliver document keys"

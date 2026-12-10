@@ -104,7 +104,6 @@ struct Declaration {
     id: Key,
     wrapper: Option<Key>,
     content: Key,
-    owner: Option<Key>,
     title: Title,
     request: Option<Key>,
     startup: Startup,
@@ -168,10 +167,7 @@ impl CachedPlan {
             .iter()
             .map(|old| {
                 crate::work::count(crate::work::Op::PlanVisit);
-                match old.owner {
-                    None => declare_window(tree, old.id, old.wrapper, self.plan.managed),
-                    Some(owner) => declare_dialog(tree, old.id, old.content, owner),
-                }
+                declare_window(tree, old.id, old.wrapper, self.plan.managed)
             })
             .collect::<Result<Vec<_>>>()
             .ok()?;
@@ -203,10 +199,9 @@ impl CachedPlan {
             .iter()
             .map(|declaration| (declaration.content, declaration.id))
             .collect();
-        let declarations = &self.plan.declarations;
-        let fits = roots.into_iter().all(|(content, owner)| {
-            rescope(tree, content, owner, since, declarations, &mut scopes)
-        });
+        let fits = roots
+            .into_iter()
+            .all(|(content, owner)| rescope(tree, content, owner, since, &mut scopes));
         self.plan.scopes = scopes;
         fits
     }
@@ -247,17 +242,8 @@ pub(crate) fn scope_of(tree: &Tree, scopes: &BTreeMap<Key, Key>, key: Key) -> Op
 }
 
 /// Give every node below `key` changed since `since` the scope `owner`,
-/// as `WindowPlan::visit` would. `false` on a window, on a dialog the plan
-/// does not know, and on a known dialog under another owner than its
-/// declaration's, which a fresh read must re-own or reject as nested.
-fn rescope(
-    tree: &Tree,
-    key: Key,
-    owner: Key,
-    since: u64,
-    declarations: &[Declaration],
-    scopes: &mut BTreeMap<Key, Key>,
-) -> bool {
+/// as `WindowPlan::visit` would. `false` on a nested window.
+fn rescope(tree: &Tree, key: Key, owner: Key, since: u64, scopes: &mut BTreeMap<Key, Key>) -> bool {
     let node = tree.node(key);
     if node.subtree_revision() <= since {
         return true;
@@ -266,12 +252,6 @@ fn rescope(
     if let Kind::Element(tag) = &node.kind {
         match tag.as_str() {
             "ui-window" | "ui-windows" => return false,
-            // A known dialog's body is its own declaration's content.
-            "ui-dialog" => {
-                return declarations
-                    .iter()
-                    .any(|declaration| declaration.id == key && declaration.owner == Some(owner));
-            }
             _ if is_data_collection(node) => {
                 scopes.insert(key, owner);
                 return true;
@@ -282,7 +262,7 @@ fn rescope(
     scopes.insert(key, owner);
     node.children
         .iter()
-        .all(|&child| rescope(tree, child, owner, since, declarations, scopes))
+        .all(|&child| rescope(tree, child, owner, since, scopes))
 }
 
 /// What a window plan reads from a declaration node: every attribute but
@@ -434,9 +414,8 @@ impl WindowPlan {
             plan.window(tree, ROOT, wrapper, false)?;
         }
 
-        let mut owners = BTreeSet::new();
         for window in plan.declarations.clone() {
-            plan.visit(tree, window.content, window.id, false, &mut owners)?;
+            plan.visit(tree, window.content, window.id)?;
             if let Some(wrapper) = window.wrapper {
                 plan.scopes.insert(wrapper, window.id);
             }
@@ -446,15 +425,12 @@ impl WindowPlan {
 
     fn window(&mut self, tree: &Tree, id: Key, wrapper: Option<Key>, managed: bool) -> Result<()> {
         if let Some(wrapper) = wrapper {
-            // The wrapper's own attributes and listeners, and its status bar
-            // and panes, which WindowDeclaration::read checks.
+            // The wrapper's own attributes and listeners, and its tray chrome,
+            // which WindowDeclaration::read checks.
             self.dependencies.push(wrapper);
             for (child, tag) in elements(tree, wrapper) {
                 self.dependencies.push(child);
-                if tag == "ui-status-bar" {
-                    self.dependencies
-                        .extend(elements(tree, child).map(|(part, _)| part));
-                } else if tag == "ui-tray" {
+                if tag == "ui-tray" {
                     self.dependencies
                         .extend(elements(tree, child).map(|(part, _)| part));
                 }
@@ -465,55 +441,26 @@ impl WindowPlan {
         Ok(())
     }
 
-    fn visit(
-        &mut self,
-        tree: &Tree,
-        key: Key,
-        owner: Key,
-        in_dialog: bool,
-        dialogs: &mut BTreeSet<Key>,
-    ) -> Result<()> {
+    fn visit(&mut self, tree: &Tree, key: Key, owner: Key) -> Result<()> {
         crate::work::count(crate::work::Op::PlanVisit);
         let node = tree.node(key);
-        match &node.kind {
-            Kind::Element(tag) if tag == "ui-window" || tag == "ui-windows" => {
-                return Err(format!("{tag} cannot be nested within window content"));
-            }
-            Kind::Element(tag) if tag == "ui-dialog" => {
-                if in_dialog || !dialogs.insert(owner) {
-                    return Err(
-                        "only one open dialog per window is supported, with no nested dialogs"
-                            .into(),
-                    );
-                }
-                let mut children = elements(tree, key);
-                let Some((body, "ui-dialog-content")) = children.next() else {
-                    return Err("Ui.dialog needs a content element".into());
-                };
-                if children.next().is_some() {
-                    return Err("Ui.dialog accepts one content element".into());
-                }
-                let declaration = declare_dialog(tree, key, body, owner)?;
-                self.dependencies.push(key);
-                self.declarations.push(declaration);
-                self.scopes.insert(key, key);
-                return self.visit(tree, body, key, true, dialogs);
-            }
-            _ => {}
+        if let Kind::Element(tag) = &node.kind
+            && (tag == "ui-window" || tag == "ui-windows")
+        {
+            return Err(format!("{tag} cannot be nested within window content"));
         }
         self.scopes.insert(key, owner);
         if is_data_collection(node) {
             return Ok(());
         }
         for &child in &node.children {
-            self.visit(tree, child, owner, in_dialog, dialogs)?;
+            self.visit(tree, child, owner)?;
         }
         Ok(())
     }
 }
 
-/// A window's declaration: what its wrapper's attributes and listeners
-/// declare, with the status bar and panes checked.
+/// A window's declaration: what its wrapper's attributes and listeners declare.
 fn declare_window(
     tree: &Tree,
     id: Key,
@@ -543,34 +490,11 @@ fn declare_window(
         id,
         wrapper,
         content,
-        owner: None,
         title,
         request,
         startup,
         visibility,
         tray,
-    })
-}
-
-/// A dialog's declaration, given its checked content element `body`.
-fn declare_dialog(tree: &Tree, key: Key, body: Key, owner: Key) -> Result<Declaration> {
-    let title = Title::Text(
-        tree.node(key)
-            .attr("dialog-title")
-            .ok_or("Ui.dialog needs a title")?
-            .into(),
-    );
-    let request = close_request(tree, key, true)?;
-    Ok(Declaration {
-        id: key,
-        wrapper: None,
-        content: body,
-        owner: Some(owner),
-        title,
-        request,
-        startup: Startup::default(),
-        visibility: WindowVisibility::Visible,
-        tray: None,
     })
 }
 
@@ -637,11 +561,10 @@ mod native {
     };
     use crate::Result;
     use crate::display_preferences::DisplayPreferences;
-    use crate::modal::{self, Modal};
     use crate::taskbar::native::Taskbar;
     use crate::typeface::FontRegistry;
     use crate::view::Surface;
-    use crate::window::{create_window, window_proc};
+    use crate::window::create_window;
     use crate::window_chrome::WindowDeclaration;
     use crate::window_icons::WindowIcons;
     use crate::wire::{Changes, Key, ROOT, Tree};
@@ -1224,7 +1147,6 @@ mod native {
         surface: Surface,
         icons: Option<WindowIcons>,
         taskbar: Option<Taskbar>,
-        modal: Option<Modal>,
         title: String,
         window: OwnedWindow,
         /// The tree revision this window last synced at. While its
@@ -1240,9 +1162,6 @@ mod native {
 
     impl Drop for Mounted {
         fn drop(&mut self) {
-            if let Some(modal) = &mut self.modal {
-                modal.release_owner();
-            }
             if let Some(taskbar) = &mut self.taskbar {
                 taskbar.clear();
             }
@@ -1352,53 +1271,28 @@ mod native {
                 self.pending_legacy.take();
             }
             let live: BTreeSet<_> = declarations.iter().map(|wanted| wanted.id).collect();
-            let modal_owners: BTreeSet<_> = declarations
-                .iter()
-                .filter_map(|wanted| wanted.owner)
-                .collect();
-            let previous_owner = self
-                .mounted
-                .get(&self.selected)
-                .and_then(|entry| entry.declaration.owner);
-            let mut removed = self
+            let removed = self
                 .order
                 .iter()
                 .rev()
                 .copied()
                 .filter(|id| !live.contains(id))
                 .collect::<Vec<_>>();
-            // Owned panels precede owners even when the engine moves a declaration.
-            removed.sort_by_key(|id| self.mounted[id].declaration.owner.is_none());
-            let mut restore = Vec::new();
             for id in removed {
-                let mut dead = self
+                let dead = self
                     .mounted
                     .remove(&id)
                     .expect("mounted window order is authoritative");
                 self.handles.remove(&(dead.window.0 as usize));
-                if let Some(mut modal) = dead.modal.take() {
-                    let owner = dead.declaration.owner.expect("owned dialog has a guard");
-                    let surviving = live.contains(&owner);
-                    let focus =
-                        surviving && !modal_owners.contains(&owner) && modal.can_restore_focus();
-                    modal.release_owner();
-                    restore.push((modal, focus));
-                }
                 drop(dead);
             }
             let mut opened = Vec::new();
             self.order.clear();
             for wanted in declarations {
                 let id = wanted.id;
-                let inherited_appearance = wanted
-                    .owner
-                    .map(|owner| self.mounted[&owner].surface.appearance().clone());
                 let title = self.title_for(&wanted).to_owned();
                 if !self.mounted.contains_key(&id) {
-                    let window = if let Some(owner) = wanted.owner {
-                        let parent = self.mounted[&owner].window.0;
-                        OwnedWindow(modal::create(parent, Some(window_proc), &title)?)
-                    } else if id == ROOT {
+                    let window = if id == ROOT {
                         match self.pending_legacy.take() {
                             Some(window) => window,
                             None => create_window(&title)?,
@@ -1407,12 +1301,12 @@ mod native {
                         create_window(&title)?
                     };
                     let hwnd = window.0;
-                    if wanted.owner.is_none() && !self.driven {
+                    if !self.driven {
                         place_startup(hwnd, wanted.startup)?;
                     }
                     let surface = Surface::new(hwnd, self.preferences, self.font_registry.clone())?;
-                    let icons = wanted.owner.is_none().then(|| WindowIcons::new(hwnd));
-                    let taskbar = if !self.driven && wanted.owner.is_none() {
+                    let icons = Some(WindowIcons::new(hwnd));
+                    let taskbar = if !self.driven {
                         Taskbar::new(hwnd)
                     } else {
                         None
@@ -1425,7 +1319,6 @@ mod native {
                             surface,
                             icons,
                             taskbar,
-                            modal: None,
                             title: String::new(),
                             window,
                             synced: 0,
@@ -1442,9 +1335,8 @@ mod native {
                     window.title = title;
                 }
                 let redeclared = window.declaration != wanted;
-                let visibility_changed = !opened.contains(&id)
-                    && window.declaration.owner.is_none()
-                    && window.applied_visibility != wanted.visibility;
+                let visibility_changed =
+                    !opened.contains(&id) && window.applied_visibility != wanted.visibility;
                 window.declaration = wanted;
                 if visibility_changed {
                     let hwnd = window.window.0;
@@ -1494,10 +1386,7 @@ mod native {
                     || redeclared
                     || opened.contains(&id)
                     || tree.node(id).subtree_revision() > window.synced
-                    || window.surface.rasters_pending()
-                    || inherited_appearance
-                        .as_ref()
-                        .is_some_and(|appearance| appearance != window.surface.appearance());
+                    || window.surface.rasters_pending();
                 if !stale {
                     self.order.push(id);
                     continue;
@@ -1507,7 +1396,7 @@ mod native {
                     window.declaration.wrapper,
                     window.declaration.content,
                 )?;
-                let appearance = inherited_appearance.unwrap_or_else(|| chrome.appearance.clone());
+                let appearance = chrome.appearance.clone();
                 let scopes = self.plans.scopes().unwrap();
                 let views_changed = match changes {
                     Some(changes) => window.surface.sync_changed_guarded(
@@ -1545,42 +1434,14 @@ mod native {
             }
             if self.order.is_empty() {
                 self.exited = true;
-            } else if !self.mounted.contains_key(&self.selected) || self.blocked(self.selected) {
-                self.selected = self
-                    .mounted
-                    .iter()
-                    .find_map(|(&id, entry)| {
-                        (entry.declaration.owner == Some(self.selected)).then_some(id)
-                    })
-                    .or_else(|| {
-                        previous_owner.filter(|&owner| {
-                            self.mounted.contains_key(&owner) && !self.blocked(owner)
-                        })
-                    })
-                    .or_else(|| self.order.iter().copied().find(|&id| !self.blocked(id)))
-                    .unwrap_or(self.order[0]);
+            } else if !self.mounted.contains_key(&self.selected) {
+                self.selected = self.order[0];
             }
 
-            for (guard, focus) in restore {
-                guard.finish(focus && !self.driven);
-            }
             for id in opened {
                 let entry = &self.mounted[&id];
                 let hwnd = entry.window.0;
-                if let Some(owner) = entry.declaration.owner {
-                    let owner_hwnd = self.mounted[&owner].window.0;
-                    let measure = entry.surface.dialog_size(tree);
-                    modal::position(hwnd, owner_hwnd, measure)?;
-                    self.mounted.get_mut(&id).unwrap().surface.arrange(tree)?;
-                    let guard = Modal::begin(owner_hwnd, hwnd);
-                    if self.driven {
-                        // The driver keeps it hidden; the app shows it.
-                        crate::native::shown_by_app(hwnd, true);
-                    } else {
-                        guard.show();
-                    }
-                    self.mounted.get_mut(&id).unwrap().modal = Some(guard);
-                } else if self.driven {
+                if self.driven {
                     let hidden = entry.declaration.visibility == WindowVisibility::Hidden;
                     let minimized = entry.declaration.visibility == WindowVisibility::Minimized
                         || entry.declaration.startup.state == StartupState::Minimized;
@@ -1662,9 +1523,9 @@ mod native {
                         handle: entry.window.0,
                         root: entry.declaration.content,
                         title: entry.title.clone(),
-                        is_dialog: entry.declaration.owner.is_some(),
-                        blocked: self.blocked(id),
-                        owner: entry.declaration.owner,
+                        is_dialog: false,
+                        blocked: false,
+                        owner: None,
                     }
                 })
                 .collect()
@@ -1683,10 +1544,8 @@ mod native {
             }
         }
 
-        pub(crate) fn blocked(&self, id: Key) -> bool {
-            self.mounted
-                .values()
-                .any(|entry| entry.declaration.owner == Some(id))
+        pub(crate) fn blocked(&self, _id: Key) -> bool {
+            false
         }
 
         pub(crate) fn target(&self, id: Key) -> Option<Option<Key>> {
@@ -1733,18 +1592,14 @@ mod native {
             self.mounted.values_mut().map(|entry| &mut entry.surface)
         }
 
-        pub(crate) fn is_dialog(&self, id: Key) -> bool {
-            self.mounted
-                .get(&id)
-                .is_some_and(|entry| entry.declaration.owner.is_some())
+        pub(crate) fn is_dialog(&self, _id: Key) -> bool {
+            false
         }
 
         pub(crate) fn is_fullscreen(&self, id: Key) -> bool {
             self.mounted.get(&id).is_some_and(|entry| {
                 // SAFETY: The registry owns this live HWND on the UI thread.
-                entry.declaration.owner.is_none()
-                    && unsafe { GetWindowLongPtrW(entry.window.0, GWL_STYLE) } as u32 & WS_POPUP
-                        != 0
+                (unsafe { GetWindowLongPtrW(entry.window.0, GWL_STYLE) }) as u32 & WS_POPUP != 0
             })
         }
 
@@ -1862,9 +1717,7 @@ mod native {
 
         pub(crate) fn on_enter_size_move(&mut self, id: Key) {
             let driven = self.driven;
-            if let Some(entry) = self.mounted.get_mut(&id)
-                && entry.declaration.owner.is_none()
-            {
+            if let Some(entry) = self.mounted.get_mut(&id) {
                 let events = entry.placement.on_enter_size_move();
                 let _ = Self::apply_placement_events(entry.window.0, driven, events);
             }
@@ -1878,9 +1731,6 @@ mod native {
             let driven = self.driven;
             let fullscreen = self.is_fullscreen(id);
             let entry = self.mounted.get_mut(&id)?;
-            if entry.declaration.owner.is_some() {
-                return None;
-            }
             let sampled = sample_window_placement(
                 entry.window.0,
                 entry.placement.cached_normal(),
@@ -1898,9 +1748,6 @@ mod native {
             let driven = self.driven;
             let fullscreen = self.is_fullscreen(id);
             let entry = self.mounted.get_mut(&id)?;
-            if entry.declaration.owner.is_some() {
-                return None;
-            }
             let sampled = sample_window_placement(
                 entry.window.0,
                 entry.placement.cached_normal(),
@@ -1917,9 +1764,6 @@ mod native {
         ) -> Option<WindowPlacement> {
             let driven = self.driven;
             let entry = self.mounted.get_mut(&id)?;
-            if entry.declaration.owner.is_some() {
-                return None;
-            }
             if !driven {
                 // One-shot timer: stop it so it does not keep firing every 250 ms.
                 // SAFETY: Live top-level HWND owned by this UI thread.
@@ -1932,9 +1776,6 @@ mod native {
         pub(crate) fn on_window_close_flush(&mut self, id: Key) -> Option<WindowPlacement> {
             let driven = self.driven;
             let entry = self.mounted.get_mut(&id)?;
-            if entry.declaration.owner.is_some() {
-                return None;
-            }
             let events = entry.placement.on_close();
             Self::apply_placement_events(entry.window.0, driven, events)
         }
@@ -1949,9 +1790,6 @@ mod native {
         ) -> Option<WindowPlacement> {
             let fullscreen = self.is_fullscreen(id);
             let entry = self.mounted.get_mut(&id)?;
-            if entry.declaration.owner.is_some() {
-                return None;
-            }
             let current = entry.placement.latest().or_else(|| {
                 sample_window_placement(entry.window.0, entry.placement.cached_normal(), fullscreen)
             })?;
@@ -1969,7 +1807,6 @@ mod native {
             let ids = self.order.clone();
             for id in ids {
                 if let Some(entry) = self.mounted.get_mut(&id)
-                    && entry.declaration.owner.is_none()
                     && entry.placement.is_timer_armed()
                     && entry
                         .placement
@@ -2007,19 +1844,11 @@ mod native {
         }
 
         pub(crate) fn shutdown(&mut self) {
-            let mut ids = self.mounted.keys().copied().collect::<Vec<_>>();
-            ids.sort_by_key(|id| self.mounted[id].declaration.owner.is_none());
+            let ids = self.mounted.keys().copied().collect::<Vec<_>>();
             for id in ids {
-                if let Some(mut entry) = self.mounted.remove(&id) {
+                if let Some(entry) = self.mounted.remove(&id) {
                     self.handles.remove(&(entry.window.0 as usize));
-                    let mut guard = entry.modal.take();
-                    if let Some(guard) = &mut guard {
-                        guard.release_owner();
-                    }
                     drop(entry);
-                    if let Some(guard) = guard {
-                        guard.finish(false);
-                    }
                 }
             }
             self.order.clear();
@@ -2237,31 +2066,22 @@ mod tests {
         });
     }
 
-    // reconcile-9 (fixed): a status text, status pane or taskbar progress
-    // change failed the cached plan's dependency check and read the whole
-    // window again. Now a change that keeps the plan's shape re-reads only
-    // the declarations.
+    // reconcile-9 (fixed): a taskbar progress or window chrome change
+    // failed the cached plan's dependency check and read the whole window
+    // again. Now a change that keeps the plan's shape re-reads only the
+    // declarations.
     #[test]
     fn chrome_attribute_change_reads_the_window_plan_in_constant_work() {
         use crate::oracle::scale::{CONSTANT, assert_scales};
         use crate::work::{Op, measure};
         let points = assert_scales("plan visits per chrome batch", 200, CONSTANT, |n| {
             let mut tree = window_of_texts(n);
-            Commands::new()
-                .element(4, 1, 0, "ui-status-bar")
-                .attr(4, "text", Some("Ready"))
-                .element(5, 4, 0, "ui-status-part")
-                .attr(5, "text", Some("Ln 1"))
-                .apply(&mut tree)
-                .unwrap();
             let mut plans = PlanCache::default();
             plans.refresh(&tree, None).unwrap();
             let mut total = 0;
             for round in 0..4u32 {
                 let mut batch = Commands::new();
                 batch
-                    .attr(4, "text", Some(&format!("Saved {round}")))
-                    .attr(5, "text", Some(&format!("Ln {round}")))
                     .attr(1, "taskbar-progress", Some(&format!("{round}/4")))
                     .attr(10, "text", Some(&round.to_string()))
                     .element(5000 + round, 3, 0, "ui-text");
@@ -2277,58 +2097,8 @@ mod tests {
         }
     }
 
-    // A rescoped plan keeps a known dialog's owner, so it must never meet
-    // that dialog under another window. The wire moves a node only within
-    // its parent, so a dialog cannot change windows while keeping its key;
-    // rescope still checks the owner and reads afresh if it differs.
-    #[test]
-    fn a_known_dialog_keeps_its_owner_through_moves() {
-        let mut tree = Tree::new();
-        Commands::new()
-            .element(1, 0, 0, "ui-windows")
-            .element(2, 1, 0, "ui-window")
-            .element(3, 2, 0, "ui-window-content")
-            .element(7, 3, 0, "ui-text")
-            .element(10, 3, 0, "ui-dialog")
-            .element(11, 10, 0, "ui-dialog-content")
-            .attr(10, "dialog-title", Some("Notes"))
-            .listen(10, 10, "close-request")
-            .element(4, 1, 0, "ui-window")
-            .element(5, 4, 0, "ui-window-content")
-            .element(6, 5, 0, "ui-text")
-            .listen(2, 2, "close-request")
-            .listen(4, 4, "close-request")
-            .apply(&mut tree)
-            .unwrap();
-        let mut plans = PlanCache::default();
-        plans.refresh(&tree, None).unwrap();
-        let dialog = tree.key(10).unwrap();
-        let first = tree.key(2).unwrap();
-        let owner = |plans: &PlanCache| {
-            plans
-                .plan()
-                .unwrap()
-                .declarations
-                .iter()
-                .find(|declaration| declaration.id == dialog)
-                .and_then(|declaration| declaration.owner)
-        };
-        assert_eq!(owner(&plans), Some(first));
-
-        // Into the other window's content: the wire refuses it.
-        assert!(Commands::new().move_before(10, 6).apply(&mut tree).is_err());
-        plans.refresh(&tree, Some(true)).unwrap();
-        assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
-
-        // Within its window: rescoped, with the same owner.
-        Commands::new().move_before(10, 7).apply(&mut tree).unwrap();
-        plans.refresh(&tree, Some(true)).unwrap();
-        assert_eq!(plans.plan(), Some(&WindowPlan::read(&tree, None).unwrap()));
-        assert_eq!(owner(&plans), Some(first));
-    }
-
     // reconcile-9: the cached plan always equals a fresh read, through
-    // random declaration, dialog, status bar and content edits.
+    // random declaration, tray, and content edits.
     #[test]
     fn cached_plan_matches_a_fresh_read() {
         use crate::oracle::rng::{self, Rng};
@@ -2339,39 +2109,10 @@ mod tests {
             let mut plans = PlanCache::default();
             let mut mode = None;
             let mut next = 100;
-            let mut parts = Vec::new();
             for step in 0..40 {
                 let mut batch = Commands::new();
                 let pick = |rng: &mut Rng, items: &[&'static str]| *rng.pick(items);
-                match rng.index(17) {
-                    // Content structure: a nested subtree, a dialog inside
-                    // one, an edit inside the dialog, and a removal.
-                    9 => {
-                        next += 2;
-                        batch.element(next - 1, 3, 0, "ui-hstack").element(
-                            next,
-                            next - 1,
-                            0,
-                            "ui-text",
-                        );
-                        if tree.key(50).is_none() && rng.chance(30) {
-                            batch
-                                .element(50, next - 1, 0, "ui-dialog")
-                                .element(51, 50, 0, "ui-dialog-content")
-                                .attr(50, "dialog-title", Some("Inner"))
-                                .listen(50, 9, "close-request");
-                        }
-                    }
-                    10 if tree.key(51).is_some() => {
-                        next += 1;
-                        batch.element(next, 51, 0, "ui-button");
-                    }
-                    11 if next > 100 => {
-                        let victim = 101 + rng.index((next - 100) as usize) as u32;
-                        if tree.key(victim).is_some() {
-                            batch.remove(victim);
-                        }
-                    }
+                match rng.index(11) {
                     0 => {
                         let title = pick(&mut rng, &["app", "text:One", "text:Two", "bad"]);
                         batch.attr(1, "window-title", Some(title));
@@ -2384,84 +2125,40 @@ mod tests {
                         let leaf = 10 + rng.index(4) as u32;
                         batch.attr(leaf, "text", Some(pick(&mut rng, &["a", "b"])));
                     }
-                    3 if tree.key(50).is_none() => {
+                    3 if tree.key(4).is_none() => {
                         batch
-                            .element(50, 3, 0, "ui-dialog")
-                            .element(51, 50, 0, "ui-dialog-content")
-                            .element(52, 51, 0, "ui-button")
-                            .attr(50, "dialog-title", Some("Notes"));
-                        if rng.chance(80) {
-                            batch.listen(50, 9, "close-request");
-                        }
+                            .element(4, 1, 0, "ui-tray")
+                            .attr(4, "tray-key", Some("main"));
                     }
-                    4 if tree.key(50).is_some() => {
-                        if rng.chance(50) {
-                            batch.remove(50);
-                        } else {
-                            let title = pick(&mut rng, &["Notes", "Other"]);
-                            batch.attr(50, "dialog-title", Some(title));
-                        }
-                    }
-                    5 if tree.key(4).is_none() => {
-                        batch.element(4, 1, 0, "ui-status-bar");
+                    4 if tree.key(4).is_some() => {
+                        batch.remove(4);
                     }
                     5 => {
                         next += 1;
-                        parts.push(next);
-                        batch.element(next, 4, 0, "ui-status-part").attr(
-                            next,
-                            "width",
-                            Some(pick(&mut rng, &["64", "x"])),
-                        );
-                    }
-                    6 if tree.key(4).is_some() => {
-                        batch.remove(4);
-                    }
-                    7 => {
-                        next += 1;
                         batch.element(next, 3, 0, "ui-text");
                     }
-                    // Chrome attributes and listeners on existing nodes,
-                    // which keep the plan's shape.
-                    12 if tree.key(4).is_some() => {
-                        batch.attr(4, "text", Some(pick(&mut rng, &["Ready", "Saved"])));
+                    6 => {
+                        next += 2;
+                        batch.element(next - 1, 3, 0, "prim-box").element(
+                            next,
+                            next - 1,
+                            0,
+                            "prim-text",
+                        );
                     }
-                    13 => {
-                        parts.retain(|&part| tree.key(part).is_some());
-                        if !parts.is_empty() {
-                            let part = parts[rng.index(parts.len())];
-                            if rng.chance(50) {
-                                let width = pick(&mut rng, &["64", "96", "x"]);
-                                batch.attr(part, "width", Some(width));
-                            } else {
-                                batch.attr(part, "text", Some(pick(&mut rng, &["Ln 1", "Ln 2"])));
-                            }
+                    7 if next > 100 => {
+                        let victim = 101 + rng.index((next - 100) as usize) as u32;
+                        if tree.key(victim).is_some() {
+                            batch.remove(victim);
                         }
                     }
-                    14 => {
+                    8 => {
                         let progress = pick(&mut rng, &["idle", "2/5", "bad"]);
                         batch.attr(1, "taskbar-progress", Some(progress));
                     }
-                    // Move the dialog within its parent, or try to move it
-                    // under another parent, which the wire refuses.
-                    16 if tree.key(50).is_some() => {
-                        let anchor = *rng.pick(&[0u32, 10, 11]);
-                        let parent = tree.parent(tree.key(50).unwrap());
-                        let within = anchor == 0
-                            || tree
-                                .key(anchor)
-                                .is_some_and(|key| tree.parent(key) == parent);
-                        let moved = Commands::new().move_before(50, anchor).apply(&mut tree);
-                        assert_eq!(moved.is_ok(), within);
-                    }
-                    15 => {
+                    9 => {
                         let handler = 9 + rng.index(3) as u32;
-                        let target = if tree.key(50).is_some() && rng.chance(50) {
-                            50
-                        } else {
-                            1
-                        };
-                        batch.listen(target, handler, "close-request");
+                        batch.listen(1, handler, "close-request");
                     }
                     _ => {
                         let leaf = 10 + rng.index(4) as u32;
@@ -2483,26 +2180,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn dialog_controls_have_their_own_scope_and_owner() {
-        let mut tree = Tree::new();
-        let _stack = element(&mut tree, 1, 0, "ui-vstack");
-        let owner_control = element(&mut tree, 2, 1, "ui-button");
-        let dialog = element(&mut tree, 3, 1, "ui-dialog");
-        let content = element(&mut tree, 4, 3, "ui-dialog-content");
-        let dialog_control = element(&mut tree, 5, 4, "ui-button");
-        listen(&mut tree, 3);
-        attr(&mut tree, 3, "dialog-title", "Notes");
-        let plan = WindowPlan::read(&tree, None).unwrap();
-        assert_eq!(plan.scopes[&owner_control], ROOT);
-        assert_eq!(plan.scopes[&dialog_control], dialog);
-        assert_eq!(plan.declarations[1].owner, Some(ROOT));
-        assert_eq!(plan.declarations[1].content, content);
-
-        element(&mut tree, 6, 4, "ui-dialog");
-        assert!(WindowPlan::read(&tree, Some(false)).is_err());
     }
 
     #[test]

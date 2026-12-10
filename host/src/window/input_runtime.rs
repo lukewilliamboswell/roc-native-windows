@@ -462,7 +462,14 @@ impl App {
         repeat: bool,
         in_text_edit: bool,
     ) -> Result<bool> {
-        if self.exited() || self.window_blocked(surface_id) || !self.tree.has_document_keys() {
+        if self.exited()
+            || self.window_blocked(surface_id)
+            || self
+                .surface
+                .at(surface_id)
+                .is_some_and(|s| s.has_modal_overlay(&self.tree))
+            || !self.tree.has_document_keys()
+        {
             return Ok(false);
         }
         let modifiers = modifiers & 0x0F;

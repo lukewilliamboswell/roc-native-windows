@@ -2,6 +2,7 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import AppearanceStyle
 import Themes
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
 import pf.Grants
 import pf.Ui
@@ -217,13 +218,15 @@ view = || {
 		{
 			appearance: choices.map(appearance_for),
 			title: Engine.const(Title("Appearance")),
-			status_bar: StatusBar({
-				text: choices.map(|c| "Theme: ${Themes.find(c.theme).label}"),
-				trailing: [
-					{ text: choices.map(|c| "Mode: ${mode_label(c.mode)}"), width: 120 },
-					{ text: choices.map(|c| "Backdrop: ${backdrop_label(c.backdrop)}"), width: 148 },
-				],
-			}),
+			status_bar: StatusBar(
+				Dashboard.status_bar({
+					text: choices.map(|c| "Theme: ${Themes.find(c.theme).label}"),
+					trailing: [
+						{ text: choices.map(|c| "Mode: ${mode_label(c.mode)}"), width: 120 },
+						{ text: choices.map(|c| "Backdrop: ${backdrop_label(c.backdrop)}"), width: 148 },
+					],
+				}),
+			),
 		},
 		Ui.vstack(
 			design.page,

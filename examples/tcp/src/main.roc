@@ -2,6 +2,7 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import Server
 import TcpStyle
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
 import pf.Grants
 import pf.Tcp
@@ -394,7 +395,7 @@ view = || {
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
-			status_bar: StatusBar({ text: status_text, trailing: [{ text: status_trailing, width: 148 }] }),
+			status_bar: StatusBar(Dashboard.status_bar({ text: status_text, trailing: [{ text: status_trailing, width: 148 }] })),
 		},
 		Ui.scroll_view({}, content),
 	)

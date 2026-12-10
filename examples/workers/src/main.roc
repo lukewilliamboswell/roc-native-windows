@@ -2,6 +2,7 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import Stock
 import StockStyle
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
 import pf.Files
 import pf.Grants
@@ -339,7 +340,7 @@ view = || {
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
-			status_bar: StatusBar({ text: bar_status, trailing: [{ text: bar_view, width: 128 }] }),
+			status_bar: StatusBar(Dashboard.status_bar({ text: bar_status, trailing: [{ text: bar_view, width: 128 }] })),
 		},
 		content,
 	)

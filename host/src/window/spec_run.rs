@@ -353,7 +353,7 @@ fn verify_fresh(windows: &Windows) -> Result<()> {
         for surface in &surfaces {
             match (app.surface.at(surface.id), twin.at(surface.id)) {
                 (Some(incremental), Some(fresh)) => {
-                    let lines = incremental.verify_matches(fresh);
+                    let lines = incremental.verify_matches(fresh, &app.tree);
                     problems.extend(
                         lines
                             .into_iter()
@@ -1152,7 +1152,7 @@ impl App {
             ("expect-status", panes) => {
                 let surface = self.default_spec_surface()?;
                 self.prepare_surface(&surface, false)?;
-                let texts = self.surface.active()?.status_texts();
+                let texts = self.surface.active()?.status_texts(&self.tree);
                 expect(
                     texts
                         .iter()
@@ -2404,7 +2404,7 @@ impl App {
             while let Some(key) = walk.pop() {
                 let node = self.tree.node(key);
                 if key != root
-                    && (matches!(&node.kind, Kind::Element(tag) if matches!(tag.as_str(), "ui-window" | "ui-windows" | "ui-dialog"))
+                    && (matches!(&node.kind, Kind::Element(tag) if matches!(tag.as_str(), "ui-window" | "ui-windows"))
                         || crate::scene::overlay::bridge::parse_overlay_spec(&self.tree, key)
                             .is_some_and(|spec| {
                                 spec.kind == crate::scene::overlay::OverlayKind::Dialog

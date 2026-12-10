@@ -14,7 +14,6 @@ use crate::controls::progress::Progress;
 use crate::display_preferences::DisplayPreferences;
 use crate::native;
 use crate::raster::Pixels;
-use crate::scale;
 use crate::scene::overlay::bridge::OverlayBridge;
 use crate::shader::{self, BackdropBake, Inputs as ShaderInputs};
 use crate::style::{
@@ -24,7 +23,7 @@ use crate::style::{
 use crate::theme::{self, Brushes};
 use crate::typeface::{FontRegistry, PackagedFont, Typeface};
 use crate::win32::{set_text, window_text};
-use crate::window_chrome::{WindowDeclaration, native::StatusBar};
+use crate::window_chrome::WindowDeclaration;
 use crate::wire::{Changes, Key, Kind, Node, ROOT, Tree, enabled_flag};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,7 +83,6 @@ struct SceneShader {
 pub(crate) struct Surface {
     window: HWND,
     content: Key,
-    status: Option<StatusBar>,
     taskbar_progress: Progress,
     font: HFONT,
     fonts: Fonts,
@@ -136,8 +134,6 @@ pub(crate) struct Surface {
     scene_shader_keys: BTreeSet<Key>,
     /// Active shader bakes for `scene_shader_keys`.
     scene_shaders: BTreeMap<Key, SceneShader>,
-    /// Last arranged status bar height in physical pixels (for `scene_host` inset).
-    status_height_px: u32,
     /// Deferred AccessKit UIA events queued during `sync` to be raised outside `APP` borrows.
     pending_a11y: Vec<accesskit_windows::QueuedEvents>,
 }
@@ -161,7 +157,6 @@ impl Surface {
         Ok(Self {
             window,
             content: ROOT,
-            status: None,
             taskbar_progress: Progress::Idle,
             font: fonts.get(FontRole::Body),
             fonts,
@@ -193,7 +188,6 @@ impl Surface {
             scene_rasters: BTreeMap::new(),
             scene_shader_keys: BTreeSet::new(),
             scene_shaders: BTreeMap::new(),
-            status_height_px: 0,
             pending_a11y: Vec::new(),
         })
     }
@@ -213,7 +207,7 @@ impl Surface {
 
     /// Compare an incrementally synced surface against a fresh mount of the
     /// same wire tree (used by `ROC_WINDOWS_SPEC_VERIFY=fresh`).
-    pub(crate) fn verify_matches(&self, fresh: &Self) -> Vec<String> {
+    pub(crate) fn verify_matches(&self, fresh: &Self, tree: &Tree) -> Vec<String> {
         let mut problems = Vec::new();
         if self.has_scene_host() != fresh.has_scene_host() {
             problems.push(format!(
@@ -222,11 +216,11 @@ impl Surface {
                 fresh.has_scene_host()
             ));
         }
-        if self.status_texts() != fresh.status_texts() {
+        if self.status_texts(tree) != fresh.status_texts(tree) {
             problems.push(format!(
                 "status_texts mismatch: synced={:?}, fresh={:?}",
-                self.status_texts(),
-                fresh.status_texts()
+                self.status_texts(tree),
+                fresh.status_texts(tree)
             ));
         }
         if self.taskbar_progress != fresh.taskbar_progress {
@@ -580,8 +574,45 @@ impl Surface {
         self.taskbar_progress
     }
 
-    pub(crate) fn status_texts(&self) -> Vec<String> {
-        self.status.as_ref().map_or_else(Vec::new, StatusBar::texts)
+    pub(crate) fn status_texts(&self, tree: &Tree) -> Vec<String> {
+        let Some(root) = self.scene_root.or(Some(self.content)) else {
+            return Vec::new();
+        };
+        let Some(bar_key) = find_spec_kind(tree, root, "status-bar") else {
+            return Vec::new();
+        };
+        let mut parts = Vec::new();
+        collect_spec_kind(tree, bar_key, "status-part", &mut parts);
+        let bar_rect = self.scene_host.as_ref().and_then(|host| {
+            host.inner()
+                .try_borrow()
+                .ok()
+                .and_then(|h| h.node_abs_rect_dip(host_scene::NodeId(bar_key as u64)))
+        });
+        let mut out = Vec::new();
+        for part_key in parts {
+            let node = tree.node(part_key);
+            let is_primary = node.attr("spec-status-primary") == Some("true");
+            if !is_primary
+                && let Some((_, _, bar_x1, _)) = bar_rect
+                && bar_x1 > 0.0
+                && let Some((px0, _, px1, _)) = self.scene_host.as_ref().and_then(|host| {
+                    host.inner()
+                        .try_borrow()
+                        .ok()
+                        .and_then(|h| h.node_abs_rect_dip(host_scene::NodeId(part_key as u64)))
+                })
+                && (px1 - px0 < 1.0 || px1 > bar_x1 + 1.0)
+            {
+                continue;
+            }
+            let text = node
+                .attr("spec-text")
+                .map(str::to_owned)
+                .unwrap_or_else(|| collect_subtree_text(tree, part_key));
+            out.push(text);
+        }
+        out
     }
 
     #[cfg(test)]
@@ -652,24 +683,12 @@ impl Surface {
         Ok(())
     }
 
-    pub(crate) fn dialog_size(&self, _tree: &Tree) -> (i32, i32) {
-        let width = scale(self.dpi, 480);
-        if let Some(host) = &self.scene_host {
-            let height_dip = host.borrow_mut().measure_height_dip(480.0);
-            let height = scale(self.dpi, height_dip.ceil().max(0.0) as i32);
-            return (width, height.max(scale(self.dpi, 96)));
-        }
-        (width, scale(self.dpi, 320))
-    }
-
-    /// Re-lay out and re-present the single-surface scene and status bar.
+    /// Re-lay out and re-present the single-surface scene.
     pub(crate) fn arrange(&mut self, tree: &Tree) -> Result<()> {
-        let bar_height = self.arrange_status_height()?;
-        self.status_height_px = bar_height;
         if let Some(host) = &self.scene_host {
             let mut host = host.borrow_mut();
             host.set_dpi(self.dpi);
-            host.set_bottom_inset_px(bar_height);
+            host.set_bottom_inset_px(0);
             let _ = host.present_with_inset();
             if let Some(events) = host.sync_a11y() {
                 self.pending_a11y.push(events);
@@ -682,16 +701,13 @@ impl Surface {
     }
 
     /// Resize and re-lay out the surface (called on `WM_SIZE` and display
-    /// preference changes): updates status bar inset, re-layouts the scene,
-    /// refreshes shader card/view bake sizes, re-presents, and updates the
-    /// window backdrop bake.
+    /// preference changes): re-layouts the scene, refreshes shader card/view
+    /// bake sizes, re-presents, and updates the window backdrop bake.
     pub(crate) fn resize(&mut self, _tree: &Tree) -> Result<()> {
-        let bar_height = self.arrange_status_height()?;
-        self.status_height_px = bar_height;
         if let Some(host) = &self.scene_host {
             let mut host = host.borrow_mut();
             host.set_dpi(self.dpi);
-            host.set_bottom_inset_px(bar_height);
+            host.set_bottom_inset_px(0);
             host.layout_to_client_with_inset();
             for (&key, entry) in &mut self.scene_shaders {
                 if let Some((w, h)) = host.node_pixel_size(host_scene::NodeId(key as u64))
@@ -726,22 +742,17 @@ impl Surface {
         let font = ui_fonts
             .as_ref()
             .map_or_else(|| fonts.get(FontRole::Body), AppFonts::body);
-        if let Some(status) = &self.status {
-            status.font(font);
-        }
         self.font = font;
         self.fonts = fonts;
         self.ui_fonts = ui_fonts;
         self.overlays.set_dark(self.palette.dark());
         self.dpi = dpi;
-        let bar_height = self.arrange_status_height()?;
-        self.status_height_px = bar_height;
         if let Some(host) = &self.scene_host
             && let Ok(mut host) = host.inner().try_borrow_mut()
         {
             host.set_dpi(self.dpi);
             host.set_backdrop_colorref(self.palette.background());
-            host.set_bottom_inset_px(bar_height);
+            host.set_bottom_inset_px(0);
             host.layout_to_client_with_inset();
             let _ = host.present_with_inset();
             if let Some(events) = host.sync_a11y() {
@@ -775,10 +786,6 @@ impl Surface {
         self.restyle();
         self.sync_ground()?;
         self.dpi_changed(tree)
-    }
-
-    pub(crate) fn appearance(&self) -> &Appearance {
-        &self.appearance
     }
 
     /// Snapshot effective `SystemFacts` for this surface's palette, display
@@ -838,8 +845,6 @@ impl Surface {
         self.overlay_keys.clear();
         self.clear_scene_state();
         self.default_buttons.clear();
-        self.status = None;
-        self.status_height_px = 0;
     }
 
     pub(super) fn clear_scene_state(&mut self) {
@@ -861,6 +866,55 @@ impl Drop for Surface {
         self.bake = None;
         theme::ground::forget(self.window);
     }
+}
+
+fn find_spec_kind(tree: &Tree, key: Key, target: &str) -> Option<Key> {
+    if !tree.contains(key) {
+        return None;
+    }
+    let node = tree.node(key);
+    if node.attr("spec-kind") == Some(target) {
+        return Some(key);
+    }
+    for &child in &node.children {
+        if let Some(found) = find_spec_kind(tree, child, target) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_spec_kind(tree: &Tree, key: Key, target: &str, out: &mut Vec<Key>) {
+    if !tree.contains(key) {
+        return;
+    }
+    let node = tree.node(key);
+    if node.attr("spec-kind") == Some(target) {
+        out.push(key);
+    }
+    for &child in &node.children {
+        collect_spec_kind(tree, child, target, out);
+    }
+}
+
+fn collect_subtree_text(tree: &Tree, key: Key) -> String {
+    let mut out = String::new();
+    fn visit(tree: &Tree, key: Key, out: &mut String) {
+        if !tree.contains(key) {
+            return;
+        }
+        let node = tree.node(key);
+        if matches!(&node.kind, Kind::Text) {
+            out.push_str(&node.text);
+        } else if let Some(text) = node.attr("text") {
+            out.push_str(text);
+        }
+        for &child in &node.children {
+            visit(tree, child, out);
+        }
+    }
+    visit(tree, key, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -980,35 +1034,45 @@ mod tests {
         assert_eq!((rw, rh), (200, 150));
         assert!(resized_frame.iter().any(|&b| b != 0));
 
-        // Mount a StatusBar wrapper alongside a top-level prim-box root: reserves bottom inset.
+        // Mount a single-surface Fluent status bar inside the window frame:
+        // status_texts() inspects spec-kind="status-bar" / "status-part" nodes
+        // and omits non-primary panes that overflow narrow windows.
         let mut with_status = Tree::new();
         let mut sc = Commands::new();
         sc.element(10, 0, 0, "ui-window")
             .element(11, 10, 0, "ui-window-content")
             .element(12, 11, 0, "prim-box")
+            .attr(12, "layout-dir", Some("column"))
             .attr(12, "layout-w", Some("100%"))
             .attr(12, "layout-h", Some("100%"))
-            .attr(12, "fill", Some("#305090FF"))
-            .element(13, 10, 0, "ui-status-bar")
-            .attr(13, "text", Some("Ready"));
+            .element(13, 12, 0, "prim-box")
+            .attr(13, "layout-grow", Some("1"))
+            .attr(13, "fill", Some("#305090FF"))
+            .element(14, 12, 0, "prim-box")
+            .attr(14, "spec-kind", Some("status-bar"))
+            .attr(14, "layout-dir", Some("row"))
+            .attr(14, "layout-w", Some("100%"))
+            .attr(14, "layout-h", Some("@size.status-bar-h"))
+            .element(15, 14, 0, "prim-box")
+            .attr(15, "spec-kind", Some("status-part"))
+            .attr(15, "spec-status-primary", Some("true"))
+            .attr(15, "spec-text", Some("Ready"))
+            .attr(15, "layout-grow", Some("1"))
+            .attr(15, "layout-min-w", Some("72"))
+            .element(16, 14, 0, "prim-box")
+            .attr(16, "spec-kind", Some("status-part"))
+            .attr(16, "spec-text", Some("0 unread"))
+            .attr(16, "layout-w", Some("128"))
+            .attr(16, "layout-shrink", Some("0"));
         sc.apply(&mut with_status).unwrap();
         let wrapper_key = with_status.key(10).unwrap();
         let content_key = with_status.key(12).unwrap();
         sync_surface(&mut surface, &with_status, content_key, Some(wrapper_key));
         assert!(surface.has_scene_host());
-        assert!(surface.status.is_some());
-        assert!(
-            surface.status_height_px > 0,
-            "status bar must reserve positive height"
+        assert_eq!(
+            surface.status_texts(&with_status),
+            vec!["Ready", "0 unread"]
         );
-        let inset = surface
-            .scene_host
-            .as_ref()
-            .unwrap()
-            .inner()
-            .borrow()
-            .bottom_inset_px();
-        assert_eq!(inset, surface.status_height_px);
     }
 
     #[test]
@@ -1295,38 +1359,6 @@ mod tests {
         assert_ne!(
             light_ring, dark_ring,
             "canvas focus ring must update automatically from SceneTokens on light/dark switch"
-        );
-
-        // 2. Ui.dialog shape (`ui-dialog-content` -> `prim-box`) mounts single-surface
-        //    and measures its natural height in `dialog_size`.
-        let dlg_win = crate::window::create_window("ui-dialog-single-surface").unwrap();
-        let mut dlg_tree = Tree::new();
-        let mut dcmds = Commands::new();
-        dcmds
-            .element(10, 0, 0, "ui-dialog-content")
-            .element(11, 10, 0, "prim-box")
-            .attr(11, "layout-w", Some("100%"))
-            .attr(11, "layout-pad", Some("20,20,20,20"))
-            .element(12, 11, 0, "prim-box")
-            .attr(12, "layout-h", Some("180"));
-        dcmds.apply(&mut dlg_tree).unwrap();
-        let dlg_content = dlg_tree.key(10).unwrap();
-        let mut dlg_surface = Surface::new(
-            dlg_win.0,
-            DisplayPreferences {
-                text_scale: 1.0,
-                animations: true,
-            },
-            FontRegistry::default(),
-        )
-        .unwrap();
-        sync_surface(&mut dlg_surface, &dlg_tree, dlg_content, None);
-        assert!(dlg_surface.has_scene_host());
-        let (dlg_w, dlg_h) = dlg_surface.dialog_size(&dlg_tree);
-        assert!(dlg_w > 0);
-        assert!(
-            dlg_h >= scale(dlg_surface.dpi, 220),
-            "dialog_size must measure single-surface prim-box content height (20+180+20=220 DIP), got {dlg_h}px"
         );
     }
 }

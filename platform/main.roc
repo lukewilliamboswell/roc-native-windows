@@ -7,7 +7,8 @@
 ##   `Ui` (Fluent 2 controls & `Ui.asset`), and `Grants` (startup capability
 ##   grants; start with `grants = Grants.none`).
 ## - **Tier 2 (Rich UI & Data — pure Roc, zero grants):** `Canvas` (retained
-##   2D vector graphics & `Canvas.Geometry`).
+##   2D vector graphics & `Canvas.Geometry`) and `Dashboard` (adaptive shell,
+##   breakpoints, density scoping, overlays, KPI widgets, and status bar).
 ## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Tcp`,
 ##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
@@ -17,7 +18,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Clipboard, Cmd, Engine, Files, Grants, Notifications, Print, SingleInstance, System, Tcp, Tray, Ui, Worker]
+	exposes [Advanced, Canvas, Clipboard, Cmd, Dashboard, Engine, Files, Grants, Notifications, Print, SingleInstance, System, Tcp, Tray, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.9.0/engine-89c4j6jKR5nMdnByvNgPPwJN8QZZJx22PJq2TpicHTcf.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -87,6 +88,7 @@ import Canvas
 import Clipboard
 import Cmd
 import CmdHost
+import Dashboard
 import Effects
 import Engine
 import Files

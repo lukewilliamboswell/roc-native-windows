@@ -11,22 +11,17 @@ pub(crate) mod gdi;
 pub(crate) mod locale;
 pub(crate) mod resources;
 
-use crate::Result;
 use crate::native;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, POINT};
-use windows_sys::Win32::Graphics::Gdi::HFONT;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, PostMessageW, WM_APP, WS_CHILD,
-    WS_CLIPSIBLINGS,
+    GetWindowTextLengthW, GetWindowTextW, PostMessageW, WM_APP,
 };
-use windows_sys::core::{PCWSTR, w};
 
 /// Posted to the pump window by background threads after queueing UI work.
 pub(crate) const WAKE_PUMP: u32 = WM_APP + 7;
@@ -77,49 +72,6 @@ pub(crate) fn window_text(hwnd: HWND) -> String {
         let len = GetWindowTextW(hwnd, buffer.as_mut_ptr(), cap);
         String::from_utf16_lossy(&buffer[..len as usize])
     }
-}
-
-/// Create a child HWND under `parent`.
-pub(crate) fn create_child_window(
-    parent: HWND,
-    ex: u32,
-    class: PCWSTR,
-    style: u32,
-) -> Result<HWND> {
-    // SAFETY: `parent` is live on this thread and `class` is a valid terminated
-    // window class string.
-    unsafe {
-        let hwnd = CreateWindowExW(
-            ex,
-            class,
-            w!(""),
-            style,
-            0,
-            0,
-            0,
-            0,
-            parent,
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        if hwnd.is_null() {
-            return Err(format!(
-                "cannot create Windows control: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(hwnd)
-    }
-}
-
-pub(crate) fn child(parent: HWND, font: HFONT, ex: u32, class: PCWSTR, style: u32) -> Result<HWND> {
-    let hwnd = create_child_window(parent, ex, class, WS_CHILD | WS_CLIPSIBLINGS | style)?;
-    native::count_paints(hwnd);
-    if !font.is_null() {
-        native::set_font(hwnd, font, false);
-    }
-    Ok(hwnd)
 }
 
 pub(crate) fn last_error(operation: &str) -> String {

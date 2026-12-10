@@ -175,22 +175,26 @@ fn scene_labels_preserve_literal_ampersands() {
     }
 }
 
-// Updating the status bar must not trigger a synchronous WM_PAINT inside the
-// sync (`msctls_statusbar32` calls `UpdateWindow` inside `SB_SETTEXTW`).
+// Updating a single-surface Fluent status bar must not trigger synchronous
+// Win32 WM_PAINT or WM_SETREDRAW calls inside the sync.
 #[test]
 fn status_bar_update_defers_painting_out_of_sync() {
     let mut host = TestHost::mount(LIGHT, |c| {
-        c.element(10, WINDOW, 0, "ui-status-bar")
-            .attr(10, "text", Some("Idle"))
-            .element(11, 10, 0, "ui-status-part")
-            .attr(11, "text", Some("0 items"))
-            .attr(11, "width", Some("120"));
+        c.element(10, CONTENT, 0, "prim-box")
+            .attr(10, "spec-kind", Some("status-bar"))
+            .attr(10, "layout-dir", Some("row"))
+            .element(11, 10, 0, "prim-box")
+            .attr(11, "spec-kind", Some("status-part"))
+            .attr(11, "spec-text", Some("Idle"))
+            .element(12, 10, 0, "prim-box")
+            .attr(12, "spec-kind", Some("status-part"))
+            .attr(12, "spec-text", Some("0 items"));
     });
     host.show();
     host.repaint();
     let work = host.apply(|c| {
-        c.attr(10, "text", Some("Scanning 5/31..."))
-            .attr(11, "text", Some("5 items"));
+        c.attr(11, "spec-text", Some("Scanning 5/31..."))
+            .attr(12, "spec-text", Some("5 items"));
     });
     work.at_most(&[(Op::Paint, 0), (Op::SetRedraw, 0)]);
 }

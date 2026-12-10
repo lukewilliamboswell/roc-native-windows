@@ -2,6 +2,7 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import ReadingStyle
 import logic.ReadingList
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
 import pf.Grants
 import pf.Ui
@@ -244,7 +245,7 @@ view = || {
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
-			status_bar: StatusBar({ text: visible_count, trailing: [{ text: unread_count }] }),
+			status_bar: StatusBar(Dashboard.status_bar({ text: visible_count, trailing: [{ text: unread_count }] })),
 		},
 		content,
 	)
