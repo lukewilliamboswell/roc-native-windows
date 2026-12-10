@@ -302,6 +302,143 @@ Canvas := [].{
 		label_visibility : Ui.LabelVisibility ?? Visible,
 	}
 
+	## Split pane sizing for `SplitBelow` and `SplitBeside` in `Canvas.with_table`.
+	SplitTableConfig := {
+		initial_canvas_dip : U32 ?? 360,
+		min_canvas_dip : U32 ?? 160,
+		min_table_dip : U32 ?? 140,
+	}.{
+		is_eq : _
+	}
+
+	## Stack spacing for `Stacked` and `SideBySide` in `Canvas.with_table`.
+	StackTableConfig := {
+		spacing : U32 ?? 12,
+	}.{
+		is_eq : _
+	}
+
+	## Layout arrangement for `Canvas.with_table`.
+	WithTableLayout : [
+		SplitBelow(SplitTableConfig),
+		SplitBeside(SplitTableConfig),
+		Stacked(StackTableConfig),
+		SideBySide(StackTableConfig),
+	]
+
+	## Configuration for `Canvas.with_table`, pairing a spatial canvas with its
+	## accessible companion data table and wiring `F6` / `Shift+F6` focus
+	## cycling between the two landmark regions via `Engine.ref` and
+	## `Engine.on_document_key`.
+	##
+	## Set `canvas_ref` to the `reference` passed to `Canvas.view` (so
+	## `attach_canvas_ref` defaults to `Bool.False` and focuses the canvas
+	## directly without duplicate refs). Because `Ui.list_view` does not yet
+	## declare its own `reference`, `attach_table_ref` defaults to `Bool.True`
+	## and binds `Engine.ref(table_ref)` onto the focusable table landmark pane.
+	WithTableProps := {
+		canvas_ref : Str ?? "",
+		table_ref : Str ?? "",
+		attach_canvas_ref : Bool ?? Bool.False,
+		attach_table_ref : Bool ?? Bool.True,
+		canvas_label : Str ?? "Canvas",
+		table_label : Str ?? "Data table",
+		layout : WithTableLayout ?? SplitBelow(SplitTableConfig.{}),
+		height : Ui.SizeSpec ?? Fill,
+	}
+
+	## Compose a spatial canvas with its paired accessible companion data table,
+	## marking both panes as UIA landmarks and cycling focus between them on
+	## `F6` / `Shift+F6` via `Engine.ref` + `Engine.on_document_key`.
+	with_table : WithTableProps, Elem(ctx), Elem(ctx) -> Elem(ctx)
+		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
+	with_table = |props, canvas_elem, table_elem| {
+		canvas_pane = table_twin_pane(
+			props.canvas_label,
+			props.canvas_ref,
+			props.attach_canvas_ref,
+			canvas_elem,
+		)
+		table_pane = table_twin_pane(
+			props.table_label,
+			props.table_ref,
+			props.attach_table_ref,
+			table_elem,
+		)
+		arranged = match props.layout {
+			SplitBelow(cfg) =>
+				Ui.split_pane(
+					{
+						orientation: Vertical,
+						initial_primary: cfg.initial_canvas_dip,
+						min_primary: cfg.min_canvas_dip,
+						min_secondary: cfg.min_table_dip,
+						height: props.height,
+					},
+					canvas_pane,
+					table_pane,
+				)
+			SplitBeside(cfg) =>
+				Ui.split_pane(
+					{
+						orientation: Horizontal,
+						initial_primary: cfg.initial_canvas_dip,
+						min_primary: cfg.min_canvas_dip,
+						min_secondary: cfg.min_table_dip,
+						height: props.height,
+					},
+					canvas_pane,
+					table_pane,
+				)
+			Stacked({ spacing }) =>
+				Ui.vstack({ spacing, align: Stretch }, [canvas_pane, table_pane])
+			SideBySide({ spacing }) =>
+				Ui.hstack(
+					{ spacing, align: Stretch },
+					[Ui.flex(3, canvas_pane), Ui.flex(2, table_pane)],
+				)
+		}
+		canvas_ref = props.canvas_ref
+		table_ref = props.table_ref
+		f6_controller = Engine.state(
+			CanvasPane,
+			|active| {
+				f6_keymap = Engine.const(
+					Engine.Keymap.prevent([
+						Engine.Chord.plain("F6"),
+						Engine.Chord.plain("F6").with_shift(),
+					]),
+				)
+				on_f6 = active.update(next_table_pane)
+				focus_watcher = Engine.watch_changes(
+					active.signal(),
+					|pane| table_pane_focus_commands(pane, canvas_ref, table_ref),
+					Engine.ignore({}),
+				)
+				Primitive.static_box(
+					{
+						layout: Primitive.Layout.{ w: Px(0.0), h: Px(0.0) },
+						a11y: Primitive.A11y.{ hidden: Bool.True },
+						extra_attrs: [Engine.on_document_key({ keymap: f6_keymap }, on_f6)],
+					},
+					[focus_watcher],
+				)
+			},
+		)
+		container_layout = match props.height {
+			Fill => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) }
+			Fixed(dip) => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Px(dip.to_f32()), min_w: Px(0.0) }
+			Natural => Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), min_w: Px(0.0) }
+		}
+		Primitive.static_box(
+			{
+				layout: container_layout,
+				extra_attrs: [Engine.attr("spec-kind", "canvas-with-table")],
+			},
+			[arranged, f6_controller],
+		)
+	}
+
 	## The screen-reader-first view of a canvas's data: a list view built
 	## from the same column signals, to show beside the canvas or behind a
 	## toggle.
@@ -698,6 +835,37 @@ canvas_a11y = |description, role| match description {
 		)
 }
 
+TableFocusPane : [CanvasPane, TablePane]
+
+next_table_pane : TableFocusPane -> TableFocusPane
+next_table_pane = |pane| match pane {
+	CanvasPane => TablePane
+	TablePane => CanvasPane
+}
+
+table_pane_focus_commands : TableFocusPane, Str, Str -> List(Engine.Ask({}, {}))
+table_pane_focus_commands = |pane, canvas_ref, table_ref| {
+	target = match pane {
+		CanvasPane => canvas_ref
+		TablePane => table_ref
+	}
+	if (target.is_empty()) [] else [Engine.command(Focus(target))]
+}
+
+table_twin_pane : Str, Str, Bool, Elem(ctx) -> Elem(ctx)
+table_twin_pane = |label, ref_name, attach_ref, content| {
+	attach = attach_ref and !ref_name.is_empty()
+	Primitive.static_box(
+		{
+			layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) },
+			a11y: Primitive.A11y.{ role: Role(Region), name: label, landmark: Bool.True },
+			input: if (attach) Primitive.StaticInput.{ focusable: Focusable } else Primitive.StaticInput.{},
+			reference: if (attach) ref_name else "",
+		},
+		[content],
+	)
+}
+
 ## Rows of a companion table: one per id (dropping repeats) or, without
 ## ids, one per entry of the longest column. Short columns leave cells
 ## empty.
@@ -957,4 +1125,58 @@ expect {
 		and canvas_wire_contains(bytes, "brush-change")
 		and canvas_wire_contains(bytes, "lasso-change")
 		and canvas_wire_contains(bytes, "Legend")
+}
+
+## `Canvas.with_table` cycles focus panes and builds `Focus` commands cleanly without emitting empty targets.
+expect {
+	next_table_pane(CanvasPane) == TablePane
+		and next_table_pane(TablePane) == CanvasPane
+		and table_pane_focus_commands(CanvasPane, "map-c", "map-t").len() == 1
+		and table_pane_focus_commands(TablePane, "map-c", "map-t").len() == 1
+		and table_pane_focus_commands(CanvasPane, "", "map-t").is_empty()
+		and table_pane_focus_commands(TablePane, "map-c", "").is_empty()
+}
+
+## `Canvas.with_table` mounts split/stacked/side-by-side layouts with landmarks, `Engine.ref`, and `F6` document shortcut.
+expect {
+	mount_layout = |layout| canvas_mount_wire_bytes(
+		|| Engine.state(
+			NoSelection,
+			|local| Canvas.with_table(
+				{
+					canvas_ref: "paired-canvas",
+					table_ref: "paired-table",
+					canvas_label: "Spatial canvas",
+					table_label: "Feature table",
+					layout,
+				},
+				Canvas.view(
+					{
+						description: Described({ label: Engine.const("Regions") }),
+						world: Engine.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
+						reference: "paired-canvas",
+						interaction: Interactive({}),
+					},
+					[],
+				),
+				Canvas.data_table({
+					label: Engine.const("Regions table"),
+					columns: [{ key: "name", heading: "Region", values: Engine.const(["North", "South"]) }],
+					selected: local.signal(),
+					on_select: local.set_value(|_, sel| sel),
+				}),
+			),
+		),
+	)
+	below = mount_layout(SplitBelow({ initial_canvas_dip: 320 }))
+	beside = mount_layout(SplitBeside({ initial_canvas_dip: 480 }))
+	stacked = mount_layout(Stacked({ spacing: 8 }))
+	side_by_side = mount_layout(SideBySide({ spacing: 10 }))
+	canvas_wire_contains(below, "canvas-with-table")
+		and canvas_wire_contains(below, "split-pane")
+		and canvas_wire_contains(below, "a11y-landmark")
+		and canvas_wire_contains(below, "F6")
+		and canvas_wire_contains(beside, "horizontal")
+		and canvas_wire_contains(stacked, "Spatial canvas")
+		and canvas_wire_contains(side_by_side, "Feature table")
 }
