@@ -9,9 +9,13 @@
 /examples/*/dist/
 /examples/*/.roc-fuzz/
 /tests/accessibility/progress/build/
+/tests/accessibility/virtual-grid/build/
 /tests/native-input/build/
 /tests/cmd-ungranted/build/
+/tests/desktop-features/build/
 .zig-cache/
 .claude/
 /host/proptest-regressions/
 /host/crates/*/proptest-regressions/
+
+__pycache__
