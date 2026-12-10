@@ -1,15 +1,17 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import Stock
 import StockStyle
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Files
+import pf.Grants
+import pf.Ui
 import pf.Worker
 
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([reconcile.registration(), export_counts.registration()])
 
-native = Win.Features.use([Win.Features.direct3d, Win.Features.workers, Win.Features.grid])
+grants = Grants.use([Grants.direct3d, Grants.workers, Grants.grid])
 
 reconcile : Worker.Task(List(Stock.Count), Stock.Summary, Worker.Never)
 reconcile = Worker.task({
@@ -19,12 +21,12 @@ reconcile = Worker.task({
 
 ## Write the submitted counts to a CSV file in the job. Each builder
 ## operation answers only the refusals it can meet, and `?` gathers them
-## into `Win.Files.BuildError`.
-export_counts : Worker.Task(List(Stock.Count), Engine.File, Win.Files.BuildError)
+## into `Files.BuildError`.
+export_counts : Worker.Task(List(Stock.Count), Engine.File, Files.BuildError)
 export_counts = Worker.task({
 	name: "roc-native-windows.example/workers/export",
 	run!: |counts| {
-		csv = Win.Files.build!({ name: "stock-counts.csv", mime: Mime("text/csv") })?
+		csv = Files.build!({ name: "stock-counts.csv", mime: Mime("text/csv") })?
 		csv.append!("expected,counted\r\n".to_utf8())?
 		for count in counts {
 			csv.append!("${count.expected.to_str()},${count.counted.to_str()}\r\n".to_utf8())?
@@ -34,7 +36,7 @@ export_counts = Worker.task({
 })
 
 ## What the page says about an export that did not produce a file.
-export_failed : Worker.Error(Win.Files.BuildError) -> Str
+export_failed : Worker.Error(Files.BuildError) -> Str
 export_failed = |error| match error {
 	Failed(TooLarge({ limit, size, adding })) => "The export would pass ${limit.to_str()} bytes: it holds ${size.to_str()} and needs ${adding.to_str()} more."
 	Failed(Unreadable) => "A file the export copies changed or went away."
@@ -93,7 +95,7 @@ keep_item = |query, item| !query.mismatches or item.counted != item.expected
 rank : Query, U64 -> U64
 rank = |query, key| if (query.reverse) 4 - key else key
 
-paste_error : Win.Ui.GridPasteError -> Str
+paste_error : Ui.GridPasteError -> Str
 paste_error = |problem| match problem {
 	Unavailable => "The clipboard does not contain readable text."
 	Malformed => "Paste a rectangular set of tab-separated values."
@@ -127,40 +129,40 @@ view = || {
 	variance = cells.variance.signal()
 	busy = { job, export_job }.Signal.map(|state| if (state.job.running or state.export_job.running) Indeterminate else Idle)
 	paste_context = { table: cells.counts.signal(), query, page }.Signal.map(|value| value)
-	content = Win.Ui.vstack(
+	content = Ui.vstack(
 		design.page,
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.header,
 				[
-					Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Decorative, width: 32, height: 32 }),
-					Win.Ui.text_with("Stock count reconciliation", design.title),
+					Ui.asset_image(Engine.const(Ui.asset("app-art")), { description: Decorative, width: 32, height: 32 }),
+					Ui.text_with("Stock count reconciliation", design.title),
 				],
 			),
-			Win.Ui.text_with("Edit a Counted cell with Enter or F2. Hold Shift and use the arrows to select a range for Ctrl+V.", design.metadata),
-			Win.Ui.panel(
+			Ui.text_with("Edit a Counted cell with Enter or F2. Hold Shift and use the arrows to select a range for Ctrl+V.", design.metadata),
+			Ui.panel(
 				design.grid_panel,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.results,
 					[
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.commands,
 							[
-								Win.Ui.button(
+								Ui.button(
 									"Reverse order",
 									{
 										tooltip: "Reverse the order of rows in the grid",
 										on_press: Engine.handle(|_| [cells.reverse.update(|reverse| !reverse)]),
 									},
 								),
-								Win.Ui.button(
+								Ui.button(
 									cells.mismatches.signal().map(|only| if (only) "All items" else "Mismatches only"),
 									{
 										tooltip: cells.mismatches.signal().map(|only| if (only) "Show every inventory item" else "Filter to items where counted differs from expected"),
 										on_press: Engine.handle(|_| [cells.mismatches.update(|only| !only), cells.second_page.set(Bool.False)]),
 									},
 								),
-								Win.Ui.button(
+								Ui.button(
 									page.map(|second| if (second) "First page" else "Next page"),
 									{
 										tooltip: page.map(|second| if (second) "Return to the first page of items" else "View the remaining page of items"),
@@ -170,7 +172,7 @@ view = || {
 								),
 							],
 						),
-						Win.Ui.data_grid(
+						Ui.data_grid(
 							{
 								label: "Stock counts",
 								columns: [
@@ -199,10 +201,10 @@ view = || {
 								{ query, plan, window },
 								|_, row| {
 									value = row.signal()
-									Win.Ui.grid_row([
-										Win.Ui.grid_cell(value.map(|item| item.name), { column: "item" }),
-										Win.Ui.grid_cell(value.map(|item| item.expected.to_str()), { column: "expected" }),
-										Win.Ui.grid_cell(
+									Ui.grid_row([
+										Ui.grid_cell(value.map(|item| item.name), { column: "item" }),
+										Ui.grid_cell(value.map(|item| item.expected.to_str()), { column: "expected" }),
+										Ui.grid_cell(
 											value.map(|item| item.counted.to_str()),
 											{
 												column: "counted",
@@ -219,15 +221,15 @@ view = || {
 					],
 				),
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.results_panel,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.results,
 					[
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.commands,
 							[
-								Win.Ui.button(
+								Ui.button(
 									"Reconcile",
 									{
 										emphasis: Accent,
@@ -245,7 +247,7 @@ view = || {
 										),
 									},
 								),
-								Win.Ui.button(
+								Ui.button(
 									"Cancel",
 									{
 										emphasis: Subtle,
@@ -254,7 +256,7 @@ view = || {
 										on_press: Engine.handle(|_| [cells.job.update(|run| { ..run, running: Bool.False }), cells.status.set("Reconciliation cancelled.")]),
 									},
 								),
-								Win.Ui.button(
+								Ui.button(
 									"Export CSV",
 									{
 										icon: Engine.const(IconGlyph(Download)),
@@ -271,10 +273,10 @@ view = || {
 										),
 									},
 								),
-								Win.Ui.progress_ring(busy, { label: "Background worker progress", size: 20 }),
+								Ui.progress_ring(busy, { label: "Background worker progress", size: 20 }),
 							],
 						),
-						Win.Ui.status_text(cells.status.signal(), { text: design.summary }),
+						Ui.status_text(cells.status.signal(), { text: design.summary }),
 						variance_meter(design, variance),
 					],
 				),
@@ -334,7 +336,7 @@ view = || {
 				"Page 1 of 2"
 			},
 	)
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
 			status_bar: StatusBar({ text: bar_status, trailing: [{ text: bar_view, width: 128 }] }),
@@ -346,10 +348,10 @@ view = || {
 variance_meter : StockStyle, Signal(ctx, Variance) -> Elem(ctx)
 variance_meter = |design, variance| Engine.when(
 	variance.map(|value| value != NoSnapshot),
-	|| Win.Ui.vstack(
+	|| Ui.vstack(
 		design.results,
 		[
-			Win.Ui.text_with(
+			Ui.text_with(
 				variance.map(
 					|value| match value {
 						NoSnapshot => ""
@@ -358,9 +360,9 @@ variance_meter = |design, variance| Engine.when(
 				),
 				design.metric,
 			),
-			Win.Ui.shader_view({
+			Ui.shader_view({
 				description: Described({ label: "Share of submitted lines with a count variance" }),
-				shader: Win.asset("stock-variance"),
+				shader: Ui.asset("stock-variance"),
 				width: 264,
 				height: 12,
 				parameters: variance.map(
@@ -381,7 +383,7 @@ variance_meter = |design, variance| Engine.when(
 			}),
 		],
 	),
-	|| Win.Ui.vstack({}, []),
+	|| Ui.vstack({}, []),
 )
 
 ## Shader colors are normalized sRGB channels.

@@ -1,4 +1,4 @@
-//! A launch as `Win.Cmd` sends it to the host: the decoder at the door.
+//! A launch as `Cmd` sends it to the host: the decoder at the door.
 //!
 //! `platform/Cmd.roc` (`encode`) writes a `Cmd` as bytes, every number
 //! little-endian and every string a `u32` byte count then UTF-8:

@@ -6,7 +6,13 @@ import engine.Engine exposing [Elem, In, Signal]
 import FileWire as Wire
 import engine.WireCodec
 
-## Worker tasks: registered Roc functions an app runs off the page's thread.
+## Background Roc tasks, streaming tasks, and prepared stateful workers.
+##
+## **When to use:** Offloading CPU-heavy work, file streaming, subprocesses (`Cmd`),
+## or TCP/TLS I/O (`Tcp`) off the UI thread.
+## **Where to start:** Add `Grants.workers` to `grants`, declare a task with
+## `Worker.task` or `Worker.stream`, register it via `Program.with_workers`, and
+## bind it to UI state with `Worker.resource`.
 ##
 ## A [Task] is a name and a function `run!` from an input to a `Try` of an
 ## output and the task's own error, made with `task` from a props record.
@@ -24,20 +30,19 @@ import engine.WireCodec
 ## when the job starts. A writable snapshot arrives as a read-only file.
 ## Keep its save target on the page and save the job's output from a
 ## result turn. A task, but not a preparation, may also wait on the outside
-## world: sleep (`System.sleep!`), talk over a connection (`Win.Tcp`) or
-## run another program (`Win.Cmd`). A job reports nothing until it
+## world: sleep (`System.sleep!`), talk over a connection (`Tcp`) or
+## run another program (`Cmd`). A job reports nothing until it
 ## answers, unless it is a streaming task's (below).
 ##
 ## The page and each worker run the same compiled module, so both know the
-## types of every task: inputs, outputs and errors cross as `Wire` payloads
-## the compiler derives, and an app writes no codec. A type crosses if it is
-## `Wire.Sendable`: numbers, `Bool`, `Str`, lists, sets, dictionaries,
-## records, tuples, tag unions, files (as handles, never their bytes), and
-## nominal types that declare `parser_for : _` and `encoder_for : _`.
-## Functions, states and signals do not, and using one is a
-## compile error at the task's declaration. Send bulk bytes as `Wire.Bytes`,
-## which crosses as one block. A task that cannot fail names its error
-## [Never].
+## types of every task: inputs, outputs and errors cross as `Advanced.Wire`
+## payloads the compiler derives, and an app writes no codec. A type crosses
+## if it is `Advanced.Wire.Sendable`: numbers, `Bool`, `Str`, lists, sets,
+## dictionaries, records, tuples, tag unions, files (as handles, never their
+## bytes), and nominal types that declare `parser_for : _` and `encoder_for : _`.
+## Functions, states and signals do not, and using one is a compile error at
+## the task's declaration. Send bulk bytes as `Advanced.Wire.Bytes`, which
+## crosses as one block. A task that cannot fail names its error [Never].
 ##
 ## One execution of a task is a job, and a job runs in an instance that
 ## shares nothing with the page but the input it is sent, possibly one that

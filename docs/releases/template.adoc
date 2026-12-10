@@ -18,7 +18,7 @@ The Reading List starter uses this header in `src/main.roc`.
 
 [source,roc]
 ----
-app [main, native] {
+app [main, grants] {
     logic: "../logic/main.roc",
     pf: platform "{platform-url}",
 }

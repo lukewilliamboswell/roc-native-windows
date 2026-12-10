@@ -1,14 +1,15 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import AppearanceStyle
 import Themes
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Grants
+import pf.Ui
 
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
-native = Win.Features.use([Win.Features.image_codecs, Win.Features.direct3d])
+grants = Grants.use([Grants.image_codecs, Grants.direct3d])
 
 ## The choices on the page. One appearance signal is derived from them.
 Choices : {
@@ -46,13 +47,13 @@ store = Engine.store(
 		notifications: Engine.cell(Bool.True),
 		volume: Engine.cell(60.I32),
 		page: Engine.cell("recent"),
-		recent: Engine.cell(Win.Ui.Selection.Selected("report")),
+		recent: Engine.cell(Ui.Selection.Selected("report")),
 		search: Engine.cell(""),
 		details_open: Engine.cell(Bool.False),
 		banner_visible: Engine.cell(Bool.True),
 		passcode: Engine.cell(""),
 		syncing: Engine.cell(Bool.False),
-		contrast_range: Engine.cell(Win.Ui.RangeValue.{ low: 20, high: 75 }),
+		contrast_range: Engine.cell(Ui.RangeValue.{ low: 20, high: 75 }),
 	}.Engine.Cells,
 )
 
@@ -61,7 +62,7 @@ cells = store.cells()
 design = AppearanceStyle.{}
 
 ## Resolve the page's choices into the window appearance.
-appearance_for : Choices -> Win.Ui.AppearanceProps
+appearance_for : Choices -> Ui.AppearanceProps
 appearance_for = |choices| {
 	theme = Themes.find(choices.theme)
 	{
@@ -79,7 +80,7 @@ appearance_for = |choices| {
 	}
 }
 
-border_for : Choices -> [SystemBorder, AccentBorder, CustomBorder(Win.Ui.Rgb), NoBorder]
+border_for : Choices -> [SystemBorder, AccentBorder, CustomBorder(Ui.Rgb), NoBorder]
 border_for = |choices| match choices.border {
 	"accent" => AccentBorder
 	"custom" => CustomBorder(hue_accent(choices.hue))
@@ -97,10 +98,10 @@ corners_for = |choices| match choices.corners {
 
 ## A hero card with its own glow, baked once for the card's size and
 ## scheme, whatever the window backdrop.
-hero_card : Win.Ui.PanelProps
+hero_card : Ui.PanelProps
 hero_card = {
 	surface: ShaderSurface({
-		shader: Win.asset("glow"),
+		shader: Ui.asset("glow"),
 		parameters: [{ name: "hue", value: 0.58 }, { name: "strength", value: 1.6 }],
 	}),
 	border: Subtle,
@@ -111,14 +112,14 @@ hero_card = {
 
 ## The window backdrop. The glow is a packaged pixel shader that bakes
 ## once per size, scheme or hue change; the others are Windows 11 materials.
-backdrop_for : Choices -> Win.Ui.Backdrop
+backdrop_for : Choices -> Ui.Backdrop
 backdrop_for = |choices| match choices.backdrop {
 	"mica" => Mica
 	"mica-alt" => MicaAlt
 	"acrylic" => Acrylic
 	"glow" =>
 		ShaderBackdrop({
-			shader: Win.asset("glow"),
+			shader: Ui.asset("glow"),
 			parameters: [
 				{ name: "hue", value: (((choices.hue % 360) + 360) % 360).to_f32() / 360.F32 },
 				{ name: "strength", value: 1.F32 },
@@ -129,7 +130,7 @@ backdrop_for = |choices| match choices.backdrop {
 
 ## A saturated accent at this hue in degrees. Value and saturation stay
 ## fixed, and the host keeps accent text readable on either scheme.
-hue_accent : I32 -> Win.Ui.Rgb
+hue_accent : I32 -> Ui.Rgb
 hue_accent = |degrees| {
 	hue = ((degrees % 360) + 360) % 360
 	high = 200
@@ -206,13 +207,13 @@ expander_keywords = "expander accordion security credentials password passcode v
 any_section_matches : Str -> Bool
 any_section_matches = |query| all_section_keywords.any(|keywords| matches_filter(query, keywords))
 
-choice : Str, Str -> Win.Ui.Choice
-choice = |key, label| Win.Ui.Choice.{ key, label }
+choice : Str, Str -> Ui.Choice
+choice = |key, label| Ui.Choice.{ key, label }
 
 view : () -> Elem(Engine.StoreRoot(_))
 view = || {
 	choices = cells.choices.signal()
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: choices.map(appearance_for),
 			title: Engine.const(Title("Appearance")),
@@ -224,29 +225,29 @@ view = || {
 				],
 			}),
 		},
-		Win.Ui.vstack(
+		Ui.vstack(
 			design.page,
 			[
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.intro,
 					[
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.header,
 							[
-								Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Decorative, width: design.art.width, height: design.art.height }),
-								Win.Ui.text_with("Personalisation", design.title),
+								Ui.asset_image(Engine.const(Ui.asset("app-art")), { description: Decorative, width: design.art.width, height: design.art.height }),
+								Ui.text_with("Personalisation", design.title),
 							],
 						),
-						Win.Ui.text_with("Choose a mode and a theme. The whole window restyles as you go.", design.subtitle),
+						Ui.text_with("Choose a mode and a theme. The whole window restyles as you go.", design.subtitle),
 					],
 				),
-				Win.Ui.hstack(design.columns, [controls(), preview()]),
-				Win.Ui.grid(
+				Ui.hstack(design.columns, [controls(), preview()]),
+				Ui.grid(
 					design.surfaces,
 					[
-						Win.Ui.panel(design.inset_sample, sample_surface("Inset surface", "Cards and grouped settings sit on the window surface.")),
-						Win.Ui.panel(design.tint_sample, sample_surface("Accent tint", "A tinted surface marks the current or featured item.")),
-						Win.Ui.panel(hero_card, sample_surface("Shader surface", "A hero card bakes its own pixel shader for its size.")),
+						Ui.panel(design.inset_sample, sample_surface("Inset surface", "Cards and grouped settings sit on the window surface.")),
+						Ui.panel(design.tint_sample, sample_surface("Accent tint", "A tinted surface marks the current or featured item.")),
+						Ui.panel(hero_card, sample_surface("Shader surface", "A hero card bakes its own pixel shader for its size.")),
 					],
 				),
 			],
@@ -261,19 +262,19 @@ controls : () -> Elem(Engine.StoreRoot(_))
 controls = || {
 	choices = cells.choices.signal()
 	card([
-		Win.Ui.text_with("Colours", design.section),
+		Ui.text_with("Colours", design.section),
 		group([
-			Win.Ui.radio_group(
+			Ui.radio_group(
 				{
 					label: "Mode",
 					selected: choices.map(|current| current.mode),
 					on_select: set(|current, mode| { ..current, mode }),
 				},
-				Win.Ui.radios([choice("light", "Light"), choice("dark", "Dark"), choice("system", "Use Windows setting")]),
+				Ui.radios([choice("light", "Light"), choice("dark", "Dark"), choice("system", "Use Windows setting")]),
 			),
 		]),
 		group([
-			Win.Ui.combo_box(
+			Ui.combo_box(
 				{
 					label: "Theme",
 					selected: choices.map(|current| Selected(current.theme)),
@@ -284,12 +285,12 @@ controls = || {
 						},
 					),
 				},
-				Win.Ui.options(Themes.all.map(|theme| choice(theme.key, theme.label))),
+				Ui.options(Themes.all.map(|theme| choice(theme.key, theme.label))),
 			),
-			Win.Ui.text_with(choices.map(|current| Themes.find(current.theme).summary), design.hint),
+			Ui.text_with(choices.map(|current| Themes.find(current.theme).summary), design.hint),
 		]),
 		group([
-			Win.Ui.combo_box(
+			Ui.combo_box(
 				{
 					label: "Backdrop",
 					selected: choices.map(|current| Selected(current.backdrop)),
@@ -300,12 +301,12 @@ controls = || {
 						},
 					),
 				},
-				Win.Ui.options([choice("solid", "Solid"), choice("mica", "Mica"), choice("mica-alt", "Mica Alt"), choice("acrylic", "Acrylic"), choice("glow", "Accent glow")]),
+				Ui.options([choice("solid", "Solid"), choice("mica", "Mica"), choice("mica-alt", "Mica Alt"), choice("acrylic", "Acrylic"), choice("glow", "Accent glow")]),
 			),
-			Win.Ui.text_with("Text and the window ground show the backdrop; cards stay opaque.", design.hint),
+			Ui.text_with("Text and the window ground show the backdrop; cards stay opaque.", design.hint),
 		]),
 		group([
-			Win.Ui.combo_box(
+			Ui.combo_box(
 				{
 					label: "Window border",
 					selected: choices.map(|current| Selected(current.border)),
@@ -316,9 +317,9 @@ controls = || {
 						},
 					),
 				},
-				Win.Ui.options([choice("system", "System"), choice("accent", "Accent"), choice("custom", "Custom hue"), choice("none", "None")]),
+				Ui.options([choice("system", "System"), choice("accent", "Accent"), choice("custom", "Custom hue"), choice("none", "None")]),
 			),
-			Win.Ui.combo_box(
+			Ui.combo_box(
 				{
 					label: "Window corners",
 					selected: choices.map(|current| Selected(current.corners)),
@@ -329,13 +330,13 @@ controls = || {
 						},
 					),
 				},
-				Win.Ui.options([choice("system", "System"), choice("rounded", "Rounded"), choice("small", "Small rounded"), choice("square", "Square")]),
+				Ui.options([choice("system", "System"), choice("rounded", "Rounded"), choice("small", "Small rounded"), choice("square", "Square")]),
 			),
-			Win.Ui.text_with("Window frame border and corner rounding apply on Windows 11.", design.hint),
+			Ui.text_with("Window frame border and corner rounding apply on Windows 11.", design.hint),
 		]),
 		group([
 			setting(
-				Win.Ui.toggle_switch(
+				Ui.toggle_switch(
 					"Accent title bar",
 					{
 						checked: choices.map(|current| current.accent_caption),
@@ -345,7 +346,7 @@ controls = || {
 				"Paint the title bar with the accent colour.",
 			),
 			setting(
-				Win.Ui.toggle_switch(
+				Ui.toggle_switch(
 					"Custom palette",
 					{
 						checked: choices.map(|current| current.custom_palette),
@@ -355,7 +356,7 @@ controls = || {
 				"Off keeps the Windows colours with the theme's accent.",
 			),
 			setting(
-				Win.Ui.toggle_switch(
+				Ui.toggle_switch(
 					"Custom accent",
 					{
 						checked: choices.map(|current| current.custom_accent),
@@ -364,7 +365,7 @@ controls = || {
 				),
 				"Pick an accent hue instead of the theme's.",
 			),
-			Win.Ui.slider(
+			Ui.slider(
 				choices.map(|current| current.hue),
 				{
 					label: "Accent hue",
@@ -396,9 +397,9 @@ preview = || {
 	)
 	reset_action = || Engine.handle(|_| [cells.choices.set(initial), cells.status.set("Reset preview to Fluent defaults.")])
 
-	Win.Ui.panel(
+	Ui.panel(
 		design.card,
-		Win.Ui.context_menu(
+		Ui.context_menu(
 			[
 				MenuAction({ key: "save", label: Engine.const("Save preferences"), shortcut: "Ctrl+S", on_select: save_action() }),
 				MenuAction({
@@ -414,43 +415,43 @@ preview = || {
 				MenuSeparator,
 				MenuAction({ key: "reset", label: Engine.const("Reset to Fluent defaults"), shortcut: "Ctrl+R", on_select: reset_action() }),
 			],
-			Win.Ui.vstack(
+			Ui.vstack(
 				design.card_content,
 				[
-					Win.Ui.text_with("Preview", design.section),
+					Ui.text_with("Preview", design.section),
 					split(
 						group([
-							Win.Ui.text_with("Aa", { style: Display, tone: AccentText }),
-							Win.Ui.text_with("Title text", { style: Title }),
-							Win.Ui.text_with("Subtitle text", { style: Subtitle }),
-							Win.Ui.text_with("Heading text", { style: Heading }),
-							Win.Ui.text_with("Body strong text for labels", { style: BodyStrong }),
-							Win.Ui.text_with("Body text sets the reading size for labels and paragraphs.", {}),
-							Win.Ui.text_with("Caption text for hints and metadata", { style: Caption }),
-							Win.Ui.text_with("Monospace 0123456789", { style: Monospace, numerals: Tabular }),
-							Win.Ui.hstack(
+							Ui.text_with("Aa", { style: Display, tone: AccentText }),
+							Ui.text_with("Title text", { style: Title }),
+							Ui.text_with("Subtitle text", { style: Subtitle }),
+							Ui.text_with("Heading text", { style: Heading }),
+							Ui.text_with("Body strong text for labels", { style: BodyStrong }),
+							Ui.text_with("Body text sets the reading size for labels and paragraphs.", {}),
+							Ui.text_with("Caption text for hints and metadata", { style: Caption }),
+							Ui.text_with("Monospace 0123456789", { style: Monospace, numerals: Tabular }),
+							Ui.hstack(
 								design.tones,
 								[
-									Win.Ui.text("Primary"),
-									Win.Ui.text_with("Secondary", { tone: SecondaryText }),
-									Win.Ui.text_with("Accent", { tone: AccentText }),
+									Ui.text("Primary"),
+									Ui.text_with("Secondary", { tone: SecondaryText }),
+									Ui.text_with("Accent", { tone: AccentText }),
 								],
 							),
 						]),
 						group([
-							Win.Ui.checkbox("Show file previews", { checked: cells.previews.signal(), on_change: Engine.handle(|on| [cells.previews.set(on)]) }),
-							Win.Ui.toggle_switch("Notifications", { checked: cells.notifications.signal(), on_change: Engine.handle(|on| [cells.notifications.set(on)]) }),
-							Win.Ui.slider(volume, { label: "Volume", on_change: Engine.handle(|level| [cells.volume.set(level)]) }),
-							Win.Ui.progress_bar(volume.map(|level| Determinate({ completed: level.to_u64_wrap(), total: 100 })), { label: "Volume level", height: 4 }),
+							Ui.checkbox("Show file previews", { checked: cells.previews.signal(), on_change: Engine.handle(|on| [cells.previews.set(on)]) }),
+							Ui.toggle_switch("Notifications", { checked: cells.notifications.signal(), on_change: Engine.handle(|on| [cells.notifications.set(on)]) }),
+							Ui.slider(volume, { label: "Volume", on_change: Engine.handle(|level| [cells.volume.set(level)]) }),
+							Ui.progress_bar(volume.map(|level| Determinate({ completed: level.to_u64_wrap(), total: 100 })), { label: "Volume level", height: 4 }),
 						]),
 					),
-					Win.Ui.vstack(
+					Ui.vstack(
 						design.setting,
 						[
-							Win.Ui.hstack(
+							Ui.hstack(
 								design.row,
 								[
-									Win.Ui.button(
+									Ui.button(
 										"Save",
 										{
 											on_press: save_action(),
@@ -460,7 +461,7 @@ preview = || {
 											tooltip: Engine.const("Save current appearance preferences"),
 										},
 									),
-									Win.Ui.button(
+									Ui.button(
 										"Cancel",
 										{
 											on_press: cancel_action,
@@ -468,7 +469,7 @@ preview = || {
 											tooltip: Engine.const("Revert unsaved appearance changes"),
 										},
 									),
-									Win.Ui.button(
+									Ui.button(
 										"Reset",
 										{
 											on_press: reset_action(),
@@ -477,38 +478,38 @@ preview = || {
 											tooltip: Engine.const("Reset to Fluent defaults"),
 										},
 									),
-									Win.Ui.button("Unavailable", { on_press: Engine.handle(|_| []), enabled: Engine.const(Bool.False) }),
+									Ui.button("Unavailable", { on_press: Engine.handle(|_| []), enabled: Engine.const(Bool.False) }),
 								],
 							),
-							Win.Ui.status_text(cells.status.signal(), { text: design.hint }),
+							Ui.status_text(cells.status.signal(), { text: design.hint }),
 						],
 					),
-					Win.Ui.tabs(
+					Ui.tabs(
 						{
 							label: "Sample pages",
 							selected: cells.page.signal(),
 							on_select: Engine.handle(|key| [cells.page.set(key)]),
 						},
 						[
-							Win.Ui.tab_with("recent", "Recent", { icon: Engine.const(IconGlyph(File)) }),
-							Win.Ui.tab_with("components", "Components", { icon: Engine.const(IconGlyph(Settings)), badge: Engine.const(Badge("New")) }),
-							Win.Ui.tab_with("about", "About", { icon: Engine.const(IconGlyph(Info)) }),
+							Ui.tab_with("recent", "Recent", { icon: Engine.const(IconGlyph(File)) }),
+							Ui.tab_with("components", "Components", { icon: Engine.const(IconGlyph(Settings)), badge: Engine.const(Badge("New")) }),
+							Ui.tab_with("about", "About", { icon: Engine.const(IconGlyph(Info)) }),
 						],
 						Engine.switch(
 							cells.page.signal(),
 							["recent", "components", "about"],
 							|key| match key {
-								"recent" => Win.Ui.list_box(
+								"recent" => Ui.list_box(
 									{
 										label: "Recent files",
 										selected: cells.recent.signal(),
 										on_select: Engine.handle(|selection| [cells.recent.set(selection)]),
 										visible_rows: 4,
 									},
-									Win.Ui.options([choice("report", "Quarterly report.docx"), choice("budget", "Budget.xlsx"), choice("photo", "Harbour at dusk.jpg"), choice("notes", "Meeting notes.txt")]),
+									Ui.options([choice("report", "Quarterly report.docx"), choice("budget", "Budget.xlsx"), choice("photo", "Harbour at dusk.jpg"), choice("notes", "Meeting notes.txt")]),
 								)
 								"components" => components_tab()
-								_ => Win.Ui.vstack(design.tab_page, [Win.Ui.text_with("Tabs and lists take the window colours in both schemes.", design.hint)])
+								_ => Ui.vstack(design.tab_page, [Ui.text_with("Tabs and lists take the window colours in both schemes.", design.hint)])
 							},
 						),
 					),
@@ -528,10 +529,10 @@ filter_section = |keywords, build|
 
 components_tab : () -> Elem(Engine.StoreRoot(_))
 components_tab = || {
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.tab_page,
 		[
-			Win.Ui.search_box(
+			Ui.search_box(
 				cells.search.signal(),
 				{
 					label: "Filter controls",
@@ -541,11 +542,11 @@ components_tab = || {
 			),
 			Engine.when(
 				cells.search.signal().map(|query| !any_section_matches(query)),
-				|| Win.Ui.hstack(
+				|| Ui.hstack(
 					design.row,
 					[
-						Win.Ui.text_with("No matching controls.", design.hint),
-						Win.Ui.link("Clear filter", { on_press: Engine.handle(|_| [cells.search.set("")]) }),
+						Ui.text_with("No matching controls.", design.hint),
+						Ui.link("Clear filter", { on_press: Engine.handle(|_| [cells.search.set("")]) }),
 					],
 				),
 				|| Engine.text_s(Engine.const("")),
@@ -554,25 +555,25 @@ components_tab = || {
 				banner_keywords,
 				|| Engine.when(
 					cells.banner_visible.signal(),
-					|| Win.Ui.info_bar({
+					|| Ui.info_bar({
 						severity: Engine.const(Informational),
 						title: Engine.const("Fluent 2 components"),
 						message: Engine.const("Badges, banners, links, expanders, menus and vector glyphs adapt automatically to Light, Dark and High Contrast."),
 						dismiss: Dismissible(Engine.handle(|_| [cells.banner_visible.set(Bool.False)])),
 					}),
-					|| Win.Ui.link("Restore info bar", { on_press: Engine.handle(|_| [cells.banner_visible.set(Bool.True)]) }),
+					|| Ui.link("Restore info bar", { on_press: Engine.handle(|_| [cells.banner_visible.set(Bool.True)]) }),
 				),
 			),
 			filter_section(
 				badges_keywords,
-				|| Win.Ui.wrap(
+				|| Ui.wrap(
 					design.wrap_row,
 					[
-						Win.Ui.badge("Accent", { tone: Engine.const(Accent) }),
-						Win.Ui.badge("Positive", { tone: Engine.const(Positive) }),
-						Win.Ui.badge("Warning", { tone: Engine.const(Warning) }),
-						Win.Ui.badge("Critical", { tone: Engine.const(Critical) }),
-						Win.Ui.menu_button(
+						Ui.badge("Accent", { tone: Engine.const(Accent) }),
+						Ui.badge("Positive", { tone: Engine.const(Positive) }),
+						Ui.badge("Warning", { tone: Engine.const(Warning) }),
+						Ui.badge("Critical", { tone: Engine.const(Critical) }),
+						Ui.menu_button(
 							"Actions",
 							{ tooltip: Engine.const("More theme actions") },
 							[
@@ -586,19 +587,19 @@ components_tab = || {
 			),
 			filter_section(
 				icons_keywords,
-				|| Win.Ui.vstack(
+				|| Ui.vstack(
 					design.setting,
 					[
-						Win.Ui.text_with("Fluent vector icons", design.hint),
-						Win.Ui.hstack(
+						Ui.text_with("Fluent vector icons", design.hint),
+						Ui.hstack(
 							design.icon_row,
 							[
-								Win.Ui.icon({ glyph: Engine.const(Settings), size: 18, tone: Engine.const(Primary) }),
-								Win.Ui.icon({ glyph: Engine.const(Info), size: 18, tone: Engine.const(Secondary) }),
-								Win.Ui.icon({ glyph: Engine.const(Star), size: 18, tone: Engine.const(Accent) }),
-								Win.Ui.icon({ glyph: Engine.const(Check), size: 18, tone: Engine.const(Positive) }),
-								Win.Ui.icon({ glyph: Engine.const(Warning), size: 18, tone: Engine.const(Warning) }),
-								Win.Ui.icon({ glyph: Engine.const(Error), size: 18, tone: Engine.const(Critical) }),
+								Ui.icon({ glyph: Engine.const(Settings), size: 18, tone: Engine.const(Primary) }),
+								Ui.icon({ glyph: Engine.const(Info), size: 18, tone: Engine.const(Secondary) }),
+								Ui.icon({ glyph: Engine.const(Star), size: 18, tone: Engine.const(Accent) }),
+								Ui.icon({ glyph: Engine.const(Check), size: 18, tone: Engine.const(Positive) }),
+								Ui.icon({ glyph: Engine.const(Warning), size: 18, tone: Engine.const(Warning) }),
+								Ui.icon({ glyph: Engine.const(Error), size: 18, tone: Engine.const(Critical) }),
 							],
 						),
 					],
@@ -606,10 +607,10 @@ components_tab = || {
 			),
 			filter_section(
 				range_keywords,
-				|| Win.Ui.vstack(
+				|| Ui.vstack(
 					design.setting,
 					[
-						Win.Ui.range_slider(
+						Ui.range_slider(
 							cells.contrast_range.signal(),
 							{
 								label: Engine.const("Accent contrast range"),
@@ -619,7 +620,7 @@ components_tab = || {
 								on_change: Engine.handle(|next| [cells.contrast_range.set(next)]),
 							},
 						),
-						Win.Ui.text_with(
+						Ui.text_with(
 							cells.contrast_range.signal().map(|r| "Selected window: ${r.low.to_str()}% to ${r.high.to_str()}%"),
 							design.hint,
 						),
@@ -628,11 +629,11 @@ components_tab = || {
 			),
 			filter_section(
 				progress_keywords,
-				|| Win.Ui.hstack(
+				|| Ui.hstack(
 					design.row,
 					[
-						Win.Ui.toggle_switch("Sync themes", { checked: cells.syncing.signal(), on_change: Engine.handle(|on| [cells.syncing.set(on)]) }),
-						Win.Ui.progress_ring(
+						Ui.toggle_switch("Sync themes", { checked: cells.syncing.signal(), on_change: Engine.handle(|on| [cells.syncing.set(on)]) }),
+						Ui.progress_ring(
 							cells.syncing.signal().map(|on| if (on) Indeterminate else Determinate({ completed: 3, total: 4 })),
 							{ label: "Theme sync" },
 						),
@@ -641,18 +642,18 @@ components_tab = || {
 			),
 			filter_section(
 				expander_keywords,
-				|| Win.Ui.vstack(
+				|| Ui.vstack(
 					design.setting,
 					[
-						Win.Ui.divider({}),
-						Win.Ui.expander(
+						Ui.divider({}),
+						Ui.expander(
 							{
 								title: Engine.const("Security credentials"),
 								subtitle: Engine.const("Masked password input with inline validation"),
 								expanded: cells.details_open.signal(),
 								on_toggle: Engine.handle(|open| [cells.details_open.set(open)]),
 							},
-							Win.Ui.text_field(
+							Ui.text_field(
 								cells.passcode.signal(),
 								{
 									label: "Passcode",
@@ -671,23 +672,23 @@ components_tab = || {
 }
 
 card : List(Elem(ctx)) -> Elem(ctx)
-card = |content| Win.Ui.panel(design.card, Win.Ui.vstack(design.card_content, content))
+card = |content| Ui.panel(design.card, Ui.vstack(design.card_content, content))
 
 ## Two equal columns inside a card. Each column is a borderless Inset panel,
 ## so it fills half the width and blends with the card.
 split : Elem(ctx), Elem(ctx) -> Elem(ctx)
-split = |start, end| Win.Ui.hstack(design.split, [Win.Ui.panel(design.half, start), Win.Ui.panel(design.half, end)])
+split = |start, end| Ui.hstack(design.split, [Ui.panel(design.half, start), Ui.panel(design.half, end)])
 
 group : List(Elem(ctx)) -> Elem(ctx)
-group = |content| Win.Ui.vstack(design.group, content)
+group = |content| Ui.vstack(design.group, content)
 
 setting : Elem(ctx), Str -> Elem(ctx)
-setting = |control, hint| Win.Ui.vstack(design.setting, [control, Win.Ui.text_with(Engine.const(hint), design.hint)])
+setting = |control, hint| Ui.vstack(design.setting, [control, Ui.text_with(Engine.const(hint), design.hint)])
 
 sample_surface : Str, Str -> Elem(ctx)
-sample_surface = |name, detail| Win.Ui.vstack(design.setting, [Win.Ui.text_with(Engine.const(name), design.section), Win.Ui.text_with(Engine.const(detail), design.hint)])
+sample_surface = |name, detail| Ui.vstack(design.setting, [Ui.text_with(Engine.const(name), design.section), Ui.text_with(Engine.const(detail), design.hint)])
 
-channels : Win.Ui.Rgb -> List(U8)
+channels : Ui.Rgb -> List(U8)
 channels = |color| [color.red, color.green, color.blue]
 
 expect {

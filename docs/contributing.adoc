@@ -1005,8 +1005,8 @@ structure] for where its code goes. If the host can run the whole
 exchange itself and no app code acts between its steps, make a service
 request from the page instead, as HTTP does.
 
-The steps below follow the two effects built this way: `Win.Tcp` and
-`Win.Cmd`. Take every name and number (hosted function prefix, feature
+The steps below follow the two effects built this way: `Tcp` and
+`Cmd`. Take every name and number (hosted function prefix, feature
 number, handle kind, answer codes, spec codes, loopback ports) from
 your range in `docs/allocations.adoc`.
 
@@ -1025,16 +1025,16 @@ your range in `docs/allocations.adoc`.
   property tests in `host-cmd/tests/`. It has no model: none of it is a
   state machine worth one.
 . *The grant.* Add the feature to `host_policy::grants::Feature`, a
-  registration to `platform/Features.roc` with its hosted function in
-  `platform/FeatureHost.roc`, and its `roc_windows_register_<feature>`
+  grant to `platform/Grants.roc` with its hosted function in
+  `platform/GrantHost.roc`, and its `roc_windows_register_<feature>`
   entry point in the host crate. The registration goes through
   `host/src/grants.rs`, which checks the grant in the startup pass and
   seals it. A grant that a worker thread reads goes in the sealed
   process-wide table.
-  TCP: `Win.Features.tcp({ endpoints })` encodes its list in
-  `Features.roc` (`tcp_grant`), and `roc_windows_register_tcp` in
+  TCP: `Grants.tcp({ endpoints })` encodes its list in
+  `Grants.roc` (`tcp_grant`), and `roc_windows_register_tcp` in
   `host/src/effects/tcp/mod.rs` parses it with `host_policy::tcp`.
-  Cmd: `Win.Features.cmd` carries no grant; `roc_windows_register_cmd`
+  Cmd: `Grants.cmd` carries no grant; `roc_windows_register_cmd`
   is in `host/src/effects/cmd.rs`.
 . *The policy.* Every hosted function checks, in order: the caller
   context (`host_policy::context::Effect`, through `host/src/context.rs`),

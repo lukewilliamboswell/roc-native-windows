@@ -1,9 +1,11 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import Bench exposing [Config]
 import BenchStyle
+import pf.Canvas
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Grants
+import pf.Ui
 
 ## One app per benchmark scenario. Boot storage picks the scenario and its
 ## size, and every scenario shares the commands that change its rows.
@@ -14,7 +16,7 @@ main = Engine.program_store(
 	|boot| view(Bench.from_boot(boot)),
 )
 
-native = Win.Features.use([Win.Features.image_codecs, Win.Features.direct3d, Win.Features.grid])
+grants = Grants.use([Grants.image_codecs, Grants.direct3d, Grants.grid])
 
 store = Engine.store(
 	BenchRoom,
@@ -25,7 +27,7 @@ store = Engine.store(
 		dark: Engine.cell(Bool.False),
 		phase: Engine.cell(0.U64),
 		ticks: Engine.cell(0.U64),
-		viewport: Engine.cell(Win.Ui.viewport_rest),
+		viewport: Engine.cell(Canvas.viewport_rest),
 	}.Engine.Cells,
 )
 
@@ -35,29 +37,29 @@ design = BenchStyle.{}
 
 view : Config -> Elem(Engine.StoreRoot(_))
 view = |config| match config.scenario {
-	Windows => Win.Ui.windows(
+	Windows => Ui.windows(
 		rows(
-			|key, row| Win.Ui.window(
+			|key, row| Ui.window(
 				{
 					appearance: appearance(),
 					title: key.map(|index| if (index == 0) Title("Bench") else Title("Window ${index.to_str()}")),
 					startup: { size: Size({ width: 320, height: 200 }) },
 					close: Handle(Engine.handle_by(key, |index, _| [cells.items.update(|table| table.remove(index))])),
 				},
-				Engine.when(key.map(|index| index == 0), || page(config), || Win.Ui.text(item_label(key, row))),
+				Engine.when(key.map(|index| index == 0), || page(config), || Ui.text(item_label(key, row))),
 			),
 		),
 	)
-	_ => Win.Ui.window({ appearance: appearance(), title: Engine.const(Title("Bench")) }, page(config))
+	_ => Ui.window({ appearance: appearance(), title: Engine.const(Title("Bench")) }, page(config))
 }
 
-appearance = || cells.dark.signal().map(|dark| Win.Ui.AppearanceProps.{ scheme: if (dark) Dark else Light })
+appearance = || cells.dark.signal().map(|dark| Ui.AppearanceProps.{ scheme: if (dark) Dark else Light })
 
-page = |config| Win.Ui.vstack(
+page = |config| Ui.vstack(
 	design.page,
 	[
-		Win.Ui.text_with(Engine.const("${Bench.name(config.scenario)}: ${config.size.to_str()}"), design.title),
-		Win.Ui.hstack(
+		Ui.text_with(Engine.const("${Bench.name(config.scenario)}: ${config.size.to_str()}"), design.title),
+		Ui.hstack(
 			design.commands,
 			[
 				command("Change one", [cells.items.update(Bench.change_one)]),
@@ -67,7 +69,7 @@ page = |config| Win.Ui.vstack(
 				command("Filter", [cells.query.update(|query| { ..query, evens: !query.evens })]),
 			],
 		),
-		Win.Ui.hstack(
+		Ui.hstack(
 			design.commands,
 			[
 				command("Toggle", [cells.shown.update(|shown| !shown)]),
@@ -79,7 +81,7 @@ page = |config| Win.Ui.vstack(
 	],
 )
 
-command = |caption, writes| Win.Ui.button(caption, { on_press: Engine.does(writes) })
+command = |caption, writes| Ui.button(caption, { on_press: Engine.does(writes) })
 
 ## Every row of the table, in the query's order.
 rows = |template| Engine.table_view(
@@ -93,15 +95,15 @@ item_label = |key, row| { key, value: row.signal() }.Signal.map(|{ key: index, v
 ordered = || { table: cells.items.signal(), query: cells.query.signal() }.Signal.map(|{ table, query }| Bench.ordered(table, query))
 
 scenario = |config| match config.scenario {
-	Breadth => Win.Ui.vstack(
+	Breadth => Ui.vstack(
 		design.rows,
 		[
-			rows(|key, row| Win.Ui.text(item_label(key, row))),
-			rows(|key, row| Win.Ui.button(item_label(key, row).map(|label| "Press ${label}"), { on_press: Engine.does([]) })),
+			rows(|key, row| Ui.text(item_label(key, row))),
+			rows(|key, row| Ui.button(item_label(key, row).map(|label| "Press ${label}"), { on_press: Engine.does([]) })),
 		],
 	)
 	Depth => nest(config.size - 1)
-	List => Win.Ui.list_view(
+	List => Ui.list_view(
 		{
 			label: "Rows",
 			columns: [{ key: "item", heading: "Item" }, { key: "revision", heading: "Revision", width: Fixed(80) }],
@@ -111,17 +113,17 @@ scenario = |config| match config.scenario {
 		},
 		[
 			rows(
-				|key, row| Win.Ui.list_row(
+				|key, row| Ui.list_row(
 					{ key: key.map(U64.to_str) },
 					[
-						Win.Ui.list_cell(item_label(key, row), { column: "item" }),
-						Win.Ui.list_cell(row.signal().map(U64.to_str), { column: "revision" }),
+						Ui.list_cell(item_label(key, row), { column: "item" }),
+						Ui.list_cell(row.signal().map(U64.to_str), { column: "revision" }),
 					],
 				),
 			),
 		],
 	)
-	Grid => Win.Ui.data_grid(
+	Grid => Ui.data_grid(
 		{
 			label: "Cells",
 			columns: [
@@ -133,23 +135,23 @@ scenario = |config| match config.scenario {
 			visible_rows: 12,
 		},
 		rows(
-			|key, row| Win.Ui.grid_row([
-				Win.Ui.grid_cell(item_label(key, row), { column: "item" }),
-				Win.Ui.grid_cell(row.signal().map(U64.to_str), { column: "revision" }),
-				Win.Ui.grid_cell(row.signal().map(|value| (value * 2).to_str()), { column: "double" }),
-				Win.Ui.grid_cell(row.signal().map(|value| if (value % 2 == 0) "even" else "odd"), { column: "parity" }),
+			|key, row| Ui.grid_row([
+				Ui.grid_cell(item_label(key, row), { column: "item" }),
+				Ui.grid_cell(row.signal().map(U64.to_str), { column: "revision" }),
+				Ui.grid_cell(row.signal().map(|value| (value * 2).to_str()), { column: "double" }),
+				Ui.grid_cell(row.signal().map(|value| if (value % 2 == 0) "even" else "odd"), { column: "parity" }),
 			]),
 		),
 	)
 	Tree => branches(
-		Win.Ui.tree_nodes(
+		Ui.tree_nodes(
 			ordered().map(|entries| Bench.tree_order(entries).map(Bench.tree_node)),
 			{ shown: cells.shown.signal(), entries: ordered() }.Signal.map(|{ shown, entries }| if (shown) Bench.branches(entries) else Set.empty()),
 		),
 	)
 	TreeTable => branches(
 		rows(
-			|key, row| Win.Ui.tree_node(
+			|key, row| Ui.tree_node(
 				item_label(key, row),
 				{
 					key: key.map(U64.to_str),
@@ -159,93 +161,93 @@ scenario = |config| match config.scenario {
 			),
 		),
 	)
-	Combo => options(Win.Ui.options_s(ordered().map(|entries| entries.map(|entry| { key: entry.key.to_str(), label: Bench.label(entry.key, entry.row) }))))
-	ComboTable => options(rows(|key, row| Win.Ui.option(item_label(key, row), { key: key.map(U64.to_str) })))
+	Combo => options(Ui.options_s(ordered().map(|entries| entries.map(|entry| { key: entry.key.to_str(), label: Bench.label(entry.key, entry.row) }))))
+	ComboTable => options(rows(|key, row| Ui.option(item_label(key, row), { key: key.map(U64.to_str) })))
 	Churn => Engine.when(
 		cells.shown.signal(),
-		|| Win.Ui.vstack(
+		|| Ui.vstack(
 			design.rows,
 			[
 				rows(
-					|key, row| Win.Ui.panel(
+					|key, row| Ui.panel(
 						design.row_panel,
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.row,
 							[
-								Win.Ui.text(item_label(key, row)),
-								Win.Ui.checkbox("Keep", { checked: row.signal().map(|value| value % 2 == 1), on_change: Engine.does([]) }),
+								Ui.text(item_label(key, row)),
+								Ui.checkbox("Keep", { checked: row.signal().map(|value| value % 2 == 1), on_change: Engine.does([]) }),
 							],
 						),
 					),
 				),
 			],
 		),
-		|| Win.Ui.text("Rows hidden"),
+		|| Ui.text("Rows hidden"),
 	)
-	Rate => Win.Ui.vstack(
+	Rate => Ui.vstack(
 		design.rows,
 		[
-			Win.Ui.text_with(cells.ticks.signal().map(|ticks| "Ticks: ${ticks.to_str()}"), design.ticker),
+			Ui.text_with(cells.ticks.signal().map(|ticks| "Ticks: ${ticks.to_str()}"), design.ticker),
 			Engine.watch(Engine.const({}), |_| [Engine.interval(100)], Engine.react(|_, _| [cells.ticks.update(|ticks| ticks + 1)])),
-			rows(|key, row| Win.Ui.text(item_label(key, row))),
+			rows(|key, row| Ui.text(item_label(key, row))),
 		],
 	)
-	Appearance => Win.Ui.vstack(
+	Appearance => Ui.vstack(
 		design.rows,
 		[
 			rows(
-				|key, row| Win.Ui.hstack(
+				|key, row| Ui.hstack(
 					design.row,
 					[
-						Win.Ui.text(item_label(key, row)),
-						Win.Ui.button(key.map(|index| "Open ${index.to_str()}"), { on_press: Engine.does([]) }),
-						Win.Ui.checkbox(key.map(|index| "Pick ${index.to_str()}"), { checked: row.signal().map(|value| value % 2 == 1), on_change: Engine.does([]) }),
+						Ui.text(item_label(key, row)),
+						Ui.button(key.map(|index| "Open ${index.to_str()}"), { on_press: Engine.does([]) }),
+						Ui.checkbox(key.map(|index| "Pick ${index.to_str()}"), { checked: row.signal().map(|value| value % 2 == 1), on_change: Engine.does([]) }),
 					],
 				),
 			),
 		],
 	)
-	LongText => Win.Ui.text_with(
+	LongText => Ui.text_with(
 		cells.items.signal().map(|table| "Revision ${Bench.revision(table, 0).to_str()}. ${Bench.words(config.size)}"),
 		design.long_text,
 	)
-	PackagedFont => Win.Ui.vstack(design.rows, [rows(|key, row| Win.Ui.text_with(item_label(key, row), design.packaged))])
-	MixedScript => Win.Ui.vstack(
+	PackagedFont => Ui.vstack(design.rows, [rows(|key, row| Ui.text_with(item_label(key, row), design.packaged))])
+	MixedScript => Ui.vstack(
 		design.rows,
-		[rows(|key, row| Win.Ui.text({ key, value: row.signal() }.Signal.map(|{ key: index, value }| Bench.mixed(index, value))))],
+		[rows(|key, row| Ui.text({ key, value: row.signal() }.Signal.map(|{ key: index, value }| Bench.mixed(index, value))))],
 	)
-	Images => Win.Ui.vstack(
+	Images => Ui.vstack(
 		design.rows,
 		[
 			rows(
-				|key, row| Win.Ui.image(
+				|key, row| Ui.image(
 					row.signal().map(raster),
 					{ description: Described({ label: key.map(|index| "Swatch ${index.to_str()}") }), width: 16, height: 16 },
 				),
 			),
 		],
 	)
-	Shader => Win.Ui.vstack(
+	Shader => Ui.vstack(
 		design.rows,
 		[
-			Win.Ui.shader_view({
+			Ui.shader_view({
 				description: Described({ label: "Bench shader" }),
-				shader: Win.asset("bench-shader"),
+				shader: Ui.asset("bench-shader"),
 				width: 240,
 				height: 12,
 				parameters: cells.phase.signal().map(shader_parameters),
 			}),
-			rows(|key, row| Win.Ui.text(item_label(key, row))),
+			rows(|key, row| Ui.text(item_label(key, row))),
 		],
 	)
-	Effects => Win.Ui.vstack(
+	Effects => Ui.vstack(
 		design.rows,
 		[
 			rows(
-				|key, row| Win.Ui.hstack(
+				|key, row| Ui.hstack(
 					design.row,
 					[
-						Win.Ui.text(item_label(key, row)),
+						Ui.text(item_label(key, row)),
 						Engine.watch(
 							Engine.const({}),
 							|_| [Engine.interval(1000)],
@@ -256,13 +258,13 @@ scenario = |config| match config.scenario {
 			),
 		],
 	)
-	Windows => Win.Ui.text("Each row is its own window.")
-	CanvasFirstFrame => Engine.when(cells.shown.signal(), || line_canvas(config.size, ReadOnly), || Win.Ui.text("Canvas hidden"))
+	Windows => Ui.text("Each row is its own window.")
+	CanvasFirstFrame => Engine.when(cells.shown.signal(), || line_canvas(config.size, ReadOnly), || Ui.text("Canvas hidden"))
 	CanvasPan => line_canvas(
 		config.size,
 		Interactive({ pan: Pan(Unbounded), inertia: Bool.False, viewport: cells.viewport.signal(), on_viewport: Handle(Engine.handle(commit_viewport)) }),
 	)
-	CanvasRecolour => Win.Ui.vstack(
+	CanvasRecolour => Ui.vstack(
 		design.rows,
 		[
 			command("Recolour", [cells.phase.update(|phase| phase + 1)]),
@@ -276,12 +278,12 @@ scenario = |config| match config.scenario {
 line_canvas = |size, interaction| {
 	{ x, y, runs } = Bench.polylines(size)
 	(width, height) = Bench.polyline_extent(size)
-	Win.Ui.canvas(
+	Canvas.view(
 		{
 			description: Described({ label: Engine.const("Bench lines") }),
 			width: Fixed(480),
 			height: Fixed(320),
-			world: Engine.const(Win.Ui.world_rect(0, 0, width, height)),
+			world: Engine.const(Canvas.world_rect(0, 0, width, height)),
 			fit: Fill,
 			interaction,
 			test_id: "bench-canvas",
@@ -290,7 +292,7 @@ line_canvas = |size, interaction| {
 			{
 				key: "lines",
 				kind: Lines({ x: Engine.const(x), y: Engine.const(y), runs: Engine.const(runs) }),
-				stroke: Same(Engine.const(Color(Win.Ui.rgb(0, 103, 192)))),
+				stroke: Same(Engine.const(Color(Canvas.rgb(0, 103, 192)))),
 			},
 		],
 	)
@@ -298,16 +300,16 @@ line_canvas = |size, interaction| {
 
 tile_canvas = |size, interaction, colors| {
 	side = Bench.columns(size).to_f32()
-	geometry = match Win.Ui.geometry(Bench.tiles(size)) {
+	geometry = match Canvas.Geometry.build(Bench.tiles(size)) {
 		Ok(tiles) => InlineGeometry(tiles)
 		Err(_) => NoGeometry
 	}
-	Win.Ui.canvas(
+	Canvas.view(
 		{
 			description: Described({ label: Engine.const("Bench tiles") }),
 			width: Fixed(480),
 			height: Fixed(320),
-			world: Engine.const(Win.Ui.world_rect(0, 0, side, side)),
+			world: Engine.const(Canvas.world_rect(0, 0, side, side)),
 			interaction,
 			test_id: "bench-canvas",
 		},
@@ -316,7 +318,7 @@ tile_canvas = |size, interaction, colors| {
 				key: "tiles",
 				kind: Shapes(Engine.const(geometry)),
 				fill: PerMark(colors),
-				hover: Engine.const({ fill: Color(Win.Ui.rgb(0, 0, 0)) }),
+				hover: Engine.const({ fill: Color(Canvas.rgb(0, 0, 0)) }),
 				pick: PickFill,
 			},
 		],
@@ -324,14 +326,14 @@ tile_canvas = |size, interaction, colors| {
 }
 
 ## Keep the viewport a pan ends on, so the next pan starts there.
-commit_viewport : Try(Win.Ui.ViewportChange, Win.Ui.ViewportDecodeError) -> List(_)
+commit_viewport : Try(Canvas.ViewportChange, Canvas.ViewportDecodeError) -> List(_)
 commit_viewport = |reported| match reported {
 	Ok(change) if change.phase == End => [cells.viewport.update(|_| change.viewport)]
 	_ => []
 }
 
 ## The tree scenarios' tree view, over the List form's nodes or the table's.
-branches = |nodes| Win.Ui.tree_view(
+branches = |nodes| Ui.tree_view(
 	{
 		label: "Branches",
 		selected: Engine.const(NoSelection),
@@ -343,28 +345,28 @@ branches = |nodes| Win.Ui.tree_view(
 )
 
 ## The combo scenarios' combo box.
-options = |choices| Win.Ui.combo_box({ label: "Options", selected: Engine.const(NoSelection), on_select: Engine.does([]) }, choices)
+options = |choices| Ui.combo_box({ label: "Options", selected: Engine.const(NoSelection), on_select: Engine.does([]) }, choices)
 
 ## Levels alternate a row and a padded column, with the leaf at level zero.
 nest = |level| {
-	label = Win.Ui.text(cells.items.signal().map(|table| Bench.label(level, Bench.revision(table, level))))
+	label = Ui.text(cells.items.signal().map(|table| Bench.label(level, Bench.revision(table, level))))
 	if level == 0 {
-		Win.Ui.panel(design.level, label)
+		Ui.panel(design.level, label)
 	} else if level % 2 == 0 {
-		Win.Ui.hstack(design.level_stack, [label, nest(level - 1)])
+		Ui.hstack(design.level_stack, [label, nest(level - 1)])
 	} else {
-		Win.Ui.panel(design.level, Win.Ui.vstack(design.level_stack, [label, nest(level - 1)]))
+		Ui.panel(design.level, Ui.vstack(design.level_stack, [label, nest(level - 1)]))
 	}
 }
 
-raster : U64 -> Win.Ui.ImageSource
-raster = |value| match Win.Ui.raster({ width: 4, height: 4, rgba: Bench.pixels(value) }) {
+raster : U64 -> Ui.ImageSource
+raster = |value| match Ui.raster({ width: 4, height: 4, rgba: Bench.pixels(value) }) {
 	Ok(image) => RasterImage(image)
 	Err(_) => NoImage
 }
 
 ## The workers example's meter shader, filled to a fraction that moves with each frame.
-shader_parameters : U64 -> List(Win.Ui.ShaderParameter)
+shader_parameters : U64 -> List(Ui.ShaderParameter)
 shader_parameters = |phase| [
 	{ name: "mismatch", value: (phase % 10).to_f32() / 10.F32 },
 	{ name: "fill_red", value: 0.2 },

@@ -1,7 +1,7 @@
-import pf.Win
+import pf.Ui
 
 Stock := [].{
-	Item : { name : Str, expected : U64, counted : U64, feedback : Win.Ui.Feedback }
+	Item : { name : Str, expected : U64, counted : U64, feedback : Ui.Feedback }
 	Count : { expected : U64, counted : U64 }
 	Summary : { matched : U64, short : U64, surplus : U64 }
 	CountError : [OutOfRange]
@@ -27,13 +27,13 @@ Stock := [].{
 		_ => Err(OutOfRange)
 	}
 
-	recount : Item, Win.Ui.CellEdit -> Item
+	recount : Item, Ui.CellEdit -> Item
 	recount = |item, { draft }| match parse_count(draft) {
 		Ok(counted) => { ..item, counted, feedback: Clear }
 		Err(err) => { ..item, feedback: Invalid(Stock.format_count_error(err)) }
 	}
 
-	paste : List({ key : U64, row : Item }), Win.Ui.GridPaste -> Try(List({ key : U64, row : Item }), PasteError)
+	paste : List({ key : U64, row : Item }), Ui.GridPaste -> Try(List({ key : U64, row : Item }), PasteError)
 	paste = |visible, batch| {
 		if (batch.columns != ["counted"]) return Err(WrongColumn)
 		var $changes = []
@@ -51,7 +51,7 @@ Stock := [].{
 	count : Item -> Count
 	count = |item| { expected: item.expected, counted: item.counted }
 
-	variance_tone : Item -> Win.Ui.SemanticTone
+	variance_tone : Item -> Ui.SemanticTone
 	variance_tone = |item|
 		if item.counted == item.expected {
 			Positive
@@ -61,7 +61,7 @@ Stock := [].{
 			Critical
 		}
 
-	variance_presentation : Item -> Win.Ui.CellPresentation
+	variance_presentation : Item -> Ui.CellPresentation
 	variance_presentation = |item|
 		if item.counted == item.expected {
 			Plain

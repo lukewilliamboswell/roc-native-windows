@@ -1,17 +1,19 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import Graph
 import GraphicsStyle
 import Readout
 import Regions
 import Series
+import pf.Canvas
 import pf.Engine exposing [Elem, HandlerOf, Signal]
-import pf.Win
+import pf.Grants
+import pf.Ui
 
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
-native = Win.Features.use([])
+grants = Grants.none
 
 ## Each view keeps its committed viewport, and the graph and map keep their
 ## picked and pointed-at marks.
@@ -19,14 +21,14 @@ store = Engine.store(
 	Graphics,
 	{
 		page: Engine.cell("series"),
-		series_view: Engine.cell(Win.Ui.viewport_rest),
-		graph_view: Engine.cell(Win.Ui.viewport_rest),
+		series_view: Engine.cell(Canvas.viewport_rest),
+		graph_view: Engine.cell(Canvas.viewport_rest),
 		graph_selected: Engine.cell(NoNode),
 		graph_hover: Engine.cell(NoNode),
-		map_view: Engine.cell(Win.Ui.viewport_rest),
-		region_selected: Engine.cell(Win.Ui.Selection.NoSelection),
+		map_view: Engine.cell(Canvas.viewport_rest),
+		region_selected: Engine.cell(Ui.Selection.NoSelection),
 		region_hover: Engine.cell(NoRegion),
-		rainfall_range: Engine.cell(Win.Ui.RangeValue.{ low: Regions.rainfall_min, high: Regions.rainfall_max }),
+		rainfall_range: Engine.cell(Ui.RangeValue.{ low: Regions.rainfall_min, high: Regions.rainfall_max }),
 	}.Engine.Cells,
 )
 
@@ -34,22 +36,22 @@ cells = store.cells()
 
 design = GraphicsStyle.{}
 
-palette = Win.Ui.data_viz(Light)
+palette = Canvas.data_viz(Light)
 
 ## Smooth viewport animation for programmatic resets; gesture echoes stay immediate.
-animated_motion : Win.Ui.ViewportMotion
+animated_motion : Canvas.ViewportMotion
 animated_motion = Animate({ duration_ms: 250, ease: EaseOut })
 
 ## Canvas colours. Each canvas paints its own paper, so the data colours read
 ## the same in either window scheme.
 colors = {
-	paper: Win.Ui.rgb(0xFC, 0xFC, 0xFD),
-	axis_strip: Win.Ui.rgb(0xE3, 0xEA, 0xF3),
-	ink: Win.Ui.rgb(0x24, 0x29, 0x33),
-	muted_ink: Win.Ui.rgb(0x5B, 0x63, 0x70),
-	edge_ink: Win.Ui.rgb(0x9A, 0xA3, 0xB2),
-	highlight: Win.Ui.rgb(0x1F, 0x5F, 0xD6),
-	spark_window: Win.Ui.rgb(0xCF, 0xE0, 0xF5),
+	paper: Canvas.rgb(0xFC, 0xFC, 0xFD),
+	axis_strip: Canvas.rgb(0xE3, 0xEA, 0xF3),
+	ink: Canvas.rgb(0x24, 0x29, 0x33),
+	muted_ink: Canvas.rgb(0x5B, 0x63, 0x70),
+	edge_ink: Canvas.rgb(0x9A, 0xA3, 0xB2),
+	highlight: Canvas.rgb(0x1F, 0x5F, 0xD6),
+	spark_window: Canvas.rgb(0xCF, 0xE0, 0xF5),
 }
 
 view : () -> Elem(Engine.StoreRoot(_))
@@ -87,7 +89,7 @@ view = || {
 			"Zoom ${Readout.fixed2(v.scale.to_f64())}x"
 		},
 	)
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
 			title: Engine.const(Title("Graphics")),
@@ -100,17 +102,17 @@ view = || {
 				],
 			}),
 		},
-		Win.Ui.vstack(
+		Ui.vstack(
 			design.page,
 			[
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.header,
 					[
-						Win.Ui.text_with("Graphics", design.title),
-						Win.Ui.text_with("Vector canvases drawn from Roc data. Drag to pan, Ctrl+wheel or pinch to zoom, and Tab into a canvas to walk its marks with the arrow keys.", design.subtitle),
+						Ui.text_with("Graphics", design.title),
+						Ui.text_with("Vector canvases drawn from Roc data. Drag to pan, Ctrl+wheel or pinch to zoom, and Tab into a canvas to walk its marks with the arrow keys.", design.subtitle),
 					],
 				),
-				Win.Ui.tabs(
+				Ui.tabs(
 					{
 						label: "Views",
 						selected: page,
@@ -118,9 +120,9 @@ view = || {
 						style: Segmented,
 					},
 					[
-						Win.Ui.tab_with("series", "Time series", { icon: Engine.const(IconGlyph(Eye)), badge: Engine.const(Badge("12k")) }),
-						Win.Ui.tab_with("graph", "Node graph", { icon: Engine.const(IconGlyph(Link)), badge: Engine.const(Badge(Graph.nodes.len().to_str())) }),
-						Win.Ui.tab_with("regions", "Region map", { icon: Engine.const(IconGlyph(Filter)), badge: regions_badge }),
+						Ui.tab_with("series", "Time series", { icon: Engine.const(IconGlyph(Eye)), badge: Engine.const(Badge("12k")) }),
+						Ui.tab_with("graph", "Node graph", { icon: Engine.const(IconGlyph(Link)), badge: Engine.const(Badge(Graph.nodes.len().to_str())) }),
+						Ui.tab_with("regions", "Region map", { icon: Engine.const(IconGlyph(Filter)), badge: regions_badge }),
 					],
 					Engine.switch(
 						page,
@@ -138,12 +140,12 @@ view = || {
 }
 
 ## Reset button that animates a canvas back to its fitted rest viewport.
-reset_view_button : Signal(ctx, Win.Ui.Viewport), HandlerOf(ctx, Engine.Click) -> Elem(ctx)
-reset_view_button = |viewport, on_press| Win.Ui.button(
+reset_view_button : Signal(ctx, Canvas.Viewport), HandlerOf(ctx, Engine.Click) -> Elem(ctx)
+reset_view_button = |viewport, on_press| Ui.button(
 	"Reset view",
 	{
 		on_press,
-		enabled: viewport.map(|v| v != Win.Ui.viewport_rest),
+		enabled: viewport.map(|v| v != Canvas.viewport_rest),
 		emphasis: Subtle,
 		icon: Engine.const(IconGlyph(Refresh)),
 		tooltip: Engine.const("Animate smoothly back to the default view"),
@@ -152,7 +154,7 @@ reset_view_button = |viewport, on_press| Win.Ui.button(
 
 ## Commit the viewport a gesture previews, so the readouts and the decimated
 ## line follow it.
-commit_viewport : Try(Win.Ui.ViewportChange, Win.Ui.ViewportDecodeError), Win.Ui.Viewport -> Win.Ui.Viewport
+commit_viewport : Try(Canvas.ViewportChange, Canvas.ViewportDecodeError), Canvas.Viewport -> Canvas.Viewport
 commit_viewport = |change, current| match change {
 	Ok(preview) => preview.viewport
 	Err(_) => current
@@ -162,7 +164,7 @@ commit_viewport = |change, current| match change {
 ## world here, so it fills the canvas wherever the view pans. Screen-space
 ## layers always paint above world-space ones, so the paper is in world
 ## space.
-paper_layer : {} -> Win.Ui.CanvasLayer(ctx)
+paper_layer : {} -> Canvas.Layer(ctx)
 paper_layer = |{}| {
 	key: "paper",
 	kind: Rects({ x: Engine.const([-100_000.0]), y: Same(Engine.const(-100_000.0)), w: Same(Engine.const(200_000.0)), h: Same(Engine.const(200_000.0)) }),
@@ -170,7 +172,7 @@ paper_layer = |{}| {
 }
 
 ## A rectangle fixed to the screen at the top left of a canvas.
-strip : Str, F32, F32, Win.Ui.Rgba -> Win.Ui.CanvasLayer(ctx)
+strip : Str, F32, F32, Canvas.Rgba -> Canvas.Layer(ctx)
 strip = |key, w, h, color| {
 	key,
 	kind: Rects({ x: Engine.const([0.0]), y: Same(Engine.const(0.0)), w: Same(Engine.const(w)), h: Same(Engine.const(h)) }),
@@ -194,17 +196,17 @@ series_page = || {
 	spark = Series.sparkline(Series.samples)
 	w = Series.chart_width
 	h = Series.chart_height
-	Win.Ui.panel(
+	Ui.panel(
 		design.card,
-		Win.Ui.vstack(
+		Ui.vstack(
 			{ spacing: 8, align: Stretch },
 			[
-				Win.Ui.canvas(
+				Canvas.view(
 					{
 						description: Described({ label: Engine.const("Sensor readings"), details: Engine.const(Details("12,000 samples, decimated to the chart's width")) }),
 						width: 720,
 						height: Fixed(260),
-						world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, h)),
+						world: Engine.const(Canvas.world_rect(0.0, 0.0, w, h)),
 						fit: Fill,
 						test_id: "series-chart",
 						interaction: Interactive({
@@ -227,9 +229,9 @@ series_page = || {
 									Linear({
 										angle_deg: 90.0,
 										stops: [
-											{ offset: 0.0, color: Win.Ui.rgba(0x00, 0x9A, 0x70, 0x38) },
-											{ offset: 0.5, color: Win.Ui.rgba(0x00, 0x9A, 0x70, 0x1E) },
-											{ offset: 1.0, color: Win.Ui.rgba(0x00, 0x9A, 0x70, 0x0A) },
+											{ offset: 0.0, color: Canvas.rgba(0x00, 0x9A, 0x70, 0x38) },
+											{ offset: 0.5, color: Canvas.rgba(0x00, 0x9A, 0x70, 0x1E) },
+											{ offset: 1.0, color: Canvas.rgba(0x00, 0x9A, 0x70, 0x0A) },
 										],
 									}),
 								),
@@ -269,14 +271,14 @@ series_page = || {
 						},
 					],
 				),
-				Win.Ui.hstack(
+				Ui.hstack(
 					design.toolbar_row,
 					[
-						Win.Ui.vstack(
+						Ui.vstack(
 							design.readout_group,
 							[
-								Win.Ui.status_text(viewport.map(|v| "Chart: ${Readout.viewport(v)}"), {}),
-								Win.Ui.text_with(
+								Ui.status_text(viewport.map(|v| "Chart: ${Readout.viewport(v)}"), {}),
+								Ui.text_with(
 									viewport.map(
 										|v| {
 											range = Series.visible_range(v.tx, v.scale)
@@ -287,15 +289,15 @@ series_page = || {
 								),
 							],
 						),
-						reset_view_button(viewport, Engine.handle(|_| [cells.series_view.set(Win.Ui.viewport_rest)])),
+						reset_view_button(viewport, Engine.handle(|_| [cells.series_view.set(Canvas.viewport_rest)])),
 					],
 				),
-				Win.Ui.canvas(
+				Canvas.view(
 					{
 						description: Described({ label: Engine.const("Whole series with the visible window") }),
 						width: 720,
 						height: Fixed(48),
-						world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, Series.spark_height)),
+						world: Engine.const(Canvas.world_rect(0.0, 0.0, w, Series.spark_height)),
 						fit: Fill,
 						test_id: "series-sparkline",
 					},
@@ -345,17 +347,17 @@ graph_page = || {
 			NoNode => []
 		},
 	)
-	Win.Ui.panel(
+	Ui.panel(
 		design.card,
-		Win.Ui.vstack(
+		Ui.vstack(
 			{ spacing: 8, align: Stretch },
 			[
-				Win.Ui.canvas(
+				Canvas.view(
 					{
 						description: Described({ label: Engine.const("Compiler stages"), details: Engine.const(Details("12 stages joined by 12 edges")) }),
 						width: 720,
 						height: Fixed(300),
-						world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, h)),
+						world: Engine.const(Canvas.world_rect(0.0, 0.0, w, h)),
 						fit: Fill,
 						test_id: "graph",
 						interaction: Interactive({
@@ -382,7 +384,7 @@ graph_page = || {
 						{
 							key: "selection",
 							kind: Symbols({
-								symbol: Engine.const(InlineGeometry(Win.Ui.unit_circle)),
+								symbol: Engine.const(InlineGeometry(Canvas.Geometry.unit_circle)),
 								x: chosen.map(|list| list.map(|node| node.x)),
 								y: chosen.map(|list| list.map(|node| node.y)),
 								size: Same(Engine.const(40.0)),
@@ -393,12 +395,12 @@ graph_page = || {
 						{
 							key: "nodes",
 							kind: Symbols({
-								symbol: Engine.const(InlineGeometry(Win.Ui.unit_circle)),
+								symbol: Engine.const(InlineGeometry(Canvas.Geometry.unit_circle)),
 								x: Engine.const(nodes.map(|node| node.x)),
 								y: Engine.const(nodes.map(|node| node.y)),
 								size: Same(Engine.const(26.0)),
 							}),
-							fill: PerMark(Engine.const(nodes.map(|node| Color(Win.Ui.data_viz_hue(palette, node.group))))),
+							fill: PerMark(Engine.const(nodes.map(|node| Color(Canvas.data_viz_hue(palette, node.group))))),
 							stroke: Same(Engine.const(Color(colors.paper))),
 							stroke_width: 2.0,
 							hover: Engine.const({ stroke: Color(colors.highlight) }),
@@ -419,13 +421,13 @@ graph_page = || {
 						},
 					],
 				),
-				Win.Ui.hstack(
+				Ui.hstack(
 					design.toolbar_row,
 					[
-						Win.Ui.vstack(
+						Ui.vstack(
 							design.readout_group,
 							[
-								Win.Ui.status_text(
+								Ui.status_text(
 									selected.map(
 										|pick| match pick {
 											Node(id) => "Selected stage: ${Graph.name_of(id) ?? "unknown"}"
@@ -434,7 +436,7 @@ graph_page = || {
 									),
 									{},
 								),
-								Win.Ui.text_with(
+								Ui.text_with(
 									cells.graph_hover.signal().map(
 										|pick| match pick {
 											Node(id) => "Pointing at ${Graph.name_of(id) ?? "unknown"}"
@@ -443,10 +445,10 @@ graph_page = || {
 									),
 									design.secondary,
 								),
-								Win.Ui.text_with(viewport.map(|v| "Graph: ${Readout.viewport(v)}"), design.secondary),
+								Ui.text_with(viewport.map(|v| "Graph: ${Readout.viewport(v)}"), design.secondary),
 							],
 						),
-						reset_view_button(viewport, Engine.handle(|_| [cells.graph_view.set(Win.Ui.viewport_rest)])),
+						reset_view_button(viewport, Engine.handle(|_| [cells.graph_view.set(Canvas.viewport_rest)])),
 					],
 				),
 			],
@@ -498,17 +500,17 @@ regions_page = || {
 			"${r.low.to_str()}–${r.high.to_str()} mm (${shown.to_str()}/${Regions.all.len().to_str()})"
 		},
 	)
-	map_pane = Win.Ui.panel(
+	map_pane = Ui.panel(
 		design.pane_card,
-		Win.Ui.vstack(
+		Ui.vstack(
 			{ spacing: 8, align: Stretch },
 			[
-				Win.Ui.canvas(
+				Canvas.view(
 					{
 						description: Described({ label: Engine.const("Rainfall by region"), details: Engine.const(Details("12 regions shaded by annual rainfall")) }),
 						width: 520,
 						height: Fixed(400),
-						world: Engine.const(Win.Ui.world_rect(0.0, 0.0, w, h)),
+						world: Engine.const(Canvas.world_rect(0.0, 0.0, w, h)),
 						test_id: "map",
 						interaction: Interactive({
 							viewport,
@@ -547,7 +549,7 @@ regions_page = || {
 						{
 							key: "towns",
 							kind: Symbols({
-								symbol: Engine.const(InlineGeometry(Win.Ui.unit_square)),
+								symbol: Engine.const(InlineGeometry(Canvas.Geometry.unit_square)),
 								x: Engine.const(centres.map(|c| c.0)),
 								y: Engine.const(centres.map(|c| c.1)),
 								size: Same(Engine.const(6.0)),
@@ -569,13 +571,13 @@ regions_page = || {
 						},
 					],
 				),
-				Win.Ui.hstack(
+				Ui.hstack(
 					design.toolbar_row,
 					[
-						Win.Ui.vstack(
+						Ui.vstack(
 							design.readout_group,
 							[
-								Win.Ui.status_text(
+								Ui.status_text(
 									selected.map(
 										|selection| match selection {
 											Selected(key) => region_summary(key)
@@ -584,7 +586,7 @@ regions_page = || {
 									),
 									{},
 								),
-								Win.Ui.text_with(
+								Ui.text_with(
 									cells.region_hover.signal().map(
 										|pick| match pick {
 											Region(id) => "Pointing at ${Regions.find(id).map_ok(|r| r.name) ?? "unknown"}"
@@ -593,28 +595,28 @@ regions_page = || {
 									),
 									design.secondary,
 								),
-								Win.Ui.text_with(viewport.map(|v| "Map: ${Readout.viewport(v)}"), design.secondary),
+								Ui.text_with(viewport.map(|v| "Map: ${Readout.viewport(v)}"), design.secondary),
 							],
 						),
-						reset_view_button(viewport, Engine.handle(|_| [cells.map_view.set(Win.Ui.viewport_rest)])),
+						reset_view_button(viewport, Engine.handle(|_| [cells.map_view.set(Canvas.viewport_rest)])),
 					],
 				),
 			],
 		),
 	)
-	table_pane = Win.Ui.panel(
+	table_pane = Ui.panel(
 		design.pane_card,
-		Win.Ui.vstack(
+		Ui.vstack(
 			{ spacing: 8, align: Stretch },
 			[
-				Win.Ui.hstack(
+				Ui.hstack(
 					design.toolbar_row,
 					[
-						Win.Ui.text_with("Rainfall filter", design.section_heading),
-						Win.Ui.badge(filter_badge, { tone: Engine.const(Accent) }),
+						Ui.text_with("Rainfall filter", design.section_heading),
+						Ui.badge(filter_badge, { tone: Engine.const(Accent) }),
 					],
 				),
-				Win.Ui.range_slider(
+				Ui.range_slider(
 					rainfall,
 					{
 						label: Engine.const("Annual rainfall (mm)"),
@@ -624,7 +626,7 @@ regions_page = || {
 						on_change: Engine.handle(|next| [cells.rainfall_range.set(next)]),
 					},
 				),
-				Win.Ui.canvas_data_table({
+				Canvas.data_table({
 					label: Engine.const("Regions"),
 					columns: [
 						{ key: "name", heading: "Region", values: Engine.const(Regions.names), width: Fixed(130) },
@@ -642,7 +644,7 @@ regions_page = || {
 	)
 	# Default primary width gives the map pane its 520 DIPs plus card padding
 	# at the default 1000x760 window size, and the filter/table pane the rest.
-	Win.Ui.split_pane(
+	Ui.split_pane(
 		{
 			orientation: Horizontal,
 			initial_primary: 548,
@@ -671,4 +673,4 @@ region_for = |key| {
 
 expect region_summary("103") == "Selected region: Calder, 905 mm" and region_summary("x") == "Selected region: none"
 
-expect commit_viewport(Err(WrongFieldCount(2)), Win.Ui.viewport_rest) == Win.Ui.viewport_rest
+expect commit_viewport(Err(WrongFieldCount(2)), Canvas.viewport_rest) == Canvas.viewport_rest

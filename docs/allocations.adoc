@@ -26,7 +26,7 @@ for its subsystem.
 
 == Feature names and numbers
 
-A feature name is the `Win.Features.<name>` registration, the
+A feature name is the `Grants.<name>` grant, the
 `roc_windows_register_<name>` symbol, and the `host_policy::Feature`
 variant. The number is `Feature`'s stable code, used in diagnostics and
 the sealed grant table.
@@ -42,7 +42,8 @@ the sealed grant table.
 | Streaming tasks | Reserved (streaming extends `workers`) | 32–35
 | Spec simulation | Reserved | 36–39
 | Build-time values | Reserved | 40–43
-| Unassigned | | 44–255
+| Desktop capabilities (`0.4.0`) | `tray` 44, `notifications` 45, `print` 46, `single_instance` 47 | 44–47
+| Unassigned | | 48–255
 |===
 
 == Handle kind numbers
@@ -132,41 +133,52 @@ The failure byte of a worker job's answer (`host/src/effects/workers.rs`).
 == Service answer tags
 
 The `U16` tag of a service answer (`service_answer` in the host). Tags
-up to 87 are used by core services.
+up to 87 are used by core services (including 87 for `locale_info`).
 
-[cols="2,2",options="header"]
+[cols="2,2,4",options="header"]
 |===
-| Subsystem | Range
-| Core | 1–87
-| Feature registration | 88–95
-| Workers and waits | 96–111
-| Host-owned handles | 112–127
-| TCP and TLS | 128–159
-| External programs (`Cmd`) | 160–191
-| Streaming tasks | 192–207
-| Spec simulation | 208–223
-| Build-time values | 224–239
-| Unassigned | 240 and above
+| Subsystem | Range | Notes
+| Core | 1–87 | Includes 87 (`locale_info`).
+| Feature registration | 88–95 |
+| Workers and waits | 96–111 |
+| Host-owned handles | 112–127 |
+| TCP and TLS | 128–159 |
+| External programs (`Cmd`) | 160–191 |
+| Streaming tasks | 192–207 |
+| Spec simulation | 208–223 |
+| Build-time values | 224–239 |
+| Notifications (`0.4.0`) | 240–244 | Toast send, dismiss, dismiss-group, clear-all, status answers.
+| Print (`0.4.0`) | 248–249 | Print scene and paginated print answers.
+| Single instance (`0.4.0`) | 256 | Single-instance activation answer.
+| Canvas export & copy (`0.4.0`) | 260–263 | 260–261 (`canvas_export_png`), 262–263 (`canvas_copy_image`).
+| Unassigned | 245–247, 250–255, 257–259, 264 and above |
 |===
 
 == Service kinds
 
-The `U16` kind of a service request. Kinds 1–23, 40–63, 120 (`bind_raster`)
-and 121 (`bind_buffer`) are used by core services.
+The `U16` kind of a service request. Kinds 1–23, 40–64 (including 62
+`locale_info` and 64 `canvas_copy_image`), 120 (`bind_raster`), 121
+(`bind_buffer`), 122 (`scene_scroll`), and 123 (`canvas_export_png`) are
+used by core and canvas services.
 
-[cols="2,2",options="header"]
+[cols="2,2,4",options="header"]
 |===
-| Subsystem | Range
-| Core | 1–23, 40–63, 120–121
-| Feature registration | 124–127
-| Workers and waits | 128–143
-| Host-owned handles | 144–151
-| TCP and TLS | 152–167
-| External programs (`Cmd`) | 168–183
-| Streaming tasks | 184–191
-| Spec simulation | 192–199
-| Build-time values | 200–207
-| Unassigned | 24–39, 64–119, 122–123, 208 and above
+| Subsystem | Range | Notes
+| Core | 1–23, 40–63, 120–122 | Includes 62 (`locale_info`), 120 (`bind_raster`), 121 (`bind_buffer`), 122 (`scene_scroll`).
+| Canvas export & copy (`0.4.0`) | 64, 123 | 64 (`canvas_copy_image`), 123 (`canvas_export_png`).
+| Feature registration | 124–127 |
+| Workers and waits | 128–143 |
+| Host-owned handles | 144–151 |
+| TCP and TLS | 152–167 |
+| External programs (`Cmd`) | 168–183 |
+| Streaming tasks | 184–191 |
+| Spec simulation | 192–199 |
+| Build-time values | 200–207 |
+| Notifications (`0.4.0`) | 208–212 | Toast notifications.
+| Print (`0.4.0`) | 216–217 | Native `PrintDlgExW` scene and paginated printing.
+| Single instance (`0.4.0`) | 224 | Single-instance activation forwarding.
+| Tray (`0.4.0`) | 232–233 | System tray commands (`quit`, `force_quit`).
+| Unassigned | 24–39, 65–119, 213–215, 218–223, 225–231, 234 and above |
 |===
 
 == Boot and declaration sections
@@ -193,7 +205,8 @@ Each declared boot input uses a matching section tag byte in both
 | 13 | — | `root` | Engine mount root framing.
 | 14 | `startup` | `startup` | Engine startup profile framing.
 | 15 | `worker_budget_mib` | — | Pool-wide worker memory budget (`u32` MiB, 0 for `Auto`).
-| 16–255 | Unassigned | Unassigned |
+| 16 | `url_schemes` | `launch-files` | Custom URL scheme declarations (`url_schemes` + `accept_launch_files`) and initial launch-file handles (`0.4.0`).
+| 17–255 | Unassigned | Unassigned |
 |===
 
 == Loopback ports

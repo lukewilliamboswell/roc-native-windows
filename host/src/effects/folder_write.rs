@@ -1,4 +1,4 @@
-//! Scoped, rooted write operations on a user-granted `Win.Files.Folder` capability.
+//! Scoped, rooted write operations on a user-granted `Files.Folder` capability.
 
 use super::{
     Outcome, Result,

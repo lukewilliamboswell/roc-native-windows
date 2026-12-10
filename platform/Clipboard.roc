@@ -3,7 +3,12 @@ import Engine
 import ServiceWire
 
 ## App-authored clipboard requests. Windows denies requests without native
-## clipboard authority. Use Win.Ui.copy_button for an explicit Copy action.
+## clipboard authority.
+##
+## **When to use:** Writing text to the Windows clipboard from an app command or
+## effect handler.
+## **Where to start:** Add `Grants.clipboard` to `grants`, then call `Clipboard.text`
+## or mount `Ui.copy_button` for an explicit Copy action.
 Clipboard := [].{
 
 	## `Refused` means the request was not admitted. An answer outside the

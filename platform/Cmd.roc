@@ -5,10 +5,15 @@ import FileInternal
 import HandleWire
 import ServiceWire
 
-## Run other programs from a worker task.
+## Subprocess execution and piped streaming from background worker tasks.
 ##
-## **What the grant means.** An app that lists `Win.Features.cmd` in its
-## `native` configuration may run any program, with any arguments, as the
+## **When to use:** Running external executables or packaged helper tools without
+## invoking a shell, capturing output or streaming stdout/stderr line by line.
+## **Where to start:** Add `Grants.cmd` and `Grants.workers` to `grants`, then build
+## commands with `Cmd.new` or `Cmd.asset` and run them via `output!` or `spawn!`.
+##
+## **What the grant means.** An app that lists `Grants.cmd` in its
+## `grants` configuration may run any program, with any arguments, as the
 ## user running the app. The platform does not confine it, and so every
 ## package the app depends on may run anything too. An app without the
 ## grant cannot start a process: every call answers `NotPermitted`, and the
@@ -28,7 +33,7 @@ Cmd := [].{
 
 	## Why a program did not start or did not finish.
 	##
-	## - `NotPermitted`: the app did not register `Win.Features.cmd`.
+	## - `NotPermitted`: the app did not register `Grants.cmd`.
 	## - `WrongContext`: the caller is not a worker task.
 	## - `NotFound`: no such program, or no such packaged file.
 	## - `BatchFile`: the program is a batch file, which the platform does not

@@ -48,8 +48,8 @@ animations, an indeterminate operation provides a steady busy caption.
 For transient or repeatable notices that cannot rely on persistent text
 diffs—such as repeated invalid form submissions with the same error
 message, short-lived `Ui.toast` banners, `Ui.info_bar` alerts, or
-background worker completions—use `Ui.announce` (or the `a11y-announce`
-wire channel). The host drains each announcement once per frame and
+background worker completions—use `Ui.announce` (or `Advanced.Primitives.announce_attr`
+for custom primitives over the `a11y-announce` wire channel). The host drains each announcement once per frame and
 raises Windows `UiaRaiseNotificationEvent` (falling back to
 `UIA_LiveRegionChangedEventId` on older hosts without
 `UiaRaiseNotificationEvent`):

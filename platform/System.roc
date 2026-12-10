@@ -5,6 +5,11 @@ import ServiceWire
 import WaitHost
 
 ## Native Windows clocks, regional presentation, secure entropy, and machine identity.
+##
+## **When to use:** Reading monotonic or wall clocks, querying Windows regional
+## settings, formatting timestamps, drawing CSPRNG bytes, or sleeping in workers.
+## **Where to start:** No grant is required; call `System.monotonic`,
+## `System.regional_settings`, `System.format_timestamps`, or `System.sleep!`.
 System := [].{
 
 	## `Unavailable`: Windows could not supply the value. `Refused`: the request

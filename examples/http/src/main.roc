@@ -1,8 +1,10 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import HttpStyle
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Grants
+import pf.System
+import pf.Ui
 
 main : Engine.Program(_)
 main = Engine.program_store({}, |_boot| store, |_boot| view())
@@ -10,13 +12,13 @@ main = Engine.program_store({}, |_boot| store, |_boot| view())
 allowed_origins : List(Str)
 allowed_origins = ["https://example.com", "https://example.test", "http://127.0.0.1:48393"]
 
-native = Win.Features.use([Win.Features.http({ origins: allowed_origins }), Win.Features.image_codecs, Win.Features.taskbar, Win.Features.clipboard])
+grants = Grants.use([Grants.http({ origins: allowed_origins }), Grants.image_codecs, Grants.taskbar, Grants.clipboard])
 
 Request : { url : Str, serial : U64, phase : Phase }
 
 Phase : [Idle, Starting, Fetching(StartMark), Finishing(StartMark, Transfer)]
 
-StartMark : Try(Win.System.Mark, Win.System.Failure)
+StartMark : Try(System.Mark, System.Failure)
 
 Transfer : [Received({ status : U16, size : U64, preview : Str }), Failed(Str)]
 
@@ -50,7 +52,7 @@ view : () -> Elem(Engine.StoreRoot(_))
 view = || {
 	design = HttpStyle.{}
 	request = cells.request.signal()
-	progress = request.map(|pending| if (pending.phase != Idle) Win.Ui.Progress.Indeterminate else Win.Ui.Progress.Idle)
+	progress = request.map(|pending| if (pending.phase != Idle) Ui.Progress.Indeterminate else Ui.Progress.Idle)
 	url = cells.url.signal()
 	start = { url, previous: request }.Signal.map(|{ url: typed, previous }| { url: typed.trim(), serial: previous.serial + 1, phase: Starting })
 	details = { completed: cells.completed.signal(), reference: cells.reference.signal() }.Signal.map(
@@ -74,28 +76,28 @@ view = || {
 		|{ status, error }| if (!error.is_empty()) "Request failed" else status,
 	)
 	status_bar_trailing = badge.map(badge_label)
-	content = Win.Ui.vstack(
+	content = Ui.vstack(
 		design.page,
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.header_bar,
 				[
-					Win.Ui.hstack(
+					Ui.hstack(
 						design.header,
 						[
-							Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Decorative, width: 28, height: 28 }),
-							Win.Ui.text_with("HTTP", design.title),
+							Ui.asset_image(Engine.const(Ui.asset("app-art")), { description: Decorative, width: 28, height: 28 }),
+							Ui.text_with("HTTP", design.title),
 						],
 					),
-					Win.Ui.badge(badge.map(badge_label), { tone: badge.map(badge_tone) }),
+					Ui.badge(badge.map(badge_label), { tone: badge.map(badge_tone) }),
 				],
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.request_panel,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.request,
 					[
-						Win.Ui.text_field(
+						Ui.text_field(
 							url,
 							{
 								label: "URL",
@@ -104,10 +106,10 @@ view = || {
 								on_input: Engine.handle(|typed| [cells.url.set(typed)]),
 							},
 						),
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.request_actions,
 							[
-								Win.Ui.button(
+								Ui.button(
 									"Fetch",
 									{
 										emphasis: Accent,
@@ -131,7 +133,7 @@ view = || {
 										),
 									},
 								),
-								Win.Ui.button(
+								Ui.button(
 									"Cancel",
 									{
 										emphasis: Subtle,
@@ -150,10 +152,10 @@ view = || {
 										),
 									},
 								),
-								Win.Ui.progress_ring(progress, { label: "Fetch activity", size: 20 }),
-								Win.Ui.panel(
+								Ui.progress_ring(progress, { label: "Fetch activity", size: 20 }),
+								Ui.panel(
 									design.request_progress,
-									Win.Ui.progress_bar(progress, { label: "Request progress", height: design.progress_height }),
+									Ui.progress_bar(progress, { label: "Request progress", height: design.progress_height }),
 								),
 							],
 						),
@@ -162,35 +164,35 @@ view = || {
 			),
 			Engine.when(
 				cells.error_banner.signal().map(|message| !message.is_empty()),
-				|| Win.Ui.info_bar({
+				|| Ui.info_bar({
 					severity: Engine.const(Critical),
 					title: Engine.const("Request failed"),
 					message: cells.error_banner.signal(),
 					dismiss: Dismissible(Engine.handle(|_| [cells.error_banner.set("")])),
 				}),
-				|| Win.Ui.vstack({}, []),
+				|| Ui.vstack({}, []),
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.response_panel,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.response,
 					[
-						Win.Ui.status_text(cells.status.signal(), { text: design.response_status }),
+						Ui.status_text(cells.status.signal(), { text: design.response_status }),
 						Engine.when(
 							cells.body.signal().map(|body| !body.is_empty()),
-							|| Win.Ui.panel(
+							|| Ui.panel(
 								design.response_well,
-								Win.Ui.scroll_view(
+								Ui.scroll_view(
 									design.response_scroll,
-									Win.Ui.text_with(cells.body.signal(), design.response_body),
+									Ui.text_with(cells.body.signal(), design.response_body),
 								),
 							),
-							|| Win.Ui.vstack({}, []),
+							|| Ui.vstack({}, []),
 						),
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.copy_row,
 							[
-								Win.Ui.copy_button(
+								Ui.copy_button(
 									"Copy request details",
 									{
 										icon: Engine.const(IconGlyph(Copy)),
@@ -204,28 +206,28 @@ view = || {
 										),
 									},
 								),
-								Win.Ui.status_text(cells.copy_feedback.signal(), { text: design.copy_feedback }),
+								Ui.status_text(cells.copy_feedback.signal(), { text: design.copy_feedback }),
 							],
 						),
 					],
 				),
 			),
-			Win.Ui.expander(
+			Ui.expander(
 				{
 					title: Engine.const("Request diagnostics"),
 					subtitle: Engine.const("Allowed origins, reference ID and transfer summary"),
 					expanded: cells.diagnostics_open.signal(),
 					on_toggle: Engine.handle(|open| [cells.diagnostics_open.set(open)]),
 				},
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.diagnostics,
 					[
-						Win.Ui.text_with("Allowed origins", design.diagnostic_heading),
-						Win.Ui.text_with(Engine.const(origins_summary), design.diagnostic_line),
-						Win.Ui.divider({}),
-						Win.Ui.text_with("Latest request", design.diagnostic_heading),
-						Win.Ui.text_with(reference_line, design.diagnostic_line),
-						Win.Ui.text_with(
+						Ui.text_with("Allowed origins", design.diagnostic_heading),
+						Ui.text_with(Engine.const(origins_summary), design.diagnostic_line),
+						Ui.divider({}),
+						Ui.text_with("Latest request", design.diagnostic_heading),
+						Ui.text_with(reference_line, design.diagnostic_line),
+						Ui.text_with(
 							cells.completed.signal().map(|summary| if (summary.is_empty()) "No completed request yet." else summary),
 							design.diagnostic_line,
 						),
@@ -234,12 +236,12 @@ view = || {
 			),
 			Engine.watch_latest(
 				request,
-				|r| if (r.phase == Starting) [Win.System.monotonic({})] else [],
+				|r| if (r.phase == Starting) [System.monotonic({})] else [],
 				Engine.react(|r, mark| [cells.request.set({ ..r, phase: Fetching(mark) })]),
 			),
 			Engine.watch_latest(
 				cells.reference_for.signal(),
-				|serial| if (serial == 0) [] else [Win.System.secure_random(16)],
+				|serial| if (serial == 0) [] else [System.secure_random(16)],
 				Engine.react(
 					|_, result| [
 						cells.reference.set(
@@ -262,14 +264,14 @@ view = || {
 			Engine.watch_latest(
 				request,
 				|r| match r.phase {
-					Finishing(_, _) => [Win.System.monotonic({})]
+					Finishing(_, _) => [System.monotonic({})]
 					_ => []
 				},
 				Engine.react(completed),
 			),
 		],
 	)
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
 			taskbar_progress: progress,
@@ -288,7 +290,7 @@ badge_label = |state| match state {
 	ErrorBadge => "Failed"
 }
 
-badge_tone : ResponseBadge -> Win.Ui.SemanticTone
+badge_tone : ResponseBadge -> Ui.SemanticTone
 badge_tone = |state| match state {
 	IdleBadge => Secondary
 	FetchingBadge => Accent
@@ -304,7 +306,7 @@ badge_tone = |state| match state {
 	ErrorBadge => Critical
 }
 
-copy_result_message : Win.Ui.CopyResult -> Str
+copy_result_message : Ui.CopyResult -> Str
 copy_result_message = |result| match result {
 	Copied => "Request details copied."
 	TooLarge => "Request details are too large to copy."

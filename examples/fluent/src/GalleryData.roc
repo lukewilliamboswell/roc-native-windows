@@ -1,4 +1,4 @@
-import pf.Win
+import pf.Ui
 
 ## Pure data, curated Fluent 2 palettes, category metadata, search filtering,
 ## collection sorting, and data-grid validation for the Fluent 2 Gallery.
@@ -9,9 +9,9 @@ GalleryData := [].{
 		accent_hex : Str,
 		hue_turn : F32,
 		summary : Str,
-		accent : [SystemAccent, CustomAccent(Win.Ui.Rgb)],
-		light : Win.Ui.Tokens,
-		dark : Win.Ui.Tokens,
+		accent : [SystemAccent, CustomAccent(Ui.Rgb)],
+		light : Ui.Tokens,
+		dark : Ui.Tokens,
 	}
 
 	Category : {
@@ -33,7 +33,7 @@ GalleryData := [].{
 		name : Str,
 		category : Str,
 		status : Str,
-		tone : Win.Ui.SemanticTone,
+		tone : Ui.SemanticTone,
 		version : Str,
 	}
 
@@ -43,7 +43,7 @@ GalleryData := [].{
 		group : Str,
 		score : I32,
 		coverage : Str,
-		feedback : Win.Ui.Feedback,
+		feedback : Ui.Feedback,
 	}
 
 	ScoreParseError : [EmptyDraft, NotAnInteger, OutOfRange]
@@ -229,7 +229,7 @@ GalleryData := [].{
 		_ => "Solid"
 	}
 
-	appearance_for : AppearanceChoice -> Win.Ui.AppearanceProps
+	appearance_for : AppearanceChoice -> Ui.AppearanceProps
 	appearance_for = |choice| {
 		theme = find_theme(choice.theme)
 		{
@@ -248,7 +248,7 @@ GalleryData := [].{
 				"acrylic" => Acrylic
 				"glow" =>
 					ShaderBackdrop({
-						shader: Win.asset("glow"),
+						shader: Ui.asset("glow"),
 						parameters: [
 							{ name: "hue", value: theme.hue_turn },
 							{ name: "strength", value: 1.0.F32 },
@@ -260,7 +260,7 @@ GalleryData := [].{
 	}
 
 	## Aggregate checkbox state from three independent flags.
-	aggregate_state : Bool, Bool, Bool -> Win.Ui.CheckState
+	aggregate_state : Bool, Bool, Bool -> Ui.CheckState
 	aggregate_state = |a, b, c|
 		if a and b and c {
 			Checked
@@ -281,14 +281,14 @@ GalleryData := [].{
 		{ key: "legacy-dialog", name: "OldDialog", category: "Overlay", status: "Deprecated", tone: Critical, version: "1.9" },
 	]
 
-	next_sort : Win.Ui.ColumnSort, Str -> Win.Ui.ColumnSort
+	next_sort : Ui.ColumnSort, Str -> Ui.ColumnSort
 	next_sort = |current, column| match current {
 		Ascending(col) if col == column => Descending(column)
 		Descending(col) if col == column => Unsorted
 		_ => Ascending(column)
 	}
 
-	sort_catalog : List(CatalogRow), Win.Ui.ColumnSort -> List(CatalogRow)
+	sort_catalog : List(CatalogRow), Ui.ColumnSort -> List(CatalogRow)
 	sort_catalog = |rows, sort| match sort {
 		Unsorted => rows
 		Ascending(col) => insert_sort_catalog(rows, col, Bool.False)
@@ -304,7 +304,7 @@ GalleryData := [].{
 	}
 
 	## Sample TreeView nodes using Segoe Fluent Icons.
-	project_tree : List(Win.Ui.TreeNode)
+	project_tree : List(Ui.TreeNode)
 	project_tree = [
 		{ key: "root-design", label: "Fluent 2", parent: Root, icon: IconGlyph(Star) },
 		{ key: "dir-tokens", label: "Tokens", parent: ChildOf("root-design"), icon: IconGlyph(Folder) },
@@ -344,7 +344,7 @@ GalleryData := [].{
 		}
 	}
 
-	apply_metric_edit : MetricRow, Win.Ui.CellEdit -> MetricRow
+	apply_metric_edit : MetricRow, Ui.CellEdit -> MetricRow
 	apply_metric_edit = |row, edit| match parse_score(edit.draft) {
 		Ok(score) => { ..row, score, feedback: Clear }
 		Err(EmptyDraft) => { ..row, feedback: Invalid("Enter a score from 0 to 100") }
@@ -352,7 +352,7 @@ GalleryData := [].{
 		Err(OutOfRange) => { ..row, feedback: Invalid("Score must be between 0 and 100") }
 	}
 
-	heat_presentation : I32 -> Win.Ui.CellPresentation
+	heat_presentation : I32 -> Ui.CellPresentation
 	heat_presentation = |score|
 		if score >= 92 {
 			Heat6
@@ -378,7 +378,7 @@ GalleryData := [].{
 			"Needs work"
 		}
 
-	health_tone : I32 -> Win.Ui.SemanticTone
+	health_tone : I32 -> Ui.SemanticTone
 	health_tone = |score|
 		if score >= 85 {
 			Positive
@@ -425,7 +425,7 @@ GalleryData := [].{
 	}
 }
 
-rgb : U8, U8, U8 -> Win.Ui.Rgb
+rgb : U8, U8, U8 -> Ui.Rgb
 rgb = |red, green, blue| { red, green, blue }
 
 str_less_than : Str, Str -> Bool

@@ -1,7 +1,7 @@
 //! The startup pass and the sealed, process-wide grant table: the shell of
 //! `host_policy::grants`.
 //!
-//! The window thread opens a [`Startup`] table, runs the app's `native`
+//! The window thread opens a [`Startup`] table, runs the app's `grants`
 //! registrations through `roc_engine_register`, and seals the result into
 //! one write-once table for the life of the process. Each
 //! `roc_windows_register_*` function goes through [`register`]: outside an
@@ -61,7 +61,7 @@ pub(crate) fn in_startup() -> bool {
 
 /// Run `registrations` as a startup pass on this thread, then close it.
 /// `registrations` answers the bytes the platform reports, one per entry
-/// of `native`.
+/// of `grants`.
 pub(crate) fn run_pass(registrations: impl FnOnce() -> Vec<u8>) -> Result<Grants> {
     struct StartupGuard;
     impl Drop for StartupGuard {
@@ -150,7 +150,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error,
-            "native entry 2, Win.Features.files, cannot be registered: it is listed more than once; list each feature once"
+            "grants entry 2, Grants.files, cannot be registered: it is listed more than once; list each feature once"
         );
         assert_eq!(INSTALLED.get(), 1);
     }

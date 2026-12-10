@@ -61,7 +61,7 @@ pub enum Effect {
     /// preparation may be cached and re-run, and its answer must depend on
     /// its input alone, so it may not wait on the outside world.
     Wait,
-    /// A TCP connection's effects, `roc_tcp_*` (`Win.Tcp`): a task only.
+    /// A TCP connection's effects, `roc_tcp_*` (`Tcp`): a task only.
     /// Each waits on the outside world, as [`Effect::Wait`] does; the page
     /// may hold a connection and send it to a task, but not use it.
     Tcp,

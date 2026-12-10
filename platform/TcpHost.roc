@@ -1,4 +1,4 @@
-## The hosted functions behind `Win.Tcp`. Only `Tcp.roc` imports this
+## The hosted functions behind `Tcp`. Only `Tcp.roc` imports this
 ## module, so an app reaches them only through code that names `Tcp`: they
 ## are not in the job effects record (`Effects.job`) every app's worker
 ## entry references, and an app that never connects links none of the

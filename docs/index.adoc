@@ -17,6 +17,27 @@ To find out why an app is slow, see xref:observatory.adoc#observatory[Record and
 Browse the https://github.com/lukewilliamboswell/roc-native-windows[source repository]
 and the https://github.com/lukewilliamboswell/roc-native-windows/releases[platform releases].
 
+[#module-map]
+== Platform module map
+
+Import every platform module directly from `pf` (for example `import pf.Engine`, `import pf.Grants`, `import pf.Ui`, `import pf.Canvas`).
+
+[cols="2,2,2,4",options="header"]
+|===
+| Tier | Module | Grant | Purpose
+| **Core** _(every app)_ | `Engine` | None (`Grants.http` for `Engine.http`) | Reactive `Signal`s, `Cell`s, `Table`s, queries, storage, media, timers, HTTP, app lifecycle.
+| **Core** _(every app)_ | `Ui` | None _(per-control grants noted)_ | Native Fluent 2 Windows controls, layouts, dialogs, menus, inputs, images, `Ui.asset`.
+| **Core** _(every app)_ | `Grants` | — | Startup capability & link declarations (`Grants.none`, `Grants.use([...])`).
+| **Rich UI & Data** _(pure Roc)_ | `Canvas` | None | Retained 2D vector graphics (`Canvas.view`, `Canvas.data_table`, `Canvas.Geometry`, layers, pan/zoom).
+| **Native OS & Workers** _(opt-in)_ | `Files` | `Grants.files` | Folder capabilities, bookmarks, async file/folder pickers, scoped writes, worker file builders.
+| **Native OS & Workers** _(opt-in)_ | `Clipboard` | `Grants.clipboard` | App-authored text clipboard requests.
+| **Native OS & Workers** _(opt-in)_ | `Cmd` | `Grants.cmd` | Subprocess execution and piped streaming from worker tasks.
+| **Native OS & Workers** _(opt-in)_ | `Tcp` | `Grants.tcp` | Endpoint-granted TCP and TLS connections from worker tasks.
+| **Native OS & Workers** _(opt-in)_ | `System` | None _(ambient)_ | Monotonic/wall clocks, regional settings, timestamp formatting, CSPRNG, `sleep!`, `machine_id`.
+| **Native OS & Workers** _(opt-in)_ | `Worker` | `Grants.workers` | Background Roc tasks, streaming tasks, and prepared stateful workers.
+| **Extensibility Seam** | `Advanced` | None | Nested namespaces: `Advanced.Primitives`, `Advanced.Tokens`, `Advanced.Overlay`, `Advanced.Layout`, `Advanced.Wire`.
+|===
+
 include::apps.adoc[leveloffset=+1]
 
 include::ui.adoc[leveloffset=+1]

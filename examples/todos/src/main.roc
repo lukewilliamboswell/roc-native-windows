@@ -1,17 +1,18 @@
-app [main, native] {
+app [grants, main] {
 	pf: platform "../../../platform/main.roc",
 	time: "https://github.com/lukewilliamboswell/roc-time/releases/download/0.6.0/roc-time-EPUCLzWt4R5qArvySKHuGM1HM5Hc5q1X7pQwoQzx93jd.tar.zst",
 }
 
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Grants
+import pf.Ui
 import TaskList exposing [Task]
 import TodoStyle
 
 main : Engine.Program(_)
 main = Engine.program_store({ zone_days: 366 }, |boot| store.with_initial(cells.clock, { now: boot.now_ms, zone: boot.zone }), |_boot| view())
 
-native = Win.Features.use([Win.Features.image_codecs])
+grants = Grants.use([Grants.image_codecs])
 
 Clock : { now : I64, zone : Engine.Zone }
 
@@ -65,27 +66,27 @@ view = || {
 				HasTasks
 			},
 	)
-	content = Win.Ui.vstack(
+	content = Ui.vstack(
 		design.page,
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.header,
 				[
-					Win.Ui.asset_image(Engine.const(Win.asset("app-art")), { description: Decorative, width: 32, height: 32 }),
-					Win.Ui.text_with("To-do list", design.title),
+					Ui.asset_image(Engine.const(Ui.asset("app-art")), { description: Decorative, width: 32, height: 32 }),
+					Ui.text_with("To-do list", design.title),
 				],
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.entry_panel,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.entry,
 					[
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.entry_title,
 							[
-								Win.Ui.flex(
+								Ui.flex(
 									1,
-									Win.Ui.text_field(
+									Ui.text_field(
 										draft,
 										{
 											label: "New to-do",
@@ -95,7 +96,7 @@ view = || {
 										},
 									),
 								),
-								Win.Ui.button(
+								Ui.button(
 									"Add",
 									{
 										emphasis: Accent,
@@ -108,22 +109,22 @@ view = || {
 								),
 							],
 						),
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.entry_due,
 							[
-								Win.Ui.date_field(due_date, { label: "New due date", on_change: Engine.handle(draft_date) }),
-								Win.Ui.time_field(due_time, { label: "New due time", enabled: due_date.map(TaskList.has_due_date), on_change: Engine.handle(|time| [cells.due_time.set(time)]) }),
+								Ui.date_field(due_date, { label: "New due date", on_change: Engine.handle(draft_date) }),
+								Ui.time_field(due_time, { label: "New due time", enabled: due_date.map(TaskList.has_due_date), on_change: Engine.handle(|time| [cells.due_time.set(time)]) }),
 							],
 						),
 					],
 				),
 			),
-			Win.Ui.panel(
+			Ui.panel(
 				design.filter_panel,
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.filter_stack,
 					[
-						Win.Ui.search_box(
+						Ui.search_box(
 							search,
 							{
 								label: "Filter tasks",
@@ -131,12 +132,12 @@ view = || {
 								on_input: Engine.handle(|text| [cells.search.set(text)]),
 							},
 						),
-						Win.Ui.hstack(
+						Ui.hstack(
 							design.summary,
 							[
-								Win.Ui.text_with(visible_todos.map(TaskList.remaining), design.remaining),
-								Win.Ui.spacer(),
-								Win.Ui.aggregate_checkbox(
+								Ui.text_with(visible_todos.map(TaskList.remaining), design.remaining),
+								Ui.spacer(),
+								Ui.aggregate_checkbox(
 									"Complete all visible tasks",
 									{
 										state: visible_todos.map(TaskList.completion),
@@ -156,14 +157,14 @@ view = || {
 				),
 			),
 			notes_panel(),
-			Win.Ui.scroll_view(
+			Ui.scroll_view(
 				{ axis: Vertical, height: Fill },
-				Win.Ui.vstack(
+				Ui.vstack(
 					design.task_list,
 					[
 						Engine.when(
 							empty_state.map(|state| state != HasTasks),
-							|| Win.Ui.info_bar({
+							|| Ui.info_bar({
 								severity: Engine.const(Informational),
 								title: empty_state.map(|state| if (state == NoTasks) "No tasks yet" else "No matching tasks"),
 								message: empty_state.map(
@@ -209,7 +210,7 @@ view = || {
 	)
 	open_text = todos.map(|all| "${TaskList.open_count(all).to_str()} open")
 	done_text = todos.map(|all| "${TaskList.done_count(all).to_str()} completed")
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
 			status_bar: StatusBar({ text: open_text, trailing: [{ text: done_text }] }),
@@ -224,18 +225,18 @@ todo_row = |item| {
 	date = item.map(|todo| todo.due_date)
 	detail = { item, today }.Signal.map(|reading| TaskList.due_summary(reading.item, reading.today))
 	status = { item, today }.Signal.map(|reading| TaskList.due_status(reading.item, reading.today))
-	content = Win.Ui.vstack(
+	content = Ui.vstack(
 		design.task,
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.task_commands,
 				[
-					Win.Ui.checkbox(
+					Ui.checkbox(
 						item.map(|todo| todo.title),
 						{ checked: item.map(|todo| todo.done), on_change: Engine.handle_by(item, |todo, done| update(todo.id, |task| { ..task, done })) },
 					),
-					Win.Ui.spacer(),
-					Win.Ui.button(
+					Ui.spacer(),
+					Ui.button(
 						item.map(|todo| "Notes for ${todo.title}"),
 						{
 							emphasis: Subtle,
@@ -244,7 +245,7 @@ todo_row = |item| {
 							on_press: Engine.handle_by(item, |todo, _| [cells.note_editor.set(Editing({ id: todo.id, title: todo.title, draft: todo.notes }))]),
 						},
 					),
-					Win.Ui.button(
+					Ui.button(
 						"Remove",
 						{
 							emphasis: Critical,
@@ -255,17 +256,17 @@ todo_row = |item| {
 					),
 				],
 			),
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.task_due,
 				[
-					Win.Ui.date_field(
+					Ui.date_field(
 						date,
 						{
 							label: item.map(|todo| "Due date for ${todo.title}"),
 							on_change: Engine.handle_by(item, |todo, value| update(todo.id, |task| TaskList.with_date(task, value))),
 						},
 					),
-					Win.Ui.time_field(
+					Ui.time_field(
 						item.map(|todo| todo.due_time),
 						{
 							label: item.map(|todo| "Due time for ${todo.title}"),
@@ -275,13 +276,13 @@ todo_row = |item| {
 					),
 				],
 			),
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.task_meta,
 				[
-					Win.Ui.text_with(detail, design.task_detail),
+					Ui.text_with(detail, design.task_detail),
 					Engine.when(
 						status.map(|state| state != Normal),
-						|| Win.Ui.badge(
+						|| Ui.badge(
 							status.map(|state| if (state == Overdue) "Overdue" else "Due today"),
 							{ tone: status.map(|state| if (state == Overdue) Critical else Warning) },
 						),
@@ -291,7 +292,7 @@ todo_row = |item| {
 			),
 		],
 	)
-	Win.Ui.panel(design.task_panel, content)
+	Ui.panel(design.task_panel, content)
 }
 
 notes_panel : () -> Elem(Engine.StoreRoot(_))
@@ -316,18 +317,18 @@ notes_panel = || {
 			Editing(fields) => fields.draft
 		},
 	)
-	Win.Ui.dialog(
+	Ui.dialog(
 		{
 			title,
 			subtitle: "Add details or reminders for this task.",
 			open: is_open,
 			on_close_request: Engine.handle(|_| [cells.note_editor.set(Closed)]),
 			footer: Footer(
-				Win.Ui.hstack(
+				Ui.hstack(
 					design.notes_commands,
 					[
-						Win.Ui.spacer(),
-						Win.Ui.button(
+						Ui.spacer(),
+						Ui.button(
 							"Cancel",
 							{
 								emphasis: Subtle,
@@ -335,7 +336,7 @@ notes_panel = || {
 								on_press: Engine.handle(|_| [cells.note_editor.set(Closed)]),
 							},
 						),
-						Win.Ui.button(
+						Ui.button(
 							"Save notes",
 							{
 								emphasis: Accent,
@@ -349,7 +350,7 @@ notes_panel = || {
 				),
 			),
 		},
-		Win.Ui.text_area(draft, { label: "Notes", rows: 5, mode: Editable(Engine.handle(write_note)) }),
+		Ui.text_area(draft, { label: "Notes", rows: 5, mode: Editable(Engine.handle(write_note)) }),
 	)
 }
 
@@ -381,7 +382,7 @@ remove = |id| [
 	),
 ]
 
-draft_date : Win.Ui.DateSelection -> List(Engine.Write(_))
+draft_date : Ui.DateSelection -> List(Engine.Write(_))
 draft_date = |date|
 	if TaskList.has_due_date(date) {
 		[cells.due_date.set(date)]

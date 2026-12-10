@@ -1,9 +1,11 @@
-app [main, native] { pf: platform "../../../platform/main.roc" }
+app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import Server
 import TcpStyle
 import pf.Engine exposing [Elem, Signal]
-import pf.Win
+import pf.Grants
+import pf.Tcp
+import pf.Ui
 import pf.Worker
 
 main : Engine.Program(_)
@@ -11,7 +13,7 @@ main = Engine.program_store({}, |_| store, |_| view()).with_workers([open.regist
 
 ## Any host on port 443, and in a dev build the loopback test server in
 ## config/dev/server.txt. Both lists come from committed files.
-native = Win.Features.use([Win.Features.workers, Win.Features.tcp({ endpoints: Server.endpoints })])
+grants = Grants.use([Grants.workers, Grants.tcp({ endpoints: Server.endpoints })])
 
 # ── The tasks ──────────────────────────────────────────────────────────
 
@@ -19,14 +21,14 @@ native = Win.Features.use([Win.Features.workers, Win.Features.tcp({ endpoints: S
 ## test server without it.
 Target : { host : Str, port : U16, security : [Tls, Plain] }
 
-ConnectProblem : [Tls(Win.Tcp.ConnectTlsError), Plain(Win.Tcp.ConnectError)]
+ConnectProblem : [Tls(Tcp.ConnectTlsError), Plain(Tcp.ConnectError)]
 
-AskProblem : [Io(Win.Tcp.IoError), Line(Win.Tcp.LineError), HeadTooLong, ClosedBeforeHeadEnd]
+AskProblem : [Io(Tcp.IoError), Line(Tcp.LineError), HeadTooLong, ClosedBeforeHeadEnd]
 
-FollowProblem : [Connect(ConnectProblem), Io(Win.Tcp.IoError), Line(Win.Tcp.LineError)]
+FollowProblem : [Connect(ConnectProblem), Io(Tcp.IoError), Line(Tcp.LineError)]
 
 ## Opens a connection and answers it. The page keeps it in its state.
-open : Worker.Task(Target, Win.Tcp.Connection, ConnectProblem)
+open : Worker.Task(Target, Tcp.Connection, ConnectProblem)
 open = Worker.task({
 	name: "roc-native-windows.example/tcp/open",
 	run!: |target| connect!(target),
@@ -37,17 +39,17 @@ open = Worker.task({
 ## The connect budget covers the lookup, every address and the handshake,
 ## whose chain check may fetch revocation data, so it is longer than the
 ## default for a host the user typed.
-connect! : Target => Try(Win.Tcp.Connection, ConnectProblem)
+connect! : Target => Try(Tcp.Connection, ConnectProblem)
 connect! = |{ host, port, security }| match security {
-	Tls => Win.Tcp.connect_tls!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Tls(problem))
-	Plain => Win.Tcp.connect!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Plain(problem))
+	Tls => Tcp.connect_tls!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Tls(problem))
+	Plain => Tcp.connect!({ host, port, connect_timeout: Ms(15_000) }).map_err(|problem| Plain(problem))
 }
 
 ## A request on a connection the page kept, and the connection back with
 ## the answer.
-Asked : { connection : Win.Tcp.Connection, target : Target, path : Str }
+Asked : { connection : Tcp.Connection, target : Target, path : Str }
 
-Answered : { connection : Win.Tcp.Connection, head : List(Str) }
+Answered : { connection : Tcp.Connection, head : List(Str) }
 
 ## Sends `HEAD path` on the page's connection and reads the response's
 ## head, then answers the connection with it so the next request reuses
@@ -66,7 +68,7 @@ ask = Worker.task({
 ## The response's status line and headers, up to the blank line that ends
 ## them. Nothing after it is read, so the connection is ready for the next
 ## request.
-head_lines! : Stream(Try(Str, Win.Tcp.LineError)), List(Str) => Try(List(Str), AskProblem)
+head_lines! : Stream(Try(Str, Tcp.LineError)), List(Str) => Try(List(Str), AskProblem)
 head_lines! = |lines, so_far| match Stream.next!(lines) {
 	One({ item: Ok(""), rest: _ }) => Ok(so_far)
 	One({ item: Ok(line), rest }) => if (so_far.len() >= 200) Err(HeadTooLong) else head_lines!(rest, so_far.append(line))
@@ -107,7 +109,7 @@ request = |method, { host, port, security }, path, connection| {
 
 # ── What each failure says ─────────────────────────────────────────────
 
-connect_problem : Win.Tcp.ConnectTlsError -> Str
+connect_problem : Tcp.ConnectTlsError -> Str
 connect_problem = |problem| match problem {
 	Tls(UnknownIssuer) => "The server's certificate does not lead to an authority Windows trusts."
 	Tls(Expired) => "The server's certificate has expired, or is not valid yet."
@@ -124,7 +126,7 @@ connect_problem = |problem| match problem {
 }
 
 ## The same messages for a connect without TLS.
-plain_connect_problem : Win.Tcp.ConnectError -> Str
+plain_connect_problem : Tcp.ConnectError -> Str
 plain_connect_problem = |problem| match problem {
 	NotPermitted => connect_problem(NotPermitted)
 	NameNotFound => connect_problem(NameNotFound)
@@ -142,7 +144,7 @@ local_note = |local| match local {
 	Local({ host, port }) => ", and the local test server at ${host}:${port.to_str()}"
 }
 
-io_problem : Win.Tcp.IoError -> Str
+io_problem : Tcp.IoError -> Str
 io_problem = |problem| match problem {
 	Closed => "The server closed the connection. Connect again."
 	Truncated => "The server ended the TLS stream without close_notify, so the response may be cut short."
@@ -153,7 +155,7 @@ io_problem = |problem| match problem {
 	WrongContext => "Only a worker task can use a connection."
 }
 
-line_problem : Win.Tcp.LineError -> Str
+line_problem : Tcp.LineError -> Str
 line_problem = |problem| match problem {
 	BadUtf8 => "The server sent a line that is not UTF-8."
 	Closed => io_problem(Closed)
@@ -229,7 +231,7 @@ Session : [Disconnected, Opening(U64, Target), Connected(Held), Asking(U64, Held
 
 ## A connection the page holds, where it goes and how many requests it
 ## carried.
-Held : { connection : Win.Tcp.Connection, target : Target, requests : U64 }
+Held : { connection : Tcp.Connection, target : Target, requests : U64 }
 
 ## A streamed response, by its serial.
 Streaming : [NotStreaming, Following(U64, Fetch)]
@@ -297,7 +299,7 @@ connection_badge_label = |session| match session {
 	}
 }
 
-connection_badge_tone : Session -> Win.Ui.SemanticTone
+connection_badge_tone : Session -> Ui.SemanticTone
 connection_badge_tone = |session| match session {
 	Disconnected => Secondary
 	Opening(_, _) => Accent
@@ -313,7 +315,7 @@ request_count_label = |session| match session {
 	Disconnected | Opening(_, _) => "0 requests"
 }
 
-request_count_tone : Session -> Win.Ui.SemanticTone
+request_count_tone : Session -> Ui.SemanticTone
 request_count_tone = |session| match session {
 	Asking(_, _, _) => Accent
 	Connected(held) if held.requests > 0 => Positive
@@ -326,7 +328,7 @@ stream_badge_label = |streaming, line_count| match streaming {
 	NotStreaming => if (line_count == 0) "Idle" else count(line_count, "line")
 }
 
-stream_badge_tone : Streaming, U64 -> Win.Ui.SemanticTone
+stream_badge_tone : Streaming, U64 -> Ui.SemanticTone
 stream_badge_tone = |streaming, line_count| match streaming {
 	Following(_, _) => Accent
 	NotStreaming => if (line_count > 0) Positive else Secondary
@@ -366,52 +368,52 @@ view = || {
 			NoFailure => ""
 		},
 	)
-	content = Win.Ui.vstack(
+	content = Ui.vstack(
 		design.page,
 		[
-			Win.Ui.vstack(
+			Ui.vstack(
 				design.header,
 				[
-					Win.Ui.text_with("Talk to a server over TCP", design.title),
-					Win.Ui.text_with("A worker task opens a TLS connection and answers it; the page keeps it and sends it with each request, which hands it back. Disconnect drops it.", design.subtitle),
+					Ui.text_with("Talk to a server over TCP", design.title),
+					Ui.text_with("A worker task opens a TLS connection and answers it; the page keeps it and sends it with each request, which hands it back. Disconnect drops it.", design.subtitle),
 				],
 			),
 			Engine.when(
 				error_banner.map(|banner| banner != NoFailure),
-				|| Win.Ui.info_bar({
+				|| Ui.info_bar({
 					severity: Engine.const(Critical),
 					title: banner_title,
 					message: banner_message,
 					dismiss: Dismissible(Engine.handle(|_| [cells.error_banner.set(NoFailure)])),
 				}),
-				|| Win.Ui.vstack({}, []),
+				|| Ui.vstack({}, []),
 			),
-			Win.Ui.vstack(design.cards, [connection_card(design), ask_card(design), stream_card(design)]),
+			Ui.vstack(design.cards, [connection_card(design), ask_card(design), stream_card(design)]),
 		],
 	)
-	Win.Ui.window(
+	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
 			status_bar: StatusBar({ text: status_text, trailing: [{ text: status_trailing, width: 148 }] }),
 		},
-		Win.Ui.scroll_view({}, content),
+		Ui.scroll_view({}, content),
 	)
 }
 
-card : TcpStyle, Str, Signal(ctx, Str), Signal(ctx, Win.Ui.SemanticTone), Str, List(Elem(ctx)) -> Elem(ctx)
-card = |design, title, badge_text, badge_tone, explanation, body| Win.Ui.panel(
+card : TcpStyle, Str, Signal(ctx, Str), Signal(ctx, Ui.SemanticTone), Str, List(Elem(ctx)) -> Elem(ctx)
+card = |design, title, badge_text, badge_tone, explanation, body| Ui.panel(
 	design.card,
-	Win.Ui.vstack(
+	Ui.vstack(
 		design.card_body,
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.card_header,
 				[
-					Win.Ui.text_with(Engine.const(title), design.card_title),
-					Win.Ui.badge(badge_text, { tone: badge_tone }),
+					Ui.text_with(Engine.const(title), design.card_title),
+					Ui.badge(badge_text, { tone: badge_tone }),
 				],
 			),
-			Win.Ui.text_with(Engine.const(explanation), design.explanation),
+			Ui.text_with(Engine.const(explanation), design.explanation),
 		].concat(body),
 	),
 )
@@ -423,8 +425,8 @@ connection_card = |design| {
 	target = target_signal()
 	opening_progress = session.map(
 		|s| match s {
-			Opening(_, _) => Win.Ui.Progress.Indeterminate
-			_ => Win.Ui.Progress.Idle
+			Opening(_, _) => Ui.Progress.Indeterminate
+			_ => Ui.Progress.Idle
 		},
 	)
 	card(
@@ -434,10 +436,10 @@ connection_card = |design| {
 		session.map(connection_badge_tone),
 		"Any host on port 443, over TLS. The certificate is checked against the Windows certificate store, and there is no switch to skip that.",
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.form,
 				[
-					Win.Ui.text_field(
+					Ui.text_field(
 						cells.host.signal(),
 						{
 							label: "Host",
@@ -449,11 +451,11 @@ connection_card = |design| {
 					),
 				].concat(local_toggle(Server.config.local)),
 			),
-			Win.Ui.text_with(target.map(|t| describe(t)), design.endpoint),
-			Win.Ui.hstack(
+			Ui.text_with(target.map(|t| describe(t)), design.endpoint),
+			Ui.hstack(
 				design.actions,
 				[
-					Win.Ui.button(
+					Ui.button(
 						"Connect",
 						{
 							emphasis: Accent,
@@ -472,7 +474,7 @@ connection_card = |design| {
 							),
 						},
 					),
-					Win.Ui.button(
+					Ui.button(
 						"Disconnect",
 						{
 							emphasis: Subtle,
@@ -488,10 +490,10 @@ connection_card = |design| {
 							),
 						},
 					),
-					Win.Ui.progress_ring(opening_progress, { label: "Connection activity", size: 20 }),
+					Ui.progress_ring(opening_progress, { label: "Connection activity", size: 20 }),
 				],
 			),
-			Win.Ui.status_text(cells.connection_status.signal(), { text: design.status }),
+			Ui.status_text(cells.connection_status.signal(), { text: design.status }),
 			Engine.watch_latest(
 				session.map(
 					|s| match s {
@@ -533,7 +535,7 @@ connection_card = |design| {
 local_toggle = |local| match local {
 	NoLocal => []
 	Local(server) => [
-		Win.Ui.toggle_switch(
+		Ui.toggle_switch(
 			Engine.const("Local test server (${server.host}:${server.port.to_str()}, no TLS)"),
 			{ checked: cells.local.signal(), on_change: Engine.handle(|on| [cells.local.set(on)]) },
 		),
@@ -544,8 +546,8 @@ ask_card = |design| {
 	session = cells.session.signal()
 	asking_progress = session.map(
 		|s| match s {
-			Asking(_, _, _) => Win.Ui.Progress.Indeterminate
-			_ => Win.Ui.Progress.Idle
+			Asking(_, _, _) => Ui.Progress.Indeterminate
+			_ => Ui.Progress.Idle
 		},
 	)
 	card(
@@ -555,7 +557,7 @@ ask_card = |design| {
 		session.map(request_count_tone),
 		"Each request takes the connection from the page's state to a task, which sends HEAD and reads the response's head, and gives it back.",
 		[
-			Win.Ui.text_field(
+			Ui.text_field(
 				cells.path.signal(),
 				{
 					label: "Path",
@@ -564,10 +566,10 @@ ask_card = |design| {
 					on_input: Engine.handle(|typed| [cells.path.set(typed)]),
 				},
 			),
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.actions,
 				[
-					Win.Ui.button(
+					Ui.button(
 						"Send HEAD",
 						{
 							emphasis: Accent,
@@ -589,10 +591,10 @@ ask_card = |design| {
 							),
 						},
 					),
-					Win.Ui.progress_ring(asking_progress, { label: "HEAD request activity", size: 20 }),
+					Ui.progress_ring(asking_progress, { label: "HEAD request activity", size: 20 }),
 				],
 			),
-			Win.Ui.status_text(cells.answer_status.signal(), { text: design.status }),
+			Ui.status_text(cells.answer_status.signal(), { text: design.status }),
 			output_well(design, cells.head.signal()),
 			Engine.watch_latest(
 				session.map(
@@ -635,7 +637,7 @@ ask_card = |design| {
 stream_card = |design| {
 	streaming = cells.streaming.signal()
 	stream_lines = cells.stream_lines.signal()
-	stream_progress = streaming.map(|s| if (s != NotStreaming) Win.Ui.Progress.Indeterminate else Win.Ui.Progress.Idle)
+	stream_progress = streaming.map(|s| if (s != NotStreaming) Ui.Progress.Indeterminate else Ui.Progress.Idle)
 	stream_badge = { streaming, count: stream_lines.map(|lines| lines.len()) }.Signal.map(|state| state)
 	card(
 		design,
@@ -644,10 +646,10 @@ stream_card = |design| {
 		stream_badge.map(|{ streaming: s, count: n }| stream_badge_tone(s, n)),
 		"A streaming task opens its own connection, sends GET, and sends each line of the response to the page as it is read.",
 		[
-			Win.Ui.hstack(
+			Ui.hstack(
 				design.actions,
 				[
-					Win.Ui.button(
+					Ui.button(
 						"Stream GET",
 						{
 							emphasis: Accent,
@@ -671,7 +673,7 @@ stream_card = |design| {
 							),
 						},
 					),
-					Win.Ui.button(
+					Ui.button(
 						"Stop",
 						{
 							emphasis: Subtle,
@@ -684,10 +686,10 @@ stream_card = |design| {
 							),
 						},
 					),
-					Win.Ui.progress_ring(stream_progress, { label: "Stream activity", size: 20 }),
+					Ui.progress_ring(stream_progress, { label: "Stream activity", size: 20 }),
 				],
 			),
-			Win.Ui.status_text(cells.stream_status.signal(), { text: design.status }),
+			Ui.status_text(cells.stream_status.signal(), { text: design.status }),
 			output_well(design, stream_lines),
 			Engine.watch_latest(
 				streaming,
@@ -714,17 +716,17 @@ stream_card = |design| {
 	)
 }
 
-output_well = |design, lines| Win.Ui.panel(
+output_well = |design, lines| Ui.panel(
 	design.well,
-	Win.Ui.scroll_view(
+	Ui.scroll_view(
 		design.output,
-		Win.Ui.vstack(
+		Ui.vstack(
 			design.output_lines,
 			[
 				Engine.each(
 					lines,
 					|line| line.key,
-					|row| Win.Ui.text_with(row.item().map(|line| line.text), design.output_line),
+					|row| Ui.text_with(row.item().map(|line| line.text), design.output_line),
 				),
 			],
 		),

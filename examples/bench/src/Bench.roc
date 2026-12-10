@@ -1,5 +1,6 @@
+import pf.Canvas
 import pf.Engine
-import pf.Win
+import pf.Ui
 
 ## The benchmark's configuration and the pure edits its commands make.
 ##
@@ -147,7 +148,7 @@ Bench := [].{
 	parent : U64 -> [Root, ChildOf(Str)]
 	parent = |key| if (is_branch(key)) Root else ChildOf(branch_of(key).to_str())
 
-	tree_node : { key : U64, row : U64 } -> Win.Ui.TreeNode
+	tree_node : { key : U64, row : U64 } -> Ui.TreeNode
 	tree_node = |entry| {
 		key: entry.key.to_str(),
 		label: label(entry.key, entry.row),
@@ -222,7 +223,7 @@ Bench := [].{
 
 	## `count` square tiles on a grid, one unit apart and 0.8 units wide,
 	## each closed so it fills and picks as a polygon.
-	tiles : U64 -> List(Win.Ui.Feature)
+	tiles : U64 -> List(Canvas.Geometry.Feature)
 	tiles = |count| {
 		side = columns(count)
 		(0.U64).until(count).fold(
@@ -236,10 +237,10 @@ Bench := [].{
 
 	## One categorical colour per tile, shifted by `phase` so every
 	## recolour changes every tile.
-	tile_colors : U64, U64 -> List(Win.Ui.MarkColor)
+	tile_colors : U64, U64 -> List(Canvas.MarkColor)
 	tile_colors = |count, phase| {
-		hues = Win.Ui.data_viz(Light)
-		(0.U64).until(count).fold([], |out, index| out.append(Color(Win.Ui.data_viz_hue(hues, index + phase))))
+		hues = Canvas.data_viz(Light)
+		(0.U64).until(count).fold([], |out, index| out.append(Color(Canvas.data_viz_hue(hues, index + phase))))
 	}
 }
 

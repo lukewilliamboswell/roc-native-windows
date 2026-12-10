@@ -1534,21 +1534,21 @@ pub struct WaitHostSleepArgs {
     pub arg0: u64,
 }
 
-/// Arguments for FeatureHost.http!
+/// Arguments for GrantHost.http!
 /// Roc signature: List(U8) => U8
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct FeatureHostHttpArgs {
+pub struct GrantHostHttpArgs {
     pub arg0: RocListWith<u8, false>,
 }
 
-/// Arguments for FeatureHost.tcp!
+/// Arguments for GrantHost.tcp!
 /// Roc signature: List(U8) => U8
 /// Refcounted fields are owned by the hosted function.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct FeatureHostTcpArgs {
+pub struct GrantHostTcpArgs {
     pub arg0: RocListWith<u8, false>,
 }
 
@@ -1899,49 +1899,49 @@ unsafe extern "C" {
     /// The result is owned by Roc: return exactly one owned reference.
     pub fn roc_wait_sleep(arg0: u64) -> RocListWith<u8, false>;
 
-    /// Hosted symbol for FeatureHost.clipboard!
+    /// Hosted symbol for GrantHost.clipboard!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_clipboard() -> u8;
 
-    /// Hosted symbol for FeatureHost.cmd!
+    /// Hosted symbol for GrantHost.cmd!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_cmd() -> u8;
 
-    /// Hosted symbol for FeatureHost.direct3d!
+    /// Hosted symbol for GrantHost.direct3d!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_direct3d() -> u8;
 
-    /// Hosted symbol for FeatureHost.files!
+    /// Hosted symbol for GrantHost.files!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_files() -> u8;
 
-    /// Hosted symbol for FeatureHost.grid!
+    /// Hosted symbol for GrantHost.grid!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_grid() -> u8;
 
-    /// Hosted symbol for FeatureHost.http!
+    /// Hosted symbol for GrantHost.http!
     /// Roc signature: List(U8) => U8
     /// Owned arguments. Release each exactly once before returning, unless it is
     /// moved into storage or into the result:
     ///     unsafe { arg0.decref(roc_host); }
     pub fn roc_windows_register_http(arg0: RocListWith<u8, false>) -> u8;
 
-    /// Hosted symbol for FeatureHost.image_codecs!
+    /// Hosted symbol for GrantHost.image_codecs!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_image_codecs() -> u8;
 
-    /// Hosted symbol for FeatureHost.taskbar!
+    /// Hosted symbol for GrantHost.taskbar!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_taskbar() -> u8;
 
-    /// Hosted symbol for FeatureHost.tcp!
+    /// Hosted symbol for GrantHost.tcp!
     /// Roc signature: List(U8) => U8
     /// Owned arguments. Release each exactly once before returning, unless it is
     /// moved into storage or into the result:
     ///     unsafe { arg0.decref(roc_host); }
     pub fn roc_windows_register_tcp(arg0: RocListWith<u8, false>) -> u8;
 
-    /// Hosted symbol for FeatureHost.workers!
+    /// Hosted symbol for GrantHost.workers!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_workers() -> u8;
 

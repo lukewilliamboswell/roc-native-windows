@@ -30,7 +30,7 @@ examples = ["starter", "counter", "todos", "workers", "files", "http", "appearan
 variant_specs = [("examples/tcp", "tests/dev", "dev")]
 
 # Apps that exist only for their specs: checked, built and run with the
-# examples, never shipped. `cmd-ungranted` uses `Win.Cmd` without the grant.
+# examples, never shipped. `cmd-ungranted` uses `Cmd` without the grant.
 test_apps = ["tests/native-input", "tests/cmd-ungranted"]
 
 windows_targets = [
@@ -94,6 +94,7 @@ BuildError : [
 	PureCrateViolations(List(Str)),
 	ListTrackedFilesFailed(Str),
 	RepoHygieneFailed(List(Str)),
+	DocsHygieneFailed(List(Str)),
 	ReadPeFailed({ path : Str, detail : Str }),
 	InvalidShippingPe(Str),
 	PeImportsFailed({ path : Str, error : PeImportError }),
@@ -136,6 +137,7 @@ format_build_error = |err| match err {
 	PureCrateViolations(bad) => "Pure workspace crates must not depend on Windows bindings: ${Str.join_with(bad, ", ")}"
 	ListTrackedFilesFailed(detail) => "Could not list tracked files: ${detail}"
 	RepoHygieneFailed(problems) => "Repository hygiene check failed:\n${Str.join_with(problems, "\n")}"
+	DocsHygieneFailed(problems) => "Platform docs hygiene check failed:\n${Str.join_with(problems, "\n")}"
 	ReadPeFailed({ path, detail }) => "Could not read ${path}: ${detail}"
 	InvalidShippingPe(path) => "Expected a shipping PE without a COFF symbol table: ${path}"
 	PeImportsFailed({ path, error }) => "${path}: ${format_pe_import_error(error)}"
@@ -383,7 +385,15 @@ bundle! = |roc| {
 
 check! = |roc| {
 	step!("roc-stable", ["fmt", "--check", "scripts"])?
-	step!(roc, ["fmt", "--check", "platform", "examples", "cli", "tests/forged-registration/allowed.roc"])?
+	# Pinned roc-nightly-2026-11-26-890d6c8 `roc fmt` sorts `requires` entries
+	# alphabetically, moving `grants` ahead of `[Store : st] for main` and
+	# producing syntax Roc's own parser rejects. Check every other platform module.
+	platform_entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
+	platform_fmt_files = platform_entries
+		.keep_oks(|path| Path.filename(path).map_ok(Path.display))
+		.keep_if(|name| name.ends_with(".roc") and name != "main.roc")
+		.map(|name| "platform/${name}")
+	step!(roc, ["fmt", "--check"].concat(platform_fmt_files).concat(["examples", "cli", "tests/forged-registration/allowed.roc"]))?
 	for test_app in test_apps {
 		step!(roc, ["fmt", "--check", "${test_app}/src"])?
 	}
@@ -393,6 +403,7 @@ check! = |roc| {
 	check_glue!(roc)?
 	check_pure_crates!()?
 	check_repo_hygiene!()?
+	check_docs_hygiene!(roc)?
 	# The host is a workspace: the host crate and its pure cores in host/crates.
 	step!("cargo", ["fmt", "--manifest-path", "host/Cargo.toml", "--all", "--check"])?
 	step!("cargo", ["clippy", "--manifest-path", "host/Cargo.toml", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"])?
@@ -633,6 +644,89 @@ expect !has_wip_ref("equip/tools")
 expect hygiene_issues("platform/Cmd.roc", "clean", Bool.True) == []
 expect hygiene_issues("docs/a.adoc", "See ${internal_dir_prefix}x.md", Bool.True).len() == 1
 
+ui_internal_leaks = ["encode_a11y_announce", "announce_attr", "with_raster_binding", "surface_input"]
+
+# Run `roc docs` with the curated search config and enforce docs UX invariants:
+# zero empty modules, zero dead exposed-module aliases, mandatory module headers,
+# and zero internal plumbing helpers leaked on `Ui`.
+check_docs_hygiene! = |roc| {
+	out_dir = "build/docs-hygiene"
+	out_path = Path.utf8(out_dir)
+	if Path.exists!(out_path) ?? Bool.False {
+		Path.delete_all!(out_path) ? |error| FsFailed({ action: "Could not refresh ${out_dir}", detail: Str.inspect(error) })
+	}
+	step!(roc, ["docs", "--output=${out_dir}", "--search-config=docs/search-config.tsv", "platform/main.roc"])?
+	entries = Path.list!(out_path) ? |error| FsFailed({ action: "Could not list ${out_dir}", detail: Str.inspect(error) })
+	var $modules = []
+	for entry in entries {
+		if Path.is_dir!(entry) ?? Bool.False {
+			match Path.filename(entry).map_ok(Path.display) {
+				Ok(name) if !name.is_empty() => {
+					$modules = $modules.append(name)
+				}
+				_ => {}
+			}
+		}
+	}
+	modules = $modules
+	var $problems = []
+	if modules.is_empty() {
+		$problems = $problems.append("  no exposed module documentation directories were generated")
+	}
+	for mod_name in modules {
+		page_path = "${out_dir}/${mod_name}/index.html"
+		html = Path.read_utf8!(Path.utf8(page_path)) ? |error| FsFailed({ action: "Could not read ${page_path}", detail: Str.inspect(error) })
+		$problems = $problems.concat(docs_module_issues(mod_name, html, modules))
+	}
+	Path.delete_all!(out_path) ? |error| FsFailed({ action: "Could not clean ${out_dir}", detail: Str.inspect(error) })
+	if ($problems.is_empty()) Ok({}) else Err(DocsHygieneFailed($problems))
+}
+
+docs_module_issues : Str, Str, List(Str) -> List(Str)
+docs_module_issues = |mod_name, html, all_modules| {
+	var $issues = []
+	has_sidebar_value = html.contains("class=\"sidebar-value\" href=\"../${mod_name}/#${mod_name}.")
+	has_sidebar_type = html.contains("class=\"sidebar-type-name\" href=\"../${mod_name}/#${mod_name}.")
+	if !has_sidebar_value and !has_sidebar_type {
+		$issues = $issues.append("  ${mod_name}: module has 0 sidebar entries in roc docs")
+	}
+	doc_section = match html.split_on("<div class=\"module-doc\">") {
+		[_, rest, ..] => rest.split_on("</div>").first() ?? ""
+		_ => ""
+	}
+	if !doc_section.contains("When to use:") or !doc_section.contains("Where to start:") {
+		$issues = $issues.append("  ${mod_name}: module doc header must include both 'When to use:' and 'Where to start:'")
+	}
+	for other in all_modules {
+		if other != mod_name {
+			dead_plain = "<strong>${other}</strong> : <span class=\"type\">${other}</span>"
+			dead_linked = "<strong>${other}</strong></a> : <span class=\"type\">${other}</span>"
+			if html.contains(dead_plain) or html.contains(dead_linked) {
+				$issues = $issues.append("  ${mod_name}: contains unexpanded exposed-module alias '${other} : ${other}'")
+			}
+		}
+	}
+	if mod_name == "Ui" {
+		for leak in ui_internal_leaks {
+			if html.contains("id=\"Ui.${leak}\"") {
+				$issues = $issues.append("  Ui: exposes internal helper '${leak}'")
+			}
+		}
+	}
+	$issues
+}
+
+expect {
+	good = "<a class=\"sidebar-value\" href=\"../Ui/#Ui.window\">window</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div>"
+	empty = "<div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div>"
+	dead = "<a class=\"sidebar-value\" href=\"../Win/#Win.asset\">asset</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div><strong>Ui</strong> : <span class=\"type\">Ui</span>"
+	leaked = "${good}<article id=\"Ui.surface_input\"></article>"
+	docs_module_issues("Ui", good, ["Ui", "Win"]) == []
+		and docs_module_issues("Layout", empty, ["Layout"]).len() == 1
+		and docs_module_issues("Win", dead, ["Ui", "Win"]).len() == 1
+		and docs_module_issues("Ui", leaked, ["Ui"]).len() == 1
+}
+
 # Cross-build every app with the Roc dev backend. With a bundle URL in
 # ROC_WINDOWS_PLATFORM_BUNDLE the apps use its hosts, so none are built here.
 build! = |roc| {
@@ -650,9 +744,10 @@ build! = |roc| {
 		}
 	}
 	# The dev backend links every host feature, so feature gating is checked
-	# on optimized builds: one app without optional features, one with
-	# WinHTTP, one with Direct3D and one with `Win.Cmd`, none of which may
-	# import TLS; and two that use `Win.Tcp`, which must.
+	# on optimized builds: one app without optional grants, one with
+	# WinHTTP (`Grants.http`), one with Direct3D (`Grants.direct3d`) and one
+	# with `Cmd` (`Grants.cmd`), none of which may import TLS; and two that
+	# use `Tcp` (`Grants.tcp`), which must.
 	for example in ["starter", "http", "files", "programs", "tcp"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
@@ -676,7 +771,7 @@ check_linked_features! = |path, example| {
 	if dlls.contains("d3d11.dll") != ["files", "workers", "bench"].contains(example) {
 		return Err(UnexpectedD3dImports(path))
 	}
-	# Sockets and TLS are reached only from `Win.Tcp` (D11): only the apps
+	# Sockets and TLS are reached only from `Tcp` / `Grants.tcp` (D11): only the apps
 	# that use it (the TCP example and `tests/native-input`) import Winsock,
 	# SChannel and CryptoAPI.
 	tcp = ["native-input", "tcp"].contains(example)
@@ -685,8 +780,8 @@ check_linked_features! = |path, example| {
 			return Err(UnexpectedTcpImports({ dll, path }))
 		}
 	}
-	# Starting a process is reached only from the Cmd registration and
-	# `Win.Cmd` (D11), which only the Programs example and `tests/native-input`
+	# Starting a process is reached only from `Grants.cmd` and
+	# `Cmd` (D11), which only the Programs example and `tests/native-input`
 	# use: those two must contain them and no other app may. Its functions
 	# are in kernel32, which every app imports, so look for their names.
 	text = Str.from_utf8_lossy(bytes)
