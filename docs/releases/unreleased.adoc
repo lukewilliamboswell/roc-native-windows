@@ -16,6 +16,13 @@ See link:0.3.0.adoc[the 0.3.0 release notes] for changes in that version.
 * Restructured `Advanced` into five nested sub-namespaces (`Advanced.Primitives`, `Advanced.Tokens`, `Advanced.Overlay`, `Advanced.Layout`, and `Advanced.Wire`), removing the empty top-level `Layout` and `Wire` sidebar entries from `roc docs`.
 * Added `When to use` / `Where to start` module headers across all exposed modules, common-first declaration ordering in `Ui`, `docs/search-config.tsv` for `roc docs`, a 3-tier module map in `docs/index.adoc`, and an automated `roc docs` hygiene check in `scripts/build.roc`.
 
+=== Breaking: Pure-Roc virtualized `DataGrid`, `ListView`, `TreeView`, `TreeGrid`, and retirement of `Grants.grid`
+
+* Upgraded `Ui.data_grid`, `Ui.list_view`, and `Ui.tree_view` directly in place onto pure-Roc `Advanced.Primitives.virtual_scroll`, `layout-grid-tracks`, `layout-sticky`, and in-scene drag-and-drop, and added multi-column virtualized `Ui.tree_grid`.
+* Added opaque `Ui.GridController`, `CustomCell` renderers, typed inline `ColumnEditor`s with 4-tone `Ui.Feedback` validation, column resize grippers and DnD reorder, `PinLeft`/`PinRight` sticky columns, multi-sort, header filter popovers, sticky summary footers, `MultiRow` checkbox selection, and `Ui.export_grid_csv` routed through `Format.csv_table`.
+* Upgraded `Canvas.data_table` in place onto virtualized `Ui.list_view` (removing the 250-row cap for 100k+ row spatial tables) with multi-select, search, sorting, per-row `SemanticTone` / `CellPresentation`, `on_row_hover`, `pinned_footer_ids`, and `Enter`-to-zoom `on_activate`.
+* Retired `host/src/scene/collections.rs` and `host/src/scene/collections_tests.rs` (-11,524 lines), deleted `Grants.grid` (`Feature::Grid` / `roc_windows_register_grid`), unlocked fast incremental sync in `surface_bridge.rs`, and preserved full Windows UIA parity (`VirtualCollectionSnapshot`, `IItemContainerProvider::FindItemByProperty`, `IVirtualizedItemProvider::Realize` with stable `RuntimeId`, `IScrollProvider`, and `TreeGrid`).
+
 === Pure-Roc Tier 2 suites (`Format`, `Charts`, `Dashboard`, `Forms`, and `GeoMap`)
 
 * Added `Format` (`platform/Format.roc`) for synchronous, locale-aware formatting driven by `System.LocaleInfo` (numbers, integers, compact SI/short notation, currency, percentages, signed deltas, bytes, durations, relative times, Howard Hinnant UTC civil calendar math, and unified RFC 4180 CSV/TSV serialization).
