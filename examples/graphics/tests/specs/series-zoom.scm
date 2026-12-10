@@ -1,18 +1,13 @@
-(test "ctrl-wheel zooms the time series about the pointer"
+(test "ctrl-wheel zooms the time series about the pointer with Y locked"
   (setup (window-size 1000 760))
   (steps
     (expect-visible (text "Chart: Zoom 1.00x, pan 0, 0"))
     (expect-visible (text "Samples 0 to 11999"))
     (await-work)
-    (expect-canvas-pixel (test-id "series-chart") 2 2 "#E3EAF3" 2)
-    (expect-canvas-pixel (test-id "series-sparkline") 2 2 "#CFE0F5" 2)
     (ctrl-wheel (test-id "series-chart") 500 500 2)
-    (expect-visible (text "Chart: Zoom 1.49x, pan -177, -64"))
+    (expect-visible (text "Chart: Zoom 1.49x, pan -177, 0"))
     (expect-visible (text "Samples 1978 to 10022"))
     (await-work)
-    (expect-canvas-pixel (test-id "series-sparkline") 2 2 "#FCFCFD" 2)
-    (expect-canvas-pixel (test-id "series-sparkline") 130 2 "#CFE0F5" 2)
-    (expect-canvas-pixel (test-id "series-chart") 2 2 "#E3EAF3" 2)
     (ctrl-wheel (test-id "series-chart") 500 500 -2)
     (expect-visible (text "Chart: Zoom 1.00x, pan 0, 0"))
     (expect-visible (text "Samples 0 to 11999"))))

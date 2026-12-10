@@ -1,5 +1,8 @@
 import pf.Canvas
+import pf.Charts
 import pf.Engine
+import pf.Format
+import pf.GeoMap
 import pf.Ui
 
 ## The benchmark's configuration and the pure edits its commands make.
@@ -11,7 +14,45 @@ import pf.Ui
 ## (setup (local-storage "bench-scenario" "list") (local-storage "bench-size" "1000"))
 ## ```
 Bench := [].{
-	Scenario : [Breadth, Depth, List, Grid, Tree, TreeTable, Combo, ComboTable, Churn, Rate, Appearance, LongText, PackagedFont, MixedScript, Images, Shader, Effects, Windows, CanvasFirstFrame, CanvasPan, CanvasRecolour, CanvasHoverSweep]
+	Scenario : [
+		Breadth,
+		Depth,
+		List,
+		Grid,
+		Tree,
+		TreeTable,
+		Combo,
+		ComboTable,
+		Churn,
+		Rate,
+		Appearance,
+		LongText,
+		PackagedFont,
+		MixedScript,
+		Images,
+		Shader,
+		Effects,
+		Windows,
+		CanvasFirstFrame,
+		CanvasPan,
+		CanvasRecolour,
+		CanvasHoverSweep,
+		VirtualGrid100k,
+		StickyGridScroll,
+		Chart100kScatter,
+		Chart100kLineZoomX,
+		ChartCrosshairSweep,
+		ChartBrushDrag,
+		ChartThemeFlip,
+		ChartExportPng2x,
+		MapChoroplethPan,
+		MapZoomScaleBar,
+		MapSymbolsAtlas,
+		MapFlowLines,
+		MapRectAndLasso,
+		MapThemeAndHcFlip,
+		MapTableTwinSync,
+	]
 
 	Config : { scenario : Scenario, size : U64 }
 
@@ -49,6 +90,21 @@ Bench := [].{
 		("canvas-pan-120-frames", CanvasPan),
 		("canvas-recolour", CanvasRecolour),
 		("canvas-hover-sweep", CanvasHoverSweep),
+		("virtual-grid-100k", VirtualGrid100k),
+		("sticky-grid-scroll", StickyGridScroll),
+		("chart-100k-scatter", Chart100kScatter),
+		("chart-100k-line-zoom-x", Chart100kLineZoomX),
+		("chart-crosshair-sweep", ChartCrosshairSweep),
+		("chart-brush-drag", ChartBrushDrag),
+		("chart-theme-flip", ChartThemeFlip),
+		("chart-export-png-2x", ChartExportPng2x),
+		("map-3300-choropleth-pan", MapChoroplethPan),
+		("map-zoom-scale-bar", MapZoomScaleBar),
+		("map-50k-symbols-atlas", MapSymbolsAtlas),
+		("map-200-flow-lines", MapFlowLines),
+		("map-shift-rect-and-alt-lasso", MapRectAndLasso),
+		("map-theme-and-hc-flip", MapThemeAndHcFlip),
+		("map-100k-table-twin-sync", MapTableTwinSync),
 	]
 
 	## The largest size a spec may ask for. Depth stays under the host's
@@ -61,11 +117,27 @@ Bench := [].{
 		_ => 200_000
 	}
 
-	## The canvas scenarios size their marks, not the table, so they mount
-	## no rows.
+	## The canvas, chart, and map scenarios size their marks directly rather
+	## than mounting rows into `cells.items`.
 	row_count : Config -> U64
 	row_count = |config| match config.scenario {
-		CanvasFirstFrame | CanvasPan | CanvasRecolour | CanvasHoverSweep => 0
+		CanvasFirstFrame
+		| CanvasPan
+		| CanvasRecolour
+		| CanvasHoverSweep
+		| Chart100kScatter
+		| Chart100kLineZoomX
+		| ChartCrosshairSweep
+		| ChartBrushDrag
+		| ChartThemeFlip
+		| ChartExportPng2x
+		| MapChoroplethPan
+		| MapZoomScaleBar
+		| MapSymbolsAtlas
+		| MapFlowLines
+		| MapRectAndLasso
+		| MapThemeAndHcFlip
+		| MapTableTwinSync => 0
 		_ => config.size
 	}
 
@@ -242,6 +314,174 @@ Bench := [].{
 		hues = Canvas.data_viz(Light)
 		(0.U64).until(count).fold([], |out, index| out.append(Color(Canvas.data_viz_hue(hues, index + phase))))
 	}
+
+	# --- Proposal 02 Analytical Chart Benchmark Generators ---
+
+	## Deterministic dense scatter coordinates + categorical `@viz.*` fills for
+	## `chart-100k-scatter` (up to 100k symbols on binary slots 3/4/1).
+	scatter_points : U64 -> { x : List(F32), y : List(F32), fills : List(Canvas.MarkColor) }
+	scatter_points = |count| {
+		var $xs = List.with_capacity(count)
+		var $ys = List.with_capacity(count)
+		var $fills = List.with_capacity(count)
+		var $seed = 1_337_913.U64
+		for index in (0.U64).until(count) {
+			$seed = ($seed * 1_103_515_245 + 12_345) % 2_147_483_648
+			ux = $seed.to_f32() / 2_147_483_648.0
+			$seed = ($seed * 1_103_515_245 + 12_345) % 2_147_483_648
+			uy = $seed.to_f32() / 2_147_483_648.0
+			$xs = $xs.append(24.0 + ux * 1232.0)
+			$ys = $ys.append(24.0 + uy * 672.0)
+			$fills = $fills.append(Token(Charts.Core.series_channel(index % 8).token))
+		}
+		{ x: $xs, y: $ys, fills: $fills }
+	}
+
+	## Deterministic high-density `Charts.Core.Point2` series for `chart-100k-line-zoom-x`
+	## and `chart-brush-drag`.
+	time_series : U64 -> List(Charts.Core.Point2)
+	time_series = |count| {
+		var $pts = List.with_capacity(count)
+		var $seed = 42_917.U64
+		for i in (0.U64).until(count) {
+			$seed = ($seed * 1_103_515_245 + 12_345) % 2_147_483_648
+			jitter = ($seed.to_f64() / 2_147_483_648.0 - 0.5) * 8.0
+			t = i.to_f64()
+			spike = if (i % 997 == 500) 26.0 else 0.0
+			y = 50.0 + 22.0 * (t / 180.0).sin() + 9.0 * (t / 29.0).cos() + jitter + spike
+			$pts = $pts.append(Charts.Core.Point2.{ x: t, y })
+		}
+		$pts
+	}
+
+	## Four synchronized telemetry series for `chart-crosshair-sweep` and `chart-theme-flip`.
+	crosshair_series : List(Charts.LineSeries)
+	crosshair_series = [
+		Charts.LineSeries.{
+			key: "s1",
+			label: "Series A",
+			points: (0.U64).until(60).fold([], |acc, i| acc.append(Charts.Core.Point2.{ x: i.to_f64(), y: 40.0 + 18.0 * (i.to_f64() / 7.0).sin() })),
+			token: "@viz.5",
+		},
+		Charts.LineSeries.{
+			key: "s2",
+			label: "Series B",
+			points: (0.U64).until(60).fold([], |acc, i| acc.append(Charts.Core.Point2.{ x: i.to_f64(), y: 55.0 + 14.0 * (i.to_f64() / 9.0).cos() })),
+			token: "@viz.3",
+			dash: [6.0, 3.0],
+		},
+		Charts.LineSeries.{
+			key: "s3",
+			label: "Series C",
+			points: (0.U64).until(60).fold([], |acc, i| acc.append(Charts.Core.Point2.{ x: i.to_f64(), y: 28.0 + 11.0 * (i.to_f64() / 5.0).sin() })),
+			token: "@viz.1",
+			dash: [2.0, 2.0],
+		},
+		Charts.LineSeries.{
+			key: "s4",
+			label: "Series D",
+			points: (0.U64).until(60).fold([], |acc, i| acc.append(Charts.Core.Point2.{ x: i.to_f64(), y: 68.0 + 9.0 * (i.to_f64() / 11.0).cos() })),
+			token: "@viz.6",
+			dash: [8.0, 3.0, 2.0, 3.0],
+		},
+	]
+
+	# --- Proposal 07 Spatial GeoMap Benchmark Generators ---
+
+	## Deterministic choropleth values for `count` tiled polygons.
+	tile_values : U64 -> List(Try(F64, [Missing, Insufficient]))
+	tile_values = |count| {
+		var $out = List.with_capacity(count)
+		for i in (0.U64).until(count) {
+			v = ((i * 73 + 17) % 1000).to_f64()
+			$out = $out.append(Ok(v))
+		}
+		$out
+	}
+
+	## Six-glyph multi-feature `Geometry` atlas (ids 0..=5) for `map-50k-symbols-atlas`
+	## exercising per-mark `symbol_index` on binary slot 17.
+	symbol_atlas : Canvas.Geometry
+	symbol_atlas =
+		Canvas.Geometry.build([
+			{ id: 0, path: [MoveTo(-0.5, -0.5), LineTo(0.5, -0.5), LineTo(0.5, 0.5), LineTo(-0.5, 0.5), Close] },
+			{ id: 1, path: [MoveTo(0.0, -0.5), LineTo(0.5, 0.0), LineTo(0.0, 0.5), LineTo(-0.5, 0.0), Close] },
+			{ id: 2, path: [MoveTo(0.0, -0.5), LineTo(0.5, 0.45), LineTo(-0.5, 0.45), Close] },
+			{ id: 3, path: [MoveTo(-0.5, -0.45), LineTo(0.5, -0.45), LineTo(0.0, 0.5), Close] },
+			{ id: 4, path: [MoveTo(-0.4, -0.2), LineTo(0.4, -0.2), LineTo(0.4, 0.2), LineTo(-0.4, 0.2), Close] },
+			{ id: 5, path: [MoveTo(-0.2, -0.45), LineTo(0.2, -0.45), LineTo(0.2, 0.45), LineTo(-0.2, 0.45), Close] },
+		]) ?? Canvas.Geometry.unit_square
+
+	## Deterministic symbol cloud across a `1000×600` world cycling all 6 atlas glyphs.
+	symbol_cloud : U64 -> { x : List(F32), y : List(F32), values : List(F64), glyph_indices : List(U32) }
+	symbol_cloud = |count| {
+		var $xs = List.with_capacity(count)
+		var $ys = List.with_capacity(count)
+		var $vals = List.with_capacity(count)
+		var $glyphs = List.with_capacity(count)
+		var $seed = 77_321.U64
+		for i in (0.U64).until(count) {
+			$seed = ($seed * 1_103_515_245 + 12_345) % 2_147_483_648
+			ux = $seed.to_f32() / 2_147_483_648.0
+			$seed = ($seed * 1_103_515_245 + 12_345) % 2_147_483_648
+			uy = $seed.to_f32() / 2_147_483_648.0
+			$xs = $xs.append(20.0 + ux * 960.0)
+			$ys = $ys.append(20.0 + uy * 560.0)
+			$vals = $vals.append(10.0 + ((i * 37) % 100).to_f64())
+			$glyphs = $glyphs.append((i % 6).to_u32_wrap())
+		}
+		{ x: $xs, y: $ys, values: $vals, glyph_indices: $glyphs }
+	}
+
+	## Deterministic origin-destination flow corridors for `map-200-flow-lines`.
+	flow_corridors : U64 -> List(GeoMap.FlowRecord)
+	flow_corridors = |count| {
+		var $out = List.with_capacity(count)
+		var $seed = 91_237.U64
+		for i in (0.U64).until(count) {
+			$seed = ($seed * 1_103_515_245 + 12_345) % 2_147_483_648
+			x0 = 40.0 + ($seed.to_f32() / 2_147_483_648.0) * 920.0
+			$seed = ($seed * 1_103_515_245 + 12_345) % 2_147_483_648
+			y0 = 40.0 + ($seed.to_f32() / 2_147_483_648.0) * 520.0
+			$seed = ($seed * 1_103_515_245 + 12_345) % 2_147_483_648
+			x1 = 40.0 + ($seed.to_f32() / 2_147_483_648.0) * 920.0
+			$seed = ($seed * 1_103_515_245 + 12_345) % 2_147_483_648
+			y1 = 40.0 + ($seed.to_f32() / 2_147_483_648.0) * 520.0
+			dash : GeoMap.DashStyle
+			dash = match i % 4 {
+				0 => Solid
+				1 => Dashed
+				2 => Dotted
+				_ => DashDot
+			}
+			$out = $out.append(
+				GeoMap.FlowRecord.{
+					id: i.to_u32_wrap(),
+					x0,
+					y0,
+					x1,
+					y1,
+					value: 20.0 + ((i * 53) % 500).to_f64(),
+					dash,
+				},
+			)
+		}
+		$out
+	}
+
+	## Companion table twin columns for `map-100k-table-twin-sync`.
+	table_twin_columns : U64 -> { ids : List(U32), names : List(Str), metrics : List(Str) }
+	table_twin_columns = |count| {
+		var $ids = List.with_capacity(count)
+		var $names = List.with_capacity(count)
+		var $metrics = List.with_capacity(count)
+		for i in (0.U64).until(count) {
+			$ids = $ids.append(i.to_u32_wrap())
+			$names = $names.append("Region ${i.to_str()}")
+			$metrics = $metrics.append(Format.integer(((i * 73 + 17) % 1000).to_i64_wrap(), {}))
+		}
+		{ ids: $ids, names: $names, metrics: $metrics }
+	}
 }
 
 expect Bench.parse(Ok("list"), Ok("1000")) == { scenario: List, size: 1000 }
@@ -265,3 +505,20 @@ expect Bench.polyline_extent(2500) == (1000, 6)
 expect Bench.columns(10) == 4
 expect Bench.tiles(10).len() == 10
 expect Bench.tile_colors(3, 0) != Bench.tile_colors(3, 1)
+
+## New Proposal 01, 02, and 07 benchmark scenarios parse and generate valid datasets.
+expect {
+	Bench.parse(Ok("virtual-grid-100k"), Ok("100000")) == { scenario: VirtualGrid100k, size: 100_000 }
+		and Bench.row_count({ scenario: VirtualGrid100k, size: 100_000 }) == 100_000
+		and Bench.parse(Ok("chart-100k-scatter"), Ok("100000")) == { scenario: Chart100kScatter, size: 100_000 }
+		and Bench.row_count({ scenario: Chart100kScatter, size: 100_000 }) == 0
+		and Bench.parse(Ok("map-3300-choropleth-pan"), Ok("3300")) == { scenario: MapChoroplethPan, size: 3300 }
+		and Bench.scatter_points(12).x.len() == 12
+		and Bench.time_series(16).len() == 16
+		and Bench.crosshair_series.len() == 4
+		and Bench.tile_values(10).len() == 10
+		and Bench.symbol_atlas.feature_count == 6
+		and Bench.symbol_cloud(12).glyph_indices.len() == 12
+		and Bench.flow_corridors(8).len() == 8
+		and Bench.table_twin_columns(8).ids.len() == 8
+}
