@@ -1473,7 +1473,7 @@ impl ListViewWidget {
         scene.set_scroll_offset(
             self.scroll_node_id(),
             0.0,
-            self.last_window.clamped_scroll_y,
+            f64::from(self.last_window.clamped_scroll_y),
         );
         self.last_window.visible_range().contains(&item_idx)
     }
@@ -1600,7 +1600,7 @@ impl ListViewWidget {
         scene.set_scroll_offset(
             self.scroll_node_id(),
             0.0,
-            self.last_window.clamped_scroll_y,
+            f64::from(self.last_window.clamped_scroll_y),
         );
         events
     }
@@ -1751,7 +1751,7 @@ impl ListViewWidget {
         if view_w > 1.0 {
             self.viewport_width = view_w;
         }
-        let scroll_x = scene.node(scroll_id).map_or(0.0, |n| n.scroll_x);
+        let scroll_x = scene.node(scroll_id).map_or(0.0, |n| n.scroll_x as f32);
         let total_cols_w = total_list_columns_width(&self.columns);
         let left_gutter = 6.0;
         let has_hscroll =
@@ -1940,6 +1940,7 @@ impl ListViewWidget {
             "scroll-axis",
             if has_hscroll { "both" } else { "y" },
         );
+        scene.set_attr(scroll_id, "scrollbar-mode", "hidden");
         scene.set_attr(scroll_id, "layout-dir", "column");
         scene.set_attr(scroll_id, "layout-w", "100%");
         scene.set_attr(scroll_id, "layout-min-w", "0");
@@ -3123,7 +3124,7 @@ impl TreeViewWidget {
         scene.set_scroll_offset(
             self.scroll_node_id(),
             0.0,
-            self.last_window.clamped_scroll_y,
+            f64::from(self.last_window.clamped_scroll_y),
         );
         self.last_window.visible_range().contains(&row_index)
     }
@@ -3196,7 +3197,7 @@ impl TreeViewWidget {
                 scene.set_scroll_offset(
                     self.scroll_node_id(),
                     0.0,
-                    self.last_window.clamped_scroll_y,
+                    f64::from(self.last_window.clamped_scroll_y),
                 );
             }
         }
@@ -3392,7 +3393,7 @@ impl TreeViewWidget {
                 scene.set_scroll_offset(
                     self.scroll_node_id(),
                     0.0,
-                    self.last_window.clamped_scroll_y,
+                    f64::from(self.last_window.clamped_scroll_y),
                 );
             }
         }
@@ -3445,7 +3446,7 @@ impl TreeViewWidget {
         scene.set_scroll_offset(
             self.scroll_node_id(),
             0.0,
-            self.last_window.clamped_scroll_y,
+            f64::from(self.last_window.clamped_scroll_y),
         );
         events
     }
@@ -3542,6 +3543,7 @@ impl TreeViewWidget {
         let scroll_id = self.scroll_node_id();
         ensure_node(scene, scroll_id, NodeKind::Scroll);
         scene.set_attr(scroll_id, "scroll-axis", "y");
+        scene.set_attr(scroll_id, "scrollbar-mode", "hidden");
         scene.set_attr(scroll_id, "layout-dir", "column");
         scene.set_attr(scroll_id, "layout-w", "100%");
         scene.set_attr(scroll_id, "layout-min-w", "0");
@@ -5325,7 +5327,7 @@ impl DataGridWidget {
         scene.set_scroll_offset(
             self.scroll_node_id(),
             0.0,
-            self.last_window.clamped_scroll_y,
+            f64::from(self.last_window.clamped_scroll_y),
         );
         self.last_window.visible_range().contains(&row_index)
     }
@@ -5459,7 +5461,7 @@ impl DataGridWidget {
         scene.set_scroll_offset(
             self.scroll_node_id(),
             0.0,
-            self.last_window.clamped_scroll_y,
+            f64::from(self.last_window.clamped_scroll_y),
         );
         let _ = scene.set_focus(Some(self.inline_editor_node_id()));
         scene.key_down(SceneKey::End, Modifiers::default());
@@ -5858,7 +5860,7 @@ impl DataGridWidget {
                         scene.set_scroll_offset(
                             self.scroll_node_id(),
                             0.0,
-                            self.last_window.clamped_scroll_y,
+                            f64::from(self.last_window.clamped_scroll_y),
                         );
                         if cell_was_focused.is_some()
                             && let Some(parent_cell_id) =
@@ -5943,7 +5945,7 @@ impl DataGridWidget {
         scene.set_scroll_offset(
             self.scroll_node_id(),
             0.0,
-            self.last_window.clamped_scroll_y,
+            f64::from(self.last_window.clamped_scroll_y),
         );
         if cell_was_focused.is_some()
             && let Some(next_cell_id) = self.cell_node_id(&next_active.row_key, next_active.col)
@@ -6014,7 +6016,7 @@ impl DataGridWidget {
                 scene.set_scroll_offset(
                     self.scroll_node_id(),
                     0.0,
-                    self.last_window.clamped_scroll_y,
+                    f64::from(self.last_window.clamped_scroll_y),
                 );
                 if let Some(next_cell_id) = self.cell_node_id(&target.row_key, c)
                     && scene.node(next_cell_id).is_some()
@@ -6150,7 +6152,7 @@ impl DataGridWidget {
         if view_w > 1.0 {
             self.viewport_width = view_w;
         }
-        let scroll_x = scene.node(scroll_id).map_or(0.0, |n| n.scroll_x);
+        let scroll_x = scene.node(scroll_id).map_or(0.0, |n| n.scroll_x as f32);
         let total_cols_w = total_grid_columns_width(&self.columns);
         let left_gutter = 6.0;
         let has_hscroll =
@@ -6347,6 +6349,7 @@ impl DataGridWidget {
             "scroll-axis",
             if has_hscroll { "both" } else { "y" },
         );
+        scene.set_attr(scroll_id, "scrollbar-mode", "hidden");
         scene.set_attr(scroll_id, "layout-dir", "column");
         scene.set_attr(scroll_id, "layout-w", "100%");
         scene.set_attr(scroll_id, "layout-min-w", "0");

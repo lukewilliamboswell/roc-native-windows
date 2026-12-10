@@ -397,8 +397,8 @@ impl A11yTree {
                 .insert(ak_id, stable_key_hash(stable_key));
         }
         if kind == NodeKind::Scroll {
-            let view_w = abs_rect.width().max(0.0) as f32;
-            let view_h = abs_rect.height().max(0.0) as f32;
+            let view_w = abs_rect.width().max(0.0);
+            let view_h = abs_rect.height().max(0.0);
             let (allow_x, allow_y) = match scroll_axis {
                 ScrollAxis::Y => (false, true),
                 ScrollAxis::X => (true, false),
@@ -1009,19 +1009,17 @@ impl A11yTree {
                             n.scroll_y,
                             n.content_w,
                             n.content_h,
-                            n.abs_rect.width().max(0.0) as f32,
-                            n.abs_rect.height().max(0.0) as f32,
+                            n.abs_rect.width().max(0.0),
+                            n.abs_rect.height().max(0.0),
                         )
                     })
                 {
                     let max_x = (content_w - view_w).max(0.0);
                     let max_y = (content_h - view_h).max(0.0);
-                    let next_x = horizontal.map_or(cur_x, |pct| {
-                        ((pct.clamp(0.0, 100.0) / 100.0) as f32) * max_x
-                    });
-                    let next_y = vertical.map_or(cur_y, |pct| {
-                        ((pct.clamp(0.0, 100.0) / 100.0) as f32) * max_y
-                    });
+                    let next_x =
+                        horizontal.map_or(cur_x, |pct| (pct.clamp(0.0, 100.0) / 100.0) * max_x);
+                    let next_y =
+                        vertical.map_or(cur_y, |pct| (pct.clamp(0.0, 100.0) / 100.0) * max_y);
                     scene.scroll_to(*node, next_x, next_y);
                 }
                 let fmt_opt = |v: Option<f64>| match v {
@@ -1059,8 +1057,8 @@ impl A11yTree {
                         )
                     })
                 {
-                    let dx = scroll_amount_delta(*horizontal, view_w);
-                    let dy = scroll_amount_delta(*vertical, view_h);
+                    let dx = f64::from(scroll_amount_delta(*horizontal, view_w));
+                    let dy = f64::from(scroll_amount_delta(*vertical, view_h));
                     scene.scroll_to(*node, (cur_x + dx).max(0.0), (cur_y + dy).max(0.0));
                 }
                 scene.push_a11y_action(

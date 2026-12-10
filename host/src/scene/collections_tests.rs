@@ -1705,7 +1705,7 @@ fn scene_host_list_view_pointer_dblclk_keyboard_scroll_helpers_and_removal() {
     assert!(host.scene().node(row0_id).is_some());
     assert!(host.scene().node(row40_id).is_none());
     host.scene_mut()
-        .set_scroll_offset(scroll_id, 0.0, 40.0 * COLLECTION_ROW_HEIGHT_DIP);
+        .set_scroll_offset(scroll_id, 0.0, f64::from(40.0 * COLLECTION_ROW_HEIGHT_DIP));
     assert!(host.drain_wire_events().is_empty());
     assert!(host.scene().node(row40_id).is_some());
     assert!(host.scene().node(row0_id).is_none());
@@ -1885,7 +1885,7 @@ fn scene_host_tree_view_pointer_chevron_keyboard_uia_scroll_helpers_and_removal(
     let row30_id = collection_synth_id(owner_key, 4096 + 30 * 128);
     assert!(host.scene().node(row30_id).is_none());
     host.scene_mut()
-        .set_scroll_offset(scroll_id, 0.0, 30.0 * COLLECTION_ROW_HEIGHT_DIP);
+        .set_scroll_offset(scroll_id, 0.0, f64::from(30.0 * COLLECTION_ROW_HEIGHT_DIP));
     host.scene_mut().layout(360.0, 240.0, 1.0);
     assert!(host.drain_wire_events().is_empty());
     assert!(host.scene().node(row30_id).is_some());
@@ -2098,7 +2098,7 @@ fn scene_host_data_grid_edit_commit_cancel_blur_tab_char_scroll_helpers_and_remo
     assert!(host.scene().node(row0_id).is_some());
     assert!(host.scene().node(row30_id).is_none());
     host.scene_mut()
-        .set_scroll_offset(scroll_id, 0.0, 30.0 * COLLECTION_ROW_HEIGHT_DIP);
+        .set_scroll_offset(scroll_id, 0.0, f64::from(30.0 * COLLECTION_ROW_HEIGHT_DIP));
     host.scene_mut().layout(480.0, 360.0, 1.0);
     assert!(host.drain_wire_events().is_empty());
     assert!(host.scene().node(row30_id).is_some());

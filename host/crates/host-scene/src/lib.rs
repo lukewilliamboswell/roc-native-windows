@@ -17,11 +17,16 @@ pub mod types;
 pub mod viewport;
 
 pub use attrs::{
-    DEFAULT_FONT_FAMILY, GradientKind, GradientSpec, InputProps, LayoutProps, PaintProps,
-    ScrollProps, ShapeProps, TextEditProps, TextProps, parse_a11y_announce, parse_color,
-    parse_elevation_border, parse_fill_rule, parse_gradient, parse_max_length, parse_pick,
-    parse_selection_range, parse_shadows, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
-    parse_stroke_scaling, parse_transform, parse_wheel_policy, resolve_font_stack,
+    DEFAULT_FONT_FAMILY, DEFAULT_VIRTUAL_OVERSCAN, DragProps, DropProps, GradientKind,
+    GradientSpec, InputProps, LayoutProps, MAX_GRID_TRACKS, MAX_VIRTUAL_COUNT,
+    MAX_VIRTUAL_OVERSCAN, PaintProps, ScrollProps, ShapeProps, TextEditProps, TextProps,
+    parse_a11y_announce, parse_color, parse_drag_axis, parse_drag_ghost, parse_drop_accepts,
+    parse_drop_axis, parse_drop_modes, parse_elevation_border, parse_fill_rule, parse_gradient,
+    parse_grid_line, parse_grid_span, parse_grid_tracks, parse_max_length, parse_pick,
+    parse_scrollbar_mode, parse_selection_range, parse_shadows, parse_sticky, parse_stroke_cap,
+    parse_stroke_dash, parse_stroke_join, parse_stroke_scaling, parse_transform,
+    parse_virtual_count, parse_virtual_overscan, parse_virtual_row_height, parse_wheel_policy,
+    resolve_font_stack,
 };
 pub use buffer::{BufferErrorCode, MAX_LAYER_SLOT, PreparedBuffer, prepare_layer_buffer};
 pub use canvas::{
@@ -37,7 +42,7 @@ pub use render::{
     DamageRender, FULL_FRAME_DAMAGE_RATIO, PixelRect, RenderedFrame, SceneRenderer,
     flip_upload_rects,
 };
-pub use scene::{A11yMark, Scene, SceneNode};
+pub use scene::{A11yMark, ActiveDropTarget, DragState, Scene, SceneNode, VirtualScrollState};
 pub use spatial::{PackedRTree, SpatialIndex, UniformGridIndex};
 pub use text_edit::{
     DEFAULT_PASSWORD_MASK, DefaultWordBreaker, TextEditState, WordBreaker, char_idx_to_utf8_byte,
@@ -49,10 +54,12 @@ pub use transition::{
 pub use types::{
     A11yActions, A11yAnnouncement, A11yChecked, A11yLive, A11yProps, A11yRole, A11ySort,
     AnnouncementKind, AnnouncementPoliteness, CapturePolicy, ColorBrush, CursorKind, DamageTracker,
-    EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule,
-    InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode, PointerButton,
-    PointerKind, SceneEvent, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind, StrokeCap, StrokeJoin,
-    StrokeScaling, TextAlign, TextWrap, Transform2D, WheelPolicy,
+    DragAxis, DragGhost, DropAxis, DropModes, DropPlacement, EdgeWidths, ElevationAnchor,
+    ElevationBorder, ElevationMapping, ElevationStop, FillRule, InputMode, Key, LayoutDir,
+    MarkEventKind, Modifiers, NodeId, NodeKind, PickMode, PointerButton, PointerKind,
+    SceneChromeColors, SceneEvent, ScrollAlign, ScrollAxis, ScrollBehavior, ScrollbarMode,
+    ShadowLayer, ShapeBar, ShapeKind, StickyEdges, StrokeCap, StrokeJoin, StrokeScaling, TextAlign,
+    TextWrap, Transform2D, WheelPolicy,
 };
 pub use viewport::{
     GestureSource, GestureState, Interaction, ViewportChange, ViewportFrame, ViewportGesture,

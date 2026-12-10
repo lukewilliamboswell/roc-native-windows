@@ -205,15 +205,223 @@ pub enum LayoutDir {
     Stack,
 }
 
-/// CSS Grid column track specification (`layout-grid-columns` wire attr).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum GridColumns {
+/// Sticky positioning edges within the nearest enclosing `prim-scroll` (`layout-sticky`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StickyEdges {
+    pub top: bool,
+    pub bottom: bool,
+    pub left: bool,
+    pub right: bool,
+}
+
+impl StickyEdges {
+    /// Returns `true` if at least one sticky edge is enabled.
+    #[must_use]
+    pub const fn is_sticky(self) -> bool {
+        self.top || self.bottom || self.left || self.right
+    }
+
+    /// Stacking tier for paint order (`0 -> 1 -> 2 -> 3`) and reverse hit-test
+    /// order (`3 -> 2 -> 1 -> 0`).
+    #[must_use]
+    pub const fn paint_rank(self) -> u8 {
+        let v = self.top || self.bottom;
+        let h = self.left || self.right;
+        match (v, h) {
+            (false, false) => 0, // normal flow
+            (false, true) => 1,  // pinned column cell (left/right)
+            (true, false) => 2,  // pinned header/footer row (top/bottom)
+            (true, true) => 3,   // pinned corner cell (top-left/top-right/bottom-left/bottom-right)
+        }
+    }
+}
+
+/// Visual policy for built-in Fluent 2 scrollbars on `prim-scroll` (`scrollbar-mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollbarMode {
     #[default]
+    Overlay,
+    Gutter,
+    Hidden,
+}
+
+/// Vertical alignment when jumping to a row index via `scroll_to_index`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollAlign {
+    #[default]
+    Nearest,
+    Start,
+    Center,
+    End,
+}
+
+/// Motion policy for programmatic scroll commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollBehavior {
+    #[default]
+    Instant,
+    Smooth,
+}
+
+/// Movement constraint for the floating drag ghost (`drag-axis`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DragAxis {
+    #[default]
+    Both,
+    Horizontal,
+    Vertical,
+}
+
+/// Visual representation drawn by `host-scene` while dragging (`drag-ghost`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DragGhost {
+    #[default]
+    Clone,
+    Pill(String),
     None,
-    /// `fixed:<N>` (`N >= 1`): `N` equal `1fr` columns.
-    Fixed(u16),
-    /// `auto-fill:<min_w>` (`min_w > 0.0`): responsive `repeat(auto-fill, minmax(<min_w>px, 1fr))`.
-    AutoFill(f32),
+}
+
+/// Discrete drop slot relative to the hovered `drop-zone`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DropPlacement {
+    Before,
+    After,
+    Inside,
+}
+
+impl DropPlacement {
+    /// Wire word (`before` | `after` | `inside`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+            Self::Inside => "inside",
+        }
+    }
+}
+
+/// Allowed drop placements on a `drop-zone` (`drop-modes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DropModes {
+    pub before: bool,
+    pub after: bool,
+    pub inside: bool,
+}
+
+impl Default for DropModes {
+    fn default() -> Self {
+        Self {
+            before: true,
+            after: true,
+            inside: false,
+        }
+    }
+}
+
+impl DropModes {
+    /// True if no drop placement mode is enabled.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.before && !self.after && !self.inside
+    }
+
+    /// Resolve a normalized pointer position `t` in `[0.0, 1.0]` along the drop axis
+    /// into a discrete `DropPlacement`.
+    #[must_use]
+    pub fn resolve(self, t: f64) -> Option<DropPlacement> {
+        let t = t.clamp(0.0, 1.0);
+        match (self.before, self.after, self.inside) {
+            (true, true, true) => {
+                if t < 0.25 {
+                    Some(DropPlacement::Before)
+                } else if t <= 0.75 {
+                    Some(DropPlacement::Inside)
+                } else {
+                    Some(DropPlacement::After)
+                }
+            }
+            (true, true, false) => {
+                if t < 0.5 {
+                    Some(DropPlacement::Before)
+                } else {
+                    Some(DropPlacement::After)
+                }
+            }
+            (true, false, true) => {
+                if t < 0.35 {
+                    Some(DropPlacement::Before)
+                } else {
+                    Some(DropPlacement::Inside)
+                }
+            }
+            (false, true, true) => {
+                if t <= 0.65 {
+                    Some(DropPlacement::Inside)
+                } else {
+                    Some(DropPlacement::After)
+                }
+            }
+            (true, false, false) => Some(DropPlacement::Before),
+            (false, true, false) => Some(DropPlacement::After),
+            (false, false, true) => Some(DropPlacement::Inside),
+            (false, false, false) => None,
+        }
+    }
+}
+
+/// Axis used to split a `drop-zone` into `Before` / `Inside` / `After` (`drop-axis`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DropAxis {
+    #[default]
+    Auto,
+    Horizontal,
+    Vertical,
+}
+
+/// Host-supplied theme chrome colors for built-in scrollbars, sticky edge shadows,
+/// and drag-and-drop indicators/ghosts (updated in 0 Roc turns on theme change).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneChromeColors {
+    pub scroll_thumb: Color,
+    pub scroll_thumb_hover: Color,
+    pub scroll_thumb_pressed: Color,
+    pub scroll_track: Color,
+    pub sticky_shadow: Color,
+    /// When true (High Contrast), draw a crisp 1 DIP solid hairline instead of a soft gradient.
+    pub sticky_hairline: bool,
+    pub dnd_indicator: Color,
+    pub dnd_target_fill: Color,
+    pub dnd_ghost_border: Color,
+    pub dnd_ghost_bg: Color,
+    pub dnd_ghost_text: Color,
+}
+
+impl SceneChromeColors {
+    /// Construct a `peniko::Color` from straight-alpha RGBA8 bytes (convenience
+    /// helper for hosts without a direct `peniko` dependency).
+    #[must_use]
+    pub const fn rgba8(r: u8, g: u8, b: u8, a: u8) -> Color {
+        Color::from_rgba8(r, g, b, a)
+    }
+}
+
+impl Default for SceneChromeColors {
+    fn default() -> Self {
+        Self {
+            scroll_thumb: Color::from_rgba8(0x00, 0x00, 0x00, 0x72),
+            scroll_thumb_hover: Color::from_rgba8(0x00, 0x00, 0x00, 0x99),
+            scroll_thumb_pressed: Color::from_rgba8(0x00, 0x00, 0x00, 0xBD),
+            scroll_track: Color::from_rgba8(0x00, 0x00, 0x00, 0x0A),
+            sticky_shadow: Color::from_rgba8(0x00, 0x00, 0x00, 0x18),
+            sticky_hairline: false,
+            dnd_indicator: Color::from_rgba8(0x00, 0x5F, 0xB8, 0xFF),
+            dnd_target_fill: Color::from_rgba8(0x00, 0x5F, 0xB8, 0x1A),
+            dnd_ghost_border: Color::from_rgba8(0x00, 0x00, 0x00, 0x24),
+            dnd_ghost_bg: Color::from_rgba8(0xF9, 0xF9, 0xF9, 0xF0),
+            dnd_ghost_text: Color::from_rgba8(0x00, 0x00, 0x00, 0xE4),
+        }
+    }
 }
 
 /// Horizontal alignment for `prim-text` (`text-align` wire attr).
@@ -803,12 +1011,50 @@ pub enum SceneEvent {
     },
     Scroll {
         node: NodeId,
-        x: f32,
-        y: f32,
-        view_w: f32,
-        view_h: f32,
-        content_w: f32,
-        content_h: f32,
+        x: f64,
+        y: f64,
+        view_w: f64,
+        view_h: f64,
+        content_w: f64,
+        content_h: f64,
+    },
+    /// Discrete virtual viewport window update (`viewport-window`, comma-delimited).
+    ViewportWindow {
+        node: NodeId,
+        start: u64,
+        count: u64,
+        total: u64,
+        scroll_y: f64,
+        view_height: f64,
+    },
+    /// In-scene drag initiated after crossing `drag-threshold` (`drag-start`).
+    DragStart {
+        node: NodeId,
+        source_key: String,
+        channel: String,
+    },
+    /// Discrete drop-zone hover slot change (`drag-over`).
+    DragOver {
+        node: NodeId,
+        source_key: String,
+        target_key: String,
+        channel: String,
+        placement: DropPlacement,
+    },
+    /// In-scene drop committed on a valid accepting drop-zone (`drop`).
+    Drop {
+        node: NodeId,
+        source_key: String,
+        target_key: String,
+        channel: String,
+        placement: DropPlacement,
+    },
+    /// Terminal drag completion paired 1:1 with `DragStart` (`drag-end`).
+    DragEnd {
+        node: NodeId,
+        source_key: String,
+        channel: String,
+        accepted: bool,
     },
     A11yAction {
         node: NodeId,

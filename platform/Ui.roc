@@ -2246,8 +2246,8 @@ scroll_axis_word = |axis| match axis {
 
 grid_columns_word : Ui.GridColumns -> Str
 grid_columns_word = |columns| match columns {
-	FixedColumns(count) => "fixed:${count.max(1).to_str()}"
-	AutoFill({ min_width }) => "auto-fill:${min_width.max(1).to_str()}"
+	FixedColumns(count) => "repeat(${count.max(1).min(128).to_str()},minmax(0px,1fr))"
+	AutoFill({ min_width }) => "repeat(auto-fill,minmax(${min_width.max(1).to_str()}px,1fr))"
 }
 
 split_orientation_word : Ui.SplitOrientation -> Str
@@ -2323,7 +2323,12 @@ expect {
 		and sizes == ["natural", "240", "fill"]
 		and heights == ["auto", "320", "fill"]
 		and axes == ["vertical", "horizontal", "both"]
-		and grids == ["fixed:3", "fixed:1", "auto-fill:220", "auto-fill:1"]
+		and grids == [
+			"repeat(3,minmax(0px,1fr))",
+			"repeat(1,minmax(0px,1fr))",
+			"repeat(auto-fill,minmax(220px,1fr))",
+			"repeat(auto-fill,minmax(1px,1fr))",
+		]
 		and dividers == ["horizontal", "vertical"]
 		and splits == ["horizontal", "vertical"]
 }

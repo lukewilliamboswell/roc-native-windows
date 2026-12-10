@@ -74,6 +74,30 @@ pub(crate) fn find_host_containing_node(node: NodeId) -> Option<Rc<RefCell<Scene
     })
 }
 
+/// Dispatch a queued `ServiceCommand(122)` (`scene_scroll`) to whichever live
+/// `SceneHost` owns `cmd.target()`. Returns `true` if a matching target was found.
+pub(crate) fn dispatch_scroll_command(cmd: &super::SceneScrollCommand) -> bool {
+    let target = cmd.target();
+    let host = SCENE_HOSTS.with(|map| {
+        for weak in map.borrow().values() {
+            if let Some(rc) = weak.upgrade()
+                && rc.try_borrow().is_ok_and(|h| h.has_scroll_target(target))
+            {
+                return Some(rc);
+            }
+        }
+        None
+    });
+    let Some(host) = host else {
+        return false;
+    };
+    if let Ok(mut h) = host.try_borrow_mut() {
+        h.execute_scroll_command(cmd)
+    } else {
+        false
+    }
+}
+
 impl SceneHost {
     /// Bind the owning HWND onto the internal `Compositor` so offscreen
     /// `capture_bgra` calls can resolve baked window shader backdrops even
@@ -118,7 +142,7 @@ impl SceneHost {
             .map_or(0.0, |node| {
                 let own = node.abs_rect.height() as f32;
                 if node.kind == NodeKind::Scroll {
-                    node.content_h.max(own)
+                    (node.content_h as f32).max(own)
                 } else {
                     own
                 }
@@ -454,6 +478,7 @@ impl SceneHost {
                         self.tokenized_nodes.remove(&id);
                     }
                     self.synced_attrs.insert(id, next_attrs);
+                    self.update_scroll_target_index(id);
                     if density_changed {
                         let children: Vec<NodeId> = self
                             .scene

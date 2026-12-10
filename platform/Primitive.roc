@@ -41,8 +41,44 @@ Primitive := [].{
 	## Positioning mode (`layout-pos`).
 	Position : [Relative, Absolute]
 
-	## CSS Grid column track specification (`layout-grid-columns`).
-	GridColumns : [NoGrid, FixedColumns(U32), AutoFill(F32)]
+	## Minimum track sizing function inside `MinMax`.
+	GridTrackMin : [MinPx(F32), MinPct(F32), MinAuto, MinContent, MaxContent]
+
+	## Maximum track sizing function inside `MinMax`.
+	GridTrackMax : [MaxPx(F32), MaxPct(F32), MaxFr(F32), MaxAuto, MinContent, MaxContent]
+
+	## Track sizing function valid inside `repeat(...)`.
+	GridTrackSimple : [SimplePx(F32), SimplePct(F32), SimpleFr(F32), SimpleAuto, SimpleMinMax(GridTrackMin, GridTrackMax)]
+
+	## One track sizing function in a CSS Grid template (`layout-grid-tracks` / `layout-grid-row-tracks`).
+	GridTrack : [
+		Px(F32),
+		Pct(F32),
+		Fr(F32),
+		Auto,
+		MinContent,
+		MaxContent,
+		MinMax(GridTrackMin, GridTrackMax),
+		RepeatFixed(U16, GridTrackSimple),
+		RepeatAutoFill(GridTrackSimple),
+		RepeatAutoFit(GridTrackSimple),
+	]
+
+	## Optional 1-based explicit grid line placement (`layout-grid-col-start` / `layout-grid-row-start`).
+	GridLine : [AutoPlace, Line(U16)]
+
+	## Sticky pinning edges within the nearest enclosing `prim-scroll` (`layout-sticky`).
+	StickyEdge : [
+		NotSticky,
+		StickyTop,
+		StickyBottom,
+		StickyLeft,
+		StickyRight,
+		StickyTopLeft,
+		StickyTopRight,
+		StickyBottomLeft,
+		StickyBottomRight,
+	]
 
 	## Layout properties shared by all `prim-*` elements.
 	Layout := {
@@ -66,7 +102,13 @@ Primitive := [].{
 		inset : Insets ?? Insets.{ top: Auto, right: Auto, bottom: Auto, left: Auto },
 		wrap : Bool ?? Bool.False,
 		stack_below : F32 ?? 0.0,
-		grid_columns : GridColumns ?? NoGrid,
+		grid_tracks : List(GridTrack) ?? [],
+		grid_row_tracks : List(GridTrack) ?? [],
+		grid_col_start : GridLine ?? AutoPlace,
+		grid_col_span : U16 ?? 1,
+		grid_row_start : GridLine ?? AutoPlace,
+		grid_row_span : U16 ?? 1,
+		sticky : StickyEdge ?? NotSticky,
 		row_gap : F32 ?? 0.0,
 		col_gap : F32 ?? 0.0,
 
@@ -541,6 +583,96 @@ Primitive := [].{
 
 	## Decoding error for `wheel` payloads (`<dx>,<dy>,<mods>`).
 	WheelDecodeError : [WrongFieldCount(U64), InvalidDelta(WheelField, FloatError), InvalidMods([UnknownModifier(Str)])]
+
+	## Visual policy for built-in Fluent 2 scrollbars on `prim-scroll` (`scrollbar-mode`).
+	ScrollbarMode : [Overlay, Gutter, Hidden]
+
+	## Vertical alignment when jumping to a row index via `scene_scroll` (`ServiceCommand(122)`).
+	ScrollAlign : [Nearest, Start, Center, End]
+
+	## Motion policy for programmatic scroll commands.
+	ScrollBehavior : [Instant, Smooth]
+
+	## Discrete window update emitted by a virtual `prim-scroll` (`viewport-window`).
+	ViewportWindowEvent := {
+		start : U64,
+		count : U64,
+		total : U64,
+		scroll_y : F64,
+		view_height : F64,
+	}.{
+		is_eq : _
+	}
+
+	## Field within a `viewport-window` wire payload that failed to decode.
+	ViewportWindowField : [Start, Count, Total, ScrollY, ViewHeight]
+
+	## Structured decode error for `viewport-window` wire payloads.
+	ViewportWindowError : [
+		WrongFieldCount(U64),
+		InvalidUnsigned(ViewportWindowField, Str),
+		InvalidFloat(ViewportWindowField, FloatError),
+	]
+
+	## Movement constraint for the floating drag ghost (`drag-axis`).
+	DragAxis : [BothAxes, HorizontalOnly, VerticalOnly]
+
+	## Visual representation drawn by `host-scene` while dragging (`drag-ghost`).
+	DragGhost : [CloneNode, CompactPill(Str), NoGhost]
+
+	## Discrete drop slot relative to the hovered `drop-zone`.
+	DropPlacement : [Before, After, Inside]
+
+	## Allowed drop placements on a `drop-zone` (`drop-modes`).
+	DropModes : [BeforeAfter, InsideOnly, BeforeAfterInside]
+
+	## Axis used to split a `drop-zone` into `Before` / `Inside` / `After` (`drop-axis`).
+	DropAxis : [AutoAxis, VerticalSplit, HorizontalSplit]
+
+	## Payload emitted on `drag-start`.
+	DragStartEvent := { source_key : Str, channel : Str }.{
+		is_eq : _
+	}
+
+	## Payload emitted on `drag-over` (discrete — only when target or placement changes).
+	DragOverEvent := {
+		source_key : Str,
+		target_key : Str,
+		channel : Str,
+		placement : DropPlacement,
+	}.{
+		is_eq : _
+	}
+
+	## Payload emitted on `drop`.
+	DropEvent := {
+		source_key : Str,
+		target_key : Str,
+		channel : Str,
+		placement : DropPlacement,
+	}.{
+		is_eq : _
+	}
+
+	## Payload emitted on `drag-end`.
+	DragEndEvent := {
+		source_key : Str,
+		channel : Str,
+		outcome : [Accepted, Cancelled],
+	}.{
+		is_eq : _
+	}
+
+	## Field within a drag-and-drop payload that was unexpectedly empty.
+	DragDropField : [SourceKey, TargetKey, Channel]
+
+	## Structured decode error for NUL-delimited drag-and-drop wire payloads.
+	DragDropError : [
+		WrongFieldCount(U64),
+		EmptyField(DragDropField),
+		UnknownPlacement(Str),
+		UnknownOutcome(Str),
+	]
 
 	## Input attributes and event listeners shared by interactive primitives.
 	Input(ctx) := {
@@ -1230,6 +1362,10 @@ Primitive := [].{
 		append_static_a11y_attrs(List.with_capacity(4), a11y)
 	}
 
+	## Encode reactive [A11y] signal attributes.
+	a11y_attrs : Signal(ctx, A11y) -> List(Attr(ctx))
+	a11y_attrs = |sig| append_a11y_attrs([], sig)
+
 	## Encode only non-default [ShapePaint] fields and non-empty token/state fields as static `Engine.attr` values (0 signal holes).
 	static_shape_paint_attrs : ShapePaint -> List(Attr(ctx))
 	static_shape_paint_attrs = |shape_paint| append_static_shape_paint_attrs(List.with_capacity(6), shape_paint)
@@ -1752,6 +1888,96 @@ Primitive := [].{
 		}
 	}
 
+	## Nominal props for `ServiceCommand(122)` mode 0 (`ToIndex`).
+	ScrollToIndexProps := {
+		target : Str,
+		index : U64,
+		align : ScrollAlign ?? Nearest,
+		behavior : ScrollBehavior ?? Instant,
+	}
+
+	## Nominal props for `ServiceCommand(122)` mode 1 (`ToOffset`).
+	ScrollToOffsetProps := {
+		target : Str,
+		x : [KeepOffset, Offset(F64)] ?? KeepOffset,
+		y : [KeepOffset, Offset(F64)] ?? KeepOffset,
+		behavior : ScrollBehavior ?? Instant,
+	}
+
+	## Nominal props for `ServiceCommand(122)` mode 2 (`ByDelta`).
+	ScrollByDeltaProps := {
+		target : Str,
+		dx : F64 ?? 0.0,
+		dy : F64 ?? 0.0,
+		behavior : ScrollBehavior ?? Instant,
+	}
+
+	## Encode `ServiceCommand(122)` (`scene_scroll`) mode 0 (`ToIndex`) binary payload.
+	scene_scroll_to_index_payload : ScrollToIndexProps -> List(U8)
+	scene_scroll_to_index_payload = |props| {
+		align_byte = match props.align {
+			Nearest => 0
+			Start => 1
+			Center => 2
+			End => 3
+		}
+		behavior_byte = encode_scroll_behavior_byte(props.behavior)
+		ServiceWire.put_u64(ServiceWire.put_str([0], props.target), props.index)
+			.append(align_byte)
+			.append(behavior_byte)
+	}
+
+	## Encode `ServiceCommand(122)` (`scene_scroll`) mode 1 (`ToOffset`) binary payload.
+	scene_scroll_to_offset_payload : ScrollToOffsetProps -> List(U8)
+	scene_scroll_to_offset_payload = |props| {
+		(x_bit, x_val) = match props.x {
+			KeepOffset => (0.U8, 0.0.F64)
+			Offset(v) => (1.U8, v)
+		}
+		(y_bit, y_val) = match props.y {
+			KeepOffset => (0.U8, 0.0.F64)
+			Offset(v) => (2.U8, v)
+		}
+		mask = x_bit + y_bit
+		base = ServiceWire.put_str([1], props.target).append(mask)
+		with_x = ServiceWire.put_u64(base, x_val.to_bits())
+		with_y = ServiceWire.put_u64(with_x, y_val.to_bits())
+		with_y.append(encode_scroll_behavior_byte(props.behavior))
+	}
+
+	## Encode `ServiceCommand(122)` (`scene_scroll`) mode 2 (`ByDelta`) binary payload.
+	scene_scroll_by_delta_payload : ScrollByDeltaProps -> List(U8)
+	scene_scroll_by_delta_payload = |props| {
+		base = ServiceWire.put_str([2], props.target)
+		with_dx = ServiceWire.put_u64(base, props.dx.to_bits())
+		with_dy = ServiceWire.put_u64(with_dx, props.dy.to_bits())
+		with_dy.append(encode_scroll_behavior_byte(props.behavior))
+	}
+
+	## Service kind `122` command scrolling a virtual `prim-scroll` to row `index`.
+	scroll_to_index_command : ScrollToIndexProps -> Engine.Command
+	scroll_to_index_command = |props| EngineHost.service_command({
+		kind: scene_scroll_kind,
+		payload: Primitive.scene_scroll_to_index_payload(props),
+		handles: [],
+	})
+
+	## Service kind `122` command scrolling a `prim-scroll` to exact `F64` DIP offsets.
+	scroll_to_offset_command : ScrollToOffsetProps -> Engine.Command
+	scroll_to_offset_command = |props| EngineHost.service_command({
+		kind: scene_scroll_kind,
+		payload: Primitive.scene_scroll_to_offset_payload(props),
+		handles: [],
+	})
+
+	## Service kind `122` command scrolling a `prim-scroll` by `(dx, dy)` DIPs.
+	scroll_by_delta_command : ScrollByDeltaProps -> Engine.Command
+	scroll_by_delta_command = |props| EngineHost.service_command({
+		kind: scene_scroll_kind,
+		payload: Primitive.scene_scroll_by_delta_payload(props),
+		handles: [],
+	})
+
 	## Attribute when a per-mark column has at most 256 entries and encodes to
 	## at most 16 KiB, otherwise the binary slot.
 	column_transport : U64, U64 -> Transport
@@ -1865,12 +2091,66 @@ Primitive := [].{
 		Absolute => "absolute"
 	}
 
-	## `fixed:<N>` or `auto-fill:<min_w>`, or absent when not a grid.
-	encode_grid_columns : GridColumns -> [Absent, Present(Str)]
-	encode_grid_columns = |cols| match cols {
-		NoGrid => Absent
-		FixedColumns(count) => if (count > 0) Present("fixed:${count.to_str()}") else Absent
-		AutoFill(min_w) => if (min_w > 0.0) Present("auto-fill:${min_w.to_str()}") else Absent
+	## Encode a list of typed CSS Grid tracks into the `layout-grid-tracks` grammar.
+	encode_grid_tracks : List(GridTrack) -> Str
+	encode_grid_tracks = |tracks| Str.join_with(tracks.map(encode_one_grid_track), " ")
+
+	## Encode a list of CSS Grid tracks as an optional attribute presence.
+	encode_grid_tracks_presence : List(GridTrack) -> [Absent, Present(Str)]
+	encode_grid_tracks_presence = |tracks| if (tracks.is_empty()) Absent else Present(Primitive.encode_grid_tracks(tracks))
+
+	## Encode `StickyEdge` to its `layout-sticky` wire word (or `Absent` when `NotSticky`).
+	encode_sticky_edge : StickyEdge -> [Absent, Present(Str)]
+	encode_sticky_edge = |edge| match edge {
+		NotSticky => Absent
+		StickyTop => Present("top")
+		StickyBottom => Present("bottom")
+		StickyLeft => Present("left")
+		StickyRight => Present("right")
+		StickyTopLeft => Present("top-left")
+		StickyTopRight => Present("top-right")
+		StickyBottomLeft => Present("bottom-left")
+		StickyBottomRight => Present("bottom-right")
+	}
+
+	## Encode `ScrollbarMode` to its `scrollbar-mode` wire word.
+	encode_scrollbar_mode : ScrollbarMode -> Str
+	encode_scrollbar_mode = |mode| match mode {
+		Overlay => "overlay"
+		Gutter => "gutter"
+		Hidden => "hidden"
+	}
+
+	## Encode `DragAxis` to its `drag-axis` wire word.
+	encode_drag_axis : DragAxis -> Str
+	encode_drag_axis = |axis| match axis {
+		BothAxes => "both"
+		HorizontalOnly => "x"
+		VerticalOnly => "y"
+	}
+
+	## Encode `DragGhost` to its `drag-ghost` wire word.
+	encode_drag_ghost : DragGhost -> Str
+	encode_drag_ghost = |ghost| match ghost {
+		CloneNode => "clone"
+		CompactPill(label) => "pill:${label}"
+		NoGhost => "none"
+	}
+
+	## Encode `DropModes` to its `drop-modes` wire word.
+	encode_drop_modes : DropModes -> Str
+	encode_drop_modes = |modes| match modes {
+		BeforeAfter => "before,after"
+		InsideOnly => "inside"
+		BeforeAfterInside => "before,after,inside"
+	}
+
+	## Encode `DropAxis` to its `drop-axis` wire word.
+	encode_drop_axis : DropAxis -> Str
+	encode_drop_axis = |axis| match axis {
+		AutoAxis => "auto"
+		VerticalSplit => "y"
+		HorizontalSplit => "x"
 	}
 
 	encode_border_width : BorderWidth -> Str
@@ -2382,6 +2662,108 @@ Primitive := [].{
 		}
 	}
 
+	## Decode `start,count,total,scroll_y,view_height` into a [ViewportWindowEvent].
+	decode_viewport_window : Str -> Try(ViewportWindowEvent, ViewportWindowError)
+	decode_viewport_window = |payload| {
+		parts = payload.split_on(",")
+		match parts {
+			[start_s, count_s, total_s, sy_s, vh_s] => {
+				start = U64.from_str(start_s) ? |_| InvalidUnsigned(Start, start_s)
+				count = U64.from_str(count_s) ? |_| InvalidUnsigned(Count, count_s)
+				total = U64.from_str(total_s) ? |_| InvalidUnsigned(Total, total_s)
+				scroll_y = parse_finite_f64(sy_s) ? |err| InvalidFloat(ScrollY, err)
+				view_height = parse_finite_f64(vh_s) ? |err| InvalidFloat(ViewHeight, err)
+				Ok(ViewportWindowEvent.{ start, count, total, scroll_y, view_height })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode NUL-delimited `drag-start` payload (`source_key\0channel`).
+	decode_drag_start : Str -> Try(DragStartEvent, DragDropError)
+	decode_drag_start = |payload| {
+		parts = payload.split_on("\u(0000)")
+		match parts {
+			[source_key, channel] => {
+				if source_key.is_empty() {
+					return Err(EmptyField(SourceKey))
+				}
+				if channel.is_empty() {
+					return Err(EmptyField(Channel))
+				}
+				Ok(DragStartEvent.{ source_key, channel })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode NUL-delimited `drag-over` payload (`source_key\0target_key\0channel\0placement`).
+	decode_drag_over : Str -> Try(DragOverEvent, DragDropError)
+	decode_drag_over = |payload| {
+		parts = payload.split_on("\u(0000)")
+		match parts {
+			[source_key, target_key, channel, place_s] => {
+				if source_key.is_empty() {
+					return Err(EmptyField(SourceKey))
+				}
+				if target_key.is_empty() {
+					return Err(EmptyField(TargetKey))
+				}
+				if channel.is_empty() {
+					return Err(EmptyField(Channel))
+				}
+				placement = decode_drop_placement(place_s)?
+				Ok(DragOverEvent.{ source_key, target_key, channel, placement })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode NUL-delimited `drop` payload (`source_key\0target_key\0channel\0placement`).
+	decode_drop : Str -> Try(DropEvent, DragDropError)
+	decode_drop = |payload| {
+		parts = payload.split_on("\u(0000)")
+		match parts {
+			[source_key, target_key, channel, place_s] => {
+				if source_key.is_empty() {
+					return Err(EmptyField(SourceKey))
+				}
+				if target_key.is_empty() {
+					return Err(EmptyField(TargetKey))
+				}
+				if channel.is_empty() {
+					return Err(EmptyField(Channel))
+				}
+				placement = decode_drop_placement(place_s)?
+				Ok(DropEvent.{ source_key, target_key, channel, placement })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode NUL-delimited `drag-end` payload (`source_key\0channel\0accepted|cancelled`).
+	decode_drag_end : Str -> Try(DragEndEvent, DragDropError)
+	decode_drag_end = |payload| {
+		parts = payload.split_on("\u(0000)")
+		match parts {
+			[source_key, channel, outcome_s] => {
+				if source_key.is_empty() {
+					return Err(EmptyField(SourceKey))
+				}
+				if channel.is_empty() {
+					return Err(EmptyField(Channel))
+				}
+				outcome = match outcome_s {
+					"accepted" => Ok(Accepted)
+					"cancelled" => Ok(Cancelled)
+					_ => Err(UnknownOutcome(outcome_s))
+				}?
+				Ok(DragEndEvent.{ source_key, channel, outcome })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
 	## Decode a `mark-*` payload
 	## (`layer|id|world_x|world_y|dip_x|dip_y|button|mods|pointer`).
 	decode_mark : MarkEventKind, Str -> Try(MarkEvent, MarkDecodeError)
@@ -2728,10 +3110,44 @@ append_static_layout_attrs = |attrs, l| {
 	if l.stack_below > 0.0 {
 		$out = $out.append(Engine.attr("layout-stack-below", l.stack_below.to_str()))
 	}
-	match Primitive.encode_grid_columns(l.grid_columns) {
+	match Primitive.encode_grid_tracks_presence(l.grid_tracks) {
 		Absent => {}
-		Present(cols) => {
-			$out = $out.append(Engine.attr("layout-grid-columns", cols))
+		Present(tracks) => {
+			$out = $out.append(Engine.attr("layout-grid-tracks", tracks))
+		}
+	}
+	match Primitive.encode_grid_tracks_presence(l.grid_row_tracks) {
+		Absent => {}
+		Present(tracks) => {
+			$out = $out.append(Engine.attr("layout-grid-row-tracks", tracks))
+		}
+	}
+	match l.grid_col_start {
+		AutoPlace => {}
+		Line(n) => {
+			if n >= 1 {
+				$out = $out.append(Engine.attr("layout-grid-col-start", n.to_str()))
+			}
+		}
+	}
+	if l.grid_col_span > 1 {
+		$out = $out.append(Engine.attr("layout-grid-col-span", l.grid_col_span.to_str()))
+	}
+	match l.grid_row_start {
+		AutoPlace => {}
+		Line(n) => {
+			if n >= 1 {
+				$out = $out.append(Engine.attr("layout-grid-row-start", n.to_str()))
+			}
+		}
+	}
+	if l.grid_row_span > 1 {
+		$out = $out.append(Engine.attr("layout-grid-row-span", l.grid_row_span.to_str()))
+	}
+	match Primitive.encode_sticky_edge(l.sticky) {
+		Absent => {}
+		Present(edge) => {
+			$out = $out.append(Engine.attr("layout-sticky", edge))
 		}
 	}
 	if l.row_gap > 0.0 {
@@ -3311,7 +3727,33 @@ append_layout_attrs = |attrs, sig| {
 	$out = $out.append(Engine.attr_presence("layout-inset", sig.map(|l| if (has_any_inset(l.inset)) Present(Primitive.encode_insets(l.inset)) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-wrap", sig.map(|l| if (l.wrap) Present("wrap") else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-stack-below", sig.map(|l| if (l.stack_below > 0.0) Present(l.stack_below.to_str()) else Absent)))
-	$out = $out.append(Engine.attr_presence("layout-grid-columns", sig.map(|l| Primitive.encode_grid_columns(l.grid_columns))))
+	$out = $out.append(Engine.attr_presence("layout-grid-tracks", sig.map(|l| Primitive.encode_grid_tracks_presence(l.grid_tracks))))
+	$out = $out.append(Engine.attr_presence("layout-grid-row-tracks", sig.map(|l| Primitive.encode_grid_tracks_presence(l.grid_row_tracks))))
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-grid-col-start",
+			sig.map(
+				|l| match l.grid_col_start {
+					AutoPlace => Absent
+					Line(n) => if (n >= 1) Present(n.to_str()) else Absent
+				},
+			),
+		),
+	)
+	$out = $out.append(Engine.attr_presence("layout-grid-col-span", sig.map(|l| if (l.grid_col_span > 1) Present(l.grid_col_span.to_str()) else Absent)))
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-grid-row-start",
+			sig.map(
+				|l| match l.grid_row_start {
+					AutoPlace => Absent
+					Line(n) => if (n >= 1) Present(n.to_str()) else Absent
+				},
+			),
+		),
+	)
+	$out = $out.append(Engine.attr_presence("layout-grid-row-span", sig.map(|l| if (l.grid_row_span > 1) Present(l.grid_row_span.to_str()) else Absent)))
+	$out = $out.append(Engine.attr_presence("layout-sticky", sig.map(|l| Primitive.encode_sticky_edge(l.sticky))))
 	$out = $out.append(Engine.attr_presence("layout-row-gap", sig.map(|l| if (l.row_gap > 0.0) Present(l.row_gap.to_str()) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-col-gap", sig.map(|l| if (l.col_gap > 0.0) Present(l.col_gap.to_str()) else Absent)))
 	$out
@@ -3779,6 +4221,65 @@ append_input_attrs = |attrs, input| {
 ## Service kind of `prim-layer` buffer slot updates.
 bind_buffer_kind : U16
 bind_buffer_kind = 121
+
+scene_scroll_kind : U16
+scene_scroll_kind = 122
+
+encode_scroll_behavior_byte : Primitive.ScrollBehavior -> U8
+encode_scroll_behavior_byte = |b| match b {
+	Instant => 0
+	Smooth => 1
+}
+
+encode_grid_track_min : Primitive.GridTrackMin -> Str
+encode_grid_track_min = |t| match t {
+	MinPx(v) => "${v.to_str()}px"
+	MinPct(p) => "${p.to_str()}%"
+	MinAuto => "auto"
+	MinContent => "min-content"
+	MaxContent => "max-content"
+}
+
+encode_grid_track_max : Primitive.GridTrackMax -> Str
+encode_grid_track_max = |t| match t {
+	MaxPx(v) => "${v.to_str()}px"
+	MaxPct(p) => "${p.to_str()}%"
+	MaxFr(v) => "${v.to_str()}fr"
+	MaxAuto => "auto"
+	MinContent => "min-content"
+	MaxContent => "max-content"
+}
+
+encode_grid_track_simple : Primitive.GridTrackSimple -> Str
+encode_grid_track_simple = |t| match t {
+	SimplePx(v) => "${v.to_str()}px"
+	SimplePct(p) => "${p.to_str()}%"
+	SimpleFr(v) => "${v.to_str()}fr"
+	SimpleAuto => "auto"
+	SimpleMinMax(mn, mx) => "minmax(${encode_grid_track_min(mn)},${encode_grid_track_max(mx)})"
+}
+
+encode_one_grid_track : Primitive.GridTrack -> Str
+encode_one_grid_track = |t| match t {
+	Px(v) => "${v.to_str()}px"
+	Pct(p) => "${p.to_str()}%"
+	Fr(v) => "${v.to_str()}fr"
+	Auto => "auto"
+	MinContent => "min-content"
+	MaxContent => "max-content"
+	MinMax(mn, mx) => "minmax(${encode_grid_track_min(mn)},${encode_grid_track_max(mx)})"
+	RepeatFixed(n, inner) => "repeat(${n.max(1).to_str()},${encode_grid_track_simple(inner)})"
+	RepeatAutoFill(inner) => "repeat(auto-fill,${encode_grid_track_simple(inner)})"
+	RepeatAutoFit(inner) => "repeat(auto-fit,${encode_grid_track_simple(inner)})"
+}
+
+decode_drop_placement : Str -> Try(Primitive.DropPlacement, Primitive.DragDropError)
+decode_drop_placement = |word| match word {
+	"before" => Ok(Before)
+	"after" => Ok(After)
+	"inside" => Ok(Inside)
+	_ => Err(UnknownPlacement(word))
+}
 
 ## `canvas-world` when the attribute is absent.
 default_world : Geometry.WorldRect
@@ -4650,11 +5151,20 @@ expect {
 		and bytes > 0
 }
 
-## CSS Grid columns and dual-axis gap fields preserve defaults, encode cleanly, and mount.
+## CSS Grid track templates, sticky edges, and dual-axis gap fields preserve defaults, encode cleanly, and mount.
 expect {
 	defaults = Primitive.Layout.{}
-	fixed = Primitive.Layout.{ grid_columns: FixedColumns(3), col_gap: 12.0, row_gap: 8.0 }
-	auto_fill = Primitive.Layout.{ grid_columns: AutoFill(120.0), col_gap: 16.0, row_gap: 10.0 }
+	fixed = Primitive.Layout.{
+		grid_tracks: [RepeatFixed(3, SimpleMinMax(MinPx(0.0), MaxFr(1.0)))],
+		col_gap: 12.0,
+		row_gap: 8.0,
+	}
+	auto_fill = Primitive.Layout.{
+		grid_tracks: [RepeatAutoFill(SimpleMinMax(MinPx(120.0), MaxFr(1.0)))],
+		col_gap: 16.0,
+		row_gap: 10.0,
+		sticky: StickyTopLeft,
+	}
 	bytes = Engine.mounts(
 		Engine.program(
 			|| Primitive.box(
@@ -4663,17 +5173,55 @@ expect {
 			),
 		),
 	)
-	defaults.grid_columns == NoGrid
+	defaults.grid_tracks == []
+		and defaults.sticky == NotSticky
 		and defaults.row_gap == 0.0
 		and defaults.col_gap == 0.0
-		and Primitive.encode_grid_columns(NoGrid) == Absent
-		and Primitive.encode_grid_columns(FixedColumns(3)) == Present("fixed:3")
-		and Primitive.encode_grid_columns(FixedColumns(0)) == Absent
-		and Primitive.encode_grid_columns(AutoFill(120.0)) == Present("auto-fill:120")
-		and Primitive.encode_grid_columns(AutoFill(0.0)) == Absent
+		and Primitive.encode_grid_tracks_presence([]) == Absent
+		and Primitive.encode_grid_tracks([Px(36.0), MinMax(MinPx(120.0), MaxFr(1.0)), Auto, Pct(25.0), MinContent, MaxContent]) == "36px minmax(120px,1fr) auto 25% min-content max-content"
+		and Primitive.encode_grid_tracks([RepeatFixed(3, SimpleFr(1.0)), RepeatAutoFill(SimpleMinMax(MinPx(120.0), MaxFr(1.0))), RepeatAutoFit(SimplePx(80.0))]) == "repeat(3,1fr) repeat(auto-fill,minmax(120px,1fr)) repeat(auto-fit,80px)"
+		and Primitive.encode_sticky_edge(NotSticky) == Absent
+		and Primitive.encode_sticky_edge(StickyTopLeft) == Present("top-left")
 		and fixed.col_gap == 12.0
 		and fixed.row_gap == 8.0
 		and bytes > 0
+}
+
+## Virtual scroll viewport-window, NUL-delimited DnD codecs, and ServiceCommand(122) binary framing round-trip cleanly.
+expect {
+	win_ok = Primitive.decode_viewport_window("49994,22,100000,1600000.5,640")
+	win_bad_count = Primitive.decode_viewport_window("0,10,20")
+	win_bad_u64 = Primitive.decode_viewport_window("-1,10,20,0,640")
+	win_bad_f64 = Primitive.decode_viewport_window("0,10,20,nan,640")
+
+	ds_ok = Primitive.decode_drag_start("row,1\u(0000)dg-row")
+	ds_empty = Primitive.decode_drag_start("\u(0000)dg-row")
+	do_ok = Primitive.decode_drag_over("row-1\u(0000)row-2\u(0000)dg-row\u(0000)before")
+	drop_ok = Primitive.decode_drop("row-1\u(0000)row-2\u(0000)dg-row\u(0000)inside")
+	drop_bad = Primitive.decode_drop("row-1\u(0000)row-2\u(0000)dg-row\u(0000)diagonal")
+	de_acc = Primitive.decode_drag_end("row-1\u(0000)dg-row\u(0000)accepted")
+	de_can = Primitive.decode_drag_end("row-1\u(0000)dg-row\u(0000)cancelled")
+	de_bad = Primitive.decode_drag_end("row-1\u(0000)dg-row\u(0000)maybe")
+
+	idx_payload = Primitive.scene_scroll_to_index_payload({ target: "g", index: 500, align: Center, behavior: Smooth })
+	off_payload = Primitive.scene_scroll_to_offset_payload({ target: "g", x: KeepOffset, y: Offset(128.0), behavior: Instant })
+	delta_payload = Primitive.scene_scroll_by_delta_payload({ target: "g", dx: 0.0, dy: 48.0, behavior: Instant })
+
+	win_ok == Ok(Primitive.ViewportWindowEvent.{ start: 49994, count: 22, total: 100000, scroll_y: 1600000.5, view_height: 640.0 })
+		and win_bad_count == Err(WrongFieldCount(3))
+		and win_bad_u64 == Err(InvalidUnsigned(Start, "-1"))
+		and win_bad_f64.is_err()
+		and ds_ok == Ok(Primitive.DragStartEvent.{ source_key: "row,1", channel: "dg-row" })
+		and ds_empty == Err(EmptyField(SourceKey))
+		and do_ok == Ok(Primitive.DragOverEvent.{ source_key: "row-1", target_key: "row-2", channel: "dg-row", placement: Before })
+		and drop_ok == Ok(Primitive.DropEvent.{ source_key: "row-1", target_key: "row-2", channel: "dg-row", placement: Inside })
+		and drop_bad == Err(UnknownPlacement("diagonal"))
+		and de_acc == Ok(Primitive.DragEndEvent.{ source_key: "row-1", channel: "dg-row", outcome: Accepted })
+		and de_can == Ok(Primitive.DragEndEvent.{ source_key: "row-1", channel: "dg-row", outcome: Cancelled })
+		and de_bad == Err(UnknownOutcome("maybe"))
+		and idx_payload.len() == 16
+		and off_payload.len() == 24
+		and delta_payload.len() == 23
 }
 
 ## `Primitive.image` encodes `image-fit` words and mounts cleanly with layout, paint, a11y, input, reference, and extra attrs.
@@ -4789,7 +5337,7 @@ expect {
 		inset: Primitive.Insets.{ top: Px(4.0), right: Auto, bottom: Px(8.0), left: Pct(10.0) },
 		wrap: Bool.True,
 		stack_below: 640.0,
-		grid_columns: FixedColumns(3),
+		grid_tracks: [RepeatFixed(3, SimpleMinMax(MinPx(0.0), MaxFr(1.0)))],
 		row_gap: 10.0,
 		col_gap: 14.0,
 	}
@@ -4816,7 +5364,7 @@ expect {
 				Engine.attr("layout-inset", "4,,8,10%"),
 				Engine.attr("layout-wrap", "wrap"),
 				Engine.attr("layout-stack-below", "640"),
-				Engine.attr("layout-grid-columns", "fixed:3"),
+				Engine.attr("layout-grid-tracks", "repeat(3,minmax(0px,1fr))"),
 				Engine.attr("layout-row-gap", "10"),
 				Engine.attr("layout-col-gap", "14"),
 			],

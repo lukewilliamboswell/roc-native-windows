@@ -16,11 +16,15 @@ use vello_cpu::{
 use crate::attrs::TextProps;
 use crate::canvas::{CanvasTransform, LayerPaint, LayerSpace, LayerTarget, paint_layer};
 use crate::layer_cache::{CachePlan, LayerCacheDecision, LayerCacheStats, LayerCaches};
-use crate::scene::{Scene, SceneNode, build_parley_text_layout};
+use crate::scene::{
+    DragState, SCROLLBAR_GUTTER_DIP, SCROLLBAR_THUMB_HOVER_DIP, SCROLLBAR_THUMB_REST_DIP, Scene,
+    SceneNode, ScrollbarAxis, build_parley_text_layout,
+};
 use crate::transition::TransitionProp;
 use crate::types::{
-    ColorBrush, EdgeWidths, ElevationAnchor, ElevationBorder, ElevationMapping, FillRule, ImageFit,
-    NodeId, NodeKind, ShadowLayer, ShapeKind, StrokeScaling, TextAlign, TextWrap,
+    ColorBrush, DragAxis, DragGhost, DropPlacement, EdgeWidths, ElevationAnchor, ElevationBorder,
+    ElevationMapping, FillRule, ImageFit, NodeId, NodeKind, ScrollbarMode, ShadowLayer, ShapeKind,
+    StrokeScaling, TextAlign, TextWrap,
 };
 
 /// Rendered premultiplied pixel buffer.
@@ -223,6 +227,13 @@ impl SceneRenderer {
                 cull,
                 &mut self.caches,
             );
+            paint_dnd_overlay(
+                &mut self.ctx,
+                &mut self.resources,
+                scene,
+                root_transform,
+                &mut self.caches,
+            );
         }
         self.ctx.flush();
     }
@@ -420,19 +431,36 @@ fn paint_subtree(
     cull: Option<Rect>,
     caches: &mut LayerCaches,
 ) {
-    let Some((opacity, local_affine, rect, radius, clip, kind, children, bounds)) =
-        scene.nodes.get(&node_id).map(|n| {
+    let Some((
+        opacity,
+        local_affine,
+        rect,
+        radius,
+        clip,
+        kind,
+        children,
+        has_sticky_children,
+        stuck_flags,
+        bounds,
+    )) = scene.nodes.get(&node_id).map(|n| {
+        (
+            n.effective_opacity(),
+            n.local_affine(),
+            n.abs_rect,
+            n.effective_radius(),
+            n.paint_props.clip || n.kind == NodeKind::Scroll || n.kind == NodeKind::TextEdit,
+            n.kind,
+            n.children.clone(),
+            n.has_sticky_children,
             (
-                n.effective_opacity(),
-                n.local_affine(),
-                n.abs_rect,
-                n.effective_radius(),
-                n.paint_props.clip || n.kind == NodeKind::Scroll || n.kind == NodeKind::TextEdit,
-                n.kind,
-                n.children.clone(),
-                n.damage_bounds(),
-            )
-        })
+                n.is_stuck_top,
+                n.is_stuck_bottom,
+                n.is_stuck_left,
+                n.is_stuck_right,
+            ),
+            n.damage_bounds(),
+        )
+    })
     else {
         return;
     };
@@ -461,7 +489,7 @@ fn paint_subtree(
     }
 
     // Clip children if requested or scroll container.
-    let pushed_clip = clip && !children.is_empty();
+    let pushed_clip = clip && (!children.is_empty() || kind == NodeKind::Scroll);
     if pushed_clip {
         ctx.set_transform(node_transform);
         let clip_path = rounded_rect_path(rect, radius);
@@ -471,16 +499,321 @@ fn paint_subtree(
     if kind == NodeKind::Canvas {
         paint_canvas_layers(ctx, resources, scene, node_id, node_transform, cull, caches);
     } else if kind != NodeKind::Text && kind != NodeKind::TextEdit {
-        for cid in children {
-            paint_subtree(ctx, resources, scene, cid, node_transform, cull, caches);
+        if !has_sticky_children {
+            for cid in children {
+                paint_subtree(ctx, resources, scene, cid, node_transform, cull, caches);
+            }
+        } else {
+            for rank in 0u8..=3u8 {
+                for &cid in &children {
+                    let child_rank = scene
+                        .nodes
+                        .get(&cid)
+                        .map_or(0, |c| c.layout_props.sticky.paint_rank());
+                    if child_rank == rank {
+                        paint_subtree(ctx, resources, scene, cid, node_transform, cull, caches);
+                    }
+                }
+            }
         }
+    }
+
+    // Pass 4: Built-in Fluent 2 scrollbars above sticky headers/footers, clipped to scrollport.
+    if kind == NodeKind::Scroll {
+        paint_scrollbars(ctx, scene, node_id, node_transform);
     }
 
     if pushed_clip {
         ctx.pop_layer();
     }
+
+    // 4 DIP soft edge shadow (or 1 DIP HC hairline) along stuck edges of sticky nodes.
+    if paints_into_cull && (stuck_flags.0 || stuck_flags.1 || stuck_flags.2 || stuck_flags.3) {
+        paint_sticky_edge_cues(ctx, scene, rect, stuck_flags, node_transform);
+    }
+
     if pushed_opacity {
         ctx.pop_layer();
+    }
+}
+
+fn paint_sticky_edge_cues(
+    ctx: &mut RenderContext,
+    scene: &Scene,
+    rect: Rect,
+    (stuck_top, stuck_bottom, stuck_left, stuck_right): (bool, bool, bool, bool),
+    transform: Affine,
+) {
+    let chrome = scene.chrome_colors();
+    let shadow_color = chrome.sticky_shadow;
+    let transparent = shadow_color.with_alpha(0.0);
+    let band = if chrome.sticky_hairline { 1.0 } else { 4.0 };
+    ctx.set_transform(transform);
+
+    if stuck_top {
+        let r = Rect::new(rect.x0, rect.y1, rect.x1, rect.y1 + band);
+        if chrome.sticky_hairline {
+            ctx.set_paint(shadow_color);
+        } else {
+            ctx.set_paint(
+                Gradient::new_linear((r.x0, r.y0), (r.x0, r.y1))
+                    .with_stops([(0.0, shadow_color), (1.0, transparent)]),
+            );
+        }
+        ctx.fill_rect(&r);
+    }
+    if stuck_bottom {
+        let r = Rect::new(rect.x0, rect.y0 - band, rect.x1, rect.y0);
+        if chrome.sticky_hairline {
+            ctx.set_paint(shadow_color);
+        } else {
+            ctx.set_paint(
+                Gradient::new_linear((r.x0, r.y1), (r.x0, r.y0))
+                    .with_stops([(0.0, shadow_color), (1.0, transparent)]),
+            );
+        }
+        ctx.fill_rect(&r);
+    }
+    if stuck_left {
+        let r = Rect::new(rect.x1, rect.y0, rect.x1 + band, rect.y1);
+        if chrome.sticky_hairline {
+            ctx.set_paint(shadow_color);
+        } else {
+            ctx.set_paint(
+                Gradient::new_linear((r.x0, r.y0), (r.x1, r.y0))
+                    .with_stops([(0.0, shadow_color), (1.0, transparent)]),
+            );
+        }
+        ctx.fill_rect(&r);
+    }
+    if stuck_right {
+        let r = Rect::new(rect.x0 - band, rect.y0, rect.x0, rect.y1);
+        if chrome.sticky_hairline {
+            ctx.set_paint(shadow_color);
+        } else {
+            ctx.set_paint(
+                Gradient::new_linear((r.x1, r.y0), (r.x0, r.y0))
+                    .with_stops([(0.0, shadow_color), (1.0, transparent)]),
+            );
+        }
+        ctx.fill_rect(&r);
+    }
+}
+
+fn paint_scrollbars(ctx: &mut RenderContext, scene: &Scene, scroll_id: NodeId, transform: Affine) {
+    let Some(node) = scene.nodes.get(&scroll_id) else {
+        return;
+    };
+    if node.scroll_props.scrollbar_mode == ScrollbarMode::Hidden {
+        return;
+    }
+    let chrome = scene.chrome_colors();
+    let mode = node.scroll_props.scrollbar_mode;
+    let hovered = scene.scrollbar_hover();
+    let pressed = scene.scrollbar_pressed();
+
+    ctx.set_transform(transform);
+    for axis in [ScrollbarAxis::Vertical, ScrollbarAxis::Horizontal] {
+        let Some(geom) = Scene::scrollbar_geom(node, axis) else {
+            continue;
+        };
+        let is_pressed = pressed == Some((scroll_id, axis));
+        let is_hovered = hovered == Some((scroll_id, axis));
+        let expanded = is_pressed || is_hovered;
+
+        if mode == ScrollbarMode::Gutter || expanded {
+            ctx.set_paint(chrome.scroll_track);
+            ctx.fill_rect(&geom.track_rect);
+        }
+
+        let thickness = if expanded {
+            SCROLLBAR_THUMB_HOVER_DIP
+        } else {
+            SCROLLBAR_THUMB_REST_DIP
+        };
+        let inset = ((SCROLLBAR_GUTTER_DIP - thickness) * 0.5).max(1.0);
+        let visual_thumb = match axis {
+            ScrollbarAxis::Vertical => Rect::new(
+                (geom.thumb_rect.x1 - inset - thickness).max(geom.thumb_rect.x0),
+                geom.thumb_rect.y0 + 1.0,
+                geom.thumb_rect.x1 - inset,
+                (geom.thumb_rect.y1 - 1.0).max(geom.thumb_rect.y0 + 2.0),
+            ),
+            ScrollbarAxis::Horizontal => Rect::new(
+                geom.thumb_rect.x0 + 1.0,
+                (geom.thumb_rect.y1 - inset - thickness).max(geom.thumb_rect.y0),
+                (geom.thumb_rect.x1 - 1.0).max(geom.thumb_rect.x0 + 2.0),
+                geom.thumb_rect.y1 - inset,
+            ),
+        };
+        let thumb_color = if is_pressed {
+            chrome.scroll_thumb_pressed
+        } else if is_hovered {
+            chrome.scroll_thumb_hover
+        } else {
+            chrome.scroll_thumb
+        };
+        let radius = (thickness * 0.5) as f32;
+        ctx.set_paint(thumb_color);
+        let pill = rounded_rect_path(visual_thumb, radius);
+        ctx.fill_path(&pill);
+    }
+}
+
+fn paint_dnd_overlay(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    root_transform: Affine,
+    caches: &mut LayerCaches,
+) {
+    let DragState::Dragging {
+        source_node,
+        axis,
+        ghost,
+        start_pt,
+        pointer_pt,
+        grab_offset,
+        last_over,
+        ..
+    } = scene.drag_state().clone()
+    else {
+        return;
+    };
+
+    let chrome = scene.chrome_colors();
+
+    // 1. Paint drop insertion bar or inside-target highlight over target box.
+    if let Some(target) = last_over
+        && let Some(rect) = scene.nodes.get(&target.node).map(|n| n.abs_rect)
+        && rect.width() > 0.0
+        && rect.height() > 0.0
+    {
+        ctx.set_transform(root_transform);
+        match target.placement {
+            DropPlacement::Inside => {
+                let path = rounded_rect_path(rect, 4.0);
+                ctx.set_paint(chrome.dnd_target_fill);
+                ctx.fill_path(&path);
+                ctx.set_paint(chrome.dnd_indicator);
+                ctx.set_stroke(Stroke::new(2.0));
+                ctx.stroke_path(&path);
+            }
+            DropPlacement::Before | DropPlacement::After => {
+                ctx.set_paint(chrome.dnd_indicator);
+                let (p0, p1, bar) = if target.horizontal {
+                    let x = if target.placement == DropPlacement::Before {
+                        rect.x0
+                    } else {
+                        rect.x1
+                    };
+                    (
+                        Point::new(x, rect.y0),
+                        Point::new(x, rect.y1),
+                        Rect::new(x - 1.0, rect.y0, x + 1.0, rect.y1),
+                    )
+                } else {
+                    let y = if target.placement == DropPlacement::Before {
+                        rect.y0
+                    } else {
+                        rect.y1
+                    };
+                    (
+                        Point::new(rect.x0, y),
+                        Point::new(rect.x1, y),
+                        Rect::new(rect.x0, y - 1.0, rect.x1, y + 1.0),
+                    )
+                };
+                ctx.fill_rect(&bar);
+                let cap0 = Circle::new(p0, 2.0).to_path(0.1);
+                let cap1 = Circle::new(p1, 2.0).to_path(0.1);
+                ctx.fill_path(&cap0);
+                ctx.fill_path(&cap1);
+            }
+        }
+    }
+
+    // 2. Paint floating drag ghost outside all clip rects.
+    let Some((src_rect, fallback_label)) = scene
+        .nodes
+        .get(&source_node)
+        .map(|n| (n.abs_rect, n.a11y.name.clone().unwrap_or_default()))
+    else {
+        return;
+    };
+    let mut gx = pointer_pt.x - grab_offset.x;
+    let mut gy = pointer_pt.y - grab_offset.y;
+    match axis {
+        DragAxis::Both => {}
+        DragAxis::Horizontal => gy = start_pt.y - grab_offset.y,
+        DragAxis::Vertical => gx = start_pt.x - grab_offset.x,
+    }
+
+    match ghost {
+        DragGhost::None => {}
+        DragGhost::Clone => {
+            let dx = gx - src_rect.x0;
+            let dy = gy - src_rect.y0;
+            let ghost_transform = root_transform * Affine::translate((dx, dy));
+            ctx.push_opacity_layer(0.85);
+            paint_subtree(
+                ctx,
+                resources,
+                scene,
+                source_node,
+                ghost_transform,
+                None,
+                caches,
+            );
+            ctx.set_transform(ghost_transform);
+            ctx.set_paint(chrome.dnd_ghost_border);
+            ctx.set_stroke(Stroke::new(1.0));
+            let outline = rounded_rect_path(src_rect, 4.0);
+            ctx.stroke_path(&outline);
+            ctx.pop_layer();
+        }
+        DragGhost::Pill(label) => {
+            let text = if label.is_empty() {
+                fallback_label
+            } else {
+                label
+            };
+            let pill_w = ((text.chars().count() as f64) * 7.5 + 24.0).clamp(48.0, 240.0);
+            let pill_h = 28.0;
+            let pill_rect = Rect::new(gx, gy, gx + pill_w, gy + pill_h);
+            ctx.set_transform(root_transform);
+            let pill_path = rounded_rect_path(pill_rect, 14.0);
+            ctx.set_paint(chrome.dnd_ghost_bg);
+            ctx.fill_path(&pill_path);
+            ctx.set_paint(chrome.dnd_ghost_border);
+            ctx.set_stroke(Stroke::new(1.0));
+            ctx.stroke_path(&pill_path);
+            if !text.is_empty() {
+                let props = TextProps {
+                    font_size: 12.0,
+                    color: chrome.dnd_ghost_text,
+                    ..TextProps::default()
+                };
+                let (font_cx, layout_cx) = scene.text_contexts_mut();
+                let layout = build_parley_text_layout(
+                    font_cx,
+                    layout_cx,
+                    &text,
+                    &props,
+                    chrome.dnd_ghost_text,
+                    Some((pill_w - 16.0) as f32),
+                    1.0,
+                );
+                draw_text_layout(
+                    ctx,
+                    resources,
+                    &layout,
+                    root_transform,
+                    Point::new(pill_rect.x0 + 12.0, pill_rect.y0 + 6.0),
+                    true,
+                );
+            }
+        }
     }
 }
 

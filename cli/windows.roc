@@ -1263,6 +1263,29 @@ spec_step = |expr| {
 			count = spec_number(steps, "drag steps", 1, 1000)?
 			Ok(parts.concat(start).concat(finish).append(count))
 		}
+		("scroll-to-index", [locator, index]) => {
+			parts = spec_locator(locator)?
+			idx = spec_number(index, "virtual row index", 0, 9007199254740991)?
+			Ok(parts.append(idx))
+		}
+		("expect-window", [locator, start, count, total]) => {
+			parts = spec_locator(locator)?
+			s = spec_number(start, "window start", 0, 9007199254740991)?
+			c = spec_number(count, "window count", 0, 9007199254740991)?
+			t = spec_number(total, "window total", 0, 9007199254740991)?
+			Ok(parts.concat([s, c, t]))
+		}
+		("drag-drop", [src_locator, dst_locator, placement]) => {
+			src = spec_locator(src_locator)?
+			dst = spec_locator(dst_locator)?
+			place = match placement {
+				Word("before", _) => Ok("before")
+				Word("after", _) => Ok("after")
+				Word("inside", _) => Ok("inside")
+				_ => Err(spec_error(spec_position(placement), "Expected before, after, or inside"))
+			}?
+			Ok(src.concat(dst).append(place))
+		}
 		("expect-list-rows", [locator, .. as keys]) => {
 			parts = spec_locator(locator)?
 			rows = spec_texts(keys, "Expected nonempty row keys in quotes")?
@@ -3595,6 +3618,35 @@ expect {
 		"(test \"a\" (steps (expect-canvas-pixel (test-id \"c\") 0 0 \"#000000\" 256)))",
 	]
 	invalid.keep_if(|source| spec_parse("bad-chart.scm", source).is_ok()) == []
+}
+
+## Virtual scroll and in-scene drag-drop spec steps lower to the expected operations and reject invalid placements or negative indices.
+expect {
+	source =
+		\\(test "virtual-dnd"
+		\\  (steps
+		\\    (scroll-to-index (test-id "grid") 50000)
+		\\    (expect-window (test-id "grid") 49994 22 100000)
+		\\    (drag-drop (test-id "row-1") (test-id "row-2") before)
+		\\    (drag-drop (test-id "col-a") (test-id "col-b") after)
+		\\    (drag-drop (test-id "node-1") (test-id "folder-2") inside)))
+	actual = match spec_parse("virtual-dnd.scm", source) {
+		Ok(scenario) => scenario.steps.map(|step| (step.op, step.fields))
+		Err(issue) => [("error", [issue.message])]
+	}
+	expected = [
+		("scroll-to-index", ["1", "test-id", "grid", "50000"]),
+		("expect-window", ["1", "test-id", "grid", "49994", "22", "100000"]),
+		("drag-drop", ["1", "test-id", "row-1", "1", "test-id", "row-2", "before"]),
+		("drag-drop", ["1", "test-id", "col-a", "1", "test-id", "col-b", "after"]),
+		("drag-drop", ["1", "test-id", "node-1", "1", "test-id", "folder-2", "inside"]),
+	]
+	invalid = [
+		"(test \"a\" (steps (scroll-to-index (test-id \"g\") -1)))",
+		"(test \"a\" (steps (expect-window (test-id \"g\") 0 10)))",
+		"(test \"a\" (steps (drag-drop (test-id \"a\") (test-id \"b\") onto)))",
+	]
+	actual == expected and invalid.keep_if(|bad| spec_parse("bad-vdnd.scm", bad).is_ok()) == []
 }
 
 ## Bare and located files/folder steps lower to the expected operations and locator fields.

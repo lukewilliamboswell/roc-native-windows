@@ -337,7 +337,7 @@ fn fixed_grid_tracks_bound_wide_ellipsis_children_without_overflow() {
     let mut scene = Scene::new();
     scene.register_font_data(fixture_font());
     scene.create_node(grid, NodeKind::Box);
-    scene.set_attr(grid, "layout-grid-columns", "fixed:2");
+    scene.set_attr(grid, "layout-grid-tracks", "repeat(2,minmax(0px,1fr))");
     scene.set_attr(grid, "layout-w", "400");
     scene.set_attr(grid, "layout-h", "120");
 
