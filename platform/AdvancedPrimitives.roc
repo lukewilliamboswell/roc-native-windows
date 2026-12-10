@@ -780,7 +780,7 @@ AdvancedPrimitives := [].{
 	## Accessibility of a layer (`Unlabelled` or `Labelled`).
 	LayerA11y(ctx) : Primitive.LayerA11y(ctx)
 
-	## Props for `Advanced.layer` (`prim-layer`).
+	## Props for `Advanced.Primitives.layer` (`prim-layer`).
 	LayerProps(ctx) : Primitive.LayerProps(ctx)
 
 	## A `prim-layer` described in one context and mountable in a nested one.
@@ -830,7 +830,7 @@ AdvancedPrimitives := [].{
 	}
 
 	## Emit a `prim-canvas` world-space drawing surface whose children are
-	## `Advanced.layer` elements. Composes directly with `Geometry`.
+	## `Advanced.Primitives.layer` elements. Composes directly with `Geometry`.
 	canvas : CanvasProps(ctx), List(Elem(ctx)) -> Elem(ctx)
 	canvas = |props, layers| Primitive.canvas(
 		{

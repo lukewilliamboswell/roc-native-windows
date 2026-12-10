@@ -7,10 +7,11 @@ import ServiceWire
 
 ## Subprocess execution and piped streaming from background worker tasks.
 ##
-## **When to use:** Running external executables or packaged helper tools without
+## **When to use:** Run external executables or packaged helper tools without
 ## invoking a shell, capturing output or streaming stdout/stderr line by line.
-## **Where to start:** Add `Grants.cmd` and `Grants.workers` to `grants`, then build
-## commands with `Cmd.new` or `Cmd.asset` and run them via `output!` or `spawn!`.
+## **Where to start:** Add `Grants.cmd` and `Grants.workers` to `grants`, then
+## build commands with `Cmd.new` or `Cmd.asset` and run them via `output!` or
+## `spawn!`.
 ##
 ## **What the grant means.** An app that lists `Grants.cmd` in its
 ## `grants` configuration may run any program, with any arguments, as the
@@ -115,8 +116,8 @@ Cmd := [].{
 
 		## What happens to the program's error output: kept in its own
 		## stream (`Pipe`, the default), thrown away (`Discard`), or merged
-		## into its standard output (`MergeStdout`). See `spawn!` for when
-		## this matters.
+		## into its standard output (`MergeStdout`). See `spawn!` for buffer
+		## backpressure details.
 		stderr : Command, [Pipe, Discard, MergeStdout] -> Command
 		stderr = |command, errors| { ..command, errors }
 

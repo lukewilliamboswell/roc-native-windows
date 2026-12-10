@@ -17,7 +17,7 @@ import Tray
 
 ## Native Fluent 2 Windows controls, layout containers, dialogs, and packaged assets.
 ##
-## **When to use:** Building standard application screens, forms, menus, and dialogs.
+## **When to use:** Build standard application screens, forms, menus, and dialogs.
 ## **Where to start:** Wrap your root in `Ui.window`, compose layout with `Ui.vstack` /
 ## `Ui.hstack`, and display content with `Ui.text`, `Ui.button`, and `Ui.text_field`.
 Ui := [].{
@@ -66,6 +66,9 @@ Ui := [].{
 		_ => Err(InvalidPlacementPayload)
 	}
 
+	## Top-level window properties for `Ui.window`. `taskbar_progress` requires
+	## `Grants.taskbar`; `tray` requires `Grants.tray`; `ShaderBackdrop` requires
+	## `Grants.direct3d`.
 	WindowProps(ctx) := {
 		appearance : Signal(ctx, AppearanceProps) ?? Engine.const({}),
 		status_bar : [NoStatusBar, StatusBar(Elem(ctx))] ?? NoStatusBar,
@@ -88,8 +91,10 @@ Ui := [].{
 		size : [SystemSize, Size({ width : U32, height : U32 })] ?? SystemSize,
 	}
 
+	## Window title bar text: either the packaged app name (`AppTitle`) or a custom string.
 	WindowTitle := [AppTitle, Title(Str)]
 
+	## Opaque 8-bit sRGB color.
 	Rgb := { red : U8, green : U8, blue : U8 }
 
 	## Window, Inset panel and text colors for one scheme. The host derives
@@ -1051,8 +1056,10 @@ Ui := [].{
 	toolbar_separator : () -> ToolbarItem(ctx)
 	toolbar_separator = || ToolbarSeparator
 
+	## Outcome reported by `copy_button`. `TooLarge` means the text exceeded 64 KiB in UTF-16.
 	CopyResult : [Copied, Unavailable, InvalidText, TooLarge]
 
+	## Properties for `copy_button`.
 	CopyButtonProps(ctx) := {
 		text : Signal(ctx, Str),
 		on_result : HandlerOf(ctx, CopyResult),
@@ -1062,8 +1069,9 @@ Ui := [].{
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
-	## A native command that copies the currently committed plain text once.
-	## The result reports busy, invalid text, or output over 64 KiB in UTF-16.
+	## A native button that copies the currently committed plain text once.
+	## Requires `Grants.clipboard`. Reports `Unavailable` (busy or unpermitted),
+	## `InvalidText`, or `TooLarge` (over 64 KiB in UTF-16).
 	copy_button : Signal(ctx, Str), CopyButtonProps(ctx) -> Elem(ctx)
 	copy_button = |title, props| {
 		on_result = props.on_result.from_payload_by(
@@ -2145,7 +2153,7 @@ Ui := [].{
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
-	## Open the system file picker.
+	## Open the native Windows file picker. Requires `Grants.files`.
 	file_button : Signal(ctx, Str), FileButtonProps(ctx) -> Elem(ctx)
 	file_button = |title, props| {
 		base = [
@@ -2179,7 +2187,7 @@ Ui := [].{
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
-	## Open the system folder picker. Cancelling preserves the current selection.
+	## Open the native Windows folder picker. Requires `Grants.files`. Cancelling preserves the current selection.
 	folder_button : Signal(ctx, Str), FolderButtonProps(ctx) -> Elem(ctx)
 	folder_button = |title, props| {
 		handler = props.on_folder.from_payload_by(
@@ -2214,7 +2222,7 @@ Ui := [].{
 		radius : U32 ?? 8,
 	}
 
-	## Mount content inside a native file drop target.
+	## Mount content inside a native Explorer file drop target. Requires `Grants.files`.
 	file_drop_target : FileDropTargetProps(ctx), Elem(ctx) -> Elem(ctx)
 	file_drop_target = |props, content| FluentLayout.hosted_file_drop_target(
 		{
@@ -2258,7 +2266,8 @@ Ui := [].{
 	## An image's accessible label and dimensions in device-independent pixels.
 	AssetImageProps(ctx) := { description : GraphicDescription(ctx), width : U32, height : U32, fit : [Stretch, Contain] ?? Stretch }
 
-	## Show a packaged PNG, JPEG or BMP. An empty path clears the image.
+	## Show a packaged PNG, JPEG, or BMP asset (`Ui.asset(...)`). Requires
+	## `Grants.image_codecs`. An empty path clears the image.
 	asset_image : Signal(ctx, Str), AssetImageProps(ctx) -> Elem(ctx)
 	asset_image = |path, props| FluentLayout.hosted_asset_image(
 		path,
@@ -2309,7 +2318,9 @@ Ui := [].{
 		})
 	}
 
-	## Validate a top-down row-major raster before it can be displayed.
+	## Validate a top-down row-major RGBA raster before displaying it. Width and
+	## height must be in `1..=8192`, total pixels at most `8,388,608` (8 MP), and
+	## `rgba.len()` must equal `width * height * 4`.
 	raster : RasterProps -> Try(Raster, RasterError)
 	raster = |props| {
 		width = props.width.to_u64()
@@ -2325,7 +2336,8 @@ Ui := [].{
 		}
 	}
 
-	## Decode a selected file capability on a Windows worker.
+	## Decode a PNG, JPEG, or BMP file capability off the UI thread. Requires
+	## `Grants.image_codecs` (times out after 15 seconds).
 	decode_image : Engine.File -> Engine.Ask(Raster, RasterError)
 	decode_image = |file| {
 		{ start, len, .. } = FileInternal.file_ref(file)
@@ -2358,7 +2370,8 @@ Ui := [].{
 		input : SurfaceInput(ctx) ?? ReadOnly,
 	}
 
-	## Draw one precompiled ps_5_0 pixel shader into a native child view.
+	## Draw a precompiled `ps_5_0` pixel shader (`Ui.asset(...)`) into a native
+	## child view. Requires `Grants.direct3d`.
 	shader_view : ShaderViewProps(ctx) -> Elem(ctx)
 	shader_view = |props| FluentLayout.hosted_shader_view({
 		description: fluent_graphic_description(props.description),

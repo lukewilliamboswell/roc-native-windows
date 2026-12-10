@@ -22,10 +22,10 @@ WorkerRuntime := [].{
 	## Worker faults are platform results, apart from a task's own answer.
 	WorkFault : [Contract, ResourceLimit, OutOfMemory, AppCrash, ExpectFailed, Unavailable, Executor, HandleUnavailable, ExclusiveInPreparation, Interrupted]
 
-	## A worker task as the catalogue holds it (design.md, "Workers"): a
-	## namespaced name (`"example.org/search/filter"`) and its effectful
-	## entry `run!`, from input bytes and the handles the worker's host minted
-	## for the handles its request carried to its answer, `n:u32 (token:u64)* output:rest`.
+	## A worker task as the catalogue holds it: a namespaced name
+	## (`"example.org/search/filter"`) and its effectful entry `run!`, from input
+	## bytes and the handles the worker's host minted for the handles its request
+	## carried to its answer, `n:u32 (token:u64)* output:rest`.
 	## `Worker` makes one from a typed task; apps list it in `with_workers`.
 	##
 	## A preparation registers under its own name with the names of the
@@ -61,15 +61,14 @@ WorkerRuntime := [].{
 	kept : Str, (Str, List(U8), List(Handle) => List(U8)) -> Prepared
 	kept = |prep, ask!| { prep, ask! }
 
-	## A preparation's state as a worker instance holds it between jobs
-	## (design.md, "Prepared state"): the preparation's name and `ask!`,
-	## which runs one of its tasks on the job's handles, `ask!(task,
-	## input_bytes, handles)`. It takes handles, not files, and captures the
-	## job effects `work_prepare!` was handed, so no function value appears
-	## in its type but the one the host boundary requires boxed. The state
-	## never crosses a boundary; the worker's host keeps one `Box(Kept)` as
-	## the page's host keeps one opaque instance handle, and every answer is what preparing
-	## afresh would give.
+	## A preparation's state as a worker instance holds it between jobs:
+	## the preparation's name and `ask!`, which runs one of its tasks on the
+	## job's handles, `ask!(task, input_bytes, handles)`. It takes handles, not
+	## files, and captures the job effects `work_prepare!` was handed, so no
+	## function value appears in its type except the one the host boundary
+	## requires boxed. The state never crosses a boundary; the worker's host
+	## keeps one `Box(Kept)` as the page's host keeps one opaque instance handle,
+	## and every answer matches preparing afresh.
 	## TODO(roc-lang/roc#12953): compiler workaround
 	## (https://github.com/roc-lang/roc/issues/12953): the host boundary
 	## rejects `Box(Kept)` while `ask!` is a bare function, so `ask!` is boxed
@@ -77,15 +76,14 @@ WorkerRuntime := [].{
 	## the plain box is accepted again.
 	Kept :: { prep : Str, ask! : Box((Str, List(U8), List(Box(U64)) => List(U8))) }
 
-	## For the platform's hosts: a worker instance's job entry (design.md,
-	## "Workers"). It runs the task named in `name:str input:rest` with the
-	## handles the instance's host minted for the job's files, in the
-	## request's order, and returns its answer, `n:u32 (token:u64)*
-	## output:rest`: the instance's tokens of the files the answer holds,
-	## then the answer's bytes. A name that is not a task registered in this
-	## module, or the name of a preparation's task (those run through
-	## `work_prepare!` and `work_ask!`), is a contract error that poisons this
-	## worker instance only.
+	## For the platform's hosts: a worker instance's job entry. It runs the task
+	## named in `name:str input:rest` with the handles the instance's host minted
+	## for the job's files, in the request's order, and returns its answer,
+	## `n:u32 (token:u64)* output:rest`: the instance's tokens of the files the
+	## answer holds, then the answer's bytes. A name that is not a task
+	## registered in this module, or the name of a preparation's task (those run
+	## through `work_prepare!` and `work_ask!`), is a contract error that poisons
+	## this worker instance only.
 	work! : List(Registration), JobEffects, List(U8), List(Box(U64)) => List(U8)
 	work! = |registrations, effects, payload, handles| {
 		(name, at) = get_str(payload, 0, "job payload")
@@ -104,12 +102,11 @@ WorkerRuntime := [].{
 		}
 	}
 
-	## For the platform's hosts: a worker instance's preparation entry
-	## (design.md, "Prepared state"). It runs the preparation named in
-	## `prep:str init:rest` on that input and the handles of the
-	## preparation's files and returns the state the instance keeps. A name
-	## that is not a preparation registered in this module is a contract
-	## error that poisons this worker instance only.
+	## For the platform's hosts: a worker instance's preparation entry. It runs
+	## the preparation named in `prep:str init:rest` on that input and the
+	## handles of the preparation's files and returns the state the instance
+	## keeps. A name that is not a preparation registered in this module is a
+	## contract error that poisons this worker instance only.
 	work_prepare! : List(Registration), JobEffects, List(U8), List(Box(U64)) => Kept
 	work_prepare! = |registrations, effects, payload, handles| {
 		(prep, at) = get_str(payload, 0, "prepare payload")
@@ -138,8 +135,9 @@ WorkerRuntime := [].{
 	## `n:u32 (token:u64)* output:rest`, from the answer's bytes and the
 	## handles it holds, of any kind, in the order the bytes refer to them.
 	## Each must be a handle the job holds. An answer may hold at most
-	## `answer_file_limit` handles (design.md, "Boundedness"): the worker layer answers more as
-	## `TooManyFiles` before it gets here, so more here is a platform bug.
+	## `answer_file_limit` handles (64): the worker layer refuses larger answers
+	## as `TooManyFiles` before reaching this function, so exceeding the limit
+	## here is a platform bug.
 	task_answer : Str, List(U8), List(Held) -> List(U8)
 	task_answer = |name, bytes, handles| {
 		if handles.len() > WorkerRuntime.answer_file_limit {

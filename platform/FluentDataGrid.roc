@@ -6,12 +6,12 @@ import Format
 import Primitive
 import SystemFacts
 
-## Pure-Roc Fluent 2 Enterprise DataGrid (`docs/design/proposals/01-virtual-grid-and-layout-primitives.md`):
-## an opaque `GridController`, pure cell-selection and in-place editor state
-## machine mirroring `models/data_grid.qnt`, rectangular TSV clipboard codec,
-## CSV export routed through `Format.csv_table`, and a zero-grant virtualized
-## `data_grid` built directly on `AdvancedPrimitives.virtual_scroll`,
-## `layout-grid-tracks`, `layout-sticky`, and in-scene drag-and-drop.
+## Pure-Roc Fluent 2 Enterprise DataGrid: an opaque `GridController`, pure
+## cell-selection and in-place editor state machine mirroring
+## `models/data_grid.qnt`, rectangular TSV clipboard codec, CSV export routed
+## through `Format.csv_table`, and a zero-grant virtualized `data_grid` built
+## directly on `AdvancedPrimitives.virtual_scroll`, `layout-grid-tracks`,
+## `layout-sticky`, and in-scene drag-and-drop.
 FluentDataGrid := [].{
 
 	## Stable cell identity: the mounted row's key and the zero-based column index.
@@ -150,7 +150,7 @@ FluentDataGrid := [].{
 		sortable : Bool ?? Bool.False,
 	}
 
-	## Resolved Fluent 2 DataGrid colors and font for one theme (`data-grid.md` §2, §4).
+	## Resolved Fluent 2 DataGrid colors and font for one theme (Light, Dark, or High Contrast).
 	DataGridTokens : {
 		bg : FluentTokens.Rgba,
 		border : FluentTokens.Rgba,

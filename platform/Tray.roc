@@ -4,10 +4,11 @@ import FluentOverlays
 
 ## Windows notification area (system tray) icon, Fluent cursor menu, and clean exit commands.
 ##
-## **When to use:** Keeping an application accessible in the Windows taskbar notification
-## area with click/context-menu handling, hide-to-tray behavior, and Explorer restart recovery.
-## **Where to start:** Add `Grants.tray` to `grants`, attach `tray: Tray({ ... })` on
-## `Ui.window`, and pair it with `Ui.WindowProps.visibility` and `Tray.quit`.
+## **When to use:** Keep an app reachable from the Windows taskbar notification
+## area with click and context-menu handling, hide-to-tray behavior, and
+## automatic icon recovery if Explorer restarts.
+## **Where to start:** Add `Grants.tray` to `grants`, attach `tray: Tray({ ... })`
+## on `Ui.window`, and pair it with `Ui.WindowProps.visibility` and `Tray.quit`.
 Tray := [].{
 
 	## Icon image shown in the Windows notification area.
@@ -26,6 +27,8 @@ Tray := [].{
 	}
 
 	## Declarative system tray icon properties attached to `Ui.window`.
+	## Requires `Grants.tray`. `key` defaults to `"main"`, `icon` defaults to
+	## `AppIcon`, and `menu` defaults to `NoMenu`.
 	Props(ctx) := {
 		key : Str ?? "main",
 		icon : Engine.Signal(ctx, IconSource) ?? Engine.const(AppIcon),
@@ -34,13 +37,15 @@ Tray := [].{
 		menu : [NoMenu, Menu(MenuProps(ctx))] ?? NoMenu,
 	}
 
-	## Request clean application exit. When an `Engine.guard_leave` guard is active
-	## and the primary window handles `close`, the host restores a hidden window and
-	## delivers `close-request` so the app can confirm unsaved changes.
+	## Request a clean exit. Requires `Grants.tray`. When an `Engine.guard_leave`
+	## guard is active and the primary window handles `close`, the host restores a
+	## hidden window and delivers `close-request` so the app can confirm unsaved
+	## changes before calling `Tray.force_quit`.
 	quit : {} -> Engine.Command
 	quit = |_| EngineHost.service_command({ kind: quit_kind, payload: [], handles: [] })
 
-	## Exit the application immediately after the app has confirmed any unsaved changes.
+	## Exit immediately without running `close-request` or leave guards. Requires
+	## `Grants.tray`. Call this after confirming unsaved changes with the user.
 	force_quit : {} -> Engine.Command
 	force_quit = |_| EngineHost.service_command({ kind: force_quit_kind, payload: [], handles: [] })
 

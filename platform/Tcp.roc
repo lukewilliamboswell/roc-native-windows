@@ -6,8 +6,8 @@ import TcpHost
 
 ## Endpoint-granted TCP and TLS connections from background worker tasks.
 ##
-## **When to use:** Speaking custom TCP or verified TLS protocols to declared hosts
-## from a worker task when HTTP (`Engine.http`) is not sufficient.
+## **When to use:** Speak custom TCP or verified TLS protocols to declared hosts
+## from a worker task when HTTP (`Engine.http`) is not enough.
 ## **Where to start:** Add `Grants.tcp({ endpoints: [...] })` and `Grants.workers`
 ## to `grants`, then dial with `Tcp.connect_tls!` (or `Tcp.connect!`).
 ##
@@ -152,14 +152,16 @@ Tcp := [].{
 		is_eq = |a, b| a.handle.is_eq(b.handle)
 	}
 
-	## Open a connection that is encrypted and verified from the first byte.
+	## Open a TLS connection that is encrypted and verified from the first byte.
+	## Requires `Grants.tcp` and `Grants.workers`; call from a worker task.
 	connect_tls! : ConnectProps => Try(Connection, ConnectTlsError)
 	connect_tls! = |props| {
 		token = opened(TcpHost.connect!(request(True, props)))?
 		Ok(adopt!(token))
 	}
 
-	## Open a plain connection to an endpoint the app was granted.
+	## Open a plain TCP connection to an endpoint listed in `Grants.tcp`.
+	## Requires `Grants.tcp` and `Grants.workers`; call from a worker task.
 	connect! : ConnectProps => Try(Connection, ConnectError)
 	connect! = |props| match opened(TcpHost.connect!(request(False, props))) {
 		Ok(token) => Ok(adopt!(token))

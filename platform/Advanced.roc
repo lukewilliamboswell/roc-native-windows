@@ -6,10 +6,10 @@ import Geometry
 import Layout as LayoutMod
 import Wire as WireMod
 
-## Low-level extensibility seam for custom DirectComposition controls, overlays,
+## Low-level DirectComposition scene primitives, semantic tokens, overlays,
 ## geometry observations, and handwritten worker codecs.
 ##
-## **When to use:** Authoring reusable custom controls, overlays, layout observers,
+## **When to use:** Build reusable custom controls, overlays, layout observers,
 ## or custom worker wire codecs that go beyond `Ui` and `Canvas`.
 ## **Where to start:** Compose scene trees with `Advanced.Primitives.box` and
 ## `Advanced.Tokens.Token`, or present popups with `Advanced.Overlay.flyout`.

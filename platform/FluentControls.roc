@@ -8,8 +8,7 @@ import Primitive
 import SystemFacts
 
 ## Pure-Roc Fluent 2 controls composed from `Primitive` and `FluentTokens`,
-## aligned 1:1 with `docs/design/fluent/*.md` and decoupled from `Ui` to avoid
-## circular imports.
+## decoupled from `Ui` to avoid circular imports.
 FluentControls := [].{
 
 	## Visual emphasis for push buttons.
@@ -101,7 +100,7 @@ FluentControls := [].{
 	## Visibility of a control's header label (`Visible` or `AccessibleOnly`).
 	LabelVisibility : [Visible, AccessibleOnly]
 
-	## Visual style for a Fluent tab strip (`tabs.md`).
+	## Visual style for a Fluent tab strip (`Underline`, `Segmented`, or `Document`).
 	TabStyle : [Underline, Segmented, Document]
 
 	## Optional pill badge shown beside a tab's label.
@@ -533,7 +532,7 @@ FluentControls := [].{
 
 	## Pure-Roc Fluent 2 push button (`Standard`, `Accent`, `Subtle`, `Critical`)
 	## with hover/pressed/focus states, 16 DIP Segoe Fluent glyph support, elevation
-	## border, 83 ms fill transition (`button.md`), and `Role::Button`.
+	## border, 83 ms fill transition, and `Role::Button`.
 	button : Signal(ctx, Str), ButtonProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	button = |title, props, tokens| button_view(
 		title,
@@ -563,7 +562,7 @@ FluentControls := [].{
 		[],
 	)
 
-	## Pure-Roc Fluent 2 clipboard copy button using identical `button.md` visuals/states
+	## Pure-Roc Fluent 2 clipboard copy button using standard button visuals and states
 	## with `host-copy` and `host-copy-result` wire bindings.
 	copy_button : Signal(ctx, Str), CopyButtonProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	copy_button = |title, props, tokens| button_view(
@@ -610,7 +609,7 @@ FluentControls := [].{
 		props.extra_attrs,
 	)
 
-	## Pure-Roc Fluent 2 accessible HyperlinkButton (`link.md`, `Role::Link`, 83 ms fill transition).
+	## Pure-Roc Fluent 2 accessible HyperlinkButton (`Role::Link`, 83 ms fill transition).
 	link : Signal(ctx, Str), LinkProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	link = |label, props, tokens| Engine.state(
 		{ hovered: Bool.False, pressed: Bool.False, focused: Bool.False },
@@ -693,7 +692,7 @@ FluentControls := [].{
 		},
 	)
 
-	## Self-hosted Fluent 2 accessible HyperlinkButton (`link.md`, `Role::Link`)
+	## Self-hosted Fluent 2 accessible HyperlinkButton (`Role::Link`)
 	## driven by host `@token` resolution and native state paint (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_link : Signal(ctx, Str), LinkProps(ctx) -> Elem(ctx)
 	hosted_link = |label, props| Primitive.static_box(
@@ -752,7 +751,7 @@ FluentControls := [].{
 		],
 	)
 
-	## Pure-Roc Fluent 2 pill InfoBadge (`badge.md`), snapped with soft semantic tint fill and 11 DIP text.
+	## Pure-Roc Fluent 2 pill InfoBadge with soft semantic tint fill and 11 DIP text.
 	badge : Signal(ctx, Str), BadgeProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	badge = |label, props, tokens| {
 		tone_tokens = { tone: props.tone, tokens }.Engine.Signal.map(
@@ -791,7 +790,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Self-hosted Fluent 2 pill InfoBadge (`badge.md`) driven by host `@badge.*` tokens
+	## Self-hosted Fluent 2 pill InfoBadge driven by host `@badge.*` tokens
 	## (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_badge : Signal(ctx, Str), BadgeProps(ctx) -> Elem(ctx)
 	hosted_badge = |label, props| Primitive.static_box(
@@ -832,7 +831,7 @@ FluentControls := [].{
 		],
 	)
 
-	## Pure-Roc Fluent 2 inline notification banner (`info-bar.md`) with severity badge,
+	## Pure-Roc Fluent 2 inline notification banner with severity badge,
 	## title + message, optional action button & close button, `Role::Status` + `Polite`.
 	info_bar : InfoBarProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	info_bar = |props, tokens| {
@@ -953,7 +952,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Self-hosted Fluent 2 inline notification banner (`info-bar.md`) driven by host
+	## Self-hosted Fluent 2 inline notification banner driven by host
 	## `@infobar.{info,success,warning,error}.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_info_bar : InfoBarProps(ctx) -> Elem(ctx)
 	hosted_info_bar = |props| {
@@ -1081,7 +1080,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 expander header (`expander.md`), suitable for hosting
+	## Pure-Roc Fluent 2 expander header, suitable for hosting
 	## arbitrary `Elem(ctx)` bodies (including legacy Win32 controls) in `Ui.expander`.
 	expander_header : ExpanderProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	expander_header = |props, tokens| Engine.state(
@@ -1281,7 +1280,7 @@ FluentControls := [].{
 		},
 	)
 
-	## Self-hosted Fluent 2 expander header (`expander.md`) driven by host `@card.*`,
+	## Self-hosted Fluent 2 expander header driven by host `@card.*`,
 	## `@stroke.*`, and `@subtle.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_expander_header : ExpanderProps(ctx) -> Elem(ctx)
 	hosted_expander_header = |props| {
@@ -1420,7 +1419,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 settings accordion card (`expander.md`) for pure `prim-*` body trees.
+	## Pure-Roc Fluent 2 settings accordion card for pure `prim-*` body trees.
 	expander : ExpanderProps(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	expander = |props, body, tokens| {
 		header = FluentControls.expander_header(props, tokens)
@@ -1460,7 +1459,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 determinate & indeterminate progress bar (`progress.md`),
+	## Pure-Roc Fluent 2 determinate and indeterminate progress bar,
 	## preserving slot height when Idle and exposing steady `(busy)` caption in reduced motion.
 	progress : Signal(ctx, Progress), ProgressBarProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	progress = |state, props, tokens| {
@@ -1629,7 +1628,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Self-hosted Fluent 2 progress bar (`progress.md`) driven by host `@progress.*`
+	## Self-hosted Fluent 2 progress bar driven by host `@progress.*`
 	## and semantic `@text.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_progress_bar : Signal(ctx, Progress), ProgressBarProps(ctx) -> Elem(ctx)
 	hosted_progress_bar = |state, props| {
@@ -1771,7 +1770,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 progress ring (`progress.md`): a round-capped arc that
+	## Pure-Roc Fluent 2 progress ring: a round-capped arc that
 	## sweeps clockwise from 12 o'clock for determinate progress, and a quarter
 	## arc spun by a host-side looping `transform` transition when
 	## indeterminate, so no frame re-sends geometry. Reduced motion holds the
@@ -1804,7 +1803,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Self-hosted Fluent 2 progress ring (`progress.md`) driven by host `@progress.*`
+	## Self-hosted Fluent 2 progress ring driven by host `@progress.*`
 	## tokens and looping host-side transform animation (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_progress_ring : Signal(ctx, Progress), ProgressRingProps(ctx) -> Elem(ctx)
 	hosted_progress_ring = |state, props| {
@@ -1862,7 +1861,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 dual-handle range slider (`range-slider.md`) with optional
+	## Pure-Roc Fluent 2 dual-handle range slider with optional
 	## inline normalized histogram (`shape-bars`), centered 22 DIP thumbs over a
 	## `9..(W-9)` travel span, WinUI inner-thumb scale transitions (167/250 ms),
 	## keyboard stepping, and UIA `Role::Group` + dual `Role::Slider` thumbs.
@@ -2234,7 +2233,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Self-hosted Fluent 2 dual-handle `I64` range slider (`range-slider.md`) with
+	## Self-hosted Fluent 2 dual-handle `I64` range slider with
 	## token-colored histogram preview, `on_change_committed` (commit-on-release),
 	## Escape drag cancel, live thumb value tooltips, and `prim-shape` tick marks.
 	hosted_range_slider : Signal(ctx, RangeI64), HostedRangeSliderI64Props(ctx) -> Elem(ctx)
@@ -3555,7 +3554,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 single-line text field (`text-field.md`) with optional header
+	## Pure-Roc Fluent 2 single-line text field with optional header
 	## (4 DIP gap), 32 DIP box, 2 DIP focus/error bottom underline (2 DIP all sides in HC),
 	## snapped transitions, focused clear button (`U+E894`), and validation feedback.
 	text_field : Signal(ctx, Str), TextFieldProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
@@ -3611,7 +3610,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 multiline text area (`text-field.md`) supporting `ReadOnly`
+	## Pure-Roc Fluent 2 multiline text area supporting `ReadOnly`
 	## and `Editable` modes, `AutoRows` / `Fixed` / `Fill` height sizing, optional
 	## header label, validation feedback, and `reference` forwarding.
 	text_area : Signal(ctx, Str), TextAreaProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
@@ -3739,7 +3738,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 two-state checkbox (`checkbox.md`) with 20x20 box, radius 4,
+	## Pure-Roc Fluent 2 two-state checkbox with 20x20 box, radius 4,
 	## 1 DIP stroke, accent check SVG path, 8 DIP gap, 32 DIP min-height, and `Role::CheckBox`.
 	checkbox : Signal(ctx, Str), CheckBoxProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	checkbox = |title, props, tokens| checkbox_view(
@@ -3751,7 +3750,7 @@ FluentControls := [].{
 		tokens,
 	)
 
-	## Self-hosted Fluent 2 two-state checkbox (`checkbox.md`) driven by host `@checkbox.*`
+	## Self-hosted Fluent 2 two-state checkbox driven by host `@checkbox.*`
 	## and `@accent.*` tokens with native state inheritance (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_checkbox : Signal(ctx, Str), CheckBoxProps(ctx) -> Elem(ctx)
 	hosted_checkbox = |title, props| hosted_checkbox_view(
@@ -3761,7 +3760,7 @@ FluentControls := [].{
 		props.enabled,
 	)
 
-	## Pure-Roc Fluent 2 tri-state aggregate checkbox (`checkbox.md`) sending `False`
+	## Pure-Roc Fluent 2 tri-state aggregate checkbox sending `False`
 	## from `Checked` and `True` from `Unchecked` or `Mixed`.
 	aggregate_checkbox : Signal(ctx, Str), AggregateCheckBoxProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	aggregate_checkbox = |title, props, tokens| checkbox_view(
@@ -3773,7 +3772,7 @@ FluentControls := [].{
 		tokens,
 	)
 
-	## Self-hosted Fluent 2 tri-state aggregate checkbox (`checkbox.md`) driven by host
+	## Self-hosted Fluent 2 tri-state aggregate checkbox driven by host
 	## `@checkbox.*` and `@accent.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_aggregate_checkbox : Signal(ctx, Str), AggregateCheckBoxProps(ctx) -> Elem(ctx)
 	hosted_aggregate_checkbox = |title, props| hosted_checkbox_view(
@@ -3783,7 +3782,7 @@ FluentControls := [].{
 		props.enabled,
 	)
 
-	## Pure-Roc Fluent 2 toggle switch (`toggle-switch.md`) with 40x20 pill track,
+	## Pure-Roc Fluent 2 toggle switch with 40x20 pill track,
 	## 12/14/17x14 animated knob, 12 DIP gap, 32 DIP min-height, and `Role::CheckBox`.
 	toggle_switch : Signal(ctx, Str), ToggleSwitchProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	toggle_switch = |title, props, tokens| Engine.state(
@@ -3929,7 +3928,7 @@ FluentControls := [].{
 		},
 	)
 
-	## Self-hosted Fluent 2 toggle switch (`toggle-switch.md`) driven by host `@toggle.*`
+	## Self-hosted Fluent 2 toggle switch driven by host `@toggle.*`
 	## and `@accent.*` tokens with native state inheritance (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_toggle_switch : Signal(ctx, Str), ToggleSwitchProps(ctx) -> Elem(ctx)
 	hosted_toggle_switch = |title, props| {
@@ -4066,7 +4065,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 radio button group (`radio-group.md`) with optional header,
+	## Pure-Roc Fluent 2 radio button group with optional header,
 	## 20x20 circles, 8 DIP label gap, wrapping arrow-key navigation, and `Role::Group` + `Role::Radio`.
 	radio_group : RadioGroupProps(ctx), List(RadioItem(ctx)), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	radio_group = |props, items, tokens| {
@@ -4125,7 +4124,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Self-hosted Fluent 2 radio button group (`radio-group.md`) driven by host `@accent.*`
+	## Self-hosted Fluent 2 radio button group driven by host `@accent.*`
 	## and `@control.alt.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_radio_group : RadioGroupProps(ctx), List(RadioItem(ctx)) -> Elem(ctx)
 	hosted_radio_group = |props, items| {
@@ -4177,7 +4176,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 single-thumb slider (`range-slider.md`) with optional header,
+	## Pure-Roc Fluent 2 single-thumb slider with optional header,
 	## 4 DIP rail (2 DIP HC), active track, centered 22 DIP thumb over `9..(W-9)`,
 	## pointer drag, keyboard stepping, and UIA `Role::Slider` actions.
 	slider : Signal(ctx, I32), SliderProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
@@ -4449,7 +4448,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Self-hosted Fluent 2 single-thumb slider (`range-slider.md`) driven by host `@slider.*`
+	## Self-hosted Fluent 2 single-thumb slider driven by host `@slider.*`
 	## tokens and native state paint (0 `with_system_facts`, drag-only `Engine.state`).
 	hosted_slider : Signal(ctx, I32), SliderProps(ctx) -> Elem(ctx)
 	hosted_slider = |value, props| {
@@ -4691,7 +4690,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 search box (`search-box.md`) with 32 DIP frame, 2 DIP accent
+	## Pure-Roc Fluent 2 search box with 32 DIP frame, 2 DIP accent
 	## focus underline (2 DIP all sides in HC), Escape-to-clear, Enter-to-submit,
 	## focused non-empty clear button (`U+E894`), and search button (`U+E721`).
 	search_box : Signal(ctx, Str), SearchBoxProps(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
@@ -5014,7 +5013,7 @@ FluentControls := [].{
 		},
 	)
 
-	## Self-hosted Fluent 2 search box (`search-box.md`) with leading-left magnifying glass
+	## Self-hosted Fluent 2 search box with leading-left magnifying glass
 	## (`U+E721`), trailing clear button (`U+E894`), Escape-to-clear, Enter-to-submit,
 	## and host `@field.*` / `@subtle.*` tokens (0 `with_system_facts`, focus-only `Engine.state`).
 	hosted_search_box : Signal(ctx, Str), SearchBoxProps(ctx) -> Elem(ctx)
@@ -5081,7 +5080,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 tab strip (`tabs.md`) supporting `Underline` (SelectorBar
+	## Pure-Roc Fluent 2 tab strip supporting `Underline` (SelectorBar
 	## accent indicator) and `Segmented` (raised pill in `controlAlt.secondary` track),
 	## optional 16 DIP Fluent glyph icon, optional count badge pill, wrapping arrow +
 	## Home/End keyboard navigation, and `Role::TabList` + `Role::Tab`.
@@ -5156,7 +5155,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Self-hosted Fluent 2 tab strip (`tabs.md`) supporting `Underline` and `Segmented`
+	## Self-hosted Fluent 2 tab strip supporting `Underline` and `Segmented`
 	## styles, `tab_with` icons & badges, and Dark Mode `text_secondary` inactive tabs via
 	## host `@tab.*` / `@badge.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_tabs_strip : TabStripProps(ctx), List(TabItem(ctx)) -> Elem(ctx)
@@ -5325,7 +5324,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 horizontal command toolbar (`toolbar.md`) with subtle
+	## Pure-Roc Fluent 2 horizontal command toolbar with subtle
 	## buttons (`Role::Button`), 16 DIP Fluent glyphs, 1x20 hairline dividers,
 	## and `Role::Toolbar`.
 	toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
@@ -5369,7 +5368,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Self-hosted Fluent 2 horizontal command toolbar (`toolbar.md`) driven by host
+	## Self-hosted Fluent 2 horizontal command toolbar driven by host
 	## `@subtle.*`, `@stroke.divider`, and `@text.*` tokens (0 `with_system_facts`, 0 `Engine.state`).
 	hosted_toolbar : ToolbarProps(ctx), List(ToolbarItem(ctx)) -> Elem(ctx)
 	hosted_toolbar = |props, items| {
@@ -5417,7 +5416,7 @@ FluentControls := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 ListBox (`list-view.md`) hosting O(1) incremental
+	## Pure-Roc Fluent 2 ListBox hosting O(1) incremental
 	## `"ui-choice"` child nodes and passing resolved [FluentTokens] wire colors.
 	list_box : ListBoxProps(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	list_box = |props, choices, tokens| {
@@ -5467,7 +5466,7 @@ FluentControls := [].{
 		[choices],
 	)
 
-	## Pure-Roc Fluent 2 ComboBox (`combo-box.md`) hosting O(1) incremental
+	## Pure-Roc Fluent 2 ComboBox hosting O(1) incremental
 	## `"ui-choice"` child nodes and passing resolved [FluentTokens] wire colors.
 	combo_box : ComboBoxProps(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	combo_box = |props, choices, tokens| {
@@ -6291,7 +6290,7 @@ FluentControls := [].{
 		if (slug.is_empty()) "field-${suffix}" else "field-${slug}-${suffix}"
 	}
 
-	## Next requested Boolean when toggling a checkbox or aggregate checkbox (`checkbox.md` §3).
+	## Next requested Boolean when toggling a checkbox or aggregate checkbox.
 	next_check_value : CheckState -> Bool
 	next_check_value = |state| match state {
 		Checked => Bool.False
@@ -6341,7 +6340,7 @@ FluentControls := [].{
 	}
 
 	## Apply keyboard stepping (`ArrowLeft`/`Right`/`Up`/`Down`, `PageUp`/`PageDown`, `Home`/`End`)
-	## to a single-thumb slider (`range-slider.md` §3).
+	## to a single-thumb slider.
 	step_slider_key : I32, Primitive.KeyEvent, SliderDomain -> Try(I32, [Ignored])
 	step_slider_key = |current, key_ev, domain| {
 		base = current.max(domain.min).min(domain.max).to_i64()
@@ -7390,7 +7389,7 @@ progress_a11y = |progress, label, reduced_motion| match progress {
 ring_spin_ms : U32
 ring_spin_ms = 1600
 
-## Ring paint for `size` DIPs (`progress.md` geometry): determinate radius
+## Ring paint geometry for `size` DIPs: determinate radius
 ## 0.4425 S and stroke 0.083125 S; indeterminate radius 0.4375 S and stroke
 ## 0.09375 S, a quarter arc spinning unless motion is reduced.
 progress_ring_paint : FluentControls.Progress, F32, FluentTokens.Rgba, Bool -> Primitive.ShapePaint
@@ -11045,7 +11044,7 @@ expect {
 		and FluentControls.text_field_a11y_id("  ", "feedback") == "field-feedback"
 }
 
-## Wave 2A pure helpers handle checkbox toggling, wrapping radio keys, single-thumb slider stepping/a11y, and search box keys.
+## Pure control helpers handle checkbox toggling, wrapping radio keys, single-thumb slider stepping/a11y, and search box keys.
 expect {
 	checks = [
 		FluentControls.next_check_value(Unchecked),
@@ -11112,7 +11111,7 @@ expect {
 		and sb_other == Ignored
 }
 
-## Every Fluent control (including Wave 2A controls and with_system_facts) composes and mounts cleanly via Engine.mounts.
+## Every Fluent control (including form inputs and `with_system_facts`) composes and mounts cleanly via Engine.mounts.
 expect {
 	bytes = Engine.mounts(
 		Engine.program(
@@ -11366,7 +11365,7 @@ expect {
 	bytes > 0
 }
 
-## Wave 2B pure helpers convert Segoe Fluent glyphs to UTF-8, encode ControlHeight, and resolve HC-aware icon tones.
+## Icon helpers convert Segoe Fluent glyphs to UTF-8, encode `ControlHeight`, and resolve HC-aware icon tones.
 expect {
 	aquatic = SystemFacts.ContrastPalette.{
 		window: SystemFacts.rgb(0x20, 0x20, 0x20),
@@ -11399,7 +11398,7 @@ expect {
 		and FluentControls.icon_tone_color(hc, Accent) == aquatic.hotlight
 }
 
-## Wave 2C pure helpers handle tab wrapping/Home/End keyboard stepping and selection wire encoding.
+## Tab and selection helpers handle tab wrapping/Home/End keyboard stepping and selection wire encoding.
 expect {
 	key = |k| Primitive.KeyEvent.{ key: k, mods: Primitive.KeyMods.{} }
 	alt_right = Primitive.KeyEvent.{ key: "ArrowRight", mods: Primitive.KeyMods.{ alt: Bool.True } }

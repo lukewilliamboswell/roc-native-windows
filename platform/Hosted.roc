@@ -1,6 +1,6 @@
-## The hosted functions a worker task calls (design.md, "Workers"): the
-## platform's closed vocabulary of synchronous effects on handles. They are
-## not an app-extensible import table, and apps never call them directly.
+## The hosted functions a worker task calls: the platform's closed vocabulary
+## of synchronous effects on handles. They are not an app-extensible import
+## table, and apps never call them directly.
 ## Only `Effects.roc` imports this module: it hands them to the engine as a
 ## record of lambdas with each job, and the engine's `File` and `Builder`
 ## methods call them through the files and builders that carry it, and

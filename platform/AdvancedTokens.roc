@@ -386,7 +386,7 @@ AdvancedTokens := [].{
 	Ease : Primitive.Ease
 
 	## Property animation transition (`<prop>:<ms>:<ease>[:loop]`).
-	## `Loop` (`Transform` only) repeats seamlessly from the identity transform
+	## `Loop` (`Transform` only) repeats continuously from the identity transform
 	## to the node's `transform`.
 	Transition := {
 		prop : TransitionProp,

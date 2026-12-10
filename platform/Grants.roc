@@ -20,7 +20,8 @@ Grants := [].{
 	none : Config
 	none = GrantHost.config([])
 
-	## Keep the configuration as data, so composing it is pure.
+	## Build a startup capability configuration from a list of grants.
+	## Composing the list stays pure; the host validates and seals it before mount.
 	use : List(Grant) -> Config
 	use = |grants| GrantHost.config(grants)
 
@@ -60,11 +61,11 @@ Grants := [].{
 	clipboard : Grant
 	clipboard = GrantHost.grant(GrantHost.clipboard!)
 
-	## Run other programs from worker tasks (`Cmd`). It carries no
-	## grant: with it the app may run any program, with any arguments, as
-	## the user running the app, and so may every package the app depends
-	## on. Without it no `Cmd` call starts a process, and the executable
-	## does not contain the code that could.
+	## Run external programs from worker tasks (`Cmd`). Unlike `http` and `tcp`,
+	## this grant takes no allowlist: the app and every package it depends on can
+	## run any program with any arguments as the current user. Without it, every
+	## `Cmd` call returns `NotPermitted`, and the linker omits process-spawning
+	## code from the executable.
 	cmd : Grant
 	cmd = GrantHost.grant(GrantHost.cmd!)
 
@@ -92,26 +93,29 @@ Grants := [].{
 		GrantHost.grant(|| GrantHost.tcp!(grant))
 	}
 
-	## Enable the Windows notification area (system tray) icon and tray menu.
+	## Enable the Windows notification area (system tray) icon, tray click events,
+	## and cursor-anchored tray menu (`Tray`).
 	tray : Grant
 	tray = GrantHost.grant(GrantHost.tray!)
 
-	## Enable native Windows 11 toast notifications under the declared
+	## Enable Windows 11 toast notifications (`Notifications`) under the declared
 	## AppUserModelID (`app_id`, 2 to 4 dot-separated ASCII segments such as
-	## `"Acme.Notebook"`). The host checks `app_id` at startup.
+	## `"Acme.Notebook"`). The host validates `app_id` at startup and stops the
+	## app if it is malformed.
 	notifications : { app_id : Str } -> Grant
 	notifications = |{ app_id }| {
 		grant = app_id_grant(app_id)
 		GrantHost.grant(|| GrantHost.notifications!(grant))
 	}
 
-	## Enable user-confirmed native Windows printing via `PrintDlgExW`.
+	## Enable user-confirmed native Windows printing via `PrintDlgExW` (`Print`).
 	print : Grant
 	print = GrantHost.grant(GrantHost.print!)
 
-	## Enforce a single running instance per user session for `app_id` and
-	## forward subsequent launches (custom protocol URIs and Explorer-opened
-	## files) to the primary instance.
+	## Enforce a single running instance per Windows user session for `app_id`
+	## (2 to 4 dot-separated ASCII segments) and forward subsequent launches
+	## (custom protocol URIs and Explorer-opened files) to the primary instance
+	## (`SingleInstance`). The host validates `app_id` at startup.
 	single_instance : { app_id : Str } -> Grant
 	single_instance = |{ app_id }| {
 		grant = app_id_grant(app_id)

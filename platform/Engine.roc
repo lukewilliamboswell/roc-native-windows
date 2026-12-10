@@ -129,7 +129,7 @@ Engine := [].{
 	## nothing from the event.
 	##
 	## ```
-	## Html.button("Reset", [], Engine.does([cells.form.reset, cells.note.set("Started again")]))
+	## Ui.button(Engine.const("Reset"), { on_press: Engine.does([cells.form.reset, cells.note.set("Started again")]) })
 	## ```
 	##
 	## The list is built where the handler is made, once, so it cannot
@@ -855,9 +855,8 @@ Engine := [].{
 	##   (a builder's bound is `Files.BuildError`'s `TooLarge`, which says
 	##   how far it would go);
 	## - `InvalidUtf8`: text was asked for and the bytes are not UTF-8;
-	## - `Unavailable`: the browser cannot perform the operation (a digest
-	##   without WebCrypto, which a page served over plain HTTP from another
-	##   host than localhost does not have);
+	## - `Unavailable`: the host cannot perform the operation (for example,
+	##   hashing or reading when the underlying Windows API is unavailable);
 	## - `Refused`: the in-flight bound turned the request away, as the typed
 	##   asks report
 	##   it (a raw result is `Refused` itself);
@@ -872,8 +871,8 @@ Engine := [].{
 	## running the job (`Contract`, `ResourceLimit`, `OutOfMemory`, `AppCrash`
 	## and `ExpectFailed`, the fault classes of an instance; `ResourceLimit`
 	## also when the page has no room for the files of an answer), the
-	## browser has no workers or a job running on the page's thread reached a
-	## worker-only effect (`Unavailable`), the worker itself failed
+	## host has no workers enabled (`Grants.workers` missing) or a job running on
+	## the UI thread reached a worker-only effect (`Unavailable`), the worker itself failed
 	## (`Executor`), a handle the request carried was not the page's to send
 	## (`HandleUnavailable`: it was sent already, closed, or carried twice; a
 	## handle of a kind that moves goes with the request that carries it), or
@@ -885,8 +884,8 @@ Engine := [].{
 	WorkFault : WorkerRuntime.WorkFault
 
 	## Why an HTTP request did not produce a successful response, as `http_body`
-	## reports it: the browser could not reach the server (`Network`, with the
-	## browser's message), the request's `timeout_ms` expired (`Timeout`), the
+	## reports it: the host could not reach the server (`Network`, with the
+	## transport error message), the request's `timeout_ms` expired (`Timeout`), the
 	## server answered outside 2xx (`Status`), or the in-flight bound refused the
 	## request (`Refused`).
 	HttpError : [Network(Str), Timeout, Status(U16), Refused]
@@ -1158,8 +1157,8 @@ Engine := [].{
 	const : a -> Signal(ctx, a)
 	const = SharedEngine.const
 
-	## Build an element from a checked tag, attributes and children. `Html`
-	## offers typed helpers for common elements and controls.
+	## Build a low-level element from a checked tag, attributes, and children.
+	## Prefer `Ui` controls or `Advanced.Primitives` for native UI trees.
 	element : Tag, List(Attr(ctx)), List(Elem(ctx)) -> Elem(ctx)
 	element = SharedEngine.element
 
@@ -1179,15 +1178,17 @@ Engine := [].{
 	on_seen : SeenProps, HandlerOf(ctx, Layout.Seen) -> Attr(ctx)
 	on_seen = SharedEngine.on_seen
 
-	## A dialog controlled by a signal: the record form of Html.dialog. It is
-	## shown while open is true. Closing it sends False to on_close; the app
-	## writes the state that open reads. Content lives while the dialog is open.
+	## A dialog element controlled by a signal: shown while `open` is `True`.
+	## Closing it sends `False` to `on_close`; the app writes the state that
+	## `open` reads. Content stays mounted while the dialog is open. Prefer
+	## `Ui.dialog` for Fluent 2 dialogs.
 	dialog_element : { label : Str, open : Signal(ctx, Bool), on_close : HandlerOf(ctx, Bool), modal : [Modal, NonModal], attrs : List(Attr(ctx)), children : List(Elem(ctx)) } -> Elem(ctx)
 	dialog_element = SharedEngine.dialog_element
 
-	## A popover controlled by a signal: the record form of Html.popover.
-	## Browser dismissal sends False to on_toggle so the app can change the
-	## state read by open. Content lives while the popover is open.
+	## A popover element controlled by a signal. Host dismissal sends `False` to
+	## `on_toggle` so the app can update the state read by `open`. Content stays
+	## mounted while the popover is open. Prefer `Ui.flyout` or
+	## `Advanced.Overlay.flyout` for Fluent 2 popovers.
 	popover_element : { label : Str, open : Signal(ctx, Bool), on_toggle : HandlerOf(ctx, Bool), dismiss : [Auto, Manual], attrs : List(Attr(ctx)), children : List(Elem(ctx)) } -> Elem(ctx)
 	popover_element = SharedEngine.popover_element
 
@@ -1200,9 +1201,9 @@ Engine := [].{
 	text_s : Signal(ctx, Str) -> Elem(ctx)
 	text_s = SharedEngine.text_s
 
-	## Set literal attribute text, including empty and "false" text as present.
-	## Typed Html helpers decide absence upstream. Use a property builder for
-	## names a control claims.
+	## Set literal attribute text, including empty and `"false"` text as present.
+	## Typed control helpers handle optional attribute omission upstream. Use a
+	## property builder for names a control claims.
 	attr : AttrName, Str -> Attr(ctx)
 	attr = SharedEngine.attr
 
@@ -1213,8 +1214,8 @@ Engine := [].{
 	attr_s : AttrName, Signal(ctx, Str) -> Attr(ctx)
 	attr_s = SharedEngine.attr_s
 
-	## Follow explicit presence: empty and "false" text remain present, and
-	## `Absent` alone removes an attribute. Typed Html helpers choose absence
+	## Follow explicit presence: empty and `"false"` text remain present, and
+	## `Absent` alone removes an attribute. Typed control helpers choose absence
 	## upstream. As with `attr_s`,
 	## names claimed by a property must use that property's builder instead.
 	attr_presence : AttrName, Signal(ctx, [Absent, Present(Str)]) -> Attr(ctx)
@@ -1243,15 +1244,15 @@ Engine := [].{
 	on : EventType, Handler(ctx) -> Attr(ctx)
 	on = SharedEngine.on
 
-	## Browser policies fixed at declaration: prevention and stopping a
-	## bubbling event before it reaches listeners outside the mount.
+	## Event dispatch policies fixed at declaration: preventing the default action
+	## and stopping a bubbling event before it reaches listeners outside the mount.
 	Policy : SharedEngine.Policy
 
 	## Facts captured for one click: ctrl, alt, shift, meta, and link as NoLink
 	## or Link({ href, target, download }). Text is authored, never URL-resolved.
 	Click : SharedEngine.Click
 
-	## A pointer's state when the browser dispatches it. `at` is the nearest
+	## A pointer's state when the host dispatches it. `at` is the nearest
 	## declared zone under the pointer, independently of capture; its x and y
 	## are fractions from 0 to 10000. `Outside` means there is no usable zone.
 	Pointer : SharedEngine.Pointer
@@ -1259,7 +1260,7 @@ Engine := [].{
 	## Listen for text with policies whose fields the compiler checks.
 	## `prevent` prevents the default; `stop` keeps a bubbling event from
 	## listeners outside this mount. On a non-bubbling event `stop` does nothing,
-	## so the target's own browser listeners still run.
+	## so the target's own host listeners still run.
 	on_with : EventType, Policy, Handler(ctx) -> Attr(ctx)
 	on_with = SharedEngine.on_with
 
@@ -1278,13 +1279,13 @@ Engine := [].{
 	on_pointer_paced : HandlerOf(ctx, Pointer) -> Attr(ctx)
 	on_pointer_paced = SharedEngine.on_pointer_paced
 
-	## A browser key and the chord the rendered keymap heard.
+	## A key event and the chord the rendered keymap heard.
 	Key : SharedEngine.Key
 
 	## A key with exact modifiers; compare it with Key.heard.
 	Chord : SharedEngine.Chord
 
-	## An ordered filter and per-chord browser default policy.
+	## An ordered key filter and per-chord default-action policy.
 	Keymap : SharedEngine.Keymap
 
 	## Evidence that a declaration is outside every row lifetime.
@@ -1319,13 +1320,13 @@ Engine := [].{
 	prop_s : Prop(a), Signal(ctx, a) -> Attr(ctx)
 	prop_s = SharedEngine.prop_s
 
-	## Where the browser aligns a target within its scrolling ancestors.
+	## Where the host aligns a target within its scrolling ancestors.
 	Align : SharedEngine.Align
 
-	## One axis of an explicit scroll; End is resolved by the browser.
+	## One axis of an explicit scroll; `End` is resolved by the host.
 	Edge : SharedEngine.Edge
 
-	## Whether a scroll uses CSS behavior, moves instantly or animates.
+	## Whether a scroll uses the default behavior, moves instantly, or animates.
 	ScrollBehavior : SharedEngine.ScrollBehavior
 
 	## Scroll alignment with nearest-edge behavior unless the caller chooses otherwise.
@@ -1359,11 +1360,11 @@ Engine := [].{
 	on_click_with : Policy, HandlerOf(ctx, Click) -> Attr(ctx)
 	on_click_with = SharedEngine.on_click_with
 
-	## Receive handles from `Change` on a file input, `Drop` on a drop target,
-	## or `Paste`. `Drop` prevents the browser's default for drop and dragover
-	## on that target. An occurrence with no files runs no handler. Build the
-	## handler with the same generic decisions and reducers as a text handler;
-	## see `Html.file_input`.
+	## Receive handles from `Change` on a file picker, `Drop` on a drop target,
+	## or `Paste`. `Drop` prevents the host's default handling for drop and
+	## dragover on that target. An occurrence with no files runs no handler. Build
+	## the handler with the same generic decisions and reducers as a text handler;
+	## see `Ui.file_button` and `Ui.drop_zone`.
 	on_files : [Change, Drop, Paste], FilesHandler(ctx) -> Attr(ctx)
 	on_files = FileInternal.on_files
 
@@ -1407,14 +1408,14 @@ Engine := [].{
 	entries = SharedEngine.entries
 
 	## Build a deterministic first frame for every declared entry. The callback
-	## receives its fixed route, without live Boot. Later browser facts arrive
-	## through ordinary effects; generated pages bind the complete initial DOM.
+	## receives its fixed route, without live `Boot`. Later host facts arrive
+	## through ordinary effects.
 	program_startup : ProgramProps, Entries(route), (route -> Elem(Root)) -> Program({})
 	program_startup = ProgramCore.program_startup
 
 	## Start each deterministic route with its own fresh store and scopes. The
-	## fixed-route initializer may return an ordinary prepared Store description;
-	## it cannot sample the browser's live Boot or share mounted instance state.
+	## fixed-route initializer may return an ordinary prepared `Store` description;
+	## it cannot sample live `Boot` facts or share mounted instance state.
 	program_startup_store : ProgramProps, Entries(route), (route -> Store(st, h)), (route -> Elem(StoreRoot(st))) -> Program(st)
 	program_startup_store = ProgramCore.program_startup_store
 
@@ -1424,11 +1425,11 @@ Engine := [].{
 	program = ProgramCore.program
 
 	## Declare values the app reads at boot (`storage_keys`, `session_keys`,
-	## `env_vars`, `media`, `zone_days`, `max_inflight`). Every field has a
-	## default, so callers name only what differs. Worker tasks use `with_workers`
-	## on the resulting program. `zone_days` asks for that many days of zone
-	## offsets on each side of mount (default 366, at most 7305); zero asks only
-	## for the offset at mount.
+	## `env_vars`, `media`, `zone_days`, `max_inflight`, `url_schemes`,
+	## `launch_files`). Every field has a default, so callers name only what
+	## differs. Worker tasks use `with_workers` on the resulting program.
+	## `zone_days` asks for that many days of zone offsets on each side of mount
+	## (default 366, at most 7305); zero asks only for the offset at mount.
 	ProgramProps : HostBoot.ProgramProps
 
 	## The [Program] for an app that reads boot data: the host reads

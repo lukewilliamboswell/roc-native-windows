@@ -191,8 +191,8 @@ AdvancedOverlay := [].{
 	)
 }
 
-## `AdvancedOverlay` exposes coordinate-anchored tooltips/flyouts and modernized
-## `DialogSize` dialogs cleanly.
+## `AdvancedOverlay` mounts coordinate-anchored tooltips, flyouts, and sized
+## dialogs cleanly.
 expect {
 	bytes = Engine.mounts(
 		Engine.program(

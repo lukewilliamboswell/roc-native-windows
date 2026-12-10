@@ -4,11 +4,13 @@ import ServiceWire
 
 ## User-confirmed native Windows printing via `PrintDlgExW` and banded high-DPI spooling.
 ##
-## **When to use:** Printing a mounted scene subtree (`Canvas` chart, diagram, or report)
-## or a multi-page sequence directly to a Windows printer (including *Microsoft Print to PDF*).
-## For headless, deterministic PDF file creation without a printer dialog, use pure-Roc `roc-pdf`.
-## **Where to start:** Add `Grants.print` to `grants`, tag a printable element with `Engine.ref`,
-## and invoke `Print.scene` or `Print.pages` from a user-triggered effect.
+## **When to use:** Print a mounted scene subtree (`Canvas` chart, diagram, or
+## report) or a multi-page sequence directly to a Windows printer (including
+## *Microsoft Print to PDF*). For headless, deterministic PDF file output without
+## a printer dialog, use pure-Roc `roc-pdf`.
+## **Where to start:** Add `Grants.print` to `grants`, tag a printable element
+## with `Engine.ref`, and call `Print.scene` or `Print.pages` from a
+## user-triggered effect.
 Print := [].{
 
 	## Requested page orientation.
@@ -57,7 +59,8 @@ Print := [].{
 	## Completed print job counts reported by Windows after spooling finishes.
 	PrintSummary : { pages_printed : U32, copies : U32 }
 
-	## Structured print error tags (zero `Str` errors across the boundary).
+	## Structured print error tags. `SpoolFailed(U32)` carries the Windows error
+	## code; `TooManyPages` reports the 256-page limit.
 	PrintError : [
 		NotPermitted,
 		Cancelled,
@@ -70,8 +73,10 @@ Print := [].{
 		Refused,
 	]
 
-	## Open the native Windows Print dialog and print the mounted element
-	## named by `target_ref` (for example a `Canvas.view` or report container).
+	## Open the native Windows Print dialog and print the mounted element named by
+	## `target_ref` (such as a `Canvas.view` or report container). Requires
+	## `Grants.print`. Defaults to `Portrait`, `FitToPage`, `Standard` (300 DPI),
+	## 36 DIP margins, and `LightPaper`.
 	scene : ScenePrintProps -> Engine.Ask(PrintSummary, PrintError)
 	scene = |props| EngineHost.service_ask(
 		{
@@ -84,8 +89,9 @@ Print := [].{
 		read_print_outcome,
 	)
 
-	## Open the native Windows Print dialog and print a paginated sequence of
-	## pages (up to 256 pages).
+	## Open the native Windows Print dialog and print a sequence of up to 256 pages.
+	## Requires `Grants.print`. Passing more than 256 pages returns
+	## `Err(TooManyPages({ limit: 256 }))` immediately without opening the dialog.
 	pages : PagesPrintProps -> Engine.Ask(PrintSummary, PrintError)
 	pages = |props| {
 		too_many = props.pages.len() > 256

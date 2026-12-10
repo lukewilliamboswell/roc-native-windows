@@ -5,12 +5,10 @@ import SystemFacts
 
 ## Pure-Roc Fluent 2 layout containers, scroll view, split pane, media views,
 ## file drop target, and typography composed from `Primitive` `prim-*` elements
-## and host-owned semantic `@token`s / [FluentTokens], aligned with
-## `docs/design/fluent/split-pane.md`, `docs/design/fluent/scroll-view.md` and
-## `docs/design/fluent/tokens.json`. Hosted builders emit flat zero-hole
-## `Primitive.static_*` nodes with `@token`, `text-style`, and `text-tone`
-## attributes resolved directly by `SceneHost` with zero `roc-system-facts`
-## subscriptions. Decoupled from `Ui` to avoid circular imports.
+## and host-owned semantic `@token`s / [FluentTokens]. Hosted builders emit flat
+## zero-hole `Primitive.static_*` nodes with `@token`, `text-style`, and
+## `text-tone` attributes resolved directly by `SceneHost` with zero
+## `roc-system-facts` subscriptions. Decoupled from `Ui` to avoid circular imports.
 FluentLayout := [].{
 
 	## Straight-alpha sRGB color (`#RRGGBBAA` on the wire).
@@ -104,7 +102,7 @@ FluentLayout := [].{
 		max_height : U32 ?? 0,
 	}
 
-	## Resolved Fluent 2 overlay scroll bar colors (`scroll-view.md` §2 and §4).
+	## Resolved Fluent 2 overlay scroll bar colors across Light, Dark, and High Contrast themes.
 	ScrollBarTokens : {
 		thumb : Rgba,
 		thumb_hover : Rgba,
@@ -139,13 +137,13 @@ FluentLayout := [].{
 	## Which pane, if any, is collapsed. A collapsed pane unmounts together with the splitter.
 	SplitCollapse : [Expanded, FirstCollapsed, SecondCollapsed]
 
-	## Visual state of the splitter strip (`split-pane.md` §2).
+	## Visual state of the splitter strip (`Rest`, `Hover`, `Pressed`, `Dragging`, `Disabled`).
 	SplitterState : [Rest, Hover, Pressed, Dragging, Disabled]
 
 	## Pointer phase of the splitter: idle, pressed without movement, or dragging.
 	SplitterPhase : [Idle, Pressed, Dragging]
 
-	## Resolved Fluent 2 splitter colors (`split-pane.md` §2 and §4).
+	## Resolved Fluent 2 splitter colors across Light, Dark, and High Contrast themes.
 	SplitterTokens : {
 		rest : Rgba,
 		hover : Rgba,
@@ -182,7 +180,7 @@ FluentLayout := [].{
 		height : SizeSpec ?? Fill,
 	}
 
-	## Named entries of the Fluent 2 type ramp (`tokens.json` `typography.ramp`).
+	## Named entries of the Fluent 2 optical typography ramp.
 	TypeRamp : [Caption, Body, BodyStrong, BodyLarge, BodyLargeStrong, Subtitle, Title, TitleLarge, Display]
 
 	## A resolved type ramp entry: DirectWrite family, size, weight and design line height in DIPs.
@@ -329,15 +327,15 @@ FluentLayout := [].{
 
 	# --- Geometry and motion constants ---
 
-	## Splitter strip thickness: hit target and hover plate (`split-pane.md` §1).
+	## Splitter strip thickness in DIPs (hit target and hover plate).
 	splitter_strip_dip : F64
 	splitter_strip_dip = 16.0
 
-	## Splitter keyboard and accessibility step (`KeyboardIncrement`, `split-pane.md` §3).
+	## Splitter keyboard and accessibility step in DIPs (`KeyboardIncrement`).
 	splitter_step_dip : F64
 	splitter_step_dip = 8.0
 
-	## Opacity of the splitter grip while disabled (`split-pane.md` §2).
+	## Opacity of the splitter grip while disabled.
 	splitter_disabled_grip_opacity : F32
 	splitter_disabled_grip_opacity = 0.45
 
@@ -345,7 +343,7 @@ FluentLayout := [].{
 	scroll_bar_dip : U32
 	scroll_bar_dip = 12
 
-	## Visible thumb thickness while collapsed (2) and expanded (6) (`scroll-view.md` §1).
+	## Visible thumb thickness in DIPs while collapsed (2) and expanded (6).
 	scroll_thumb_rest_dip : U32
 	scroll_thumb_rest_dip = 2
 
@@ -461,9 +459,9 @@ FluentLayout := [].{
 		[content],
 	)
 
-	## A Fluent 2 scroll view (`scroll-view.md`): a `prim-scroll` viewport
-	## carrying the overlay scroll bar colors, geometry and timings as `sv-*`
-	## attributes with `spec-kind="scroll-view"`.
+	## A Fluent 2 scroll view: a `prim-scroll` viewport carrying the overlay
+	## scroll bar colors, geometry, and timings as `sv-*` attributes with
+	## `spec-kind="scroll-view"`.
 	scroll_view : ScrollViewProps, Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	scroll_view = |props, content, tokens| Primitive.scroll(
 		{
@@ -486,11 +484,11 @@ FluentLayout := [].{
 		[content],
 	)
 
-	## A Fluent 2 resizable two-pane container (`split-pane.md`): a 16 DIP
-	## splitter strip with a centred 4 x 24 grip pill, transparent at rest,
-	## `controlAlt` hover/press/drag plates, resize cursor, pointer capture,
-	## 8 DIP keyboard steps, Home/End limits, Escape to cancel a drag and a
-	## `RangeValue` accessibility value of the first pane's size.
+	## A Fluent 2 resizable two-pane container: a 16 DIP splitter strip with a
+	## centered 4 x 24 grip pill, transparent at rest, `controlAlt`
+	## hover/press/drag plates, resize cursor, pointer capture, 8 DIP keyboard
+	## steps, Home/End limits, Escape to cancel a drag, and a `RangeValue`
+	## accessibility value of the first pane's size.
 	split_pane : SplitPaneProps(ctx), Elem(ctx), Elem(ctx), Signal(ctx, FluentTokens.Tokens) -> Elem(ctx)
 	split_pane = |props, first, second, tokens| {
 		strip = splitter_view({
@@ -1117,10 +1115,10 @@ FluentLayout := [].{
 		}
 	}
 
-	## Apply a key press to a focused splitter (`split-pane.md` §3): Left/Right
-	## (`Horizontal`) or Up/Down (`Vertical`) move by 8 DIP, Shift or Ctrl add no
-	## larger step, Home/End jump to the first pane's minimum/maximum, and other
-	## keys or Alt/Win chords are ignored.
+	## Apply a key press to a focused splitter: Left/Right (`Horizontal`) or
+	## Up/Down (`Vertical`) move by 8 DIP, Shift or Ctrl add no larger step,
+	## Home/End jump to the first pane's minimum/maximum, and other keys or
+	## Alt/Win chords are ignored.
 	step_split_key : SplitValue, Primitive.KeyEvent, SplitOrientation, U32, U32 -> Try(SplitValue, [Ignored])
 	step_split_key = |value, key_ev, orientation, min_first, min_second| {
 		if key_ev.mods.alt or key_ev.mods.meta {
@@ -1196,8 +1194,8 @@ FluentLayout := [].{
 		}
 	}
 
-	## Resolve a type ramp entry from `tokens.json`. Families follow the optical
-	## size: `Small` (caption), `Text` (body sizes) and `Display` (subtitle and up),
+	## Resolve a Fluent 2 type ramp entry. Families follow the optical size:
+	## `Small` (caption), `Text` (body sizes), and `Display` (subtitle and up),
 	## taken from the derived typography so non-Segoe UI fonts carry through.
 	type_ramp_style : TypeRamp, FluentTokens.Typography -> RampStyle
 	type_ramp_style = |ramp, typography| {
@@ -2072,7 +2070,7 @@ aquatic_tokens = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast
 hex : SystemFacts.Rgba -> Str
 hex = FluentTokens.format_rgba
 
-## The type ramp matches `tokens.json` sizes, weights, line heights and optical families.
+## The type ramp matches Fluent 2 sizes, weights, line heights, and optical families.
 expect {
 	typography = FluentTokens.default_light.typography
 	ramp = [Caption, Body, BodyStrong, BodyLarge, BodyLargeStrong, Subtitle, Title, TitleLarge, Display].map(|entry| FluentLayout.type_ramp_style(entry, typography))
@@ -2115,7 +2113,7 @@ expect {
 		and FluentLayout.text_style_ramp(Monospace, tahoma).font_family == "Consolas"
 }
 
-## Text tones resolve to exact Light, Dark and contrast-theme colors from `tokens.json`.
+## Text tones resolve to exact Light, Dark, and High Contrast Fluent 2 colors.
 expect {
 	tones = [PrimaryText, SecondaryText, AccentText, PositiveText, WarningText, CriticalText]
 	light = tones.map(|tone| hex(FluentLayout.text_tone_color(tone, FluentTokens.default_light)))
@@ -2149,7 +2147,7 @@ expect {
 		and quiet.live == Off
 }
 
-## Panel surfaces and borders resolve to `tokens.json` fills and strokes in Light, Dark and Aquatic contrast.
+## Panel surfaces and borders resolve to Fluent 2 fills and strokes in Light, Dark, and Aquatic contrast.
 expect {
 	paint = |surface, border, tokens| FluentLayout.panel_paint(surface, border, 8, tokens)
 	fill_hex = |p| match p.fill {
@@ -2177,7 +2175,7 @@ expect {
 		and paint(Inset, Subtle, light).radius == 8.0
 }
 
-## Splitter and scroll bar colors follow `split-pane.md` and `scroll-view.md` in Light, Dark and Aquatic contrast.
+## Splitter and scroll bar colors resolve to Fluent 2 tokens in Light, Dark, and Aquatic contrast.
 expect {
 	states = [Rest, Hover, Pressed, Dragging, Disabled]
 	fills = |tokens| {
@@ -2661,7 +2659,7 @@ expect {
 		and actual_assertive == expected_assertive
 }
 
-## `encode_a11y_announce` formats the exact Proposal 06 wire payload, sanitizes `|` and
+## `encode_a11y_announce` formats the UIA `Notification` wire payload, sanitizes `|` and
 ## newlines in `activity`, returns empty string for blank text, and `step_announcement_tracker`
 ## advances `seq` monotonically across changes and clears.
 expect {

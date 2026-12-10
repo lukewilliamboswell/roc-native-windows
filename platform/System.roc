@@ -6,9 +6,9 @@ import WaitHost
 
 ## Native Windows clocks, regional presentation, secure entropy, and machine identity.
 ##
-## **When to use:** Reading monotonic or wall clocks, querying Windows regional
-## settings, formatting timestamps, drawing CSPRNG bytes, or sleeping in workers.
-## **Where to start:** No grant is required; call `System.monotonic`,
+## **When to use:** Read monotonic or wall clocks, query Windows regional
+## settings, format timestamps, draw CSPRNG bytes, or sleep in worker tasks.
+## **Where to start:** No grant is required. Call `System.monotonic`,
 ## `System.regional_settings`, `System.format_timestamps`, or `System.sleep!`.
 System := [].{
 
@@ -21,8 +21,12 @@ System := [].{
 	RegionalFailure : [Unavailable, Refused, TimedOut]
 
 	## Formatting runs off the UI thread; `TimedOut` means Windows took longer
-	## than 15 seconds to answer.
+	## than 15 seconds to answer. `TooLarge` means more than 64 instants were
+	## passed; `OutsideRange` means a timestamp fell outside Windows' supported
+	## date range.
 	FormatFailure : [Unavailable, Refused, TimedOut, TooLarge, OutsideRange]
+
+	## Why `secure_random` failed. `TooLarge` means more than 65,536 bytes were requested.
 	RandomFailure : [Unavailable, Refused, TooLarge]
 
 	## Why a worker task's clock reading failed: Windows could not supply it
@@ -46,8 +50,13 @@ System := [].{
 			if (later < earlier) Err(OutOfOrder) else Ok(later - earlier)
 	}
 
+	## User format locale tag (for example `"en-AU"`) and active Windows time zone name.
 	RegionalSettings : { format_locale : Str, zone : [WindowsZone(Str), UnnamedZone] }
+
+	## Formatted date and time strings returned for one timestamp.
 	FormattedTime : { date : Str, time : Str }
+
+	## Formatting options for `format_timestamps` (defaults to `Local` and `ShortDate`).
 	TimestampProps := { zone : [Local, Utc] ?? Local, date : [ShortDate, LongDate] ?? ShortDate }
 
 	## Windows user locale formatting conventions returned by `GetLocaleInfoEx`.
