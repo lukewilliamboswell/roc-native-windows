@@ -7,7 +7,8 @@
 ##   `Ui` (Fluent 2 controls & `Ui.asset`), and `Grants` (startup capability
 ##   grants; start with `grants = Grants.none`).
 ## - **Tier 2 (Rich UI & Data — pure Roc, zero grants):** `Canvas` (retained
-##   2D vector graphics & `Canvas.Geometry`).
+##   2D vector graphics & `Canvas.Geometry`), `Charts` (statistical & micro
+##   charts + `Charts.Core`), and `Format` (synchronous locale formatting & CSV).
 ## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Tcp`,
 ##   `System`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
@@ -17,7 +18,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Clipboard, Cmd, Engine, Files, Grants, System, Tcp, Ui, Worker]
+	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Engine, Files, Format, Grants, System, Tcp, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.9.0/engine-89c4j6jKR5nMdnByvNgPPwJN8QZZJx22PJq2TpicHTcf.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -80,6 +81,7 @@ platform ""
 import engine.EngineHost
 import Advanced
 import Canvas
+import Charts
 import Clipboard
 import Cmd
 import CmdHost
@@ -92,6 +94,7 @@ import FluentDataGrid
 import FluentLayout
 import FluentOverlays
 import FluentPickers
+import Format
 import GrantHost
 import Grants
 import Hosted

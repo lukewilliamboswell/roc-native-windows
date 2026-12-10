@@ -700,7 +700,7 @@ docs_module_issues = |mod_name, html, all_modules| {
 	for other in all_modules {
 		if other != mod_name {
 			dead_plain = "<strong>${other}</strong> : <span class=\"type\">${other}</span>"
-			dead_linked = "<strong>${other}</strong></a> : <span class=\"type\">${other}</span>"
+			dead_linked = "href=\"#${mod_name}.${other}\" class=\"entry-name-link\"><strong>${other}</strong></a> : <span class=\"type\">${other}</span>"
 			if html.contains(dead_plain) or html.contains(dead_linked) {
 				$issues = $issues.append("  ${mod_name}: contains unexpanded exposed-module alias '${other} : ${other}'")
 			}
@@ -718,12 +718,16 @@ docs_module_issues = |mod_name, html, all_modules| {
 
 expect {
 	good = "<a class=\"sidebar-value\" href=\"../Ui/#Ui.window\">window</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div>"
+	nested_same_name = "<a class=\"sidebar-type-name\" href=\"../Advanced/#Advanced.Wire\">Wire</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div><a href=\"#Advanced.Wire.Format\" class=\"entry-name-link\"><strong>Format</strong></a> : <span class=\"type\">Format</span>"
 	empty = "<div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div>"
 	dead = "<a class=\"sidebar-value\" href=\"../Win/#Win.asset\">asset</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div><strong>Ui</strong> : <span class=\"type\">Ui</span>"
+	dead_top_linked = "<a class=\"sidebar-value\" href=\"../Charts/#Charts.line_chart\">line_chart</a><div class=\"module-doc\"><strong>When to use:</strong> x <strong>Where to start:</strong> y</div><a href=\"#Charts.Format\" class=\"entry-name-link\"><strong>Format</strong></a> : <span class=\"type\">Format</span>"
 	leaked = "${good}<article id=\"Ui.surface_input\"></article>"
 	docs_module_issues("Ui", good, ["Ui", "Win"]) == []
+		and docs_module_issues("Advanced", nested_same_name, ["Advanced", "Format"]) == []
 		and docs_module_issues("Layout", empty, ["Layout"]).len() == 1
 		and docs_module_issues("Win", dead, ["Ui", "Win"]).len() == 1
+		and docs_module_issues("Charts", dead_top_linked, ["Charts", "Format"]).len() == 1
 		and docs_module_issues("Ui", leaked, ["Ui"]).len() == 1
 }
 
