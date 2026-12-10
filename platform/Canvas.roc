@@ -271,7 +271,7 @@ Canvas := [].{
 				),
 			)
 		}
-		Primitive.static_box({ layout: { dir: Stack, w: Pct(100.0) } }, $layers)
+		Primitive.static_box({ layout: { dir: Column, align: Stretch, w: Pct(100.0), min_w: Px(0.0) } }, $layers)
 	}
 
 	## One column of a canvas's companion table: one text per mark, with optional

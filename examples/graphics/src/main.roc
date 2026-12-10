@@ -974,13 +974,17 @@ regions_page = || {
 							),
 							selected_ids: selected_set,
 							on_select_ids: Handle(
-								Engine.handle(
-									|next_ids| {
-										first_sel = match next_ids.to_list().first() {
+								Engine.handle_by(
+									selected_set,
+									|prev_ids, next_ids| {
+										picked = match next_ids.to_list().find_first(|k| !prev_ids.contains(k)) {
 											Ok(k) => Selected(k)
-											Err(_) => NoSelection
+											Err(_) => match next_ids.to_list().first() {
+												Ok(k) => Selected(k)
+												Err(_) => NoSelection
+											}
 										}
-										[cells.region_selected_ids.set(next_ids), cells.region_selected.set(first_sel)]
+										[cells.region_selected_ids.set(next_ids), cells.region_selected.set(picked)]
 									},
 								),
 							),

@@ -1513,11 +1513,11 @@ impl App {
         if ref_name.is_empty() {
             return None;
         }
-        for key in self.tree.tagged("prim-canvas") {
-            let node = self.tree.node(key);
-            if node.attr("canvas-ref") == Some(ref_name)
-                || node.attr("test-id") == Some(ref_name)
-                || node.attr("a11y-id") == Some(ref_name)
+        for (key, node) in self.tree.nodes() {
+            if matches!(&node.kind, crate::wire::Kind::Element(tag) if tag == "prim-canvas")
+                && (node.attr("canvas-ref") == Some(ref_name)
+                    || node.attr("test-id") == Some(ref_name)
+                    || node.attr("a11y-id") == Some(ref_name))
             {
                 return Some(key);
             }
