@@ -203,7 +203,7 @@ GeoMap := [].{
 				world: props.world,
 				fit: props.fit,
 				y_axis: props.y_axis,
-				scale_bar: Engine.const(effective_scale_bar),
+				scale_bar: ShowScaleBar(Engine.const(effective_scale_bar)),
 				reference: effective_canvas_ref,
 				a11y_threshold: props.a11y_threshold,
 				test_id: props.test_id,
@@ -1653,7 +1653,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 				w: PerMark(p.quads.map(|qs| qs.map(|q| q.w))),
 				h: PerMark(p.quads.map(|qs| qs.map(|q| q.h))),
 				image_ids: p.quads.map(|qs| qs.map(|q| q.image_id)),
-				images: p.images,
+				images: ImageEntries(p.images),
 				sampling: p.sampling,
 			}),
 			opacity: Same(p.opacity),
@@ -1713,7 +1713,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 				stroke,
 				stroke_width,
 				stroke_scaling: Screen,
-				hover: p.hover,
+				hover: Hover(p.hover),
 				pick: if (p.pickable) PickFill else NotPickable,
 				preserve_color_in_high_contrast: !p.high_contrast_outline_terciles,
 				a11y: p.a11y,
@@ -1737,9 +1737,9 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 			stroke_width: Same(Engine.const(p.stroke_width)),
 			stroke_scaling: Screen,
 			opacity: p.opacity,
-			hover: p.hover,
+			hover: Hover(p.hover),
 			pick: if (p.pickable) PickFill else NotPickable,
-			order: p.values.map(GeoMap.descending_draw_order),
+			order: Order(p.values.map(GeoMap.descending_draw_order)),
 			ids: p.ids,
 			a11y: p.a11y,
 		},
@@ -1768,7 +1768,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 			dash_palette: GeoMap.dash_palette,
 			dash_index: PerMark(geom.map(|g| g.dash_indices)),
 			opacity: Same(p.opacity),
-			hover: p.hover,
+			hover: Hover(p.hover),
 			pick: if (p.pickable) PickStroke else NotPickable,
 			ids: Ids(geom.map(|g| g.ids)),
 			a11y: p.a11y,
@@ -1824,7 +1824,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 			dash_palette: GeoMap.dash_palette,
 			dash_index: PerMark(dashes),
 			opacity: Same(p.opacity),
-			hover: p.hover,
+			hover: Hover(p.hover),
 			pick: if (p.pickable) PickFill else NotPickable,
 			a11y: p.a11y,
 		}
@@ -1871,7 +1871,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 					fill: Same(Engine.const(Token("@map.label"))),
 					stroke: Same(Engine.const(Token("@map.label.halo"))),
 					stroke_width: Same(Engine.const(1.0)),
-					visible: glyph_vis,
+					visible: Visible(glyph_vis),
 					pick: NotPickable,
 				}
 				[base_layer, glyph_layer]
@@ -1887,7 +1887,7 @@ compile_one_layer = |layer, viewport, high_contrast| match layer {
 			stroke: Same(Engine.const(Token(p.stroke_token))),
 			stroke_width: Same(Engine.const(p.stroke_width)),
 			stroke_scaling: Screen,
-			visible: p.selected_ids.map(|ids| OnlyIds(ids)),
+			visible: Visible(p.selected_ids.map(|ids| OnlyIds(ids))),
 			pick: NotPickable,
 		},
 	]
@@ -2186,8 +2186,7 @@ build_legend_hud = |legend_sig|
 							{ layout: Primitive.Layout.{ dir: Row, w: Pct(100.0), h: Px(10.0) } },
 							[
 								Engine.each(
-									ramp_colors.map(|cs| cs.map_with_index(|c, idx| { idx, color: c })),
-									|entry| entry.idx.to_str(),
+									ramp_colors.map(|cs| Engine.Rows.by_position(cs.map_with_index(|c, idx| { idx, color: c }))),
 									|row| {
 										item = row.item()
 										Primitive.box(
@@ -2218,8 +2217,7 @@ build_legend_hud = |legend_sig|
 					{ layout: Primitive.Layout.{ dir: Column, gap: 4.0 } },
 					[
 						Engine.each(
-							swatches.map(|ss| ss.map_with_index(|s, idx| { idx, swatch: s })),
-							|entry| entry.idx.to_str(),
+							swatches.map(|ss| Engine.Rows.by_position(ss.map_with_index(|s, idx| { idx, swatch: s }))),
 							|row| {
 								item = row.item()
 								Primitive.static_box(
@@ -2250,8 +2248,7 @@ build_legend_hud = |legend_sig|
 					{ layout: Primitive.Layout.{ dir: Row, gap: 8.0, align: End } },
 					[
 						Engine.each(
-							size_refs.map(|sr| sr.map_with_index(|s, idx| { idx, ref_item: s })),
-							|entry| entry.idx.to_str(),
+							size_refs.map(|sr| Engine.Rows.by_position(sr.map_with_index(|s, idx| { idx, ref_item: s }))),
 							|row| {
 								item = row.item()
 								Primitive.static_box(

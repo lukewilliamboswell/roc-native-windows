@@ -908,8 +908,7 @@ output_well = |design, lines| Ui.panel(
 			design.output_lines,
 			[
 				Engine.each(
-					lines,
-					|line| line.key,
+					lines.map(|items| Engine.Rows.distinct(items, |line| line.key)),
 					|row| Ui.text_with(row.item().map(|line| line.text), design.output_line),
 				),
 			],

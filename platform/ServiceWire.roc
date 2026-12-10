@@ -1,3 +1,4 @@
+import engine.Engine
 import engine.EngineHost
 
 ## Binary service operands for the Windows platform after the engine's generic
@@ -134,12 +135,11 @@ ServiceWire := [].{
 	}
 
 	## Append the timeout and network policy bytes.
-	request_policy : List(U8), { timeout : [Unlimited, Ms(U32)], cache : Cache, credentials : Credentials } -> List(U8)
+	request_policy : List(U8), { timeout : [Unlimited, Ms(Engine.Milliseconds)], cache : Cache, credentials : Credentials } -> List(U8)
 	request_policy = |bytes, { timeout, cache, credentials }| {
 		ms = match timeout {
 			Unlimited => 0
-			Ms(0) => crash "contract: a timeout of Ms(0) would be read as no timeout; write Unlimited for none"
-			Ms(value) => value.min(600000)
+			Ms(value) => value.to_u32().min(600000)
 		}
 		cache_byte = match cache {
 			Default => 1

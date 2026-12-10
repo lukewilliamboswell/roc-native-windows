@@ -184,8 +184,8 @@ Bench := [].{
 	rank : Query, U64 -> U64
 	rank = |query, key| if (query.reverse) U64.highest - key else key
 
-	plan : Query -> Engine.QueryPlan(U64, U64, (U64, U64))
-	plan = |query| Engine.sort_by({ keep: |key, _| keep(query, key), sort: |key, _| rank(query, key) })
+	plan : Query -> Engine.QueryPlan(U64, U64, U64)
+	plan = |query| { keep: |key, _| keep(query, key), sort: |key, _| rank(query, key) }
 
 	## The rows a whole-list control such as a combo box or tree shows.
 	ordered : Engine.Table(U64, U64), Query -> List({ key : U64, row : U64 })

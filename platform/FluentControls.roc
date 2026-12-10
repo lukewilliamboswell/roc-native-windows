@@ -2429,8 +2429,7 @@ FluentControls := [].{
 						},
 						[
 							Engine.each(
-								bar_items,
-								|bar| bar.key,
+								bar_items.map(|items| Engine.Rows.distinct(items, |bar| bar.key)),
 								|row| {
 									bar = row.item()
 									Primitive.static_box(
@@ -2887,8 +2886,7 @@ FluentControls := [].{
 						},
 						[
 							Engine.each(
-								bar_items,
-								|bar| bar.key,
+								bar_items.map(|items| Engine.Rows.distinct(items, |bar| bar.key)),
 								|row| {
 									bar = row.item()
 									Primitive.static_box(

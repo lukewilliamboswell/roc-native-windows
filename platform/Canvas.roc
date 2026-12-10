@@ -36,9 +36,9 @@ Canvas := [].{
 		y_axis : YAxis ?? YDown,
 		interaction : Interaction(ctx) ?? ReadOnly,
 		cache : Cache ?? AutoCache,
-		brush_bounds : Signal(ctx, LayerClip) ?? Engine.const(NoClip),
-		brush_style : Signal(ctx, BrushStyle) ?? Engine.const(HostBrushStyle),
-		scale_bar : Signal(ctx, ScaleBarConfig) ?? Engine.const(NoScaleBar),
+		brush_bounds : [UnboundedBrush, BrushBounds(Signal(ctx, LayerClip))] ?? UnboundedBrush,
+		brush_style : [DefaultBrushStyle, CustomBrushStyle(Signal(ctx, BrushStyle))] ?? DefaultBrushStyle,
+		scale_bar : [HideScaleBar, ShowScaleBar(Signal(ctx, ScaleBarConfig))] ?? HideScaleBar,
 		reference : Str ?? "",
 		a11y_threshold : U32 ?? 500,
 		test_id : Str ?? "",
@@ -64,6 +64,18 @@ Canvas := [].{
 			Handle(handler) => [Engine.on_size(handler)]
 		}
 		extra_attrs = test_id_attrs.concat(size_attrs)
+		brush_bounds = match props.brush_bounds {
+			UnboundedBrush => Engine.const(NoClip)
+			BrushBounds(sig) => sig
+		}
+		brush_style = match props.brush_style {
+			DefaultBrushStyle => Engine.const(HostBrushStyle)
+			CustomBrushStyle(sig) => sig
+		}
+		scale_bar = match props.scale_bar {
+			HideScaleBar => Engine.const(NoScaleBar)
+			ShowScaleBar(sig) => sig
+		}
 		mounted = specs.map(Primitive.mount_layer)
 		match props.interaction {
 			ReadOnly =>
@@ -72,14 +84,18 @@ Canvas := [].{
 						world: props.world,
 						fit: props.fit,
 						y_axis: props.y_axis,
+						viewport: Engine.const(Primitive.Viewport.rest),
 						cache: props.cache,
-						brush_bounds: props.brush_bounds,
-						brush_style: props.brush_style,
-						scale_bar: props.scale_bar,
+						brush_bounds,
+						brush_style,
+						scale_bar,
 						reference: props.reference,
 						a11y_threshold: props.a11y_threshold,
+						focus_ring: Engine.const(HostFocusRing),
 						layout,
+						paint: Engine.const({}),
 						a11y,
+						input: { focusable: Engine.const(Bool.False) },
 						extra_attrs,
 					},
 					mounted,
@@ -106,12 +122,14 @@ Canvas := [].{
 							lasso_step_dip: policy.lasso_step_dip,
 						},
 						cache: props.cache,
-						brush_bounds: props.brush_bounds,
-						brush_style: props.brush_style,
-						scale_bar: props.scale_bar,
+						brush_bounds,
+						brush_style,
+						scale_bar,
 						reference: props.reference,
 						a11y_threshold: props.a11y_threshold,
+						focus_ring: Engine.const(HostFocusRing),
 						layout,
+						paint: Engine.const({}),
 						a11y,
 						input: {
 							focusable: Engine.const(Bool.True),
@@ -778,6 +796,24 @@ Canvas := [].{
 	## Whether a layer's marks are exposed to assistive technology.
 	LayerA11y(ctx) : Primitive.LayerA11y(ctx)
 
+	## Optional raster image list for an `Images` layer.
+	LayerImages(ctx) : Primitive.LayerImages(ctx)
+
+	## Optional gradient fill for a layer.
+	LayerGradient(ctx) : Primitive.LayerGradient(ctx)
+
+	## Optional clip rectangle signal for a layer.
+	LayerClipSignal(ctx) : Primitive.LayerClipSignal(ctx)
+
+	## Optional hover preview style signal for a layer.
+	LayerHover(ctx) : Primitive.LayerHover(ctx)
+
+	## Optional mark visibility signal for a layer.
+	LayerVisibility(ctx) : Primitive.LayerVisibility(ctx)
+
+	## Optional draw order signal for a layer.
+	LayerOrder(ctx) : Primitive.LayerOrder(ctx)
+
 	## Whether a layer follows the viewport or stays fixed on screen.
 	LayerSpace : Primitive.LayerSpace
 
@@ -1159,7 +1195,7 @@ expect {
 									{
 										key: "bars",
 										kind: Rects({ x: Engine.const([1.0, 2.0]), y: Same(Engine.const(0.0)), w: Same(Engine.const(0.5)), h: PerMark(Engine.const([3.0, 5.0])) }),
-										fill_gradient: Engine.const(Gradient(Linear({ angle_deg: 90.0, stops: [Canvas.color_stop(Canvas.rgb(255, 255, 255), 0.0), Canvas.color_stop(Canvas.rgba(0, 0, 0, 200), 1.0)] }))),
+										fill_gradient: FillGradient(Engine.const(Gradient(Linear({ angle_deg: 90.0, stops: [Canvas.color_stop(Canvas.rgb(255, 255, 255), 0.0), Canvas.color_stop(Canvas.rgba(0, 0, 0, 200), 1.0)] })))),
 									},
 									{
 										key: "sites",
@@ -1264,7 +1300,7 @@ expect {
 						description: Described({ label: Engine.const("Map") }),
 						world: Engine.const(Canvas.world_rect(0.0, 0.0, 100.0, 100.0)),
 						reference: "map-main",
-						scale_bar: Engine.const(ScaleBar({ meters_per_world_unit: 10.0 })),
+						scale_bar: ShowScaleBar(Engine.const(ScaleBar({ meters_per_world_unit: 10.0 }))),
 						interaction: Interactive({
 							pan: Pan(ClampToWorld),
 							zoom: Zoom({ min: 1.0, max: 16.0 }),

@@ -38,7 +38,8 @@ Clock : { now : I64, zone : Engine.Zone }
 default_clock : Clock
 default_clock = { now: 0, zone: Engine.utc }
 
-clock_interval = 60_000.U32
+clock_interval : Engine.Milliseconds
+clock_interval = 60_000
 
 NoteEditor : [Closed, Editing({ id : U64, title : Str, draft : Str })]
 
@@ -533,8 +534,7 @@ view = |boot| {
 							|| Engine.text_s(Engine.const("")),
 						),
 						Engine.each(
-							visible_todos,
-							|todo| todo.id.to_str(),
+							visible_todos.map(|items| Engine.Rows.distinct(items, |todo| todo.id.to_str())),
 							|row| todo_row(row.item()),
 						),
 					],

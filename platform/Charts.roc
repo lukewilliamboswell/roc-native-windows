@@ -100,7 +100,7 @@ Charts := [].{
 				Primitive.LayerProps.{
 					key: "spark-area",
 					kind: Shapes(computed.map(|c| c.area_geom)),
-					fill_gradient: Engine.const(Gradient(grad)),
+					fill_gradient: FillGradient(Engine.const(Gradient(grad))),
 				},
 			)
 		}
@@ -439,7 +439,7 @@ Charts := [].{
 						h: PerMark(state.map(|s| s.band_h)),
 					}),
 					fill: PerMark(state.map(|s| s.band_fills)),
-					clip: clip_sig,
+					clip: Clip(clip_sig),
 				},
 			)
 		}
@@ -455,7 +455,7 @@ Charts := [].{
 					stroke: PerMark(state.map(|s| s.ref_strokes)),
 					stroke_width: Same(Engine.const(1.0)),
 					dash: [4.0, 3.0],
-					clip: clip_sig,
+					clip: Clip(clip_sig),
 				},
 			)
 		}
@@ -469,7 +469,7 @@ Charts := [].{
 				join: Round,
 				dash_palette: [[], [6.0, 3.0], [2.0, 2.0], [8.0, 3.0, 2.0, 3.0]],
 				dash_index: PerMark(state.map(|s| s.dash_indices)),
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 				pick: PickStroke,
 				a11y: Labelled({
 					name: "Line series",
@@ -491,7 +491,7 @@ Charts := [].{
 				fill: PerMark(state.map(|s| s.dot_fills)),
 				stroke: Same(Engine.const(Token("@card.default"))),
 				stroke_width: Same(Engine.const(1.5)),
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 				pick: PickBounds,
 			},
 		)
@@ -551,7 +551,7 @@ Charts := [].{
 				key: "area-fills",
 				kind: Shapes(state.map(|s| s.area_geom)),
 				fill: PerMark(state.map(|s| s.area_fills)),
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 				pick: PickFill,
 				a11y: Labelled({
 					name: "Area series",
@@ -566,7 +566,7 @@ Charts := [].{
 				stroke_width: Same(Engine.const(2.0)),
 				cap: Round,
 				join: Round,
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 			},
 		]
 		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, data_layers, x_axes.concat(y_axes), props.extra_layers)
@@ -646,8 +646,8 @@ Charts := [].{
 				}),
 				fill: PerMark(state.map(|s| s.fills)),
 				rect_radius: props.corner_radius,
-				hover: Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") }),
-				clip: clip_sig,
+				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+				clip: Clip(clip_sig),
 				pick: PickFill,
 				a11y: Labelled({
 					name: "Bars",
@@ -669,7 +669,7 @@ Charts := [].{
 						anchor: if (props.orientation == VerticalBars) Bottom else Left,
 					}),
 					fill: Same(Engine.const(Token("@viz.title"))),
-					clip: clip_sig,
+					clip: Clip(clip_sig),
 				},
 			)
 		}
@@ -732,8 +732,8 @@ Charts := [].{
 				}),
 				fill: Same(Engine.const(Token(props.color_token))),
 				rect_radius: 1.5,
-				hover: Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") }),
-				clip: clip_sig,
+				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+				clip: Clip(clip_sig),
 				pick: PickFill,
 				a11y: Labelled({
 					name: "Histogram bins",
@@ -754,7 +754,7 @@ Charts := [].{
 					stroke: Same(Engine.const(Token("@viz.6"))),
 					stroke_width: Same(Engine.const(1.5)),
 					dash: [5.0, 3.0],
-					clip: clip_sig,
+					clip: Clip(clip_sig),
 				},
 			)
 		}
@@ -907,7 +907,7 @@ Charts := [].{
 				key: "donut-slices",
 				kind: Shapes(state.map(|s| s.geom)),
 				fill: PerMark(state.map(|s| s.fills)),
-				hover: Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") }),
+				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
 				pick: PickFill,
 				a11y: Labelled({
 					name: "Slices",
@@ -1035,8 +1035,8 @@ Charts := [].{
 				}),
 				fill: PerMark(state.map(|s| s.fills)),
 				rect_radius: 2.0,
-				hover: Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") }),
-				clip: clip_sig,
+				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+				clip: Clip(clip_sig),
 				pick: PickFill,
 				a11y: Labelled({
 					name: "Heatmap cells",
@@ -1059,7 +1059,7 @@ Charts := [].{
 						collide: NoCollide,
 					}),
 					fill: Same(Engine.const(Token("@viz.title"))),
-					clip: clip_sig,
+					clip: Clip(clip_sig),
 				},
 			)
 		}
@@ -1128,7 +1128,7 @@ Charts := [].{
 					stroke: Same(Engine.const(Token("@viz.axis"))),
 					stroke_width: Same(Engine.const(1.0)),
 					dash: [3.0, 2.0],
-					clip: clip_sig,
+					clip: Clip(clip_sig),
 				},
 			)
 		}
@@ -1143,8 +1143,8 @@ Charts := [].{
 				}),
 				fill: PerMark(state.map(|s| s.fills)),
 				rect_radius: 2.5,
-				hover: Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") }),
-				clip: clip_sig,
+				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+				clip: Clip(clip_sig),
 				pick: PickFill,
 				a11y: Labelled({
 					name: "Waterfall steps",
@@ -1166,7 +1166,7 @@ Charts := [].{
 						anchor: Bottom,
 					}),
 					fill: Same(Engine.const(Token("@viz.title"))),
-					clip: clip_sig,
+					clip: Clip(clip_sig),
 				},
 			)
 		}
@@ -1279,7 +1279,7 @@ Charts := [].{
 				}),
 				stroke: Same(Engine.const(Token("@viz.axis"))),
 				stroke_width: Same(Engine.const(1.5)),
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 			},
 			Primitive.LayerProps.{
 				key: "box-iqr",
@@ -1293,7 +1293,7 @@ Charts := [].{
 				stroke: PerMark(state.map(|s| s.box_strokes)),
 				stroke_width: Same(Engine.const(1.5)),
 				rect_radius: 2.0,
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 				pick: PickFill,
 				a11y: Labelled({
 					name: "Box groups",
@@ -1310,7 +1310,7 @@ Charts := [].{
 				}),
 				stroke: Same(Engine.const(Token("@viz.title"))),
 				stroke_width: Same(Engine.const(2.0)),
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 			},
 		]
 		if props.show_outliers {
@@ -1325,7 +1325,7 @@ Charts := [].{
 						size_space: Screen,
 					}),
 					fill: Same(Engine.const(Token("@viz.6"))),
-					clip: clip_sig,
+					clip: Clip(clip_sig),
 				},
 			)
 		}
@@ -1399,13 +1399,13 @@ Charts := [].{
 				}),
 				stroke: Same(Engine.const(Token("@viz.axis"))),
 				stroke_width: Same(Engine.const(1.2)),
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 			},
 			Primitive.LayerProps.{
 				key: "gantt-arrows",
 				kind: Shapes(state.map(|s| s.arrow_geom)),
 				fill: Same(Engine.const(Token("@viz.axis"))),
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 			},
 			Primitive.LayerProps.{
 				key: "gantt-tasks",
@@ -1417,8 +1417,8 @@ Charts := [].{
 				}),
 				fill: PerMark(state.map(|s| s.task_fills)),
 				rect_radius: 4.0,
-				hover: Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") }),
-				clip: clip_sig,
+				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+				clip: Clip(clip_sig),
 				pick: PickFill,
 				a11y: Labelled({
 					name: "Tasks",
@@ -1436,7 +1436,7 @@ Charts := [].{
 				}),
 				fill: PerMark(state.map(|s| s.prog_fills)),
 				rect_radius: 4.0,
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 			},
 			Primitive.LayerProps.{
 				key: "gantt-milestones",
@@ -1448,7 +1448,7 @@ Charts := [].{
 					size_space: Screen,
 				}),
 				fill: Same(Engine.const(Token("@viz.6"))),
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 			},
 		]
 		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, data_layers, x_axes.concat(y_axes), props.extra_layers)
@@ -1531,7 +1531,7 @@ Charts := [].{
 				[swatch, label],
 			)
 		}
-		each_items = Engine.each(props.items, |item| item.key, render_item)
+		each_items = Engine.each(props.items.map(|items| Engine.Rows.distinct(items, |item| item.key)), render_item)
 		match props.orientation {
 			HorizontalWrap => Ui.wrap({ spacing_x: 6, spacing_y: 4 }, [each_items])
 			VerticalList => Ui.vstack({ spacing: 4 }, [each_items])
@@ -2060,7 +2060,7 @@ mount_chart_canvas = |frame, width, height, description, behavior, data_layers, 
 			world: Engine.const(Canvas.world_rect(0.0, 0.0, frame.width, frame.height)),
 			fit: Fill,
 			interaction,
-			brush_bounds: Engine.const(ChartCore.PlotFrame.clip(frame)),
+			brush_bounds: BrushBounds(Engine.const(ChartCore.PlotFrame.clip(frame))),
 			reference: behavior.reference,
 			a11y_threshold: behavior.a11y_threshold,
 			test_id: behavior.test_id,
@@ -2834,8 +2834,8 @@ render_scatter_or_bubble = |series_sig, description, width, height, size_range, 
 			fill: PerMark(state.map(|s| s.fills)),
 			stroke: PerMark(state.map(|s| s.strokes)),
 			stroke_width: Same(Engine.const(if (is_bubble) 1.5 else 0.0)),
-			hover: Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") }),
-			clip: clip_sig,
+			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			clip: Clip(clip_sig),
 			pick: PickBounds,
 			a11y: Labelled({
 				name: if (is_bubble) "Bubbles" else "Points",
@@ -2856,7 +2856,7 @@ render_scatter_or_bubble = |series_sig, description, width, height, size_range, 
 				stroke: Same(Engine.const(Token("@viz.axis"))),
 				stroke_width: Same(Engine.const(1.5)),
 				dash: [5.0, 3.0],
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 			},
 		)
 	}
@@ -2873,7 +2873,7 @@ render_scatter_or_bubble = |series_sig, description, width, height, size_range, 
 					offset_y: -4.0,
 				}),
 				fill: Same(Engine.const(Token("@viz.label"))),
-				clip: clip_sig,
+				clip: Clip(clip_sig),
 			},
 		)
 	}

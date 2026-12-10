@@ -583,8 +583,7 @@ FormsHistory := [].{
 					{ layout: { dir: Row, align: Center, gap: 8.0, w: Pct(100.0), pad: Primitive.edges_xy(4.0, 6.0) } },
 					[
 						Engine.each(
-							indexed,
-							|r| "${r.idx.to_str()}-${r.key}",
+							indexed.map(|items| Engine.Rows.distinct(items, |r| "${r.idx.to_str()}-${r.key}")),
 							|row| {
 								entry = row.item()
 								click_attrs = match props.on_step_select {

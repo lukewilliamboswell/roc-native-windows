@@ -706,7 +706,7 @@ FluentDataGrid := [].{
 		source : GridSource(st, ctx, q, k, v, s),
 		columns : List(GridColumnDef(ctx, k, v)),
 		selection : GridSelectionMode(st, ctx, k) ?? NoSelection,
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		enabled : [AlwaysEnabled, Enabled(Signal(ctx, Bool))] ?? AlwaysEnabled,
 		height : FluentControls.ControlHeight ?? AutoRows,
 		visible_rows : U32 ?? 8,
 		density : Density ?? Standard,
@@ -1230,6 +1230,7 @@ FluentDataGrid := [].{
 			k.is_eq : k, k -> Bool,
 			k.to_hash : k, Hasher -> Hasher,
 			q.is_eq : q, q -> Bool,
+			s.order_relative_to : s, s -> [Before, Same, After],
 		]
 	data_grid = |props| {
 		ctrl_sig = props.controller.signal()
@@ -1424,12 +1425,13 @@ FluentDataGrid := [].{
 				},
 			),
 		)
+		enabled_sig = grid_enabled_signal(props.enabled)
 		paste_attrs = match props.selection {
 			CellRange({ on_paste: Handle(handler) }) => [
 				Engine.on(
 					"grid-paste",
 					handler.from_payload_by(
-						{ ctrl: ctrl_sig, enabled: props.enabled }.Engine.Signal,
+						{ ctrl: ctrl_sig, enabled: enabled_sig }.Engine.Signal,
 						|{ ctrl, enabled }, payload| decode_and_validate_paste(ctrl, enabled, col_meta, payload),
 					),
 				),
@@ -1446,7 +1448,7 @@ FluentDataGrid := [].{
 			Engine.attr("a11y-role", "grid"),
 			Engine.attr_presence("a11y-name", props.label.map(|name| if (name.is_empty()) Absent else Present(name))),
 			Engine.attr("a11y-col-count", total_cols.to_str()),
-			Engine.attr_presence("a11y-disabled", props.enabled.map(|on| if (on) Absent else Present("true"))),
+			Engine.attr_presence("a11y-disabled", enabled_sig.map(|on| if (on) Absent else Present("true"))),
 			Engine.attr_presence("a11y-find-result", ctrl_sig.map(|ctrl| if (ctrl.find_result().is_empty()) Absent else Present(ctrl.find_result()))),
 			find_handler,
 			spec_range_handler,
@@ -1967,13 +1969,19 @@ build_summary_row = |props, ctrl_sig, tracks_sig, col_meta, has_multi_checkbox| 
 
 MultiRowSel(ctx, k) : [NoMulti, HasMulti(Engine.Selection(ctx, k, Bool))]
 
+grid_enabled_signal : [AlwaysEnabled, Enabled(Signal(ctx, Bool))] -> Signal(ctx, Bool)
+grid_enabled_signal = |opt| match opt {
+	AlwaysEnabled => Engine.const(Bool.True)
+	Enabled(sig) => sig
+}
+
 build_grid_row :
 	FluentDataGrid.DataGridProps(st, ctx, q, k, v, s), Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), (k -> Str), [FromFirstCell, RowName((k, v -> Str))], [Ignore, Handle(HandlerOf(ctx, { source : Str, target : Str, placement : AdvancedPrimitives.DropPlacement }))], Signal(ctx, Str), F32, Str, List(ColMeta), Bool, MultiRowSel(ctx, k) -> Elem(Engine.ViewRow(ctx, k))
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 build_grid_row = |props, key, row, row_key_fn, row_name_opt, on_row_reorder_opt, tracks_sig, row_h, grid_id, col_meta, has_multi_checkbox, multi_sel| {
 	row_key_sig = key.map(row_key_fn)
 	ctrl_row_sig = props.controller.signal().lift_row()
-	enabled_row_sig = props.enabled.lift_row()
+	enabled_row_sig = grid_enabled_signal(props.enabled).lift_row()
 	tracks_row_sig = tracks_sig.lift_row()
 	col_offset = if (has_multi_checkbox) 1.U64 else 0.U64
 
@@ -3199,7 +3207,7 @@ expect {
 						FluentDataGrid.TableSourceProps.{
 							table: cells.rows,
 							query: Engine.const({}),
-							plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort: |k, _| k }),
+							plan: |_| { keep: |_, _| Bool.True, sort: |k, _| k },
 							row_key: |k| k.to_str(),
 						},
 					),

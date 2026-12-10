@@ -402,8 +402,7 @@ FluentCollections := [].{
 				)
 
 				rows_elem = Engine.each(
-					window_slice,
-					list_item_key,
+					window_slice.map(|slice| Engine.Rows.distinct(slice, list_item_key)),
 					|row_ref| {
 						item_sig = row_ref.item()
 						is_group_sig = item_sig.map(
@@ -721,8 +720,7 @@ FluentCollections := [].{
 				)
 
 				rows_elem = Engine.each(
-					window_slice,
-					|entry| entry.row.key,
+					window_slice.map(|slice| Engine.Rows.distinct(slice, |entry| entry.row.key)),
 					|row_ref| {
 						entry_sig = row_ref.item()
 						r_key = entry_sig.map(|e| e.row.key)
@@ -1017,8 +1015,7 @@ FluentCollections := [].{
 				)
 
 				rows_elem = Engine.each(
-					window_slice,
-					|entry| entry.row.key,
+					window_slice.map(|slice| Engine.Rows.distinct(slice, |entry| entry.row.key)),
 					|row_ref| {
 						entry_sig = row_ref.item()
 						r_key = entry_sig.map(|e| e.row.key)

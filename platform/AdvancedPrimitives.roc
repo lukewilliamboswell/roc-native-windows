@@ -780,6 +780,24 @@ AdvancedPrimitives := [].{
 	## Accessibility of a layer (`Unlabelled` or `Labelled`).
 	LayerA11y(ctx) : Primitive.LayerA11y(ctx)
 
+	## Optional raster image list for an `Images` layer.
+	LayerImages(ctx) : Primitive.LayerImages(ctx)
+
+	## Optional gradient fill for a layer.
+	LayerGradient(ctx) : Primitive.LayerGradient(ctx)
+
+	## Optional clip rectangle signal for a layer.
+	LayerClipSignal(ctx) : Primitive.LayerClipSignal(ctx)
+
+	## Optional hover preview style signal for a layer.
+	LayerHover(ctx) : Primitive.LayerHover(ctx)
+
+	## Optional mark visibility signal for a layer.
+	LayerVisibility(ctx) : Primitive.LayerVisibility(ctx)
+
+	## Optional draw order signal for a layer.
+	LayerOrder(ctx) : Primitive.LayerOrder(ctx)
+
 	## Props for `Advanced.Primitives.layer` (`prim-layer`).
 	LayerProps(ctx) : Primitive.LayerProps(ctx)
 

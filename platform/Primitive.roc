@@ -1610,7 +1610,7 @@ Primitive := [].{
 	## 256 entries and encodes to at most 16 KiB, and otherwise as a binary
 	## buffer slot. A one-entry float or colour list always uses its slot,
 	## because the host reads a lone value without a separator as a constant.
-	Channel(ctx, a) : [Same(Signal(ctx, a)), PerMark(Signal(ctx, List(a)))]
+	Channel(ctx, a) : [Default, Same(Signal(ctx, a)), PerMark(Signal(ctx, List(a)))]
 
 	## Geometry for a `Shapes` layer or the symbol of a `Symbols` layer,
 	## always sent through buffer slot 0. `AssetGeometry` names a packaged
@@ -1659,6 +1659,9 @@ Primitive := [].{
 		is_eq : _
 	}
 
+	## Optional raster image list for an `Images` layer.
+	LayerImages(ctx) : [NoImages, ImageEntries(Signal(ctx, List(LayerImageEntry)))]
+
 	## An `Images` layer: up to 128 textured quads positioned by `(x, y, w, h)`
 	## (in world or screen space), selecting rasters by `image_ids` from `images`.
 	ImageMarks(ctx) := {
@@ -1667,7 +1670,7 @@ Primitive := [].{
 		w : Channel(ctx, F32),
 		h : Channel(ctx, F32),
 		image_ids : Signal(ctx, List(U32)),
-		images : Signal(ctx, List(LayerImageEntry)) ?? Engine.const([]),
+		images : LayerImages(ctx) ?? NoImages,
 		sampling : ImageSampling ?? Linear,
 	}
 
@@ -1683,8 +1686,8 @@ Primitive := [].{
 		x : Signal(ctx, List(F32)),
 		y : Signal(ctx, List(F32)),
 		size : Channel(ctx, F32),
-		rotation : Channel(ctx, F32) ?? Same(Engine.const(0.0)),
-		symbol_index : Channel(ctx, U32) ?? Same(Engine.const(0)),
+		rotation : Channel(ctx, F32) ?? Default,
+		symbol_index : Channel(ctx, U32) ?? Default,
 		size_space : SizeSpace ?? Screen,
 	}
 
@@ -1707,10 +1710,10 @@ Primitive := [].{
 		x : Signal(ctx, List(F32)),
 		y : Signal(ctx, List(F32)),
 		text : Signal(ctx, List(Str)),
-		font_size : Channel(ctx, F32) ?? Same(Engine.const(12.0)),
+		font_size : Channel(ctx, F32) ?? Default,
 		font_weight : U16 ?? 400,
 		numerals : Numerals ?? Proportional,
-		rotation : Channel(ctx, F32) ?? Same(Engine.const(0.0)),
+		rotation : Channel(ctx, F32) ?? Default,
 		priority : LabelPriority(ctx) ?? NaturalPriority,
 		anchor : LabelAnchor ?? Center,
 		offset_x : F32 ?? 0.0,
@@ -1745,19 +1748,34 @@ Primitive := [].{
 	## `graphics-object` whose marks carry one label each.
 	LayerA11y(ctx) : [Unlabelled, Labelled({ name : Str, role_description : Str, labels : Signal(ctx, List(Str)) })]
 
+	## Optional gradient fill for a layer.
+	LayerGradient(ctx) : [NoFillGradient, FillGradient(Signal(ctx, [NoGradient, Gradient(Gradient)]))]
+
+	## Optional clip rectangle signal for a layer.
+	LayerClipSignal(ctx) : [Unclipped, Clip(Signal(ctx, LayerClip))]
+
+	## Optional hover preview style signal for a layer.
+	LayerHover(ctx) : [DefaultHover, Hover(Signal(ctx, HoverStyle))]
+
+	## Optional mark visibility signal for a layer.
+	LayerVisibility(ctx) : [AllMarksVisible, Visible(Signal(ctx, Visibility))]
+
+	## Optional draw order signal for a layer.
+	LayerOrder(ctx) : [DefaultOrder, Order(Signal(ctx, MarkOrder))]
+
 	## Props for `Primitive.layer` (`prim-layer`).
 	LayerProps(ctx) := {
 		key : Str,
 		kind : LayerKind(ctx),
-		fill : Channel(ctx, MarkColor) ?? Same(Engine.const(NoColor)),
+		fill : Channel(ctx, MarkColor) ?? Default,
 
 		## A gradient replaces `fill` for every mark while it is set.
-		fill_gradient : Signal(ctx, [NoGradient, Gradient(Gradient)]) ?? Engine.const(NoGradient),
-		stroke : Channel(ctx, MarkColor) ?? Same(Engine.const(NoColor)),
-		opacity : Channel(ctx, F32) ?? Same(Engine.const(1.0)),
+		fill_gradient : LayerGradient(ctx) ?? NoFillGradient,
+		stroke : Channel(ctx, MarkColor) ?? Default,
+		opacity : Channel(ctx, F32) ?? Default,
 
 		## Constant or per-mark stroke width (slot 15 when > 256 marks).
-		stroke_width : Channel(ctx, F32) ?? Same(Engine.const(1.0)),
+		stroke_width : Channel(ctx, F32) ?? Default,
 		stroke_scaling : StrokeScaling ?? Screen,
 		join : StrokeJoin ?? Miter,
 		cap : StrokeCap ?? Butt,
@@ -1767,18 +1785,18 @@ Primitive := [].{
 		## Optional per-layer dash palette (`layer-stroke-dash-palette`) indexed
 		## per mark by `dash_index` (slot 16). Empty entry = solid.
 		dash_palette : List(List(F32)) ?? [],
-		dash_index : Channel(ctx, U32) ?? Same(Engine.const(0)),
+		dash_index : Channel(ctx, U32) ?? Default,
 		fill_rule : FillRule ?? NonZero,
 
 		## Corner radius of `Rects` marks, in DIPs.
 		rect_radius : F32 ?? 0.0,
 
 		## Optional clip rectangle (`layer-clip`) in the layer's coordinate space.
-		clip : Signal(ctx, LayerClip) ?? Engine.const(NoClip),
-		hover : Signal(ctx, HoverStyle) ?? Engine.const(HoverStyle.{}),
+		clip : LayerClipSignal(ctx) ?? Unclipped,
+		hover : LayerHover(ctx) ?? DefaultHover,
 		pick : PickMode ?? NotPickable,
-		visible : Signal(ctx, Visibility) ?? Engine.const(AllVisible),
-		order : Signal(ctx, MarkOrder) ?? Engine.const(NaturalOrder),
+		visible : LayerVisibility(ctx) ?? AllMarksVisible,
+		order : LayerOrder(ctx) ?? DefaultOrder,
 		ids : MarkIds(ctx) ?? DefaultIds,
 		a11y : LayerA11y(ctx) ?? Unlabelled,
 		space : LayerSpace ?? WorldSpace,
@@ -1956,14 +1974,25 @@ Primitive := [].{
 			Labelled({ name, role_description, .. }) => A11y.{ role: Role(GraphicsObject), name, role_description }
 		}
 		images = match props.kind {
-			Images(marks) => Images(marks.images)
+			Images(marks) => match marks.images {
+				NoImages => NoImages
+				ImageEntries(entries) => Images(entries)
+			}
 			_ => NoImages
+		}
+		hover = match props.hover {
+			DefaultHover => Engine.const(HoverStyle.{})
+			Hover(sig) => sig
+		}
+		clip = match props.clip {
+			Unclipped => Engine.const(NoClip)
+			Clip(sig) => sig
 		}
 		{
 			wires: layer_columns(props),
 			statics: layer_static_pairs(props),
-			hover: props.hover,
-			clip: props.clip,
+			hover,
+			clip,
 			images,
 			a11y,
 			on_buffer_error: props.on_buffer_error,
@@ -2053,8 +2082,7 @@ Primitive := [].{
 									Engine.ignore({}),
 								)
 								img_rows = Engine.each(
-									entries_2,
-									|entry| entry.id.to_str(),
+									entries_2.map(|items| Engine.Rows.distinct(items, |entry| entry.id.to_str())),
 									|row| {
 										item = row.item()
 										img_bind = Engine.on(
@@ -4875,6 +4903,7 @@ column_parts = |binding, wire| match wire {
 ## A float channel; a constant equal to `omit` is left to the host default.
 f32_channel : Engine.AttrName, U16, Primitive.Channel(ctx, F32), [Always, OmitAt(F32)] -> Primitive.ColumnWire(ctx)
 f32_channel = |name, slot, channel, omit| match channel {
+	Default => AttrOnly(name, Engine.const(Absent))
 	Same(value) =>
 		AttrOnly(
 			name,
@@ -4891,6 +4920,7 @@ f32_channel = |name, slot, channel, omit| match channel {
 ## A u32 channel; a constant equal to `omit` is left to the host default.
 u32_channel : Engine.AttrName, U16, Primitive.Channel(ctx, U32), [Always, OmitAt(U32)] -> Primitive.ColumnWire(ctx)
 u32_channel = |name, slot, channel, omit| match channel {
+	Default => AttrOnly(name, Engine.const(Absent))
 	Same(value) =>
 		AttrOnly(
 			name,
@@ -4906,6 +4936,7 @@ u32_channel = |name, slot, channel, omit| match channel {
 
 color_channel : Engine.AttrName, U16, Primitive.Channel(ctx, Primitive.MarkColor) -> Primitive.ColumnWire(ctx)
 color_channel = |name, slot, channel| match channel {
+	Default => AttrOnly(name, Engine.const(Absent))
 	Same(value) => AttrOnly(name, value.map(color_attr))
 	PerMark(values) => AttrOrSlot(name, slot, values.map(Primitive.color_column_plan))
 }
@@ -4918,35 +4949,49 @@ color_attr = |color| match color {
 }
 
 ## `layer-fill` / slot 1; a set gradient takes the attribute and clears the slot.
-fill_wire : Primitive.Channel(ctx, Primitive.MarkColor), Signal(ctx, [NoGradient, Gradient(Primitive.Gradient)]) -> Primitive.ColumnWire(ctx)
-fill_wire = |channel, gradient| match channel {
-	Same(value) =>
-		AttrOnly(
-			"layer-fill",
-			{ value, gradient }.Engine.Signal.map(
-				|{ value: color, gradient: current }| match current {
-					Gradient(g) => Present(Primitive.encode_gradient(g))
-					NoGradient => color_attr(color)
-				},
-			),
-		)
-	PerMark(values) =>
-		AttrOrSlot(
-			"layer-fill",
-			1,
-			{ values, gradient }.Engine.Signal.map(
-				|{ values: colors, gradient: current }| match current {
-					Gradient(g) => { attr: Present(Primitive.encode_gradient(g)), slot: ClearSlot }
-					NoGradient => Primitive.color_column_plan(colors)
-				},
-			),
-		)
+fill_wire : Primitive.Channel(ctx, Primitive.MarkColor), Primitive.LayerGradient(ctx) -> Primitive.ColumnWire(ctx)
+fill_wire = |channel, gradient_opt| match gradient_opt {
+	NoFillGradient => color_channel("layer-fill", 1, channel)
+	FillGradient(gradient) => match channel {
+		Default =>
+			AttrOnly(
+				"layer-fill",
+				gradient.map(
+					|current| match current {
+						Gradient(g) => Present(Primitive.encode_gradient(g))
+						NoGradient => Absent
+					},
+				),
+			)
+		Same(value) =>
+			AttrOnly(
+				"layer-fill",
+				{ value, gradient }.Engine.Signal.map(
+					|{ value: color, gradient: current }| match current {
+						Gradient(g) => Present(Primitive.encode_gradient(g))
+						NoGradient => color_attr(color)
+					},
+				),
+			)
+		PerMark(values) =>
+			AttrOrSlot(
+				"layer-fill",
+				1,
+				{ values, gradient }.Engine.Signal.map(
+					|{ values: colors, gradient: current }| match current {
+						Gradient(g) => { attr: Present(Primitive.encode_gradient(g)), slot: ClearSlot }
+						NoGradient => Primitive.color_column_plan(colors)
+					},
+				),
+			)
+	}
 }
 
 ## A per-mark float column that only travels as an attribute (`a` is a
 ## constant, `a,b,...` one value per mark).
 f32_attr_channel : Engine.AttrName, Primitive.Channel(ctx, F32), F32 -> Primitive.ColumnWire(ctx)
 f32_attr_channel = |name, channel, default| match channel {
+	Default => AttrOnly(name, Engine.const(Absent))
 	Same(value) => AttrOnly(name, value.map(|v| if (v == default) Absent else Present(v.to_str())))
 	PerMark(values) => AttrOnly(name, values.map(|list| if (list.is_empty()) Absent else Present(Primitive.encode_f32_list(list))))
 }
@@ -5006,6 +5051,14 @@ layer_columns = |props| {
 		(_, Unlabelled) => []
 		(_, Labelled({ labels: values, .. })) => [AttrOrSlot("layer-a11y-labels", 14, values.map(Primitive.label_column_plan))]
 	}
+	visible = match props.visible {
+		AllMarksVisible => []
+		Visible(sig) => [AttrOrSlot("layer-visible", 11, sig.map(Primitive.visibility_plan))]
+	}
+	order = match props.order {
+		DefaultOrder => []
+		Order(sig) => [AttrOrSlot("layer-order", 12, sig.map(Primitive.order_plan))]
+	}
 	geometric
 		.concat([
 			fill_wire(props.fill, props.fill_gradient),
@@ -5013,9 +5066,9 @@ layer_columns = |props| {
 			f32_channel("layer-opacity", 10, props.opacity, OmitAt(1.0)),
 			f32_channel("layer-stroke-width", 15, props.stroke_width, OmitAt(1.0)),
 			u32_channel("layer-stroke-dash-index", 16, props.dash_index, OmitAt(0)),
-			AttrOrSlot("layer-visible", 11, props.visible.map(Primitive.visibility_plan)),
-			AttrOrSlot("layer-order", 12, props.order.map(Primitive.order_plan)),
 		])
+		.concat(visible)
+		.concat(order)
 		.concat(ids)
 		.concat(labels)
 }
@@ -5534,7 +5587,7 @@ expect {
 								key: "regions",
 								kind: Shapes(Engine.const(InlineGeometry(Geometry.unit_square))),
 								fill: Same(Engine.const(Color(SystemFacts.rgb(0, 103, 192)))),
-								hover: Engine.const({ fill: Color(SystemFacts.rgb(0, 0, 0)) }),
+								hover: Hover(Engine.const({ fill: Color(SystemFacts.rgb(0, 0, 0)) })),
 								pick: PickFill,
 								a11y: Labelled({ name: "Regions", role_description: "region", labels: Engine.const(["Square"]) }),
 								on_buffer_error: Handle(on_buffer_error),
@@ -5544,8 +5597,8 @@ expect {
 								kind: Rects({ x: Engine.const([0.0, 1.0, 2.0]), y: Same(Engine.const(0.0)), w: Same(Engine.const(0.8)), h: PerMark(Engine.const([1.0, 3.0, 2.0])) }),
 								fill: PerMark(Engine.const([NoColor, Color(SystemFacts.rgb(1, 2, 3)), NoColor])),
 								rect_radius: 0.1,
-								visible: Engine.const(VisibleMask([Bool.True, Bool.False, Bool.True])),
-								order: Engine.const(DrawOrder([2, 1, 0])),
+								visible: Visible(Engine.const(VisibleMask([Bool.True, Bool.False, Bool.True]))),
+								order: Order(Engine.const(DrawOrder([2, 1, 0]))),
 							}),
 							Primitive.layer({
 								key: "series",
@@ -5680,7 +5733,7 @@ expect {
 									size: PerMark(Engine.const([4.0, 8.0, 12.0])),
 									rotation: Same(Engine.const(0.5)),
 								}),
-								fill_gradient: Engine.const(Gradient(Radial({ cx: 0.5, cy: 0.5, r: 0.5, stops: [Primitive.color_stop(SystemFacts.rgb(0, 114, 178), 1.0)] }))),
+								fill_gradient: FillGradient(Engine.const(Gradient(Radial({ cx: 0.5, cy: 0.5, r: 0.5, stops: [Primitive.color_stop(SystemFacts.rgb(0, 114, 178), 1.0)] })))),
 								pick: PickFill,
 								preserve_color_in_high_contrast: Bool.True,
 								a11y: Labelled({ name: "Sites", role_description: "site", labels: Engine.const(["A", "B", "C"]) }),
@@ -6448,10 +6501,10 @@ expect {
 						w: Same(Engine.const(50.0)),
 						h: Same(Engine.const(50.0)),
 						image_ids: Engine.const([1]),
-						images: Engine.const([{ id: 1, source: PackagedImage("tile.png") }]),
+						images: ImageEntries(Engine.const([{ id: 1, source: PackagedImage("tile.png") }])),
 						sampling: Nearest,
 					}),
-					clip: Engine.const(ClipRect(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 100.0, h: 100.0 })),
+					clip: Clip(Engine.const(ClipRect(Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 100.0, h: 100.0 }))),
 				}),
 				Primitive.layer({
 					key: "ticks",

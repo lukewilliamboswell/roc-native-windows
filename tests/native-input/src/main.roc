@@ -344,7 +344,7 @@ view = || {
 					|remote| Ui.text(remote.map(|r| r.answered() ?? "Not killed")),
 				),
 				Ui.button("Open modal", { on_press: Engine.handle(|_| [cells.open.set(Bool.True)]) }),
-				Engine.each(cells.row.signal().map(|row| [row]), U64.to_str, |_| pointer_view()),
+				Engine.each(cells.row.signal().map(|row| Engine.Rows.distinct([row], U64.to_str)), |_| pointer_view()),
 				Engine.when(cells.uncaptured.signal(), || uncaptured_view(), || Ui.vstack({}, [])),
 				Ui.dialog(
 					{

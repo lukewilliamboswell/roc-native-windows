@@ -445,11 +445,12 @@ fn http_token(byte: u8) -> bool {
 }
 
 fn encode_progress(direction: u8, received: u64, total: Option<u64>) -> Vec<u8> {
-    let mut payload = vec![26, direction];
-    payload.extend(received.to_le_bytes());
-    payload.push(u8::from(total.is_some()));
-    payload.extend(total.unwrap_or_default().to_le_bytes());
-    payload
+    let mut body = Vec::with_capacity(18);
+    body.push(direction);
+    body.extend(received.to_le_bytes());
+    body.push(u8::from(total.is_some()));
+    body.extend(total.unwrap_or_default().to_le_bytes());
+    crate::wire::service_answer(false, 26, 0, &body)
 }
 
 struct Handle(*mut c_void);
@@ -996,13 +997,33 @@ mod tests {
         let target = request.target().unwrap();
         let max_reported = std::sync::atomic::AtomicU64::new(0);
         let result = request.run(target, &policy, &Stop::default(), &|payload| {
-            if payload.len() >= 10 && payload[0] == 26 && payload[1] == 2 {
-                let received = u64::from_le_bytes(payload[2..10].try_into().unwrap());
+            if payload.len() == 30
+                && payload.starts_with(&[32, 0, 26, 0, 0, 0, 0, 0, 18, 0, 0, 0, 2])
+            {
+                let received = u64::from_le_bytes(payload[13..21].try_into().unwrap());
                 max_reported.fetch_max(received, Ordering::Relaxed);
             }
         });
         assert!(result.starts_with(&[32, 1, 2, 0]), "{result:?}");
         assert!(max_reported.load(Ordering::Relaxed) <= MAX_BODY as u64);
         body_server.join().unwrap();
+    }
+
+    #[test]
+    fn encode_progress_uses_non_final_service_envelope() {
+        let known = encode_progress(2, 128, Some(512));
+        assert_eq!(known.len(), 30);
+        assert_eq!(&known[..12], &[32, 0, 26, 0, 0, 0, 0, 0, 18, 0, 0, 0]);
+        assert_eq!(known[12], 2);
+        assert_eq!(u64::from_le_bytes(known[13..21].try_into().unwrap()), 128);
+        assert_eq!(known[21], 1);
+        assert_eq!(u64::from_le_bytes(known[22..30].try_into().unwrap()), 512);
+
+        let unknown = encode_progress(1, 64, None);
+        assert_eq!(unknown.len(), 30);
+        assert_eq!(unknown[12], 1);
+        assert_eq!(u64::from_le_bytes(unknown[13..21].try_into().unwrap()), 64);
+        assert_eq!(unknown[21], 0);
+        assert_eq!(u64::from_le_bytes(unknown[22..30].try_into().unwrap()), 0);
     }
 }
