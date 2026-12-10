@@ -308,7 +308,9 @@ Format := [].{
 	}
 
 	## Format a floating-point number with locale separators, grouping, sign
-	## display, and rounding. Non-finite values (`NaN`, `±Inf`) return `props.non_finite`.
+	## display, and rounding. `max_decimals` clamps to `12` (`min_decimals`
+	## clamps to `max_decimals`); non-finite values (`NaN`, `±Inf`) return
+	## `props.non_finite`.
 	number : F64, NumberProps -> Str
 	number = |value, props| {
 		if !value.is_finite() {
@@ -335,8 +337,9 @@ Format := [].{
 		"${sign_str}${grouped}"
 	}
 
-	## Format a floating-point number using compact human-readable suffixes
-	## (`1.2K`, `$4.5M`, `-820`, `1,2K`).
+	## Format a floating-point number using compact suffixes (`1.2K`, `$4.5M`,
+	## `-820`, `1,2K`). `max_decimals` clamps to `6`; rounding uses `HalfUp`
+	## and promotes boundary values (for example, `999_950` to `"1M"`).
 	compact : F64, CompactProps -> Str
 	compact = |value, props| {
 		if !value.is_finite() {
@@ -355,6 +358,8 @@ Format := [].{
 
 	## Format a monetary amount using locale currency placement, grouping,
 	## optional compact suffixes, and sign or accounting parentheses for negatives.
+	## `decimals` clamps to `12`; `compact: True` switches to `FinancialShort`
+	## suffixes with at most 1 decimal place.
 	currency : F64, CurrencyProps -> Str
 	currency = |value, props| {
 		if !value.is_finite() {
@@ -425,7 +430,10 @@ Format := [].{
 		"${num}${props.locale.percent_symbol}"
 	}
 
-	## Format a signed KPI delta with explicit `+` / minus sign and neutral zero.
+	## Format a signed KPI delta with an explicit `+` or minus sign and an
+	## unsigned zero. `DeltaPercent` expects unit-interval ratios (`0.124` ->
+	## `"+12.4%"`), `minus` defaults to `UnicodeMinus`, and a non-empty
+	## `zero_text` overrides the formatted zero string.
 	delta : F64, DeltaProps -> Str
 	delta = |value, props| {
 		if !value.is_finite() {
@@ -492,7 +500,9 @@ Format := [].{
 	}
 
 	## Format a byte count using binary IEC (`B`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`)
-	## or decimal SI (`B`, `KB`, `MB`, `GB`, `TB`, `PB`) units.
+	## or decimal SI (`B`, `KB`, `MB`, `GB`, `TB`, `PB`) units. Counts under
+	## `1024` (IEC) or `1000` (SI) format as whole bytes (`"512 B"`); `decimals`
+	## clamps to `6`.
 	bytes : U64, BytesProps -> Str
 	bytes = |count, props| {
 		(divisor, units) = match props.base {
@@ -572,6 +582,8 @@ Format := [].{
 	}
 
 	## Format a relative timestamp delta (`"just now"`, `"5m ago"`, `"in 2 hours"`).
+	## Deltas under 5 seconds return `"just now"`; month and year buckets use
+	## 30-day and 365-day steps.
 	relative_time_ms : { now_ms : I64, target_ms : I64 }, RelativeTimeProps -> Str
 	relative_time_ms = |{ now_ms, target_ms }, props| {
 		diff = target_ms - now_ms
@@ -702,8 +714,10 @@ Format := [].{
 		"${format_year(dt.year)}-${pad2(dt.month.to_u64())}-${pad2(dt.day.to_u64())}"
 	}
 
-	## Quote and escape a single CSV field according to RFC 4180, with optional
-	## spreadsheet formula-injection neutralization (`excel_formula_guard`).
+	## Quote and escape a single CSV field according to RFC 4180. When
+	## `excel_formula_guard` is `True`, cells starting with `=`, `+`, `-`, `@`,
+	## `\t`, or `\r` are prefixed with `'` and quoted to block spreadsheet
+	## formula injection.
 	csv_field : Str, CsvProps -> Str
 	csv_field = |raw, props| {
 		delim = resolve_csv_delimiter(props.delimiter)
@@ -743,7 +757,8 @@ Format := [].{
 		Str.join_with(all_rows, eol)
 	}
 
-	## Serialize column headers and data rows into a tab-separated (TSV) table string.
+	## Serialize column headers and data rows into a tab-separated (TSV) string
+	## with `\n` line endings.
 	tsv_table : List(Str), List(List(Str)) -> Str
 	tsv_table = |headers, rows| Format.csv_table(headers, rows, { delimiter: Tab, line_ending: Lf })
 }

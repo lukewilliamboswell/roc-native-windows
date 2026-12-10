@@ -11,21 +11,22 @@ import FormsNumber
 import FormsValidation
 import Primitive
 
-## Enterprise Fluent 2 form layout, validation, numeric/masked/searchable inputs,
-## date-range/date-time pickers, undo/redo history, and multi-step wizards.
+## Fluent 2 form layout, validation, numeric/masked/searchable inputs,
+## date-range and date-time pickers, undo/redo history, and multi-step wizards.
 ##
-## **When to use:** Any data-entry workflow that goes beyond simple `Ui.text_field` /
-## `Ui.combo_box` inputs — including horizontal or dense form grids, multi-field
+## **When to use:** Any data-entry workflow beyond basic `Ui.text_field` and
+## `Ui.combo_box` inputs—horizontal or multi-column form grids, multi-field
 ## validation with `Forms.Check` and dirty-leave guards, locale-aware `Decimal`
-## `number_box` controls, searchable combos and `tag_picker` chips, `date_range_picker`
-## / `date_time_picker`, `masked_text_field`, bounded `UndoStack`, and `wizard` flows.
+## `number_box` controls, searchable combos and `tag_picker` chips,
+## `date_range_picker` and `date_time_picker`, `masked_text_field`, bounded
+## `UndoStack`, and `wizard` flows.
 ##
-## **Where to start:** Wrap inputs in `Forms.field` and `Forms.section`, validate your
-## model with `Forms.Check` (`Check.succeed` + `Check.field` / `Check.required` /
-## `Check.email` / `Check.range_i64`), track dirty/touched state with `Forms.FormMeta`
-## and `Forms.dirty_guard`, or drop in specialized controls like `Forms.number_box`,
-## `Forms.searchable_combo_box`, `Forms.tag_picker`, `Forms.date_range_picker`,
-## `Forms.masked_text_field`, and `Forms.wizard`.
+## **Where to start:** Wrap inputs in `Forms.field` and `Forms.section`, validate
+## your model with `Forms.Check` (`{ ... }.Forms.Check` with `Check.required`,
+## `Check.email`, `Check.range_i64`), track dirty and touched state with
+## `Forms.FormMeta` and `Forms.dirty_guard`, or drop in specialized controls like
+## `Forms.number_box`, `Forms.searchable_combo_box`, `Forms.tag_picker`,
+## `Forms.date_range_picker`, `Forms.masked_text_field`, and `Forms.wizard`.
 Forms := [].{
 
 	# =========================================================================
@@ -447,10 +448,13 @@ Forms := [].{
 	## Per-field interaction tracking (`touched`, `dirty`).
 	FieldState : FormsValidation.FieldState
 
-	## When field errors become visible (`OnBlur`, `OnChange`, `OnSubmit`, `Touched`).
+	## When field errors become visible (`OnBlurThenLive`, `OnSubmitThenLive`,
+	## `OnDirty`, `Immediate`, plus aliases `OnBlur`, `OnChange`, `OnSubmit`,
+	## `Touched`).
 	ValidationMode : FormsValidation.ValidationMode
 
-	## Form-level interaction & submission metadata (`submitted`, `submitting`, `fields`, `mode`).
+	## Form-level interaction and submit-focus metadata (`fields`,
+	## `submit_attempts`, `submitted`, `last_focus_seq`, `focus_target`).
 	FormMeta : FormsValidation.FormMeta
 
 	## Props for `Forms.unsaved_changes_dialog`.
@@ -469,43 +473,56 @@ Forms := [].{
 	dirty_guard : Signal(ctx, Bool) -> Elem(ctx)
 	dirty_guard = FormsValidation.dirty_guard
 
-	## Standard Fluent 2 "Unsaved changes" confirmation dialog built on `FluentOverlays.hosted_dialog`.
+	## Fluent 2 "Unsaved changes" confirmation dialog for window close and
+	## navigation prompts.
 	unsaved_changes_dialog : UnsavedChangesDialogProps(ctx) -> Elem(ctx)
 	unsaved_changes_dialog = FormsValidation.unsaved_changes_dialog
 
+	## Trim whitespace and fail with `Required` when the result is empty.
 	trimmed_non_empty : Str, Str, Str, Str -> Check(Str)
 	trimmed_non_empty = FormsValidation.trimmed_non_empty
 
+	## Single-`@` non-whitespace email address check (`local@domain.tld`).
 	email_basic : Str, Str, Str, Str -> Check(Str)
 	email_basic = FormsValidation.email_basic
 
+	## Unwrap a required `[NoSelection, Selected(a)]` value, failing with `Required` when empty.
 	required_selection : Str, Str, Str, [NoSelection, Selected(a)] -> Check(a)
 	required_selection = FormsValidation.required_selection
 
+	## Require an `I64` value within inclusive `[min, max]`.
 	in_range_i64 : Str, Str, I64, I64, I64 -> Check(I64)
 	in_range_i64 = FormsValidation.in_range_i64
 
+	## Require a finite `F64` value within inclusive `[min, max]`.
 	in_range_f64 : Str, Str, F64, F64, F64 -> Check(F64)
 	in_range_f64 = FormsValidation.in_range_f64
 
+	## Unwrap a required date selection, failing with `Required` when empty.
 	required_date : Str, Str, Str, FluentPickers.DateSelection -> Check(FluentPickers.CivilDate)
 	required_date = FormsValidation.required_date
 
+	## Require a civil date to be on or after `bound`.
 	date_on_or_after : Str, Str, FluentPickers.CivilDate, Str, FluentPickers.CivilDate -> Check(FluentPickers.CivilDate)
 	date_on_or_after = FormsValidation.date_on_or_after
 
+	## Require a civil date to be on or before `bound`.
 	date_on_or_before : Str, Str, FluentPickers.CivilDate, Str, FluentPickers.CivilDate -> Check(FluentPickers.CivilDate)
 	date_on_or_before = FormsValidation.date_on_or_before
 
+	## Require a list to contain at most `max` items.
 	max_items : Str, Str, U64, Str, List(a) -> Check(List(a))
 	max_items = FormsValidation.max_items
 
+	## Require a list to contain at least `min` items.
 	min_items : Str, Str, U64, Str, List(a) -> Check(List(a))
 	min_items = FormsValidation.min_items
 
+	## Validate an optional `[None, Some(a)]` value only when `Some`.
 	optional : (a -> Check(b)), [None, Some(a)] -> Check([None, Some(b)])
 	optional = FormsValidation.optional
 
+	## Run multiple independent checks and accumulate every failure.
 	all_checks : List(Check({})) -> Check({})
 	all_checks = FormsValidation.all_checks
 
@@ -546,8 +563,10 @@ Forms := [].{
 	## Props for `Forms.number_box`.
 	NumberBoxProps(ctx) : FormsNumber.NumberBoxProps(ctx)
 
-	## Pure-Roc Fluent 2 `NumberBox` with exact `Decimal`, locale parsing/formatting,
-	## optional arithmetic expression evaluation, `SpinButton` a11y, keyboard + wheel stepping.
+	## Fluent 2 `NumberBox` with exact `Decimal` math, locale parsing and
+	## formatting, optional arithmetic expression evaluation (`+`, `-`, `*`, `/`,
+	## parens), `SpinButton` a11y role, and keyboard (`Up`/`Down`/`PageUp`/`PageDown`)
+	## plus focused mouse-wheel stepping.
 	number_box : Signal(ctx, NumberSelection), NumberBoxProps(ctx) -> Elem(ctx)
 	number_box = FormsNumber.number_box
 
@@ -619,29 +638,42 @@ Forms := [].{
 	## Props for `Forms.tag_picker`.
 	TagPickerProps(ctx, k) : FormsChoice.TagPickerProps(ctx, k)
 
-	## Pure-Roc Fluent 2 `AutoSuggestBox` with local fuzzy or debounced async lookup.
+	## Fluent 2 `AutoSuggestBox` with local fuzzy/prefix/substring filtering or
+	## debounced async lookup via `Engine.watch_latest`, plus `Up`/`Down`/`Enter`/`Escape`
+	## keyboard navigation.
 	auto_suggest_box : AutoSuggestBoxProps(ctx, k) -> Elem(ctx)
 	auto_suggest_box = FormsChoice.auto_suggest_box
 
-	## Pure-Roc Fluent 2 searchable single-select `ComboBox`.
+	## Fluent 2 searchable single-select `ComboBox` supporting local or async
+	## lookup, option subtitles and group headers, `Alt+Down`/`F4` toggle, and
+	## revert on `Escape` or blur.
 	searchable_combo_box : SearchableComboBoxProps(ctx, k) -> Elem(ctx)
 		where [k.is_eq : k, k -> Bool]
 	searchable_combo_box = FormsChoice.searchable_combo_box
 
-	## Pure-Roc Fluent 2 multi-select `TagPicker` with inline chips and delimiter paste.
+	## Fluent 2 multi-select `TagPicker` with inline dismissible chips, `Backspace`
+	## chip removal, delimiter paste splitting, and optional freeform creation.
 	tag_picker : TagPickerProps(ctx, k) -> Elem(ctx)
 		where [k.is_eq : k, k -> Bool]
 	tag_picker = FormsChoice.tag_picker
 
+	## Case-insensitive ASCII fuzzy matcher returning `Score(U64)` ranked
+	## exact (`1000`) > prefix (`800`) > word boundary (`600`) > substring (`400`)
+	## > subsequence (`100+`), or `NoMatch`.
 	fuzzy_score : Str, Str -> [NoMatch, Score(U64)]
 	fuzzy_score = FormsChoice.fuzzy_score
 
+	## Filter and rank a local list of `LookupOption(k)` using `filter`, capped
+	## at `max_results`.
 	filter_options : Str, List(LookupOption(k)), LocalFilter(k), U64 -> List(LookupOption(k))
 	filter_options = FormsChoice.filter_options
 
+	## Split a typed or pasted string on any configured delimiter plus `\r\n` and `\n`.
 	split_tokens : Str, List(Str) -> List(Str)
 	split_tokens = FormsChoice.split_tokens
 
+	## Resolve delimited tokens against `options` (and optional freeform creator),
+	## deduplicating against `current` and enforcing `max_tags`.
 	resolve_pasted_tags : Str, List(Str), List(TagItem(k)), List(LookupOption(k)), [Restricted, AllowFreeform(Str -> Try(TagItem(k), Str))], [Unlimited, Max(U32)] -> { next : List(TagItem(k)), added : U64, skipped : U64 }
 		where [k.is_eq : k, k -> Bool]
 	resolve_pasted_tags = FormsChoice.resolve_pasted_tags
@@ -674,26 +706,33 @@ Forms := [].{
 	## Props for `Forms.date_time_picker`.
 	DateTimePickerProps(ctx) : FormsDateRange.DateTimePickerProps(ctx)
 
-	## Pure-Roc Fluent 2 `DateRangePicker` with preset rail and hover preview calendar.
+	## Fluent 2 `DateRangePicker` with a preset rail, single- or dual-month
+	## calendar, hover range preview, blackout dates, and `Clear`/`Apply` actions.
 	date_range_picker : DateRangePickerProps(ctx) -> Elem(ctx)
 	date_range_picker = FormsDateRange.date_range_picker
 
-	## Combined Fluent 2 `DateTimePicker` with unified calendar + time flyout.
+	## Combined Fluent 2 `DateTimePicker` (`YYYY-MM-DD HH:MM` or `HH:MM:SS`) with
+	## a unified calendar and time flyout and `Now`/`Clear`/`Apply` actions.
 	date_time_picker : DateTimePickerProps(ctx) -> Elem(ctx)
 	date_time_picker = FormsDateRange.date_time_picker
 
+	## Resolve a `DateRangePreset` relative to `today`.
 	resolve_preset : DateRangePreset, FluentPickers.CivilDate -> DateRange
 	resolve_preset = FormsDateRange.resolve_preset
 
+	## Display label for a `DateRangePreset`.
 	preset_label : DateRangePreset -> Str
 	preset_label = FormsDateRange.preset_label
 
+	## Parse `"YYYY-MM-DD – YYYY-MM-DD"` (accepting `–`, ` - `, `..`, or ` to `).
 	parse_date_range : Str -> Try(DateRange, [Empty, BadFormat, InvalidDate])
 	parse_date_range = FormsDateRange.parse_date_range
 
+	## Parse `"YYYY-MM-DD HH:MM"`, `"YYYY-MM-DD HH:MM:SS"`, or ISO `"YYYY-MM-DDTHH:MM(:SS)"`.
 	parse_date_time : Str -> Try(CivilDateTime, [Empty, BadFormat, InvalidDate, InvalidTime])
 	parse_date_time = FormsDateRange.parse_date_time
 
+	## Validation combinator requiring a `Range(DateRange)` inside `DateRangeSelection`.
 	required_date_range : Str, Str, Str, DateRangeSelection -> Check(DateRange)
 	required_date_range = FormsDateRange.required_date_range
 
@@ -710,52 +749,70 @@ Forms := [].{
 	## Error returned by `compile_mask`.
 	MaskError : FormsMask.MaskError
 
-	## Pure-Roc edit reconciliation result (`raw`, `display`, `caret`, `complete`).
+	## Edit reconciliation result (`raw`, `display`, `caret`, `complete`).
 	MaskResult : FormsMask.MaskResult
 
 	## Props for `Forms.masked_text_field`.
 	MaskedTextFieldProps(ctx) : FormsMask.MaskedTextFieldProps(ctx)
 
-	## Pure-Roc Fluent 2 `MaskedTextField` with caret-preserving edit/paste reconciliation.
+	## Fluent 2 pattern-masked text field with caret-preserving mid-string edits,
+	## literal-skipping `Backspace`, and formatted or unformatted paste.
 	masked_text_field : Signal(ctx, Str), MaskedTextFieldProps(ctx) -> Elem(ctx)
 	masked_text_field = FormsMask.masked_text_field
 
+	## Compile a mask pattern string using `"_"` as the prompt character (`#` digit,
+	## `A` letter, `U` uppercase, `L` lowercase, `*` alphanumeric, `H` hex, `?` any,
+	## `\` literal escape).
 	compile_mask : Str -> Try(MaskPattern, MaskError)
 	compile_mask = FormsMask.compile_mask
 
+	## Compile a mask pattern string with a custom placeholder prompt character.
 	compile_mask_with_prompt : Str, Str -> Try(MaskPattern, MaskError)
 	compile_mask_with_prompt = FormsMask.compile_mask_with_prompt
 
+	## Apply `pattern` to raw or already-formatted text (for initial values or paste).
 	apply_mask : MaskPattern, Str, Bool -> MaskResult
 	apply_mask = FormsMask.apply_mask
 
+	## Reconcile a user edit against `pattern`, skipping typed literals, deleting
+	## the preceding filled slot on `Backspace` after a literal, and returning the
+	## next Unicode-scalar caret position.
 	reconcile_mask_edit : MaskPattern, Str, U64, Str, Bool -> MaskResult
 	reconcile_mask_edit = FormsMask.reconcile_mask_edit
 
+	## Validation combinator requiring every editable slot of `pattern` to be filled.
 	matches_mask : Str, Str, MaskPattern, Str, Str -> Check(Str)
 	matches_mask = FormsMask.matches_mask
 
+	## Mask preset for a US phone number: `"(###) ###-####"`.
 	mask_us_phone : MaskPattern
 	mask_us_phone = FormsMask.mask_us_phone
 
+	## Mask preset for an Australian mobile number: `"#### ### ###"`.
 	mask_au_mobile : MaskPattern
 	mask_au_mobile = FormsMask.mask_au_mobile
 
+	## Mask preset for a US ZIP+4 postal code: `"#####-####"`.
 	mask_us_postal : MaskPattern
 	mask_us_postal = FormsMask.mask_us_postal
 
+	## Mask preset for an ISO 8601 calendar date: `"####-##-##"`.
 	mask_iso_date : MaskPattern
 	mask_iso_date = FormsMask.mask_iso_date
 
+	## Mask preset for an alphanumeric SKU: `"UUU-####-**"`.
 	mask_sku : MaskPattern
 	mask_sku = FormsMask.mask_sku
 
+	## Mask preset for a UK IBAN: `"UU## UUUU #### #### #### ##"`.
 	mask_iban_gb : MaskPattern
 	mask_iban_gb = FormsMask.mask_iban_gb
 
+	## Mask preset for a 16-digit payment card: `"#### #### #### ####"`.
 	mask_card_number : MaskPattern
 	mask_card_number = FormsMask.mask_card_number
 
+	## Mask preset for an IEEE MAC address: `"HH:HH:HH:HH:HH:HH"`.
 	mask_mac_address : MaskPattern
 	mask_mac_address = FormsMask.mask_mac_address
 
@@ -781,7 +838,7 @@ Forms := [].{
 	## Optional paired `number_box` min/max inputs attached to a range slider.
 	PairedInputsMode : [NoPairedInputs, ShowPairedInputs(LocaleNumberSpec)]
 
-	## Props for `Forms.text_field` (forwards to `FluentControls.hosted_text_field`).
+	## Props for `Forms.text_field`.
 	TextFieldProps(ctx) : FluentControls.TextFieldProps(ctx)
 
 	## Props for `Forms.range_slider_i64`.
@@ -820,13 +877,13 @@ Forms := [].{
 	text_field : Signal(ctx, Str), TextFieldProps(ctx) -> Elem(ctx)
 	text_field = FluentControls.hosted_text_field
 
-	## Full-precision `I64` dual-thumb range slider with commit-on-release, Escape cancel,
-	## thumb tooltips, and `prim-shape` tick marks.
+	## Full-precision `I64` dual-thumb range slider with commit-on-release,
+	## `Escape` cancel, thumb tooltips, and optional tick marks.
 	range_slider_i64 : Signal(ctx, RangeI64), RangeSliderI64Props(ctx) -> Elem(ctx)
 	range_slider_i64 = FluentControls.hosted_range_slider
 
-	## Full-precision `F64` dual-thumb range slider with commit-on-release, Escape cancel,
-	## thumb tooltips, and `prim-shape` tick marks.
+	## Full-precision `F64` dual-thumb range slider with commit-on-release,
+	## `Escape` cancel, thumb tooltips, and optional tick marks.
 	range_slider_f64 : Signal(ctx, RangeF64), RangeSliderF64Props(ctx) -> Elem(ctx)
 	range_slider_f64 = FluentControls.hosted_range_slider_f64
 
@@ -965,7 +1022,8 @@ Forms := [].{
 		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	undo_accelerators = FormsHistory.undo_accelerators
 
-	## Pure-Roc Fluent 2 multi-step `Wizard` with progress header and validation-gated footer.
+	## Fluent 2 multi-step `Wizard` with a numbered progress header,
+	## `a11y-pos-in-set`/`a11y-set-size` semantics, and a validation-gated footer.
 	wizard : WizardProps(ctx) -> Elem(ctx)
 	wizard = FormsHistory.wizard
 
@@ -973,12 +1031,17 @@ Forms := [].{
 	stepper : StepperProps(ctx) -> Elem(ctx)
 	stepper = FormsHistory.stepper
 
+	## True when jumping from `active_idx` to `target_idx` is allowed by
+	## `navigation` and `target_status`.
 	can_jump_to_step : WizardNavigation, U64, U64, StepStatus -> Bool
 	can_jump_to_step = FormsHistory.can_jump_to_step
 
+	## Compute the next step transition (`Advance`, `Finish`, or `Blocked`) from
+	## `active_idx`, `step_count`, and `can_advance`.
 	wizard_next_step : U64, U64, Bool -> [Advance(U64), Finish, Blocked(U64)]
 	wizard_next_step = FormsHistory.wizard_next_step
 
+	## Compute the previous step index, clamped at `0`.
 	wizard_prev_step : U64 -> U64
 	wizard_prev_step = FormsHistory.wizard_prev_step
 }

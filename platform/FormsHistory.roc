@@ -367,9 +367,9 @@ FormsHistory := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 multi-step `Wizard` with numbered progress header,
-	## `a11y-pos-in-set` / `a11y-set-size`, keyboard step navigation, validation-gated
-	## `Next` / `Finish` footer, and `Engine.switch` step body rendering.
+	## Fluent 2 multi-step `Wizard` with a numbered progress header,
+	## `a11y-pos-in-set`/`a11y-set-size`, keyboard step navigation, validation-gated
+	## `Next`/`Finish` footer, and `Engine.switch` step body rendering.
 	wizard : WizardProps(ctx) -> Elem(ctx)
 	wizard = |props| {
 		step_count = props.steps.len()

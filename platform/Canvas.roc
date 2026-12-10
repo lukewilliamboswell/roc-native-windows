@@ -134,7 +134,8 @@ Canvas := [].{
 	## Background policy for PNG export and canvas clipboard image copy.
 	ExportBackground : [Transparent, Solid(Rgba)]
 
-	## Props for `Canvas.export_png` (service kind `123`).
+	## Props for `Canvas.export_png`. `scale` defaults to `2.0`, `background`
+	## defaults to `Transparent`, and `include_screen_layers` defaults to `True`.
 	ExportPngProps := {
 		reference : Str,
 		scale : F32 ?? 2.0,
@@ -148,7 +149,7 @@ Canvas := [].{
 	ExportPngError : [NotFound, EmptyBounds, TooLarge, EncodeFailed, Unavailable, Refused]
 
 	## Render the canvas identified by `props.reference` off-screen at
-	## `props.scale` and encode it as a PNG byte buffer (service kind `123`).
+	## `props.scale` and return the encoded PNG bytes.
 	export_png : ExportPngProps -> Engine.Ask(List(U8), ExportPngError)
 	export_png = |props| EngineHost.service_ask(
 		{
@@ -164,9 +165,9 @@ Canvas := [].{
 	## Result reported by `Canvas.copy_button` after a click.
 	CopyResult : [Copied, NotAllowed, TooLarge, InvalidImage, NotFound, Unavailable]
 
-	## Props for `Canvas.copy_button`: a gesture-authorized Fluent 2 button
-	## that copies the referenced canvas directly to the Windows clipboard as
-	## `CF_DIBV5` + `"PNG"` without requiring ambient clipboard privilege.
+	## Props for `Canvas.copy_button`, a user-gesture button that copies the
+	## referenced canvas to the Windows clipboard as `CF_DIBV5` and `"PNG"`
+	## without requiring `Grants.clipboard`.
 	CopyButtonProps(ctx) := {
 		reference : Str,
 		on_result : HandlerOf(ctx, CopyResult),
@@ -287,10 +288,9 @@ Canvas := [].{
 		numerals : [Proportional, Tabular] ?? Proportional,
 	}
 
-	## A virtualized table of the data a canvas draws, one row per mark (no row cap;
-	## scales to 100,000+ spatial features via `Ui.list_view`). Row keys are the mark
-	## ids as text (`ids`, or the row index), so selection, hover, and `Enter`-to-zoom
-	## activation name the same mark that mark events report.
+	## Props for `Canvas.data_table`. Row keys are the mark ids as text (`ids`,
+	## or the zero-based row index when `ids` is `DefaultIds`), so selection,
+	## hover, and `Enter` activation match the ids reported by mark events.
 	DataTableProps(ctx) := {
 		label : Signal(ctx, Str),
 		columns : List(TableColumn(ctx)),
@@ -449,11 +449,10 @@ Canvas := [].{
 		)
 	}
 
-	## The screen-reader-first virtualized view of a canvas's data: built directly
-	## on pure-Roc virtualized `Ui.list_view` with no row cap (scales to 100k+ features),
-	## supporting single & multi-select, search filter, column sorting, per-row
-	## `SemanticTone`/`CellPresentation`, hover sync, `pinned_footer_ids`, and
-	## `Enter`-to-zoom `on_activate`.
+	## Virtualized companion table for a canvas, backed by `Ui.list_view` with
+	## no row cap. Supports single and multi-select, case-insensitive substring
+	## search, numeric-then-lexical column sorting, pinned footer rows, per-row
+	## tones and cell presentations, hover sync, and `Enter` activation.
 	data_table : DataTableProps(ctx) -> Elem(ctx)
 	data_table = |props| {
 		col_data = props.columns.fold(
@@ -626,13 +625,15 @@ Canvas := [].{
 	## Optional clip rectangle for a canvas layer (`NoClip` or `ClipRect`).
 	LayerClip : Primitive.LayerClip
 
-	## Distance units for the host-painted zero-turn scale bar.
+	## Distance units for the host-painted scale bar (updates during pan and
+	## zoom without a Roc turn).
 	ScaleBarUnits : Primitive.ScaleBarUnits
 
-	## Corner anchor for the host-painted zero-turn scale bar.
+	## Corner anchor for the host-painted scale bar.
 	ScaleBarAnchor : Primitive.ScaleBarAnchor
 
-	## Zero-turn host-rendered scale bar configuration.
+	## Configuration for the host-painted scale bar, updated during pan and zoom
+	## without a Roc turn.
 	ScaleBarConfig : Primitive.ScaleBarConfig
 
 	## Override colours for the host brush / lasso preview overlay.
