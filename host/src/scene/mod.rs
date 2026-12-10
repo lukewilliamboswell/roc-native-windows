@@ -2048,6 +2048,16 @@ impl SceneHost {
         self.a11y.sync(&mut self.scene, &self.title)
     }
 
+    /// Return the live AccessKit root provider, eagerly activating the adapter
+    /// if UIA clients are listening (used when raising overlay lifecycle events
+    /// such as `UIA_Window_WindowOpenedEventId` on newly opened dialogs).
+    pub(crate) fn ensure_a11y_root_provider(
+        &mut self,
+    ) -> Option<windows::Win32::UI::Accessibility::IRawElementProviderSimple> {
+        self.a11y
+            .ensure_active_root_provider(&mut self.scene, &self.title)
+    }
+
     /// Sync `self.scene` and force a UIA `AutomationFocusChanged` event on the
     /// currently focused node even if focus did not change (used when restoring
     /// owner focus after dismissing an overlay HWND).
@@ -4402,7 +4412,9 @@ impl SceneHost {
                         || payload.starts_with("mark:");
                     if valid_wire_action && !is_effectively_disabled(&self.scene, node) {
                         let is_collection_node = self.synced_attrs.get(&node).is_some_and(|m| {
-                            m.contains_key("spec-row-key") || m.contains_key("spec-cell-col")
+                            m.contains_key("spec-row-key")
+                                || m.contains_key("spec-cell-col")
+                                || m.contains_key("spec-col-key")
                         });
                         if is_collection_node {
                             if let Some(val) = payload.strip_prefix("set-value:") {

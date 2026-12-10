@@ -855,18 +855,20 @@ public static class RocWindowsAccessibility
         Invoke(Find(root, "Add", ControlType.Button));
         var report = Find(root, "Titles", ControlType.Table, ControlType.DataGrid, ControlType.List);
         Find(report, "Status", ControlType.HeaderItem);
+        var row = Find(report, "Accessibility proof", ControlType.ListItem, ControlType.DataItem);
         if (report.Current.ControlType == ControlType.Table || report.Current.ControlType == ControlType.DataGrid)
         {
             var grid = Pattern<GridPattern>(report, GridPattern.Pattern);
-            Require(grid.Current.ColumnCount >= 2 && grid.Current.RowCount >= 1,
-                    "Titles table reported unexpected GridPattern dimensions.");
+            WaitFor("Titles table GridPattern dimensions", () =>
+                grid.Current.ColumnCount >= 2 && grid.Current.RowCount >= 1 ? report : null,
+                () => String.Format("Observed GridPattern dimensions: {0}x{1}.",
+                    grid.Current.RowCount, grid.Current.ColumnCount));
             var table = Pattern<TablePattern>(report, TablePattern.Pattern);
             var headers = table.Current.GetColumnHeaders();
             Require(headers != null && headers.Any(item => item.Current.Name == "Status" && item.Current.ControlType == ControlType.HeaderItem),
                     "Titles TablePattern.GetColumnHeaders() did not include the Status HeaderItem.");
         }
 
-        var row = Find(report, "Accessibility proof", ControlType.ListItem, ControlType.DataItem);
         var selection = Pattern<SelectionItemPattern>(row, SelectionItemPattern.Pattern);
         selection.Select();
         WaitFor("Reading List row selected", () => selection.Current.IsSelected ? row : null);

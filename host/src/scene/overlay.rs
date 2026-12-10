@@ -1710,10 +1710,17 @@ fn overlay_a11y_provider(hwnd: HWND) -> Option<IRawElementProviderSimple> {
     if unsafe { IsWindow(hwnd) == 0 } {
         return None;
     }
-    root_provider_for_hwnd(hwnd).or_else(|| {
-        // SAFETY: `hwnd` was just validated with `IsWindow` on this UI thread.
-        unsafe { UiaHostProviderFromHwnd(WinRsHwnd(hwnd)).ok() }
-    })
+    root_provider_for_hwnd(hwnd)
+        .or_else(|| {
+            lookup_host(hwnd).and_then(|host| {
+                let mut h = host.try_borrow_mut().ok()?;
+                h.ensure_a11y_root_provider()
+            })
+        })
+        .or_else(|| {
+            // SAFETY: `hwnd` was just validated with `IsWindow` on this UI thread.
+            unsafe { UiaHostProviderFromHwnd(WinRsHwnd(hwnd)).ok() }
+        })
 }
 
 fn raise_overlay_opened_events(
