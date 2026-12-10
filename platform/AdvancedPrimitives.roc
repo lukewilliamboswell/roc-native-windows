@@ -612,12 +612,77 @@ AdvancedPrimitives := [].{
 	## Direction of world +Y (`YDown` or `YUp`).
 	CanvasYAxis : Primitive.CanvasYAxis
 
-	## Committed viewport relative to the fitted rest view (`tx`, `ty`, `scale`).
+	## Committed viewport relative to the fitted rest view (`tx`, `ty`, `scale_x`, `scale_y`).
 	Viewport : Primitive.Viewport
 
-	## The fitted rest view (`tx: 0, ty: 0, scale: 1`).
+	## The fitted rest view (`tx: 0, ty: 0, scale_x: 1, scale_y: 1`).
 	viewport_rest : Viewport
 	viewport_rest = Primitive.Viewport.rest
+
+	## Axis constraint for canvas pan or zoom (`Both`, `X`, `Y`).
+	AxisLock : Primitive.AxisLock
+
+	## Axis mode for rectangular brush selection (`BrushX`, `BrushY`, `BrushXY`).
+	BrushAxis : Primitive.BrushAxis
+
+	## Primary-button pointer drag mode (`DragPan`, `DragBrush`, `DragLasso`).
+	DragMode : Primitive.DragMode
+
+	## Alt+drag freehand polygon lasso mode (`NoAltLasso`, `AltLassoPoly`).
+	AltLassoMode : Primitive.AltLassoMode
+
+	## Optional clip rectangle for a canvas layer (`NoClip` or `ClipRect`).
+	LayerClip : Primitive.LayerClip
+
+	## Distance units for the host-painted zero-turn scale bar.
+	ScaleBarUnits : Primitive.ScaleBarUnits
+
+	## Corner anchor for the host-painted zero-turn scale bar.
+	ScaleBarAnchor : Primitive.ScaleBarAnchor
+
+	## Zero-turn host-rendered scale bar configuration.
+	ScaleBarConfig : Primitive.ScaleBarConfig
+
+	## Override colours for the host brush / lasso preview overlay.
+	BrushStyle : Primitive.BrushStyle
+
+	## Decoded `brush-change` payload.
+	BrushEvent : Primitive.BrushEvent
+
+	## Decoding error for `brush-change` payloads.
+	BrushDecodeError : Primitive.BrushDecodeError
+
+	## One 2D point in a decoded lasso polygon.
+	LassoPoint : Primitive.LassoPoint
+
+	## Decoded `lasso-change` payload.
+	LassoEvent : Primitive.LassoEvent
+
+	## Decoding error for `lasso-change` payloads.
+	LassoDecodeError : Primitive.LassoDecodeError
+
+	## Sampling filter for an `Images` raster quad layer.
+	ImageSampling : Primitive.ImageSampling
+
+	## Raster source for an `Images` layer entry.
+	LayerImageSource : Primitive.LayerImageSource
+
+	## Keyed raster image entry bound to an `Images` layer.
+	LayerImageEntry : Primitive.LayerImageEntry
+
+	## Columns of an `Images` layer.
+	ImageMarks(ctx) : Primitive.ImageMarks(ctx)
+
+	## Label collision policy (`GreedyCollide` or `NoCollide`).
+	LabelCollide : Primitive.LabelCollide
+
+	## Construct a literal RGBA [GradientStop].
+	color_stop : AdvancedTokens.Rgba, F32 -> GradientStop
+	color_stop = Primitive.color_stop
+
+	## Construct a host-resolved token [GradientStop].
+	token_stop : Str, F32 -> GradientStop
+	token_stop = Primitive.token_stop
 
 	## Where pointer-drag pan may take the view (`Unbounded` or `ClampToWorld`).
 	PanBounds : Primitive.PanBounds
@@ -748,6 +813,10 @@ AdvancedPrimitives := [].{
 		viewport_motion : ViewportMotion ?? Instant,
 		interaction : Interaction ?? Primitive.Interaction.{},
 		cache : CanvasCache ?? AutoCache,
+		brush_bounds : Signal(ctx, LayerClip) ?? Engine.const(NoClip),
+		brush_style : Signal(ctx, BrushStyle) ?? Engine.const(HostBrushStyle),
+		scale_bar : Signal(ctx, ScaleBarConfig) ?? Engine.const(NoScaleBar),
+		reference : Str ?? "",
 		a11y_threshold : U32 ?? 500,
 		focus_ring : FocusRingColors ?? HostFocusRing,
 		layout : Layout ?? {},
@@ -755,6 +824,8 @@ AdvancedPrimitives := [].{
 		input : Input(ctx) ?? {},
 		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
 		on_viewport : [NoHandler, Handle(HandlerOf(ctx, Try(ViewportChange, ViewportDecodeError)))] ?? NoHandler,
+		on_brush : [NoHandler, Handle(HandlerOf(ctx, Try(BrushEvent, BrushDecodeError)))] ?? NoHandler,
+		on_lasso : [NoHandler, Handle(HandlerOf(ctx, Try(LassoEvent, LassoDecodeError)))] ?? NoHandler,
 		test_id : Str ?? "",
 	}
 
@@ -770,6 +841,10 @@ AdvancedPrimitives := [].{
 			viewport_motion: props.viewport_motion,
 			interaction: props.interaction,
 			cache: props.cache,
+			brush_bounds: props.brush_bounds,
+			brush_style: props.brush_style,
+			scale_bar: props.scale_bar,
+			reference: props.reference,
 			a11y_threshold: props.a11y_threshold,
 			focus_ring: Engine.const(props.focus_ring),
 			layout: Engine.const(props.layout),
@@ -778,6 +853,8 @@ AdvancedPrimitives := [].{
 			input: to_prim_input(props.input),
 			on_mark: props.on_mark,
 			on_viewport: props.on_viewport,
+			on_brush: props.on_brush,
+			on_lasso: props.on_lasso,
 			extra_attrs: canvas_extra_attrs(props.paint, props.test_id),
 		},
 		layers,
@@ -2193,8 +2270,8 @@ expect {
 	grad = Linear({
 		angle_deg: 90.0,
 		stops: [
-			{ color: AdvancedTokens.rgb(0x00, 0x78, 0xD4), offset: 0.0 },
-			{ color: AdvancedTokens.rgba(0x00, 0x78, 0xD4, 0x00), offset: 1.0 },
+			Primitive.color_stop(AdvancedTokens.rgb(0x00, 0x78, 0xD4), 0.0),
+			Primitive.color_stop(AdvancedTokens.rgba(0x00, 0x78, 0xD4, 0x00), 1.0),
 		],
 	})
 	grad_box = mount_wire_bytes(|| AdvancedPrimitives.box({ paint: { fill: Gradient(grad) } }, []))

@@ -1,9 +1,11 @@
 import engine.EngineHost
 import Engine exposing [Elem, HandlerOf, Signal]
+import FluentControls
 import FluentTokens
 import Geometry as GeometryMod
 import Layout
 import Primitive
+import ServiceWire
 import SystemFacts
 import Ui
 
@@ -22,7 +24,9 @@ Canvas := [].{
 	## rest. A described read-only canvas is an image; a described
 	## interactive one is a graphics document whose labelled layers expose
 	## their marks. `a11y_threshold` caps the marks exposed at once (at most
-	## 2000). Set `test_id` to locate the canvas in specs with `(test-id ...)`.
+	## 2000). Set `reference` to target this canvas with `Canvas.export_png`,
+	## `Canvas.copy_button`, or `Clipboard.copy_canvas`. Set `test_id` to
+	## locate the canvas in specs with `(test-id ...)`.
 	CanvasProps(ctx) := {
 		description : Ui.GraphicDescription(ctx),
 		width : Ui.Width ?? Fill,
@@ -32,6 +36,10 @@ Canvas := [].{
 		y_axis : YAxis ?? YDown,
 		interaction : Interaction(ctx) ?? ReadOnly,
 		cache : Cache ?? AutoCache,
+		brush_bounds : Signal(ctx, LayerClip) ?? Engine.const(NoClip),
+		brush_style : Signal(ctx, BrushStyle) ?? Engine.const(HostBrushStyle),
+		scale_bar : Signal(ctx, ScaleBarConfig) ?? Engine.const(NoScaleBar),
+		reference : Str ?? "",
 		a11y_threshold : U32 ?? 500,
 		test_id : Str ?? "",
 		on_size : [NoHandler, Handle(HandlerOf(ctx, Size))] ?? NoHandler,
@@ -65,6 +73,10 @@ Canvas := [].{
 						fit: props.fit,
 						y_axis: props.y_axis,
 						cache: props.cache,
+						brush_bounds: props.brush_bounds,
+						brush_style: props.brush_style,
+						scale_bar: props.scale_bar,
+						reference: props.reference,
 						a11y_threshold: props.a11y_threshold,
 						layout,
 						a11y,
@@ -80,8 +92,24 @@ Canvas := [].{
 						y_axis: props.y_axis,
 						viewport: policy.viewport,
 						viewport_motion: policy.motion,
-						interaction: Primitive.Interaction.{ pan: policy.pan, zoom: policy.zoom, wheel: policy.wheel, inertia: policy.inertia },
+						interaction: Primitive.Interaction.{
+							pan: policy.pan,
+							pan_axis: policy.pan_axis,
+							zoom: policy.zoom,
+							zoom_y: policy.zoom_y,
+							zoom_axis: policy.zoom_axis,
+							wheel: policy.wheel,
+							inertia: policy.inertia,
+							drag: policy.drag,
+							shift_brush: policy.shift_brush,
+							alt_lasso: policy.alt_lasso,
+							lasso_step_dip: policy.lasso_step_dip,
+						},
 						cache: props.cache,
+						brush_bounds: props.brush_bounds,
+						brush_style: props.brush_style,
+						scale_bar: props.scale_bar,
+						reference: props.reference,
 						a11y_threshold: props.a11y_threshold,
 						layout,
 						a11y,
@@ -94,11 +122,156 @@ Canvas := [].{
 						},
 						on_mark: policy.on_mark,
 						on_viewport: policy.on_viewport,
+						on_brush: policy.on_brush,
+						on_lasso: policy.on_lasso,
 						extra_attrs,
 					},
 					mounted,
 				)
 		}
+	}
+
+	## Background policy for PNG export and canvas clipboard image copy.
+	ExportBackground : [Transparent, Solid(Rgba)]
+
+	## Props for `Canvas.export_png` (service kind `123`).
+	ExportPngProps := {
+		reference : Str,
+		scale : F32 ?? 2.0,
+		background : ExportBackground ?? Transparent,
+		include_screen_layers : Bool ?? Bool.True,
+	}.{
+		is_eq : _
+	}
+
+	## Failure returned by `Canvas.export_png`.
+	ExportPngError : [NotFound, EmptyBounds, TooLarge, EncodeFailed, Unavailable, Refused]
+
+	## Render the canvas identified by `props.reference` off-screen at
+	## `props.scale` and encode it as a PNG byte buffer (service kind `123`).
+	export_png : ExportPngProps -> Engine.Ask(List(U8), ExportPngError)
+	export_png = |props| EngineHost.service_ask(
+		{
+			kind: canvas_export_png_kind,
+			payload: encode_export_png_payload(props),
+			handles: [],
+			policy: { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 },
+			local_refusal: None,
+		},
+		read_export_png,
+	)
+
+	## Result reported by `Canvas.copy_button` after a click.
+	CopyResult : [Copied, NotAllowed, TooLarge, InvalidImage, NotFound, Unavailable]
+
+	## Props for `Canvas.copy_button`: a gesture-authorized Fluent 2 button
+	## that copies the referenced canvas directly to the Windows clipboard as
+	## `CF_DIBV5` + `"PNG"` without requiring ambient clipboard privilege.
+	CopyButtonProps(ctx) := {
+		reference : Str,
+		on_result : HandlerOf(ctx, CopyResult),
+		scale : F32 ?? 2.0,
+		background : ExportBackground ?? Transparent,
+		include_screen_layers : Bool ?? Bool.True,
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		icon : Signal(ctx, Ui.CommandIcon) ?? Engine.const(NoIcon),
+		emphasis : Ui.ButtonEmphasis ?? Standard,
+		tooltip : Signal(ctx, Str) ?? Engine.const(""),
+	}
+
+	## Native Fluent 2 button that copies the referenced canvas image on click.
+	copy_button : Signal(ctx, Str), CopyButtonProps(ctx) -> Elem(ctx)
+	copy_button = |title, props| {
+		bg_packed = match props.background {
+			Transparent => 0.U32
+			Solid(c) => Primitive.pack_rgba(c)
+		}
+		inc_word = if (props.include_screen_layers) "1" else "0"
+		spec = "${props.reference};${props.scale.to_str()};${bg_packed.to_str()};${inc_word}"
+		on_result = props.on_result.from_payload_by(
+			Engine.const({}),
+			|_, report| match report {
+				"copied" => Copied
+				"not-allowed" => NotAllowed
+				"too-large" => TooLarge
+				"invalid" => InvalidImage
+				"not-found" => NotFound
+				_ => Unavailable
+			},
+		)
+		FluentControls.hosted_host_button(
+			title,
+			{
+				enabled: props.enabled,
+				icon: props.icon,
+				emphasis: props.emphasis,
+				tooltip: props.tooltip,
+				spec_kind: "button",
+				extra_attrs: [
+					Engine.attr("host-copy-canvas", spec),
+					Engine.on("host-copy-result", on_result),
+				],
+			},
+		)
+	}
+
+	## Corner and edge HUD slots overlaid on a canvas via `Canvas.hud`.
+	HudSlots(ctx) := {
+		top_left : List(Elem(ctx)) ?? [],
+		top_right : List(Elem(ctx)) ?? [],
+		bottom_left : List(Elem(ctx)) ?? [],
+		bottom_right : List(Elem(ctx)) ?? [],
+		bottom_center : List(Elem(ctx)) ?? [],
+		inset_dip : F32 ?? 12.0,
+	}
+
+	## Compose screen-space corner/edge HUD controls over a `Canvas.view`
+	## without blocking pointer pan/zoom/picking on the empty canvas gutter.
+	hud : Elem(ctx), HudSlots(ctx) -> Elem(ctx)
+	hud = |canvas_elem, slots| {
+		pad = Px(slots.inset_dip)
+		var $layers = [canvas_elem]
+		if !slots.top_left.is_empty() {
+			$layers = $layers.append(
+				Primitive.static_box(
+					{ layout: { pos: Absolute, inset: { top: pad, left: pad }, dir: Row, gap: 6.0 } },
+					slots.top_left,
+				),
+			)
+		}
+		if !slots.top_right.is_empty() {
+			$layers = $layers.append(
+				Primitive.static_box(
+					{ layout: { pos: Absolute, inset: { top: pad, right: pad }, dir: Row, gap: 6.0 } },
+					slots.top_right,
+				),
+			)
+		}
+		if !slots.bottom_left.is_empty() {
+			$layers = $layers.append(
+				Primitive.static_box(
+					{ layout: { pos: Absolute, inset: { bottom: pad, left: pad }, dir: Column, gap: 6.0 } },
+					slots.bottom_left,
+				),
+			)
+		}
+		if !slots.bottom_right.is_empty() {
+			$layers = $layers.append(
+				Primitive.static_box(
+					{ layout: { pos: Absolute, inset: { bottom: pad, right: pad }, dir: Column, gap: 6.0, align: End } },
+					slots.bottom_right,
+				),
+			)
+		}
+		if !slots.bottom_center.is_empty() {
+			$layers = $layers.append(
+				Primitive.static_box(
+					{ layout: { pos: Absolute, inset: { bottom: pad, left: pad, right: pad }, dir: Row, justify: Center, gap: 6.0 } },
+					slots.bottom_center,
+				),
+			)
+		}
+		Primitive.static_box({ layout: { dir: Stack, w: Pct(100.0) } }, $layers)
 	}
 
 	## One column of a canvas's companion table: one text per mark.
@@ -230,15 +403,29 @@ Canvas := [].{
 
 	## An interactive canvas: Tab focuses it, gestures preview a viewport on
 	## the host and report it through `on_viewport`, and the app commits by
-	## setting `viewport`. With neither `pan` nor `zoom` gestures do nothing.
+	## setting `viewport`. Supports axis-locked pan/zoom, rectangular brush
+	## (`drag` / `shift_brush`), and freehand polygon lasso (`alt_lasso`).
 	InteractionProps(ctx) := {
 		viewport : Signal(ctx, Viewport) ?? Engine.const(Primitive.Viewport.rest),
 		on_viewport : [NoHandler, Handle(HandlerOf(ctx, Try(ViewportChange, ViewportDecodeError)))] ?? NoHandler,
 		motion : ViewportMotion ?? Instant,
 		zoom : [NoZoom, Zoom({ min : F32, max : F32 })] ?? NoZoom,
+		zoom_y : [SameAsX, ZoomY({ min : F32, max : F32 })] ?? SameAsX,
+		zoom_axis : AxisLock ?? Both,
 		pan : [NoPan, Pan(PanBounds)] ?? NoPan,
+		pan_axis : AxisLock ?? Both,
 		wheel : WheelMode ?? CtrlWheelZooms,
 		inertia : Bool ?? Bool.True,
+		drag : DragMode ?? DragPan,
+		shift_brush : [NoShiftBrush, ShiftBrush(BrushAxis)] ?? NoShiftBrush,
+		alt_lasso : AltLassoMode ?? NoAltLasso,
+		lasso_step_dip : F32 ?? 4.0,
+
+		## Receives rectangular brush begin/update/end/cancel events.
+		on_brush : [NoHandler, Handle(HandlerOf(ctx, Try(BrushEvent, BrushDecodeError)))] ?? NoHandler,
+
+		## Receives freehand polygon lasso begin/update/end/cancel events.
+		on_lasso : [NoHandler, Handle(HandlerOf(ctx, Try(LassoEvent, LassoDecodeError)))] ?? NoHandler,
 
 		## Receives enter, leave, press, click, context and focus events on marks.
 		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
@@ -257,8 +444,73 @@ Canvas := [].{
 	}
 
 	## The view of a canvas relative to its fitted rest view: a translation in
-	## DIPs and a zoom factor.
+	## DIPs and horizontal/vertical zoom factors (`scale_x`, `scale_y`).
 	Viewport : Primitive.Viewport
+
+	## Axis constraint for canvas pan or zoom (`Both`, `X`, `Y`).
+	AxisLock : Primitive.AxisLock
+
+	## Axis mode for rectangular brush selection (`BrushX`, `BrushY`, `BrushXY`).
+	BrushAxis : Primitive.BrushAxis
+
+	## Primary-button pointer drag mode (`DragPan`, `DragBrush`, `DragLasso`).
+	DragMode : Primitive.DragMode
+
+	## Alt+drag freehand polygon lasso mode (`NoAltLasso`, `AltLassoPoly`).
+	AltLassoMode : Primitive.AltLassoMode
+
+	## Optional clip rectangle for a canvas layer (`NoClip` or `ClipRect`).
+	LayerClip : Primitive.LayerClip
+
+	## Distance units for the host-painted zero-turn scale bar.
+	ScaleBarUnits : Primitive.ScaleBarUnits
+
+	## Corner anchor for the host-painted zero-turn scale bar.
+	ScaleBarAnchor : Primitive.ScaleBarAnchor
+
+	## Zero-turn host-rendered scale bar configuration.
+	ScaleBarConfig : Primitive.ScaleBarConfig
+
+	## Override colours for the host brush / lasso preview overlay.
+	BrushStyle : Primitive.BrushStyle
+
+	## Decoded `brush-change` payload.
+	BrushEvent : Primitive.BrushEvent
+
+	## Why a `brush-change` payload could not be read.
+	BrushDecodeError : Primitive.BrushDecodeError
+
+	## One 2D point in a decoded lasso polygon.
+	LassoPoint : Primitive.LassoPoint
+
+	## Decoded `lasso-change` payload.
+	LassoEvent : Primitive.LassoEvent
+
+	## Why a `lasso-change` payload could not be read.
+	LassoDecodeError : Primitive.LassoDecodeError
+
+	## Sampling filter for an `Images` raster quad layer.
+	ImageSampling : Primitive.ImageSampling
+
+	## Raster source for an `Images` layer entry.
+	LayerImageSource : Primitive.LayerImageSource
+
+	## Keyed raster image entry bound to an `Images` layer.
+	LayerImageEntry : Primitive.LayerImageEntry
+
+	## The columns of an `Images` layer.
+	ImageMarks(ctx) : Primitive.ImageMarks(ctx)
+
+	## Label collision policy (`GreedyCollide` or `NoCollide`).
+	LabelCollide : Primitive.LabelCollide
+
+	## Construct a literal RGBA [GradientStop].
+	color_stop : Rgba, F32 -> GradientStop
+	color_stop = Primitive.color_stop
+
+	## Construct a host-resolved token [GradientStop] (e.g. `"@viz.1*0.35"`).
+	token_stop : Str, F32 -> GradientStop
+	token_stop = Primitive.token_stop
 
 	## Stage of a viewport gesture.
 	ViewportPhase : Primitive.ViewportPhase
@@ -378,6 +630,39 @@ Canvas := [].{
 
 	## Whether stroke width is in DIPs or world units.
 	StrokeScaling : Primitive.StrokeScaling
+}
+
+canvas_export_png_kind : U16
+canvas_export_png_kind = 123
+
+encode_export_png_payload : Canvas.ExportPngProps -> List(U8)
+encode_export_png_payload = |props| {
+	bg_packed = match props.background {
+		Transparent => 0.U32
+		Solid(c) => Primitive.pack_rgba(c)
+	}
+	inc_byte = if (props.include_screen_layers) 1.U8 else 0.U8
+	ServiceWire.put_u32(
+		ServiceWire.put_u32(ServiceWire.put_str([], props.reference), props.scale.to_bits()),
+		bg_packed,
+	)
+		.append(inc_byte)
+}
+
+read_export_png : EngineHost.ServiceOutcome -> Try(List(U8), Canvas.ExportPngError)
+read_export_png = |outcome| match outcome {
+	Answered({ tag: 260, payload, handles: [] }) =>
+		match payload {
+			[0, .. as png_bytes] => Ok(png_bytes)
+			_ => crash "contract: malformed canvas PNG export response"
+		}
+	Answered({ tag: 261, payload: [1], handles: [] }) => Err(NotFound)
+	Answered({ tag: 261, payload: [2], handles: [] }) => Err(EmptyBounds)
+	Answered({ tag: 261, payload: [3], handles: [] }) => Err(TooLarge)
+	Answered({ tag: 261, payload: [4], handles: [] }) => Err(EncodeFailed)
+	Answered({ tag: 261, payload: [5], handles: [] }) => Err(Unavailable)
+	Answered({ tag: 261, payload: [6], handles: [] }) | Refused => Err(Refused)
+	_ => crash "contract: canvas PNG export received an unrelated result"
 }
 
 ## A canvas fills its width or takes a fixed one; a natural height is 320
@@ -537,7 +822,7 @@ expect {
 									{
 										key: "bars",
 										kind: Rects({ x: Engine.const([1.0, 2.0]), y: Same(Engine.const(0.0)), w: Same(Engine.const(0.5)), h: PerMark(Engine.const([3.0, 5.0])) }),
-										fill_gradient: Engine.const(Gradient(Linear({ angle_deg: 90.0, stops: [{ color: Canvas.rgb(255, 255, 255), offset: 0.0 }, { color: Canvas.rgba(0, 0, 0, 200), offset: 1.0 }] }))),
+										fill_gradient: Engine.const(Gradient(Linear({ angle_deg: 90.0, stops: [Canvas.color_stop(Canvas.rgb(255, 255, 255), 0.0), Canvas.color_stop(Canvas.rgba(0, 0, 0, 200), 1.0)] }))),
 									},
 									{
 										key: "sites",
@@ -597,4 +882,79 @@ expect {
 		and canvas_wire_contains(canvas_bytes, "pointer-down")
 		and canvas_wire_contains(canvas_bytes, "pointer-up")
 		and canvas_wire_contains(canvas_bytes, "hover-change")
+}
+
+## `Canvas.export_png` frames service kind 123 and decodes tags 260/261.
+expect {
+	req_ok = match Canvas.export_png({ reference: "chart", scale: 2.0 }).sent() {
+		ServiceRequest(req) =>
+			req.kind() == 123
+				and req.payload() == [5, 0, 0, 0, 'c', 'h', 'a', 'r', 't', 0, 0, 0, 0x40, 0, 0, 0, 0, 1]
+		_ => Bool.False
+	}
+	answers = [
+		read_export_png(Answered({ tag: 260, payload: [0, 0x89, 0x50], handles: [] })),
+		read_export_png(Answered({ tag: 261, payload: [1], handles: [] })),
+		read_export_png(Answered({ tag: 261, payload: [2], handles: [] })),
+		read_export_png(Answered({ tag: 261, payload: [3], handles: [] })),
+		read_export_png(Answered({ tag: 261, payload: [4], handles: [] })),
+		read_export_png(Answered({ tag: 261, payload: [5], handles: [] })),
+		read_export_png(Answered({ tag: 261, payload: [6], handles: [] })),
+		read_export_png(Refused),
+	]
+	req_ok
+		and answers
+			== [
+				Ok([0x89, 0x50]),
+				Err(NotFound),
+				Err(EmptyBounds),
+				Err(TooLarge),
+				Err(EncodeFailed),
+				Err(Unavailable),
+				Err(Refused),
+				Err(Refused),
+			]
+}
+
+## `Canvas.copy_button` and `Canvas.hud` mount cleanly with `host-copy-canvas` and corner HUD slots.
+expect {
+	bytes = canvas_mount_wire_bytes(
+		|| Engine.state(
+			Copied,
+			|local| Canvas.hud(
+				Canvas.view(
+					{
+						description: Described({ label: Engine.const("Map") }),
+						world: Engine.const(Canvas.world_rect(0.0, 0.0, 100.0, 100.0)),
+						reference: "map-main",
+						scale_bar: Engine.const(ScaleBar({ meters_per_world_unit: 10.0 })),
+						interaction: Interactive({
+							pan: Pan(ClampToWorld),
+							zoom: Zoom({ min: 1.0, max: 16.0 }),
+							shift_brush: ShiftBrush(BrushXY),
+							alt_lasso: AltLassoPoly,
+							on_brush: Handle(local.set_value(|s, _| s)),
+							on_lasso: Handle(local.set_value(|s, _| s)),
+						}),
+					},
+					[],
+				),
+				{
+					top_right: [
+						Canvas.copy_button(
+							Engine.const("Copy PNG"),
+							{ reference: "map-main", scale: 2.0, on_result: local.set_value(|_, r| r) },
+						),
+					],
+					bottom_left: [Ui.text(Engine.const("Legend"))],
+				},
+			),
+		),
+	)
+	canvas_wire_contains(bytes, "host-copy-canvas")
+		and canvas_wire_contains(bytes, "map-main;2;0;1")
+		and canvas_wire_contains(bytes, "host-copy-result")
+		and canvas_wire_contains(bytes, "brush-change")
+		and canvas_wire_contains(bytes, "lasso-change")
+		and canvas_wire_contains(bytes, "Legend")
 }

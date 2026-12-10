@@ -96,13 +96,13 @@ fn screen_sized_symbols_keep_their_size_under_zoom_and_world_ones_grow() {
         ("layer-a11y-labels", "dot"),
     ];
     let mut screen = symbols(&attrs, &unit_square());
-    screen.set_attr(CANVAS, "canvas-viewport", "-50,-50,2");
+    screen.set_attr(CANVAS, "canvas-viewport", "-50,-50,2,2");
     let (marks, _) = screen.layer_a11y_marks(LAYER);
     assert_eq!(marks[0].bounds, Some(Rect::new(45.0, 45.0, 55.0, 55.0)));
 
     let mut world = symbols(&attrs, &unit_square());
     world.set_attr(LAYER, "layer-size-space", "world");
-    world.set_attr(CANVAS, "canvas-viewport", "-50,-50,2");
+    world.set_attr(CANVAS, "canvas-viewport", "-50,-50,2,2");
     let (marks, _) = world.layer_a11y_marks(LAYER);
     assert_eq!(marks[0].bounds, Some(Rect::new(40.0, 40.0, 60.0, 60.0)));
     let px = world.render_rgba(100, 100).pixels;
@@ -270,13 +270,13 @@ fn labels_centre_on_their_points_in_dips_whatever_the_zoom() {
     assert!(rome.height() > oslo.height(), "18 DIP text is taller");
 
     // Zoom in 2x about the origin: points move, boxes keep their size.
-    scene.set_attr(CANVAS, "canvas-viewport", "0,0,2");
+    scene.set_attr(CANVAS, "canvas-viewport", "0,0,2,2");
     let zoomed = label_bounds(&mut scene)[0].1.expect("bounds");
     assert!((zoomed.center().x - 60.0).abs() < 1e-6);
     assert!((zoomed.width() - oslo.width()).abs() < 1e-9);
 
     // Anchors: `start` puts the box's left edge on the point.
-    scene.set_attr(CANVAS, "canvas-viewport", "0,0,1");
+    scene.set_attr(CANVAS, "canvas-viewport", "0,0,1,1");
     scene.set_attr(LAYER, "layer-label-anchor", "start");
     let start = label_bounds(&mut scene)[0].1.expect("bounds");
     assert!((start.x0 - 30.0).abs() < 1e-6);

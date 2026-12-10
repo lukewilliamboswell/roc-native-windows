@@ -64,7 +64,7 @@ fn phases(changes: &[ViewportChange]) -> Vec<ViewportPhase> {
 
 fn preview(scene: &Scene) -> (f64, f64, f64) {
     let v = scene.node(CANVAS).unwrap().live_viewport();
-    (v.tx, v.ty, v.scale)
+    (v.tx, v.ty, v.scale_x)
 }
 
 #[test]
@@ -139,14 +139,14 @@ fn an_echoed_commit_settles_without_a_jump() {
     s.set_attr(
         CANVAS,
         "canvas-viewport",
-        &format!("{},{},{}", v.tx, v.ty, v.scale),
+        &format!("{},{},{},{}", v.tx, v.ty, v.scale_x, v.scale_y),
     );
     s.sync_completed();
     s.sync_completed();
     s.sync_completed();
     assert_eq!(preview(&s), (25.0, 0.0, 1.0));
     // An app jump moves the view.
-    s.set_attr(CANVAS, "canvas-viewport", "5,0,1");
+    s.set_attr(CANVAS, "canvas-viewport", "5,0,1,1");
     assert_eq!(preview(&s), (5.0, 0.0, 1.0));
 }
 

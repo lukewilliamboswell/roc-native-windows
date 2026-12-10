@@ -819,6 +819,28 @@ Ui := [].{
 		owner,
 	)
 
+	## Coordinate anchor rectangle (`x`, `y`, `w`, `h` in DIPs) for `Ui.anchored_tooltip` and `Ui.anchored_flyout`.
+	AnchorRect : FluentOverlays.AnchorRect
+
+	## Coordinate space for a coordinate-anchored overlay (`ParentSpace` or `WindowSpace`).
+	AnchorSpace : FluentOverlays.AnchorSpace
+
+	## Configuration for a click-through Fluent 2 tooltip anchored to a live coordinate [AnchorRect].
+	AnchoredTooltipProps(ctx) : FluentOverlays.AnchoredTooltipProps(ctx)
+
+	## Mount a click-through, non-focusable Fluent 2 Acrylic tooltip anchored to a
+	## reactive coordinate rectangle (ideal for chart crosshair readouts and map hover cards).
+	anchored_tooltip : AnchoredTooltipProps(ctx), Elem(ctx) -> Elem(ctx)
+	anchored_tooltip = FluentOverlays.hosted_anchored_tooltip
+
+	## Configuration for a focusable, light-dismissing Fluent 2 flyout anchored to a live [AnchorRect].
+	AnchoredFlyoutProps(ctx) : FluentOverlays.AnchoredFlyoutProps(ctx)
+
+	## Mount a focusable, light-dismissing Fluent 2 Acrylic flyout anchored to a
+	## reactive coordinate rectangle (ideal for chart mark drill-down popovers and inspectors).
+	anchored_flyout : AnchoredFlyoutProps(ctx), Elem(ctx) -> Elem(ctx)
+	anchored_flyout = FluentOverlays.hosted_anchored_flyout
+
 	## One selectable action inside a dropdown or context menu.
 	MenuActionProps(ctx) := {
 		key : Str,
@@ -4042,4 +4064,42 @@ expect {
 		},
 	)
 	Bool.True
+}
+
+## `Ui.anchored_tooltip` and `Ui.anchored_flyout` mount coordinate-anchored Fluent 2 overlays cleanly.
+expect {
+	bytes = ui_mount_wire_bytes(
+		|| Engine.state(
+			Bool.True,
+			|open| Ui.vstack(
+				{},
+				[
+					Ui.anchored_tooltip(
+						{
+							open: open.signal(),
+							anchor: Engine.const(Ui.AnchorRect.{ x: 120.0, y: 64.0, w: 12.0, h: 12.0 }),
+							placement: TopStart,
+							gap_dip: 6,
+						},
+						Ui.text(Engine.const("Hover value")),
+					),
+					Ui.anchored_flyout(
+						{
+							open: open.signal(),
+							anchor: Engine.const(Ui.AnchorRect.{ x: 200.0, y: 80.0 }),
+							on_dismiss: open.set_value(|_, _| Bool.False),
+							space: WindowSpace,
+							placement: Right,
+						},
+						Ui.text(Engine.const("Inspector")),
+					),
+				],
+			),
+		),
+	)
+	ui_wire_contains(bytes, "overlay-anchor-rect")
+		and ui_wire_contains(bytes, "overlay-anchor-space")
+		and ui_wire_contains(bytes, "overlay-gap-dip")
+		and ui_wire_contains(bytes, "120,64,12,12")
+		and ui_wire_contains(bytes, "window")
 }

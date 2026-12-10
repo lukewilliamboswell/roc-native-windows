@@ -273,6 +273,117 @@ Geometry := {
 	unit_circle : Geometry
 	unit_circle = Geometry.build([{ id: 0, path: unit_circle_path }]) ?? Geometry.empty
 
+	## How `canvas-world` maps into the content box (`canvas-fit`).
+	CanvasFit : [Contain, Cover, Fill, NoFit]
+
+	## Direction of world +Y (`canvas-y`); `YUp` suits charts and maps.
+	CanvasYAxis : [YDown, YUp]
+
+	## Committed viewport relative to the fitted rest view (`canvas-viewport`).
+	## A world point `(x, y)` is drawn where the rest view draws
+	## `(x * scale_x + tx, y * scale_y + ty)`.
+	## Parameters for [Geometry.viewport_for_bounds].
+	ViewportBoundsProps := {
+		home : WorldRect,
+		target : WorldRect,
+		canvas_w : F32,
+		canvas_h : F32,
+		fit : CanvasFit ?? Contain,
+		y_axis : CanvasYAxis ?? YUp,
+		padding_frac : F32 ?? 0.08,
+		min_zoom : F32 ?? 1.0,
+		max_zoom : F32 ?? 256.0,
+	}
+
+	Viewport := {
+		tx : F32 ?? 0.0,
+		ty : F32 ?? 0.0,
+		scale_x : F32 ?? 1.0,
+		scale_y : F32 ?? 1.0,
+	}.{
+		is_eq : _
+
+		## The fitted rest view (`0,0,1,1`).
+		rest : Viewport
+		rest = Viewport.{ tx: 0.0, ty: 0.0, scale_x: 1.0, scale_y: 1.0 }
+
+		## Construct an isotropic viewport with equal `scale_x` and `scale_y`.
+		uniform : F32, F32, F32 -> Viewport
+		uniform = |tx, ty, scale| Viewport.{ tx, ty, scale_x: scale, scale_y: scale }
+	}
+
+	## Compute the [Viewport] that centres and fits `target` inside a canvas
+	## whose rest world is `home` at logical DIP size `(canvas_w, canvas_h)`.
+	## Clamps uniform zoom to `[min_zoom, max_zoom]` and supports
+	## `Contain`/`Cover`/`Fill`/`NoFit` and `YUp`/`YDown`.
+	viewport_for_bounds : ViewportBoundsProps -> Viewport
+	viewport_for_bounds = |props| {
+		{ home, target, canvas_w, canvas_h, fit, y_axis, padding_frac, min_zoom, max_zoom } = props
+		cw = canvas_w.to_f64()
+		ch = canvas_h.to_f64()
+		ww = home.w.to_f64()
+		wh = home.h.to_f64()
+		if !(is_finite_f64(cw) and is_finite_f64(ch) and cw > 0.0 and ch > 0.0 and is_finite_f64(ww) and is_finite_f64(wh) and ww > 0.0 and wh > 0.0) {
+			return Viewport.rest
+		}
+		(sx, sy) = match fit {
+			Fill => (cw / ww, ch / wh)
+			Contain => {
+				s = (cw / ww).min(ch / wh)
+				(s, s)
+			}
+			Cover => {
+				s = (cw / ww).max(ch / wh)
+				(s, s)
+			}
+			NoFit => (1.0, 1.0)
+		}
+		if sx <= 0.0 or sy <= 0.0 {
+			return Viewport.rest
+		}
+		(off_x, off_y) = if (fit == NoFit) (0.0, 0.0) else ((cw - ww * sx) / 2.0, (ch - wh * sy) / 2.0)
+		rest_cx = home.x.to_f64() + (cw / 2.0 - off_x) / sx
+		rest_cy = home.y.to_f64() + (ch / 2.0 - off_y) / sy
+		pad_raw = padding_frac.to_f64()
+		pad = if (is_finite_f64(pad_raw)) pad_raw.max(0.0).min(0.45) else 0.08
+		usable_w = cw * (1.0 - 2.0 * pad)
+		usable_h = ch * (1.0 - 2.0 * pad)
+		tw = target.w.to_f64().max(0.0)
+		th = target.h.to_f64().max(0.0)
+		min_z_raw = min_zoom.to_f64()
+		max_z_raw = max_zoom.to_f64()
+		lo = if (is_finite_f64(min_z_raw) and min_z_raw > 0.0) min_z_raw else 1.0
+		hi = if (is_finite_f64(max_z_raw) and max_z_raw >= lo) max_z_raw else lo
+		raw_scale =
+			if tw > 0.0 and th > 0.0 {
+				(usable_w / (tw * sx)).min(usable_h / (th * sy))
+			} else if tw > 0.0 {
+				usable_w / (tw * sx)
+			} else if th > 0.0 {
+				usable_h / (th * sy)
+			} else {
+				hi
+			}
+		scale = if (is_finite_f64(raw_scale)) raw_scale.max(lo).min(hi) else lo
+		rx_center = target.x.to_f64() + tw / 2.0
+		world_cy = target.y.to_f64() + th / 2.0
+		ry_center = match y_axis {
+			YDown => world_cy
+			YUp => 2.0 * home.y.to_f64() + wh - world_cy
+		}
+		tx = rest_cx - rx_center * scale
+		ty = rest_cy - ry_center * scale
+		if !(is_finite_f64(tx) and is_finite_f64(ty) and is_finite_f64(scale)) {
+			return Viewport.rest
+		}
+		Viewport.{
+			tx: tx.to_f32_wrap(),
+			ty: ty.to_f32_wrap(),
+			scale_x: scale.to_f32_wrap(),
+			scale_y: scale.to_f32_wrap(),
+		}
+	}
+
 	## Prebuilt unit square centered at (0, 0) with side 1.0 for `Symbols` layers.
 	unit_square : Geometry
 	unit_square = Geometry.build([{ id: 0, path: [MoveTo(-0.5, -0.5), LineTo(0.5, -0.5), LineTo(0.5, 0.5), LineTo(-0.5, 0.5), Close] }]) ?? Geometry.empty
@@ -1293,4 +1404,49 @@ expect {
 	circle = Geometry.unit_circle
 	square = Geometry.unit_square
 	circle.feature_count == 1 and circle.vertex_count == 13 and circle.bounds == unit and square.feature_count == 1 and square.vertex_count == 4 and square.bounds == unit and Geometry.from_bytes(Geometry.to_bytes(circle)) == Ok(circle)
+}
+
+is_finite_f64 : F64 -> Bool
+is_finite_f64 = |v| v == v and v >= -1.0e300 and v <= 1.0e300
+
+## `viewport_for_bounds` centres and fits target bounds across Contain, Cover, YUp, YDown, padding, and zoom clamping.
+expect {
+	home = Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+	# Exact full home with zero padding -> rest viewport.
+	full = Geometry.viewport_for_bounds({ home, target: home, canvas_w: 400.0, canvas_h: 400.0, padding_frac: 0.0, y_axis: YDown })
+	# Top-right quadrant (50..100, 0..50 in YDown) at 0 padding -> scale 2, centred -> tx = -100, ty = 0.
+	q_down = Geometry.viewport_for_bounds({
+		home,
+		target: Geometry.WorldRect.{ x: 50.0, y: 0.0, w: 50.0, h: 50.0 },
+		canvas_w: 400.0,
+		canvas_h: 400.0,
+		padding_frac: 0.0,
+		y_axis: YDown,
+	})
+	# Same world target under YUp (y in 0..50 is the bottom half, ry_center = 75) -> ty = 50 - 75*2 = -100.
+	q_up = Geometry.viewport_for_bounds({
+		home,
+		target: Geometry.WorldRect.{ x: 50.0, y: 0.0, w: 50.0, h: 50.0 },
+		canvas_w: 400.0,
+		canvas_h: 400.0,
+		padding_frac: 0.0,
+		y_axis: YUp,
+	})
+	# Clamping to max_zoom for a tiny target.
+	clamped = Geometry.viewport_for_bounds({
+		home,
+		target: Geometry.WorldRect.{ x: 49.0, y: 49.0, w: 1.0, h: 1.0 },
+		canvas_w: 400.0,
+		canvas_h: 400.0,
+		padding_frac: 0.0,
+		max_zoom: 8.0,
+	})
+	degenerate = Geometry.viewport_for_bounds({ home, target: home, canvas_w: 0.0, canvas_h: 400.0 })
+	full == Geometry.Viewport.rest
+		and q_down == Geometry.Viewport.{ tx: -100.0, ty: 0.0, scale_x: 2.0, scale_y: 2.0 }
+		and q_up == Geometry.Viewport.{ tx: -100.0, ty: -100.0, scale_x: 2.0, scale_y: 2.0 }
+		and clamped.scale_x == 8.0
+		and clamped.scale_y == 8.0
+		and degenerate == Geometry.Viewport.rest
+		and Geometry.Viewport.uniform(10.0, -5.0, 2.5) == Geometry.Viewport.{ tx: 10.0, ty: -5.0, scale_x: 2.5, scale_y: 2.5 }
 }

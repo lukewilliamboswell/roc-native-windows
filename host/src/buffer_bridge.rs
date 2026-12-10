@@ -802,7 +802,7 @@ mod tests {
             assert!(Command::read(&[], &mut Reader::new(&header[..len])).is_err());
         }
         let cases: Vec<(Vec<u64>, Vec<u8>, BufferErrorCode)> = vec![
-            (vec![], inline(5, 15, &[0; 4]), BufferErrorCode::UnknownSlot),
+            (vec![], inline(5, 18, &[0; 4]), BufferErrorCode::UnknownSlot),
             (
                 vec![],
                 body(5, 1, 9, &[1, 2, 3]),

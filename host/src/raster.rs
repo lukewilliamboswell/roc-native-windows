@@ -175,8 +175,31 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u16> {
     None
 }
 
+/// Convert premultiplied RGBA8 pixels (from `vello_cpu`) into straight BGRA8
+/// pixels suitable for WIC `GUID_WICPixelFormat32bppBGRA` PNG encoding and
+/// Win32 `CF_DIBV5` clipboard bitmaps.
+pub(crate) fn unpremultiply_rgba_to_straight_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; rgba.len()];
+    let (src_chunks, _) = rgba.as_chunks::<4>();
+    let (dst_chunks, _) = out.as_chunks_mut::<4>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let [r, g, b, a] = *s;
+        if a == 0 {
+            *d = [0, 0, 0, 0];
+        } else if a == 255 {
+            *d = [b, g, r, 255];
+        } else {
+            let a32 = u32::from(a);
+            let half = a32 / 2;
+            let unp = |c: u8| ((u32::from(c) * 255 + half) / a32).min(255) as u8;
+            *d = [unp(b), unp(g), unp(r), a];
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
-pub(crate) use native::decode_asset;
+pub(crate) use native::{decode_asset, decode_bytes, encode_png_from_straight_bgra};
 
 #[cfg(windows)]
 pub(crate) type AssetDecoder = fn(&Path, &str) -> Result<std::sync::Arc<Pixels>>;
@@ -294,6 +317,78 @@ mod native {
         Ok(Arc::new(orient(image, orientation)))
     }
 
+    pub(crate) fn encode_png_from_straight_bgra(
+        width: u32,
+        height: u32,
+        straight_bgra: &[u8],
+    ) -> Result<Vec<u8>> {
+        if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+            return Err("invalid PNG export dimensions".into());
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("PNG export pixel count overflow")?;
+        if straight_bgra.len() != expected {
+            return Err("PNG export buffer length mismatch".into());
+        }
+        let _com = crate::win32::com::Apartment::ensure_any().map_err(wic)?;
+        // SAFETY: WIC and COM stream objects are created and released strictly
+        // within this initialized COM apartment; the HGLOBAL stream memory is
+        // locked only while copying bytes out before release.
+        let png_bytes = unsafe {
+            use windows::Win32::System::Com::StructuredStorage::{
+                CreateStreamOnHGlobal, GetHGlobalFromStream,
+            };
+            use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                    .map_err(wic)?;
+            let stream = CreateStreamOnHGlobal(Default::default(), true).map_err(wic)?;
+            let encoder: IWICBitmapEncoder =
+                CoCreateInstance(&CLSID_WICPngEncoder, None, CLSCTX_INPROC_SERVER).map_err(wic)?;
+            encoder
+                .Initialize(&stream, WICBitmapEncoderNoCache)
+                .map_err(wic)?;
+            let mut frame: Option<IWICBitmapFrameEncode> = None;
+            encoder
+                .CreateNewFrame(&mut frame, std::ptr::null_mut())
+                .map_err(wic)?;
+            let frame = frame.ok_or("WIC encoder returned null frame")?;
+            frame.Initialize(None).map_err(wic)?;
+            frame.SetSize(width, height).map_err(wic)?;
+            let mut format = GUID_WICPixelFormat32bppBGRA;
+            frame.SetPixelFormat(&mut format).map_err(wic)?;
+            if format != GUID_WICPixelFormat32bppBGRA {
+                return Err("WIC PNG encoder refused 32bppBGRA format".into());
+            }
+            let stride = width.checked_mul(4).ok_or("PNG export stride overflow")?;
+            frame
+                .WritePixels(height, stride, straight_bgra)
+                .map_err(wic)?;
+            frame.Commit().map_err(wic)?;
+            encoder.Commit().map_err(wic)?;
+
+            let hglobal = GetHGlobalFromStream(&stream).map_err(wic)?;
+            let raw_handle = hglobal.0;
+            let len = GlobalSize(raw_handle);
+            if len == 0 || len > MAX_ENCODED_BYTES {
+                return Err("encoded PNG exceeds 32 MiB or is empty".into());
+            }
+            let ptr = GlobalLock(raw_handle).cast::<u8>();
+            if ptr.is_null() {
+                return Err("GlobalLock failed on WIC PNG stream".into());
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let out = slice.to_vec();
+            GlobalUnlock(raw_handle);
+            drop(factory);
+            out
+        };
+        Ok(png_bytes)
+    }
+
     fn wic(error: windows::core::Error) -> String {
         error.to_string()
     }
@@ -387,5 +482,48 @@ mod tests {
             Format::extension(Path::new("mislabeled.png"))
         );
         assert_eq!(MAX_ENCODED_BYTES, 33_554_432);
+    }
+
+    #[test]
+    fn unpremultiply_rgba_to_straight_bgra_handles_opaque_translucent_and_clear() {
+        // Premultiplied RGBA pixels: opaque red, 50% green (0, 64, 0, 128), clear, opaque blue.
+        let premul = [
+            255, 0, 0, 255, // -> BGRA [0, 0, 255, 255]
+            0, 64, 0, 128, // -> g = round(64*255/128) = 128 -> BGRA [0, 128, 0, 128]
+            0, 0, 0, 0, // -> BGRA [0, 0, 0, 0]
+            0, 0, 255, 255, // -> BGRA [255, 0, 0, 255]
+        ];
+        let bgra = unpremultiply_rgba_to_straight_bgra(&premul);
+        assert_eq!(
+            bgra,
+            vec![
+                0, 0, 255, 255, //
+                0, 128, 0, 128, //
+                0, 0, 0, 0, //
+                255, 0, 0, 255,
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wic_png_encode_round_trips_through_decode() {
+        // 2x2 straight BGRA: opaque red, translucent green, transparent, opaque blue.
+        let straight_bgra = [
+            0, 0, 255, 255, // red
+            0, 200, 0, 128, // ~50% green
+            0, 0, 0, 0, // clear
+            255, 0, 0, 255, // blue
+        ];
+        let png = encode_png_from_straight_bgra(2, 2, &straight_bgra).expect("WIC PNG encode");
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        let decoded = native::decode_bytes(&png).expect("WIC PNG decode");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        // Decoded is premultiplied BGRA.
+        assert_eq!(&decoded.bgra[0..4], &[0, 0, 255, 255]);
+        assert_eq!(decoded.bgra[7], 128);
+        assert!((decoded.bgra[5] as i16 - 100).abs() <= 1);
+        assert_eq!(&decoded.bgra[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&decoded.bgra[12..16], &[255, 0, 0, 255]);
     }
 }

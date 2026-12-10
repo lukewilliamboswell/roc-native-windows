@@ -43,8 +43,9 @@ use crate::types::{
     ShapeKind, TextAlign, TextWrap, Transform2D, WheelPolicy,
 };
 use crate::viewport::{
-    GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, Motion, ViewportChange, ViewportFrame,
-    ViewportGesture, ViewportPhase, ViewportState, WHEEL_ZOOM_PER_NOTCH, WheelMode,
+    BrushAxis, BrushState, DragMode, GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, LassoState, Motion,
+    SelectionGesture, ViewportChange, ViewportFrame, ViewportGesture, ViewportPhase, ViewportState,
+    WHEEL_ZOOM_PER_NOTCH, WheelMode,
 };
 
 /// Context inherited from a parent container while building the Taffy layout tree.
@@ -273,6 +274,8 @@ pub struct SceneNode {
     reported_mismatch: Vec<u16>,
     /// Committed and live viewport of a `prim-canvas`.
     pub(crate) viewport: Option<Box<ViewportState>>,
+    /// Active brush or lasso selection preview of a `prim-canvas`.
+    pub(crate) selection_gesture: Option<SelectionGesture>,
     /// Whether this node emits `SceneEvent::Size` when its laid-out DIP size changes.
     pub observes_size: bool,
     /// Last `(width, height)` in rounded DIPs emitted via `SceneEvent::Size`.
@@ -343,6 +346,7 @@ impl SceneNode {
             layer_resolved: None,
             reported_mismatch: Vec::new(),
             viewport: (kind == NodeKind::Canvas).then(Box::default),
+            selection_gesture: None,
             observes_size: false,
             last_reported_size: None,
             image_fit: ImageFit::default(),
@@ -422,6 +426,12 @@ impl SceneNode {
     #[must_use]
     pub fn viewport_state(&self) -> Option<&ViewportState> {
         self.viewport.as_deref()
+    }
+
+    /// Active brush or lasso selection preview on a `prim-canvas`.
+    #[must_use]
+    pub fn selection_gesture(&self) -> Option<&SelectionGesture> {
+        self.selection_gesture.as_ref()
     }
 
     /// Whether this node is disabled either directly or via inherited parent state.
@@ -778,6 +788,8 @@ pub struct Scene {
     forced_colors: Option<ForcedColors>,
     /// A pointer drag panning a canvas, with the last pointer point.
     pan_drag: Option<(NodeId, Point)>,
+    /// Canvas currently running a brush or lasso selection drag.
+    selection_drag: Option<NodeId>,
     /// Canvases whose `canvas-viewport` changed in the current wire sync.
     viewport_commits: Vec<NodeId>,
     /// The keyboard-focused mark of the focused canvas.
@@ -894,6 +906,7 @@ impl Scene {
             reduced_motion: false,
             forced_colors: None,
             pan_drag: None,
+            selection_drag: None,
             viewport_commits: Vec::new(),
             mark_focus: None,
             pick_candidates: 0,
@@ -1090,7 +1103,12 @@ impl Scene {
         !self.smooth_scrolls.is_empty()
             || matches!(self.drag_state, DragState::Dragging { .. })
             || self.nodes.values().any(|n| {
-                n.transitions.has_active() || n.viewport.as_ref().is_some_and(|v| v.needs_step())
+                n.transitions.has_active()
+                    || n.viewport.as_ref().is_some_and(|v| v.needs_step())
+                    || n.selection_gesture.as_ref().is_some_and(|g| match g {
+                        SelectionGesture::Brush(b) => b.pending_update,
+                        SelectionGesture::Lasso(l) => l.pending_update,
+                    })
             })
     }
 
@@ -1206,6 +1224,9 @@ impl Scene {
         }
         self.smooth_scrolls.retain(|a| a.node != id);
         self.handle_drag_node_removed(id);
+        if self.selection_drag == Some(id) {
+            self.selection_drag = None;
+        }
         self.viewport_commits.retain(|&c| c != id);
         if self.captured == Some(id) {
             self.flush_pending_move();
@@ -1386,6 +1407,7 @@ impl Scene {
         let pixmap = make_premul_pixmap(w16, h16, pixels);
         let old_size = node.image.as_ref().map(|img| (img.width, img.height));
         let bounds = node.damage_bounds();
+        let parent = node.parent;
         node.image = Some(SceneImage {
             width,
             height,
@@ -1396,7 +1418,82 @@ impl Scene {
             self.layout_dirty = true;
         }
         self.damage.mark_rect(bounds);
+        // When a `prim-image` is a child of a `prim-layer` (`LayerKind::Images`),
+        // bump the layer and its parent canvas so `LayerCaches` re-rasterizes.
+        if let Some(layer_id) = parent
+            && let Some(layer_node) = self.nodes.get_mut(&layer_id)
+            && layer_node.kind == NodeKind::Layer
+        {
+            layer_node.content_rev += 1;
+            let canvas_parent = layer_node.parent;
+            self.touch_canvas(canvas_parent);
+        }
         true
+    }
+
+    /// Attach a premultiplied RGBA8 bitmap to a `LayerKind::Images` layer by
+    /// `image_id`.
+    pub fn set_layer_image_premul_rgba(
+        &mut self,
+        layer: NodeId,
+        image_id: u32,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    ) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let (Ok(w16), Ok(h16)) = (u16::try_from(width), u16::try_from(height)) else {
+            return false;
+        };
+        let Some(expected_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
+        };
+        if pixels.len() != expected_len {
+            return false;
+        }
+        let Some(node) = self.nodes.get_mut(&layer) else {
+            return false;
+        };
+        let Some(props) = node.layer_props.as_mut() else {
+            return false;
+        };
+        let pixmap = make_premul_pixmap(w16, h16, pixels);
+        props.images.insert(
+            image_id,
+            SceneImage {
+                width,
+                height,
+                pixmap: Arc::new(pixmap),
+            },
+        );
+        node.content_rev += 1;
+        let parent = node.parent;
+        let bounds = node.damage_bounds();
+        self.damage.mark_rect(bounds);
+        self.touch_canvas(parent);
+        true
+    }
+
+    /// Remove a raster attachment `image_id` from a `LayerKind::Images` layer.
+    pub fn clear_layer_image(&mut self, layer: NodeId, image_id: u32) {
+        let Some(node) = self.nodes.get_mut(&layer) else {
+            return;
+        };
+        let Some(props) = node.layer_props.as_mut() else {
+            return;
+        };
+        if props.images.remove(&image_id).is_some() {
+            node.content_rev += 1;
+            let parent = node.parent;
+            let bounds = node.damage_bounds();
+            self.damage.mark_rect(bounds);
+            self.touch_canvas(parent);
+        }
     }
 
     /// Attach a premultiplied RGBA8 backdrop bitmap to a `NodeKind::Box` node.
@@ -1451,9 +1548,18 @@ impl Scene {
         };
         if node.image.take().is_some() {
             let bounds = node.damage_bounds();
+            let parent = node.parent;
             node.content_rev += 1;
             self.layout_dirty = true;
             self.damage.mark_rect(bounds);
+            if let Some(layer_id) = parent
+                && let Some(layer_node) = self.nodes.get_mut(&layer_id)
+                && layer_node.kind == NodeKind::Layer
+            {
+                layer_node.content_rev += 1;
+                let canvas_parent = layer_node.parent;
+                self.touch_canvas(canvas_parent);
+            }
         }
     }
 
@@ -4454,27 +4560,40 @@ impl Scene {
             y_dip,
             button,
         });
-        // Re-picked at the press itself, never taken from hover state.
-        self.mark_press = self.pick_mark(hit, x_dip, y_dip).map(|mark| {
-            self.events
-                .push(self.mark_event(MarkEventKind::Press, &mark, button));
-            (mark, button)
-        });
-        // A primary press on a pannable canvas's background (or on a mark
-        // that does not pick) starts a drag pan.
+        // Check whether this primary press initiates a canvas brush or lasso
+        // selection gesture (`Alt+drag` lasso, `Shift+drag` brush, or explicit
+        // `drag:brush-*` / `drag:lasso`) before normal mark-press / pan.
+        let mut started_selection = false;
         if button == PointerButton::Primary
-            && self.mark_press.is_none()
             && let Some(canvas) = self.find_ancestor(hit, |n| n.kind == NodeKind::Canvas)
-            && self
-                .nodes
-                .get(&canvas)
-                .is_some_and(|n| n.is_enabled() && n.canvas_props.interaction.pan)
         {
-            if self.captured.is_none() {
-                self.captured = Some(canvas);
+            started_selection = self.try_begin_selection_drag(canvas, x_dip, y_dip);
+        }
+
+        if !started_selection {
+            // Re-picked at the press itself, never taken from hover state.
+            self.mark_press = self.pick_mark(hit, x_dip, y_dip).map(|mark| {
+                self.events
+                    .push(self.mark_event(MarkEventKind::Press, &mark, button));
+                (mark, button)
+            });
+            // A primary press on a pannable canvas's background (or on a mark
+            // that does not pick) starts a drag pan when `drag == DragMode::Pan`.
+            if button == PointerButton::Primary
+                && self.mark_press.is_none()
+                && let Some(canvas) = self.find_ancestor(hit, |n| n.kind == NodeKind::Canvas)
+                && self.nodes.get(&canvas).is_some_and(|n| {
+                    n.is_enabled()
+                        && n.canvas_props.interaction.pan
+                        && n.canvas_props.interaction.drag == DragMode::Pan
+                })
+            {
+                if self.captured.is_none() {
+                    self.captured = Some(canvas);
+                }
+                self.pan_drag = Some((canvas, Point::new(f64::from(x_dip), f64::from(y_dip))));
+                self.pan_drag_step(ViewportPhase::Begin, x_dip, y_dip);
             }
-            self.pan_drag = Some((canvas, Point::new(f64::from(x_dip), f64::from(y_dip))));
-            self.pan_drag_step(ViewportPhase::Begin, x_dip, y_dip);
         }
     }
 
@@ -4518,6 +4637,10 @@ impl Scene {
             return;
         }
 
+        if self.selection_drag.is_some() {
+            self.selection_drag_move(x_dip, y_dip);
+            return;
+        }
         if self.pan_drag.is_some() {
             self.pan_drag_step(ViewportPhase::Update, x_dip, y_dip);
         }
@@ -4606,6 +4729,9 @@ impl Scene {
         }
         // Flush any coalesced move BEFORE terminal PointerUp so order is strictly preserved.
         self.flush_pending_move();
+        if button == PointerButton::Primary && self.selection_drag.is_some() {
+            self.selection_drag_finish(x_dip, y_dip, false);
+        }
         if button == PointerButton::Primary && self.pan_drag.is_some() {
             self.pan_drag_step(ViewportPhase::End, x_dip, y_dip);
         }
@@ -4677,6 +4803,9 @@ impl Scene {
             self.damage.mark_rect(node.damage_bounds());
         }
         self.cancel_drag();
+        if self.selection_drag.is_some() {
+            self.selection_drag_finish(0.0, 0.0, true);
+        }
         if let Some((_, last)) = self.pan_drag {
             self.pan_drag_step(ViewportPhase::Cancel, last.x as f32, last.y as f32);
         }
@@ -5458,6 +5587,388 @@ impl Scene {
         );
     }
 
+    /// Map a viewport DIP point into `canvas`'s layout space (DIPs).
+    fn canvas_layout_point(&self, canvas: NodeId, x_dip: f32, y_dip: f32) -> Option<Point> {
+        let node = self.nodes.get(&canvas)?;
+        let world_affine = node.world_affine();
+        let det = world_affine.determinant().abs();
+        let pt = Point::new(f64::from(x_dip), f64::from(y_dip));
+        if det > 1e-12 && det.is_finite() {
+            Some(world_affine.inverse() * pt)
+        } else {
+            Some(pt)
+        }
+    }
+
+    /// Mark an incremental canvas-local DIP rectangle damaged without touching
+    /// `content_rev` (so `LayerCaches` stays 100% hot during brush/lasso drags).
+    fn mark_canvas_preview_damage(&mut self, canvas: NodeId, local_rect: Rect) {
+        let Some(node) = self.nodes.get(&canvas) else {
+            return;
+        };
+        let inflated = local_rect.inflate(4.0, 4.0);
+        let vp_rect = node.world_affine().transform_rect_bbox(inflated);
+        self.damage.mark_rect(vp_rect);
+    }
+
+    fn try_begin_selection_drag(&mut self, canvas: NodeId, x_dip: f32, y_dip: f32) -> bool {
+        let Some((policy, content, bounds_dip, dip_to_world)) =
+            self.nodes.get(&canvas).and_then(|n| {
+                if !n.is_enabled() {
+                    return None;
+                }
+                let content = n.content_rect();
+                let bounds_dip = n.canvas_props.brush_bounds_in_layout(content);
+                let transform = n.canvas_transform();
+                Some((
+                    n.canvas_props.interaction,
+                    content,
+                    bounds_dip,
+                    transform.dip_to_world,
+                ))
+            })
+        else {
+            return false;
+        };
+
+        let mode = if self.input_mods.alt && policy.alt_lasso {
+            Some(DragMode::Lasso)
+        } else if self.input_mods.shift
+            && let Some(axis) = policy.shift_brush
+        {
+            Some(match axis {
+                BrushAxis::X => DragMode::BrushX,
+                BrushAxis::Y => DragMode::BrushY,
+                BrushAxis::XY => DragMode::BrushXY,
+            })
+        } else {
+            match policy.drag {
+                DragMode::Pan => None,
+                other => Some(other),
+            }
+        };
+        let Some(mode) = mode else {
+            return false;
+        };
+        let Some(pt_layout) = self.canvas_layout_point(canvas, x_dip, y_dip) else {
+            return false;
+        };
+        if bounds_dip.width() <= 0.0
+            || bounds_dip.height() <= 0.0
+            || !bounds_dip.contains(pt_layout)
+        {
+            return false;
+        }
+
+        if self.captured.is_none() {
+            self.captured = Some(canvas);
+        }
+        self.selection_drag = Some(canvas);
+        self.set_mark_hover(None);
+        let mods = self.input_mods;
+
+        match mode {
+            DragMode::BrushX | DragMode::BrushY | DragMode::BrushXY => {
+                let axis = match mode {
+                    DragMode::BrushX => BrushAxis::X,
+                    DragMode::BrushY => BrushAxis::Y,
+                    _ => BrushAxis::XY,
+                };
+                let state = BrushState {
+                    active: Some((axis, pt_layout, pt_layout)),
+                    pending_update: false,
+                };
+                let rect = state.rect(bounds_dip, content.origin(), dip_to_world);
+                let layout_rect = state.layout_rect(bounds_dip);
+                if let Some(node) = self.nodes.get_mut(&canvas) {
+                    node.selection_gesture = Some(SelectionGesture::Brush(state));
+                }
+                if let Some(r) = layout_rect {
+                    self.mark_canvas_preview_damage(canvas, r);
+                }
+                if let Some(rect) = rect {
+                    self.events.push(SceneEvent::BrushChange {
+                        node: canvas,
+                        phase: ViewportPhase::Begin,
+                        rect,
+                        mods,
+                    });
+                }
+            }
+            DragMode::Lasso => {
+                let state = LassoState::begin(pt_layout, bounds_dip, dip_to_world);
+                let origin = content.origin().to_vec2();
+                let world_points = state.points_world.clone();
+                let dip_points: Vec<Point> = state.points_dip.iter().map(|&p| p - origin).collect();
+                let b = state.bounds_dip();
+                if let Some(node) = self.nodes.get_mut(&canvas) {
+                    node.selection_gesture = Some(SelectionGesture::Lasso(state));
+                }
+                if let Some(r) = b {
+                    self.mark_canvas_preview_damage(canvas, r);
+                }
+                self.events.push(SceneEvent::LassoChange {
+                    node: canvas,
+                    phase: ViewportPhase::Begin,
+                    world_points,
+                    dip_points,
+                    mods,
+                });
+            }
+            DragMode::Pan => return false,
+        }
+        true
+    }
+
+    fn selection_drag_move(&mut self, x_dip: f32, y_dip: f32) {
+        let Some(canvas) = self.selection_drag else {
+            return;
+        };
+        let Some(pt_layout) = self.canvas_layout_point(canvas, x_dip, y_dip) else {
+            return;
+        };
+        let Some((bounds_dip, step_dip, dip_to_world)) = self.nodes.get(&canvas).map(|n| {
+            let content = n.content_rect();
+            (
+                n.canvas_props.brush_bounds_in_layout(content),
+                n.canvas_props.interaction.lasso_step_dip,
+                n.canvas_transform().dip_to_world,
+            )
+        }) else {
+            return;
+        };
+
+        let mut damage_rect: Option<Rect> = None;
+        if let Some(node) = self.nodes.get_mut(&canvas)
+            && let Some(gesture) = node.selection_gesture.as_mut()
+        {
+            match gesture {
+                SelectionGesture::Brush(brush) => {
+                    let old_r = brush.layout_rect(bounds_dip);
+                    if let Some((_, _, cur)) = brush.active.as_mut() {
+                        *cur = pt_layout;
+                        brush.pending_update = true;
+                    }
+                    let new_r = brush.layout_rect(bounds_dip);
+                    damage_rect = match (old_r, new_r) {
+                        (Some(a), Some(b)) => Some(a.union(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                }
+                SelectionGesture::Lasso(lasso) => {
+                    let old_b = lasso.bounds_dip();
+                    if lasso.push_if_far(pt_layout, bounds_dip, step_dip, dip_to_world) {
+                        let new_b = lasso.bounds_dip();
+                        damage_rect = match (old_b, new_b) {
+                            (Some(a), Some(b)) => Some(a.union(b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                    }
+                }
+            }
+        }
+        if let Some(r) = damage_rect {
+            self.mark_canvas_preview_damage(canvas, r);
+        }
+    }
+
+    fn selection_drag_finish(&mut self, x_dip: f32, y_dip: f32, force_cancel: bool) {
+        let Some(canvas) = self.selection_drag.take() else {
+            return;
+        };
+        let pt_layout = (!force_cancel)
+            .then(|| self.canvas_layout_point(canvas, x_dip, y_dip))
+            .flatten();
+        let Some((content, bounds_dip, step_dip, dip_to_world)) =
+            self.nodes.get(&canvas).map(|n| {
+                let content = n.content_rect();
+                (
+                    content,
+                    n.canvas_props.brush_bounds_in_layout(content),
+                    n.canvas_props.interaction.lasso_step_dip,
+                    n.canvas_transform().dip_to_world,
+                )
+            })
+        else {
+            return;
+        };
+        let gesture = self
+            .nodes
+            .get_mut(&canvas)
+            .and_then(|n| n.selection_gesture.take());
+        let Some(gesture) = gesture else {
+            return;
+        };
+        let mods = self.input_mods;
+        match gesture {
+            SelectionGesture::Brush(mut brush) => {
+                let old_r = brush.layout_rect(bounds_dip);
+                if let (Some(pt), Some((_, _, cur))) = (pt_layout, brush.active.as_mut()) {
+                    *cur = pt;
+                }
+                let new_r = brush.layout_rect(bounds_dip);
+                if let Some(r) = match (old_r, new_r) {
+                    (Some(a), Some(b)) => Some(a.union(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                } {
+                    self.mark_canvas_preview_damage(canvas, r);
+                }
+                let phase = if !force_cancel && brush.meets_threshold(bounds_dip) {
+                    ViewportPhase::End
+                } else {
+                    ViewportPhase::Cancel
+                };
+                if let Some(rect) = brush.rect(bounds_dip, content.origin(), dip_to_world) {
+                    self.events.push(SceneEvent::BrushChange {
+                        node: canvas,
+                        phase,
+                        rect,
+                        mods,
+                    });
+                }
+            }
+            SelectionGesture::Lasso(mut lasso) => {
+                let old_b = lasso.bounds_dip();
+                if let Some(pt) = pt_layout {
+                    lasso.push_if_far(pt, bounds_dip, step_dip, dip_to_world);
+                }
+                let new_b = lasso.bounds_dip();
+                if let Some(r) = match (old_b, new_b) {
+                    (Some(a), Some(b)) => Some(a.union(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                } {
+                    self.mark_canvas_preview_damage(canvas, r);
+                }
+                let phase = if !force_cancel && lasso.is_valid_polygon() {
+                    ViewportPhase::End
+                } else {
+                    ViewportPhase::Cancel
+                };
+                let origin = content.origin().to_vec2();
+                let dip_points: Vec<Point> = lasso.points_dip.iter().map(|&p| p - origin).collect();
+                self.events.push(SceneEvent::LassoChange {
+                    node: canvas,
+                    phase,
+                    world_points: lasso.points_world,
+                    dip_points,
+                    mods,
+                });
+            }
+        }
+    }
+
+    fn flush_selection_updates(&mut self) {
+        let Some(canvas) = self.selection_drag else {
+            return;
+        };
+        let Some((content, bounds_dip, dip_to_world)) = self.nodes.get(&canvas).map(|n| {
+            let content = n.content_rect();
+            (
+                content,
+                n.canvas_props.brush_bounds_in_layout(content),
+                n.canvas_transform().dip_to_world,
+            )
+        }) else {
+            return;
+        };
+        let mods = self.input_mods;
+        let event = self
+            .nodes
+            .get_mut(&canvas)
+            .and_then(|n| n.selection_gesture.as_mut())
+            .and_then(|g| match g {
+                SelectionGesture::Brush(brush) if brush.pending_update => {
+                    brush.pending_update = false;
+                    brush
+                        .rect(bounds_dip, content.origin(), dip_to_world)
+                        .map(|rect| SceneEvent::BrushChange {
+                            node: canvas,
+                            phase: ViewportPhase::Update,
+                            rect,
+                            mods,
+                        })
+                }
+                SelectionGesture::Lasso(lasso) if lasso.pending_update => {
+                    lasso.pending_update = false;
+                    let origin = content.origin().to_vec2();
+                    // Keep throttled updates compact when > 256 vertices.
+                    let dip_points = if lasso.points_dip.len() > 256 {
+                        Vec::new()
+                    } else {
+                        lasso.points_dip.iter().map(|&p| p - origin).collect()
+                    };
+                    Some(SceneEvent::LassoChange {
+                        node: canvas,
+                        phase: ViewportPhase::Update,
+                        world_points: lasso.points_world.clone(),
+                        dip_points,
+                        mods,
+                    })
+                }
+                _ => None,
+            });
+        if let Some(ev) = event {
+            self.events.push(ev);
+        }
+    }
+
+    /// Projected viewport DIP centre of mark `mark_id` on layer `layer_key`
+    /// inside `canvas` (used by `(click-mark ...)` in the spec runner).
+    pub fn canvas_mark_center_dip(
+        &mut self,
+        canvas: NodeId,
+        layer_key: &str,
+        mark_id: u32,
+    ) -> Option<Point> {
+        let layer_id = self.find_canvas_layer(canvas, layer_key)?;
+        let _ = self.resolved_layer(layer_id)?;
+        let bounds = self.mark_dip_bounds(layer_id, mark_id)?;
+        Some(bounds.center())
+    }
+
+    /// Visible mark count on layer `layer_key` inside `canvas` (used by
+    /// `(expect-mark-count ...)` in the spec runner).
+    pub fn canvas_layer_visible_mark_count(
+        &mut self,
+        canvas: NodeId,
+        layer_key: &str,
+    ) -> Option<usize> {
+        let layer_id = self.find_canvas_layer(canvas, layer_key)?;
+        let resolved = self.resolved_layer(layer_id)?;
+        Some(resolved.draw_order().len())
+    }
+
+    /// Accessible label of mark `mark_id` on layer `layer_key` inside `canvas`
+    /// (used by `(expect-a11y-label ...)` in the spec runner).
+    pub fn canvas_mark_a11y_label(
+        &mut self,
+        canvas: NodeId,
+        layer_key: &str,
+        mark_id: u32,
+    ) -> Option<String> {
+        let layer_id = self.find_canvas_layer(canvas, layer_key)?;
+        let resolved = self.resolved_layer(layer_id)?;
+        let idx = resolved.index_of(mark_id)?;
+        resolved.labels.as_ref()?.get(idx).cloned()
+    }
+
+    fn find_canvas_layer(&self, canvas: NodeId, layer_key: &str) -> Option<NodeId> {
+        let c = self.nodes.get(&canvas)?;
+        if c.kind != NodeKind::Canvas {
+            return None;
+        }
+        c.children.iter().copied().find(|cid| {
+            self.nodes
+                .get(cid)
+                .and_then(|n| n.layer_props.as_deref())
+                .is_some_and(|p| p.key == layer_key)
+        })
+    }
+
     /// The wheel over a canvas zooms or pans it when its policy says so.
     fn canvas_wheel(&mut self, x_dip: f32, y_dip: f32, dx: f32, dy: f32, mods: Modifiers) -> bool {
         let Some(canvas) = self.canvas_at(x_dip, y_dip) else {
@@ -5530,6 +6041,7 @@ impl Scene {
 
     /// Step coasts, animations and pending updates of every canvas viewport.
     fn step_viewports(&mut self) -> bool {
+        self.flush_selection_updates();
         let canvases: Vec<NodeId> = self
             .nodes
             .values()
@@ -6070,6 +6582,11 @@ impl Scene {
             return;
         }
         if key == Key::Escape && self.cancel_drag() {
+            return;
+        }
+        if key == Key::Escape && self.selection_drag.is_some() {
+            self.selection_drag_finish(0.0, 0.0, true);
+            self.captured = None;
             return;
         }
         if key == Key::Tab && !mods.ctrl && !mods.alt {

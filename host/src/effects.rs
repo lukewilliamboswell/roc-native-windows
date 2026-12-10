@@ -170,7 +170,19 @@ type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
 type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
 type FolderWrite = fn(folder_write::Request, &AtomicBool) -> Outcome;
 type CopyText = fn(HWND, &str) -> bool;
+type CopyImage = fn(HWND, u32, u32, &[u8], &[u8]) -> bool;
 type DroppedPaths = (Option<POINT>, Vec<PathBuf>);
+
+/// Service kind and answer tags for `Canvas.export_png` (`docs/allocations.adoc`).
+pub(crate) const CANVAS_EXPORT_PNG_KIND: u16 = 123;
+pub(crate) const CANVAS_EXPORT_PNG_OK_TAG: u16 = 260;
+pub(crate) const CANVAS_EXPORT_PNG_ERR_TAG: u16 = 261;
+
+/// Service kind and answer tags for `Clipboard.copy_canvas` / `copy_png_bytes`
+/// (`docs/allocations.adoc`).
+pub(crate) const CANVAS_COPY_IMAGE_KIND: u16 = 64;
+pub(crate) const CANVAS_COPY_IMAGE_OK_TAG: u16 = 262;
+pub(crate) const CANVAS_COPY_IMAGE_ERR_TAG: u16 = 263;
 
 #[derive(Clone, Copy)]
 struct FileOperations {
@@ -191,6 +203,7 @@ thread_local! {
     static FILES: Cell<Option<FileOperations>> = const { Cell::new(None) };
     static WORKER_RUN: Cell<Option<worker_coordinator::WorkerBodyFn>> = const { Cell::new(None) };
     static COPY_TEXT: Cell<Option<CopyText>> = const { Cell::new(None) };
+    static COPY_IMAGE: Cell<Option<CopyImage>> = const { Cell::new(None) };
 }
 
 #[unsafe(no_mangle)]
@@ -270,6 +283,9 @@ extern "C" fn roc_windows_register_clipboard() -> u8 {
 
 fn install_clipboard() {
     COPY_TEXT.set(Some(|owner, text| clipboard::write(owner, text).is_some()));
+    COPY_IMAGE.set(Some(|owner, w, h, bgra, png| {
+        clipboard::write_image(owner, w, h, bgra, png).is_some()
+    }));
 }
 
 #[cfg(test)]
@@ -737,6 +753,8 @@ pub(crate) struct SpecState {
     pub(crate) clipboard_writes: usize,
     pub(crate) clipboard_text: String,
     pub(crate) clipboard_busy: bool,
+    pub(crate) clipboard_image_writes: usize,
+    pub(crate) clipboard_image_png: Vec<u8>,
 }
 
 impl SpecState {
@@ -755,6 +773,8 @@ impl SpecState {
             clipboard_writes: 0,
             clipboard_text: String::new(),
             clipboard_busy: false,
+            clipboard_image_writes: 0,
+            clipboard_image_png: Vec::new(),
         }
     }
 }
@@ -2336,6 +2356,142 @@ impl Effects {
             Ok(()) => "unavailable",
             Err(clipboard::CopyRefusal::InvalidText) => "invalid",
             Err(clipboard::CopyRefusal::TooLarge) => "too-large",
+        }
+    }
+
+    pub(crate) fn canvas_export_png_err(&mut self, id: u32, code: u8) {
+        self.answer(
+            id,
+            service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[code]),
+        );
+    }
+
+    pub(crate) fn spawn_canvas_export_png(&mut self, id: u32, frame: host_scene::RenderedFrame) {
+        self.spawn(
+            id,
+            WorkOptions {
+                timeout: 15_000,
+                timed_out: service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[4]),
+                finish_on_cancel: false,
+                unavailable: service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[6]),
+            },
+            move |_, _| {
+                let bgra = crate::raster::unpremultiply_rgba_to_straight_bgra(&frame.pixels);
+                match crate::raster::encode_png_from_straight_bgra(frame.width, frame.height, &bgra)
+                {
+                    Ok(png) if png.len() <= crate::raster::MAX_ENCODED_BYTES => {
+                        let mut payload = Vec::with_capacity(1 + png.len());
+                        payload.push(0);
+                        payload.extend_from_slice(&png);
+                        Outcome::Bytes(service_answer(false, CANVAS_EXPORT_PNG_OK_TAG, 0, &payload))
+                    }
+                    Ok(_) => {
+                        Outcome::Bytes(service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[3]))
+                    }
+                    Err(_) => {
+                        Outcome::Bytes(service_answer(true, CANVAS_EXPORT_PNG_ERR_TAG, 0, &[4]))
+                    }
+                }
+            },
+        );
+    }
+
+    pub(crate) fn canvas_copy_image_ok(&mut self, id: u32) {
+        self.answer(id, service_answer(false, CANVAS_COPY_IMAGE_OK_TAG, 0, &[]));
+    }
+
+    pub(crate) fn canvas_copy_image_err(&mut self, id: u32, code: u8) {
+        self.answer(
+            id,
+            service_answer(true, CANVAS_COPY_IMAGE_ERR_TAG, 0, &[code]),
+        );
+    }
+
+    /// Copy a rendered canvas frame to the clipboard (`CF_DIBV5` + `"PNG"`),
+    /// or simulate deterministically in spec mode. Returns `Ok(())` or an
+    /// error code (`1=NotAllowed, 2=Unavailable, 3=TooLarge, 4=InvalidImage`).
+    pub(crate) fn copy_image_frame(
+        &mut self,
+        owner: HWND,
+        frame: &host_scene::RenderedFrame,
+    ) -> std::result::Result<(), u8> {
+        let Some(copy) = COPY_IMAGE.get() else {
+            return Err(1);
+        };
+        let straight_bgra = crate::raster::unpremultiply_rgba_to_straight_bgra(&frame.pixels);
+        let png =
+            crate::raster::encode_png_from_straight_bgra(frame.width, frame.height, &straight_bgra)
+                .map_err(|_| 4u8)?;
+        if png.len() > crate::raster::MAX_ENCODED_BYTES {
+            return Err(3);
+        }
+        if let Some(spec) = &mut self.spec {
+            if std::mem::take(&mut spec.clipboard_busy) {
+                return Err(2);
+            }
+            spec.clipboard_image_writes += 1;
+            spec.clipboard_image_png = png;
+            return Ok(());
+        }
+        if copy(owner, frame.width, frame.height, &straight_bgra, &png) {
+            Ok(())
+        } else {
+            Err(2)
+        }
+    }
+
+    /// Copy caller-supplied PNG bytes to the clipboard (`CF_DIBV5` + `"PNG"`),
+    /// validating the PNG via WIC decode first.
+    pub(crate) fn copy_image_png_bytes(
+        &mut self,
+        owner: HWND,
+        png_bytes: &[u8],
+    ) -> std::result::Result<(), u8> {
+        let Some(copy) = COPY_IMAGE.get() else {
+            return Err(1);
+        };
+        if png_bytes.len() > crate::raster::MAX_ENCODED_BYTES {
+            return Err(3);
+        }
+        if !png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(4);
+        }
+        let decoded = crate::raster::decode_bytes(png_bytes).map_err(|_| 4u8)?;
+        // `decoded.bgra` is premultiplied BGRA8; unpremultiply to straight BGRA8 for CF_DIBV5.
+        let mut straight_bgra = vec![0u8; decoded.bgra.len()];
+        let (src_chunks, _) = decoded.bgra.as_chunks::<4>();
+        let (dst_chunks, _) = straight_bgra.as_chunks_mut::<4>();
+        for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let [b, g, r, a] = *s;
+            if a == 0 {
+                *d = [0, 0, 0, 0];
+            } else if a == 255 {
+                *d = [b, g, r, 255];
+            } else {
+                let a32 = u32::from(a);
+                let half = a32 / 2;
+                let unp = |c: u8| ((u32::from(c) * 255 + half) / a32).min(255) as u8;
+                *d = [unp(b), unp(g), unp(r), a];
+            }
+        }
+        if let Some(spec) = &mut self.spec {
+            if std::mem::take(&mut spec.clipboard_busy) {
+                return Err(2);
+            }
+            spec.clipboard_image_writes += 1;
+            spec.clipboard_image_png = png_bytes.to_vec();
+            return Ok(());
+        }
+        if copy(
+            owner,
+            decoded.width,
+            decoded.height,
+            &straight_bgra,
+            png_bytes,
+        ) {
+            Ok(())
+        } else {
+            Err(2)
         }
     }
 

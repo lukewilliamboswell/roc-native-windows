@@ -1037,10 +1037,21 @@ impl App {
                 _,
             ) => self.control_step(step),
             ("expect-shader" | "expect-shader-pixel", _) => self.control_step(step),
-            ("wheel" | "ctrl-wheel" | "pinch" | "drag" | "expect-canvas-pixel", _) => {
-                self.control_step(step)
-            }
-            ("scroll-to-index" | "expect-window", _) => self.control_step(step),
+            (
+                "wheel"
+                | "ctrl-wheel"
+                | "pinch"
+                | "drag"
+                | "shift-drag"
+                | "alt-lasso"
+                | "click-mark"
+                | "expect-canvas-pixel"
+                | "expect-mark-count"
+                | "expect-a11y-label"
+                | "scroll-to-index"
+                | "expect-window",
+                _,
+            ) => self.control_step(step),
             ("drag-drop", _) => self.spec_drag_drop_step(step),
             _ => Err("unknown step or invalid arguments".into()),
         }
@@ -1260,9 +1271,11 @@ impl App {
                     .shader_pixel(key, number(x)?, number(y)?)?;
                 expect_pixel("shader", pixel, hex, tolerance)
             }
-            ("wheel" | "ctrl-wheel" | "pinch" | "drag", _) => {
-                self.spec_canvas_gesture(&surface, key, step.command, args)
-            }
+            (
+                "wheel" | "ctrl-wheel" | "pinch" | "drag" | "shift-drag" | "alt-lasso"
+                | "click-mark",
+                _,
+            ) => self.spec_canvas_gesture(&surface, key, step.command, args),
             ("scroll-to-index", [index]) => {
                 let idx: u64 = number(index)?;
                 let host = self.spec_scene_host(&surface, key)?;
@@ -1289,6 +1302,34 @@ impl App {
                     .map_err(|_| "the scene is busy")?
                     .spec_pixel(host_scene::NodeId(key as u64), number(x)?, number(y)?)?;
                 expect_pixel("canvas", pixel, hex, tolerance)
+            }
+            ("expect-mark-count", [layer_key, expected]) => {
+                let host = self.spec_scene_host(&surface, key)?;
+                let expected: usize = number(expected)?;
+                let actual = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .canvas_layer_visible_mark_count(key, layer_key)
+                    .ok_or_else(|| format!("canvas layer {layer_key:?} not found"))?;
+                if actual == expected {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected {expected} visible marks on layer {layer_key:?}, found {actual}"
+                    ))
+                }
+            }
+            ("expect-a11y-label", [layer_key, mark_id, expected]) => {
+                let host = self.spec_scene_host(&surface, key)?;
+                let id: u32 = number(mark_id)?;
+                let actual = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .canvas_mark_a11y_label(key, layer_key, id)
+                    .ok_or_else(|| {
+                        format!("a11y label for mark {id} on layer {layer_key:?} not found")
+                    })?;
+                expect(actual.as_str(), *expected)
             }
             ("expect-visible", []) => Ok(()),
             ("focus", []) => self.spec_focus(&surface, key),
@@ -1663,6 +1704,28 @@ impl App {
                         (permille(x1)?, permille(y1)?),
                         steps,
                     )?;
+                }
+                ("shift-drag", [x0, y0, x1, y1, steps]) => {
+                    let steps: u32 = number(steps)?;
+                    if !(1..=1000).contains(&steps) {
+                        return Err("a shift-drag takes 1 to 1000 steps".into());
+                    }
+                    host.spec_shift_drag(
+                        node,
+                        (permille(x0)?, permille(y0)?),
+                        (permille(x1)?, permille(y1)?),
+                        steps,
+                    )?;
+                }
+                ("alt-lasso", coords) if coords.len() >= 6 && coords.len().is_multiple_of(2) => {
+                    let mut pts = Vec::with_capacity(coords.len() / 2);
+                    for pair in coords.as_chunks::<2>().0 {
+                        pts.push((permille(pair[0])?, permille(pair[1])?));
+                    }
+                    host.spec_alt_lasso(node, &pts)?;
+                }
+                ("click-mark", [layer_key, mark_id]) => {
+                    host.spec_click_mark(node, layer_key, number(mark_id)?)?;
                 }
                 _ => return Err("unknown step or invalid arguments".into()),
             }

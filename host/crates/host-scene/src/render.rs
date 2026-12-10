@@ -14,11 +14,14 @@ use vello_cpu::{
 };
 
 use crate::attrs::TextProps;
-use crate::canvas::{CanvasTransform, LayerPaint, LayerSpace, LayerTarget, paint_layer};
+use crate::canvas::{
+    CanvasTransform, LayerKind, LayerPaint, LayerSpace, LayerTarget, ScaleBarAnchor, ScaleBarProps,
+    ScaleBarUnits, paint_layer,
+};
 use crate::layer_cache::{CachePlan, LayerCacheDecision, LayerCacheStats, LayerCaches};
 use crate::scene::{
     DragState, SCROLLBAR_GUTTER_DIP, SCROLLBAR_THUMB_HOVER_DIP, SCROLLBAR_THUMB_REST_DIP, Scene,
-    SceneNode, ScrollbarAxis, build_parley_text_layout,
+    SceneImage, SceneNode, ScrollbarAxis, build_parley_text_layout,
 };
 use crate::transition::TransitionProp;
 use crate::types::{
@@ -26,6 +29,138 @@ use crate::types::{
     ElevationMapping, FillRule, ImageFit, NodeId, NodeKind, ScrollbarMode, ShadowLayer, ShapeKind,
     StrokeScaling, TextAlign, TextWrap,
 };
+use crate::viewport::SelectionGesture;
+
+/// Maximum width or height in physical pixels for off-screen canvas export.
+pub const MAX_EXPORT_DIM: u32 = 8192;
+
+/// Maximum pixel count (32 megapixels = 128 MiB RGBA8) for off-screen canvas export.
+pub const MAX_EXPORT_PIXELS: u64 = 33_554_432;
+
+/// Failure returned by [`Scene::render_node_rgba`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportError {
+    /// No node exists with the requested id.
+    NotFound,
+    /// The target node has empty layout bounds or non-positive scale.
+    EmptyBounds,
+    /// The scaled output exceeds [`MAX_EXPORT_DIM`] or [`MAX_EXPORT_PIXELS`].
+    TooLarge,
+}
+
+/// One computed row of the zero-turn cartographic scale bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScaleBarEntry {
+    pub label: String,
+    pub bar_dip: f64,
+}
+
+/// Computed 1–2–5 nice-length layout for `canvas-scale-bar`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScaleBarLayout {
+    pub primary: ScaleBarEntry,
+    pub secondary: Option<ScaleBarEntry>,
+}
+
+/// Find the largest 1–2–5 nice number `<= max_val` (finite and `> 0.0`).
+#[must_use]
+pub fn nice_125(max_val: f64) -> Option<f64> {
+    if !max_val.is_finite() || max_val <= 0.0 {
+        return None;
+    }
+    let exp = max_val.log10().floor();
+    let base = 10.0_f64.powf(exp);
+    if !base.is_finite() || base <= 0.0 {
+        return None;
+    }
+    let ratio = max_val / base;
+    let mult = if ratio >= 5.0 {
+        5.0
+    } else if ratio >= 2.0 {
+        2.0
+    } else {
+        1.0
+    };
+    Some(mult * base)
+}
+
+fn format_nice_number(v: f64) -> String {
+    let rounded = v.round();
+    if (v - rounded).abs() < 1e-6 * v.abs().max(1.0) && rounded.abs() < 1e15 {
+        format!("{}", rounded as i64)
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+fn metric_entry(meters_per_dip: f64, max_width_dip: f64) -> Option<ScaleBarEntry> {
+    let max_m = meters_per_dip * max_width_dip;
+    let nice_m = nice_125(max_m)?;
+    let bar_dip = nice_m / meters_per_dip;
+    let label = if nice_m >= 1000.0 {
+        format!("{} km", format_nice_number(nice_m / 1000.0))
+    } else if nice_m >= 1.0 {
+        format!("{} m", format_nice_number(nice_m))
+    } else if nice_m >= 0.01 {
+        format!("{} cm", format_nice_number(nice_m * 100.0))
+    } else {
+        format!("{} mm", format_nice_number(nice_m * 1000.0))
+    };
+    Some(ScaleBarEntry { label, bar_dip })
+}
+
+fn imperial_entry(meters_per_dip: f64, max_width_dip: f64) -> Option<ScaleBarEntry> {
+    const METERS_PER_MILE: f64 = 1609.344;
+    const METERS_PER_FOOT: f64 = 0.3048;
+    let max_m = meters_per_dip * max_width_dip;
+    if max_m >= METERS_PER_MILE {
+        let nice_mi = nice_125(max_m / METERS_PER_MILE)?;
+        let bar_dip = (nice_mi * METERS_PER_MILE) / meters_per_dip;
+        Some(ScaleBarEntry {
+            label: format!("{} mi", format_nice_number(nice_mi)),
+            bar_dip,
+        })
+    } else {
+        let nice_ft = nice_125(max_m / METERS_PER_FOOT)?;
+        let bar_dip = (nice_ft * METERS_PER_FOOT) / meters_per_dip;
+        Some(ScaleBarEntry {
+            label: format!("{} ft", format_nice_number(nice_ft)),
+            bar_dip,
+        })
+    }
+}
+
+/// Compute the 1–2–5 scale bar entry/entries for `meters_per_dip`, `max_width_dip`,
+/// and `units`.
+#[must_use]
+pub fn compute_scale_bar(
+    meters_per_dip: f64,
+    max_width_dip: f64,
+    units: ScaleBarUnits,
+) -> Option<ScaleBarLayout> {
+    if !meters_per_dip.is_finite()
+        || meters_per_dip <= 0.0
+        || !max_width_dip.is_finite()
+        || max_width_dip <= 0.0
+    {
+        return None;
+    }
+    match units {
+        ScaleBarUnits::Metric => Some(ScaleBarLayout {
+            primary: metric_entry(meters_per_dip, max_width_dip)?,
+            secondary: None,
+        }),
+        ScaleBarUnits::Imperial => Some(ScaleBarLayout {
+            primary: imperial_entry(meters_per_dip, max_width_dip)?,
+            secondary: None,
+        }),
+        ScaleBarUnits::Dual => Some(ScaleBarLayout {
+            primary: metric_entry(meters_per_dip, max_width_dip)?,
+            secondary: imperial_entry(meters_per_dip, max_width_dip),
+        }),
+    }
+}
 
 /// Rendered premultiplied pixel buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,6 +554,92 @@ impl Scene {
     pub fn render_bgra_premul(&mut self, width_px: u16, height_px: u16) -> RenderedFrame {
         let mut renderer = SceneRenderer::new(width_px, height_px);
         renderer.render_bgra_premul(self, width_px, height_px)
+    }
+
+    /// Render a single retained node (typically a `prim-canvas`) into an
+    /// isolated off-screen premultiplied RGBA8 buffer at `scale`× resolution,
+    /// without mutating any retained on-screen frame or [`LayerCaches`].
+    ///
+    /// For `NodeKind::Canvas`, `use_cache` is forced off so vectors rasterize
+    /// crisply at the requested export scale, and transient hover/focus rings
+    /// are omitted.
+    pub fn render_node_rgba(
+        &mut self,
+        node: NodeId,
+        scale: f32,
+        bg: Option<peniko::Color>,
+        include_screen_layers: bool,
+    ) -> Result<RenderedFrame, ExportError> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(ExportError::EmptyBounds);
+        }
+        let Some((kind, rect)) = self.nodes.get(&node).map(|n| {
+            let r = if n.kind == NodeKind::Canvas {
+                n.content_rect()
+            } else {
+                n.abs_rect
+            };
+            (n.kind, r)
+        }) else {
+            return Err(ExportError::NotFound);
+        };
+        let s = f64::from(scale);
+        let w_f = (rect.width() * s).round();
+        let h_f = (rect.height() * s).round();
+        if !w_f.is_finite() || !h_f.is_finite() || w_f < 1.0 || h_f < 1.0 {
+            return Err(ExportError::EmptyBounds);
+        }
+        let w_px = w_f as u64;
+        let h_px = h_f as u64;
+        if w_px > u64::from(MAX_EXPORT_DIM)
+            || h_px > u64::from(MAX_EXPORT_DIM)
+            || w_px.saturating_mul(h_px) > MAX_EXPORT_PIXELS
+        {
+            return Err(ExportError::TooLarge);
+        }
+        let w16 = w_px as u16;
+        let h16 = h_px as u16;
+        let mut ctx = RenderContext::new(w16, h16);
+        let mut resources = Resources::new();
+        let mut pixmap = Pixmap::new(w16, h16);
+
+        if let Some(bg_color) = bg {
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.set_paint(bg_color);
+            ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(w16), f64::from(h16)));
+        }
+
+        let origin_transform = Affine::scale(s) * Affine::translate((-rect.x0, -rect.y0));
+        if kind == NodeKind::Canvas {
+            paint_canvas_export(
+                &mut ctx,
+                &mut resources,
+                self,
+                node,
+                origin_transform,
+                s,
+                include_screen_layers,
+            );
+        } else {
+            let mut caches = LayerCaches::new();
+            caches.begin_frame(w16, h16, |_| false);
+            paint_subtree(
+                &mut ctx,
+                &mut resources,
+                self,
+                node,
+                origin_transform,
+                None,
+                &mut caches,
+            );
+        }
+        ctx.flush();
+        ctx.render(&mut pixmap, &mut resources);
+        Ok(RenderedFrame {
+            width: u32::from(w16),
+            height: u32::from(h16),
+            pixels: pixmap.data_as_u8_slice().to_vec(),
+        })
     }
 }
 
@@ -828,7 +1049,8 @@ enum LayerPass {
     HoverOnly,
 }
 
-/// Paint `layers` of a canvas, each inside its own opacity.
+/// Paint `layers` of a canvas, each inside its own opacity and optional
+/// screen-space `layer-clip`.
 fn paint_layer_list(
     ctx: &mut RenderContext,
     resources: &mut Resources,
@@ -844,6 +1066,23 @@ fn paint_layer_list(
         let hovered = scene
             .hovered_mark(layer)
             .and_then(|id| resolved.index_of(id));
+        let quad_images: Vec<Option<SceneImage>> = if resolved.kind == Some(LayerKind::Images) {
+            scene
+                .nodes
+                .get(&layer)
+                .map(|n| {
+                    n.children
+                        .iter()
+                        .filter_map(|cid| {
+                            let child = scene.nodes.get(cid)?;
+                            (child.kind == NodeKind::Image).then(|| child.image.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let Some(node) = scene.nodes.get(&layer) else {
             continue;
         };
@@ -865,8 +1104,23 @@ fn paint_layer_list(
         if opacity <= 0.0 {
             continue;
         }
+        let clip_rect = props.clip_in_layout(target.content);
+        let mut layer_target = *target;
+        if let Some(clip) = clip_rect {
+            if clip.width() <= 0.0 || clip.height() <= 0.0 {
+                continue;
+            }
+            layer_target.cull_dip = target.cull_dip.intersect(clip);
+            if layer_target.cull_dip.width() <= 0.0 || layer_target.cull_dip.height() <= 0.0 {
+                continue;
+            }
+        }
         if opacity < 1.0 {
             ctx.push_opacity_layer(opacity);
+        }
+        if let Some(clip) = clip_rect {
+            ctx.set_transform(target.canvas_to_device);
+            ctx.push_clip_layer(&clip.to_path(0.1));
         }
         let paint = LayerPaint {
             props,
@@ -874,12 +1128,98 @@ fn paint_layer_list(
             hovered,
             only,
             forced: scene.forced_colors().filter(|_| !props.hc_preserve_color),
+            quad_images: &quad_images,
         };
-        paint_layer(ctx, resources, &paint, target);
+        paint_layer(ctx, resources, &paint, &layer_target);
+        if clip_rect.is_some() {
+            ctx.pop_layer();
+        }
         if opacity < 1.0 {
             ctx.pop_layer();
         }
     }
+}
+
+/// Determine whether all world layers share one clip rectangle (enabling
+/// artifact-free `Panned` pixel-shift strictly inside that plot area), have no
+/// clip, or mix different clips (disabling `Panned` shift).
+fn world_cache_clip(scene: &Scene, world: &[NodeId], content: Rect) -> (Option<Rect>, bool) {
+    let mut first_set = false;
+    let mut shared: Option<Rect> = None;
+    for id in world {
+        let clip = scene
+            .nodes
+            .get(id)
+            .and_then(|n| n.layer_props.as_deref())
+            .and_then(|p| p.clip_in_layout(content));
+        if !first_set {
+            shared = clip;
+            first_set = true;
+        } else if shared != clip {
+            return (None, false);
+        }
+    }
+    (shared, true)
+}
+
+/// Paint an isolated export of a canvas node (uncached, crisp at `dpi`, no
+/// transient hover/selection/focus overlays).
+fn paint_canvas_export(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    canvas_id: NodeId,
+    transform: Affine,
+    dpi: f64,
+    include_screen_layers: bool,
+) {
+    let Some((content, radius, canvas_transform, scale_bar, scale_bar_style, children)) =
+        scene.nodes.get(&canvas_id).map(|canvas| {
+            (
+                canvas.content_rect(),
+                canvas.effective_radius(),
+                canvas.canvas_transform(),
+                canvas.canvas_props.scale_bar,
+                canvas.canvas_props.scale_bar_style,
+                canvas.children.clone(),
+            )
+        })
+    else {
+        return;
+    };
+    let (world, screen): (Vec<NodeId>, Vec<NodeId>) = children.into_iter().partition(|id| {
+        scene
+            .nodes
+            .get(id)
+            .and_then(|n| n.layer_props.as_deref())
+            .is_none_or(|p| p.space == LayerSpace::World)
+    });
+    ctx.set_transform(transform);
+    ctx.push_clip_layer(&rounded_rect_path(content, radius));
+    let target = LayerTarget {
+        transform: &canvas_transform,
+        content,
+        canvas_to_device: transform,
+        cull_dip: content,
+        dpi,
+    };
+    paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::Plain);
+    if include_screen_layers {
+        paint_layer_list(ctx, resources, scene, &screen, &target, LayerPass::Plain);
+        if let Some(sb) = scale_bar {
+            paint_scale_bar(
+                ctx,
+                resources,
+                scene,
+                content,
+                &canvas_transform,
+                transform,
+                sb,
+                scale_bar_style,
+            );
+        }
+    }
+    ctx.pop_layer();
 }
 
 /// Combined content revision of a canvas's world layers: which layers, in
@@ -927,7 +1267,14 @@ fn paint_canvas_layers(
     let live = canvas
         .viewport_state()
         .is_some_and(|v| v.gesture.is_moving());
-    let scale = canvas.live_viewport().scale;
+    let live_vp = canvas.live_viewport();
+    let scale_x = live_vp.scale_x;
+    let scale_y = live_vp.scale_y;
+    let brush_bounds = canvas.canvas_props.brush_bounds_in_layout(content);
+    let brush_style = canvas.canvas_props.brush_style;
+    let scale_bar = canvas.canvas_props.scale_bar;
+    let scale_bar_style = canvas.canvas_props.scale_bar_style;
+    let selection_gesture = canvas.selection_gesture.clone();
     // The part of the content box this pass can touch, in layout space.
     let world_affine = canvas.world_affine();
     let to_layout = (world_affine.determinant().abs() > 1e-12).then(|| world_affine.inverse());
@@ -956,14 +1303,18 @@ fn paint_canvas_layers(
         dpi,
     };
     let composite = if use_cache && !world.is_empty() {
+        let (clip_rect, allow_pan_shift) = world_cache_clip(scene, &world, content);
         let plan = CachePlan {
             content_rev: world_content_rev(scene, &world),
-            scale,
+            scale_x,
+            scale_y,
             dpi: scene.scale(),
             live,
             canvas_to_device: transform,
             transform: canvas_transform,
             content,
+            clip_rect,
+            allow_pan_shift,
         };
         // The raster covers the whole visible content, not just this tile.
         let mut raster =
@@ -992,6 +1343,32 @@ fn paint_canvas_layers(
         None => paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::Full),
     }
     paint_layer_list(ctx, resources, scene, &screen, &target, LayerPass::Full);
+    // Active brush rectangle or freehand closed lasso preview (0 Roc turns,
+    // 0 LayerCaches invalidation).
+    if let Some(gesture) = selection_gesture.as_ref() {
+        paint_selection_overlay(
+            ctx,
+            gesture,
+            brush_bounds,
+            brush_style,
+            scene.forced_colors(),
+            transform,
+        );
+    }
+    // Zero-turn metric/imperial/dual cartographic scale bar (after screen
+    // layers, before keyboard focus ring).
+    if let Some(sb) = scale_bar {
+        paint_scale_bar(
+            ctx,
+            resources,
+            scene,
+            content,
+            &canvas_transform,
+            transform,
+            sb,
+            scale_bar_style,
+        );
+    }
     // The focused mark's 2-DIP outline: outer colour outside, inner inside.
     let ring = scene
         .focused_mark()
@@ -1014,6 +1391,206 @@ fn paint_canvas_layers(
         ctx.stroke_rect(&local.inflate(1.5, 1.5));
     }
     ctx.pop_layer();
+}
+
+/// Paint the active brush rectangle or freehand closed-polygon lasso preview.
+fn paint_selection_overlay(
+    ctx: &mut RenderContext,
+    gesture: &SelectionGesture,
+    bounds_dip: Rect,
+    brush_style: (peniko::Color, peniko::Color),
+    forced: Option<crate::canvas::ForcedColors>,
+    transform: Affine,
+) {
+    let (fill_color, stroke_color, stroke_w) = match forced {
+        Some(f) => (f.highlight.multiply_alpha(0.25), f.highlight, 2.0),
+        None => (brush_style.0, brush_style.1, 1.0),
+    };
+    ctx.set_transform(transform);
+    match gesture {
+        SelectionGesture::Brush(brush) => {
+            let Some(rect) = brush.layout_rect(bounds_dip) else {
+                return;
+            };
+            if rect.width() <= 0.0 && rect.height() <= 0.0 {
+                return;
+            }
+            ctx.set_paint(fill_color);
+            ctx.fill_rect(&rect);
+            ctx.set_paint(stroke_color);
+            ctx.set_stroke(Stroke::new(stroke_w));
+            ctx.stroke_rect(&rect);
+        }
+        SelectionGesture::Lasso(lasso) => {
+            let Some(&first) = lasso.points_dip.first() else {
+                return;
+            };
+            if lasso.points_dip.len() < 2 {
+                return;
+            }
+            let mut path = BezPath::new();
+            path.move_to(first);
+            for &pt in &lasso.points_dip[1..] {
+                path.line_to(pt);
+            }
+            if lasso.points_dip.len() >= 3 {
+                path.close_path();
+                ctx.set_paint(fill_color);
+                ctx.set_fill_rule(Fill::EvenOdd);
+                ctx.fill_path(&path);
+                ctx.set_fill_rule(Fill::NonZero);
+            }
+            let lasso_stroke_w = if forced.is_some() { 2.0 } else { 1.5 };
+            ctx.set_paint(stroke_color);
+            ctx.set_stroke(Stroke::new(lasso_stroke_w).with_dashes(0.0, [4.0, 3.0]));
+            ctx.stroke_path(&path);
+        }
+    }
+}
+
+/// Paint the zero-turn Fluent 2 translucent scale bar pill (`canvas-scale-bar`).
+#[allow(clippy::too_many_arguments)]
+fn paint_scale_bar(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    content: Rect,
+    canvas_transform: &CanvasTransform,
+    transform: Affine,
+    sb: ScaleBarProps,
+    style: (peniko::Color, peniko::Color, peniko::Color),
+) {
+    let meters_per_dip = canvas_transform.world_units_per_dip * sb.meters_per_world_unit;
+    let Some(layout) = compute_scale_bar(meters_per_dip, sb.max_width_dip, sb.units) else {
+        return;
+    };
+    let (bg, ink, border) = match scene.forced_colors() {
+        Some(f) => (f.window, f.text, f.text),
+        None => style,
+    };
+
+    let pad_x = 8.0;
+    let pad_y = 5.0;
+    let bar_h = 4.0;
+    let tick_h = 5.0;
+    let text_props = TextProps {
+        font_family: crate::attrs::DEFAULT_FONT_FAMILY.to_owned(),
+        font_size: 11.0,
+        font_weight: 400,
+        color: ink,
+        tabular: true,
+        wrap: TextWrap::Nowrap,
+        ..TextProps::default()
+    };
+    let primary_text = build_parley_text_layout(
+        &mut scene.font_cx,
+        &mut scene.layout_cx,
+        &layout.primary.label,
+        &text_props,
+        ink,
+        None,
+        1.0,
+    );
+    let secondary_text = layout.secondary.as_ref().map(|sec| {
+        build_parley_text_layout(
+            &mut scene.font_cx,
+            &mut scene.layout_cx,
+            &sec.label,
+            &text_props,
+            ink,
+            None,
+            1.0,
+        )
+    });
+
+    let p_bar = layout.primary.bar_dip.round().max(16.0);
+    let p_text_w = f64::from(primary_text.full_width().max(primary_text.width()));
+    let p_text_h = f64::from(primary_text.height()).max(13.0);
+    let mut inner_w = p_bar.max(p_text_w);
+    let mut inner_h = p_text_h + 2.0 + tick_h;
+
+    let s_bar = layout
+        .secondary
+        .as_ref()
+        .map(|s| s.bar_dip.round().max(16.0));
+    if let (Some(sb_w), Some(st)) = (s_bar, secondary_text.as_ref()) {
+        let s_text_w = f64::from(st.full_width().max(st.width()));
+        let s_text_h = f64::from(st.height()).max(13.0);
+        inner_w = inner_w.max(sb_w).max(s_text_w);
+        inner_h += 4.0 + s_text_h + 2.0 + bar_h;
+    }
+
+    let pill_w = inner_w + pad_x * 2.0;
+    let pill_h = inner_h + pad_y * 2.0;
+    if pill_w > content.width() || pill_h > content.height() {
+        return;
+    }
+    let pill_x = match sb.anchor {
+        ScaleBarAnchor::BottomRight => content.x1 - sb.margin.x - pill_w,
+        ScaleBarAnchor::BottomLeft => content.x0 + sb.margin.x,
+    };
+    let pill_y = content.y1 - sb.margin.y - pill_h;
+    let pill_rect = Rect::new(pill_x, pill_y, pill_x + pill_w, pill_y + pill_h);
+
+    ctx.set_transform(transform);
+    let pill_path = rounded_rect_path(pill_rect, 4.0);
+    ctx.set_paint(bg);
+    ctx.fill_path(&pill_path);
+    ctx.set_paint(border);
+    ctx.set_stroke(Stroke::new(1.0));
+    ctx.stroke_path(&pill_path);
+
+    let x_start = pill_rect.x0 + pad_x;
+    let mut y_cur = pill_rect.y0 + pad_y;
+    let ink_paint = PaintType::from(ink);
+    draw_layout_with_paint(
+        ctx,
+        resources,
+        &primary_text,
+        transform * Affine::translate((x_start, y_cur)),
+        &ink_paint,
+    );
+    y_cur += p_text_h + 2.0;
+
+    // Alternating 2-segment crisp metric/imperial bar + end ticks.
+    ctx.set_transform(transform);
+    let half = (p_bar * 0.5).round();
+    ctx.set_paint(ink);
+    ctx.fill_rect(&Rect::new(
+        x_start,
+        y_cur + 1.0,
+        x_start + half,
+        y_cur + 3.0,
+    ));
+    ctx.set_stroke(Stroke::new(1.5));
+    let mut bar_path = BezPath::new();
+    bar_path.move_to(Point::new(x_start, y_cur));
+    bar_path.line_to(Point::new(x_start, y_cur + tick_h));
+    bar_path.line_to(Point::new(x_start + p_bar, y_cur + tick_h));
+    bar_path.line_to(Point::new(x_start + p_bar, y_cur));
+    ctx.stroke_path(&bar_path);
+
+    if let (Some(sb_w), Some(st)) = (s_bar, secondary_text.as_ref()) {
+        y_cur += tick_h + 4.0;
+        draw_layout_with_paint(
+            ctx,
+            resources,
+            st,
+            transform * Affine::translate((x_start, y_cur)),
+            &ink_paint,
+        );
+        let s_text_h = f64::from(st.height()).max(13.0);
+        y_cur += s_text_h + 2.0;
+        ctx.set_transform(transform);
+        ctx.set_paint(ink);
+        ctx.set_stroke(Stroke::new(1.5));
+        let mut sec_path = BezPath::new();
+        sec_path.move_to(Point::new(x_start, y_cur));
+        sec_path.line_to(Point::new(x_start, y_cur + bar_h));
+        sec_path.line_to(Point::new(x_start + sb_w, y_cur + bar_h));
+        sec_path.line_to(Point::new(x_start + sb_w, y_cur));
+        ctx.stroke_path(&sec_path);
+    }
 }
 
 fn paint_node_self(
