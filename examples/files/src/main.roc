@@ -5,13 +5,26 @@ import logic.Inspector
 import pf.Dashboard
 import pf.Engine exposing [Elem, File, HandlerOf, Signal]
 import pf.Files
+import pf.Format
 import pf.Grants
+import pf.Print
+import pf.SingleInstance
 import pf.Ui
 
 main : Engine.Program(_)
-main = Engine.program_store({}, |_boot| store, |_boot| view())
+main = Engine.program_store(
+	{ launch_files: AcceptLaunchFiles },
+	|boot| store_with_boot(boot),
+	|_boot| view(),
+)
 
-grants = Grants.use([Grants.direct3d, Grants.files, Grants.clipboard])
+grants = Grants.use([
+	Grants.direct3d,
+	Grants.files,
+	Grants.clipboard,
+	Grants.single_instance({ app_id: "Roc.Files" }),
+	Grants.print,
+])
 
 ## The picked files, keyed by the order they were picked in.
 Queue : Engine.Table(U64, File)
@@ -44,6 +57,57 @@ FolderRequest := { sequence : U64, selected : [NoFolder, ReadFolder(Files.Folder
 
 no_folder = FolderRequest.{ sequence: 0, selected: NoFolder }
 
+store_with_boot = |boot| {
+	files = boot.launch_files
+	refused = boot.launch_files_refused
+	initial_queue = Engine.Table.from_list(files.map_with_index(|file, index| { key: 1.U64 + index, row: file })) ?? Engine.Table.empty({})
+	initial_next_key = 1.U64 + files.len()
+	(initial_selected, initial_display, initial_expanded, initial_notice) = match files.first() {
+		Ok(first) => {
+			notice = if (refused > 0) { text: "${refused.to_str()} launch files could not be opened.", severity: Warning } else no_notice
+			(
+				Ui.Selection.Selected("1"),
+				Inspector.update(Inspector.idle, Choose(first.name(), first.size())),
+				Set.empty().insert(group_key(file_type(first))),
+				notice,
+			)
+		}
+		Err(_) => {
+			notice = if (refused > 0) { text: "${refused.to_str()} launch files could not be opened.", severity: Warning } else no_notice
+			display = if (refused > 0) Inspector.update(Inspector.idle, Refused) else Inspector.idle
+			(Ui.Selection.NoSelection, display, Set.empty(), notice)
+		}
+	}
+	Engine.store(
+		FilesDemo,
+		{
+			queue: Engine.table(initial_queue),
+			next_key: Engine.cell(initial_next_key),
+			selected: Engine.cell(initial_selected),
+			display: Engine.cell(initial_display),
+			copy_status: Engine.cell(""),
+			preview_bytes: Engine.cell(NoPreview),
+			photo: Engine.cell(Waiting),
+			photo_mode: Engine.cell("original"),
+			contrast: Engine.cell(50.I32),
+			divider: Engine.cell(50.I32),
+			preview_focus: Engine.cell(Engine.outbox({})),
+			format: Engine.cell("text"),
+			detail: Engine.cell("preview"),
+			grouped: Engine.cell(Bool.False),
+			tree_columns: Engine.cell(Bool.False),
+			group_selection: Engine.cell(Ui.Selection.NoSelection),
+			expanded: Engine.cell(initial_expanded),
+			folder: Engine.cell(no_folder),
+			reading_folder: Engine.cell(Bool.False),
+			pick_status: Engine.cell(initial_notice),
+			print_seq: Engine.cell(0.U64),
+			windows: Engine.cell([main_window]),
+			next_window: Engine.cell(1.U64),
+		}.Engine.Cells,
+	)
+}
+
 store = Engine.store(
 	FilesDemo,
 	{
@@ -61,11 +125,13 @@ store = Engine.store(
 		format: Engine.cell("text"),
 		detail: Engine.cell("preview"),
 		grouped: Engine.cell(Bool.False),
+		tree_columns: Engine.cell(Bool.False),
 		group_selection: Engine.cell(Ui.Selection.NoSelection),
 		expanded: Engine.cell(Set.empty()),
 		folder: Engine.cell(no_folder),
 		reading_folder: Engine.cell(Bool.False),
 		pick_status: Engine.cell(no_notice),
+		print_seq: Engine.cell(0.U64),
 		windows: Engine.cell([main_window]),
 		next_window: Engine.cell(1.U64),
 	}.Engine.Cells,
@@ -84,6 +150,7 @@ view = || Ui.windows(
 			entry = row.item()
 			queue = cells.queue.signal()
 			grouped = cells.grouped.signal()
+			tree_columns = cells.tree_columns.signal()
 			detail = cells.detail.signal()
 			status_main = { window: entry, queue }.Signal.map(
 				|{ window, queue: entries }| match window.file {
@@ -91,15 +158,22 @@ view = || Ui.windows(
 						if entries.len() == 0 {
 							"Ready — drop files or choose from disk"
 						} else {
-							"${queue_count_label(entries)} in queue"
+							"${queue_count_label(entries)} in queue (${Format.bytes(queue_total_bytes(entries), {})})"
 						}
 					Selected(file) => "Comparing ${file.name()}"
 				},
 			)
-			status_view = { window: entry, grouped }.Signal.map(
-				|{ window, grouped: is_grouped }| match window.file {
-					None => if (is_grouped) "Grouped view" else "Flat queue"
-					Selected(file) => "${file.size().to_str()} bytes"
+			status_view = { window: entry, grouped, tree_columns }.Signal.map(
+				|{ window, grouped: is_grouped, tree_columns: cols }| match window.file {
+					None =>
+						if is_grouped and cols {
+							"TreeGrid (4 cols)"
+						} else if is_grouped {
+							"Grouped view"
+						} else {
+							"Flat queue"
+						}
+					Selected(file) => Format.bytes(file.size(), {})
 				},
 			)
 			status_tab = { window: entry, detail }.Signal.map(
@@ -121,7 +195,7 @@ view = || Ui.windows(
 						Dashboard.status_bar({
 							text: status_main,
 							trailing: [
-								{ text: status_view, width: 112 },
+								{ text: status_view, width: 124 },
 								{ text: status_tab, width: 100 },
 							],
 						}),
@@ -182,6 +256,29 @@ main_inspector = || {
 				NoSelection => ""
 			},
 	)
+	breadcrumb_items = { selection, grouped: cells.grouped.signal(), group_selection }.Signal.map(
+		|{ selection: current, grouped, group_selection: grp }| {
+			base = [Dashboard.BreadcrumbItem.{ key: "root", label: "Files" }]
+			match (grouped, grp, current) {
+				(Bool.True, Selected(g), _) => {
+					ext = g.drop_prefix("type:")
+					label = if (ext.is_empty()) "No extension" else ".${ext}"
+					base.append(Dashboard.BreadcrumbItem.{ key: g, label })
+				}
+				(Bool.True, NoSelection, Selected(file)) => {
+					ext = file_type(file)
+					label = if (ext.is_empty()) "No extension" else ".${ext}"
+					base.append(Dashboard.BreadcrumbItem.{ key: group_key(ext), label }).append(Dashboard.BreadcrumbItem.{ key: "file", label: file.name() })
+				}
+				(_, _, Selected(file)) => base.append(Dashboard.BreadcrumbItem.{ key: "file", label: file.name() })
+				_ => base
+			}
+		},
+	)
+	tree_grid_nodes_sig = { queue, expanded: cells.expanded.signal(), selected }.Signal.map(
+		|{ queue: entries, expanded, selected: sel }| group_tree_grid_nodes(entries, expanded, sel),
+	)
+	queue_size_caption = queue.map(|entries| if (entries.len() == 0) "" else "Queue size: ${Format.bytes(queue_total_bytes(entries), {})}")
 	display = cells.display.signal()
 	checksum = display.map(|state| if (state.digest.starts_with("SHA-256: ")) state.digest.drop_prefix("SHA-256: ") else "")
 	preview = { display, bytes: cells.preview_bytes.signal(), format }.Signal.map(
@@ -238,24 +335,65 @@ main_inspector = || {
 					),
 				],
 			),
+			Engine.when(
+				queue_size_caption.map(|caption| !caption.is_empty()),
+				|| Ui.text_with(queue_size_caption, design.caption),
+				|| Ui.empty(),
+			),
 			Ui.checkbox(
 				"Group by file type",
 				{ checked: cells.grouped.signal(), on_change: Engine.handle_by(selection, toggle_grouped) },
 			),
 			Engine.when(
 				cells.grouped.signal(),
+				|| Ui.checkbox(
+					"TreeGrid columns",
+					{
+						checked: cells.tree_columns.signal(),
+						on_change: Engine.handle(|enabled| [cells.tree_columns.set(enabled)]),
+					},
+				),
+				|| Ui.empty(),
+			),
+			Engine.when(
+				cells.grouped.signal(),
 				|| Ui.vstack(
 					{ spacing: 6, align: Stretch },
 					[
-						Ui.tree_view(
-							{
-								label: "Picked files",
-								selected: tree_selected,
-								on_select: Engine.handle_by(queue, select_tree),
-								on_expand: Engine.handle(expand_group),
-								visible_rows: 5,
-							},
-							Ui.tree_nodes(queue.map(group_nodes), cells.expanded.signal()),
+						Engine.when(
+							cells.tree_columns.signal(),
+							|| Engine.element(
+								"prim-box",
+								[Engine.test_id("picked-files-tree-grid"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%")],
+								[
+									Ui.tree_grid(
+										{
+											label: Engine.const("Picked files"),
+											columns: [
+												{ key: "name", heading: "Name", width: Fill },
+												{ key: "type", heading: "Type", width: Fixed(76) },
+												{ key: "size", heading: "Size", width: Fixed(88), align: End, numerals: Tabular },
+												{ key: "status", heading: "Status", width: Fixed(92) },
+											],
+											selected: tree_selected,
+											on_select: Engine.handle_by(queue, select_tree),
+											on_expand: Engine.handle(expand_group),
+											visible_rows: 5,
+										},
+										tree_grid_nodes_sig,
+									),
+								],
+							),
+							|| Ui.tree_view(
+								{
+									label: "Picked files",
+									selected: tree_selected,
+									on_select: Engine.handle_by(queue, select_tree),
+									on_expand: Engine.handle(expand_group),
+									visible_rows: 5,
+								},
+								Ui.tree_nodes(queue.map(group_nodes), cells.expanded.signal()),
+							),
 						),
 						Engine.when(group_summary.map(|title| !title.is_empty()), || Ui.text(group_summary), || Ui.vstack({}, [])),
 					],
@@ -280,63 +418,69 @@ main_inspector = || {
 		{ label: "Drop files here", on_files },
 		Ui.context_menu(queue_menu_items, queue_body),
 	)
-	details = Ui.vstack(
-		design.details,
+	details = Engine.element(
+		"prim-box",
+		[Engine.test_id("file-preview-target"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%")],
 		[
-			Engine.when(
-				display.map(|state| state.name.is_empty()),
-				|| Engine.when(
-					display.map(|state| state.status == "Could not open the selected file."),
-					|| Ui.info_bar({
-						severity: Engine.const(Critical),
-						title: display.map(|state| state.status),
-					}),
-					|| Ui.text_with(display.map(|state| state.status), design.idle_status),
-				),
-				|| file_heading(display.map(|state| state.name), display.map(|state| state.size)),
-			),
-			inspection_tabs(
-				detail,
-				Engine.handle(|key| [cells.detail.set(key)]),
-				|| Engine.when(
-					selection.map(is_photo),
-					|| photo_preview(),
-					|| Ui.vstack(
-						{ spacing: 8, align: Stretch },
-						[
-							Ui.radio_group(
-								{
-									label: "Preview format",
-									selected: format,
-									on_select: Engine.handle(|format_key| [cells.format.set(format_key)]),
-								},
+			Ui.vstack(
+				design.details,
+				[
+					Engine.when(
+						display.map(|state| state.name.is_empty()),
+						|| Engine.when(
+							display.map(|state| state.status == "Could not open the selected file."),
+							|| Ui.info_bar({
+								severity: Engine.const(Critical),
+								title: display.map(|state| state.status),
+							}),
+							|| Ui.text_with(display.map(|state| state.status), design.idle_status),
+						),
+						|| file_heading(display.map(|state| state.name), display.map(|state| state.size)),
+					),
+					inspection_tabs(
+						detail,
+						Engine.handle(|key| [cells.detail.set(key)]),
+						|| Engine.when(
+							selection.map(is_photo),
+							|| photo_preview(),
+							|| Ui.vstack(
+								{ spacing: 8, align: Stretch },
 								[
-									Ui.radio("text", "Text", {}),
-									# Hex shows the bytes read for the preview, so it waits for them.
-									Ui.radio("hex", "Hex", { enabled: cells.preview_bytes.signal().map(|bytes| bytes != NoPreview) }),
+									Ui.radio_group(
+										{
+											label: "Preview format",
+											selected: format,
+											on_select: Engine.handle(|format_key| [cells.format.set(format_key)]),
+										},
+										[
+											Ui.radio("text", "Text", {}),
+											# Hex shows the bytes read for the preview, so it waits for them.
+											Ui.radio("hex", "Hex", { enabled: cells.preview_bytes.signal().map(|bytes| bytes != NoPreview) }),
+										],
+									),
+									Ui.text_area(preview, { label: "Contents" }),
 								],
 							),
-							Ui.text_area(preview, { label: "Contents" }),
-						],
-					),
-				),
-				|| Ui.vstack(
-					{ spacing: 8 },
-					[
-						Ui.text_with(display.map(|state| state.digest), design.digest),
-						Ui.copy_button(
-							"Copy SHA-256",
-							{
-								enabled: checksum.map(|text| !text.is_empty()),
-								text: checksum,
-								icon: Engine.const(IconGlyph(Copy)),
-								tooltip: Engine.const("Copy the SHA-256 digest to the clipboard"),
-								on_result: Engine.handle(|answer| [cells.copy_status.set(if (answer == Copied) "SHA-256 copied." else "Could not copy SHA-256.")]),
-							},
 						),
-						Ui.status_text(cells.copy_status.signal(), {}),
-					],
-				),
+						|| Ui.vstack(
+							{ spacing: 8 },
+							[
+								Ui.text_with(display.map(|state| state.digest), design.digest),
+								Ui.copy_button(
+									"Copy SHA-256",
+									{
+										enabled: checksum.map(|text| !text.is_empty()),
+										text: checksum,
+										icon: Engine.const(IconGlyph(Copy)),
+										tooltip: Engine.const("Copy the SHA-256 digest to the clipboard"),
+										on_result: Engine.handle(|answer| [cells.copy_status.set(if (answer == Copied) "SHA-256 copied." else "Could not copy SHA-256.")]),
+									},
+								),
+								Ui.status_text(cells.copy_status.signal(), {}),
+							],
+						),
+					),
+				],
 			),
 		],
 	)
@@ -350,6 +494,20 @@ main_inspector = || {
 					Ui.text_with("Files", design.title),
 				],
 			),
+			Dashboard.breadcrumb_bar({
+				items: breadcrumb_items,
+				on_navigate: Engine.handle(
+					|crumb|
+						if crumb == "root" {
+							[cells.group_selection.set(NoSelection)]
+						} else if crumb.starts_with("type:") {
+							[cells.grouped.set(Bool.True), cells.group_selection.set(Selected(crumb)), cells.expanded.update(|e| e.insert(crumb))]
+						} else {
+							[]
+						},
+				),
+				label: Engine.const("File location"),
+			}),
 			Ui.hstack(
 				design.commands,
 				[
@@ -389,6 +547,15 @@ main_inspector = || {
 							tooltip: Engine.const("Compare the selected file in a separate window"),
 						},
 					),
+					Ui.button(
+						"Print Preview",
+						{
+							enabled: selection.map(|sel| sel != None),
+							on_press: Engine.handle(|_| [cells.print_seq.update(|n| n + 1)]),
+							icon: Engine.const(IconGlyph(Codepoint(0xE749))),
+							tooltip: Engine.const("Print the active file inspection panel via PrintDlgExW"),
+						},
+					),
 				],
 			),
 			Engine.when(
@@ -410,6 +577,43 @@ main_inspector = || {
 				},
 				Ui.panel(design.queue_panel, queue_pane),
 				Ui.panel(design.details_panel, details),
+			),
+			Engine.watch(
+				Engine.const({}),
+				|_| [SingleInstance.activations({})],
+				Engine.react_by(
+					{ queue, next_key: cells.next_key.signal() }.Signal.map(|s| s),
+					|state, _, result| match result {
+						Ok({ files, refused, .. }) => append_forwarded_files(state.queue, state.next_key, files, refused)
+						Err(_) => []
+					},
+				),
+			),
+			Engine.watch_latest(
+				cells.print_seq.signal(),
+				|seq|
+					if seq == 0 {
+						[]
+					} else {
+						[
+							Print.scene({
+								target_ref: "file-preview-target",
+								doc_name: "File Inspection",
+								quality: Draft,
+							}),
+						]
+					},
+				Engine.react(
+					|_, result| match result {
+						Ok({ pages_printed, copies }) => {
+							page_word = if (pages_printed == 1) "page" else "pages"
+							copy_word = if (copies == 1) "copy" else "copies"
+							[cells.pick_status.set({ text: "Printed ${pages_printed.to_str()} ${page_word} (${copies.to_str()} ${copy_word}).", severity: Positive })]
+						}
+						Err(Cancelled) => [cells.pick_status.set({ text: "Printing cancelled.", severity: Informational })]
+						Err(problem) => [cells.pick_status.set({ text: "Printing failed: ${Str.inspect(problem)}", severity: Critical })]
+					},
+				),
 			),
 			Engine.watch_latest(
 				cells.folder.signal(),
@@ -564,6 +768,9 @@ queue_count_label = |queue| {
 	count = queue.len()
 	if (count == 1) "1 file" else "${count.to_str()} files"
 }
+
+queue_total_bytes : Queue -> U64
+queue_total_bytes = |queue| queue.fold(0.U64, |acc, _, file| acc + file.size())
 
 is_photo : Selection -> Bool
 is_photo = |selection| match selection {
@@ -815,6 +1022,10 @@ group_title = |queue, extension| {
 	"${name} (${count.to_str()})"
 }
 
+group_bytes : Queue, Str -> U64
+group_bytes = |queue, extension|
+	queue.fold(0.U64, |total, _, file| if (file_type(file) == extension) total + file.size() else total)
+
 ## The picked files in the order they were picked.
 in_order : Queue -> List(Queued)
 in_order = |queue|
@@ -835,6 +1046,65 @@ group_nodes = |queue| {
 	)
 	roots = extensions.map(|extension| Ui.TreeNode.{ key: group_key(extension), label: group_title(queue, extension), parent: Root, icon: IconGlyph(Folder) })
 	leaves = entries.map(|item| Ui.TreeNode.{ key: item.key, label: item.file.name(), parent: ChildOf(group_key(file_type(item.file))), icon: IconGlyph(File) })
+	roots.concat(leaves)
+}
+
+group_tree_grid_nodes : Queue, Set(Str), Ui.Selection -> List(Ui.TreeGridNode)
+group_tree_grid_nodes = |queue, expanded, selected| {
+	entries = in_order(queue)
+	extensions = entries.fold(
+		[],
+		|types, item| {
+			extension = file_type(item.file)
+			if (types.contains(extension)) types else types.append(extension)
+		},
+	)
+	roots = extensions.map(
+		|extension| {
+			gkey = group_key(extension)
+			type_label = if (extension.is_empty()) "None" else ".${extension}"
+			{
+				key: gkey,
+				parent: Root,
+				expanded: expanded.contains(gkey),
+				icon: "glyph:\u(E8B7)",
+				cells: [
+					Ui.list_cell(group_title(queue, extension), {}),
+					Ui.list_cell(type_label, { tone: Secondary }),
+					Ui.list_cell(Format.bytes(group_bytes(queue, extension), {}), { tone: Secondary }),
+					Ui.list_cell("Group", { tone: Accent, presentation: Pill }),
+				],
+			}
+		},
+	)
+	leaves = entries.map(
+		|item| {
+			ext = file_type(item.file)
+			type_label = if (ext.is_empty()) "File" else ".${ext}"
+			is_active = match selected {
+				Selected(k) => k == item.key
+				NoSelection => Bool.False
+			}
+			{
+				key: item.key,
+				parent: ChildOf(group_key(ext)),
+				expanded: Bool.False,
+				icon: "glyph:\u(E8A5)",
+				cells: [
+					Ui.list_cell(item.file.name(), {}),
+					Ui.list_cell(type_label, { tone: Secondary }),
+					Ui.list_cell(Format.bytes(item.file.size(), {}), {}),
+					Ui.list_cell(
+						if (is_active) "Active" else "Queued",
+						{
+							tone: if (is_active) Positive else Secondary,
+							presentation: Pill,
+						},
+					),
+				],
+			}
+		},
+	)
 	roots.concat(leaves)
 }
 
@@ -898,6 +1168,37 @@ receive = |base, { files, refused }| {
 		notice = if (refused > 0 and !files.is_empty()) { text: "${refused.to_str()} selected files could not be opened.", severity: Warning } else no_notice
 		action = if (refused > 0) Refused else Clear
 		[clear_folder, cells.reading_folder.set(Bool.False), cells.pick_status.set(notice)].concat(set_queue(base, files, action))
+	}
+}
+
+append_forwarded_files : Queue, U64, List(File), U64 -> List(Engine.Write(_))
+append_forwarded_files = |existing, base, files, refused| {
+	if files.is_empty() and refused == 0 {
+		return []
+	}
+	notice = if refused > 0 {
+		{ text: "${refused.to_str()} forwarded files could not be opened.", severity: Warning }
+	} else {
+		{ text: "Opened ${files.len().to_str()} forwarded file(s).", severity: Informational }
+	}
+	match files.first() {
+		Ok(first) => {
+			var $next_queue = existing
+			var $idx = 0.U64
+			for file in files {
+				$next_queue = $next_queue.put(base + $idx, file)
+				$idx = $idx + 1
+			}
+			next_queue = $next_queue
+			[
+				cells.queue.set(next_queue),
+				cells.next_key.set(base + files.len()),
+				cells.group_selection.set(NoSelection),
+				cells.expanded.update(|expanded| expanded.insert(group_key(file_type(first)))),
+				cells.pick_status.set(notice),
+			].concat(select(next_queue, Selected(base.to_str())))
+		}
+		Err(_) => [cells.pick_status.set(notice)]
 	}
 }
 
@@ -974,3 +1275,5 @@ empty_queue = |action| [
 ]
 
 expect extension_badge("inspection.png") == "PNG" and extension_badge(".profile") == ""
+expect Format.bytes(72, {}) == "72 B"
+expect Engine.mounts(main) > 0

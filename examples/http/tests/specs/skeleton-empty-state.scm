@@ -1,0 +1,15 @@
+(test "show empty state initially, skeleton while fetching, and formatted metrics on reply"
+  (setup (window-size 620 680))
+  (steps
+    (expect-visible (text "No response yet"))
+    (expect-visible (button "Fetch example.com"))
+    (stub-http "sample" :url "https://example.com" :status 200 :body "Hello from example.com.")
+    (click (button "Fetch example.com"))
+    (expect-visible (test-id "response-skeleton"))
+    (expect-absent (text "No response yet"))
+    (advance-time 180)
+    (run-effect 1)
+    (expect-absent (test-id "response-skeleton"))
+    (expect-visible (text "Hello from example.com."))
+    (expect-visible (text "Transfer: 23 B in 180ms"))
+    (expect-visible (text "Response ready"))))

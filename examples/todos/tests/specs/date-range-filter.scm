@@ -1,0 +1,20 @@
+(test "filter tasks by due-date window using DateRangePicker presets"
+  (setup
+    (initial-time 1805000400000)
+    (regional-fixture "tests/fixtures/eastern-spring.txt"))
+  (steps
+    (expect-visible (test-id "due-date-range"))
+    (fill (text-field "New to-do") "Today item")
+    (set-date (date-picker "New due date") (date 2027 3 14))
+    (click (button "Add"))
+    (fill (text-field "New to-do") "Next month item")
+    (set-date (date-picker "New due date") (date 2027 4 20))
+    (click (button "Add"))
+    (expect-visible (text "2 remaining"))
+    (click (button "Filter today"))
+    (expect-visible (text "1 remaining"))
+    (expect-visible (checkbox "Today item"))
+    (expect-absent (checkbox "Next month item"))
+    (click (button "All dates"))
+    (expect-visible (text "2 remaining"))
+    (expect-visible (checkbox "Next month item"))))

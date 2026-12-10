@@ -4,13 +4,20 @@ import ReadingStyle
 import logic.ReadingList
 import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
+import pf.Forms
 import pf.Grants
 import pf.Ui
 
 main : Engine.Program(_)
-main = Engine.program_store({}, |_| store, |_| view())
+main = Engine.program_store({ storage_keys: ["window-placement"] }, |_| store, |boot| view(boot))
 
+## Starter stays on the minimal D11 baseline: zero optional desktop/network grants.
 grants = Grants.use([Grants.image_codecs])
+
+UndoOp : [NoUndo, UndoToggle(Str), UndoRemove(ReadingList.Item)]
+
+initial_undo : UndoOp
+initial_undo = NoUndo
 
 store = Engine.store(
 	ReadingRoom,
@@ -20,13 +27,41 @@ store = Engine.store(
 		filter: Engine.cell(Ui.Selection.Selected("all")),
 		selected: Engine.cell(Ui.Selection.NoSelection),
 		sorted: Engine.cell(Bool.False),
+		toasts: Engine.cell(Dashboard.ToastQueue.empty({})),
+		last_undo: Engine.cell(initial_undo),
+		saved_placement: Engine.cell(""),
 	}.Engine.Cells,
 )
 
 cells = store.cells()
 
-view : () -> Elem(Engine.StoreRoot(_))
-view = || {
+encode_placement : Ui.WindowPlacement -> Str
+encode_placement = |p| {
+	mode = match p.mode {
+		Normal => "normal"
+		Maximized => "maximized"
+		Minimized => "minimized"
+		Fullscreen => "fullscreen"
+	}
+	"${p.x.to_str()},${p.y.to_str()},${p.width.to_str()},${p.height.to_str()},${mode},${p.dpi.to_str()}"
+}
+
+startup_from_boot : Engine.Boot -> Ui.WindowStartup
+startup_from_boot = |boot|
+	match Engine.boot_storage(boot, "window-placement") {
+		Ok(raw) => match Ui.decode_window_placement(raw) {
+			Ok(p) => {
+				position: At({ x: p.x, y: p.y }),
+				size: Size({ width: p.width, height: p.height }),
+				state: p.mode,
+			}
+			Err(_) => {}
+		}
+		Err(_) => {}
+	}
+
+view : Engine.Boot -> Elem(Engine.StoreRoot(_))
+view = |boot| {
 	design = ReadingStyle.{}
 	draft = cells.draft.signal()
 	items = cells.items.signal()
@@ -46,6 +81,17 @@ view = || {
 		|state| match state.selected {
 			NoSelection => Err(NoTitle)
 			Selected(key) => state.items.find_first(|item| item.title == key).map_err(|_| NoTitle)
+		},
+	)
+	draft_feedback : Signal(_, Forms.Feedback)
+	draft_feedback = { draft, items }.Signal.map(
+		|{ draft: raw, items: all }| {
+			trimmed = raw.trim()
+			if !trimmed.is_empty() and all.any(|item| item.title == trimmed) {
+				Warning("Already on your reading list.")
+			} else {
+				Clear
+			}
 		},
 	)
 	badge_label = items.map(
@@ -83,13 +129,79 @@ view = || {
 		},
 	)
 	toggle_selected = |result, _| match result {
-		Ok(item) => [change(Toggle(item.title))]
+		Ok(item) => {
+			toast_title = if (item.read) "Marked unread" else "Marked read"
+			[
+				change(Toggle(item.title)),
+				cells.last_undo.set(UndoToggle(item.title)),
+				cells.toasts.update(|q| q.push({ title: toast_title, message: item.title, severity: Success, action: Action({ key: "undo", label: "Undo" }) }).0),
+			]
+		}
 		Err(_) => []
 	}
 	remove_selected = |result, _| match result {
-		Ok(item) => [change(Remove(item.title)), cells.selected.set(NoSelection)]
+		Ok(item) => [
+			change(Remove(item.title)),
+			cells.selected.set(NoSelection),
+			cells.last_undo.set(UndoRemove(item)),
+			cells.toasts.update(|q| q.push({ title: "Removed title", message: item.title, severity: Info, action: Action({ key: "undo", label: "Undo" }) }).0),
+		]
 		Err(_) => []
 	}
+	on_toast_action = Engine.handle_by(
+		cells.last_undo.signal(),
+		|undo_op, { id, action_key }| {
+			dismiss = cells.toasts.update(|q| q.dismiss(id))
+			if action_key != "undo" {
+				return [dismiss]
+			}
+			match undo_op {
+				NoUndo => [dismiss]
+				UndoToggle(title) => [
+					change(Toggle(title)),
+					cells.last_undo.set(NoUndo),
+					dismiss,
+				]
+				UndoRemove(item) => [
+					cells.items.update(
+						|all| {
+							added = ReadingList.update(all, Add(item.title))
+							if (item.read) ReadingList.update(added, Toggle(item.title)) else added
+						},
+					),
+					cells.selected.set(Selected(item.title)),
+					cells.last_undo.set(NoUndo),
+					dismiss,
+				]
+			}
+		},
+	)
+	is_filtered = filter.map(
+		|choice| match choice {
+			Selected("unread") | Selected("read") => Bool.True
+			_ => Bool.False
+		},
+	)
+	empty_title = { total: items.map(List.len), is_filtered }.Signal.map(
+		|{ total, is_filtered: filtered }|
+			if total == 0 {
+				"No titles yet"
+			} else if filtered {
+				"No matching titles"
+			} else {
+				"No titles yet"
+			},
+	)
+	empty_description = { total: items.map(List.len), is_filtered }.Signal.map(
+		|{ total, is_filtered: filtered }|
+			if total == 0 {
+				"Add a book or article above to start your reading list."
+			} else if filtered {
+				"No titles match the selected status filter."
+			} else {
+				"Add a book or article above to start your reading list."
+			},
+	)
 	content = Ui.vstack(
 		design.page,
 		[
@@ -109,14 +221,22 @@ view = || {
 					[
 						Ui.flex(
 							1,
-							Ui.text_field(
-								draft,
+							Forms.field(
 								{
-									label: "Title",
-									placeholder: "Add something to read",
-									tooltip: "Enter a book or article title",
-									on_input: Engine.handle(|text| [cells.draft.set(text)]),
+									label: Engine.const("Title"),
+									label_placement: AccessibleOnly,
+									density: Compact,
+									feedback: draft_feedback,
 								},
+								Ui.text_field(
+									draft,
+									{
+										label: "Title",
+										placeholder: "Add something to read",
+										tooltip: "Enter a book or article title",
+										on_input: Engine.handle(|text| [cells.draft.set(text)]),
+									},
+								),
 							),
 						),
 						Ui.button(
@@ -150,92 +270,127 @@ view = || {
 								{ key: "read", label: "Read" },
 							]),
 						),
-						Ui.toolbar(
-							{ label: "Reading list actions" },
-							[
-								Ui.toolbar_button(
-									toggle_label,
-									{
-										key: "mark",
-										icon: Engine.const(IconGlyph(Check)),
-										tooltip: toggle_tooltip,
-										enabled: active.map(Try.is_ok),
-										on_press: Engine.handle_by(active, toggle_selected),
-									},
-								),
-								Ui.toolbar_separator(),
-								Ui.toolbar_button(
-									"Remove",
-									{
-										key: "remove",
-										icon: Engine.const(IconGlyph(Delete)),
-										tooltip: "Remove the selected title from the reading list",
-										enabled: active.map(Try.is_ok),
-										on_press: Engine.handle_by(active, remove_selected),
-									},
-								),
+						Dashboard.command_bar({
+							label: Engine.const("Reading list actions"),
+							primary: [
+								Command({
+									key: "mark",
+									label: toggle_label,
+									icon: IconGlyph(Check),
+									tooltip: toggle_tooltip,
+									enabled: active.map(Try.is_ok),
+									on_press: Engine.handle_by(active, toggle_selected),
+								}),
+								Separator,
+								Command({
+									key: "remove",
+									label: Engine.const("Remove"),
+									icon: IconGlyph(Delete),
+									tooltip: Engine.const("Remove the selected title from the reading list"),
+									enabled: active.map(Try.is_ok),
+									on_press: Engine.handle_by(active, remove_selected),
+								}),
 							],
-						),
+							secondary: [
+								MenuAction({
+									key: "clear-filter",
+									label: Engine.const("Show all statuses"),
+									enabled: is_filtered,
+									on_select: Engine.handle(|_| [cells.filter.set(Selected("all"))]),
+								}),
+							],
+						}),
 					],
 				),
 			),
 			Ui.panel(
 				design.list_panel,
-				Ui.context_menu(
+				Ui.vstack(
+					{ spacing: 8, align: Stretch },
 					[
-						MenuAction({
-							key: "toggle-read",
-							label: toggle_label,
-							enabled: active.map(Try.is_ok),
-							on_select: Engine.handle_by(active, toggle_selected),
-						}),
-						MenuSeparator,
-						MenuAction({
-							key: "remove-title",
-							label: "Remove",
-							enabled: active.map(Try.is_ok),
-							on_select: Engine.handle_by(active, remove_selected),
-						}),
-					],
-					Ui.list_view(
-						{
-							label: "Titles",
-							visible_rows: 6,
-							columns: [
-								{ key: "title", heading: "Title", width: Fill },
-								{ key: "status", heading: "Status", width: Fixed(108) },
+						Ui.context_menu(
+							[
+								MenuAction({
+									key: "toggle-read",
+									label: toggle_label,
+									enabled: active.map(Try.is_ok),
+									on_select: Engine.handle_by(active, toggle_selected),
+								}),
+								MenuSeparator,
+								MenuAction({
+									key: "remove-title",
+									label: "Remove",
+									enabled: active.map(Try.is_ok),
+									on_select: Engine.handle_by(active, remove_selected),
+								}),
 							],
-							selected,
-							on_select: Engine.handle(|selection| [cells.selected.set(selection)]),
-							on_activate: Handle(Engine.handle(|key| [change(Toggle(key))])),
-							on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
-							sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
-						},
-						rows.map(
-							|entries| {
-								var $list = List.with_capacity(entries.len())
-								for entry in entries {
-									$list = $list.append(
-										Ui.list_row(
-											{ key: entry.title },
-											[
-												Ui.list_cell(entry.title, {}),
-												Ui.list_cell(
-													if (entry.read) "Read" else "Unread",
-													{
-														tone: if (entry.read) Positive else Warning,
-														presentation: Pill,
-													},
+							Ui.list_view(
+								{
+									label: "Titles",
+									visible_rows: 6,
+									columns: [
+										{ key: "title", heading: "Title", width: Fill },
+										{ key: "status", heading: "Status", width: Fixed(108) },
+									],
+									selected,
+									on_select: Engine.handle(|selection| [cells.selected.set(selection)]),
+									on_activate: Handle(Engine.handle(|key| [change(Toggle(key))])),
+									on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
+									sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
+								},
+								rows.map(
+									|entries| {
+										var $list = List.with_capacity(entries.len())
+										for entry in entries {
+											$list = $list.append(
+												Ui.list_row(
+													{ key: entry.title },
+													[
+														Ui.list_cell(entry.title, {}),
+														Ui.list_cell(
+															if (entry.read) "Read" else "Unread",
+															{
+																tone: if (entry.read) Positive else Warning,
+																presentation: Pill,
+															},
+														),
+													],
 												),
-											],
-										),
-									)
-								}
-								$list
-							},
+											)
+										}
+										$list
+									},
+								),
+							),
 						),
-					),
+						Engine.when(
+							rows.map(List.is_empty),
+							|| Dashboard.empty_state({
+								icon: Search,
+								size: Compact,
+								title: empty_title,
+								description: empty_description,
+								primary_action: Engine.when(
+									is_filtered,
+									|| Ui.button(
+										"Clear filter",
+										{
+											emphasis: Subtle,
+											on_press: Engine.handle(|_| [cells.filter.set(Selected("all"))]),
+										},
+									),
+									|| Ui.empty(),
+								),
+							}),
+							|| Ui.empty(),
+						),
+					],
 				),
+			),
+			Engine.watch(
+				cells.saved_placement.signal(),
+				|encoded| if (encoded.is_empty()) [] else [Engine.command(Engine.storage_set(Local, { key: "window-placement", value: encoded }))],
+				Engine.ignore({}),
 			),
 		],
 	)
@@ -244,7 +399,16 @@ view = || {
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
+			startup: startup_from_boot(boot),
+			on_placement_change: Handle(Engine.handle(|p| [cells.saved_placement.set(encode_placement(p))])),
 			status_bar: StatusBar(Dashboard.status_bar({ text: visible_count, trailing: [{ text: unread_count }] })),
+			toast_layer: ToastLayer(
+				Dashboard.toast_stack({
+					queue: cells.toasts.signal(),
+					on_queue_change: Engine.handle(|q| [cells.toasts.set(q)]),
+					on_action: on_toast_action,
+				}),
+			),
 		},
 		content,
 	)
@@ -261,3 +425,7 @@ compare_title = |left, right| match (left, right) {
 	([a, .. as tail_left], [b, .. as tail_right]) =>
 		if (a < b) Before else if (a > b) After else compare_title(tail_left, tail_right)
 }
+
+expect encode_placement({ x: 100, y: 80, width: 640, height: 520, mode: Normal, dpi: 96 }) == "100,80,640,520,normal,96"
+expect Ui.decode_window_placement(encode_placement({ x: 100, y: 80, width: 640, height: 520, mode: Normal, dpi: 96 })) == Ok({ x: 100, y: 80, width: 640, height: 520, mode: Normal, dpi: 96 })
+expect Engine.mounts(main) > 0

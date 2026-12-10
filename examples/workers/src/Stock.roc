@@ -69,6 +69,31 @@ Stock := [].{
 			Pill
 		}
 
+	status_label : Item -> Str
+	status_label = |item|
+		if item.counted == item.expected {
+			"Matched"
+		} else if item.counted < item.expected {
+			"Short"
+		} else {
+			"Surplus"
+		}
+
+	variance_delta : Item -> I64
+	variance_delta = |item| item.counted.to_i64_wrap() - item.expected.to_i64_wrap()
+
+	trend_points : Item -> List(F64)
+	trend_points = |item| {
+		exp = item.expected.to_f64()
+		cnt = item.counted.to_f64()
+		[
+			(exp - 1.0).max(0.0),
+			exp,
+			(exp + cnt) / 2.0,
+			cnt,
+		]
+	}
+
 	reconcile : List(Count) -> Summary
 	reconcile = |snapshot|
 		snapshot.fold(

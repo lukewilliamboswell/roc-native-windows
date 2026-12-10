@@ -1,5 +1,6 @@
-import pf.Ui
 import pf.Engine
+import pf.Forms
+import pf.Ui
 import time.Calendar
 import time.FixedOffset
 import time.LocalDateTime
@@ -86,6 +87,25 @@ TaskList := [].{
 			tasks.keep_if(|task| ascii_lower(task.title).contains(needle) or ascii_lower(task.notes).contains(needle))
 		}
 	}
+
+	filter_by_date_range : List(Task), Forms.DateRangeSelection -> List(Task)
+	filter_by_date_range = |tasks, range_sel|
+		match range_sel {
+			NoRange => tasks
+			Range(range) => {
+				start_key = range.start.year.to_u64() * 10000 + range.start.month.to_u64() * 100 + range.start.day.to_u64()
+				end_key = range.end.year.to_u64() * 10000 + range.end.month.to_u64() * 100 + range.end.day.to_u64()
+				tasks.keep_if(
+					|task| match task.due_date {
+						NoDate => Bool.False
+						Date(due) => {
+							k = civil_date_key(due)
+							k >= start_key and k <= end_key
+						}
+					},
+				)
+			}
+		}
 
 	open_count : List(Task) -> U64
 	open_count = |tasks| tasks.keep_if(|task| !task.done).len()
