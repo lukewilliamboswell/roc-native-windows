@@ -669,6 +669,7 @@ FluentCollections := [].{
 			Engine.attr("a11y-role", if (is_table) "table" else "list"),
 			Engine.attr_presence("a11y-name", props.label.map(non_empty_presence)),
 			Engine.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
+			Engine.attr_s("a11y-row-count", row_keys_sig.map(|keys| keys.len().to_str())),
 			Engine.attr("a11y-col-count", props.columns.len().max(1).to_str()),
 			clear_attr,
 		])
@@ -1187,6 +1188,7 @@ FluentCollections := [].{
 				Engine.attr("a11y-role", "tree-grid"),
 				Engine.attr_presence("a11y-name", props.label.map(non_empty_presence)),
 				Engine.attr_presence("a11y-disabled", props.enabled.map(disabled_presence)),
+				Engine.attr_s("a11y-row-count", visible_rows_sig.map(|rows| rows.len().to_str())),
 				Engine.attr("a11y-col-count", props.columns.len().max(1).to_str()),
 				clear_attr,
 			])
@@ -1728,7 +1730,7 @@ build_list_row_cells = |columns, item_sig, selected_sig, is_table| {
 				[
 					Engine.attr("a11y-role", "cell"),
 					Engine.attr("a11y-col-index", c_idx.to_str()),
-					Engine.attr_s("a11y-value", cell_sig.map(|c| c.text)),
+					Engine.attr_s("a11y-value-text", cell_sig.map(|c| c.text)),
 				]
 			} else {
 				[]
@@ -1825,7 +1827,7 @@ build_tree_grid_cells = |columns, entry_sig, selected_sig, toggle_click| {
 					Engine.attr("overflow", "clip"),
 					Engine.attr("a11y-role", "cell"),
 					Engine.attr("a11y-col-index", c_idx.to_str()),
-					Engine.attr_s("a11y-value", cell_sig.map(|c| c.text)),
+					Engine.attr_s("a11y-value-text", cell_sig.map(|c| c.text)),
 				],
 				leading.append(render_styled_cell(cell_sig, col.align, col.numerals)),
 			),

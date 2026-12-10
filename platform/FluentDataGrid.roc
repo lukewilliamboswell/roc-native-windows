@@ -205,6 +205,8 @@ FluentDataGrid := [].{
 		selection : GridSelection,
 		spec_range : [NoSpecRange, SpecRange(SpecCellRange)],
 		selected_rows : Set(Str),
+		selected_cells : Set(Str),
+		announce_seq : U64,
 		editor : EditorState,
 		resize_drag : [NoResize, Resizing({ column : Str, start_x : F32, start_width : F32 })],
 		find_result : Str,
@@ -225,6 +227,8 @@ FluentDataGrid := [].{
 				selection: NoCell,
 				spec_range: NoSpecRange,
 				selected_rows: Set.empty(),
+				selected_cells: Set.empty(),
+				announce_seq: 0,
 				editor: Closed,
 				resize_drag: NoResize,
 				find_result: "",
@@ -372,9 +376,57 @@ FluentDataGrid := [].{
 					..s,
 					selection: Range({ anchor: coord, active: coord }),
 					spec_range: NoSpecRange,
+					selected_cells: Set.single("${coord.row_key}:${coord.col.to_str()}"),
 					editor: Closed,
 				},
 			)
+
+		## Replace the cell-level UIA selection with `coord`.
+		select_cell_only : GridController, GridCoord -> GridController
+		select_cell_only = |GridController.(s), coord|
+			GridController.(
+				{
+					..s,
+					selection: Range({ anchor: coord, active: coord }),
+					spec_range: NoSpecRange,
+					selected_cells: Set.single("${coord.row_key}:${coord.col.to_str()}"),
+					editor: Closed,
+				},
+			)
+
+		## Add `coord` to the cell-level UIA selection set.
+		add_cell_selection : GridController, GridCoord -> GridController
+		add_cell_selection = |GridController.(s), coord|
+			GridController.(
+				{
+					..s,
+					selected_cells: s.selected_cells.insert("${coord.row_key}:${coord.col.to_str()}"),
+				},
+			)
+
+		## Remove `coord` from the cell-level UIA selection set.
+		remove_cell_selection : GridController, GridCoord -> GridController
+		remove_cell_selection = |GridController.(s), coord|
+			GridController.(
+				{
+					..s,
+					selected_cells: s.selected_cells.remove("${coord.row_key}:${coord.col.to_str()}"),
+				},
+			)
+
+		## True if `(row_key, col)` is currently selected for cell-level UIA `SelectionItemPattern`.
+		is_cell_selected : GridController, Str, U64 -> Bool
+		is_cell_selected = |GridController.(s), row_key, col|
+			s.selected_cells.contains("${row_key}:${col.to_str()}")
+
+		## Bump the monotonic sequence used for cell validation UIA notifications.
+		bump_announce : GridController -> GridController
+		bump_announce = |GridController.(s)|
+			GridController.({ ..s, announce_seq: s.announce_seq + 1 })
+
+		## Monotonic sequence used for cell validation UIA notifications.
+		announce_seq : GridController -> U64
+		announce_seq = |GridController.(s)| s.announce_seq
 
 		## Select a rectangular range between `anchor` and `active` and close any open editor.
 		set_selection_range : GridController, GridCoord, GridCoord -> GridController
@@ -502,6 +554,8 @@ FluentDataGrid := [].{
 				and a.selection == b.selection
 				and a.spec_range == b.spec_range
 				and a.selected_rows == b.selected_rows
+				and a.selected_cells == b.selected_cells
+				and a.announce_seq == b.announce_seq
 				and a.editor == b.editor
 				and a.resize_drag == b.resize_drag
 				and a.find_result == b.find_result
@@ -2061,6 +2115,22 @@ build_grid_row = |props, key, row, row_key_fn, row_name_opt, on_row_reorder_opt,
 			)
 	}
 
+	is_cell_range = match props.selection {
+		CellRange(_) => Bool.True
+		_ => Bool.False
+	}
+
+	row_selection_a11y_attrs =
+		if is_cell_range {
+			[]
+		} else {
+			[
+				Engine.attr_s("a11y-selected", row_selected_sig.map(|on| if (on) "true" else "false")),
+				Engine.attr("a11y-actions", "select,add-to-selection,remove-from-selection"),
+				row_a11y_action,
+			]
+		}
+
 	Engine.element(
 		"prim-box",
 		[
@@ -2077,10 +2147,9 @@ build_grid_row = |props, key, row, row_key_fn, row_name_opt, on_row_reorder_opt,
 			Engine.attr("a11y-role", "row"),
 			Engine.attr_s("a11y-name", row_name_sig),
 			Engine.attr_s("a11y-stable-key", row_key_sig.map(|rk| "vrow:${grid_id}:${rk}")),
-			Engine.attr_s("a11y-selected", row_selected_sig.map(|on| if (on) "true" else "false")),
-			Engine.attr("a11y-actions", "select,add-to-selection,remove-from-selection"),
-			row_a11y_action,
-		].concat(row_dnd_attrs),
+		]
+			.concat(row_selection_a11y_attrs)
+			.concat(row_dnd_attrs),
 		$cells,
 	)
 }
@@ -2151,32 +2220,40 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 		TextEditor({ on_commit, .. }) =>
 			on_commit(key, row)
 				.from_payload_by(draft_s, |d, _| d)
-				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit().bump_announce())]))
 		NumberEditor({ min, max, on_commit, .. }) =>
 			on_commit(key, row)
 				.from_payload_by(draft_s, |d, _| parse_bounded_f64(d, min, max))
-				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit().bump_announce())]))
 		ChoiceEditor({ on_commit, .. }) =>
 			on_commit(key, row)
 				.from_payload_by(draft_s, |d, _| d)
-				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit().bump_announce())]))
 		DateEditor({ on_commit, .. }) =>
 			on_commit(key, row)
 				.from_payload_by(draft_s, |d, _| d)
-				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit().bump_announce())]))
 		_ => Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())])
 	}
 
 	# Direct UIA SetValue handler (`set-value:<raw>`).
 	set_value_handler = match col.editor {
 		TextEditor({ on_commit, .. }) =>
-			on_commit(key, row).from_payload_by(Engine.const({}), |_, raw| raw)
+			on_commit(key, row)
+				.from_payload_by(Engine.const({}), |_, raw| raw)
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.bump_announce())]))
 		NumberEditor({ min, max, on_commit, .. }) =>
-			on_commit(key, row).from_payload_by(Engine.const({}), |_, raw| parse_bounded_f64(raw, min, max))
+			on_commit(key, row)
+				.from_payload_by(Engine.const({}), |_, raw| parse_bounded_f64(raw, min, max))
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.bump_announce())]))
 		ChoiceEditor({ on_commit, .. }) =>
-			on_commit(key, row).from_payload_by(Engine.const({}), |_, raw| raw)
+			on_commit(key, row)
+				.from_payload_by(Engine.const({}), |_, raw| raw)
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.bump_announce())]))
 		DateEditor({ on_commit, .. }) =>
-			on_commit(key, row).from_payload_by(Engine.const({}), |_, raw| raw)
+			on_commit(key, row)
+				.from_payload_by(Engine.const({}), |_, raw| raw)
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.bump_announce())]))
 		_ => Engine.does([])
 	}
 
@@ -2232,38 +2309,29 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 		},
 	)
 
+	is_cell_range = match props.selection {
+		CellRange(_) => Bool.True
+		_ => Bool.False
+	}
+
+	cell_action_handler = Engine.on(
+		"a11y-action",
+		Engine.handle_by(
+			row_key_sig,
+			|rk, payload| match payload {
+				"select" | "click" => [props.controller.update(|ctrl| ctrl.select_cell_only({ row_key: rk, col: col_idx }))]
+				"add-to-selection" => [props.controller.update(|ctrl| ctrl.add_cell_selection({ row_key: rk, col: col_idx }))]
+				"remove-from-selection" => [props.controller.update(|ctrl| ctrl.remove_cell_selection({ row_key: rk, col: col_idx }))]
+				_ => []
+			},
+		),
+	)
+
 	cell_a11y_attrs =
 		if editable {
-			[
-				Engine.on("a11y-set-value", set_value_handler),
-				Engine.on(
-					"a11y-action",
-					Engine.handle_by(
-						row_key_sig,
-						|rk, payload|
-							if payload == "select" or payload == "click" {
-								[props.controller.update(|ctrl| ctrl.set_active_cell({ row_key: rk, col: col_idx }))]
-							} else {
-								[]
-							},
-					),
-				),
-			]
+			[Engine.on("a11y-set-value", set_value_handler), cell_action_handler]
 		} else {
-			[
-				Engine.on(
-					"a11y-action",
-					Engine.handle_by(
-						row_key_sig,
-						|rk, payload|
-							if payload == "select" or payload == "click" {
-								[props.controller.update(|ctrl| ctrl.set_active_cell({ row_key: rk, col: col_idx }))]
-							} else {
-								[]
-							},
-					),
-				),
-			]
+			[cell_action_handler]
 		}
 
 	# Display vs inline editor content inside cell.
@@ -2374,28 +2442,52 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 		Engine.attr("a11y-role", "cell"),
 		Engine.attr("a11y-col-index", a11y_col_idx.to_str()),
 		Engine.attr_s("a11y-stable-key", row_key_sig.map(|rk| "vcell:${grid_id}:${rk}:${a11y_col_idx.to_str()}")),
-		Engine.attr("a11y-actions", if (editable) "focus,select,click,set-value" else "focus,select,click"),
+		Engine.attr(
+			"a11y-actions",
+			if is_cell_range {
+				if (editable) "focus,select,add-to-selection,remove-from-selection,click,set-value" else "focus,select,add-to-selection,remove-from-selection,click"
+			} else {
+				if (editable) "focus,select,click,set-value" else "focus,select,click"
+			},
+		),
 		Engine.on_click(cell_click_handler),
 		Engine.on("key-down", cell_key_handler),
 	]
+	if is_cell_range {
+		cell_selected_sig = { rk: row_key_sig, ctrl: ctrl_sig }.Engine.Signal.map(
+			|{ rk, ctrl }| ctrl.is_cell_selected(rk, col_idx),
+		)
+		$cell_attrs = $cell_attrs.append(
+			Engine.attr_s("a11y-selected", cell_selected_sig.map(|on| if (on) "true" else "false")),
+		)
+	}
 	if is_text_cell {
 		$cell_attrs = $cell_attrs.concat([
 			Engine.attr_s("spec-cell-text", value_sig),
-			Engine.attr_s("a11y-value", value_sig),
+			Engine.attr_s("a11y-value-text", value_sig),
 		])
 	}
 	if has_feedback {
+		announce_sig = { fb: feedback_sig, seq: ctrl_sig.map(|c| c.announce_seq()) }.Engine.Signal.map(
+			|{ fb, seq }| match fb {
+				Invalid(msg) if !msg.is_empty() =>
+					Present("${seq.max(1).to_str()}|assertive|action-aborted|grid-validation|${msg}")
+				Warning(msg) if !msg.is_empty() =>
+					Present("${seq.max(1).to_str()}|polite|other|grid-validation|${msg}")
+				_ => Absent
+			},
+		)
 		$cell_attrs = $cell_attrs.concat([
 			Engine.attr_s("spec-cell-feedback", feedback_text_sig),
 			Engine.attr_presence("a11y-invalid", is_invalid_sig.map(|bad| if (bad) Present("true") else Absent)),
 			Engine.attr_presence("a11y-description", feedback_text_sig.map(|msg| if (msg.is_empty()) Absent else Present(msg))),
-			Engine.attr_presence("a11y-announce", feedback_text_sig.map(|msg| if (msg.is_empty()) Absent else Present(msg))),
+			Engine.attr_presence("a11y-announce", announce_sig),
 		])
 	}
 	if editable {
 		$cell_attrs = $cell_attrs.append(Engine.on("double-click", cell_dblclick_handler))
 	} else {
-		$cell_attrs = $cell_attrs.append(Engine.attr("a11y-readonly", "true"))
+		$cell_attrs = $cell_attrs.append(Engine.attr("a11y-read-only", "true"))
 	}
 	$cell_attrs = $cell_attrs.concat(cell_a11y_attrs).concat(sticky_a)
 

@@ -486,6 +486,50 @@ impl Adapter {
         )
     }
 
+    /// Eagerly activate the adapter with `update_factory` if it is currently
+    /// `Inactive` (or promote `Placeholder` -> `Active`), returning the root
+    /// `IRawElementProviderSimple` so callers can raise lifecycle events such
+    /// as `UIA_Window_WindowOpenedEventId` directly on a dialog root that
+    /// implements `IWindowProvider`.
+    pub fn activate_with_initial_tree(
+        &mut self,
+        update_factory: impl FnOnce() -> TreeUpdate,
+    ) -> IRawElementProviderSimple {
+        match &self.state {
+            State::Inactive {
+                hwnd,
+                is_window_focused,
+                action_handler,
+                hook,
+            } => {
+                let hwnd = *hwnd;
+                let tree = Tree::new(update_factory(), *is_window_focused);
+                let context =
+                    Context::new(hwnd, tree, Arc::clone(action_handler), false, hook.clone());
+                let node_id = context.read_tree().state().root_id();
+                let platform_node = context.get_or_create_platform_node(node_id);
+                self.state = State::Active(context);
+                platform_node.into_interface()
+            }
+            State::Placeholder(context) => {
+                let is_window_focused = context.read_tree().state().is_host_focused();
+                let tree = Tree::new(update_factory(), is_window_focused);
+                *context.tree.write().unwrap() = tree;
+                context.is_placeholder.store(false, Ordering::SeqCst);
+                let node_id = context.read_tree().state().root_id();
+                let platform_node = context.get_or_create_platform_node(node_id);
+                self.state = State::Active(Arc::clone(context));
+                platform_node.into_interface()
+            }
+            State::Active(context) => {
+                let node_id = context.read_tree().state().root_id();
+                context
+                    .get_or_create_platform_node(node_id)
+                    .into_interface()
+            }
+        }
+    }
+
     /// If and only if the tree has been initialized, call the provided function
     /// and apply the resulting update. Note: If the caller's implementation of
     /// [`ActivationHandler::request_initial_tree`] initially returned `None`,

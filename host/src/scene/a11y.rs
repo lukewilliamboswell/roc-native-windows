@@ -24,7 +24,7 @@ use host_a11y::{
 use host_scene::{A11yAnnouncement, A11yRole, NodeId, NodeKind, Scene, ScrollAxis};
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, UIA_DataItemControlTypeId, UIA_ListItemControlTypeId,
-    UIA_TreeItemControlTypeId,
+    UIA_TreeItemControlTypeId, UiaClientsAreListening,
 };
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -627,6 +627,37 @@ impl A11yShell {
     pub(crate) fn root_provider(&self) -> Option<IRawElementProviderSimple> {
         let inner = self.inner.try_borrow().ok()?;
         inner.adapter.provider_for_node(WINDOW_NODE_ID)
+    }
+
+    /// Return the live root `IRawElementProviderSimple`, eagerly activating the
+    /// AccessKit adapter when UIA clients are listening so newly opened dialog
+    /// popups raise `UIA_Window_WindowOpenedEventId` on their `IWindowProvider`
+    /// AccessKit root instead of a borderless Win32 `WS_POPUP` host proxy.
+    pub(crate) fn ensure_active_root_provider(
+        &mut self,
+        scene: &mut Scene,
+        window_title: &str,
+    ) -> Option<IRawElementProviderSimple> {
+        let mut inner = self.inner.try_borrow_mut().ok()?;
+        if inner.state == ActivationState::Active {
+            return inner.adapter.provider_for_node(WINDOW_NODE_ID);
+        }
+        // SAFETY: `UiaClientsAreListening` is a read-only UIA status check.
+        if !unsafe { UiaClientsAreListening().as_bool() } {
+            return None;
+        }
+        let breaker = IcuWordBreaker::new();
+        let (initial, sidecar) =
+            inner
+                .tree
+                .build_initial_update_with_sidecar(scene, window_title, &breaker);
+        count_virtual_marks(&initial);
+        inner.state = ActivationState::Active;
+        inner.apply_sidecar(&sidecar);
+        let provider = inner.adapter.activate_with_initial_tree(|| initial);
+        inner.refresh_snapshot_providers(scene);
+        inner.queue_announcements(sidecar.announcements);
+        Some(provider)
     }
 
     /// Drain all queued imperative announcements paired with their resolved
