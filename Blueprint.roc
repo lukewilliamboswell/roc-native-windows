@@ -1,4 +1,4 @@
-app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.14.1/G2veMusZmn6j9C9kWKES8ezNGRKUWBxRzoJgUyjeJMya.tar.zst" }
+app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint/releases/download/0.15.0/5giAmGTfXJEHeG1gewGLv1fCGsF8cWowLJLkk7qij9di.tar.zst" }
 
 import pf.Recipes
 
@@ -33,6 +33,13 @@ config = [
 		[
 			Programs([Fetch("roc-stable", Recipes.roc_nightly(tooling.compiler))]),
 			Expect(["roc"]),
+		],
+	),
+	Environment(
+		"roc-release",
+		[
+			Programs([Fetch("roc-release", Recipes.roc_release("0.1.0"))]),
+			Expect(["zig"]),
 		],
 	),
 	Environment("docs", [Programs([Fetch("roc-docs", docs_tool)])]),
