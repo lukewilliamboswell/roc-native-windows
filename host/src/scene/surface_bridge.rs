@@ -22,7 +22,6 @@ use crate::Result;
 use crate::wire::{Changes, Key as WireKey, Kind as WireKind, Tree as WireTree};
 
 use super::choice::{ChoiceKind, ChoiceTarget};
-use super::collections::{CollectionKind, CollectionTarget};
 use super::split_pane::SplitTarget;
 use super::{
     SCENE_HOSTS, SceneHost, SceneWireEvent, apply_text_shortcuts, client_area_animation,
@@ -210,7 +209,6 @@ impl SceneHost {
                         return false;
                     }
                     if self.choices.contains_key(&parent_id)
-                        || self.collections.contains_key(&parent_id)
                         || self.split_panes.contains_key(&parent_id)
                     {
                         return false;
@@ -234,10 +232,8 @@ impl SceneHost {
                     }
                     let spec_kind = node.attr("spec-kind");
                     if self.choices.contains_key(&id)
-                        || self.collections.contains_key(&id)
                         || self.split_panes.contains_key(&id)
                         || ChoiceKind::from_spec_kind(spec_kind).is_some()
-                        || CollectionKind::from_spec_kind(spec_kind).is_some()
                         || matches!(
                             spec_kind,
                             Some(
@@ -280,10 +276,7 @@ impl SceneHost {
                 return true;
             }
             let id = NodeId(k as u64);
-            if self.choices.contains_key(&id)
-                || self.collections.contains_key(&id)
-                || self.split_panes.contains_key(&id)
-            {
+            if self.choices.contains_key(&id) || self.split_panes.contains_key(&id) {
                 return true;
             }
             if k == root_key {
@@ -461,6 +454,7 @@ impl SceneHost {
                     }
                     self.synced_attrs.insert(id, next_attrs);
                     self.update_scroll_target_index(id);
+                    self.check_a11y_find_result(id);
                     if density_changed {
                         let children: Vec<NodeId> = self
                             .scene
@@ -485,7 +479,9 @@ impl SceneHost {
         self.collect_scene_events();
         self.sync_animation_timer();
         self.layout_to_client_with_inset();
-        Ok(self.a11y.sync(&mut self.scene, &self.title))
+        let a11y = self.a11y.sync(&mut self.scene, &self.title);
+        self.flush_realize_completions();
+        Ok(a11y)
     }
 
     #[cfg(test)]
@@ -696,7 +692,7 @@ impl SceneHost {
         self.a11y.sync(&mut self.scene, &self.title)
     }
 
-    /// Map a scene node (including synthetic choice/collection/split-pane nodes)
+    /// Map a scene node (including synthetic choice/split-pane nodes)
     /// back to its owning wire `NodeId`.
     fn resolve_owner_node(&self, id: NodeId) -> NodeId {
         if let Some(target) = self.resolve_choice_target(id) {
@@ -704,21 +700,6 @@ impl SceneHost {
                 ChoiceTarget::ComboHeader { owner }
                 | ChoiceTarget::ListScroll { owner }
                 | ChoiceTarget::ListRow { owner, .. } => owner,
-            };
-        }
-        if let Some(target) = self.resolve_collection_target(id) {
-            return match target {
-                CollectionTarget::ListScroll { owner }
-                | CollectionTarget::ListHeader { owner, .. }
-                | CollectionTarget::ListRow { owner, .. }
-                | CollectionTarget::TreeScroll { owner }
-                | CollectionTarget::TreeRow { owner, .. }
-                | CollectionTarget::TreeChevron { owner, .. }
-                | CollectionTarget::GridScroll { owner }
-                | CollectionTarget::GridHeader { owner, .. }
-                | CollectionTarget::GridCell { owner, .. }
-                | CollectionTarget::GridRowChevron { owner, .. }
-                | CollectionTarget::GridEditor { owner } => owner,
             };
         }
         if let Some(target) = self.resolve_split_target(id) {
@@ -776,11 +757,6 @@ impl SceneHost {
             .choices
             .get(&target)
             .map(|w| w.control_node_id())
-            .or_else(|| {
-                self.collections
-                    .get(&target)
-                    .map(super::CollectionWidget::focus_node_id)
-            })
             .or_else(|| self.split_panes.get(&target).map(|w| w.bar_node_id()))
             .or_else(|| self.first_focusable_in(target))
             .ok_or("control is not focusable")?;

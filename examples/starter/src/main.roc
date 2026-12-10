@@ -211,30 +211,29 @@ view = || {
 							on_column_press: Handle(Engine.handle(|key| if (key == "title") [cells.sorted.update(|sorted| !sorted)] else [])),
 							sort: cells.sorted.signal().map(|sorted| if (sorted) Ascending("title") else Unsorted),
 						},
-						[
-							Engine.each(
-								rows,
-								|item| item.title,
-								|row| {
-									item = row.item()
-									title = item.map(|entry| entry.title)
-									Ui.list_row(
-										{ key: title },
-										[
-											Ui.list_cell(title, { column: "title" }),
-											Ui.list_cell(
-												item.map(|entry| if (entry.read) "Read" else "Unread"),
-												{
-													column: "status",
-													tone: item.map(|entry| if (entry.read) Positive else Warning),
-													presentation: Engine.const(Pill),
-												},
-											),
-										],
+						rows.map(
+							|entries| {
+								var $list = List.with_capacity(entries.len())
+								for entry in entries {
+									$list = $list.append(
+										Ui.list_row(
+											{ key: entry.title },
+											[
+												Ui.list_cell(entry.title, {}),
+												Ui.list_cell(
+													if (entry.read) "Read" else "Unread",
+													{
+														tone: if (entry.read) Positive else Warning,
+														presentation: Pill,
+													},
+												),
+											],
+										),
 									)
-								},
-							),
-						],
+								}
+								$list
+							},
+						),
 					),
 				),
 			),

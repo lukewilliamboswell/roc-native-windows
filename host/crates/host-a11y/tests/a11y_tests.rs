@@ -1677,6 +1677,7 @@ fn diff_with_sidecar_populates_announcements_stable_ids_and_scroll_metrics() {
         rows: vec![VirtualRowEntry {
             row_index: 75_000,
             stable_slot: 42,
+            stable_key: None,
             key: "row-75000".to_owned(),
             name: "Row 75000".to_owned(),
             cell_values: vec!["Row 75000".to_owned(), "Active".to_owned()],

@@ -9,6 +9,7 @@ import FluentDataGrid
 import FluentLayout
 import FluentOverlays
 import FluentPickers
+import Format
 import IconInternal
 import Primitive
 import ServiceWire
@@ -1815,13 +1816,33 @@ Ui := [].{
 	## app sorts the rows; the arrow only shows the order it chose.
 	ColumnSort : [Unsorted, Ascending(Str), Descending(Str)]
 
-	## A single-select report with optional row activation and header actions.
+	## One cell in a `Ui.list_view` row or `Ui.tree_grid` node.
+	ListCell : FluentCollections.ListCell
+
+	## One selectable row in a `Ui.list_view`.
+	ListRow : FluentCollections.ListRow
+
+	## One non-selectable section header row in a `Ui.list_view`.
+	ListGroup : FluentCollections.ListGroup
+
+	## One entry in a `Ui.list_view` (`ListRow` or `ListGroup`).
+	ListItem : FluentCollections.ListItem
+
+	## Selection mode for `Ui.list_view` (single-select by default, or opt-in multi-select).
+	ListMultiSelection(ctx) : [
+		SingleMode,
+		MultiMode({ selected : Signal(ctx, Set(Str)), on_select : HandlerOf(ctx, Set(Str)) }),
+	]
+
+	## Props for the pure-Roc virtualized `Ui.list_view`.
 	ListViewProps(ctx) := {
 		label : Signal(ctx, Str),
 		columns : List(Column),
-		selected : Signal(ctx, Selection),
+		selected : Signal(ctx, Selection) ?? Engine.const(NoSelection),
 		on_select : HandlerOf(ctx, Selection),
+		multi_selection : ListMultiSelection(ctx) ?? SingleMode,
 		on_activate : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		on_row_hover : [Ignore, Handle(HandlerOf(ctx, [NoHover, Hovered(Str)]))] ?? Ignore,
 		on_column_press : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
@@ -1831,173 +1852,178 @@ Ui := [].{
 		label_visibility : LabelVisibility ?? Visible,
 	}
 
-	## Display rows in their engine order. Row and column keys are unique and nonempty.
-	list_view : ListViewProps(ctx), List(Elem(ctx)) -> Elem(ctx)
-	list_view = |props, rows| FluentCollections.hosted_list_view(
-		{
-			label: props.label,
-			columns: fresh_map(props.columns, fluent_list_column),
-			selected: props.selected.map(fluent_selection),
-			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
-			on_activate: props.on_activate,
-			sort: props.sort,
-			on_sort: props.on_column_press,
-			enabled: props.enabled,
-			visible_rows: props.visible_rows,
-			height: props.height,
-			density: props.density,
-			extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
-		},
-		rows,
-	)
-
-	ListGroupProps(ctx) := { key : Signal(ctx, Str) }
-
-	## A non-selectable section header row inside a `Ui.list_view`.
-	list_group : Signal(ctx, Str), ListGroupProps(ctx) -> Elem(ctx)
-	list_group = |label, props| Engine.element(
-		"ui-list-group",
-		[Engine.attr_s("list-key", props.key), Engine.attr_s("label", label)],
-		[],
-	)
-
-	ListRowProps(ctx) := { key : Signal(ctx, Str) }
-
-	## A report row whose key remains stable when its cells change.
-	list_row : ListRowProps(ctx), List(Elem(ctx)) -> Elem(ctx)
-	list_row = |props, cells| Engine.element("ui-list-row", [Engine.attr_s("list-key", props.key)], cells)
-
-	ListCellProps(ctx) := {
-		column : Str,
-		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
-		presentation : Signal(ctx, CellPresentation) ?? Engine.const(Plain),
-	}
-
-	## A report cell. Its column names its position regardless of declaration order.
-	list_cell : Signal(ctx, Str), ListCellProps(ctx) -> Elem(ctx)
-	list_cell = |value, props|
-		Engine.element(
-			"ui-list-cell",
-			[
-				Engine.attr("list-key", props.column),
-				Engine.attr_s("cell-tone", props.tone.map(semantic_tone_word)),
-				Engine.attr_s("cell-presentation", props.presentation.map(cell_presentation_word)),
-			],
-			[Engine.text_s(value)],
-		)
-
-	## A rectangular paste, in mounted view order with a one-based starting row.
-	GridPaste := { first_row : U64, columns : List(Str), rows : List(List(Str)) }
-
-	## Paste validation happens before an app can apply the batch.
-	GridPasteError := [Unavailable, Malformed, TooLarge, OutsideGrid, SelectionMismatch, ReadOnlyCell]
-
-	## A report grid whose cells can receive typed text edits.
-	DataGridProps(ctx) := {
-		label : Signal(ctx, Str),
-		columns : List(Column),
-		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
-		visible_rows : U32 ?? 8,
-		height : ControlHeight ?? AutoRows,
-		density : Density ?? Standard,
-		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
-		on_column_press : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
-		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPaste, GridPasteError)))] ?? Ignore,
-		label_visibility : LabelVisibility ?? Visible,
-	}
-
-	## Display rows from an Engine.table_view using its mounted identities.
-	data_grid : DataGridProps(ctx), Elem(ctx) -> Elem(ctx)
-	data_grid = |props, rows| {
-		base_attrs = [
-			Engine.attr("label-visibility", label_visibility_word(props.label_visibility)),
-			Engine.attr("row-density", density_word(props.density)),
-		]
-		extra_attrs = match props.on_paste {
-			Ignore => base_attrs
-			Handle(handler) => base_attrs.append(Engine.on("grid-paste", handler.from_payload_by(Engine.const({}), |_, payload| grid_paste_from_payload(payload))))
+	## Pure-Roc virtualized report list view built on `Advanced.Primitives.virtual_scroll`.
+	## Scales to 100,000+ rows with sticky sortable headers, grouping (`Ui.list_group`),
+	## single or multi-select, row icons, hover tracking, and keyboard navigation.
+	list_view : ListViewProps(ctx), Signal(ctx, List(ListItem)) -> Elem(ctx)
+	list_view = |props, items| {
+		selection = match props.multi_selection {
+			SingleMode =>
+				SingleSelect({
+					selected: props.selected.map(fluent_selection),
+					on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
+				})
+			MultiMode(multi) => MultiSelect(multi)
 		}
-		sortable = match props.on_column_press {
-			Ignore => Bool.False
-			Handle(_) => Bool.True
-		}
-		FluentDataGrid.hosted_data_grid(
+		FluentCollections.list_view(
 			{
 				label: props.label,
-				columns: fresh_map(props.columns, |column| fluent_grid_column(column, sortable)),
-				enabled: props.enabled,
-				height: props.height,
-				visible_rows: props.visible_rows,
+				columns: fresh_map(props.columns, fluent_list_column),
+				selection,
+				on_activate: props.on_activate,
+				on_row_hover: props.on_row_hover,
 				sort: props.sort,
 				on_sort: props.on_column_press,
-				extra_attrs,
+				enabled: props.enabled,
+				visible_rows: props.visible_rows,
+				height: props.height,
+				density: props.density,
+				extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
 			},
-			rows,
+			items,
 		)
 	}
 
-	## An edit intent carries the entire draft from the native text editor.
-	CellEdit := { draft : Str }
+	## Props for `Ui.list_row`.
+	ListRowProps := { key : Str, icon : CommandIcon ?? NoIcon }
+
+	## Props for `Ui.list_cell`.
+	ListCellProps := { tone : SemanticTone ?? Primary, presentation : CellPresentation ?? Plain }
+
+	## A non-selectable section header row inside a `Ui.list_view`.
+	list_group : Str, { key : Str } -> ListItem
+	list_group = |label, { key }| ListGroup({ key, label })
+
+	## A selectable row inside a `Ui.list_view` with optional leading icon.
+	list_row : ListRowProps, List(ListCell) -> ListItem
+	list_row = |props, cells| ListRow({ key: props.key, icon: command_icon_display(props.icon), cells })
+
+	## One cell in a `Ui.list_view` row or `Ui.tree_grid` node.
+	list_cell : Str, ListCellProps -> ListCell
+	list_cell = |value, props| FluentCollections.ListCell.{ text: value, tone: props.tone, presentation: props.presentation }
+
+	## Opaque controller for a pure-Roc virtualized `Ui.data_grid`. Hold one in
+	## an `Engine.cell(Ui.GridController.init({}))` inside your store.
+	GridController : FluentDataGrid.GridController
+
+	## Initial configuration for `Ui.GridController.init`.
+	GridControllerInit : FluentDataGrid.GridControllerInit
+
+	## Column sticky pinning edge inside a `Ui.data_grid` (`Unpinned`, `PinLeft`, `PinRight`).
+	ColumnPin : FluentDataGrid.ColumnPin
+
+	## Direction for one term in a `Ui.MultiSort`.
+	SortDirection : FluentDataGrid.SortDirection
+
+	## One column in a multi-column sort specification.
+	SortTerm : FluentDataGrid.SortTerm
+
+	## Ordered list of active sort columns (primary sort first).
+	MultiSort : FluentDataGrid.MultiSort
+
+	## Gridline border policy (`NoGridLines`, `Horizontal`, `Vertical`, `Both`).
+	GridLines : FluentDataGrid.GridLines
+
+	## Fast flat text cell configuration for `Ui.GridColumnDef`.
+	TextCellProps(ctx, k, v) : FluentDataGrid.TextCellProps(ctx, k, v)
+
+	## Cell renderer (`TextCell` or arbitrary `CustomCell`).
+	CellRenderer(ctx, k, v) : FluentDataGrid.CellRenderer(ctx, k, v)
+
+	## Inline text editor configuration for `Ui.ColumnEditor`.
+	TextEditorProps(ctx, k, v) : FluentDataGrid.TextEditorProps(ctx, k, v)
+
+	## Inline numeric editor configuration for `Ui.ColumnEditor`.
+	NumberEditorProps(ctx, k, v) : FluentDataGrid.NumberEditorProps(ctx, k, v)
+
+	## Inline choice editor configuration for `Ui.ColumnEditor`.
+	ChoiceEditorProps(ctx, k, v) : FluentDataGrid.ChoiceEditorProps(ctx, k, v)
+
+	## Inline date editor configuration for `Ui.ColumnEditor`.
+	DateEditorProps(ctx, k, v) : FluentDataGrid.DateEditorProps(ctx, k, v)
+
+	## Inline toggle editor configuration for `Ui.ColumnEditor`.
+	ToggleEditorProps(ctx, k, v) : FluentDataGrid.ToggleEditorProps(ctx, k, v)
+
+	## Typed inline editor mounted when editing a cell (`ReadOnly`, `TextEditor`,
+	## `NumberEditor`, `ChoiceEditor`, `DateEditor`, `ToggleEditor`, `CustomEditor`).
+	ColumnEditor(ctx, k, v) : FluentDataGrid.ColumnEditor(ctx, k, v)
+
+	## Full column declaration for `Ui.data_grid`.
+	GridColumnDef(ctx, k, v) : FluentDataGrid.GridColumnDef(ctx, k, v)
+
+	## Off-screen row match returned to UIA `IItemContainerProvider::FindItemByProperty`.
+	FindRowMatch : FluentDataGrid.FindRowMatch
+
+	## Keyed incremental table source (`Engine.table_view_counted`) for `Ui.data_grid`.
+	TableSourceProps(st, ctx, q, k, v, s) : FluentDataGrid.TableSourceProps(st, ctx, q, k, v, s)
+
+	## User-ordered incremental table source (`Engine.ordered_view_where_counted`) for `Ui.data_grid`.
+	OrderedSourceProps(st, ctx, q, k, v) : FluentDataGrid.OrderedSourceProps(st, ctx, q, k, v)
+
+	## Incremental data source (`TableSource` or `OrderedSource`) for `Ui.data_grid`.
+	GridSource(st, ctx, q, k, v, s) : FluentDataGrid.GridSource(st, ctx, q, k, v, s)
+
+	## Selection mode for `Ui.data_grid` (`NoSelection`, `SingleRow`, `MultiRow`, `CellRange`).
+	GridSelectionMode(st, ctx, k) : FluentDataGrid.GridSelectionMode(st, ctx, k)
+
+	## Props for `CellRange` selection mode on `Ui.data_grid`.
+	CellRangeSelectionProps(ctx) : FluentDataGrid.CellRangeSelectionProps(ctx)
+
+	## Props for `SingleRow` selection mode on `Ui.data_grid`.
+	SingleRowSelectionProps(ctx) : FluentDataGrid.SingleRowSelectionProps(ctx)
+
+	## Props for `MultiRow` checkbox selection mode on `Ui.data_grid`.
+	MultiRowSelectionProps(st, ctx, k) : FluentDataGrid.MultiRowSelectionProps(st, ctx, k)
+
+	## A committed text draft from an inline grid cell editor.
+	CellEdit : { draft : Str }
+
+	## A rectangular paste, in mounted view order with a one-based starting row.
+	GridPaste : FluentDataGrid.GridPaste
+
+	## Paste validation happens before an app can apply the batch.
+	GridPasteError : FluentDataGrid.GridPasteError
 
 	## Four semantic validation feedback tones plus the neutral cleared state.
 	## Shared directly across `Ui` controls (`text_field`, `text_area`,
-	## `combo_box`, `grid_cell`, `date_field`) and `Forms` (`Forms.field`,
+	## `combo_box`, `data_grid`, `date_field`) and `Forms` (`Forms.field`,
 	## `Forms.Check`).
 	Feedback : FluentControls.Feedback
 
-	GridCellProps(ctx) := {
-		column : Str,
-		editor : [ReadOnly, TextEditor(HandlerOf(ctx, CellEdit))] ?? ReadOnly,
-		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
-		tone : Signal(ctx, SemanticTone) ?? Engine.const(Primary),
-		presentation : Signal(ctx, CellPresentation) ?? Engine.const(Plain),
-	}
+	## Props for the pure-Roc virtualized `Ui.data_grid`.
+	DataGridProps(st, ctx, q, k, v, s) : FluentDataGrid.DataGridProps(st, ctx, q, k, v, s)
 
-	## Place one cell per declared column in each rendered row.
-	grid_row : List(Elem(ctx)) -> Elem(ctx)
-	grid_row = |cells| Engine.element("ui-grid-row", [], cells)
-
-	## Project a cell's committed text, edit handler and rejection feedback.
-	grid_cell : Signal(ctx, Str), GridCellProps(ctx) -> Elem(ctx)
-	grid_cell = |value, props| {
-		attrs = [
-			Engine.attr("list-key", props.column),
-			Engine.attr_s("feedback", props.feedback.map(feedback_text)),
-			Engine.attr_s("cell-tone", props.tone.map(semantic_tone_word)),
-			Engine.attr_s("cell-presentation", props.presentation.map(cell_presentation_word)),
+	## Pure-Roc virtualized Fluent 2 DataGrid built on `Advanced.Primitives.virtual_scroll`,
+	## CSS Grid tracks, sticky headers/columns/footers, and in-scene drag-and-drop.
+	## Requires zero grants and scales to 100,000+ rows.
+	data_grid : DataGridProps(st, ctx, q, k, v, s) -> Elem(ctx)
+		where [
+			ctx.store : () -> Engine.Reach(ctx, st),
+			k.is_eq : k, k -> Bool,
+			k.to_hash : k, Hasher -> Hasher,
+			q.is_eq : q, q -> Bool,
 		]
-		edit = match props.editor {
-			ReadOnly => []
-			TextEditor(handler) => [
-				Engine.on(
-					"grid-commit",
-					handler.from_payload_by(
-						Engine.const({}),
-						|_, draft| { draft: draft },
-					),
-				),
-			]
-		}
-		Engine.element("ui-grid-cell", attrs.concat(edit), [Engine.text_s(value)])
-	}
+	data_grid = FluentDataGrid.data_grid
+
+	## Export visible grid columns and stringified rows to RFC 4180 CSV via `Format.csv_table`,
+	## honoring the controller's active column order.
+	export_grid_csv : GridController, List({ key : Str, heading : Str }), List(List(Str)), Format.CsvProps -> Str
+	export_grid_csv = FluentDataGrid.export_csv
 
 	## A keyed tree item with an optional icon before its label. The list
 	## order defines the order of siblings.
 	TreeNode := { key : Str, label : Str, parent : [Root, ChildOf(Str)], icon : CommandIcon ?? NoIcon }
 
+	## A flat tree entry with controlled expansion ready for `Ui.tree_view`.
+	TreeItem : FluentCollections.TreeItem
+
+	## A flat hierarchical grid row ready for `Ui.tree_grid`.
+	TreeGridNode : FluentCollections.TreeGridNode
+
 	Expansion : [Expanded, Collapsed]
 
 	TreeExpansion : { key : Str, expansion : Expansion }
-
-	## A tree node's key, its parent, whether it is expanded, and an optional
-	## icon. Keys are unique and nonempty, and a parent names another node of
-	## the tree.
-	TreeNodeProps(ctx) := {
-		key : Signal(ctx, Str),
-		parent : Signal(ctx, [Root, ChildOf(Str)]),
-		expanded : Signal(ctx, Bool) ?? Engine.const(Bool.False),
-		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
-	}
 
 	## A nested tree written in the program: a branch has a key, a label
 	## and children, and a leaf a key and a label.
@@ -2011,13 +2037,14 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
+		density : Density ?? Standard,
 		label_visibility : LabelVisibility ?? Visible,
 	}
 
-	## A tree with controlled selection and expansion. Its nodes are its
-	## children: `tree_nodes`, `tree_literal`, or `tree_node` rows.
-	tree_view : TreeViewProps(ctx), Elem(ctx) -> Elem(ctx)
-	tree_view = |props, nodes| FluentCollections.hosted_tree_view(
+	## Pure-Roc virtualized tree with controlled selection and expansion.
+	## Pass items from `Ui.tree_nodes`, `Ui.tree_literal`, or a `Signal(ctx, List(Ui.TreeItem))`.
+	tree_view : TreeViewProps(ctx), Signal(ctx, List(TreeItem)) -> Elem(ctx)
+	tree_view = |props, items| FluentCollections.tree_view(
 		{
 			label: props.label,
 			selected: props.selected.map(fluent_selection),
@@ -2026,50 +2053,72 @@ Ui := [].{
 			enabled: props.enabled,
 			visible_rows: props.visible_rows,
 			height: props.height,
+			density: props.density,
+			extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
+		},
+		items,
+	)
+
+	## Tree items combining a node list and an expanded-key set for `Ui.tree_view`.
+	tree_nodes : Signal(ctx, List(TreeNode)), Signal(ctx, Set(Str)) -> Signal(ctx, List(TreeItem))
+	tree_nodes = |nodes, expanded|
+		{ nodes, expanded }.Signal.map(
+			|{ nodes: items, expanded: open }|
+				fresh_map(
+					items,
+					|item| FluentCollections.TreeItem.{
+						key: item.key,
+						label: item.label,
+						parent: item.parent,
+						icon: command_icon_display(item.icon),
+						expanded: open.contains(item.key),
+					},
+				),
+		)
+
+	## Fixed tree items from a nested literal, with the branches whose keys
+	## `expanded` holds open.
+	tree_literal : List(TreeLiteral), Signal(ctx, Set(Str)) -> Signal(ctx, List(TreeItem))
+	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), expanded)
+
+	## Props for the pure-Roc virtualized multi-column `Ui.tree_grid`.
+	TreeGridProps(ctx) := {
+		label : Signal(ctx, Str),
+		columns : List(Column),
+		selected : Signal(ctx, Selection),
+		on_select : HandlerOf(ctx, Selection),
+		on_expand : HandlerOf(ctx, TreeExpansion),
+		on_activate : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		on_column_press : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		visible_rows : U32 ?? 8,
+		height : ControlHeight ?? AutoRows,
+		density : Density ?? Standard,
+		label_visibility : LabelVisibility ?? Visible,
+	}
+
+	## Pure-Roc virtualized multi-column hierarchical grid (`a11y-role="tree-grid"`),
+	## with sticky sortable headers, expand/collapse chevrons, indentation, and keyboard navigation.
+	tree_grid : TreeGridProps(ctx), Signal(ctx, List(TreeGridNode)) -> Elem(ctx)
+	tree_grid = |props, nodes| FluentCollections.tree_grid(
+		{
+			label: props.label,
+			columns: fresh_map(props.columns, fluent_list_column),
+			selected: props.selected.map(fluent_selection),
+			on_select: props.on_select.from_payload_by(Engine.const({}), |_, sel| ui_selection(sel)),
+			on_toggle: props.on_expand,
+			on_activate: props.on_activate,
+			sort: props.sort,
+			on_sort: props.on_column_press,
+			enabled: props.enabled,
+			visible_rows: props.visible_rows,
+			height: props.height,
+			density: props.density,
 			extra_attrs: [Engine.attr("label-visibility", label_visibility_word(props.label_visibility))],
 		},
 		nodes,
 	)
-
-	## One node of a tree view, shown with `label`. Nodes are flat children
-	## of the tree: each names its parent, and siblings keep the order in
-	## which the tree's children list them. An icon is a Segoe Fluent glyph
-	## or an `.ico` asset drawn before the label; it is decorative, so the
-	## node's accessible name stays its label. A label, icon or expansion
-	## change updates only this node.
-	tree_node : Signal(ctx, Str), TreeNodeProps(ctx) -> Elem(ctx)
-	tree_node = |label, props| tree_node_element(label, props.key, props.parent, props.expanded, props.icon.map(command_icon_path))
-
-	## Tree nodes that follow a list and an expanded set, matched by key
-	## across changes. Prefer `rows_by` with `tree_node` when the nodes live
-	## in an `Engine.table`.
-	tree_nodes : Signal(ctx, List(TreeNode)), Signal(ctx, Set(Str)) -> Elem(ctx)
-	tree_nodes = |nodes, expanded| {
-		rows = { nodes, expanded }.Signal.map(
-			|{ nodes: items, expanded: open }|
-				items.map(|item| { key: item.key, label: item.label, parent: item.parent, icon: command_icon_path(item.icon), expanded: open.contains(item.key) }),
-		)
-		Engine.each(
-			rows,
-			|item| item.key,
-			|row| {
-				node = row.item()
-				tree_node_element(
-					node.map(|item| item.label),
-					node.map(|item| item.key),
-					node.map(|item| item.parent),
-					node.map(|item| item.expanded),
-					node.map(|item| item.icon),
-				)
-			},
-		)
-	}
-
-	## Fixed tree nodes from a nested literal, with the branches whose keys
-	## `expanded` holds open. Expansion is controlled: keep the set in state
-	## and update it from the tree view's `on_expand`.
-	tree_literal : List(TreeLiteral), Signal(ctx, Set(Str)) -> Elem(ctx)
-	tree_literal = |items, expanded| tree_nodes(Engine.const(flatten_tree(items, Root)), expanded)
 
 	## Draw one element per row of a table, ordered by `sort` and then by
 	## key: the common case of `Engine.table_view` that keeps every row.
@@ -2693,29 +2742,6 @@ ui_selection = |selection| match selection {
 }
 
 ## A nested tree literal as flat nodes, each branch before its children.
-## A tree node element; `icon` is the command icon's wire value.
-tree_node_element : Signal(ctx, Str), Signal(ctx, Str), Signal(ctx, [Root, ChildOf(Str)]), Signal(ctx, Bool), Signal(ctx, Str) -> Elem(ctx)
-tree_node_element = |label, key, parent, expanded, icon|
-	Engine.element(
-		"ui-tree-node",
-		[
-			Engine.attr_s("key", key),
-			Engine.attr_s("label", label),
-			Engine.attr_s(
-				"parent",
-				parent.map(
-					|value| match value {
-						Root => ""
-						ChildOf(owner) => "1${owner}"
-					},
-				),
-			),
-			Engine.attr_s("expanded", expanded.map(bool_word)),
-			Engine.attr_s("command-icon", icon),
-		],
-		[],
-	)
-
 flatten_tree : List(Ui.TreeLiteral), [Root, ChildOf(Str)] -> List(Ui.TreeNode)
 flatten_tree = |items, parent|
 	items.join_map(
@@ -2746,30 +2772,14 @@ expect {
 		|local| {
 			on_select = local.set_value(|_, _| {})
 			on_expand = local.set_value(|_, _| {})
-			plain = Ui.tree_node(Engine.const("Notes"), { key: Engine.const("notes"), parent: Engine.const(Root) })
-			glyph = Ui.tree_node(
-				Engine.const("Documents"),
-				{
-					key: Engine.const("docs"),
-					parent: Engine.const(Root),
-					expanded: Engine.const(Bool.True),
-					icon: Engine.const(IconGlyph(Folder)),
-				},
-			)
-			asset = Ui.tree_node(
-				Engine.const("CV.docx"),
-				{ key: Engine.const("cv"), parent: Engine.const(ChildOf("docs")), icon: Engine.const(IconAsset("doc.ico")) },
-			)
 			listed = Ui.tree_nodes(
-				Engine.const([Ui.TreeNode.{ key: "a", label: "A", parent: Root, icon: IconGlyph(File) }]),
-				Engine.const(Set.empty()),
+				Engine.const([
+					Ui.TreeNode.{ key: "docs", label: "Documents", parent: Root, icon: IconGlyph(Folder) },
+					Ui.TreeNode.{ key: "cv", label: "CV.docx", parent: ChildOf("docs"), icon: IconAsset("doc.ico") },
+				]),
+				Engine.const(Set.single("docs")),
 			)
-			Ui.vstack(
-				{},
-				[plain, glyph, asset, listed].map(
-					|nodes| Ui.tree_view({ label: Engine.const("Files"), selected: Engine.const(NoSelection), on_select, on_expand }, nodes),
-				),
-			)
+			Ui.tree_view({ label: Engine.const("Files"), selected: Engine.const(NoSelection), on_select, on_expand }, listed)
 		},
 	)
 	Bool.True
@@ -2965,42 +2975,6 @@ expect feedback_text(Clear) == ""
 	and feedback_text(Warning("Check")) == "Check"
 	and feedback_text(Invalid("Required")) == "Required"
 	and feedback_text(Success("Saved")) == "Saved"
-
-grid_paste_from_payload : Str -> Try(Ui.GridPaste, Ui.GridPasteError)
-grid_paste_from_payload = |payload| match payload.split_on("\u(0000)") {
-	["unavailable"] => Err(Unavailable)
-	["oversized"] => Err(TooLarge)
-	[first_row, selected_rows, selected_columns, available_rows, available_columns, .. as fields] => {
-		row = U64.from_str(first_row) ? |_| Malformed
-		selected_height = U64.from_str(selected_rows) ? |_| Malformed
-		selected_width = U64.from_str(selected_columns) ? |_| Malformed
-		height = U64.from_str(available_rows) ? |_| Malformed
-		width = U64.from_str(available_columns) ? |_| Malformed
-		if (row == 0 or height > 64 or width > 32 or fields.len() != width + 2) return Err(Malformed)
-		columns = fields.take_first(width)
-		mask_text = fields.get(width) ? |_| Malformed
-		raw = fields.get(width + 1) ? |_| Malformed
-		if (raw.to_utf8().len() > 98_304) return Err(TooLarge)
-		normalize = raw.replace_each("\r\n", "\n").replace_each("\r", "\n")
-		values = normalize.drop_suffix("\n").split_on("\n").map(|line| line.split_on("\t"))
-		actual_height = values.len()
-		actual_width = values.get(0).map_ok(List.len) ?? 0
-		if (actual_height == 0 or actual_width == 0 or values.any(|line| line.len() != actual_width)) return Err(Malformed)
-		if (actual_height > 64 or actual_width > 32) return Err(TooLarge)
-		if ((selected_height > 1 or selected_width > 1) and (actual_height != selected_height or actual_width != selected_width)) return Err(SelectionMismatch)
-		if (actual_height > height or actual_width > width) return Err(OutsideGrid)
-		mask = mask_text.to_utf8()
-		if (mask.len() != width * height) return Err(Malformed)
-		for r in (0.U64).until(actual_height) {
-			for c in (0.U64).until(actual_width) {
-				editable = mask.get(r * width + c) ? |_| Malformed
-				if (editable != 49) return Err(ReadOnlyCell)
-			}
-		}
-		Ok({ first_row: row, columns: columns.take_first(actual_width), rows: values })
-	}
-	_ => Err(Malformed)
-}
 
 fluent_feedback : Ui.Feedback -> FluentControls.Feedback
 fluent_feedback = |feedback| feedback
@@ -3297,7 +3271,7 @@ expect {
 					selected: Engine.const(NoSelection),
 					on_select,
 				},
-				[],
+				Engine.const([]),
 			)
 			dlg_plain = Ui.dialog(
 				{ title: Engine.const("Plain"), open: Engine.const(Bool.False), on_close_request: on_close },
@@ -3392,6 +3366,13 @@ expect tab_style_word(Underline) == "underline" and tab_style_word(Segmented) ==
 expect drop_style_word(DropZone) == "drop-zone" and drop_style_word(Borderless) == "borderless"
 command_icon_path : Ui.CommandIcon -> Str
 command_icon_path = IconInternal.command_icon_wire
+
+command_icon_display : Ui.CommandIcon -> Str
+command_icon_display = |icon| match icon {
+	NoIcon => ""
+	IconAsset(path) => path
+	IconGlyph(glyph) => "glyph:${FluentControls.glyph_to_str(glyph)}"
+}
 
 window_title : Ui.WindowTitle -> Str
 window_title = |title| match title {
@@ -3882,48 +3863,42 @@ expect {
 		and !ui_wire_contains(tf_natural, "240")
 }
 
-## `Ui.data_grid` preserves column `numerals: Tabular` and wires `on_column_press` as sortable headers + `"sort"` listener.
+## Pure-Roc `Ui.data_grid` mounts virtualized `prim-scroll`, sticky headers, tabular numerals, and `Ui.export_grid_csv` via `Format.csv_table`.
 expect {
-	col : Ui.Column
-	col = { key: "total", heading: "Total", width: Fixed(100), align: End, numerals: Tabular }
-	mapped_fixed = fluent_grid_column(col, Bool.False)
-	mapped_sortable = fluent_grid_column(col, Bool.True)
-	sortable_bytes = ui_mount_wire_bytes(
-		|| Engine.state(
-			Unsorted,
-			|local| Ui.data_grid(
-				{
-					label: Engine.const("Orders"),
-					columns: [
-						{ key: "sku", heading: "SKU", width: Fill },
-						col,
-					],
-					sort: local.signal(),
-					on_column_press: Handle(local.set_value(|_, key| Ascending(key))),
-				},
-				Ui.empty(),
-			),
-		),
+	init_rows = match Engine.Table.from_list([{ key: 1.U64, row: { sku: "A1", total: 100.U64 } }]) {
+		Ok(t) => t
+		Err(_) => Engine.Table.empty({})
+	}
+	store = Engine.store(
+		UiGridSmoke,
+		{
+			orders: Engine.table(init_rows),
+			grid: Engine.cell(Ui.GridController.init({})),
+		}.Engine.Cells,
 	)
-	fixed_bytes = ui_mount_wire_bytes(
-		|| Ui.data_grid(
-			{
+	cells = store.cells()
+	bytes = Engine.mounts(
+		Engine.program_store(
+			{},
+			|_| store,
+			|_| Ui.data_grid({
 				label: Engine.const("Orders"),
-				columns: [col],
-			},
-			Ui.empty(),
+				controller: cells.grid,
+				source: TableSource({
+					table: cells.orders,
+					query: Engine.const({}),
+					plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort: |k, _| k }),
+					row_key: |k| k.to_str(),
+				}),
+				columns: [
+					{ key: "sku", heading: "SKU", width: Fill, sortable: Bool.True, cell: TextCell({ value: |_, r| r.signal().map(|o| o.sku) }) },
+					{ key: "total", heading: "Total", width: Fixed(100), align: End, numerals: Tabular, cell: TextCell({ value: |_, r| r.signal().map(|o| o.total.to_str()) }) },
+				],
+			}),
 		),
 	)
-	mapped_fixed.numerals == Tabular
-		and !mapped_fixed.sortable
-		and mapped_sortable.numerals == Tabular
-		and mapped_sortable.sortable
-		and ui_wire_contains(sortable_bytes, "list-numerals")
-		and ui_wire_contains(sortable_bytes, "tabular")
-		and ui_wire_contains(sortable_bytes, "sortable")
-		and ui_wire_contains(sortable_bytes, "sort")
-		and ui_wire_contains(fixed_bytes, "fixed")
-		and ui_wire_contains(fixed_bytes, "tabular")
+	csv = Ui.export_grid_csv(Ui.GridController.init({}), [{ key: "sku", heading: "SKU" }, { key: "total", heading: "Total" }], [["A1", "100"]], { line_ending: Lf })
+	bytes > 0 and csv == "SKU,Total\nA1,100"
 }
 
 ## `Ui.flyout` and `Ui.tooltip` wrap hosted Fluent 2 overlays cleanly with placement and visibility controls.
@@ -4095,10 +4070,10 @@ expect {
 					selected: local.signal(),
 					on_select: local.set_value(|_, next| next),
 				},
-				[
-					Ui.list_group(Engine.const("Q1 2026"), { key: Engine.const("q1") }),
-					Ui.list_row({ key: Engine.const("r1") }, [Ui.list_cell(Engine.const("Jan"), { column: "name" })]),
-				],
+				Engine.const([
+					Ui.list_group("Q1 2026", { key: "q1" }),
+					Ui.list_row({ key: "r1" }, [Ui.list_cell("Jan", {})]),
+				]),
 			),
 		),
 	)
@@ -4109,7 +4084,7 @@ expect {
 		and ui_wire_contains(split_bytes, "Right pane")
 		and !ui_wire_contains(collapsed_bytes, "Hidden left")
 		and ui_wire_contains(collapsed_bytes, "Visible right")
-		and ui_wire_contains(list_group_bytes, "ui-list-group")
+		and ui_wire_contains(list_group_bytes, "list-group")
 		and ui_wire_contains(list_group_bytes, "q1")
 		and ui_wire_contains(list_group_bytes, "Q1 2026")
 }

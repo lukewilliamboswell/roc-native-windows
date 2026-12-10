@@ -39,7 +39,6 @@ GrantHost := [].{
 	cmd! : () => U8
 	direct3d! : () => U8
 	files! : () => U8
-	grid! : () => U8
 
 	## Takes the granted origins: a 32-bit count, then each origin as
 	## `ServiceWire.put_str` writes it.

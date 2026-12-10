@@ -1153,12 +1153,11 @@ mod tests {
     }
 
     #[test]
-    fn synth_tag_is_distinct_from_choice_collection_and_text_run_tags() {
+    fn synth_tag_is_distinct_from_choice_and_text_run_tags() {
         let bar = split_synth_id(42, SLOT_BAR);
         assert!(is_synth_split_node(bar));
         assert!(!is_synth_split_node(NodeId(42)));
         assert!(!crate::scene::choice::is_synth_choice_node(bar));
-        assert!(!crate::scene::collections::is_synth_collection_node(bar));
         assert_eq!(bar.0 & (1 << 63), 0);
         assert_eq!(bar.0 & (1 << 62), 0);
         assert_eq!(bar.0 & (1 << 61), 0);

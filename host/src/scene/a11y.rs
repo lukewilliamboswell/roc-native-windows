@@ -33,8 +33,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{OBJID_CLIENT, PostMessageW};
 
 use crate::scene::IcuWordBreaker;
 use crate::scene::uia_ext::{
-    ActionDispatch, HostProviderHook, RealizeBroker, SendProvider, UiaSidecarSnapshot,
-    raise_notification_event, stable_hash_to_i32,
+    ActionDispatch, FindItemBroker, HostProviderHook, RealizeBroker, SendProvider,
+    UiaSidecarSnapshot, raise_notification_event, stable_hash_to_i32,
 };
 use crate::win32::SCENE_A11Y_ACTION;
 
@@ -187,6 +187,7 @@ struct A11yShellInner {
     pending_actions: Arc<Mutex<VecDeque<ActionRequest>>>,
     snapshot: Arc<RwLock<UiaSidecarSnapshot>>,
     realize_broker: Arc<RealizeBroker>,
+    find_broker: Arc<FindItemBroker>,
     pending_announcements: Vec<(Option<IRawElementProviderSimple>, A11yAnnouncement)>,
 }
 
@@ -197,8 +198,8 @@ impl A11yShellInner {
         };
         snap.stable_ids.clone_from(&sidecar.stable_ids);
         snap.scroll_metrics.clone_from(&sidecar.scroll_metrics);
-        // Preserve host-registered `virtual_collections` and `controller_for`,
-        // merging any sidecar-supplied virtual collections if present.
+        // Merge sidecar-built virtual collections (pure-Roc virtualized `prim-scroll`
+        // containers) while keeping any host-registered snapshots (e.g. unit tests).
         for (&ak_id, vc) in &sidecar.virtual_collections {
             snap.virtual_collections.insert(ak_id, Arc::clone(vc));
         }
@@ -455,6 +456,7 @@ impl Drop for A11yShell {
     fn drop(&mut self) {
         if let Ok(inner) = self.inner.try_borrow() {
             inner.realize_broker.cancel_all();
+            inner.find_broker.cancel_all();
         }
         if self.hwnd.is_null() {
             return;
@@ -479,6 +481,7 @@ impl A11yShell {
         let pending_actions = Arc::new(Mutex::new(VecDeque::new()));
         let snapshot = Arc::new(RwLock::new(UiaSidecarSnapshot::default()));
         let realize_broker = Arc::new(RealizeBroker::new(ui_thread_id));
+        let find_broker = Arc::new(FindItemBroker::new(ui_thread_id));
 
         let hwnd_raw = hwnd as usize;
         let dispatch_queue = Arc::clone(&pending_actions);
@@ -490,6 +493,7 @@ impl A11yShell {
             hwnd,
             Arc::clone(&snapshot),
             Arc::clone(&realize_broker),
+            Arc::clone(&find_broker),
             dispatch_action,
         ));
         let handler = QueuedActionHandler {
@@ -509,6 +513,7 @@ impl A11yShell {
             pending_actions,
             snapshot,
             realize_broker,
+            find_broker,
             pending_announcements: Vec::new(),
         }));
         if !hwnd.is_null() {
@@ -593,12 +598,18 @@ impl A11yShell {
 
     /// Wake any thread waiting in `IVirtualizedItemProvider::Realize()` for
     /// `(container_node, row_index)` after the row has been materialized and synced.
-    #[allow(dead_code)] // Wired by Phase 4 collection realization integration.
     pub(crate) fn notify_realize_complete(&self, container_node: NodeId, row_index: usize) {
         if let Ok(inner) = self.inner.try_borrow() {
             inner
                 .realize_broker
                 .notify_complete(scene_to_a11y_id(container_node), row_index);
+        }
+    }
+
+    /// Wake any thread waiting in `IItemContainerProvider::FindItemByProperty` for `seq`.
+    pub(crate) fn notify_find_complete(&self, seq: u64, entry: Option<host_a11y::VirtualRowEntry>) {
+        if let Ok(inner) = self.inner.try_borrow() {
+            inner.find_broker.notify_complete(seq, entry);
         }
     }
 
@@ -2091,6 +2102,7 @@ mod tests {
             .map(|i| VirtualRowEntry {
                 row_index: i,
                 stable_slot: (i as u32) + 1,
+                stable_key: None,
                 key: format!("row-{i}"),
                 name: format!("Row {i}"),
                 cell_values: vec![

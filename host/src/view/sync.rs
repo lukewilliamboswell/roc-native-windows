@@ -994,18 +994,7 @@ fn validate_pure_primitive(tree: &Tree, key: Key) -> Result<()> {
     }
     let is_scene_data_tag = matches!(
         tag.as_str(),
-        "" | "ui-choice"
-            | "ui-list-column"
-            | "ui-list-group"
-            | "ui-list-row"
-            | "ui-list-cell"
-            | "ui-tree-item"
-            | "ui-tree-node"
-            | "ui-grid-column"
-            | "ui-grid-row"
-            | "ui-grid-cell"
-            | "ui-image-raster"
-            | "ui-shader-raster"
+        "" | "ui-choice" | "ui-image-raster" | "ui-shader-raster"
     );
     if !is_scene_data_tag && !crate::scene::is_primitive_tag(tag) {
         return Err(format!("unsupported native control {tag}"));

@@ -1933,10 +1933,6 @@ unsafe extern "C" {
     /// Roc signature: {} => U8
     pub fn roc_windows_register_files() -> u8;
 
-    /// Hosted symbol for GrantHost.grid!
-    /// Roc signature: {} => U8
-    pub fn roc_windows_register_grid() -> u8;
-
     /// Hosted symbol for GrantHost.http!
     /// Roc signature: List(U8) => U8
     /// Owned arguments. Release each exactly once before returning, unless it is

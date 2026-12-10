@@ -70,7 +70,6 @@ platform ""
 		"roc_windows_register_cmd": GrantHost.cmd!,
 		"roc_windows_register_direct3d": GrantHost.direct3d!,
 		"roc_windows_register_files": GrantHost.files!,
-		"roc_windows_register_grid": GrantHost.grid!,
 		"roc_windows_register_http": GrantHost.http!,
 		"roc_windows_register_image_codecs": GrantHost.image_codecs!,
 		"roc_windows_register_notifications": GrantHost.notifications!,

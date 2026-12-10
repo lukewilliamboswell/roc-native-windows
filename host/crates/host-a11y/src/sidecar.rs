@@ -29,6 +29,9 @@ pub const CUSTOM_ACTION_SCROLL_TO_PERCENT: i32 = 5;
 /// Custom AccessKit action ID for scrolling by discrete steps (`IScrollProvider::Scroll`).
 pub const CUSTOM_ACTION_SCROLL_BY_AMOUNT: i32 = 6;
 
+/// Custom AccessKit action ID for searching off-screen virtualized rows (`IItemContainerProvider::FindItemByProperty`).
+pub const CUSTOM_ACTION_FIND_ITEM: i32 = 7;
+
 /// Discrete scroll step matching Win32 UIA `ScrollAmount`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ScrollAmount {
@@ -143,6 +146,8 @@ impl ScrollA11yMetrics {
 pub struct VirtualRowEntry {
     pub row_index: usize,
     pub stable_slot: u32,
+    /// Optional explicit `a11y-stable-key` string matching the materialized scene node.
+    pub stable_key: Option<String>,
     pub key: String,
     pub name: String,
     pub cell_values: Vec<String>,
@@ -269,6 +274,26 @@ pub fn encode_scroll_by_amount_request(
                 vertical.as_wire()
             )
             .into(),
+        )),
+    }
+}
+
+/// Build an `ActionRequest` carrying `CUSTOM_ACTION_FIND_ITEM` for an off-screen lookup.
+#[must_use]
+pub fn encode_find_item_request(
+    target_node: AkNodeId,
+    seq: u64,
+    property: &str,
+    start_after_row: Option<usize>,
+    value: &str,
+) -> ActionRequest {
+    let start_str = start_after_row.map_or_else(String::new, |r| r.to_string());
+    ActionRequest {
+        action: Action::CustomAction,
+        target_tree: TreeId::ROOT,
+        target_node,
+        data: Some(ActionData::Value(
+            format!("{CUSTOM_ACTION_FIND_ITEM}:{seq}\0{property}\0{start_str}\0{value}").into(),
         )),
     }
 }

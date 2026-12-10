@@ -16,12 +16,13 @@ main = Engine.program_store(
 	|boot| view(Bench.from_boot(boot)),
 )
 
-grants = Grants.use([Grants.image_codecs, Grants.direct3d, Grants.grid])
+grants = Grants.use([Grants.image_codecs, Grants.direct3d])
 
 store = Engine.store(
 	BenchRoom,
 	{
 		items: Engine.table(Engine.Table.empty({})),
+		grid: Engine.cell(Ui.GridController.init({ target: "bench-grid" })),
 		query: Engine.cell({ reverse: Bool.False, evens: Bool.False }),
 		shown: Engine.cell(Bool.True),
 		dark: Engine.cell(Bool.False),
@@ -111,54 +112,71 @@ scenario = |config| match config.scenario {
 			on_select: Engine.does([]),
 			visible_rows: 12,
 		},
-		[
-			rows(
-				|key, row| Ui.list_row(
-					{ key: key.map(U64.to_str) },
-					[
-						Ui.list_cell(item_label(key, row), { column: "item" }),
-						Ui.list_cell(row.signal().map(U64.to_str), { column: "revision" }),
-					],
-				),
-			),
-		],
-	)
-	Grid => Ui.data_grid(
-		{
-			label: "Cells",
-			columns: [
-				{ key: "item", heading: "Item" },
-				{ key: "revision", heading: "Revision", width: Fixed(80) },
-				{ key: "double", heading: "Double", width: Fixed(80) },
-				{ key: "parity", heading: "Parity", width: Fixed(80) },
-			],
-			visible_rows: 12,
-		},
-		rows(
-			|key, row| Ui.grid_row([
-				Ui.grid_cell(item_label(key, row), { column: "item" }),
-				Ui.grid_cell(row.signal().map(U64.to_str), { column: "revision" }),
-				Ui.grid_cell(row.signal().map(|value| (value * 2).to_str()), { column: "double" }),
-				Ui.grid_cell(row.signal().map(|value| if (value % 2 == 0) "even" else "odd"), { column: "parity" }),
-			]),
+		ordered().map(
+			|entries| {
+				var $rows = List.with_capacity(entries.len())
+				for entry in entries {
+					$rows = $rows.append(
+						Ui.list_row(
+							{ key: entry.key.to_str() },
+							[
+								Ui.list_cell(Bench.label(entry.key, entry.row), {}),
+								Ui.list_cell(entry.row.to_str(), {}),
+							],
+						),
+					)
+				}
+				$rows
+			},
 		),
 	)
+	Grid => Ui.data_grid({
+		label: "Cells",
+		controller: cells.grid,
+		source: TableSource({
+			table: cells.items,
+			query: cells.query.signal(),
+			plan: Bench.plan,
+			row_key: U64.to_str,
+		}),
+		columns: [
+			{
+				key: "item",
+				heading: "Item",
+				width: Fill,
+				cell: TextCell({ value: |key, row| item_label(key, row) }),
+			},
+			{
+				key: "revision",
+				heading: "Revision",
+				width: Fixed(80),
+				cell: TextCell({ value: |_, row| row.signal().map(U64.to_str) }),
+			},
+			{
+				key: "double",
+				heading: "Double",
+				width: Fixed(80),
+				cell: TextCell({ value: |_, row| row.signal().map(|value| (value * 2).to_str()) }),
+			},
+			{
+				key: "parity",
+				heading: "Parity",
+				width: Fixed(80),
+				cell: TextCell({ value: |_, row| row.signal().map(|value| if (value % 2 == 0) "even" else "odd") }),
+			},
+		],
+		visible_rows: 12,
+	})
 	Tree => branches(
 		Ui.tree_nodes(
-			ordered().map(|entries| Bench.tree_order(entries).map(Bench.tree_node)),
+			ordered().map(|entries| bench_tree_nodes(Bench.tree_order(entries))),
 			{ shown: cells.shown.signal(), entries: ordered() }.Signal.map(|{ shown, entries }| if (shown) Bench.branches(entries) else Set.empty()),
 		),
 	)
 	TreeTable => branches(
-		rows(
-			|key, row| Ui.tree_node(
-				item_label(key, row),
-				{
-					key: key.map(U64.to_str),
-					parent: key.map(Bench.parent),
-					expanded: { key, shown: cells.shown.signal() }.Signal.map(|{ key: index, shown }| shown and Bench.is_branch(index)),
-				},
-			),
+		Ui.tree_nodes(
+			ordered().map(bench_tree_nodes),
+			{ shown: cells.shown.signal(), entries: ordered() }.Signal.map(|{ shown, entries }| if (shown) Bench.branches(entries) else Set.empty()),
 		),
 	)
 	Combo => options(Ui.options_s(ordered().map(|entries| entries.map(|entry| { key: entry.key.to_str(), label: Bench.label(entry.key, entry.row) }))))
@@ -343,6 +361,15 @@ branches = |nodes| Ui.tree_view(
 	},
 	nodes,
 )
+
+bench_tree_nodes : List({ key : U64, row : U64 }) -> List(Ui.TreeNode)
+bench_tree_nodes = |entries| {
+	var $out = List.with_capacity(entries.len())
+	for entry in entries {
+		$out = $out.append(Bench.tree_node(entry))
+	}
+	$out
+}
 
 ## The combo scenarios' combo box.
 options = |choices| Ui.combo_box({ label: "Options", selected: Engine.const(NoSelection), on_select: Engine.does([]) }, choices)

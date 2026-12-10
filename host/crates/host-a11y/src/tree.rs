@@ -1,6 +1,7 @@
 //! Pure `A11yTree` diff engine and `ActionRequest` -> `SceneAction` translator.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use accesskit::{
     Action, ActionData, ActionRequest, Affine as AkAffine, CustomAction, Invalid, Live, Node,
@@ -13,10 +14,10 @@ use host_scene::{
 
 use crate::bridge::ParleyAccessBridge;
 use crate::sidecar::{
-    A11ySidecar, CUSTOM_ACTION_ADD_TO_SELECTION, CUSTOM_ACTION_REALIZE_ROW,
-    CUSTOM_ACTION_REMOVE_FROM_SELECTION, CUSTOM_ACTION_SCROLL_BY_AMOUNT,
+    A11ySidecar, CUSTOM_ACTION_ADD_TO_SELECTION, CUSTOM_ACTION_FIND_ITEM,
+    CUSTOM_ACTION_REALIZE_ROW, CUSTOM_ACTION_REMOVE_FROM_SELECTION, CUSTOM_ACTION_SCROLL_BY_AMOUNT,
     CUSTOM_ACTION_SCROLL_TO_PERCENT, CUSTOM_ACTION_SELECT, ScrollA11yMetrics, ScrollAmount,
-    stable_key_hash,
+    VirtualCollectionSnapshot, VirtualRowEntry, stable_key_hash,
 };
 
 /// Reserved `accesskit::NodeId` for the top-level window root.
@@ -152,6 +153,14 @@ pub enum SceneAction {
         node: NodeId,
         horizontal: ScrollAmount,
         vertical: ScrollAmount,
+    },
+    /// Search off-screen virtualized rows (`IItemContainerProvider::FindItemByProperty`).
+    FindItem {
+        node: NodeId,
+        seq: u64,
+        property: String,
+        start_after: Option<usize>,
+        value: String,
     },
 }
 
@@ -716,12 +725,114 @@ impl A11yTree {
                     role,
                     Role::Grid | Role::Table | Role::TreeGrid | Role::List | Role::Tree
                 )
-                && !sidecar.scroll_metrics.contains_key(&ak_id)
-                && let Some(child_metrics) = exposed
-                    .iter()
-                    .find_map(|&cid| sidecar.scroll_metrics.get(&scene_to_a11y_id(cid)).copied())
             {
-                sidecar.scroll_metrics.insert(ak_id, child_metrics);
+                if !sidecar.scroll_metrics.contains_key(&ak_id)
+                    && let Some(child_metrics) = exposed.iter().find_map(|&cid| {
+                        sidecar.scroll_metrics.get(&scene_to_a11y_id(cid)).copied()
+                    })
+                {
+                    sidecar.scroll_metrics.insert(ak_id, child_metrics);
+                }
+                if let Some(scroll_cid) = exposed
+                    .iter()
+                    .copied()
+                    .find(|&cid| scene.node(cid).is_some_and(|n| n.kind == NodeKind::Scroll))
+                {
+                    let virtual_info = scene.node(scroll_cid).and_then(|sn| {
+                        sn.scroll_props.is_virtual().then(|| {
+                            (
+                                sn.scroll_props.virtual_count.unwrap_or(0) as usize,
+                                sn.scroll_props.virtual_window_start as usize,
+                                sn.children.clone(),
+                            )
+                        })
+                    });
+                    if let Some((total_rows, window_start, scroll_children)) = virtual_info {
+                        if a11y.row_count.is_none() {
+                            ak_node.set_row_count(total_rows);
+                        }
+                        let mut col_headings: HashMap<usize, String> = HashMap::new();
+                        collect_column_headings(scene, &exposed, out, &mut col_headings);
+                        let col_count = a11y.col_count.unwrap_or_else(|| col_headings.len().max(1));
+
+                        let mut snap_rows = Vec::new();
+                        let mut body_ordinal = 0usize;
+                        for &sc_cid in &scroll_children {
+                            let Some(sc_node) = scene.node(sc_cid) else {
+                                continue;
+                            };
+                            if !is_exposed(sc_node) {
+                                continue;
+                            }
+                            if sc_node.layout_props.sticky.top || sc_node.layout_props.sticky.bottom
+                            {
+                                continue;
+                            }
+                            let logical_row = window_start.saturating_add(body_ordinal);
+                            body_ordinal = body_ordinal.saturating_add(1);
+
+                            let row_ak_id = scene_to_a11y_id(sc_cid);
+                            let mut row_name = String::new();
+                            let mut row_selected = false;
+                            let row_stable_key = sc_node.a11y.stable_key.clone();
+                            let effective_row = sc_node.a11y.row_index.unwrap_or(logical_row);
+                            if let Some(row_ak) = out.get_mut(&row_ak_id) {
+                                if row_ak.row_index().is_none() {
+                                    row_ak.set_row_index(effective_row);
+                                }
+                                if row_ak.row_count().is_none()
+                                    && matches!(row_ak.role(), Role::Row)
+                                {
+                                    row_ak.set_row_count(total_rows);
+                                }
+                                if let Some(lbl) = row_ak.label() {
+                                    row_name = lbl.to_owned();
+                                }
+                                row_selected = row_ak.is_selected().unwrap_or(false);
+                            }
+
+                            let mut cell_values: Vec<String> = Vec::new();
+                            stamp_row_cells(
+                                scene,
+                                sc_cid,
+                                effective_row,
+                                total_rows,
+                                col_count,
+                                &col_headings,
+                                out,
+                                &mut cell_values,
+                            );
+                            if row_name.is_empty()
+                                && let Some(first_val) = cell_values.first()
+                            {
+                                row_name.clone_from(first_val);
+                                if let Some(row_ak) = out.get_mut(&row_ak_id) {
+                                    row_ak.set_label(row_name.clone());
+                                }
+                            }
+                            let key = row_stable_key.as_deref().unwrap_or(&row_name).to_owned();
+                            snap_rows.push(VirtualRowEntry {
+                                row_index: effective_row,
+                                stable_slot: effective_row as u32,
+                                stable_key: row_stable_key,
+                                key,
+                                name: row_name,
+                                cell_values,
+                                selected: row_selected,
+                            });
+                        }
+
+                        sidecar.virtual_collections.insert(
+                            ak_id,
+                            Arc::new(VirtualCollectionSnapshot {
+                                generation: 1,
+                                total_rows,
+                                column_count: col_count,
+                                rows: snap_rows,
+                            }),
+                        );
+                    }
+                }
             }
             // Virtualized tree views lay out rows as flat siblings tagged with
             // `a11y-level` (`1`, `2`, ...). Reconstruct the parent-child
@@ -1000,19 +1111,27 @@ impl A11yTree {
                 {
                     return;
                 }
-                if let Some((cur_x, cur_y, content_w, content_h, view_w, view_h)) = scene
-                    .node(*node)
-                    .filter(|n| n.kind == NodeKind::Scroll)
-                    .map(|n| {
-                        (
-                            n.scroll_x,
-                            n.scroll_y,
-                            n.content_w,
-                            n.content_h,
-                            n.abs_rect.width().max(0.0),
-                            n.abs_rect.height().max(0.0),
-                        )
-                    })
+                let scroll_target = scene.node(*node).and_then(|n| {
+                    if n.kind == NodeKind::Scroll {
+                        Some(*node)
+                    } else {
+                        n.children.iter().copied().find(|&cid| {
+                            scene.node(cid).is_some_and(|c| c.kind == NodeKind::Scroll)
+                        })
+                    }
+                });
+                if let Some(scroll_id) = scroll_target
+                    && let Some((cur_x, cur_y, content_w, content_h, view_w, view_h)) =
+                        scene.node(scroll_id).map(|n| {
+                            (
+                                n.scroll_x,
+                                n.scroll_y,
+                                n.content_w,
+                                n.content_h,
+                                n.abs_rect.width().max(0.0),
+                                n.abs_rect.height().max(0.0),
+                            )
+                        })
                 {
                     let max_x = (content_w - view_w).max(0.0);
                     let max_y = (content_h - view_h).max(0.0);
@@ -1020,7 +1139,7 @@ impl A11yTree {
                         horizontal.map_or(cur_x, |pct| (pct.clamp(0.0, 100.0) / 100.0) * max_x);
                     let next_y =
                         vertical.map_or(cur_y, |pct| (pct.clamp(0.0, 100.0) / 100.0) * max_y);
-                    scene.scroll_to(*node, next_x, next_y);
+                    scene.scroll_to(scroll_id, next_x, next_y);
                 }
                 let fmt_opt = |v: Option<f64>| match v {
                     Some(p) if p.is_finite() => format_numeric(p.clamp(0.0, 100.0)),
@@ -1045,10 +1164,17 @@ impl A11yTree {
                 {
                     return;
                 }
-                if let Some((cur_x, cur_y, view_w, view_h)) = scene
-                    .node(*node)
-                    .filter(|n| n.kind == NodeKind::Scroll)
-                    .map(|n| {
+                let scroll_target = scene.node(*node).and_then(|n| {
+                    if n.kind == NodeKind::Scroll {
+                        Some(*node)
+                    } else {
+                        n.children.iter().copied().find(|&cid| {
+                            scene.node(cid).is_some_and(|c| c.kind == NodeKind::Scroll)
+                        })
+                    }
+                });
+                if let Some(scroll_id) = scroll_target
+                    && let Some((cur_x, cur_y, view_w, view_h)) = scene.node(scroll_id).map(|n| {
                         (
                             n.scroll_x,
                             n.scroll_y,
@@ -1059,7 +1185,7 @@ impl A11yTree {
                 {
                     let dx = f64::from(scroll_amount_delta(*horizontal, view_w));
                     let dy = f64::from(scroll_amount_delta(*vertical, view_h));
-                    scene.scroll_to(*node, (cur_x + dx).max(0.0), (cur_y + dy).max(0.0));
+                    scene.scroll_to(scroll_id, (cur_x + dx).max(0.0), (cur_y + dy).max(0.0));
                 }
                 scene.push_a11y_action(
                     *node,
@@ -1069,6 +1195,21 @@ impl A11yTree {
                         vertical.as_wire()
                     ),
                 );
+            }
+            SceneAction::FindItem {
+                node,
+                seq,
+                property,
+                start_after,
+                value,
+            } => {
+                if scene.is_live_in_tree(*node) {
+                    let start_str = start_after.map_or_else(String::new, |r| r.to_string());
+                    scene.push_a11y_action(
+                        *node,
+                        format!("find-item:{seq}\0{property}\0{start_str}\0{value}"),
+                    );
+                }
             }
         }
     }
@@ -1218,6 +1359,25 @@ fn translate_custom_action(node: NodeId, data: &ActionData) -> Option<SceneActio
                         vertical,
                     })
                 }
+                CUSTOM_ACTION_FIND_ITEM => {
+                    let mut parts = rest?.splitn(4, '\0');
+                    let seq = parts.next()?.trim().parse::<u64>().ok()?;
+                    let property = parts.next()?.to_owned();
+                    let start_raw = parts.next()?.trim();
+                    let start_after = if start_raw.is_empty() {
+                        None
+                    } else {
+                        Some(start_raw.parse::<usize>().ok()?)
+                    };
+                    let value = parts.next()?.to_owned();
+                    Some(SceneAction::FindItem {
+                        node,
+                        seq,
+                        property,
+                        start_after,
+                        value,
+                    })
+                }
                 _ => None,
             }
         }
@@ -1349,6 +1509,132 @@ fn format_numeric(n: f64) -> String {
     } else {
         format!("{n}")
     }
+}
+
+/// Collect `Role::ColumnHeader` labels keyed by `column_index` inside a grid/table subtree.
+fn collect_column_headings(
+    scene: &Scene,
+    roots: &[NodeId],
+    out: &HashMap<AkNodeId, Node>,
+    headings: &mut HashMap<usize, String>,
+) {
+    let mut stack: Vec<NodeId> = roots.to_vec();
+    while let Some(id) = stack.pop() {
+        let Some(node) = scene.node(id) else {
+            continue;
+        };
+        if !is_exposed(node) {
+            continue;
+        }
+        let ak_id = scene_to_a11y_id(id);
+        if let Some(ak) = out.get(&ak_id) {
+            if ak.role() == Role::ColumnHeader {
+                let col_idx = ak.column_index().unwrap_or(headings.len());
+                if let Some(lbl) = ak.label() {
+                    headings.insert(col_idx, lbl.to_owned());
+                }
+                continue;
+            }
+            if matches!(
+                ak.role(),
+                Role::Grid | Role::Table | Role::TreeGrid | Role::List | Role::Tree
+            ) {
+                continue;
+            }
+        }
+        for &cid in node.children.iter().rev() {
+            stack.push(cid);
+        }
+    }
+}
+
+/// Propagate logical `row_index`, `row_count`, `col_count`, and canonical cell label
+/// (`"<heading>, Row <row+1>"`) onto `Role::Cell` descendants of a virtualized row,
+/// and collect cell values in column order for `VirtualRowEntry`.
+#[allow(clippy::too_many_arguments)]
+fn stamp_row_cells(
+    scene: &Scene,
+    row_id: NodeId,
+    row_index: usize,
+    total_rows: usize,
+    total_cols: usize,
+    col_headings: &HashMap<usize, String>,
+    out: &mut HashMap<AkNodeId, Node>,
+    cell_values: &mut Vec<String>,
+) {
+    let mut stack: Vec<NodeId> = scene
+        .node(row_id)
+        .map(|n| n.children.iter().copied().rev().collect())
+        .unwrap_or_default();
+    let mut cell_ord = 0usize;
+    while let Some(id) = stack.pop() {
+        let Some(node) = scene.node(id) else {
+            continue;
+        };
+        if !is_exposed(node) {
+            continue;
+        }
+        let ak_id = scene_to_a11y_id(id);
+        let is_cell = out.get(&ak_id).is_some_and(|ak| ak.role() == Role::Cell);
+        if is_cell {
+            let col_idx = out
+                .get(&ak_id)
+                .and_then(Node::column_index)
+                .unwrap_or(cell_ord);
+            cell_ord = cell_ord.saturating_add(1);
+            let value_text = out
+                .get(&ak_id)
+                .and_then(|ak| ak.value().map(str::to_owned))
+                .unwrap_or_else(|| first_text_in_subtree(scene, id));
+            if let Some(ak) = out.get_mut(&ak_id) {
+                if ak.row_index().is_none() {
+                    ak.set_row_index(row_index);
+                }
+                if ak.column_index().is_none() {
+                    ak.set_column_index(col_idx);
+                }
+                if ak.row_count().is_none() {
+                    ak.set_row_count(total_rows);
+                }
+                if ak.column_count().is_none() {
+                    ak.set_column_count(total_cols);
+                }
+                if ak.label().is_none_or(str::is_empty) {
+                    let heading = col_headings.get(&col_idx).map_or("", String::as_str);
+                    let cell_label = if heading.is_empty() {
+                        format!("Row {}, Column {}", row_index + 1, col_idx + 1)
+                    } else {
+                        format!("{heading}, Row {}", row_index + 1)
+                    };
+                    ak.set_label(cell_label);
+                }
+            }
+            if cell_values.len() <= col_idx {
+                cell_values.resize(col_idx + 1, String::new());
+            }
+            cell_values[col_idx] = value_text;
+            continue;
+        }
+        for &cid in node.children.iter().rev() {
+            stack.push(cid);
+        }
+    }
+}
+
+fn first_text_in_subtree(scene: &Scene, root: NodeId) -> String {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let Some(node) = scene.node(id) else {
+            continue;
+        };
+        if node.kind == NodeKind::Text && !node.text_content.is_empty() {
+            return node.text_content.clone();
+        }
+        for &cid in node.children.iter().rev() {
+            stack.push(cid);
+        }
+    }
+    String::new()
 }
 
 #[cfg(test)]

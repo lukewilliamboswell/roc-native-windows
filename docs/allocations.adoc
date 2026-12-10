@@ -34,7 +34,7 @@ the sealed grant table.
 [cols="2,4,2",options="header"]
 |===
 | Subsystem | Names | Numbers
-| Core features | `clipboard` 1, `direct3d` 2, `files` 3, `grid` 4, `http` 5, `image_codecs` 6, `taskbar` 7, `workers` 8 | 1–8
+| Core features | `clipboard` 1, `direct3d` 2, `files` 3, _(4 retired: `grid`, pure-Roc in 0.4.0)_, `http` 5, `image_codecs` 6, `taskbar` 7, `workers` 8 | 1–8
 | Workers and waits | Reserved (waiting extends `workers`) | 9–11
 | Host-owned handles | Reserved (test-only probe if needed) | 12–15
 | TCP and TLS | `tcp` 16 (TLS links with `tcp`) | 16–23

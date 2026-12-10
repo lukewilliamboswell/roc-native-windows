@@ -398,7 +398,6 @@ package and build commands.
 | `Grants.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.
 | `Grants.direct3d` | Shader views and their image textures. Includes image codecs.
 | `Grants.files` | Native file and folder pickers, drops, file operations, and folder listings (`Files`).
-| `Grants.grid` | Editable data grids with their accessibility provider.
 | `Grants.http({ origins })` | Native HTTP requests (`Engine.http`) to exactly the origins listed.
 | `Grants.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
 | `Grants.taskbar` | Progress on the Windows taskbar button.

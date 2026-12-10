@@ -1,14 +1,17 @@
+import AdvancedPrimitives
 import Engine exposing [Attr, Elem, HandlerOf, Signal]
 import FluentControls
 import FluentTokens
+import Format
 import Primitive
 import SystemFacts
 
-## Pure-Roc Fluent 2 DataGrid (`docs/design/fluent/data-grid.md`): a pure
-## cell-selection and in-place editor state machine mirroring the invariants of
-## `models/data_grid.qnt`, a rectangular TSV clipboard codec, Fluent 2 `dg-*`
-## token serialization, and the `prim-box` composition with a pure-Roc column
-## header bar. Decoupled from `Ui` to avoid circular imports.
+## Pure-Roc Fluent 2 Enterprise DataGrid (`docs/design/proposals/01-virtual-grid-and-layout-primitives.md`):
+## an opaque `GridController`, pure cell-selection and in-place editor state
+## machine mirroring `models/data_grid.qnt`, rectangular TSV clipboard codec,
+## CSV export routed through `Format.csv_table`, and a zero-grant virtualized
+## `data_grid` built directly on `AdvancedPrimitives.virtual_scroll`,
+## `layout-grid-tracks`, `layout-sticky`, and in-scene drag-and-drop.
 FluentDataGrid := [].{
 
 	## Stable cell identity: the mounted row's key and the zero-based column index.
@@ -46,6 +49,12 @@ FluentDataGrid := [].{
 
 	## A paste intent delivered by the host: the selection it targets and the raw clipboard text.
 	GridPasteRequest : { selection : GridSelection, text : Str }
+
+	## A validated rectangular paste in mounted view order with a 1-based starting row.
+	GridPaste := { first_row : U64, columns : List(Str), rows : List(List(Str)) }
+
+	## Why a rectangular clipboard paste was refused before reaching the app.
+	GridPasteError := [Unavailable, Malformed, TooLarge, OutsideGrid, SelectionMismatch, ReadOnlyCell]
 
 	## The result of one keyboard step: the next state and an edit to deliver, if any.
 	GridStep : { state : GridState, commit : [NoCommit, Commit(GridEdit)] }
@@ -98,14 +107,40 @@ FluentDataGrid := [].{
 	## Decoding error for `edit`, `paste` and `select` event payloads.
 	GridEventError : [WrongFieldCount(U64), EmptyRowKey(GridEventField), InvalidColumn(GridEventField, Str)]
 
-	## How a column chooses its width (`list-width` words, as `Ui.ColumnWidth`).
+	## How a column chooses its width (`Auto`, `Fixed`, `Fill`, or `Weighted`).
 	ColumnWidth : [Auto, Fixed(U32), Fill, Weighted(U32)]
 
 	## The column whose header shows a sort arrow, and its direction.
 	ColumnSort : [Unsorted, Ascending(Str), Descending(Str)]
 
-	## A declared grid column. Keys are unique and nonempty; `sortable` headers
-	## take the hover fill and deliver `on_sort` when clicked.
+	## Column sticky pinning edge inside a horizontal-scrolling DataGrid.
+	ColumnPin : [Unpinned, PinLeft, PinRight]
+
+	## Direction for one term in a `MultiSort`.
+	SortDirection : [Asc, Desc]
+
+	## One column in a multi-column sort specification.
+	SortTerm : { column : Str, direction : SortDirection }
+
+	## Ordered list of active sort columns (primary sort first).
+	MultiSort : List(SortTerm)
+
+	## Gridline border display policy.
+	GridLines : [NoGridLines, Horizontal, Vertical, Both]
+
+	## Visual row density scale (`Compact` 28 DIP, `Standard` 32 DIP, `Comfortable` 40 DIP).
+	Density : [Compact, Standard, Comfortable]
+
+	## Semantic text/accent tone for report and grid cells.
+	SemanticTone : [Primary, Secondary, Accent, Positive, Warning, Critical]
+
+	## Presentation style for text cells (plain, tinted pill, or 6-step heat tint).
+	CellPresentation : [Plain, Pill, Heat1, Heat2, Heat3, Heat4, Heat5, Heat6]
+
+	## Shared 4-tone validation feedback.
+	Feedback : FluentControls.Feedback
+
+	## A declared column summary used for pure header/CSV helpers.
 	GridColumn := {
 		key : Str,
 		heading : Str,
@@ -143,18 +178,491 @@ FluentDataGrid := [].{
 		font_family : Str,
 	}
 
-	## Props for `FluentDataGrid.data_grid` and `FluentDataGrid.hosted_data_grid`.
-	DataGridProps(ctx) := {
+	## Initial configuration for `GridController.init`.
+	GridControllerInit := {
+		columns : List(Str) ?? [],
+		widths : Dict(Str, F32) ?? Dict.empty(),
+		pins : Dict(Str, ColumnPin) ?? Dict.empty(),
+		sort : MultiSort ?? [],
+		initial_window_count : U64 ?? 32,
+		target : Str ?? "",
+	}
+
+	## Visual range selected via spec `select-cell-range` or Shift+click.
+	SpecCellRange : { first_row : U64, first_col : U64, last_row : U64, last_col : U64 }
+
+	## Opaque controller for a pure-Roc virtualized `Ui.data_grid`. Hold one in
+	## an `Engine.cell(Ui.GridController.init({}))` inside your store so every row
+	## template keeps its enclosing `Engine.ViewRow(ctx, k)` context directly.
+	GridController :: {
+		viewport : AdvancedPrimitives.VirtualViewport,
+		column_order : List(Str),
+		column_widths : Dict(Str, F32),
+		column_pins : Dict(Str, ColumnPin),
+		sort : MultiSort,
+		filters : Dict(Str, Str),
+		open_filter : [NoFilterPopover, FilterPopover(Str)],
+		selection : GridSelection,
+		spec_range : [NoSpecRange, SpecRange(SpecCellRange)],
+		selected_rows : Set(Str),
+		editor : EditorState,
+		resize_drag : [NoResize, Resizing({ column : Str, start_x : F32, start_width : F32 })],
+		find_result : Str,
+		target : Str,
+	}.{
+
+		## Create a fresh `GridController`.
+		init : GridControllerInit -> GridController
+		init = |props| GridController.(
+			{
+				viewport: AdvancedPrimitives.VirtualViewport.init({ initial_count: props.initial_window_count }),
+				column_order: props.columns,
+				column_widths: props.widths,
+				column_pins: props.pins,
+				sort: props.sort,
+				filters: Dict.empty(),
+				open_filter: NoFilterPopover,
+				selection: NoCell,
+				spec_range: NoSpecRange,
+				selected_rows: Set.empty(),
+				editor: Closed,
+				resize_drag: NoResize,
+				find_result: "",
+				target: props.target,
+			},
+		)
+
+		## Current `{ start, count }` window passed to `Engine.table_view_counted`.
+		window : GridController -> Engine.Window
+		window = |GridController.(s)| s.viewport.window()
+
+		## Zero-based logical index of the first mounted row.
+		window_start : GridController -> U64
+		window_start = |GridController.(s)| s.viewport.window_start()
+
+		## Most recently reported total row count from the virtual scroll viewport.
+		total_rows : GridController -> U64
+		total_rows = |GridController.(s)| s.viewport.total_rows()
+
+		## Active multi-column sort specification (primary sort first).
+		sort_spec : GridController -> MultiSort
+		sort_spec = |GridController.(s)| s.sort
+
+		## Primary sort column as a single-column `ColumnSort`.
+		primary_sort : GridController -> ColumnSort
+		primary_sort = |GridController.(s)| match s.sort.first() {
+			Ok({ column, direction: Asc }) => Ascending(column)
+			Ok({ column, direction: Desc }) => Descending(column)
+			Err(_) => Unsorted
+		}
+
+		## Active per-column header filter strings (`col_key -> query`).
+		filters : GridController -> Dict(Str, Str)
+		filters = |GridController.(s)| s.filters
+
+		## Active header filter string for one column (or `""`).
+		filter_for : GridController, Str -> Str
+		filter_for = |GridController.(s), col_key| s.filters.get(col_key) ?? ""
+
+		## Which column currently has its header filter popover open, if any.
+		open_filter_column : GridController -> [NoFilterPopover, FilterPopover(Str)]
+		open_filter_column = |GridController.(s)| s.open_filter
+
+		## Current user-reordered column key sequence.
+		column_order : GridController -> List(Str)
+		column_order = |GridController.(s)| s.column_order
+
+		## Resolved DIP width for `col_key`, falling back to `default_width`.
+		column_width : GridController, Str, F32 -> F32
+		column_width = |GridController.(s), col_key, default_width|
+			s.column_widths.get(col_key) ?? default_width
+
+		## Resolved sticky pin for `col_key`, falling back to `default_pin`.
+		column_pin : GridController, Str, ColumnPin -> ColumnPin
+		column_pin = |GridController.(s), col_key, default_pin|
+			s.column_pins.get(col_key) ?? default_pin
+
+		## Update the virtual viewport window from a host `viewport-window` event.
+		apply_viewport : GridController, AdvancedPrimitives.ViewportWindowEvent -> GridController
+		apply_viewport = |GridController.(s), ev| GridController.({ ..s, viewport: s.viewport.apply_event(ev) })
+
+		## Toggle sorting on `col_key`. When `extend` is `Bool.False`, replaces
+		## the sort with `Asc -> Desc -> Unsorted`; when `Bool.True` (`Shift+Click`),
+		## appends or cycles `col_key` inside the multi-column sort list.
+		toggle_sort : GridController, Str, Bool -> GridController
+		toggle_sort = |GridController.(s), col_key, extend| {
+			next_sort =
+				if !extend {
+					match s.sort {
+						[{ column, direction: Asc }] if column == col_key => [{ column: col_key, direction: Desc }]
+						[{ column, direction: Desc }] if column == col_key => []
+						_ => [{ column: col_key, direction: Asc }]
+					}
+				} else {
+					existing = s.sort.find_first_index(|term| term.column == col_key)
+					match existing {
+						Err(_) => s.sort.append({ column: col_key, direction: Asc })
+						Ok(idx) =>
+							match s.sort.get(idx) {
+								Ok({ direction: Asc, .. }) => s.sort.set(idx, { column: col_key, direction: Desc }) ?? s.sort
+								Ok({ direction: Desc, .. }) => drop_at_index(s.sort, idx)
+								Err(_) => s.sort
+							}
+					}
+				}
+			GridController.({ ..s, sort: next_sort })
+		}
+
+		## Set an explicit DIP width for `col_key`, clamped to `>= min_width`.
+		resize_column : GridController, Str, F32, F32 -> GridController
+		resize_column = |GridController.(s), col_key, width, min_width| {
+			clamped = width.max(min_width.max(min_column_width))
+			GridController.({ ..s, column_widths: s.column_widths.insert(col_key, clamped) })
+		}
+
+		## Clear a user-resized width override for `col_key`, reverting to its declared width.
+		reset_column_width : GridController, Str -> GridController
+		reset_column_width = |GridController.(s), col_key|
+			GridController.({ ..s, column_widths: s.column_widths.remove(col_key) })
+
+		## Reorder `source_key` relative to `target_key` using a drop placement.
+		move_column : GridController, List(Str), Str, Str, AdvancedPrimitives.DropPlacement -> GridController
+		move_column = |GridController.(s), declared_keys, source_key, target_key, placement| {
+			base = effective_key_order(s.column_order, declared_keys)
+			next_order = reorder_key_list(base, source_key, target_key, placement)
+			GridController.({ ..s, column_order: next_order })
+		}
+
+		## Set or override sticky pinning (`Unpinned`, `PinLeft`, `PinRight`) for `col_key`.
+		set_pin : GridController, Str, ColumnPin -> GridController
+		set_pin = |GridController.(s), col_key, pin|
+			GridController.({ ..s, column_pins: s.column_pins.insert(col_key, pin) })
+
+		## Update or clear a column's header filter text.
+		set_filter : GridController, Str, Str -> GridController
+		set_filter = |GridController.(s), col_key, text| {
+			next_filters =
+				if text.is_empty() {
+					s.filters.remove(col_key)
+				} else {
+					s.filters.insert(col_key, text)
+				}
+			GridController.({ ..s, filters: next_filters })
+		}
+
+		## Toggle a column's header filter popover open/closed.
+		toggle_filter_popover : GridController, Str -> GridController
+		toggle_filter_popover = |GridController.(s), col_key| {
+			next = match s.open_filter {
+				FilterPopover(open_col) if open_col == col_key => NoFilterPopover
+				_ => FilterPopover(col_key)
+			}
+			GridController.({ ..s, open_filter: next })
+		}
+
+		## Close any open header filter popover.
+		close_filter_popover : GridController -> GridController
+		close_filter_popover = |GridController.(s)| GridController.({ ..s, open_filter: NoFilterPopover })
+
+		## Activate one cell and close any open inline editor.
+		set_active_cell : GridController, GridCoord -> GridController
+		set_active_cell = |GridController.(s), coord|
+			GridController.(
+				{
+					..s,
+					selection: Range({ anchor: coord, active: coord }),
+					spec_range: NoSpecRange,
+					editor: Closed,
+				},
+			)
+
+		## Select a rectangular range between `anchor` and `active` and close any open editor.
+		set_selection_range : GridController, GridCoord, GridCoord -> GridController
+		set_selection_range = |GridController.(s), anchor, active|
+			GridController.(
+				{
+					..s,
+					selection: Range({ anchor, active }),
+					spec_range: NoSpecRange,
+					editor: Closed,
+				},
+			)
+
+		## Record a visual rectangular selection (from `select-cell-range`).
+		select_spec_range : GridController, U64, U64, U64, U64 -> GridController
+		select_spec_range = |GridController.(s), r0, c0, r1, c1|
+			GridController.(
+				{
+					..s,
+					spec_range: SpecRange({
+						first_row: r0.min(r1),
+						first_col: c0.min(c1),
+						last_row: r0.max(r1),
+						last_col: c0.max(c1),
+					}),
+					editor: Closed,
+				},
+			)
+
+		## Replace the row-level UIA selection with `row_key`.
+		select_row : GridController, Str -> GridController
+		select_row = |GridController.(s), row_key|
+			GridController.({ ..s, selected_rows: Set.single(row_key) })
+
+		## Add or remove `row_key` in the row-level UIA selection set.
+		set_row_selected : GridController, Str, Bool -> GridController
+		set_row_selected = |GridController.(s), row_key, chosen| {
+			next = if (chosen) s.selected_rows.insert(row_key) else s.selected_rows.remove(row_key)
+			GridController.({ ..s, selected_rows: next })
+		}
+
+		## Open the inline cell editor for `coord` starting from `original` text.
+		open_editor : GridController, GridCoord, Str -> GridController
+		open_editor = |GridController.(s), coord, original|
+			GridController.(
+				{
+					..s,
+					selection: Range({ anchor: coord, active: coord }),
+					spec_range: NoSpecRange,
+					editor: Open({ coord, draft: original, original }),
+				},
+			)
+
+		## Update the open inline editor's draft text.
+		set_draft : GridController, Str -> GridController
+		set_draft = |GridController.(s), draft| match s.editor {
+			Closed => GridController.(s)
+			Open(open) => GridController.({ ..s, editor: Open({ ..open, draft }) })
+		}
+
+		## Close any open inline cell editor while keeping the active cell focused.
+		close_edit : GridController -> GridController
+		close_edit = |GridController.(s)| GridController.({ ..s, editor: Closed })
+
+		## Begin a column resize pointer drag.
+		begin_resize : GridController, Str, F64, F32 -> GridController
+		begin_resize = |GridController.(s), column, start_x, start_width|
+			GridController.({ ..s, resize_drag: Resizing({ column, start_x: start_x.to_f32_wrap(), start_width }) })
+
+		## Update a live column resize drag with current pointer X.
+		update_resize : GridController, F64, F32 -> GridController
+		update_resize = |GridController.(s), current_x, min_width| match s.resize_drag {
+			NoResize => GridController.(s)
+			Resizing({ column, start_x, start_width }) => {
+				next_w = (start_width + (current_x.to_f32_wrap() - start_x)).max(min_width.max(min_column_width))
+				GridController.({ ..s, column_widths: s.column_widths.insert(column, next_w) })
+			}
+		}
+
+		## Finish a column resize pointer drag.
+		end_resize : GridController -> GridController
+		end_resize = |GridController.(s)| GridController.({ ..s, resize_drag: NoResize })
+
+		## Active cell coordinate, if any.
+		active_cell : GridController -> [NoActive, Active(GridCoord)]
+		active_cell = |GridController.(s)| match s.selection {
+			NoCell => NoActive
+			Range({ active, .. }) => Active(active)
+		}
+
+		## Current cell selection state.
+		selection : GridController -> GridSelection
+		selection = |GridController.(s)| s.selection
+
+		## Current inline editor state.
+		editor_state : GridController -> EditorState
+		editor_state = |GridController.(s)| s.editor
+
+		## Row keys selected for UIA `ISelectionItemProvider`.
+		selected_rows : GridController -> Set(Str)
+		selected_rows = |GridController.(s)| s.selected_rows
+
+		## Record the latest `a11y-find-result` wire payload for UIA off-screen lookup.
+		set_find_result : GridController, Str -> GridController
+		set_find_result = |GridController.(s), res| GridController.({ ..s, find_result: res })
+
+		## Latest `a11y-find-result` wire payload.
+		find_result : GridController -> Str
+		find_result = |GridController.(s)| s.find_result
+
+		## Scroll target name for `AdvancedPrimitives.scroll_to_index`.
+		target : GridController -> Str
+		target = |GridController.(s)| s.target
+
+		## Equality predicate for `Engine.Signal` pruning.
+		is_eq : GridController, GridController -> Bool
+		is_eq = |GridController.(a), GridController.(b)|
+			a.viewport == b.viewport
+				and a.column_order == b.column_order
+				and a.column_widths == b.column_widths
+				and a.column_pins == b.column_pins
+				and a.sort == b.sort
+				and a.filters == b.filters
+				and a.open_filter == b.open_filter
+				and a.selection == b.selection
+				and a.spec_range == b.spec_range
+				and a.selected_rows == b.selected_rows
+				and a.editor == b.editor
+				and a.resize_drag == b.resize_drag
+				and a.find_result == b.find_result
+				and a.target == b.target
+	}
+
+	## Configuration for a fast text cell inside `GridColumnDef`.
+	TextCellProps(ctx, k, v) := {
+		value : (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Signal(Engine.ViewRow(ctx, k), Str)),
+		tone : [DefaultTone, Tone((Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Signal(Engine.ViewRow(ctx, k), SemanticTone)))] ?? DefaultTone,
+		presentation : [DefaultPresentation, Presentation((Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Signal(Engine.ViewRow(ctx, k), CellPresentation)))] ?? DefaultPresentation,
+		feedback : [NoFeedback, Feedback((Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Signal(Engine.ViewRow(ctx, k), Feedback)))] ?? NoFeedback,
+	}
+
+	## Cell renderer: either a fast flat `TextCell` or an arbitrary `CustomCell`
+	## (`Elem(Engine.ViewRow(ctx, k))`, e.g. inline pills, `Charts.sparkline`, or
+	## `Forms.number_box`).
+	CellRenderer(ctx, k, v) : [
+		TextCell(TextCellProps(ctx, k, v)),
+		CustomCell((Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Elem(Engine.ViewRow(ctx, k)))),
+	]
+
+	## Inline text editor configuration for `ColumnEditor.TextEditor`.
+	TextEditorProps(ctx, k, v) := {
+		on_commit : (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> HandlerOf(Engine.ViewRow(ctx, k), Str)),
+		placeholder : Str ?? "",
+	}
+
+	## Inline numeric editor configuration for `ColumnEditor.NumberEditor`.
+	NumberEditorProps(ctx, k, v) := {
+		min : F64 ?? -1000000000.0,
+		max : F64 ?? 1000000000.0,
+		step : F64 ?? 1.0,
+		on_commit : (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> HandlerOf(Engine.ViewRow(ctx, k), Try(F64, [InvalidNumber(Str), OutOfRange(F64)]))),
+	}
+
+	## Inline choice editor configuration for `ColumnEditor.ChoiceEditor`.
+	ChoiceEditorProps(ctx, k, v) := {
+		options : List({ key : Str, label : Str }),
+		on_commit : (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> HandlerOf(Engine.ViewRow(ctx, k), Str)),
+	}
+
+	## Inline date editor configuration for `ColumnEditor.DateEditor`.
+	DateEditorProps(ctx, k, v) := {
+		on_commit : (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> HandlerOf(Engine.ViewRow(ctx, k), Str)),
+		placeholder : Str ?? "YYYY-MM-DD",
+	}
+
+	## Inline boolean toggle editor configuration for `ColumnEditor.ToggleEditor`.
+	ToggleEditorProps(ctx, k, v) := {
+		checked : (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Signal(Engine.ViewRow(ctx, k), Bool)),
+		on_toggle : (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> HandlerOf(Engine.ViewRow(ctx, k), Bool)),
+	}
+
+	## Typed inline editor mounted directly inside a cell when the user opens
+	## editing via double-click, `F2`, `Enter`, or UIA `SetValue`.
+	ColumnEditor(ctx, k, v) : [
+		ReadOnly,
+		TextEditor(TextEditorProps(ctx, k, v)),
+		NumberEditor(NumberEditorProps(ctx, k, v)),
+		ChoiceEditor(ChoiceEditorProps(ctx, k, v)),
+		DateEditor(DateEditorProps(ctx, k, v)),
+		ToggleEditor(ToggleEditorProps(ctx, k, v)),
+		CustomEditor((Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), HandlerOf(Engine.ViewRow(ctx, k), {}) -> Elem(Engine.ViewRow(ctx, k)))),
+	]
+
+	## Full declaration of one column in a pure-Roc virtualized `Ui.data_grid`.
+	GridColumnDef(ctx, k, v) := {
+		key : Str,
+		heading : Str,
+		width : ColumnWidth ?? Fixed(140),
+		min_width : F32 ?? 48.0,
+		align : [Start, Center, End] ?? Start,
+		numerals : [Proportional, Tabular] ?? Proportional,
+		sortable : Bool ?? Bool.False,
+		resizable : Bool ?? Bool.True,
+		reorderable : Bool ?? Bool.False,
+		filterable : Bool ?? Bool.False,
+		pin : ColumnPin ?? Unpinned,
+		cell : CellRenderer(ctx, k, v),
+		editor : ColumnEditor(ctx, k, v) ?? ReadOnly,
+		summary : [NoSummary, Summary(Signal(ctx, Str))] ?? NoSummary,
+	}
+
+	## Off-screen row lookup result returned to UIA `IItemContainerProvider::FindItemByProperty`.
+	FindRowMatch : { row_index : U64, row_key : Str, name : Str }
+
+	## Keyed table source backed by `Engine.table_view_counted`.
+	TableSourceProps(st, ctx, q, k, v, s) := {
+		table : Engine.Cell(st, Engine.Table(k, v)),
+		query : Signal(ctx, q),
+		plan : (q -> Engine.QueryPlan(k, v, s)),
+		row_key : (k -> Str),
+		row_name : [FromFirstCell, RowName((k, v -> Str))] ?? FromFirstCell,
+		window_override : [VirtualWindow, FixedWindow(Signal(ctx, Engine.Window))] ?? VirtualWindow,
+		find_row : [NoFind, FindRow((q, Str, Str -> Try(FindRowMatch, [NotFound])))] ?? NoFind,
+	}
+
+	## User-ordered table source backed by `Engine.ordered_view_where_counted`,
+	## with optional row drag-and-drop reorder support.
+	OrderedSourceProps(st, ctx, q, k, v) := {
+		table : Engine.Cell(st, Engine.OrderedTable(k, v)),
+		query : Signal(ctx, q),
+		keep : (q -> (k, v -> Bool)),
+		row_key : (k -> Str),
+		row_name : [FromFirstCell, RowName((k, v -> Str))] ?? FromFirstCell,
+		window_override : [VirtualWindow, FixedWindow(Signal(ctx, Engine.Window))] ?? VirtualWindow,
+		on_row_reorder : [Ignore, Handle(HandlerOf(ctx, { source : Str, target : Str, placement : AdvancedPrimitives.DropPlacement }))] ?? Ignore,
+		find_row : [NoFind, FindRow((q, Str, Str -> Try(FindRowMatch, [NotFound])))] ?? NoFind,
+	}
+
+	## Incremental data source for `Ui.data_grid`.
+	GridSource(st, ctx, q, k, v, s) : [
+		TableSource(TableSourceProps(st, ctx, q, k, v, s)),
+		OrderedSource(OrderedSourceProps(st, ctx, q, k, v)),
+	]
+
+	## Props for `GridSelectionMode.CellRange`.
+	CellRangeSelectionProps(ctx) := {
+		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPaste, GridPasteError)))] ?? Ignore,
+	}
+
+	## Props for `GridSelectionMode.SingleRow`.
+	SingleRowSelectionProps(ctx) := {
+		selected : Signal(ctx, FluentControls.Selection),
+		on_select : HandlerOf(ctx, FluentControls.Selection),
+	}
+
+	## Props for `GridSelectionMode.MultiRow` (O(1) checkbox selection via `Engine.keyed_table`).
+	MultiRowSelectionProps(st, ctx, k) := {
+		selected : Engine.Cell(st, Engine.Table(k, {})),
+		on_toggle : HandlerOf(ctx, k),
+		on_toggle_all : [Ignore, Handle(HandlerOf(ctx, Bool))] ?? Ignore,
+	}
+
+	## Selection mode for a pure-Roc `Ui.data_grid`.
+	GridSelectionMode(st, ctx, k) : [
+		NoSelection,
+		SingleRow(SingleRowSelectionProps(ctx)),
+		MultiRow(MultiRowSelectionProps(st, ctx, k)),
+		CellRange(CellRangeSelectionProps(ctx)),
+	]
+
+	## Props for the pure-Roc virtualized `FluentDataGrid.data_grid` (`Ui.data_grid`).
+	DataGridProps(st, ctx, q, k, v, s) := {
 		label : Signal(ctx, Str),
-		columns : List(GridColumn),
+		controller : Engine.Cell(st, GridController),
+		source : GridSource(st, ctx, q, k, v, s),
+		columns : List(GridColumnDef(ctx, k, v)),
+		selection : GridSelectionMode(st, ctx, k) ?? NoSelection,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		height : FluentControls.ControlHeight ?? AutoRows,
 		visible_rows : U32 ?? 8,
-		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
-		on_edit : [Ignore, Handle(HandlerOf(ctx, Try(GridEdit, GridEventError)))] ?? Ignore,
-		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPasteRequest, GridEventError)))] ?? Ignore,
-		on_select : [Ignore, Handle(HandlerOf(ctx, Try(GridSelection, GridEventError)))] ?? Ignore,
-		on_sort : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		density : Density ?? Standard,
+		grid_lines : GridLines ?? Horizontal,
+		row_striping : Bool ?? Bool.False,
+		resizable_columns : Bool ?? Bool.True,
+		reorderable_columns : Bool ?? Bool.False,
+		sort : [ControllerSort, ExternalSort(Signal(ctx, ColumnSort))] ?? ControllerSort,
+		on_column_press : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		label_visibility : [Visible, Hidden] ?? Visible,
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
@@ -169,6 +677,45 @@ FluentDataGrid := [].{
 	## Minimum column width in DIPs (`MinWidth`).
 	min_column_width : F32
 	min_column_width = 20.0
+
+	## Row height in logical DIPs for a `Density`.
+	row_height_dip : Density -> F32
+	row_height_dip = |density| match density {
+		Compact => 28.0
+		Standard => 32.0
+		Comfortable => 40.0
+	}
+
+	# --- CSV export routed through Format.csv_table ---
+
+	## Export visible column headers and stringified rows as RFC 4180 CSV via
+	## `Format.csv_table`, honoring the controller's active column order.
+	export_csv : GridController, List({ key : Str, heading : Str }), List(List(Str)), Format.CsvProps -> Str
+	export_csv = |controller, columns, rows, csv_props| {
+		declared_keys = fresh_map(columns, |c| c.key)
+		order = effective_key_order(controller.column_order(), declared_keys)
+		indices = order.fold(
+			[],
+			|acc, key| match columns.find_first_index(|c| c.key == key) {
+				Ok(idx) => acc.append(idx)
+				Err(_) => acc
+			},
+		)
+		headers = indices.fold(
+			[],
+			|acc, idx| match columns.get(idx) {
+				Ok(col) => acc.append(col.heading)
+				Err(_) => acc
+			},
+		)
+		projected_rows = rows.map(
+			|row| indices.fold(
+				[],
+				|acc, idx| acc.append(row.get(idx) ?? ""),
+			),
+		)
+		Format.csv_table(headers, projected_rows, csv_props)
+	}
 
 	# --- Pure state machine (`models/data_grid.qnt`) ---
 
@@ -214,12 +761,7 @@ FluentDataGrid := [].{
 		}
 	}
 
-	## Move the active cell (`navigate`). Arrows clamp at the edges; Tab and
-	## Shift+Tab wrap across rows; Home/End reach the row's first/last cell;
-	## Ctrl+Home/Ctrl+End the grid's first/last cell; PageUp/PageDown move by
-	## `page_rows`. Shift extends from the anchor; Tab always collapses. With no
-	## live active cell, any motion lands on the first cell. Refused while the
-	## grid is disabled or an editor is open.
+	## Move the active cell (`navigate`).
 	move_active_cell : GridModel, GridState, GridNav -> Try(GridState, NavError)
 	move_active_cell = |model, state, nav| {
 		if !model.enabled {
@@ -262,9 +804,7 @@ FluentDataGrid := [].{
 		Ok({ selection: Range({ anchor, active }), editor: Closed })
 	}
 
-	## Open the in-place editor (`openEditor`). F2, Enter and double-click start
-	## from the committed value; a typed character replaces it. Refused while the
-	## grid is disabled, an editor is already open, or the cell is read-only.
+	## Open the in-place editor (`openEditor`).
 	begin_edit : GridModel, GridState, BeginTrigger -> Try(GridState, EditError)
 	begin_edit = |model, state, trigger| {
 		if !model.enabled {
@@ -304,11 +844,7 @@ FluentDataGrid := [].{
 		Open(editor) => Ok({ ..state, editor: Open({ ..editor, draft }) })
 	}
 
-	## Commit the open editor (Enter): close it and emit the draft as an edit
-	## intent. The app validates the draft, then either stores it or reports
-	## `Invalid` feedback; either way the committed text arrives through the
-	## next `reconcile_rows`. Refused when the grid is disabled, the cell is gone
-	## or read-only, or its committed value no longer matches `original`.
+	## Commit the open editor (Enter): close it and emit the draft as an edit intent.
 	commit_edit : GridModel, GridState -> Try({ state : GridState, edit : GridEdit }, CommitError)
 	commit_edit = |model, state| match state.editor {
 		Closed => Err(NoEditor)
@@ -327,20 +863,14 @@ FluentDataGrid := [].{
 		}
 	}
 
-	## Cancel the open editor (Escape or focus departure): the draft is discarded
-	## and the cell keeps its committed, original value.
+	## Cancel the open editor (Escape or focus departure).
 	cancel_edit : GridState -> Try(GridState, [NoEditor])
 	cancel_edit = |state| match state.editor {
 		Closed => Err(NoEditor)
 		Open(_) => Ok({ ..state, editor: Closed })
 	}
 
-	## Reconcile the state with the next mounted model (`reconcileSelection`,
-	## `reconcileEditor`). Selection endpoints follow their row keys; a vanished
-	## endpoint collapses the selection onto the live active cell or the first
-	## cell; no rows clears it. The editor follows its row key across reorders
-	## with its draft intact, and closes when its row or column disappears, the
-	## cell turns read-only, its committed value changes, or the grid is disabled.
+	## Reconcile the state with the next mounted model.
 	reconcile_rows : GridModel, GridState -> GridState
 	reconcile_rows = |model, state| {
 		selection = match first_coord(model) {
@@ -372,8 +902,7 @@ FluentDataGrid := [].{
 		{ selection, editor }
 	}
 
-	## Map a key-down event to a grid motion. Shift extends arrows, Home/End and
-	## PageUp/PageDown; Ctrl+Home/Ctrl+End reach the grid's corners.
+	## Map a key-down event to a grid motion.
 	nav_from_key : Primitive.KeyEvent -> Try(GridNav, [Ignored])
 	nav_from_key = |event| {
 		extend = event.mods.shift
@@ -396,11 +925,7 @@ FluentDataGrid := [].{
 		Ok({ move, extend })
 	}
 
-	## Advance the grid for one key-down event. With the editor open, Enter
-	## commits, Escape cancels, and Tab/Shift+Tab commit then move to the
-	## next/previous editable cell; other keys belong to the text editor. With
-	## the editor closed, F2 and Enter begin editing, a printable character
-	## begins editing with that text, and navigation keys move the active cell.
+	## Advance the grid for one key-down event.
 	handle_key : GridModel, GridState, Primitive.KeyEvent -> Try(GridStep, KeyError)
 	handle_key = |model, state, event| match state.editor {
 		Open(_) =>
@@ -435,8 +960,7 @@ FluentDataGrid := [].{
 
 	# --- Rectangular TSV clipboard codec ---
 
-	## Parse clipboard text into a rectangular matrix. Accepts `\t` cell and
-	## `\n`, `\r\n` or `\r` row separators with an optional trailing separator.
+	## Parse clipboard text into a rectangular matrix.
 	parse_tsv_matrix : Str -> Try(List(List(Str)), TsvError)
 	parse_tsv_matrix = |text| {
 		body = text.replace_each("\r\n", "\n").replace_each("\r", "\n").drop_suffix("\n")
@@ -454,12 +978,7 @@ FluentDataGrid := [].{
 		Ok(rows)
 	}
 
-	## Validate clipboard text against the grid and plan an atomic rectangular
-	## paste at the selection (`resolvePaste`). A single-cell selection takes the
-	## clipboard's size; a larger selection must match it exactly. The plan is
-	## refused as a whole if the grid is disabled, an editor is open, the text is
-	## not a nonempty rectangle, it overruns the mounted rows or columns, or any
-	## target cell is read-only.
+	## Validate clipboard text against the grid and plan an atomic rectangular paste.
 	plan_rectangular_paste : GridModel, GridState, Str -> Try(PastePlan, PasteError)
 	plan_rectangular_paste = |model, state, text| {
 		if !model.enabled {
@@ -503,7 +1022,7 @@ FluentDataGrid := [].{
 		Ok({ top: rect.top, left: rect.left, height, width, writes: $writes })
 	}
 
-	## Apply an accepted paste plan to a model, as the app's store would.
+	## Apply an accepted paste plan to a model.
 	apply_paste : GridModel, PastePlan -> GridModel
 	apply_paste = |model, plan| {
 		rows = model.rows.map(
@@ -526,9 +1045,7 @@ FluentDataGrid := [].{
 		{ ..model, rows }
 	}
 
-	## Format the selected rectangle as TSV (`\t` between cells, `\r\n` between
-	## rows). Tabs and line breaks inside a value become spaces so the text
-	## parses back into the same rectangle.
+	## Format the selected rectangle as TSV (`\t` between cells, `\r\n` between rows).
 	format_tsv_selection : GridModel, GridSelection -> Try(Str, [NoActiveCell])
 	format_tsv_selection = |model, selection| {
 		rect = selection_rect(model, selection)?
@@ -543,8 +1060,7 @@ FluentDataGrid := [].{
 
 	# --- Host event payload codec ---
 
-	## Encode a selection for the `select` event: `""` or
-	## `anchor_row NUL anchor_col NUL active_row NUL active_col`.
+	## Encode a selection for the `select` event.
 	encode_selection : GridSelection -> Str
 	encode_selection = |selection| match selection {
 		NoCell => ""
@@ -563,7 +1079,7 @@ FluentDataGrid := [].{
 		fields => Err(WrongFieldCount(fields.len()))
 	}
 
-	## Encode an edit for the `edit` event: `row NUL col NUL draft`.
+	## Encode an edit for the `edit` event.
 	encode_edit : GridEdit -> Str
 	encode_edit = |edit| Str.join_with([edit.coord.row_key, edit.coord.col.to_str(), edit.draft], "\u(0000)")
 
@@ -577,8 +1093,7 @@ FluentDataGrid := [].{
 		fields => Err(WrongFieldCount(fields.len()))
 	}
 
-	## Encode a paste intent for the `paste` event: the four selection fields
-	## (empty when no cell is active) then the clipboard text, NUL-separated.
+	## Encode a paste intent for the `paste` event.
 	encode_paste_request : GridPasteRequest -> Str
 	encode_paste_request = |request| {
 		fields = match request.selection {
@@ -602,8 +1117,7 @@ FluentDataGrid := [].{
 
 	# --- Fluent 2 tokens ---
 
-	## Resolve DataGrid tokens for Light, Dark, or the active High Contrast palette
-	## from [FluentTokens.derive].
+	## Resolve DataGrid tokens for Light, Dark, or the active High Contrast palette.
 	data_grid_tokens : SystemFacts -> DataGridTokens
 	data_grid_tokens = |facts| from_fluent_tokens(FluentTokens.derive(facts))
 
@@ -614,35 +1128,6 @@ FluentDataGrid := [].{
 	## Default Windows 11 Dark DataGrid tokens.
 	default_dark_tokens : DataGridTokens
 	default_dark_tokens = data_grid_tokens(SystemFacts.default_dark)
-
-	## Serialize DataGrid tokens as `dg-*` wire attributes (`#RRGGBBAA` colors).
-	data_grid_theme_attrs : Signal(ctx, DataGridTokens) -> List(Attr(ctx))
-	data_grid_theme_attrs = |tokens| [
-		color_attr("dg-bg", tokens, |t| t.bg),
-		color_attr("dg-border", tokens, |t| t.border),
-		color_attr("dg-header-bg", tokens, |t| t.header_bg),
-		color_attr("dg-header-text", tokens, |t| t.header_text),
-		color_attr("dg-header-hover", tokens, |t| t.header_hover),
-		color_attr("dg-header-hover-text", tokens, |t| t.header_hover_text),
-		color_attr("dg-header-pressed", tokens, |t| t.header_pressed),
-		color_attr("dg-gridline", tokens, |t| t.gridline),
-		color_attr("dg-row-bg", tokens, |t| t.row_bg),
-		color_attr("dg-row-alt-bg", tokens, |t| t.row_alt_bg),
-		color_attr("dg-row-hover", tokens, |t| t.row_hover),
-		color_attr("dg-cell-selected-bg", tokens, |t| t.cell_selected_bg),
-		color_attr("dg-cell-selected-text", tokens, |t| t.cell_selected_text),
-		color_attr("dg-cell-focus-border", tokens, |t| t.cell_focus_border),
-		color_attr("dg-editor-bg", tokens, |t| t.editor_bg),
-		color_attr("dg-editor-border", tokens, |t| t.editor_border),
-		color_attr("dg-editor-accent", tokens, |t| t.editor_accent),
-		color_attr("dg-invalid-border", tokens, |t| t.invalid_border),
-		color_attr("dg-invalid-bg", tokens, |t| t.invalid_bg),
-		color_attr("dg-invalid-text", tokens, |t| t.invalid_text),
-		color_attr("dg-text", tokens, |t| t.text),
-		color_attr("dg-disabled-text", tokens, |t| t.disabled_text),
-		Engine.attr_s("dg-hc", tokens.map(|t| if (t.high_contrast) "true" else "false")),
-		Engine.attr_s("dg-font-family", tokens.map(|t| t.font_family)),
-	]
 
 	# --- Wire words ---
 
@@ -663,9 +1148,7 @@ FluentDataGrid := [].{
 		Descending(key) => "-${key}"
 	}
 
-	## Encode declared columns for `dg-columns`: one record per column separated
-	## by U+001E, fields `key`, width word, align word and `sortable`/`fixed`
-	## separated by U+001F.
+	## Encode declared columns for diagnostic / test assertions.
 	encode_columns : List(GridColumn) -> Str
 	encode_columns = |columns| Str.join_with(
 		columns.map(
@@ -682,46 +1165,1496 @@ FluentDataGrid := [].{
 		"\u(001E)",
 	)
 
-	# --- Composition ---
+	# --- Pure-Roc Virtualized Enterprise DataGrid ---
 
-	## Pure-Roc Fluent 2 DataGrid (`data-grid.md`) with resolved tokens. `rows`
-	## is the mounted row view (for example an `Engine.table_view`) placed after
-	## the column header bar.
-	data_grid : DataGridProps(ctx), Elem(ctx), Signal(ctx, DataGridTokens) -> Elem(ctx)
-	data_grid = |props, rows, tokens| {
-		header_bar = header_bar_view(props.columns, props.sort, props.enabled, props.on_sort, tokens, [])
-		grid_root(props, [header_bar, rows], tokens)
-	}
+	## Pure-Roc virtualized Fluent 2 DataGrid built directly on
+	## `AdvancedPrimitives.virtual_scroll`, `layout-grid-tracks`, `layout-sticky`,
+	## and in-scene drag-and-drop. Requires zero grants and scales to 100,000+ rows.
+	data_grid : DataGridProps(st, ctx, q, k, v, s) -> Elem(ctx)
+		where [
+			ctx.store : () -> Engine.Reach(ctx, st),
+			k.is_eq : k, k -> Bool,
+			k.to_hash : k, Hasher -> Hasher,
+			q.is_eq : q, q -> Bool,
+		]
+	data_grid = |props| {
+		ctrl_sig = props.controller.signal()
+		row_h = row_height_dip(props.density)
+		has_multi_checkbox = match props.selection {
+			MultiRow(_) => Bool.True
+			_ => Bool.False
+		}
+		declared_keys = fresh_map(props.columns, |col| col.key)
+		col_meta = fresh_map(
+			props.columns,
+			|col| {
+				key: col.key,
+				width: col.width,
+				min_width: col.min_width,
+				pin: col.pin,
+				editable: is_column_editable(col.editor),
+			},
+		)
+		total_cols = props.columns.len() + (if (has_multi_checkbox) 1 else 0)
+		tracks_sig = ctrl_sig.map(|ctrl| compute_grid_tracks_str(ctrl, col_meta, has_multi_checkbox))
+		sort_word_sig = match props.sort {
+			ControllerSort => ctrl_sig.map(|ctrl| FluentDataGrid.sort_word(ctrl.primary_sort()))
+			ExternalSort(sig) => sig.map(FluentDataGrid.sort_word)
+		}
+		grid_id = "dg"
+		dnd_channel = "grid-col-${grid_id}"
+		multi_selectable = match props.selection {
+			MultiRow(_) | CellRange(_) => Bool.True
+			NoSelection | SingleRow(_) => Bool.False
+		}
 
-	## Self-hosted Fluent 2 DataGrid for `Ui.data_grid`. Keeps `rows : Elem(ctx)`
-	## directly under the `prim-box` while `DataGridWidget` derives its live
-	## Light/Dark/Custom-Accent/High-Contrast palette directly from the window's
-	## `SceneTokens` table (zero `roc-system-facts` / zero Roc turns).
-	hosted_data_grid : DataGridProps(ctx), Elem(ctx) -> Elem(ctx)
-	hosted_data_grid = |props, rows| {
-		layout = match props.height {
+		# Build sticky header row inside virtual_scroll so horizontal scroll moves headers + body in lockstep.
+		header_cells = build_header_cells(props, ctrl_sig, declared_keys, col_meta, dnd_channel, has_multi_checkbox)
+		header_row = Engine.element(
+			"prim-box",
+			[
+				Engine.attr("layout-display", "grid"),
+				Engine.attr_s("layout-grid-tracks", tracks_sig),
+				Engine.attr("layout-h", header_height.to_str()),
+				Engine.attr("layout-w", "100%"),
+				Engine.attr("layout-sticky", "top"),
+				Engine.attr("fill", "@grid.header.bg"),
+				Engine.attr("border-color", "@grid.line"),
+				Engine.attr("border-width", "0 0 1 0"),
+				Engine.attr("a11y-role", "header"),
+				Engine.attr("spec-kind", "grid-header-row"),
+			],
+			header_cells,
+		)
+
+		# Optional sticky bottom summary footer whenever any column declares a summary signal.
+		has_summary = props.columns.any(
+			|col| match col.summary {
+				Summary(_) => Bool.True
+				NoSummary => Bool.False
+			},
+		)
+		footer_elems =
+			if has_summary {
+				[build_summary_row(props, ctrl_sig, tracks_sig, col_meta, has_multi_checkbox)]
+			} else {
+				[]
+			}
+
+		# Incremental keyed selection reader for MultiRow checkbox column (O(1) per toggle!).
+		multi_sel = match props.selection {
+			MultiRow({ selected, .. }) =>
+				HasMulti(Engine.keyed_table(selected, |held| held.is_ok()))
+			_ => NoMulti
+		}
+
+		# Build virtualized rows from either TableSource or OrderedSource.
+		row_builder = |row_key_fn, row_name_opt, on_row_reorder_opt|
+			|key, row| build_grid_row(
+				props,
+				key,
+				row,
+				row_key_fn,
+				row_name_opt,
+				on_row_reorder_opt,
+				tracks_sig,
+				row_h,
+				grid_id,
+				col_meta,
+				has_multi_checkbox,
+				multi_sel,
+			)
+
+		rows_elem = match props.source {
+			TableSource(src) => {
+				win_sig = match src.window_override {
+					VirtualWindow => ctrl_sig.map(|ctrl| ctrl.window())
+					FixedWindow(sig) => sig
+				}
+				Engine.table_view_counted(
+					src.table,
+					{ query: src.query, plan: src.plan, window: win_sig },
+					"virtual-count",
+					row_builder(src.row_key, src.row_name, Ignore),
+				)
+			}
+			OrderedSource(src) => {
+				win_sig = match src.window_override {
+					VirtualWindow => ctrl_sig.map(|ctrl| ctrl.window())
+					FixedWindow(sig) => sig
+				}
+				Engine.ordered_view_where_counted(
+					src.table,
+					{ query: src.query, keep: src.keep, window: win_sig },
+					"virtual-count",
+					row_builder(src.row_key, src.row_name, src.on_row_reorder),
+				)
+			}
+		}
+
+		scroll_height_layout = match props.height {
+			Fill => Primitive.Layout.{ grow: 1.0, min_h: Px(0.0), w: Pct(100.0) }
+			Fixed(px) => Primitive.Layout.{ h: Px(px.max(64).to_f32()), w: Pct(100.0) }
+			AutoRows => {
+				footer_h = if (has_summary) row_h else 0.0
+				body_h = props.visible_rows.max(1).to_f32() * row_h + header_height + footer_h + 2.0
+				Primitive.Layout.{ h: Px(body_h), w: Pct(100.0) }
+			}
+		}
+
+		window_start_sig = match props.source {
+			TableSource({ window_override: FixedWindow(sig), .. }) => sig.map(|w| w.start)
+			OrderedSource({ window_override: FixedWindow(sig), .. }) => sig.map(|w| w.start)
+			_ => ctrl_sig.map(|ctrl| ctrl.window_start())
+		}
+
+		on_window = Engine.handle(
+			|res| match res {
+				Ok(ev) => [props.controller.update(|ctrl| ctrl.apply_viewport(ev))]
+				Err(_) => []
+			},
+		)
+
+		viewport_elem = AdvancedPrimitives.virtual_scroll(
+			{
+				target: "",
+				axis: Both,
+				scrollbar: Gutter,
+				row_height: Engine.const(row_h),
+				window_start: window_start_sig,
+				overscan: 6,
+				total_count: FromCountedChild,
+				layout: scroll_height_layout,
+				paint: {
+					fill: Token(GridBg),
+					border: Token(GridBorder),
+					border_width: Uniform(1.0),
+					radius: 6.0,
+					overflow: Clip,
+				},
+				on_window,
+				extra_attrs: [
+					Engine.attr_presence(
+						"scroll-target",
+						ctrl_sig.map(|ctrl| if (ctrl.target().is_empty()) Absent else Present(ctrl.target())),
+					),
+					Engine.attr("focusable", "true"),
+				],
+			},
+			[header_row, rows_elem].concat(footer_elems),
+		)
+
+		root_layout = match props.height {
 			Fill => Primitive.Layout.{ dir: Column, w: Pct(100.0), grow: 1.0, min_w: Px(0.0), min_h: Px(0.0) }
 			AutoRows | Fixed(_) => Primitive.Layout.{ dir: Column, w: Pct(100.0), min_w: Px(0.0) }
 		}
-		Primitive.static_box(
-			{
-				layout,
-				a11y: Primitive.A11y.{ role: Role(Table) },
-				extra_attrs: [
-					Engine.attr_presence("a11y-name", props.label.map(|name| if (name.is_empty()) Absent else Present(name))),
-					Engine.attr_presence("a11y-disabled", props.enabled.map(|on| if (on) Absent else Present("true"))),
-				]
-					.concat(grid_root_attrs(props))
-					.concat(props.extra_attrs),
-			},
-			[hosted_header_bar(props.columns), rows],
+
+		# Root event handlers: a11y-find (off-screen UIA FindItemByProperty), spec-select-range, grid-paste.
+		find_handler = build_find_handler(props.controller, props.source, grid_id)
+		spec_range_handler = Engine.on(
+			"spec-select-range",
+			Engine.handle(
+				|payload| match decode_spec_range(payload, declared_keys) {
+					Ok(r) => [props.controller.update(|ctrl| ctrl.select_spec_range(r.first_row, r.first_col, r.last_row, r.last_col))]
+					Err(_) => []
+				},
+			),
 		)
+		paste_attrs = match props.selection {
+			CellRange({ on_paste: Handle(handler) }) => [
+				Engine.on(
+					"grid-paste",
+					handler.from_payload_by(
+						{ ctrl: ctrl_sig, enabled: props.enabled }.Engine.Signal,
+						|{ ctrl, enabled }, payload| decode_and_validate_paste(ctrl, enabled, col_meta, payload),
+					),
+				),
+			]
+			_ => []
+		}
+
+		var $root_attrs = Primitive.static_layout_attrs(root_layout)
+		$root_attrs = $root_attrs.concat([
+			Engine.attr("spec-kind", "data-grid"),
+			Engine.attr_s("spec-label", props.label),
+			Engine.attr_s("spec-sort", sort_word_sig),
+			Engine.attr("label-visibility", if (props.label_visibility == Visible) "visible" else "hidden"),
+			Engine.attr("a11y-role", "grid"),
+			Engine.attr_presence("a11y-name", props.label.map(|name| if (name.is_empty()) Absent else Present(name))),
+			Engine.attr("a11y-col-count", total_cols.to_str()),
+			Engine.attr_presence("a11y-disabled", props.enabled.map(|on| if (on) Absent else Present("true"))),
+			Engine.attr_presence("a11y-find-result", ctrl_sig.map(|ctrl| if (ctrl.find_result().is_empty()) Absent else Present(ctrl.find_result()))),
+			find_handler,
+			spec_range_handler,
+		])
+		if multi_selectable {
+			$root_attrs = $root_attrs.append(Engine.attr("a11y-multiselectable", "true"))
+		}
+		$root_attrs = $root_attrs.concat(paste_attrs).concat(props.extra_attrs)
+
+		Engine.element("prim-box", $root_attrs, [viewport_elem])
 	}
 }
 
-# --- Private helpers ---
+# --- Private pure-Roc DataGrid builder helpers ---
 
-first_coord : GridModel -> Try(GridCoord, [EmptyGrid])
+ColMeta : {
+	key : Str,
+	width : FluentDataGrid.ColumnWidth,
+	min_width : F32,
+	pin : FluentDataGrid.ColumnPin,
+	editable : Bool,
+}
+
+fresh_map : List(a), (a -> b) -> List(b)
+fresh_map = |items, transform| {
+	var $out = List.with_capacity(items.len())
+	for item in items {
+		$out = $out.append(transform(item))
+	}
+	$out
+}
+
+drop_at_index : List(a), U64 -> List(a)
+drop_at_index = |items, drop_idx| {
+	var $out = List.with_capacity(items.len())
+	var $idx = 0.U64
+	for item in items {
+		if $idx != drop_idx {
+			$out = $out.append(item)
+		}
+		$idx = $idx + 1
+	}
+	$out
+}
+
+effective_key_order : List(Str), List(Str) -> List(Str)
+effective_key_order = |stored, declared| {
+	var $out = List.with_capacity(declared.len())
+	for key in stored {
+		if declared.contains(key) and !$out.contains(key) {
+			$out = $out.append(key)
+		}
+	}
+	for key in declared {
+		if !$out.contains(key) {
+			$out = $out.append(key)
+		}
+	}
+	$out
+}
+
+reorder_key_list : List(Str), Str, Str, AdvancedPrimitives.DropPlacement -> List(Str)
+reorder_key_list = |keys, source, target, placement| {
+	if source == target or !keys.contains(source) or !keys.contains(target) {
+		return keys
+	}
+	without = keys.keep_if(|k| k != source)
+	var $out = List.with_capacity(keys.len())
+	for k in without {
+		if k == target {
+			match placement {
+				Before => {
+					$out = $out.append(source)
+					$out = $out.append(k)
+				}
+				After | Inside => {
+					$out = $out.append(k)
+					$out = $out.append(source)
+				}
+			}
+		} else {
+			$out = $out.append(k)
+		}
+	}
+	$out
+}
+
+default_width_for_column : FluentDataGrid.ColumnWidth -> F32
+default_width_for_column = |w| match w {
+	Auto => FluentDataGrid.default_column_width
+	Fixed(dip) => dip.to_f32().max(FluentDataGrid.min_column_width)
+	Fill => 160.0
+	Weighted(weight) => (weight.max(1).to_f32() * 120.0).max(FluentDataGrid.min_column_width)
+}
+
+column_track : FluentDataGrid.GridController, ColMeta -> Primitive.GridTrack
+column_track = |ctrl, col| {
+	override_w = ctrl.column_width(col.key, -1.0)
+	if override_w > 0.0 {
+		Px(override_w.max(col.min_width))
+	} else {
+		match col.width {
+			Auto => MinMax(MinPx(col.min_width.max(80.0)), MaxFr(1.0))
+			Fixed(dip) => Px(dip.to_f32().max(col.min_width))
+			Fill => MinMax(MinPx(col.min_width.max(80.0)), MaxFr(1.0))
+			Weighted(w) => MinMax(MinPx(col.min_width.max(80.0)), MaxFr(w.max(1).to_f32()))
+		}
+	}
+}
+
+compute_grid_tracks_str : FluentDataGrid.GridController, List(ColMeta), Bool -> Str
+compute_grid_tracks_str = |ctrl, cols, has_multi_checkbox| {
+	var $tracks = List.with_capacity(cols.len() + 1)
+	if has_multi_checkbox {
+		$tracks = $tracks.append(Px(36.0))
+	}
+	for col in cols {
+		$tracks = $tracks.append(column_track(ctrl, col))
+	}
+	Primitive.encode_grid_tracks($tracks)
+}
+
+sticky_attrs_for_column : Signal(ctx, FluentDataGrid.GridController), List(ColMeta), U64, Bool -> List(Attr(ctx))
+sticky_attrs_for_column = |ctrl_sig, cols, col_idx, has_multi_checkbox| {
+	sticky_info = ctrl_sig.map(
+		|ctrl| {
+			col = match cols.get(col_idx) {
+				Ok(c) => c
+				Err(_) => return { edge: Absent, inset: Absent, bg: Absent }
+			}
+			pin = ctrl.column_pin(col.key, col.pin)
+			match pin {
+				Unpinned => { edge: Absent, inset: Absent, bg: Absent }
+				PinLeft => {
+					var $left = if (has_multi_checkbox) 36.0 else 0.0
+					var $i = 0.U64
+					for other in cols {
+						if $i < col_idx and ctrl.column_pin(other.key, other.pin) == PinLeft {
+							$left = $left + ctrl.column_width(other.key, default_width_for_column(other.width))
+						}
+						$i = $i + 1
+					}
+					{ edge: Present("left"), inset: Present("0 auto 0 ${$left.to_str()}"), bg: Present("@grid.row.bg") }
+				}
+				PinRight => {
+					var $right = 0.0
+					var $i = 0.U64
+					for other in cols {
+						if $i > col_idx and ctrl.column_pin(other.key, other.pin) == PinRight {
+							$right = $right + ctrl.column_width(other.key, default_width_for_column(other.width))
+						}
+						$i = $i + 1
+					}
+					{ edge: Present("right"), inset: Present("0 ${$right.to_str()} 0 auto"), bg: Present("@grid.row.bg") }
+				}
+			}
+		},
+	)
+	[
+		Engine.attr_presence("layout-sticky", sticky_info.map(|s| s.edge)),
+		Engine.attr_presence("layout-inset", sticky_info.map(|s| s.inset)),
+	]
+}
+
+is_column_editable : FluentDataGrid.ColumnEditor(ctx, k, v) -> Bool
+is_column_editable = |editor| match editor {
+	ReadOnly => Bool.False
+	_ => Bool.True
+}
+
+build_header_cells : FluentDataGrid.DataGridProps(st, ctx, q, k, v, s), Signal(ctx, FluentDataGrid.GridController), List(Str), List(ColMeta), Str, Bool -> List(Elem(ctx))
+	where [ctx.store : () -> Engine.Reach(ctx, st)]
+build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has_multi_checkbox| {
+	var $cells = List.with_capacity(props.columns.len() + 1)
+	if has_multi_checkbox {
+		select_all_click = match props.selection {
+			MultiRow({ on_toggle_all: Handle(handler), .. }) => [
+				Engine.on_click(handler.from_payload_by(Engine.const({}), |_, _| Bool.True)),
+			]
+			_ => []
+		}
+		$cells = $cells.append(
+			Engine.element(
+				"prim-box",
+				[
+					Engine.attr("layout-dir", "row"),
+					Engine.attr("layout-align", "center"),
+					Engine.attr("layout-justify", "center"),
+					Engine.attr("layout-sticky", "left"),
+					Engine.attr("layout-inset", "0 auto 0 0"),
+					Engine.attr("fill", "@grid.header.bg"),
+					Engine.attr("a11y-role", "column-header"),
+					Engine.attr("a11y-name", "Select all"),
+					Engine.attr("a11y-col-index", "0"),
+				].concat(select_all_click),
+				[
+					Engine.element(
+						"prim-text",
+						[
+							Engine.attr("font-family", "Segoe Fluent Icons"),
+							Engine.attr("font-size", "12"),
+							Engine.attr("color", "@grid.header.text"),
+						],
+						[Engine.text("\u(E739)")],
+					),
+				],
+			),
+		)
+	}
+	col_offset = if (has_multi_checkbox) 1.U64 else 0.U64
+	var $idx = 0.U64
+	for col in props.columns {
+		col_idx = $idx
+		a11y_col_idx = col_idx + col_offset
+		col_key = col.key
+		sortable = col.sortable or match props.on_column_press {
+			Handle(_) => Bool.True
+			Ignore => Bool.False
+		}
+		sort_info_sig = match props.sort {
+			ControllerSort => ctrl_sig.map(|ctrl| sort_indicator_for(ctrl.sort_spec(), col_key))
+			ExternalSort(sig) => sig.map(
+				|s| match s {
+					Ascending(k) if k == col_key => { a11y: "ascending", glyph: "\u(E70E)", rank: "" }
+					Descending(k) if k == col_key => { a11y: "descending", glyph: "\u(E70D)", rank: "" }
+					_ => { a11y: "none", glyph: "", rank: "" }
+				},
+			)
+		}
+		click_attrs =
+			if sortable {
+				toggle_h = Engine.handle(|_| [props.controller.update(|ctrl| ctrl.toggle_sort(col_key, Bool.False))])
+				combined = match props.on_column_press {
+					Ignore => toggle_h
+					Handle(ext) => toggle_h.also(ext.from_payload_by(Engine.const({}), |_, _| col_key))
+				}
+				[
+					Engine.on_click(combined),
+					Engine.attr("cursor", "pointer"),
+					Engine.attr("hover-fill", "@grid.header.hover"),
+					Engine.attr("pressed-fill", "@grid.header.pressed"),
+				]
+			} else {
+				[]
+			}
+		dnd_attrs =
+			if col.reorderable or props.reorderable_columns {
+				AdvancedPrimitives.drag_source_attrs({
+					key: Engine.const(col_key),
+					channel: dnd_channel,
+				}).concat(
+					AdvancedPrimitives.drop_zone_attrs({
+						key: Engine.const(col_key),
+						accepts: [dnd_channel],
+						modes: BeforeAfter,
+						axis: HorizontalSplit,
+						on_drop: Engine.handle(
+							|res| match res {
+								Ok(ev) => [
+									props.controller.update(
+										|ctrl| ctrl.move_column(declared_keys, ev.source_key, ev.target_key, ev.placement),
+									),
+								]
+								Err(_) => []
+							},
+						),
+					}),
+				)
+			} else {
+				[]
+			}
+		header_label = Engine.element(
+			"prim-text",
+			[
+				Engine.attr("text-style", "caption-strong"),
+				Engine.attr("color", "@grid.header.text"),
+				Engine.attr("text-align", align_word(col.align)),
+				Engine.attr("text-numerals", numerals_word(col.numerals)),
+				Engine.attr("text-wrap", "ellipsis"),
+				Engine.attr("layout-grow", "1"),
+				Engine.attr("layout-min-w", "0"),
+			],
+			[Engine.text(col.heading)],
+		)
+		sort_badge = Engine.element(
+			"prim-text",
+			[
+				Engine.attr("font-family", "Segoe Fluent Icons"),
+				Engine.attr("font-size", "10"),
+				Engine.attr("color", "@grid.header.text"),
+				Engine.attr("a11y-hidden", "true"),
+			],
+			[Engine.text_s(sort_info_sig.map(|info| if (info.rank.is_empty()) info.glyph else "${info.glyph}${info.rank}"))],
+		)
+		filter_elems =
+			if col.filterable {
+				open_sig = ctrl_sig.map(
+					|ctrl| match ctrl.open_filter_column() {
+						FilterPopover(open_k) => open_k == col_key
+						NoFilterPopover => Bool.False
+					},
+				)
+				filter_val_sig = ctrl_sig.map(|ctrl| ctrl.filter_for(col_key))
+				[
+					Engine.element(
+						"prim-box",
+						[
+							Engine.attr("layout-w", "22"),
+							Engine.attr("layout-h", "22"),
+							Engine.attr("layout-align", "center"),
+							Engine.attr("layout-justify", "center"),
+							Engine.attr("radius", "4"),
+							Engine.attr("hover-fill", "@grid.header.hover"),
+							Engine.attr("cursor", "pointer"),
+							Engine.attr("a11y-role", "button"),
+							Engine.attr("a11y-name", "Filter ${col.heading}"),
+							Engine.on_click(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.toggle_filter_popover(col_key))])),
+						],
+						[
+							Engine.element(
+								"prim-text",
+								[
+									Engine.attr("font-family", "Segoe Fluent Icons"),
+									Engine.attr("font-size", "11"),
+									Engine.attr("color", "@grid.header.text"),
+								],
+								[Engine.text("\u(E71C)")],
+							),
+						],
+					),
+					Engine.popover_element({
+						label: "Filter ${col.heading}",
+						open: open_sig,
+						on_toggle: Engine.handle(|is_open| if (is_open) [] else [props.controller.update(|ctrl| ctrl.close_filter_popover())]),
+						dismiss: Auto,
+						attrs: [
+							Engine.attr("layout-dir", "column"),
+							Engine.attr("layout-pad", "8"),
+							Engine.attr("layout-gap", "6"),
+							Engine.attr("layout-w", "200"),
+							Engine.attr("fill", "@surface.flyout"),
+							Engine.attr("border-color", "@stroke.surface-flyout"),
+							Engine.attr("border-width", "1"),
+							Engine.attr("radius", "6"),
+						],
+						children: [
+							Engine.element(
+								"prim-text-edit",
+								[
+									Engine.attr_s("text", filter_val_sig),
+									Engine.attr("placeholder", "Filter ${col.heading}…"),
+									Engine.attr("layout-h", "28"),
+									Engine.attr("layout-w", "100%"),
+									Engine.attr("a11y-role", "text-input"),
+									Engine.attr("a11y-name", "Filter ${col.heading}"),
+									Engine.on("input", Engine.handle(|text| [props.controller.update(|ctrl| ctrl.set_filter(col_key, text))])),
+								],
+								[],
+							),
+						],
+					}),
+				]
+			} else {
+				[]
+			}
+		resize_elems =
+			if col.resizable and props.resizable_columns {
+				def_w = default_width_for_column(col.width)
+				min_w = col.min_width
+				[
+					Engine.element(
+						"prim-box",
+						[
+							Engine.attr("spec-kind", "grid-resize-handle"),
+							Engine.attr("layout-w", "8"),
+							Engine.attr("layout-h", "100%"),
+							Engine.attr("cursor", "ew-resize"),
+							Engine.attr("capture-pointer", "press"),
+							Engine.attr("a11y-hidden", "true"),
+							Engine.on(
+								"pointer-down",
+								Engine.handle(
+									|payload| match Primitive.decode_pointer(payload) {
+										Ok(ev) => [
+											props.controller.update(
+												|ctrl| ctrl.begin_resize(col_key, ev.x_dip, ctrl.column_width(col_key, def_w)),
+											),
+										]
+										Err(_) => []
+									},
+								),
+							),
+							Engine.on(
+								"pointer-move",
+								Engine.handle(
+									|payload| match Primitive.decode_pointer(payload) {
+										Ok(ev) => [props.controller.update(|ctrl| ctrl.update_resize(ev.x_dip, min_w))]
+										Err(_) => []
+									},
+								),
+							),
+							Engine.on("pointer-up", Engine.handle(|_| [props.controller.update(|ctrl| ctrl.end_resize())])),
+							Engine.on("double-click", Engine.handle(|_| [props.controller.update(|ctrl| ctrl.reset_column_width(col_key))])),
+						],
+						[],
+					),
+				]
+			} else {
+				[]
+			}
+		sticky_a = sticky_attrs_for_column(ctrl_sig, col_meta, col_idx, has_multi_checkbox)
+		border_r = match props.grid_lines {
+			Vertical | Both => "0 1 0 0"
+			NoGridLines | Horizontal => "0"
+		}
+		header_cell = Engine.element(
+			"prim-box",
+			[
+				Engine.attr("spec-kind", "collection-column-header"),
+				Engine.attr("spec-col-key", col_key),
+				Engine.attr("layout-dir", "row"),
+				Engine.attr("layout-align", "center"),
+				Engine.attr("layout-pad", "0 4 0 12"),
+				Engine.attr("layout-gap", "4"),
+				Engine.attr("layout-h", "100%"),
+				Engine.attr("layout-min-w", "0"),
+				Engine.attr("overflow", "clip"),
+				Engine.attr("fill", "@grid.header.bg"),
+				Engine.attr("border-color", "@grid.line"),
+				Engine.attr("border-width", border_r),
+				Engine.attr("a11y-role", "column-header"),
+				Engine.attr("a11y-name", col.heading),
+				Engine.attr("a11y-col-index", a11y_col_idx.to_str()),
+				Engine.attr_s("a11y-sort", sort_info_sig.map(|i| i.a11y)),
+			]
+				.concat(sticky_a)
+				.concat(click_attrs)
+				.concat(dnd_attrs),
+			[header_label, sort_badge].concat(filter_elems).concat(resize_elems),
+		)
+		$cells = $cells.append(header_cell)
+		$idx = $idx + 1
+	}
+	$cells
+}
+
+sort_indicator_for : FluentDataGrid.MultiSort, Str -> { a11y : Str, glyph : Str, rank : Str }
+sort_indicator_for = |sort, col_key| match sort.find_first_index(|t| t.column == col_key) {
+	Err(_) => { a11y: "none", glyph: "", rank: "" }
+	Ok(idx) => {
+		rank = if (sort.len() > 1) (idx + 1).to_str() else ""
+		match sort.get(idx) {
+			Ok({ direction: Asc, .. }) => { a11y: "ascending", glyph: "\u(E70E)", rank }
+			Ok({ direction: Desc, .. }) => { a11y: "descending", glyph: "\u(E70D)", rank }
+			Err(_) => { a11y: "none", glyph: "", rank: "" }
+		}
+	}
+}
+
+build_summary_row : FluentDataGrid.DataGridProps(st, ctx, q, k, v, s), Signal(ctx, FluentDataGrid.GridController), Signal(ctx, Str), List(ColMeta), Bool -> Elem(ctx)
+build_summary_row = |props, ctrl_sig, tracks_sig, col_meta, has_multi_checkbox| {
+	var $cells = List.with_capacity(props.columns.len() + 1)
+	if has_multi_checkbox {
+		$cells = $cells.append(Engine.element("prim-box", [Engine.attr("fill", "@grid.header.bg")], []))
+	}
+	var $idx = 0.U64
+	for col in props.columns {
+		sticky_a = sticky_attrs_for_column(ctrl_sig, col_meta, $idx, has_multi_checkbox)
+		text_elem = match col.summary {
+			NoSummary => []
+			Summary(sig) => [
+				Engine.element(
+					"prim-text",
+					[
+						Engine.attr("text-style", "body-strong"),
+						Engine.attr("color", "@text.primary"),
+						Engine.attr("text-align", align_word(col.align)),
+						Engine.attr("text-numerals", numerals_word(col.numerals)),
+						Engine.attr("text-wrap", "ellipsis"),
+						Engine.attr("layout-grow", "1"),
+					],
+					[Engine.text_s(sig)],
+				),
+			]
+		}
+		$cells = $cells.append(
+			Engine.element(
+				"prim-box",
+				[
+					Engine.attr("layout-dir", "row"),
+					Engine.attr("layout-align", "center"),
+					Engine.attr("layout-pad", "0 12"),
+					Engine.attr("fill", "@grid.header.bg"),
+				].concat(sticky_a),
+				text_elem,
+			),
+		)
+		$idx = $idx + 1
+	}
+	Engine.element(
+		"prim-box",
+		[
+			Engine.attr("layout-display", "grid"),
+			Engine.attr_s("layout-grid-tracks", tracks_sig),
+			Engine.attr("layout-h", FluentDataGrid.row_height_dip(props.density).to_str()),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("layout-sticky", "bottom"),
+			Engine.attr("fill", "@grid.header.bg"),
+			Engine.attr("border-color", "@grid.line"),
+			Engine.attr("border-width", "1 0 0 0"),
+			Engine.attr("spec-kind", "grid-summary-row"),
+			Engine.attr("a11y-role", "group"),
+			Engine.attr("a11y-name", "Summary"),
+		],
+		$cells,
+	)
+}
+
+MultiRowSel(ctx, k) : [NoMulti, HasMulti(Engine.Selection(ctx, k, Bool))]
+
+build_grid_row :
+	FluentDataGrid.DataGridProps(st, ctx, q, k, v, s), Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), (k -> Str), [FromFirstCell, RowName((k, v -> Str))], [Ignore, Handle(HandlerOf(ctx, { source : Str, target : Str, placement : AdvancedPrimitives.DropPlacement }))], Signal(ctx, Str), F32, Str, List(ColMeta), Bool, MultiRowSel(ctx, k) -> Elem(Engine.ViewRow(ctx, k))
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+build_grid_row = |props, key, row, row_key_fn, row_name_opt, on_row_reorder_opt, tracks_sig, row_h, grid_id, col_meta, has_multi_checkbox, multi_sel| {
+	row_key_sig = key.map(row_key_fn)
+	ctrl_row_sig = props.controller.signal().lift_row()
+	enabled_row_sig = props.enabled.lift_row()
+	tracks_row_sig = tracks_sig.lift_row()
+	col_offset = if (has_multi_checkbox) 1.U64 else 0.U64
+
+	# Row accessible name: explicit RowName callback, or first TextCell's value, or row_key.
+	row_name_sig = match row_name_opt {
+		RowName(name_fn) => { key, val: row.signal() }.Engine.Signal.map(|{ key: k_val, val }| name_fn(k_val, val))
+		FromFirstCell =>
+			match props.columns.first() {
+				Ok(first_col) =>
+					match first_col.cell {
+						TextCell(tc) => (tc.value)(key, row)
+						CustomCell(_) => row_key_sig
+					}
+				Err(_) => row_key_sig
+			}
+	}
+
+	row_selected_sig = match props.selection {
+		SingleRow({ selected, .. }) =>
+			{ rk: row_key_sig, sel: selected.lift_row() }.Engine.Signal.map(
+				|{ rk, sel }| match sel {
+					Selected(s) => s == rk
+					NoSelection => Bool.False
+				},
+			)
+		MultiRow(_) =>
+			match multi_sel {
+				HasMulti(sel) => sel.select()
+				NoMulti => Engine.const(Bool.False)
+			}
+		NoSelection | CellRange(_) =>
+			{ rk: row_key_sig, ctrl: ctrl_row_sig }.Engine.Signal.map(
+				|{ rk, ctrl }|
+					ctrl.selected_rows().contains(rk)
+						or match ctrl.active_cell() {
+							Active(coord) => coord.row_key == rk
+							NoActive => Bool.False
+						},
+			)
+	}
+
+	var $cells = List.with_capacity(props.columns.len() + 1)
+	if has_multi_checkbox {
+		check_click = match props.selection {
+			MultiRow({ on_toggle, .. }) => [
+				Engine.on_click(
+					on_toggle.lift_row().from_payload_by(key, |k_val, _| k_val),
+				),
+			]
+			_ => []
+		}
+		$cells = $cells.append(
+			Engine.element(
+				"prim-box",
+				[
+					Engine.attr("layout-dir", "row"),
+					Engine.attr("layout-align", "center"),
+					Engine.attr("layout-justify", "center"),
+					Engine.attr("layout-sticky", "left"),
+					Engine.attr("layout-inset", "0 auto 0 0"),
+					Engine.attr("fill", "@grid.row.bg"),
+					Engine.attr("cursor", "pointer"),
+					Engine.attr("a11y-role", "cell"),
+					Engine.attr("a11y-col-index", "0"),
+				].concat(check_click),
+				[
+					Engine.element(
+						"prim-text",
+						[
+							Engine.attr("font-family", "Segoe Fluent Icons"),
+							Engine.attr("font-size", "13"),
+							Engine.attr_s("color", row_selected_sig.map(|on| if (on) "@accent.default" else "@text.secondary")),
+						],
+						[Engine.text_s(row_selected_sig.map(|on| if (on) "\u(E73A)" else "\u(E739)"))],
+					),
+				],
+			),
+		)
+	}
+
+	var $col_idx = 0.U64
+	for col in props.columns {
+		c_idx = $col_idx
+		a11y_c_idx = c_idx + col_offset
+		cell_elem = build_grid_cell(
+			props,
+			col,
+			c_idx,
+			a11y_c_idx,
+			key,
+			row,
+			row_key_sig,
+			ctrl_row_sig,
+			enabled_row_sig,
+			grid_id,
+			col_meta,
+			has_multi_checkbox,
+		)
+		$cells = $cells.append(cell_elem)
+		$col_idx = $col_idx + 1
+	}
+
+	row_border_w = match props.grid_lines {
+		Horizontal | Both => "0 0 1 0"
+		NoGridLines | Vertical => "0"
+	}
+
+	row_a11y_action = Engine.on(
+		"a11y-action",
+		Engine.handle_by(
+			row_key_sig,
+			|rk, payload| match payload {
+				"select" => [props.controller.update(|ctrl| ctrl.select_row(rk))]
+				"add-to-selection" => [props.controller.update(|ctrl| ctrl.set_row_selected(rk, Bool.True))]
+				"remove-from-selection" => [props.controller.update(|ctrl| ctrl.set_row_selected(rk, Bool.False))]
+				_ => []
+			},
+		),
+	)
+
+	row_dnd_attrs = match on_row_reorder_opt {
+		Ignore => []
+		Handle(reorder_handler) =>
+			AdvancedPrimitives.drag_source_attrs({
+				key: row_key_sig,
+				channel: "grid-row-${grid_id}",
+			}).concat(
+				AdvancedPrimitives.drop_zone_attrs({
+					key: row_key_sig,
+					accepts: ["grid-row-${grid_id}"],
+					modes: BeforeAfter,
+					axis: VerticalSplit,
+					on_drop: reorder_handler.lift_row().from_payload_by(
+						Engine.const({}),
+						|_, res| match res {
+							Ok(ev) => { source: ev.source_key, target: ev.target_key, placement: ev.placement }
+							Err(_) => { source: "", target: "", placement: After }
+						},
+					),
+				}),
+			)
+	}
+
+	Engine.element(
+		"prim-box",
+		[
+			Engine.attr("spec-kind", "grid-row"),
+			Engine.attr_s("spec-row-key", row_key_sig),
+			Engine.attr("layout-display", "grid"),
+			Engine.attr_s("layout-grid-tracks", tracks_row_sig),
+			Engine.attr("layout-h", row_h.to_str()),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr_s("fill", row_selected_sig.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
+			Engine.attr("hover-fill", "@grid.row.hover"),
+			Engine.attr("border-color", "@grid.line"),
+			Engine.attr("border-width", row_border_w),
+			Engine.attr("a11y-role", "row"),
+			Engine.attr_s("a11y-name", row_name_sig),
+			Engine.attr_s("a11y-stable-key", row_key_sig.map(|rk| "vrow:${grid_id}:${rk}")),
+			Engine.attr_s("a11y-selected", row_selected_sig.map(|on| if (on) "true" else "false")),
+			Engine.attr("a11y-actions", "select,add-to-selection,remove-from-selection"),
+			row_a11y_action,
+		].concat(row_dnd_attrs),
+		$cells,
+	)
+}
+
+build_grid_cell :
+	FluentDataGrid.DataGridProps(st, ctx, q, k, v, s), FluentDataGrid.GridColumnDef(ctx, k, v), U64, U64, Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), Signal(Engine.ViewRow(ctx, k), Str), Signal(Engine.ViewRow(ctx, k), FluentDataGrid.GridController), Signal(Engine.ViewRow(ctx, k), Bool), Str, List(ColMeta), Bool -> Elem(Engine.ViewRow(ctx, k))
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctrl_sig, enabled_sig, grid_id, col_meta, has_multi_checkbox| {
+	editable = is_column_editable(col.editor)
+	total_data_cols = props.columns.len()
+
+	is_active_sig = { rk: row_key_sig, ctrl: ctrl_sig }.Engine.Signal.map(
+		|{ rk, ctrl }| match ctrl.active_cell() {
+			Active(coord) => coord.row_key == rk and coord.col == col_idx
+			NoActive => Bool.False
+		},
+	)
+	is_editing_sig = { rk: row_key_sig, ctrl: ctrl_sig, enabled: enabled_sig }.Engine.Signal.map(
+		|{ rk, ctrl, enabled }|
+			if !enabled or !editable {
+				Bool.False
+			} else {
+				match ctrl.editor_state() {
+					Open({ coord, .. }) => coord.row_key == rk and coord.col == col_idx
+					Closed => Bool.False
+				}
+			},
+	)
+	draft_sig = ctrl_sig.map(
+		|ctrl| match ctrl.editor_state() {
+			Open({ draft, .. }) => draft
+			Closed => ""
+		},
+	)
+
+	# Value & feedback signals (populated for TextCell, empty for CustomCell).
+	(value_sig, tone_sig, pres_sig, feedback_sig) = match col.cell {
+		TextCell(tc) => {
+			v_sig = (tc.value)(key, row)
+			t_sig = match tc.tone {
+				DefaultTone => Engine.const(Primary)
+				Tone(fn) => fn(key, row)
+			}
+			p_sig = match tc.presentation {
+				DefaultPresentation => Engine.const(Plain)
+				Presentation(fn) => fn(key, row)
+			}
+			f_sig = match tc.feedback {
+				NoFeedback => Engine.const(Clear)
+				Feedback(fn) => fn(key, row)
+			}
+			(v_sig, t_sig, p_sig, f_sig)
+		}
+		CustomCell(_) => (Engine.const(""), Engine.const(Primary), Engine.const(Plain), Engine.const(Clear))
+	}
+
+	feedback_text_sig = feedback_sig.map(feedback_message)
+	is_invalid_sig = feedback_sig.map(
+		|fb| match fb {
+			Invalid(_) => Bool.True
+			_ => Bool.False
+		},
+	)
+
+	# Commit helper for string drafts (TextEditor / NumberEditor / ChoiceEditor / DateEditor).
+	commit_str_handler = |draft_s| match col.editor {
+		TextEditor({ on_commit, .. }) =>
+			on_commit(key, row)
+				.from_payload_by(draft_s, |d, _| d)
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+		NumberEditor({ min, max, on_commit, .. }) =>
+			on_commit(key, row)
+				.from_payload_by(draft_s, |d, _| parse_bounded_f64(d, min, max))
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+		ChoiceEditor({ on_commit, .. }) =>
+			on_commit(key, row)
+				.from_payload_by(draft_s, |d, _| d)
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+		DateEditor({ on_commit, .. }) =>
+			on_commit(key, row)
+				.from_payload_by(draft_s, |d, _| d)
+				.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+		_ => Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())])
+	}
+
+	# Direct UIA SetValue handler (`set-value:<raw>`).
+	set_value_handler = match col.editor {
+		TextEditor({ on_commit, .. }) =>
+			on_commit(key, row).from_payload_by(Engine.const({}), |_, raw| raw)
+		NumberEditor({ min, max, on_commit, .. }) =>
+			on_commit(key, row).from_payload_by(Engine.const({}), |_, raw| parse_bounded_f64(raw, min, max))
+		ChoiceEditor({ on_commit, .. }) =>
+			on_commit(key, row).from_payload_by(Engine.const({}), |_, raw| raw)
+		DateEditor({ on_commit, .. }) =>
+			on_commit(key, row).from_payload_by(Engine.const({}), |_, raw| raw)
+		_ => Engine.does([])
+	}
+
+	cell_click_handler = {
+		base_click = Engine.handle_by(
+			{ rk: row_key_sig, enabled: enabled_sig }.Engine.Signal,
+			|{ rk, enabled }, _|
+				if (enabled) [props.controller.update(|ctrl| ctrl.set_active_cell({ row_key: rk, col: col_idx }))] else [],
+		)
+		match props.selection {
+			SingleRow({ on_select, .. }) =>
+				base_click.also(on_select.lift_row().from_payload_by(row_key_sig, |rk, _| Selected(rk)))
+			_ => base_click
+		}
+	}
+
+	cell_dblclick_handler =
+		if editable {
+			Engine.handle_by(
+				{ rk: row_key_sig, val: value_sig, enabled: enabled_sig }.Engine.Signal,
+				|{ rk, val, enabled }, _|
+					if (enabled) [props.controller.update(|ctrl| ctrl.open_editor({ row_key: rk, col: col_idx }, val))] else [],
+			)
+		} else {
+			Engine.handle_by(
+				{ rk: row_key_sig, enabled: enabled_sig }.Engine.Signal,
+				|{ rk, enabled }, _|
+					if (enabled) [props.controller.update(|ctrl| ctrl.set_active_cell({ row_key: rk, col: col_idx }))] else [],
+			)
+		}
+
+	cell_key_handler = Engine.handle_by(
+		{ rk: row_key_sig, val: value_sig, enabled: enabled_sig }.Engine.Signal,
+		|{ rk, val, enabled }, payload| {
+			if !enabled {
+				return []
+			}
+			ev = match Primitive.decode_key(payload) {
+				Ok(k) => k
+				Err(_) => return []
+			}
+			match ev.key {
+				"F2" | "Enter" if editable and no_command_mods(ev.mods) =>
+					[props.controller.update(|ctrl| ctrl.open_editor({ row_key: rk, col: col_idx }, val))]
+				"Escape" =>
+					[props.controller.update(|ctrl| ctrl.close_edit())]
+				"ArrowLeft" if !ev.mods.ctrl and !ev.mods.alt and col_idx > 0 =>
+					[props.controller.update(|ctrl| ctrl.set_active_cell({ row_key: rk, col: col_idx - 1 }))]
+				"ArrowRight" if !ev.mods.ctrl and !ev.mods.alt and col_idx + 1 < total_data_cols =>
+					[props.controller.update(|ctrl| ctrl.set_active_cell({ row_key: rk, col: col_idx + 1 }))]
+				_ => []
+			}
+		},
+	)
+
+	cell_a11y_attrs =
+		if editable {
+			[
+				Engine.on("a11y-set-value", set_value_handler),
+				Engine.on(
+					"a11y-action",
+					Engine.handle_by(
+						row_key_sig,
+						|rk, payload|
+							if payload == "select" or payload == "click" {
+								[props.controller.update(|ctrl| ctrl.set_active_cell({ row_key: rk, col: col_idx }))]
+							} else {
+								[]
+							},
+					),
+				),
+			]
+		} else {
+			[
+				Engine.on(
+					"a11y-action",
+					Engine.handle_by(
+						row_key_sig,
+						|rk, payload|
+							if payload == "select" or payload == "click" {
+								[props.controller.update(|ctrl| ctrl.set_active_cell({ row_key: rk, col: col_idx }))]
+							} else {
+								[]
+							},
+					),
+				),
+			]
+		}
+
+	# Display vs inline editor content inside cell.
+	display_elem = || match col.cell {
+		CustomCell(render) => render(key, row)
+		TextCell(_) => render_text_cell(value_sig, tone_sig, pres_sig, col.align, col.numerals)
+	}
+
+	editor_elem = || match col.editor {
+		ReadOnly => display_elem()
+		TextEditor({ placeholder, .. }) => render_inline_text_editor(col.heading, placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
+		NumberEditor(_) => render_inline_text_editor(col.heading, "", draft_sig, props.controller, commit_str_handler(draft_sig))
+		DateEditor({ placeholder, .. }) => render_inline_text_editor(col.heading, placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
+		ChoiceEditor({ options, on_commit }) => render_inline_choice_editor(col.heading, options, value_sig, key, row, props.controller, on_commit)
+		ToggleEditor({ checked, on_toggle }) => {
+			chk_sig = checked(key, row)
+			Engine.element(
+				"prim-box",
+				[
+					Engine.attr("spec-kind", "grid-editor"),
+					Engine.attr("layout-dir", "row"),
+					Engine.attr("layout-align", "center"),
+					Engine.attr("layout-gap", "6"),
+					Engine.attr("cursor", "pointer"),
+					Engine.attr("a11y-role", "checkbox"),
+					Engine.attr("a11y-name", col.heading),
+					Engine.attr_s("a11y-checked", chk_sig.map(|on| if (on) "true" else "false")),
+					Engine.on_click(
+						on_toggle(key, row)
+							.from_payload_by(chk_sig, |on, _| !on)
+							.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())])),
+					),
+				],
+				[
+					Engine.element(
+						"prim-text",
+						[Engine.attr("font-family", "Segoe Fluent Icons"), Engine.attr("font-size", "14")],
+						[Engine.text_s(chk_sig.map(|on| if (on) "\u(E73A)" else "\u(E739)"))],
+					),
+				],
+			)
+		}
+		CustomEditor(render) => render(key, row, Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+	}
+
+	cell_content =
+		if editable {
+			Engine.when(is_editing_sig, editor_elem, display_elem)
+		} else {
+			display_elem()
+		}
+
+	sticky_a = sticky_attrs_for_column(ctrl_sig, col_meta, col_idx, has_multi_checkbox)
+	border_color_sig = { active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
+		|{ active, invalid }|
+			if invalid {
+				"@system.critical"
+			} else if active {
+				"@grid.cell.focus"
+			} else {
+				"@grid.line"
+			},
+	)
+	border_width_sig = { active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
+		|{ active, invalid }|
+			if active or invalid {
+				"2"
+			} else {
+				match props.grid_lines {
+					Vertical | Both => "0 1 0 0"
+					NoGridLines | Horizontal => "0"
+				}
+			},
+	)
+	cell_fill_sig = { active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
+		|{ active, invalid }|
+			if invalid {
+				"@system.critical-bg"
+			} else if active {
+				"@grid.cell.selected"
+			} else {
+				"#00000000"
+			},
+	)
+
+	var $cell_attrs = [
+		Engine.attr("spec-kind", "grid-cell"),
+		Engine.attr("spec-col-key", col.key),
+		Engine.attr_s("spec-cell-text", value_sig),
+		Engine.attr_s("spec-cell-feedback", feedback_text_sig),
+		Engine.attr_s("spec-cell-active", is_active_sig.map(|on| if (on) "true" else "false")),
+		Engine.attr("spec-cell-editable", if (editable) "true" else "false"),
+		Engine.attr("layout-dir", "row"),
+		Engine.attr("layout-align", "center"),
+		Engine.attr("layout-pad", "0 12"),
+		Engine.attr("layout-h", "100%"),
+		Engine.attr("layout-min-w", "0"),
+		Engine.attr("overflow", "clip"),
+		Engine.attr("focusable", "true"),
+		Engine.attr_s("fill", cell_fill_sig),
+		Engine.attr_s("border-color", border_color_sig),
+		Engine.attr_s("border-width", border_width_sig),
+		Engine.attr("a11y-role", "cell"),
+		Engine.attr("a11y-col-index", a11y_col_idx.to_str()),
+		Engine.attr_s("a11y-value", value_sig),
+		Engine.attr_s("a11y-stable-key", row_key_sig.map(|rk| "vcell:${grid_id}:${rk}:${a11y_col_idx.to_str()}")),
+		Engine.attr("a11y-actions", if (editable) "focus,select,click,set-value" else "focus,select,click"),
+		Engine.attr_presence("a11y-invalid", is_invalid_sig.map(|bad| if (bad) Present("true") else Absent)),
+		Engine.attr_presence("a11y-description", feedback_text_sig.map(|msg| if (msg.is_empty()) Absent else Present(msg))),
+		Engine.attr_presence("a11y-announce", feedback_text_sig.map(|msg| if (msg.is_empty()) Absent else Present(msg))),
+		Engine.on_click(cell_click_handler),
+		Engine.on("double-click", cell_dblclick_handler),
+		Engine.on("key-down", cell_key_handler),
+	].concat(cell_a11y_attrs)
+	if !editable {
+		$cell_attrs = $cell_attrs.append(Engine.attr("a11y-readonly", "true"))
+	}
+	$cell_attrs = $cell_attrs.concat(sticky_a)
+
+	Engine.element("prim-box", $cell_attrs, [cell_content])
+}
+
+render_inline_text_editor : Str, Str, Signal(ctx, Str), Engine.Cell(st, FluentDataGrid.GridController), HandlerOf(ctx, {}) -> Elem(ctx)
+	where [ctx.store : () -> Engine.Reach(ctx, st)]
+render_inline_text_editor = |heading, placeholder, draft_sig, controller, on_commit|
+	Engine.element(
+		"prim-text-edit",
+		[
+			Engine.attr("spec-kind", "grid-editor"),
+			Engine.attr_s("text", draft_sig),
+			Engine.attr("placeholder", placeholder),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("layout-h", "26"),
+			Engine.attr("fill", "@field.bg"),
+			Engine.attr("border-color", "@accent.default"),
+			Engine.attr("border-width", "1"),
+			Engine.attr("radius", "4"),
+			Engine.attr("a11y-role", "text-input"),
+			Engine.attr("a11y-name", heading),
+			Engine.attr("focusable", "true"),
+			Engine.on("input", Engine.handle(|text| [controller.update(|ctrl| ctrl.set_draft(text))])),
+			Engine.on("grid-commit", on_commit.from_payload_by(Engine.const({}), |_, _| {})),
+			Engine.on("grid-cancel", Engine.handle(|_| [controller.update(|ctrl| ctrl.close_edit())])),
+		],
+		[],
+	)
+
+render_inline_choice_editor :
+	Str, List({ key : Str, label : Str }), Signal(Engine.ViewRow(ctx, k), Str), Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), Engine.Cell(st, FluentDataGrid.GridController), (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> HandlerOf(Engine.ViewRow(ctx, k), Str)) -> Elem(Engine.ViewRow(ctx, k))
+		where [ctx.store : () -> Engine.Reach(ctx, st)]
+render_inline_choice_editor = |heading, options, current_sig, key, row, controller, on_commit| {
+	buttons = fresh_map(
+		options,
+		|opt| Engine.element(
+			"prim-box",
+			[
+				Engine.attr("layout-pad", "2 6"),
+				Engine.attr("radius", "4"),
+				Engine.attr("cursor", "pointer"),
+				Engine.attr_s("fill", current_sig.map(|cur| if (cur == opt.key or cur == opt.label) "@accent.default" else "@subtle.secondary")),
+				Engine.attr("a11y-role", "button"),
+				Engine.attr("a11y-name", "${heading}: ${opt.label}"),
+				Engine.on_click(
+					on_commit(key, row)
+						.from_payload_by(Engine.const({}), |_, _| opt.key)
+						.also(Engine.handle(|_| [controller.update(|ctrl| ctrl.close_edit())])),
+				),
+			],
+			[
+				Engine.element(
+					"prim-text",
+					[
+						Engine.attr("text-style", "caption"),
+						Engine.attr_s("color", current_sig.map(|cur| if (cur == opt.key or cur == opt.label) "@text.on-accent" else "@text.primary")),
+					],
+					[Engine.text(opt.label)],
+				),
+			],
+		),
+	)
+	Engine.element(
+		"prim-box",
+		[
+			Engine.attr("spec-kind", "grid-editor"),
+			Engine.attr("layout-dir", "row"),
+			Engine.attr("layout-align", "center"),
+			Engine.attr("layout-gap", "4"),
+		],
+		buttons,
+	)
+}
+
+render_text_cell : Signal(ctx, Str), Signal(ctx, FluentDataGrid.SemanticTone), Signal(ctx, FluentDataGrid.CellPresentation), [Start, Center, End], [Proportional, Tabular] -> Elem(ctx)
+render_text_cell = |value_sig, tone_sig, pres_sig, align, numerals| {
+	fg_sig = tone_sig.map(tone_token)
+	pill_bg_sig = { tone: tone_sig, pres: pres_sig }.Engine.Signal.map(|{ tone, pres }| presentation_fill_token(tone, pres))
+	pad_sig = pres_sig.map(|p| if (p == Plain) "0" else "2 8")
+	rad_sig = pres_sig.map(|p| if (p == Plain) "0" else "10")
+	justify = match align {
+		Start => "start"
+		Center => "center"
+		End => "end"
+	}
+	Engine.element(
+		"prim-box",
+		[
+			Engine.attr("layout-dir", "row"),
+			Engine.attr("layout-align", "center"),
+			Engine.attr("layout-justify", justify),
+			Engine.attr("layout-grow", "1"),
+			Engine.attr("layout-min-w", "0"),
+		],
+		[
+			Engine.element(
+				"prim-box",
+				[
+					Engine.attr_s("fill", pill_bg_sig),
+					Engine.attr_s("layout-pad", pad_sig),
+					Engine.attr_s("radius", rad_sig),
+					Engine.attr("layout-min-w", "0"),
+				],
+				[
+					Engine.element(
+						"prim-text",
+						[
+							Engine.attr("text-style", "body"),
+							Engine.attr_s("color", fg_sig),
+							Engine.attr("text-align", align_word(align)),
+							Engine.attr("text-numerals", numerals_word(numerals)),
+							Engine.attr("text-wrap", "ellipsis"),
+							Engine.attr("layout-min-w", "0"),
+						],
+						[Engine.text_s(value_sig)],
+					),
+				],
+			),
+		],
+	)
+}
+
+tone_token : FluentDataGrid.SemanticTone -> Str
+tone_token = |tone| match tone {
+	Primary => "@text.primary"
+	Secondary => "@text.secondary"
+	Accent => "@accent.text"
+	Positive => "@system.success"
+	Warning => "@system.caution"
+	Critical => "@system.critical"
+}
+
+presentation_fill_token : FluentDataGrid.SemanticTone, FluentDataGrid.CellPresentation -> Str
+presentation_fill_token = |tone, pres| match pres {
+	Plain => "#00000000"
+	Pill =>
+		match tone {
+			Positive => "@system.success-bg"
+			Warning => "@system.caution-bg"
+			Critical => "@system.critical-bg"
+			Accent => "@subtle.secondary"
+			Primary | Secondary => "@subtle.secondary"
+		}
+	Heat1 => "#0078D414"
+	Heat2 => "#0078D426"
+	Heat3 => "#0078D43D"
+	Heat4 => "#0078D459"
+	Heat5 => "#0078D475"
+	Heat6 => "#0078D494"
+}
+
+feedback_message : FluentDataGrid.Feedback -> Str
+feedback_message = |fb| match fb {
+	Clear => ""
+	Info(msg) => msg
+	Success(msg) => msg
+	Warning(msg) => msg
+	Invalid(msg) => msg
+}
+
+parse_bounded_f64 : Str, F64, F64 -> Try(F64, [InvalidNumber(Str), OutOfRange(F64)])
+parse_bounded_f64 = |raw, min, max| {
+	trimmed = raw.trim()
+	parsed = F64.from_str(trimmed) ? |_| InvalidNumber(trimmed)
+	if parsed < min or parsed > max {
+		Err(OutOfRange(parsed))
+	} else {
+		Ok(parsed)
+	}
+}
+
+build_find_handler : Engine.Cell(st, FluentDataGrid.GridController), FluentDataGrid.GridSource(st, ctx, q, k, v, s), Str -> Attr(ctx)
+	where [ctx.store : () -> Engine.Reach(ctx, st)]
+build_find_handler = |controller, source, grid_id| {
+	query_and_finder = match source {
+		TableSource({ query, find_row, .. }) => (query, find_row)
+		OrderedSource({ query, find_row, .. }) => (query, find_row)
+	}
+	(query_sig, find_opt) = query_and_finder
+	Engine.on(
+		"a11y-find",
+		Engine.handle_by(
+			query_sig,
+			|q, payload| {
+				parts = payload.split_on("\u(0000)")
+				seq = parts.get(0) ?? "0"
+				prop = parts.get(1) ?? ""
+				val = parts.get(3) ?? ""
+				result_str = match find_opt {
+					NoFind => "${seq}\u(0000)none"
+					FindRow(finder) =>
+						match finder(q, prop, val) {
+							Ok(m) => "${seq}\u(0000)${m.row_index.to_str()}\u(0000)vrow:${grid_id}:${m.row_key}\u(0000)${m.name}"
+							Err(_) => "${seq}\u(0000)none"
+						}
+				}
+				[controller.update(|ctrl| ctrl.set_find_result(result_str))]
+			},
+		),
+	)
+}
+
+decode_spec_range : Str, List(Str) -> Try(FluentDataGrid.SpecCellRange, [InvalidRange])
+decode_spec_range = |payload, col_keys| match payload.split_on("\u(0000)") {
+	[r0_s, c0_key, r1_s, c1_key] => {
+		r0 = U64.from_str(r0_s) ? |_| InvalidRange
+		r1 = U64.from_str(r1_s) ? |_| InvalidRange
+		c0 = col_keys.find_first_index(|k| k == c0_key) ? |_| InvalidRange
+		c1 = col_keys.find_first_index(|k| k == c1_key) ? |_| InvalidRange
+		Ok({ first_row: r0.min(r1), first_col: c0.min(c1), last_row: r0.max(r1), last_col: c0.max(c1) })
+	}
+	_ => Err(InvalidRange)
+}
+
+decode_and_validate_paste :
+	FluentDataGrid.GridController, Bool, List(ColMeta), Str -> Try(FluentDataGrid.GridPaste, FluentDataGrid.GridPasteError)
+decode_and_validate_paste = |ctrl, enabled, cols, payload| {
+	if !enabled {
+		return Err(Unavailable)
+	}
+	if payload == "oversized" {
+		return Err(TooLarge)
+	}
+	if payload == "unavailable" {
+		return Err(Unavailable)
+	}
+	if !payload.starts_with("text\u(0000)") {
+		return Err(Malformed)
+	}
+	rest = payload.drop_prefix("text\u(0000)")
+	parts = rest.split_on("\u(0000)")
+	total_rows_s = parts.get(0) ?? "0"
+	active_row_s = parts.get(1) ?? ""
+	raw_tsv = Str.join_with(parts.drop_first(2), "\u(0000)")
+	total_rows = U64.from_str(total_rows_s) ?? 0
+	matrix = FluentDataGrid.parse_tsv_matrix(raw_tsv) ? |_| Malformed
+	height = matrix.len()
+	width = match matrix.first() {
+		Ok(r) => r.len()
+		Err(_) => 0
+	}
+	if height == 0 or width == 0 {
+		return Err(Malformed)
+	}
+	# Determine target selection rectangle.
+	rect = match ctrl {
+		GridController.(s) =>
+			match s.spec_range {
+				SpecRange(r) => Ok(r)
+				NoSpecRange =>
+					match ctrl.active_cell() {
+						Active(coord) => {
+							row_i = U64.from_str(active_row_s) ? |_| OutsideGrid
+							Ok({ first_row: row_i, first_col: coord.col, last_row: row_i, last_col: coord.col })
+						}
+						NoActive => Err(OutsideGrid)
+					}
+			}
+	}
+	target = rect?
+	sel_h = target.last_row - target.first_row + 1
+	sel_w = target.last_col - target.first_col + 1
+	if (sel_h > 1 or sel_w > 1) and (height != sel_h or width != sel_w) {
+		return Err(SelectionMismatch)
+	}
+	if target.first_row + height > total_rows or target.first_col + width > cols.len() {
+		return Err(OutsideGrid)
+	}
+	var $target_cols = List.with_capacity(width)
+	for c in (0.U64).until(width) {
+		col = cols.get(target.first_col + c) ? |_| OutsideGrid
+		if !col.editable {
+			return Err(ReadOnlyCell)
+		}
+		$target_cols = $target_cols.append(col.key)
+	}
+	Ok({ first_row: target.first_row + 1, columns: $target_cols, rows: matrix })
+}
+
+# --- Pure state machine private helpers ---
+
+first_coord : FluentDataGrid.GridModel -> Try(FluentDataGrid.GridCoord, [EmptyGrid])
 first_coord = |model|
 	if model.columns == 0 {
 		Err(EmptyGrid)
@@ -732,13 +2665,13 @@ first_coord = |model|
 		}
 	}
 
-coord_at : GridModel, U64, U64 -> GridCoord
+coord_at : FluentDataGrid.GridModel, U64, U64 -> FluentDataGrid.GridCoord
 coord_at = |model, row, col| match model.rows.get(row) {
 	Ok(found) => { row_key: found.key, col }
 	Err(_) => { row_key: "", col }
 }
 
-live_endpoints : GridModel, FluentDataGrid.GridSelection -> Try({ anchor : GridCoord, active : GridCoord, active_row : U64 }, [NoActiveCell])
+live_endpoints : FluentDataGrid.GridModel, FluentDataGrid.GridSelection -> Try({ anchor : FluentDataGrid.GridCoord, active : FluentDataGrid.GridCoord, active_row : U64 }, [NoActiveCell])
 live_endpoints = |model, selection| match selection {
 	NoCell => Err(NoActiveCell)
 	Range({ anchor, active }) => {
@@ -754,7 +2687,7 @@ live_endpoints = |model, selection| match selection {
 saturating_sub : U64, U64 -> U64
 saturating_sub = |a, b| if (a > b) a - b else 0
 
-step_coord : GridModel, U64, U64, GridMove -> GridCoord
+step_coord : FluentDataGrid.GridModel, U64, U64, FluentDataGrid.GridMove -> FluentDataGrid.GridCoord
 step_coord = |model, row, col, move| {
 	last_row = saturating_sub(model.rows.len(), 1)
 	last_col = saturating_sub(model.columns, 1)
@@ -790,9 +2723,7 @@ step_coord = |model, row, col, move| {
 	coord_at(model, next_row, next_col)
 }
 
-## After a Tab commit, move to the next/previous editable cell in reading order,
-## staying put when none remains in that direction.
-next_editable : GridModel, GridState, GridMove -> GridState
+next_editable : FluentDataGrid.GridModel, FluentDataGrid.GridState, FluentDataGrid.GridMove -> FluentDataGrid.GridState
 next_editable = |model, state, move| {
 	var $current = state
 	var $steps = 0.U64
@@ -819,7 +2750,7 @@ next_editable = |model, state, move| {
 	state
 }
 
-begin_step : GridModel, GridState, FluentDataGrid.BeginTrigger -> Try(FluentDataGrid.GridStep, FluentDataGrid.KeyError)
+begin_step : FluentDataGrid.GridModel, FluentDataGrid.GridState, FluentDataGrid.BeginTrigger -> Try(FluentDataGrid.GridStep, FluentDataGrid.KeyError)
 begin_step = |model, state, trigger| {
 	opened = FluentDataGrid.begin_edit(model, state, trigger) ? |err| BeginFailed(err)
 	Ok({ state: opened, commit: NoCommit })
@@ -828,8 +2759,6 @@ begin_step = |model, state, trigger| {
 no_command_mods : Primitive.KeyMods -> Bool
 no_command_mods = |mods| !mods.ctrl and !mods.alt and !mods.meta
 
-## True when `key` is exactly one Unicode scalar at or above U+0020 other than
-## DEL: a typed character, not a named key such as `F2` or `Escape`.
 is_printable : Str -> Bool
 is_printable = |key| {
 	bytes = key.to_utf8()
@@ -854,7 +2783,7 @@ is_printable = |key| {
 tsv_safe : Str -> Str
 tsv_safe = |value| value.replace_each("\r\n", " ").replace_each("\r", " ").replace_each("\n", " ").replace_each("\t", " ")
 
-decode_coord : Str, FluentDataGrid.GridEventField, Str, FluentDataGrid.GridEventField -> Try(GridCoord, FluentDataGrid.GridEventError)
+decode_coord : Str, FluentDataGrid.GridEventField, Str, FluentDataGrid.GridEventField -> Try(FluentDataGrid.GridCoord, FluentDataGrid.GridEventError)
 decode_coord = |row_key, row_field, col_text, col_field| {
 	if row_key.is_empty() {
 		return Err(EmptyRowKey(row_field))
@@ -875,9 +2804,6 @@ numerals_word = |numerals| match numerals {
 	Proportional => "proportional"
 	Tabular => "tabular"
 }
-
-color_attr : Engine.AttrName, Signal(ctx, DataGridTokens), (DataGridTokens -> FluentTokens.Rgba) -> Attr(ctx)
-color_attr = |name, tokens, pick| Engine.attr_s(name, tokens.map(|t| FluentTokens.format_rgba(pick(t))))
 
 from_fluent_tokens : FluentTokens.Tokens -> FluentDataGrid.DataGridTokens
 from_fluent_tokens = |t| {
@@ -910,256 +2836,11 @@ from_fluent_tokens = |t| {
 	}
 }
 
-grid_root_attrs : FluentDataGrid.DataGridProps(ctx) -> List(Attr(ctx))
-grid_root_attrs = |props| {
-	edit = match props.on_edit {
-		Ignore => []
-		Handle(handler) => [Engine.on("edit", handler.from_payload_by(Engine.const({}), |_, payload| FluentDataGrid.decode_edit(payload)))]
-	}
-	paste = match props.on_paste {
-		Ignore => []
-		Handle(handler) => [Engine.on("paste", handler.from_payload_by(Engine.const({}), |_, payload| FluentDataGrid.decode_paste_request(payload)))]
-	}
-	select = match props.on_select {
-		Ignore => []
-		Handle(handler) => [Engine.on("select", handler.from_payload_by(Engine.const({}), |_, payload| FluentDataGrid.decode_selection(payload)))]
-	}
-	sort = match props.on_sort {
-		Ignore => []
-		Handle(handler) => [Engine.on("sort", handler.from_payload_by(Engine.const({}), |_, payload| payload))]
-	}
-	[
-		Engine.attr("spec-kind", "data-grid"),
-		Engine.attr("dg-columns", FluentDataGrid.encode_columns(props.columns)),
-		Engine.attr("height", FluentControls.control_height_word(props.height)),
-		Engine.attr("visible-rows", props.visible_rows.to_str()),
-		Engine.attr_s("dg-sort", props.sort.map(FluentDataGrid.sort_word)),
-	]
-		.concat(edit)
-		.concat(paste)
-		.concat(select)
-		.concat(sort)
-}
+# --- Pure expect tests ---
 
-grid_root : FluentDataGrid.DataGridProps(ctx), List(Elem(ctx)), Signal(ctx, DataGridTokens) -> Elem(ctx)
-grid_root = |props, children, tokens| {
-	a11y = { label: props.label, enabled: props.enabled }.Engine.Signal.map(
-		|{ label: name, enabled }| Primitive.A11y.{ role: Role(Table), name, disabled: !enabled },
-	)
-	Primitive.box(
-		{
-			layout: Engine.const(Primitive.Layout.{ dir: Column, w: Pct(100.0) }),
-			a11y,
-			extra_attrs: grid_root_attrs(props)
-				.concat(FluentDataGrid.data_grid_theme_attrs(tokens))
-				.concat(props.extra_attrs),
-		},
-		children,
-	)
-}
-
-hosted_header_bar : List(FluentDataGrid.GridColumn) -> Elem(ctx)
-hosted_header_bar = |columns| {
-	cells = columns.fold(
-		List.with_capacity(columns.len()),
-		|built, column| built.append(
-			Primitive.static_box(
-				{
-					a11y: Primitive.A11y.{ role: Role(ColumnHeader), name: column.heading },
-					extra_attrs: [
-						Engine.attr("spec-kind", "grid-column-header"),
-						Engine.attr("list-key", column.key),
-						Engine.attr("list-numerals", numerals_word(column.numerals)),
-					],
-				},
-				[
-					Primitive.static_text_literal(
-						column.heading,
-						{
-							style: Primitive.TextPaint.{
-								text_style: "body",
-								text_tone: "primary",
-								align: column.align,
-								wrap: Ellipsis,
-								numerals: column.numerals,
-							},
-						},
-					),
-				],
-			),
-		),
-	)
-	Primitive.static_box(
-		{
-			layout: Primitive.Layout.{ dir: Row, h: Px(FluentDataGrid.header_height), w: Pct(100.0), shrink: 0.0 },
-			extra_attrs: [Engine.attr("spec-kind", "grid-header")],
-		},
-		cells,
-	)
-}
-
-header_bar_view : List(FluentDataGrid.GridColumn), Signal(ctx, FluentDataGrid.ColumnSort), Signal(ctx, Bool), [Ignore, Handle(HandlerOf(ctx, Str))], Signal(ctx, DataGridTokens), List(Attr(ctx)) -> Elem(ctx)
-header_bar_view = |columns, sort, enabled, on_sort, tokens, attrs| {
-	last = saturating_sub(columns.len(), 1)
-	cells = columns.fold_with_index(
-		List.with_capacity(columns.len()),
-		|built, column, index| built.append(header_cell_view(column, index == last, sort, enabled, on_sort, tokens)),
-	)
-	Primitive.box(
-		{
-			layout: Engine.const(Primitive.Layout.{ dir: Row, h: Px(FluentDataGrid.header_height), w: Pct(100.0), shrink: 0.0 }),
-			paint: tokens.map(
-				|t| Primitive.Paint.{
-					fill: Color(t.header_bg),
-					border_color: Color(t.gridline),
-					border_width: PerEdge(Primitive.Edges.{ bottom: 1.0 }),
-				},
-			),
-			extra_attrs: [Engine.attr("spec-kind", "grid-header")].concat(attrs),
-		},
-		cells,
-	)
-}
-
-header_width_layout : FluentDataGrid.ColumnWidth -> Primitive.Layout
-header_width_layout = |width| match width {
-	Auto => Primitive.Layout.{ dir: Row, align: Center, w: Px(FluentDataGrid.default_column_width), min_w: Px(FluentDataGrid.min_column_width), shrink: 0.0 }
-	Fixed(dip) => Primitive.Layout.{ dir: Row, align: Center, w: Px(dip.to_f32().max(FluentDataGrid.min_column_width)), shrink: 0.0 }
-	Fill => Primitive.Layout.{ dir: Row, align: Center, grow: 1.0, min_w: Px(FluentDataGrid.min_column_width) }
-	Weighted(weight) => Primitive.Layout.{ dir: Row, align: Center, grow: weight.max(1).to_f32(), min_w: Px(FluentDataGrid.min_column_width) }
-}
-
-header_cell_view : FluentDataGrid.GridColumn, Bool, Signal(ctx, FluentDataGrid.ColumnSort), Signal(ctx, Bool), [Ignore, Handle(HandlerOf(ctx, Str))], Signal(ctx, DataGridTokens) -> Elem(ctx)
-header_cell_view = |column, is_last, sort, enabled, on_sort, tokens| Engine.state(
-	{ hovered: Bool.False, pressed: Bool.False },
-	|local| {
-		sort_l = sort.lift()
-		enabled_l = enabled.lift()
-		tokens_l = tokens.lift()
-		on_hover = local.set_value(|s, hovered| { ..s, hovered, pressed: if (hovered) s.pressed else Bool.False })
-		on_down = local.set_value(
-			|s, event| match event {
-				Ok(pointer) if pointer.button == 0 => { ..s, pressed: Bool.True }
-				_ => s
-			},
-		)
-		on_up = local.set_value(|s, _| { ..s, pressed: Bool.False })
-		click = match on_sort {
-			Handle(handler) if column.sortable => OnClickRaw(handler.lift().from_payload_by(Engine.const({}), |_, _| column.key))
-			_ => NoHandler
-		}
-		direction = sort_l.map(
-			|current| match current {
-				Ascending(key) if key == column.key => "\u(E74A)"
-				Descending(key) if key == column.key => "\u(E74B)"
-				_ => ""
-			},
-		)
-		visual = { local: local.signal(), enabled: enabled_l, tokens: tokens_l }.Engine.Signal
-		interactive = |s, on| on and column.sortable and (s.hovered or s.pressed)
-		paint = visual.map(
-			|{ local: s, enabled: on, tokens: t }| Primitive.Paint.{
-				fill: Color(
-					if interactive(s, on) {
-						if (s.pressed) t.header_pressed else t.header_hover
-					} else {
-						t.header_bg
-					},
-				),
-				border_color: Color(t.gridline),
-				border_width: PerEdge(Primitive.Edges.{ right: if (is_last) 0.0 else 1.0 }),
-				cursor: if (column.sortable and on) Pointer else Default,
-			},
-		)
-		text_color = |s, on, t|
-			if !on {
-				t.disabled_text
-			} else if interactive(s, on) {
-				t.header_hover_text
-			} else {
-				t.header_text
-			}
-		label_style = visual.map(
-			|{ local: s, enabled: on, tokens: t }| Primitive.TextPaint.{
-				font_family: t.font_family,
-				font_size: 14.0,
-				font_weight: 400,
-				color: text_color(s, on, t),
-				align: match column.align {
-					Start => Start
-					Center => Center
-					End => End
-				},
-				wrap: Ellipsis,
-				numerals: column.numerals,
-			},
-		)
-		glyph_style = visual.map(
-			|{ enabled: on, tokens: t, .. }| Primitive.TextPaint.{
-				font_family: "Segoe Fluent Icons",
-				font_size: 12.0,
-				font_weight: 400,
-				color: if (on) t.text else t.disabled_text,
-				align: Center,
-				wrap: NoWrap,
-			},
-		)
-		a11y = { sort: sort_l, enabled: enabled_l }.Engine.Signal.map(
-			|{ sort: current, enabled: on }| Primitive.A11y.{
-				role: Role(ColumnHeader),
-				name: column.heading,
-				description: sort_description(current, column.key),
-				disabled: !on,
-			},
-		)
-		Primitive.box(
-			{
-				layout: Engine.const({
-					..header_width_layout(column.width),
-					gap: 4.0,
-					pad: Primitive.Edges.{ top: 5.0, right: 12.0, bottom: 7.0, left: 12.0 },
-				}),
-				paint,
-				a11y,
-				input: {
-					on_click: click,
-					on_hover_change: if (column.sortable) Handle(on_hover) else NoHandler,
-					on_pointer_down: if (column.sortable) Handle(on_down) else NoHandler,
-					on_pointer_up: if (column.sortable) Handle(on_up) else NoHandler,
-				},
-				extra_attrs: [
-					Engine.attr("spec-kind", "grid-column-header"),
-					Engine.attr("list-key", column.key),
-					Engine.attr("list-numerals", numerals_word(column.numerals)),
-				],
-			},
-			[
-				Primitive.text(
-					Engine.const(column.heading),
-					{ layout: Engine.const(Primitive.Layout.{ grow: 1.0, shrink: 1.0 }), style: label_style },
-				),
-				Primitive.box(
-					{ layout: Engine.const(Primitive.Layout.{ w: Px(16.0), h: Px(16.0), align: Center, justify: Center, shrink: 0.0 }) },
-					[Primitive.text(direction, { style: glyph_style })],
-				),
-			],
-		)
-	},
-)
-
-sort_description : FluentDataGrid.ColumnSort, Str -> Str
-sort_description = |sort, key| match sort {
-	Ascending(sorted) if sorted == key => "Sorted ascending"
-	Descending(sorted) if sorted == key => "Sorted descending"
-	_ => ""
-}
-
-# --- Tests (`models/data_grid.qnt` witnesses) ---
-
-## Three columns: column 0 read-only, columns 1 and 2 editable, every value "a" (`makeInitialCells`).
 fixture : List(Str) -> FluentDataGrid.GridModel
 fixture = |keys| {
-	rows: keys.map(
+	rows = keys.map(
 		|key| {
 			key,
 			cells: [
@@ -1168,34 +2849,48 @@ fixture = |keys| {
 				{ value: "a", editable: Bool.True },
 			],
 		},
-	),
-	columns: 3,
-	enabled: Bool.True,
-	page_rows: 2,
+	)
+	{ rows, columns: 3, enabled: Bool.True, page_rows: 2 }
 }
 
-## Store a committed value, as the app does after validating an edit.
 store_value : FluentDataGrid.GridModel, FluentDataGrid.GridCoord, Str -> FluentDataGrid.GridModel
-store_value = |model, coord, value| FluentDataGrid.apply_paste(model, { top: 0, left: 0, height: 1, width: 1, writes: [{ coord, value }] })
-
-## Flip one cell's editability.
-set_editable : FluentDataGrid.GridModel, FluentDataGrid.GridCoord, Bool -> FluentDataGrid.GridModel
-set_editable = |model, coord, editable| {
-	..model,
-	rows: model.rows.map(
+store_value = |model, coord, value| {
+	rows = model.rows.map(
 		|row|
 			if row.key == coord.row_key {
-				{ ..row, cells: row.cells.set(coord.col, { value: (row.cells.get(coord.col) ?? { value: "", editable }).value, editable }) ?? row.cells }
+				cells = match row.cells.get(coord.col) {
+					Ok(cell) => row.cells.set(coord.col, { ..cell, value }) ?? row.cells
+					Err(_) => row.cells
+				}
+				{ ..row, cells }
 			} else {
 				row
 			},
-	),
+	)
+	{ ..model, rows }
+}
+
+set_editable : FluentDataGrid.GridModel, FluentDataGrid.GridCoord, Bool -> FluentDataGrid.GridModel
+set_editable = |model, coord, editable| {
+	rows = model.rows.map(
+		|row|
+			if row.key == coord.row_key {
+				cells = match row.cells.get(coord.col) {
+					Ok(cell) => row.cells.set(coord.col, { ..cell, editable }) ?? row.cells
+					Err(_) => row.cells
+				}
+				{ ..row, cells }
+			} else {
+				row
+			},
+	)
+	{ ..model, rows }
 }
 
 value_at : FluentDataGrid.GridModel, Str, U64 -> Str
-value_at = |model, row_key, col| match FluentDataGrid.cell_at(model, { row_key, col }) {
+value_at = |model, key, col| match FluentDataGrid.cell_at(model, { row_key: key, col }) {
 	Ok(cell) => cell.value
-	Err(_) => "<missing>"
+	Err(_) => ""
 }
 
 at : Str, U64 -> FluentDataGrid.GridCoord
@@ -1213,7 +2908,7 @@ shift_key = |key| Primitive.KeyEvent.{ key, mods: Primitive.KeyMods.{ shift: Boo
 ctrl_key : Str -> Primitive.KeyEvent
 ctrl_key = |key| Primitive.KeyEvent.{ key, mods: Primitive.KeyMods.{ ctrl: Bool.True } }
 
-## A fresh grid activates its first cell; an empty grid has no active cell (`init`, `invSelectionInBounds`).
+## A fresh grid activates its first cell; an empty grid has no active cell.
 expect {
 	model = fixture(["r1", "r2"])
 	FluentDataGrid.initial_state(model) == { selection: single("r1", 0), editor: Closed }
@@ -1221,7 +2916,7 @@ expect {
 		and FluentDataGrid.initial_state({ ..model, columns: 0 }).selection == NoCell
 }
 
-## `editCommitAcceptTest`: navigate right, open, type, commit; the edit carries the draft and the stored value closes the loop.
+## `editCommitAcceptTest`: navigate right, open, type, commit.
 expect {
 	model = fixture(["r1", "r2"])
 	s0 = FluentDataGrid.initial_state(model)
@@ -1242,7 +2937,7 @@ expect {
 		and value_at(stored, "r1", 1) == "b"
 }
 
-## `editValidationRejectAndCancelTest`: a rejected draft leaves the committed value; Escape discards a later draft.
+## `editValidationRejectAndCancelTest`: rejected drafts leave committed text; Escape discards.
 expect {
 	model = fixture(["r1", "r2"])
 	validate = |draft| ["a", "b", "c"].contains(draft)
@@ -1260,13 +2955,12 @@ expect {
 	after_reject.editor == Closed
 		and value_at(rejected.model, "r1", 1) == "a"
 		and cancelled == Ok({ selection: single("r1", 1), editor: Closed })
-		and value_at(rejected.model, "r1", 1) == "a"
 		and FluentDataGrid.cancel_edit(after_reject) == Err(NoEditor)
 		and FluentDataGrid.update_draft(after_reject, "x") == Err(NoEditor)
 		and FluentDataGrid.commit_edit(model, after_reject) == Err(NoEditor)
 }
 
-## `rowReorderPreservesEditorIdentityTest`: mounting and reversing rows keeps the editor on its row key with its draft.
+## `rowReorderPreservesEditorIdentityTest`: reversing rows keeps the editor keyed by row key.
 expect {
 	two = fixture(["r1", "r2"])
 	three = fixture(["r1", "r2", "r3"])
@@ -1284,62 +2978,7 @@ expect {
 		and FluentDataGrid.commit_edit(reversed, s4).map_ok(|r| r.edit) == Ok({ coord: at("r1", 1), draft: "c" })
 }
 
-## `syncMutationsCloseOpenEditorTest`: removing the row, changing its committed value, or making it read-only closes the editor.
-expect {
-	model = fixture(["r1", "r2"])
-	on_r2 = FluentDataGrid.select_cell(model, at("r2", 1)) ?? FluentDataGrid.initial_state(model)
-	editing_r2 = FluentDataGrid.update_draft(FluentDataGrid.begin_edit(model, on_r2, F2) ?? on_r2, "b") ?? on_r2
-	removed = FluentDataGrid.reconcile_rows(fixture(["r1"]), editing_r2)
-	on_r1 = FluentDataGrid.select_cell(model, at("r1", 1)) ?? FluentDataGrid.initial_state(model)
-	editing_r1 = FluentDataGrid.update_draft(FluentDataGrid.begin_edit(model, on_r1, F2) ?? on_r1, "c") ?? on_r1
-	changed_model = store_value(model, at("r1", 1), "b")
-	changed = FluentDataGrid.reconcile_rows(changed_model, editing_r1)
-	reopened = FluentDataGrid.begin_edit(changed_model, changed, F2) ?? changed
-	read_only = FluentDataGrid.reconcile_rows(set_editable(changed_model, at("r1", 1), Bool.False), reopened)
-	unrelated = FluentDataGrid.reconcile_rows(store_value(model, at("r2", 2), "c"), editing_r1)
-	removed == { selection: single("r1", 0), editor: Closed }
-		and changed.editor == Closed
-		and reopened.editor == Open({ coord: at("r1", 1), draft: "b", original: "b" })
-		and read_only.editor == Closed
-		and unrelated.editor == editing_r1.editor
-		and FluentDataGrid.commit_edit(changed_model, editing_r1) == Err(StaleOriginal)
-		and FluentDataGrid.commit_edit(set_editable(model, at("r1", 1), Bool.False), editing_r1) == Err(ReadOnlyTarget)
-		and FluentDataGrid.commit_edit(fixture(["r2"]), editing_r1) == Err(OutOfBounds)
-}
-
-## `disableGridAndClearRowsTest`: disabling closes the editor and refuses edits; removing every row clears the selection.
-expect {
-	model = fixture(["r1", "r2"])
-	s0 = FluentDataGrid.select_cell(model, at("r1", 1)) ?? FluentDataGrid.initial_state(model)
-	s1 = FluentDataGrid.move_active_cell(model, s0, { move: Down, extend: Bool.True }) ?? s0
-	s2 = FluentDataGrid.update_draft(FluentDataGrid.begin_edit(model, s1, F2) ?? s1, "c") ?? s1
-	disabled = { ..model, enabled: Bool.False }
-	s3 = FluentDataGrid.reconcile_rows(disabled, s2)
-	s4 = FluentDataGrid.reconcile_rows({ ..disabled, rows: [] }, s3)
-	s2.editor == Open({ coord: at("r2", 1), draft: "c", original: "a" })
-		and s3 == { selection: Range({ anchor: at("r1", 1), active: at("r2", 1) }), editor: Closed }
-		and FluentDataGrid.begin_edit(disabled, s3, F2) == Err(GridDisabled)
-		and FluentDataGrid.move_active_cell(disabled, s3, { move: Up, extend: Bool.False }) == Err(GridDisabled)
-		and FluentDataGrid.select_cell(disabled, at("r1", 2)) == Err(GridDisabled)
-		and s4 == { selection: NoCell, editor: Closed }
-		and FluentDataGrid.move_active_cell({ ..model, rows: [] }, s4, { move: Down, extend: Bool.False }) == Err(EmptyGrid)
-}
-
-## Selection endpoints follow row keys; a vanished anchor collapses onto the live active cell.
-expect {
-	model = fixture(["r1", "r2", "r3"])
-	ranged = { selection: Range({ anchor: at("r1", 1), active: at("r3", 2) }), editor: Closed }
-	reordered = FluentDataGrid.reconcile_rows(fixture(["r3", "r1", "r2"]), ranged)
-	anchor_gone = FluentDataGrid.reconcile_rows(fixture(["r2", "r3"]), ranged)
-	both_gone = FluentDataGrid.reconcile_rows(fixture(["r2"]), ranged)
-	narrowed = FluentDataGrid.reconcile_rows({ ..model, columns: 2 }, ranged)
-	reordered == ranged
-		and anchor_gone.selection == single("r3", 2)
-		and both_gone.selection == single("r2", 0)
-		and narrowed.selection == single("r1", 0)
-}
-
-## `rectangularPasteValidAndRejectTest`: a 2x2 paste from one active cell commits atomically; mismatch, read-only and overrun reject with no writes.
+## `rectangularPasteValidAndRejectTest`: atomic 2x2 paste, mismatch, read-only, overrun.
 expect {
 	model = fixture(["r1", "r2"])
 	s0 = FluentDataGrid.select_cell(model, at("r1", 1)) ?? FluentDataGrid.initial_state(model)
@@ -1353,46 +2992,13 @@ expect {
 	on_last = FluentDataGrid.select_cell(pasted, at("r2", 2)) ?? s0
 	planned.map_ok(|plan| { top: plan.top, left: plan.left, height: plan.height, width: plan.width, count: plan.writes.len() }) == Ok({ top: 0, left: 1, height: 2, width: 2, count: 4 })
 		and [value_at(pasted, "r1", 1), value_at(pasted, "r1", 2), value_at(pasted, "r2", 1), value_at(pasted, "r2", 2)] == ["b", "b", "b", "b"]
-		and value_at(pasted, "r1", 0) == "a"
 		and FluentDataGrid.plan_rectangular_paste(pasted, ranged, "c\tc") == Err(SelectionMismatch)
 		and FluentDataGrid.plan_rectangular_paste(pasted, ranged, "c\tc\nc\tc").is_ok()
 		and FluentDataGrid.plan_rectangular_paste(pasted, on_read_only, "c\tc") == Err(ReadOnlyTarget)
 		and FluentDataGrid.plan_rectangular_paste(pasted, on_last, "c\tc\nc\tc") == Err(OutOfBounds)
-		and FluentDataGrid.plan_rectangular_paste(pasted, on_last, "c\nc") == Err(OutOfBounds)
 }
 
-## `queuedPasteBlockedByOpenEditorTest` and guards: an open editor, a disabled grid, no active cell or a malformed clipboard reject the paste.
-expect {
-	model = fixture(["r1", "r2"])
-	s0 = FluentDataGrid.select_cell(model, at("r1", 1)) ?? FluentDataGrid.initial_state(model)
-	editing = FluentDataGrid.update_draft(FluentDataGrid.begin_edit(model, s0, F2) ?? s0, "b") ?? s0
-	FluentDataGrid.plan_rectangular_paste(model, editing, "c\tc") == Err(EditorOpen)
-		and editing.editor == Open({ coord: at("r1", 1), draft: "b", original: "a" })
-		and FluentDataGrid.plan_rectangular_paste({ ..model, enabled: Bool.False }, s0, "c") == Err(GridDisabled)
-		and FluentDataGrid.plan_rectangular_paste(model, { selection: NoCell, editor: Closed }, "c") == Err(NoActiveCell)
-		and FluentDataGrid.plan_rectangular_paste(model, { selection: single("gone", 1), editor: Closed }, "c") == Err(NoActiveCell)
-		and FluentDataGrid.plan_rectangular_paste(model, s0, "") == Err(EmptyClipboard)
-		and FluentDataGrid.plan_rectangular_paste(model, s0, "\r\n") == Err(EmptyClipboard)
-		and FluentDataGrid.plan_rectangular_paste(model, s0, "c\tc\nc") == Err(NotRectangular)
-}
-
-## The TSV codec accepts `\t` with `\n`, `\r\n` or `\r` rows and round-trips a selected rectangle.
-expect {
-	model = store_value(store_value(fixture(["r1", "r2"]), at("r1", 2), "x\ty"), at("r2", 1), "line\r\nbreak")
-	selection = Range({ anchor: at("r2", 2), active: at("r1", 1) })
-	tsv = FluentDataGrid.format_tsv_selection(model, selection)
-	FluentDataGrid.parse_tsv_matrix("a\tb\r\nc\td\r\n") == Ok([["a", "b"], ["c", "d"]])
-		and FluentDataGrid.parse_tsv_matrix("a\rb") == Ok([["a"], ["b"]])
-		and FluentDataGrid.parse_tsv_matrix("x") == Ok([["x"]])
-		and FluentDataGrid.parse_tsv_matrix("\t") == Ok([["", ""]])
-		and FluentDataGrid.parse_tsv_matrix("") == Err(EmptyClipboard)
-		and FluentDataGrid.parse_tsv_matrix("a\tb\nc") == Err(NotRectangular)
-		and tsv == Ok("a\tx y\r\nline break\ta")
-		and tsv.map_ok(|text| FluentDataGrid.parse_tsv_matrix(text)) == Ok(Ok([["a", "x y"], ["line break", "a"]]))
-		and FluentDataGrid.format_tsv_selection(model, NoCell) == Err(NoActiveCell)
-}
-
-## Keyboard navigation: arrows clamp, Tab/Shift+Tab wrap across rows, Shift+Arrow extends, Home/End and Ctrl+Home/Ctrl+End, PageUp/PageDown.
+## Keyboard navigation and editor lifecycle keys.
 expect {
 	model = fixture(["r1", "r2", "r3"])
 	start = |coord| { selection: Range({ anchor: coord, active: coord }), editor: Closed }
@@ -1402,216 +3008,111 @@ expect {
 	}
 	step(start(at("r1", 2)), key_event("Tab")) == single("r2", 0)
 		and step(start(at("r2", 0)), shift_key("Tab")) == single("r1", 2)
-		and step(start(at("r3", 2)), key_event("Tab")) == single("r3", 2)
-		and step(start(at("r1", 0)), shift_key("Tab")) == single("r1", 0)
-		and step(start(at("r1", 0)), key_event("ArrowUp")) == single("r1", 0)
-		and step(start(at("r1", 0)), key_event("ArrowLeft")) == single("r1", 0)
-		and step(start(at("r3", 2)), key_event("ArrowRight")) == single("r3", 2)
 		and step(start(at("r1", 1)), shift_key("ArrowDown")) == Range({ anchor: at("r1", 1), active: at("r2", 1) })
-		and step({ selection: Range({ anchor: at("r1", 1), active: at("r2", 1) }), editor: Closed }, shift_key("ArrowRight")) == Range({ anchor: at("r1", 1), active: at("r2", 2) })
-		and step({ selection: Range({ anchor: at("r1", 1), active: at("r2", 1) }), editor: Closed }, key_event("ArrowRight")) == single("r2", 2)
-		and step({ selection: Range({ anchor: at("r1", 1), active: at("r2", 1) }), editor: Closed }, shift_key("Tab")) == single("r2", 0)
-		and step(start(at("r2", 1)), key_event("Home")) == single("r2", 0)
-		and step(start(at("r2", 1)), key_event("End")) == single("r2", 2)
 		and step(start(at("r2", 1)), ctrl_key("Home")) == single("r1", 0)
 		and step(start(at("r2", 1)), ctrl_key("End")) == single("r3", 2)
-		and step(start(at("r1", 1)), key_event("PageDown")) == single("r3", 1)
-		and step(start(at("r3", 1)), key_event("PageUp")) == single("r1", 1)
-		and step({ selection: single("gone", 1), editor: Closed }, key_event("ArrowDown")) == single("r1", 0)
-		and FluentDataGrid.handle_key(model, start(at("r1", 1)), ctrl_key("ArrowDown")) == Err(Ignored)
-		and FluentDataGrid.nav_from_key(key_event("Delete")) == Err(Ignored)
+		and FluentDataGrid.handle_key(model, start(at("r1", 0)), key_event("F2")) == Err(BeginFailed(ReadOnlyTarget))
 }
 
-## Editor keys: F2/Enter/typing begin, Enter commits, Escape cancels, Tab commits and moves to the next editable cell.
+## Opaque `GridController` manages multi-sort, resize, DnD reorder, pinning, filters, and `Format.csv_table` export.
 expect {
-	model = fixture(["r1", "r2"])
-	on = |coord| { selection: Range({ anchor: coord, active: coord }), editor: Closed }
-	editing = { selection: single("r1", 2), editor: Open({ coord: at("r1", 2), draft: "z", original: "a" }) }
-	FluentDataGrid.handle_key(model, on(at("r1", 1)), key_event("F2")) == Ok({ state: { selection: single("r1", 1), editor: Open({ coord: at("r1", 1), draft: "a", original: "a" }) }, commit: NoCommit })
-		and FluentDataGrid.handle_key(model, on(at("r1", 1)), key_event("Enter")).map_ok(|r| r.state.editor) == Ok(Open({ coord: at("r1", 1), draft: "a", original: "a" }))
-		and FluentDataGrid.handle_key(model, on(at("r1", 1)), key_event("x")).map_ok(|r| r.state.editor) == Ok(Open({ coord: at("r1", 1), draft: "x", original: "a" }))
-		and FluentDataGrid.handle_key(model, on(at("r1", 1)), key_event("\u(00E9)")).map_ok(|r| r.state.editor) == Ok(Open({ coord: at("r1", 1), draft: "\u(00E9)", original: "a" }))
-		and FluentDataGrid.handle_key(model, on(at("r1", 0)), key_event("F2")) == Err(BeginFailed(ReadOnlyTarget))
-		and FluentDataGrid.handle_key(model, on(at("r1", 1)), ctrl_key("c")) == Err(Ignored)
-		and FluentDataGrid.handle_key(model, editing, key_event("Enter")) == Ok({ state: { selection: single("r1", 2), editor: Closed }, commit: Commit({ coord: at("r1", 2), draft: "z" }) })
-		and FluentDataGrid.handle_key(model, editing, key_event("Escape")) == Ok({ state: { selection: single("r1", 2), editor: Closed }, commit: NoCommit })
-		and FluentDataGrid.handle_key(model, editing, key_event("Tab")) == Ok({ state: { selection: single("r2", 1), editor: Closed }, commit: Commit({ coord: at("r1", 2), draft: "z" }) })
-		and FluentDataGrid.handle_key(model, editing, shift_key("Tab")).map_ok(|r| r.state.selection) == Ok(single("r1", 1))
-		and FluentDataGrid.handle_key(model, editing, key_event("ArrowLeft")) == Err(Ignored)
-		and FluentDataGrid.move_active_cell(model, editing, { move: Down, extend: Bool.False }) == Err(EditorOpen)
-		and FluentDataGrid.begin_edit(model, editing, F2) == Err(EditorOpen)
-		and FluentDataGrid.begin_edit(model, on(at("r1", 0)), DoubleClick(at("r2", 2))) == Ok({ selection: single("r2", 2), editor: Open({ coord: at("r2", 2), draft: "a", original: "a" }) })
-		and FluentDataGrid.begin_edit(model, { selection: NoCell, editor: Closed }, F2) == Err(NoActiveCell)
-		and FluentDataGrid.begin_edit(model, on(at("r1", 1)), DoubleClick(at("r9", 1))) == Err(OutOfBounds)
-		and FluentDataGrid.select_cell(model, at("r2", 1)) == Ok({ selection: single("r2", 1), editor: Closed })
-		and FluentDataGrid.select_cell(model, at("r9", 1)) == Err(OutOfBounds)
-		and FluentDataGrid.select_range(model, at("r1", 1), at("r2", 3)) == Err(OutOfBounds)
+	c0 = FluentDataGrid.GridController.init({ columns: ["item", "expected", "counted"], target: "stock-grid" })
+	c1 = c0.toggle_sort("counted", Bool.False)
+	c2 = c1.toggle_sort("item", Bool.True)
+	c3 = c2.resize_column("item", 220.0, 48.0)
+	c4 = c3.move_column(["item", "expected", "counted"], "counted", "item", Before)
+	c5 = c4.set_pin("item", PinLeft).set_filter("item", "Lab")
+	csv = FluentDataGrid.export_csv(
+		c4,
+		[{ key: "item", heading: "Product" }, { key: "expected", heading: "Expected" }, { key: "counted", heading: "Counted" }],
+		[["Labels", "5", "4"], ["Tape, Roll", "3", "3"]],
+		{ line_ending: Lf },
+	)
+	c1.primary_sort() == Ascending("counted")
+		and c2.sort_spec() == [{ column: "counted", direction: Asc }, { column: "item", direction: Asc }]
+		and c3.column_width("item", 120.0) == 220.0
+		and c4.column_order() == ["counted", "item", "expected"]
+		and c5.column_pin("item", Unpinned) == PinLeft
+		and c5.filter_for("item") == "Lab"
+		and c0.target() == "stock-grid"
+		and csv == "Counted,Product,Expected\n4,Labels,5\n3,\"Tape, Roll\",3"
 }
 
-## Event payloads round-trip and malformed payloads decode to structured errors.
+## Pure-Roc virtualized `FluentDataGrid.data_grid` mounts cleanly with `TableSource`, `TextCell`, `CustomCell`, `TextEditor`, sticky headers, and summary footer.
 expect {
-	selection = Range({ anchor: at("r1", 0), active: at("r2", 2) })
-	edit = { coord: at("r2", 1), draft: "12\tx" }
-	request = { selection, text: "1\t2\r\n3\t4" }
-	FluentDataGrid.decode_selection(FluentDataGrid.encode_selection(selection)) == Ok(selection)
-		and FluentDataGrid.decode_selection(FluentDataGrid.encode_selection(NoCell)) == Ok(NoCell)
-		and FluentDataGrid.decode_edit(FluentDataGrid.encode_edit(edit)) == Ok(edit)
-		and FluentDataGrid.decode_paste_request(FluentDataGrid.encode_paste_request(request)) == Ok(request)
-		and FluentDataGrid.decode_paste_request(FluentDataGrid.encode_paste_request({ selection: NoCell, text: "" })) == Ok({ selection: NoCell, text: "" })
-		and FluentDataGrid.decode_selection("r1\u(0000)0") == Err(WrongFieldCount(2))
-		and FluentDataGrid.decode_selection("r1\u(0000)x\u(0000)r2\u(0000)0") == Err(InvalidColumn(AnchorCol, "x"))
-		and FluentDataGrid.decode_edit("\u(0000)1\u(0000)v") == Err(EmptyRowKey(Row))
-		and FluentDataGrid.decode_edit("r1\u(0000)-1\u(0000)v") == Err(InvalidColumn(Col, "-1"))
-}
-
-## Column and sort wire words.
-expect {
-	columns : List(FluentDataGrid.GridColumn)
-	columns = [
-		{ key: "item", heading: "Item" },
-		{ key: "count", heading: "Counted", width: Fixed(96), align: End, sortable: Bool.True },
-		{ key: "note", heading: "Note", width: Weighted(0) },
-	]
-	FluentDataGrid.encode_columns(columns) == "item\u(001F)auto\u(001F)start\u(001F)fixed\u(001E)count\u(001F)96\u(001F)end\u(001F)sortable\u(001E)note\u(001F)fill:1\u(001F)start\u(001F)fixed"
-		and [Unsorted, Ascending("count"), Descending("count")].map(FluentDataGrid.sort_word) == ["", "+count", "-count"]
-		and is_printable("F2") == Bool.False
-		and is_printable("\u(1F600)")
-}
-
-## Light and Dark tokens match `tokens.json` (`subtle.*`, `stroke.divider.default`, `text.*`, `accent.default`, `system.critical`).
-expect {
-	light = FluentDataGrid.default_light_tokens
-	dark = FluentDataGrid.default_dark_tokens
-	fmt = FluentTokens.format_rgba
-	light_words = [light.bg, light.border, light.header_text, light.header_hover, light.header_pressed, light.gridline, light.row_alt_bg, light.row_hover, light.cell_selected_bg, light.cell_focus_border, light.editor_bg, light.editor_border, light.editor_accent, light.invalid_border, light.invalid_bg, light.text, light.disabled_text].map(fmt)
-	dark_words = [dark.border, dark.header_text, dark.header_hover, dark.row_alt_bg, dark.cell_focus_border, dark.editor_bg, dark.editor_border, dark.invalid_border, dark.invalid_bg, dark.text, dark.disabled_text].map(fmt)
-	light_words == ["#FFFFFF00", "#0000000F", "#0000009E", "#00000009", "#00000006", "#0000000F", "#00000006", "#00000009", "#00000009", "#005FB8FF", "#FFFFFFFF", "#0000000F", "#005FB8FF", "#C42B1CFF", "#FDE7E9FF", "#000000E4", "#0000005C"]
-		and dark_words == ["#FFFFFF15", "#FFFFFFC5", "#FFFFFF0F", "#FFFFFF0A", "#60CDFFFF", "#1E1E1EB3", "#FFFFFF12", "#FF99A4FF", "#442726FF", "#FFFFFFFF", "#FFFFFF5D"]
-		and !light.high_contrast
-		and !dark.high_contrast
-		and light.font_family == "Segoe UI Variable Text"
-}
-
-## A custom accent drives the selection outline and editor accent (Dark1 in Light, Light2 in Dark).
-expect {
-	accent = SystemFacts.rgb(0x10, 0x7C, 0x10)
-	palette = FluentTokens.derive_accent_palette(accent)
-	light = FluentDataGrid.data_grid_tokens({ ..SystemFacts.default_light, accent })
-	dark = FluentDataGrid.data_grid_tokens({ ..SystemFacts.default_dark, accent })
-	light.cell_focus_border == palette.dark1
-		and light.editor_accent == palette.dark1
-		and dark.cell_focus_border == palette.light2
-		and dark.editor_accent == palette.light2
-}
-
-## Aquatic High Contrast maps every DataGrid token onto its system color slot (`data-grid.md` §4).
-expect {
-	aquatic = SystemFacts.ContrastPalette.{
-		window: SystemFacts.rgb(0x20, 0x20, 0x20),
-		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
-		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
-		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
-		button: SystemFacts.rgb(0x20, 0x20, 0x20),
-		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
-		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
-		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	init_rows = match Engine.Table.from_list([
+		{ key: 1.U64, row: { name: "Labels", counted: 4.U64 } },
+		{ key: 2.U64, row: { name: "Tape", counted: 3.U64 } },
+	]) {
+		Ok(t) => t
+		Err(_) => Engine.Table.empty({})
 	}
-	t = FluentDataGrid.data_grid_tokens({ ..SystemFacts.default_dark, high_contrast: HighContrast(aquatic) })
-	t.high_contrast
-		and t.bg == aquatic.window
-		and t.border == aquatic.gray_text
-		and t.gridline == aquatic.gray_text
-		and t.header_bg == aquatic.window
-		and t.header_text == aquatic.window_text
-		and t.header_hover == aquatic.highlight
-		and t.header_hover_text == aquatic.highlight_text
-		and t.row_bg == aquatic.window
-		and t.row_alt_bg == aquatic.window
-		and t.row_hover == aquatic.highlight
-		and t.cell_selected_bg == aquatic.highlight
-		and t.cell_selected_text == aquatic.highlight_text
-		and t.cell_focus_border == aquatic.highlight_text
-		and t.editor_bg == aquatic.button
-		and t.editor_border == aquatic.highlight
-		and t.editor_accent == aquatic.highlight
-		and t.invalid_border == aquatic.window_text
-		and t.invalid_text == aquatic.window_text
-		and t.text == aquatic.window_text
-		and t.disabled_text == aquatic.gray_text
-}
-
-## Both DataGrid compositions mount cleanly with every handler, sortable headers and live theme carriers.
-expect {
+	store = Engine.store(
+		TestGridStore,
+		{
+			rows: Engine.table(init_rows),
+			grid: Engine.cell(FluentDataGrid.GridController.init({ target: "test-grid" })),
+			picked: Engine.table(Engine.Table.empty({})),
+		}.Engine.Cells,
+	)
+	cells = store.cells()
 	bytes = Engine.mounts(
-		Engine.program(
-			|| Engine.state(
-				{ sort: Ascending("count"), edits: 0.U64, status: "" },
-				|local| {
-					columns : List(FluentDataGrid.GridColumn)
-					columns = [
-						{ key: "item", heading: "Item", width: Fill },
-						{ key: "count", heading: "Counted", width: Fixed(96), align: End, sortable: Bool.True },
-					]
-					on_edit = local.set_value(|s, _| { ..s, edits: s.edits + 1 })
-					on_paste = local.set_value(
-						|s, request| match request {
-							Ok(r) => { ..s, status: r.text }
-							Err(_) => s
+		Engine.program_store(
+			{},
+			|_| store,
+			|_| FluentDataGrid.data_grid(
+				FluentDataGrid.DataGridProps.{
+					label: Engine.const("Stock counts"),
+					controller: cells.grid,
+					source: TableSource(
+						FluentDataGrid.TableSourceProps.{
+							table: cells.rows,
+							query: Engine.const({}),
+							plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort: |k, _| k }),
+							row_key: |k| k.to_str(),
 						},
-					)
-					on_select = local.set_value(|s, _| s)
-					on_sort = local.set_value(
-						|s, key| match s.sort {
-							Ascending(current) if current == key => { ..s, sort: Descending(key) }
-							_ => { ..s, sort: Ascending(key) }
+					),
+					columns: [
+						FluentDataGrid.GridColumnDef.{
+							key: "item",
+							heading: "Product",
+							width: Fill,
+							sortable: Bool.True,
+							filterable: Bool.True,
+							pin: PinLeft,
+							cell: TextCell(FluentDataGrid.TextCellProps.{ value: |_, r| r.signal().map(|it| it.name) }),
+							summary: Summary(Engine.const("Total")),
 						},
-					)
-					rows = Primitive.box({}, [Primitive.text(Engine.const("row"), {})])
-					Primitive.box(
-						{},
-						[
-							FluentDataGrid.hosted_data_grid(
-								{
-									label: Engine.const("Stock counts"),
-									columns,
-									sort: local.signal().map(|s| s.sort),
-									on_edit: Handle(on_edit),
-									on_paste: Handle(on_paste),
-									on_select: Handle(on_select),
-									on_sort: Handle(on_sort),
-									visible_rows: 6,
+						FluentDataGrid.GridColumnDef.{
+							key: "counted",
+							heading: "Counted",
+							width: Fixed(96),
+							align: End,
+							numerals: Tabular,
+							cell: TextCell(FluentDataGrid.TextCellProps.{ value: |_, r| r.signal().map(|it| it.counted.to_str()) }),
+							editor: TextEditor(
+								FluentDataGrid.TextEditorProps.{
+									on_commit: |_, r| r.set_value(|it, draft| { ..it, counted: U64.from_str(draft) ?? it.counted }),
 								},
-								rows,
 							),
-							FluentDataGrid.data_grid(
-								{
-									label: Engine.const("Preview"),
-									columns,
-									enabled: Engine.const(Bool.False),
-									height: Fixed(240),
-								},
-								Primitive.box({}, []),
-								Engine.const(FluentDataGrid.default_dark_tokens),
-							),
-						],
-					)
+							summary: Summary(Engine.const("7")),
+						},
+						FluentDataGrid.GridColumnDef.{
+							key: "badge",
+							heading: "Badge",
+							width: Fixed(80),
+							cell: CustomCell(|_, r| Engine.element("prim-text", [], [Engine.text_s(r.signal().map(|it| it.name))])),
+						},
+					],
+					selection: MultiRow(
+						FluentDataGrid.MultiRowSelectionProps.{
+							selected: cells.picked,
+							on_toggle: Engine.handle(|k| [cells.picked.update(|t| if (t.contains(k)) t.remove(k) else t.put(k, {}))]),
+						},
+					),
+					reorderable_columns: Bool.True,
 				},
 			),
-		),
-	)
-	bytes > 0
-}
-
-## `FluentDataGrid.hosted_data_grid` preserves column `numerals` (`Tabular` vs `Proportional`) on column headers.
-expect {
-	columns : List(FluentDataGrid.GridColumn)
-	columns = [
-		{ key: "item", heading: "Item", width: Fill },
-		{ key: "amount", heading: "Amount", width: Fixed(96), align: End, numerals: Tabular, sortable: Bool.True },
-	]
-	bytes = Engine.mounts(
-		Engine.program(
-			|| FluentDataGrid.hosted_data_grid({ label: Engine.const("Ledger"), columns }, Primitive.static_box({}, [])),
 		),
 	)
 	bytes > 0

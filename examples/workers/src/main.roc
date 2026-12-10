@@ -12,7 +12,7 @@ import pf.Worker
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([reconcile.registration(), export_counts.registration()])
 
-grants = Grants.use([Grants.direct3d, Grants.workers, Grants.grid])
+grants = Grants.use([Grants.direct3d, Grants.workers])
 
 reconcile : Worker.Task(List(Stock.Count), Stock.Summary, Worker.Never)
 reconcile = Worker.task({
@@ -72,6 +72,7 @@ store = Engine.store(
 	Inventory,
 	{
 		counts: Engine.table(inventory),
+		grid: Engine.cell(Ui.GridController.init({ target: "stock-grid" })),
 		reverse: Engine.cell(Bool.False),
 		mismatches: Engine.cell(Bool.False),
 		second_page: Engine.cell(Bool.False),
@@ -173,15 +174,50 @@ view = || {
 								),
 							],
 						),
-						Ui.data_grid(
-							{
-								label: "Stock counts",
-								columns: [
-									{ key: "item", heading: "Product", width: Fill },
-									{ key: "expected", heading: "Expected", width: Fixed(106), align: End, numerals: Tabular },
-									{ key: "counted", heading: "Counted", width: Fixed(106), align: End, numerals: Tabular },
-								],
-								visible_rows: 3,
+						Ui.data_grid({
+							label: "Stock counts",
+							controller: cells.grid,
+							source: TableSource({
+								table: cells.counts,
+								query,
+								plan,
+								row_key: U64.to_str,
+								window_override: FixedWindow(window),
+							}),
+							columns: [
+								{
+									key: "item",
+									heading: "Product",
+									width: Fill,
+									cell: TextCell({ value: |_, row| row.signal().map(|item| item.name) }),
+								},
+								{
+									key: "expected",
+									heading: "Expected",
+									width: Fixed(106),
+									align: End,
+									numerals: Tabular,
+									cell: TextCell({ value: |_, row| row.signal().map(|item| item.expected.to_str()) }),
+								},
+								{
+									key: "counted",
+									heading: "Counted",
+									width: Fixed(106),
+									align: End,
+									numerals: Tabular,
+									cell: TextCell({
+										value: |_, row| row.signal().map(|item| item.counted.to_str()),
+										tone: Tone(|_, row| row.signal().map(Stock.variance_tone)),
+										presentation: Presentation(|_, row| row.signal().map(Stock.variance_presentation)),
+										feedback: Feedback(|_, row| row.signal().map(|item| item.feedback)),
+									}),
+									editor: TextEditor({
+										on_commit: |_, row| row.set_value(|item, draft| Stock.recount(item, { draft: draft })),
+									}),
+								},
+							],
+							visible_rows: 3,
+							selection: CellRange({
 								on_paste: Handle(
 									Engine.handle_by(
 										paste_context,
@@ -196,29 +232,8 @@ view = || {
 											},
 									),
 								),
-							},
-							Engine.table_view(
-								cells.counts,
-								{ query, plan, window },
-								|_, row| {
-									value = row.signal()
-									Ui.grid_row([
-										Ui.grid_cell(value.map(|item| item.name), { column: "item" }),
-										Ui.grid_cell(value.map(|item| item.expected.to_str()), { column: "expected" }),
-										Ui.grid_cell(
-											value.map(|item| item.counted.to_str()),
-											{
-												column: "counted",
-												editor: TextEditor(row.set_value(Stock.recount)),
-												feedback: value.map(|item| item.feedback),
-												tone: value.map(Stock.variance_tone),
-												presentation: value.map(Stock.variance_presentation),
-											},
-										),
-									])
-								},
-							),
-						),
+							}),
+						}),
 					],
 				),
 			),

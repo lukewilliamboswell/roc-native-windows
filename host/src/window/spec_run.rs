@@ -1825,7 +1825,7 @@ impl App {
                             }
                             self.deliver_control_event(key, "select", (*value).to_owned())
                         }
-                        Some("tree-view")
+                        Some("tree-view" | "tree-grid")
                             if matches!(
                                 &self.tree.node(key).kind,
                                 Kind::Element(tag) if crate::scene::is_primitive_tag(tag)
@@ -2170,10 +2170,13 @@ impl App {
                     .collection_grid_paste(owner, text)?;
                 self.deliver_scene_events(events)
             }
-            ("fill-cell", [text]) => host
-                .try_borrow_mut()
-                .map_err(|_| "the scene is busy")?
-                .collection_grid_fill_cell(owner, text),
+            ("fill-cell", [text]) => {
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_fill_cell(owner, text)?;
+                self.deliver_scene_events(events)
+            }
             ("commit-cell", []) => {
                 let ev = host
                     .try_borrow_mut()
@@ -2181,10 +2184,13 @@ impl App {
                     .collection_grid_commit_cell(owner)?;
                 self.deliver_scene_events(ev.into_iter().collect())
             }
-            ("cancel-cell", []) => host
-                .try_borrow_mut()
-                .map_err(|_| "the scene is busy")?
-                .collection_grid_cancel_cell(owner),
+            ("cancel-cell", []) => {
+                let events = host
+                    .try_borrow_mut()
+                    .map_err(|_| "the scene is busy")?
+                    .collection_grid_cancel_cell(owner)?;
+                self.deliver_scene_events(events)
+            }
             _ => Err("invalid grid arguments".into()),
         }
     }
@@ -2472,6 +2478,7 @@ impl App {
                                     | "combo-box"
                                     | "list-view"
                                     | "tree-view"
+                                    | "tree-grid"
                                     | "data-grid"
                                     | "tabs"
                                     | "date-picker"

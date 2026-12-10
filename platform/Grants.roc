@@ -60,10 +60,6 @@ Grants := [].{
 	clipboard : Grant
 	clipboard = GrantHost.grant(GrantHost.clipboard!)
 
-	## Enable editable data grids and their UI Automation providers.
-	grid : Grant
-	grid = GrantHost.grant(GrantHost.grid!)
-
 	## Run other programs from worker tasks (`Cmd`). It carries no
 	## grant: with it the app may run any program, with any arguments, as
 	## the user running the app, and so may every package the app depends

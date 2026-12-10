@@ -76,6 +76,7 @@ store = Engine.store(
 		tree_selected: Engine.cell(Ui.Selection.Selected("file-colors")),
 		tree_expanded: Engine.cell(Set.from_list(["root-design", "dir-tokens", "dir-controls"])),
 		metrics: Engine.table(initial_metrics_table),
+		metrics_grid: Engine.cell(Ui.GridController.init({ target: "metrics-grid" })),
 		# Layout & Navigation
 		underline_tab: Engine.cell("overview"),
 		segmented_tab: Engine.cell("desktop"),
@@ -949,31 +950,25 @@ collections_page = || {
 									on_column_press: Handle(Engine.handle(|col| [cells.catalog_sort.update(|cur| GalleryData.next_sort(cur, col))])),
 									sort,
 								},
-								[
-									Engine.each(
-										sorted_catalog,
-										|item| item.key,
-										|row| {
-											item = row.item()
-											Ui.list_row(
-												{ key: item.map(|r| r.key) },
-												[
-													Ui.list_cell(item.map(|r| r.name), { column: "name" }),
-													Ui.list_cell(item.map(|r| r.category), { column: "category", tone: Engine.const(Secondary) }),
-													Ui.list_cell(
-														item.map(|r| r.status),
-														{
-															column: "status",
-															tone: item.map(|r| r.tone),
-															presentation: Engine.const(Pill),
-														},
-													),
-													Ui.list_cell(item.map(|r| r.version), { column: "version", tone: Engine.const(Secondary) }),
-												],
+								sorted_catalog.map(
+									|entries| {
+										var $rows = List.with_capacity(entries.len())
+										for r in entries {
+											$rows = $rows.append(
+												Ui.list_row(
+													{ key: r.key },
+													[
+														Ui.list_cell(r.name, {}),
+														Ui.list_cell(r.category, { tone: Secondary }),
+														Ui.list_cell(r.status, { tone: r.tone, presentation: Pill }),
+														Ui.list_cell(r.version, { tone: Secondary }),
+													],
+												),
 											)
-										},
-									),
-								],
+										}
+										$rows
+									},
+								),
 							),
 						],
 					),
@@ -983,49 +978,71 @@ collections_page = || {
 				"Editable DataGrid",
 				"Press Enter or F2 on a Score cell (0–100) to edit inline; scores colorize with Heat1..Heat6 and Pill health.",
 				[
-					Ui.data_grid(
-						{
-							label: "Component quality metrics",
-							visible_rows: 4,
-							density: Compact,
-							columns: [
-								{ key: "component", heading: "Component", width: Fill },
-								{ key: "group", heading: "Category", width: Fixed(124) },
-								{ key: "score", heading: "Score", width: Fixed(92), align: End, numerals: Tabular },
-								{ key: "coverage", heading: "Coverage", width: Fixed(96), align: End, numerals: Tabular },
-								{ key: "health", heading: "Health", width: Fixed(116) },
-							],
-						},
-						Ui.rows_by(
-							cells.metrics,
-							|key, _| key,
-							|_, row| {
-								value = row.signal()
-								Ui.grid_row([
-									Ui.grid_cell(value.map(|m| m.component), { column: "component" }),
-									Ui.grid_cell(value.map(|m| m.group), { column: "group", tone: Engine.const(Secondary) }),
-									Ui.grid_cell(
-										value.map(|m| m.score.to_str()),
-										{
-											column: "score",
-											editor: TextEditor(row.set_value(GalleryData.apply_metric_edit)),
-											feedback: value.map(|m| m.feedback),
-											presentation: value.map(|m| GalleryData.heat_presentation(m.score)),
-										},
-									),
-									Ui.grid_cell(value.map(|m| m.coverage), { column: "coverage", tone: Engine.const(Secondary) }),
-									Ui.grid_cell(
-										value.map(|m| GalleryData.health_label(m.score)),
-										{
-											column: "health",
-											tone: value.map(|m| GalleryData.health_tone(m.score)),
-											presentation: Engine.const(Pill),
-										},
-									),
-								])
+					Ui.data_grid({
+						label: "Component quality metrics",
+						controller: cells.metrics_grid,
+						source: TableSource({
+							table: cells.metrics,
+							query: Engine.const({}),
+							plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort: |key, _| key }),
+							row_key: U64.to_str,
+						}),
+						visible_rows: 4,
+						density: Compact,
+						columns: [
+							{
+								key: "component",
+								heading: "Component",
+								width: Fill,
+								cell: TextCell({ value: |_, row| row.signal().map(|m| m.component) }),
 							},
-						),
-					),
+							{
+								key: "group",
+								heading: "Category",
+								width: Fixed(124),
+								cell: TextCell({
+									value: |_, row| row.signal().map(|m| m.group),
+									tone: Tone(|_, _| Engine.const(Secondary)),
+								}),
+							},
+							{
+								key: "score",
+								heading: "Score",
+								width: Fixed(92),
+								align: End,
+								numerals: Tabular,
+								cell: TextCell({
+									value: |_, row| row.signal().map(|m| m.score.to_str()),
+									presentation: Presentation(|_, row| row.signal().map(|m| GalleryData.heat_presentation(m.score))),
+									feedback: Feedback(|_, row| row.signal().map(|m| m.feedback)),
+								}),
+								editor: TextEditor({
+									on_commit: |_, row| row.set_value(|m, draft| GalleryData.apply_metric_edit(m, { draft: draft })),
+								}),
+							},
+							{
+								key: "coverage",
+								heading: "Coverage",
+								width: Fixed(96),
+								align: End,
+								numerals: Tabular,
+								cell: TextCell({
+									value: |_, row| row.signal().map(|m| m.coverage),
+									tone: Tone(|_, _| Engine.const(Secondary)),
+								}),
+							},
+							{
+								key: "health",
+								heading: "Health",
+								width: Fixed(116),
+								cell: TextCell({
+									value: |_, row| row.signal().map(|m| GalleryData.health_label(m.score)),
+									tone: Tone(|_, row| row.signal().map(|m| GalleryData.health_tone(m.score))),
+									presentation: Presentation(|_, _| Engine.const(Pill)),
+								}),
+							},
+						],
+					}),
 				],
 			),
 		],

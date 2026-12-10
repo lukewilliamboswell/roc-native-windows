@@ -29,8 +29,8 @@ use accesskit::{ActionRequest, NodeId as AkNodeId};
 use accesskit_windows::ProviderHook;
 use host_a11y::{
     ScrollA11yMetrics, ScrollAmount as HostScrollAmount, VirtualCollectionSnapshot,
-    VirtualRowEntry, a11y_to_scene_id, encode_realize_row_request, encode_scroll_by_amount_request,
-    encode_scroll_to_percent_request, stable_key_hash,
+    VirtualRowEntry, a11y_to_scene_id, encode_find_item_request, encode_realize_row_request,
+    encode_scroll_by_amount_request, encode_scroll_to_percent_request, stable_key_hash,
 };
 use host_scene::{A11yAnnouncement, AnnouncementKind, AnnouncementPoliteness, NodeId};
 use windows::Win32::Foundation::{E_INVALIDARG, HWND as WinRsHwnd};
@@ -137,6 +137,11 @@ pub(crate) fn virtual_cell_stable_key(
 }
 
 fn virtual_row_stable_hash(container_ak_id: AkNodeId, entry: &VirtualRowEntry) -> u64 {
+    if let Some(sk) = entry.stable_key.as_deref()
+        && !sk.is_empty()
+    {
+        return stable_key_hash(sk);
+    }
     if let Some(scene_id) = a11y_to_scene_id(container_ak_id) {
         stable_key_hash(&virtual_row_stable_key(scene_id, entry.stable_slot))
     } else {
@@ -152,6 +157,14 @@ fn virtual_cell_stable_hash(
     entry: &VirtualRowEntry,
     column: usize,
 ) -> u64 {
+    if let Some(sk) = entry.stable_key.as_deref()
+        && !sk.is_empty()
+    {
+        if let Some(rest) = sk.strip_prefix("vrow:") {
+            return stable_key_hash(&format!("vcell:{rest}:{column}"));
+        }
+        return stable_key_hash(&format!("{sk}:col:{column}"));
+    }
     if let Some(scene_id) = a11y_to_scene_id(container_ak_id) {
         stable_key_hash(&virtual_cell_stable_key(
             scene_id,
@@ -310,12 +323,115 @@ impl RealizeBroker {
     }
 }
 
+#[derive(Default)]
+struct FindItemState {
+    next_seq: u64,
+    closed: bool,
+    results: HashMap<u64, Option<VirtualRowEntry>>,
+}
+
+/// Coordinates cross-thread off-screen `IItemContainerProvider::FindItemByProperty`
+/// lookups against pure-Roc virtualized collections without ever deadlocking the UI thread.
+pub(crate) struct FindItemBroker {
+    ui_thread_id: u32,
+    state: Mutex<FindItemState>,
+    cvar: Condvar,
+}
+
+impl FindItemBroker {
+    /// Construct a broker bound to the owning window's Win32 UI thread ID.
+    #[must_use]
+    pub(crate) fn new(ui_thread_id: u32) -> Self {
+        Self {
+            ui_thread_id,
+            state: Mutex::new(FindItemState::default()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// True if the caller is currently executing on the owning window's UI thread.
+    #[must_use]
+    pub(crate) fn is_ui_thread(&self) -> bool {
+        // SAFETY: `GetCurrentThreadId` has no preconditions.
+        unsafe { GetCurrentThreadId() == self.ui_thread_id }
+    }
+
+    /// Allocate a unique non-zero sequence number for a pending find request.
+    #[must_use]
+    pub(crate) fn next_seq(&self) -> u64 {
+        if let Ok(mut st) = self.state.lock() {
+            st.next_seq = st.next_seq.wrapping_add(1).max(1);
+            st.next_seq
+        } else {
+            1
+        }
+    }
+
+    /// Deliver the lookup outcome for `seq` and wake any waiting COM thread.
+    pub(crate) fn notify_complete(&self, seq: u64, result: Option<VirtualRowEntry>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.results.insert(seq, result);
+            if st.results.len() > MAX_RETAINED_REALIZATIONS {
+                let cutoff = seq.saturating_sub((MAX_RETAINED_REALIZATIONS / 2) as u64);
+                st.results.retain(|&k, _| k >= cutoff);
+            }
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Wake all waiting COM threads on window shutdown so teardown never stalls.
+    pub(crate) fn cancel_all(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.closed = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Wait up to 400 ms for `seq` to be answered by the UI thread.
+    ///
+    /// Returns `None` on timeout, shutdown, or re-entrant UI-thread invocation.
+    pub(crate) fn wait_for_find(&self, seq: u64) -> Option<Option<VirtualRowEntry>> {
+        if self.is_ui_thread() {
+            return None;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        let deadline = Instant::now() + Duration::from_millis(400);
+        loop {
+            if let Some(found) = guard.results.remove(&seq) {
+                return Some(found);
+            }
+            if guard.closed {
+                return None;
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() {
+                return None;
+            }
+            match self.cvar.wait_timeout(guard, remaining) {
+                Ok((mut next_guard, timeout_res)) => {
+                    if let Some(found) = next_guard.results.remove(&seq) {
+                        return Some(found);
+                    }
+                    if timeout_res.timed_out() {
+                        return None;
+                    }
+                    guard = next_guard;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
 /// Host implementation of `accesskit_windows::ProviderHook` backed by
-/// [`UiaSidecarSnapshot`] and [`RealizeBroker`].
+/// [`UiaSidecarSnapshot`], [`RealizeBroker`], and [`FindItemBroker`].
 pub(crate) struct HostProviderHook {
     hwnd: usize,
     snapshot: Arc<RwLock<UiaSidecarSnapshot>>,
     realize_broker: Arc<RealizeBroker>,
+    find_broker: Arc<FindItemBroker>,
     dispatch_action: ActionDispatch,
 }
 
@@ -325,12 +441,14 @@ impl HostProviderHook {
         hwnd: HWND,
         snapshot: Arc<RwLock<UiaSidecarSnapshot>>,
         realize_broker: Arc<RealizeBroker>,
+        find_broker: Arc<FindItemBroker>,
         dispatch_action: ActionDispatch,
     ) -> Self {
         Self {
             hwnd: hwnd as usize,
             snapshot,
             realize_broker,
+            find_broker,
             dispatch_action,
         }
     }
@@ -410,6 +528,7 @@ impl ProviderHook for HostProviderHook {
                     container_ak_id: node_id,
                     snapshot: Arc::clone(&self.snapshot),
                     realize_broker: Arc::clone(&self.realize_broker),
+                    find_broker: Arc::clone(&self.find_broker),
                     dispatch_action: Arc::clone(&self.dispatch_action),
                 }
                 .into();
@@ -442,14 +561,54 @@ impl ProviderHook for HostProviderHook {
         }
         let row_idx = row as usize;
         let col_idx = column as usize;
-        let guard = self.snapshot.read().ok()?;
-        let vc = guard.virtual_collections.get(&grid_node_id)?;
-        if row_idx >= vc.total_rows || col_idx >= vc.column_count {
-            return None;
+        let (vc, existing_live) = {
+            let guard = self.snapshot.read().ok()?;
+            let vc = Arc::clone(guard.virtual_collections.get(&grid_node_id)?);
+            if row_idx >= vc.total_rows || col_idx >= vc.column_count {
+                return None;
+            }
+            let live = find_row_entry(&vc, row_idx).and_then(|entry| {
+                let stable_hash = virtual_cell_stable_hash(grid_node_id, entry, col_idx);
+                guard.materialized_by_stable_hash.get(&stable_hash).cloned()
+            });
+            (vc, live)
+        };
+        if let Some(live) = existing_live {
+            return Some(live.0);
         }
-        let entry = find_row_entry(vc, row_idx)?;
+        let owned_entry = if let Some(entry) = find_row_entry(&vc, row_idx) {
+            entry.clone()
+        } else {
+            let mut resolved = None;
+            if !self.find_broker.is_ui_thread() {
+                let seq = self.find_broker.next_seq();
+                let req = encode_find_item_request(
+                    grid_node_id,
+                    seq,
+                    "row-index",
+                    None,
+                    &row_idx.to_string(),
+                );
+                (self.dispatch_action)(req);
+                if let Some(Some(entry)) = self.find_broker.wait_for_find(seq) {
+                    resolved = Some(entry);
+                }
+            }
+            resolved.unwrap_or_else(|| VirtualRowEntry {
+                row_index: row_idx,
+                stable_slot: row_idx as u32,
+                stable_key: None,
+                key: format!("{row_idx}"),
+                name: format!("Row {}", row_idx + 1),
+                cell_values: Vec::new(),
+                selected: false,
+            })
+        };
+        let entry = &owned_entry;
         let stable_hash = virtual_cell_stable_hash(grid_node_id, entry, col_idx);
-        if let Some(live) = guard.materialized_by_stable_hash.get(&stable_hash) {
+        if let Ok(guard) = self.snapshot.read()
+            && let Some(live) = guard.materialized_by_stable_hash.get(&stable_hash)
+        {
             return Some(live.0.clone());
         }
         let name = entry
@@ -509,6 +668,7 @@ struct ItemContainerProvider {
     container_ak_id: AkNodeId,
     snapshot: Arc<RwLock<UiaSidecarSnapshot>>,
     realize_broker: Arc<RealizeBroker>,
+    find_broker: Arc<FindItemBroker>,
     dispatch_action: ActionDispatch,
 }
 
@@ -536,50 +696,105 @@ impl IItemContainerProvider_Impl for ItemContainerProvider_Impl {
             (Arc::clone(vc), control_type)
         };
 
-        let start_pos = if let Ok(after) = pstartafter.ok() {
+        let (start_pos, start_after_row) = if let Ok(after) = pstartafter.ok() {
             let guard = self
                 .snapshot
                 .read()
                 .map_err(|_| Error::from(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as _)))?;
-            start_position_after(after, self.hwnd as HWND, self.container_ak_id, &vc, &guard)
+            let pos =
+                start_position_after(after, self.hwnd as HWND, self.container_ak_id, &vc, &guard);
+            let after_row = pos
+                .checked_sub(1)
+                .and_then(|p| vc.rows.get(p))
+                .map(|e| e.row_index);
+            (pos, after_row)
         } else {
-            0
+            (0, None)
         };
 
-        if start_pos >= vc.rows.len() {
-            return Err(Error::empty());
+        let mut matched: Option<VirtualRowEntry> = if start_pos < vc.rows.len() {
+            match propertyid {
+                UIA_PROPERTY_ID(0) => vc.rows.get(start_pos).cloned(),
+                UIA_NamePropertyId => {
+                    let target =
+                        variant_as_string(value).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                    vc.rows[start_pos..]
+                        .iter()
+                        .find(|entry| {
+                            entry.name == target || entry.name.eq_ignore_ascii_case(&target)
+                        })
+                        .cloned()
+                }
+                UIA_AutomationIdPropertyId => {
+                    let target =
+                        variant_as_string(value).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                    vc.rows[start_pos..]
+                        .iter()
+                        .find(|entry| entry.key == target)
+                        .cloned()
+                }
+                UIA_ValueValuePropertyId => {
+                    let target =
+                        variant_as_string(value).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                    vc.rows[start_pos..]
+                        .iter()
+                        .find(|entry| {
+                            entry.cell_values.iter().any(|cell| cell == &target)
+                                || entry.name == target
+                        })
+                        .cloned()
+                }
+                UIA_SelectionItemIsSelectedPropertyId => {
+                    let target = variant_as_bool(value).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                    vc.rows[start_pos..]
+                        .iter()
+                        .find(|entry| entry.selected == target)
+                        .cloned()
+                }
+                _ => return Err(Error::from(HRESULT(UIA_E_NOTSUPPORTED as _))),
+            }
+        } else {
+            None
+        };
+
+        if matched.is_none() && vc.total_rows > vc.rows.len() && !self.find_broker.is_ui_thread() {
+            let query = match propertyid {
+                UIA_PROPERTY_ID(0) => Some(("any", String::new())),
+                UIA_NamePropertyId => Some((
+                    "name",
+                    variant_as_string(value).ok_or_else(|| Error::from(E_INVALIDARG))?,
+                )),
+                UIA_AutomationIdPropertyId => Some((
+                    "key",
+                    variant_as_string(value).ok_or_else(|| Error::from(E_INVALIDARG))?,
+                )),
+                UIA_ValueValuePropertyId => Some((
+                    "value",
+                    variant_as_string(value).ok_or_else(|| Error::from(E_INVALIDARG))?,
+                )),
+                UIA_SelectionItemIsSelectedPropertyId => {
+                    let b = variant_as_bool(value).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                    Some(("selected", if b { "true" } else { "false" }.to_owned()))
+                }
+                _ => return Err(Error::from(HRESULT(UIA_E_NOTSUPPORTED as _))),
+            };
+            if let Some((prop, val)) = query {
+                let seq = self.find_broker.next_seq();
+                let req = encode_find_item_request(
+                    self.container_ak_id,
+                    seq,
+                    prop,
+                    start_after_row,
+                    &val,
+                );
+                (self.dispatch_action)(req);
+                if let Some(found) = self.find_broker.wait_for_find(seq) {
+                    matched = found;
+                }
+            }
         }
 
-        let matched: Option<&VirtualRowEntry> = match propertyid {
-            UIA_PROPERTY_ID(0) => vc.rows.get(start_pos),
-            UIA_NamePropertyId => {
-                let target = variant_as_string(value).ok_or_else(|| Error::from(E_INVALIDARG))?;
-                vc.rows[start_pos..]
-                    .iter()
-                    .find(|entry| entry.name == target || entry.name.eq_ignore_ascii_case(&target))
-            }
-            UIA_AutomationIdPropertyId => {
-                let target = variant_as_string(value).ok_or_else(|| Error::from(E_INVALIDARG))?;
-                vc.rows[start_pos..]
-                    .iter()
-                    .find(|entry| entry.key == target)
-            }
-            UIA_ValueValuePropertyId => {
-                let target = variant_as_string(value).ok_or_else(|| Error::from(E_INVALIDARG))?;
-                vc.rows[start_pos..].iter().find(|entry| {
-                    entry.cell_values.iter().any(|cell| cell == &target) || entry.name == target
-                })
-            }
-            UIA_SelectionItemIsSelectedPropertyId => {
-                let target = variant_as_bool(value).ok_or_else(|| Error::from(E_INVALIDARG))?;
-                vc.rows[start_pos..]
-                    .iter()
-                    .find(|entry| entry.selected == target)
-            }
-            _ => return Err(Error::from(HRESULT(UIA_E_NOTSUPPORTED as _))),
-        };
-
-        let Some(entry) = matched else {
+        let Some(entry) = matched.as_ref() else {
             return Err(Error::empty());
         };
 

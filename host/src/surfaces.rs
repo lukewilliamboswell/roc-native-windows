@@ -214,11 +214,7 @@ impl CachedPlan {
 fn is_data_collection(node: &crate::wire::Node) -> bool {
     match &node.kind {
         Kind::Element(tag) => {
-            matches!(
-                tag.as_str(),
-                "ui-list-view" | "ui-data-grid" | "ui-tree-view"
-            ) || (tag == "prim-box"
-                && matches!(node.attr("spec-kind"), Some("combo-box" | "list-box")))
+            tag == "prim-box" && matches!(node.attr("spec-kind"), Some("combo-box" | "list-box"))
         }
         _ => false,
     }

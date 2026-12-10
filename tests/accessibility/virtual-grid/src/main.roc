@@ -4,13 +4,14 @@ import pf.Engine exposing [Elem]
 import pf.Grants
 import pf.Ui
 
-## Minimal UI Automation fixture mounting a virtualized four-column data grid
+## Minimal UI Automation fixture mounting a pure-Roc virtualized four-column data grid
 ## with 100,000 logical rows so bounded tree exposure, `IItemContainerProvider`,
-## `IVirtualizedItemProvider::Realize()`, and `IScrollProvider` can be verified.
-main : Engine.Program({})
-main = Engine.program(|| Engine.state({}, |_| view()))
+## `IVirtualizedItemProvider::Realize()`, and `IScrollProvider` can be verified
+## with zero grants.
+main : Engine.Program(_)
+main = Engine.program_store({}, |_| store, |_| view())
 
-grants = Grants.use([Grants.grid])
+grants = Grants.none
 
 ## Logical row count mounted into the virtualized grid.
 row_count : U64
@@ -27,6 +28,28 @@ row_indices = |count| {
 	}
 	$indices
 }
+
+## Build an `Engine.Table` of `count` zero-based rows in linear time.
+row_table : U64 -> Engine.Table(U64, {})
+row_table = |count| {
+	var $entries = List.with_capacity(count)
+	var $i = 0.U64
+	while $i < count {
+		$entries = $entries.append({ key: $i, row: {} })
+		$i = $i + 1
+	}
+	Engine.Table.from_list($entries) ?? Engine.Table.empty({})
+}
+
+store = Engine.store(
+	VirtualGridFixture,
+	{
+		rows: Engine.table(row_table(row_count)),
+		grid: Engine.cell(Ui.GridController.init({ target: "virtual-grid" })),
+	}.Engine.Cells,
+)
+
+cells = store.cells()
 
 ## Row name exposed in column 0 (`"Row 0"`, `"Row 75000"`, ...), matching
 ## `ItemContainer.FindItemByProperty(Name, "Row 75000")` and `Grid.GetItem(75000, _)`.
@@ -50,7 +73,25 @@ row_group = |index| match index % 4 {
 row_value : U64 -> Str
 row_value = |index| ((index * 7 + 13) % 1000).to_str()
 
-view : () -> Elem(Engine.In(Engine.Root, {}))
+## O(1) off-screen UIA `FindItemByProperty` lookup matching `"Row <N>"` or `"VG-<N>"`.
+find_virtual_row : {}, Str, Str -> Try(Ui.FindRowMatch, [NotFound])
+find_virtual_row = |_, _, needle| {
+	parsed =
+		if needle.starts_with("Row ") {
+			U64.from_str(needle.drop_prefix("Row "))
+		} else if needle.starts_with("VG-") {
+			U64.from_str(needle.drop_prefix("VG-"))
+		} else {
+			Err(InvalidNumStr)
+		}
+	match parsed {
+		Ok(index) if index < row_count =>
+			Ok({ row_index: index, row_key: index.to_str(), name: row_label(index) })
+		_ => Err(NotFound)
+	}
+}
+
+view : () -> Elem(Engine.StoreRoot(_))
 view = || Ui.window(
 	{
 		title: Engine.const(Title("Virtual grid fixture")),
@@ -59,31 +100,48 @@ view = || Ui.window(
 	Ui.vstack(
 		{ padding: Uniform(16), spacing: 8 },
 		[
-			Ui.data_grid(
-				{
-					label: "Virtual grid",
-					columns: [
-						{ key: "row", heading: "Row", width: Fixed(140) },
-						{ key: "code", heading: "Code", width: Fixed(140), numerals: Tabular },
-						{ key: "group", heading: "Group", width: Fill },
-						{ key: "value", heading: "Value", width: Fixed(100), align: End, numerals: Tabular },
-					],
-					visible_rows: 12,
-				},
-				Engine.each(
-					Engine.const(row_indices(row_count)),
-					U64.to_str,
-					|row| {
-						index = row.item()
-						Ui.grid_row([
-							Ui.grid_cell(index.map(row_label), { column: "row" }),
-							Ui.grid_cell(index.map(row_code), { column: "code" }),
-							Ui.grid_cell(index.map(row_group), { column: "group" }),
-							Ui.grid_cell(index.map(row_value), { column: "value" }),
-						])
+			Ui.data_grid({
+				label: "Virtual grid",
+				controller: cells.grid,
+				source: TableSource({
+					table: cells.rows,
+					query: Engine.const({}),
+					plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort: |key, _| key }),
+					row_key: U64.to_str,
+					row_name: RowName(|key, _| row_label(key)),
+					find_row: FindRow(find_virtual_row),
+				}),
+				columns: [
+					{
+						key: "row",
+						heading: "Row",
+						width: Fixed(140),
+						cell: TextCell({ value: |key, _| key.map(row_label) }),
 					},
-				),
-			),
+					{
+						key: "code",
+						heading: "Code",
+						width: Fixed(140),
+						numerals: Tabular,
+						cell: TextCell({ value: |key, _| key.map(row_code) }),
+					},
+					{
+						key: "group",
+						heading: "Group",
+						width: Fill,
+						cell: TextCell({ value: |key, _| key.map(row_group) }),
+					},
+					{
+						key: "value",
+						heading: "Value",
+						width: Fixed(100),
+						align: End,
+						numerals: Tabular,
+						cell: TextCell({ value: |key, _| key.map(row_value) }),
+					},
+				],
+				visible_rows: 12,
+			}),
 		],
 	),
 )
@@ -108,3 +166,6 @@ expect [row_group(0), row_group(1), row_group(2), row_group(3)] == ["Alpha", "Be
 
 ## `row_value` produces deterministic bounded numeric strings.
 expect row_value(75_000) == "13"
+
+## `find_virtual_row` resolves off-screen Row 75,000 in O(1).
+expect find_virtual_row({}, "name", "Row 75000") == Ok({ row_index: 75_000, row_key: "75000", name: "Row 75000" })

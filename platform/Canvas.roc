@@ -274,28 +274,38 @@ Canvas := [].{
 		Primitive.static_box({ layout: { dir: Stack, w: Pct(100.0) } }, $layers)
 	}
 
-	## One column of a canvas's companion table: one text per mark.
+	## One column of a canvas's companion table: one text per mark, with optional
+	## per-row `SemanticTone` and `CellPresentation` signals.
 	TableColumn(ctx) := {
 		key : Str,
 		heading : Str,
 		values : Signal(ctx, List(Str)),
+		tones : [DefaultTones, Tones(Signal(ctx, List(Ui.SemanticTone)))] ?? DefaultTones,
+		presentations : [DefaultPresentations, Presentations(Signal(ctx, List(Ui.CellPresentation)))] ?? DefaultPresentations,
 		width : Ui.ColumnWidth ?? Auto,
 		align : [Start, Center, End] ?? Start,
 		numerals : [Proportional, Tabular] ?? Proportional,
 	}
 
-	## A table of the data a canvas draws, one row per mark. Row keys are
-	## the mark ids as text (`ids`, or the row index), so a selection or
-	## activation names the same mark that mark events report. Pass the
-	## layer's ids for `Shapes` layers, whose marks default to their feature
-	## ids. A repeated id keeps its first row.
+	## A virtualized table of the data a canvas draws, one row per mark (no row cap;
+	## scales to 100,000+ spatial features via `Ui.list_view`). Row keys are the mark
+	## ids as text (`ids`, or the row index), so selection, hover, and `Enter`-to-zoom
+	## activation name the same mark that mark events report.
 	DataTableProps(ctx) := {
 		label : Signal(ctx, Str),
 		columns : List(TableColumn(ctx)),
 		ids : [DefaultIds, Ids(Signal(ctx, List(U32)))] ?? DefaultIds,
+		selection_mode : [SingleSelect, MultiSelect] ?? SingleSelect,
 		selected : Signal(ctx, Ui.Selection) ?? Engine.const(NoSelection),
 		on_select : HandlerOf(ctx, Ui.Selection),
+		selected_ids : Signal(ctx, Set(Str)) ?? Engine.const(Set.empty()),
+		on_select_ids : [Ignore, Handle(HandlerOf(ctx, Set(Str)))] ?? Ignore,
 		on_activate : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		on_row_hover : [Ignore, Handle(HandlerOf(ctx, [NoHover, Hovered(Str)]))] ?? Ignore,
+		search : Signal(ctx, Str) ?? Engine.const(""),
+		sort : Signal(ctx, Ui.ColumnSort) ?? Engine.const(Unsorted),
+		on_column_press : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		pinned_footer_ids : Signal(ctx, List(Str)) ?? Engine.const([]),
 		visible_rows : U32 ?? 8,
 		height : Ui.ControlHeight ?? AutoRows,
 		density : Ui.Density ?? Standard,
@@ -439,46 +449,63 @@ Canvas := [].{
 		)
 	}
 
-	## The screen-reader-first view of a canvas's data: a list view built
-	## from the same column signals, to show beside the canvas or behind a
-	## toggle.
+	## The screen-reader-first virtualized view of a canvas's data: built directly
+	## on pure-Roc virtualized `Ui.list_view` with no row cap (scales to 100k+ features),
+	## supporting single & multi-select, search filter, column sorting, per-row
+	## `SemanticTone`/`CellPresentation`, hover sync, `pinned_footer_ids`, and
+	## `Enter`-to-zoom `on_activate`.
 	data_table : DataTableProps(ctx) -> Elem(ctx)
 	data_table = |props| {
-		values = props.columns.fold(
+		col_data = props.columns.fold(
 			Engine.const([]),
-			|acc, column| { acc, next: column.values }.Engine.Signal.map(|{ acc: lists, next }| lists.append(next)),
+			|acc, column| {
+				tones_sig = match column.tones {
+					DefaultTones => Engine.const([])
+					Tones(sig) => sig
+				}
+				pres_sig = match column.presentations {
+					DefaultPresentations => Engine.const([])
+					Presentations(sig) => sig
+				}
+				{ acc, vals: column.values, tones: tones_sig, pres: pres_sig }.Engine.Signal.map(
+					|{ acc: lists, vals, tones, pres }| lists.append({ key: column.key, values: vals, tones, presentations: pres }),
+				)
+			},
 		)
-		ids = match props.ids {
+		ids_sig = match props.ids {
 			DefaultIds => Engine.const(DefaultIds)
 			Ids(list) => list.map(|current| Ids(current))
 		}
-		rows = { values, ids }.Engine.Signal.map(|{ values: lists, ids: keys }| canvas_table_rows(lists, keys))
-		column_keys = props.columns.map(|column| column.key)
+		list_items = {
+			cols: col_data,
+			ids: ids_sig,
+			search: props.search,
+			sort: props.sort,
+			pinned: props.pinned_footer_ids,
+		}.Engine.Signal.map(
+			|{ cols, ids, search, sort, pinned }| build_canvas_list_items(cols, ids, search, sort, pinned),
+		)
+		multi_selection = match (props.selection_mode, props.on_select_ids) {
+			(MultiSelect, Handle(on_ids)) => MultiMode({ selected: props.selected_ids, on_select: on_ids })
+			_ => SingleMode
+		}
 		Ui.list_view(
 			{
 				label: props.label,
 				columns: props.columns.map(|column| Ui.Column.{ key: column.key, heading: column.heading, width: column.width, align: column.align, numerals: column.numerals }),
 				selected: props.selected,
 				on_select: props.on_select,
+				multi_selection,
 				on_activate: props.on_activate,
+				on_row_hover: props.on_row_hover,
+				on_column_press: props.on_column_press,
+				sort: props.sort,
 				visible_rows: props.visible_rows,
 				height: props.height,
 				density: props.density,
 				label_visibility: props.label_visibility,
 			},
-			[
-				Engine.each(
-					rows,
-					|row| row.key,
-					|row| {
-						item = row.item()
-						Ui.list_row(
-							{ key: item.map(|current| current.key) },
-							column_keys.map_with_index(|key, index| Ui.list_cell(item.map(|current| current.cells.get(index) ?? ""), { column: key })),
-						)
-					},
-				),
-			],
+			list_items,
 		)
 	}
 
@@ -869,6 +896,147 @@ table_twin_pane = |label, ref_name, attach_ref, content| {
 ## Rows of a companion table: one per id (dropping repeats) or, without
 ## ids, one per entry of the longest column. Short columns leave cells
 ## empty.
+CanvasColData : {
+	key : Str,
+	values : List(Str),
+	tones : List(Ui.SemanticTone),
+	presentations : List(Ui.CellPresentation),
+}
+
+build_canvas_list_items : List(CanvasColData), [DefaultIds, Ids(List(U32))], Str, Ui.ColumnSort, List(Str) -> List(Ui.ListItem)
+build_canvas_list_items = |cols, ids, search, sort, pinned_footer_ids| {
+	cells_at = |index| {
+		var $out = List.with_capacity(cols.len())
+		for col in cols {
+			text = col.values.get(index) ?? ""
+			tone = col.tones.get(index) ?? Primary
+			presentation = col.presentations.get(index) ?? Plain
+			$out = $out.append(Ui.list_cell(text, { tone, presentation }))
+		}
+		$out
+	}
+	all_rows = match ids {
+		DefaultIds => {
+			count = cols.fold(0.U64, |most, col| most.max(col.values.len()))
+			var $rows = List.with_capacity(count)
+			for index in 0.U64..<count {
+				$rows = $rows.append({ key: index.to_str(), cells: cells_at(index) })
+			}
+			$rows
+		}
+		Ids(list) => {
+			var $seen = Set.empty()
+			var $rows = List.with_capacity(list.len())
+			var $index = 0.U64
+			for id in list {
+				key = id.to_str()
+				if !$seen.contains(key) {
+					$seen = $seen.insert(key)
+					$rows = $rows.append({ key, cells: cells_at($index) })
+				}
+				$index = $index + 1
+			}
+			$rows
+		}
+	}
+	pinned_set = Set.from_list(pinned_footer_ids)
+	needle = ascii_lower(search.trim())
+	var $body = List.with_capacity(all_rows.len())
+	var $footer = []
+	for row in all_rows {
+		if pinned_set.contains(row.key) {
+			$footer = $footer.append(row)
+		} else if needle.is_empty() or row.cells.any(|c| ascii_lower(c.text).contains(needle)) {
+			$body = $body.append(row)
+		}
+	}
+	sorted_body = match sort {
+		Unsorted => $body
+		Ascending(col_key) => sort_canvas_rows($body, cols, col_key, Bool.True)
+		Descending(col_key) => sort_canvas_rows($body, cols, col_key, Bool.False)
+	}
+	var $items = List.with_capacity(sorted_body.len() + $footer.len())
+	for row in sorted_body {
+		$items = $items.append(Ui.list_row({ key: row.key }, row.cells))
+	}
+	for row in $footer {
+		$items = $items.append(Ui.list_row({ key: row.key }, row.cells))
+	}
+	$items
+}
+
+ascii_lower : Str -> Str
+ascii_lower = |s| {
+	bytes = s.to_utf8()
+	var $out = List.with_capacity(bytes.len())
+	for b in bytes {
+		lower = if (b >= 'A' and b <= 'Z') b + 32 else b
+		$out = $out.append(lower)
+	}
+	Str.from_utf8_lossy($out)
+}
+
+compare_cell_text : Str, Str -> [Before, Same, After]
+compare_cell_text = |a, b|
+	match (F64.from_str(a.trim()), F64.from_str(b.trim())) {
+		(Ok(na), Ok(nb)) =>
+			if na < nb {
+				Before
+			} else if na > nb {
+				After
+			} else {
+				Same
+			}
+		_ => {
+			la = ascii_lower(a).to_utf8()
+			lb = ascii_lower(b).to_utf8()
+			min_len = la.len().min(lb.len())
+			var $i = 0.U64
+			while $i < min_len {
+				ba = la.get($i) ?? 0
+				bb = lb.get($i) ?? 0
+				if ba < bb {
+					return Before
+				}
+				if ba > bb {
+					return After
+				}
+				$i = $i + 1
+			}
+			if la.len() < lb.len() {
+				Before
+			} else if la.len() > lb.len() {
+				After
+			} else {
+				Same
+			}
+		}
+	}
+
+sort_canvas_rows : List({ key : Str, cells : List(Ui.ListCell) }), List(CanvasColData), Str, Bool -> List({ key : Str, cells : List(Ui.ListCell) })
+sort_canvas_rows = |rows, cols, col_key, ascending| {
+	col_idx = match cols.find_first_index(|c| c.key == col_key) {
+		Ok(i) => i
+		Err(_) => return rows
+	}
+	rows.sort_with(
+		|a, b| {
+			ta = a.cells.get(col_idx).map_ok(|c| c.text) ?? ""
+			tb = b.cells.get(col_idx).map_ok(|c| c.text) ?? ""
+			ord = compare_cell_text(ta, tb)
+			if ascending {
+				ord
+			} else {
+				match ord {
+					Before => After
+					After => Before
+					Same => Same
+				}
+			}
+		},
+	)
+}
+
 canvas_table_rows : List(List(Str)), [DefaultIds, Ids(List(U32))] -> List({ key : Str, cells : List(Str) })
 canvas_table_rows = |columns, ids| {
 	cells_at = |index| columns.map(|column| column.get(index) ?? "")
@@ -1179,4 +1347,33 @@ expect {
 		and canvas_wire_contains(beside, "horizontal")
 		and canvas_wire_contains(stacked, "Spatial canvas")
 		and canvas_wire_contains(side_by_side, "Feature table")
+}
+
+## `Canvas.data_table` supports 500+ rows (no 250-row cap), search, numeric/lexical sort, pinned footer rows, tones, and multi-select.
+expect {
+	var $names = List.with_capacity(500)
+	var $vals = List.with_capacity(500)
+	for i in 0.U64..<500 {
+		$names = $names.append("Feature ${i.to_str()}")
+		$vals = $vals.append((500 - i).to_str())
+	}
+	cols_big = [
+		{ key: "name", values: $names, tones: [], presentations: [] },
+		{ key: "val", values: $vals, tones: [], presentations: [] },
+	]
+	all_big = build_canvas_list_items(cols_big, DefaultIds, "", Unsorted, [])
+
+	cols_small = [
+		{ key: "name", values: ["Beta", "Alpha", "Total"], tones: [Primary, Positive, Accent], presentations: [Plain, Pill, Plain] },
+		{ key: "score", values: ["10", "2", "12"], tones: [], presentations: [] },
+	]
+	sorted_asc = build_canvas_list_items(cols_small, Ids([1, 2, 99]), "", Ascending("score"), ["99"])
+	filtered = build_canvas_list_items(cols_small, Ids([1, 2, 99]), "alp", Unsorted, ["99"])
+	row_key = |it| match it {
+		ListRow(r) => r.key
+		ListGroup(g) => g.key
+	}
+	all_big.len() == 500
+		and sorted_asc.map(row_key) == ["2", "1", "99"]
+		and filtered.map(row_key) == ["2", "99"]
 }

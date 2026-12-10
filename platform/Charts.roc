@@ -1877,6 +1877,14 @@ lift_data_table_props = |props| Canvas.DataTableProps.{
 			key: col.key,
 			heading: col.heading,
 			values: col.values.lift(),
+			tones: match col.tones {
+				DefaultTones => DefaultTones
+				Tones(sig) => Tones(sig.lift())
+			},
+			presentations: match col.presentations {
+				DefaultPresentations => DefaultPresentations
+				Presentations(sig) => Presentations(sig.lift())
+			},
 			width: col.width,
 			align: col.align,
 			numerals: col.numerals,
@@ -1886,12 +1894,29 @@ lift_data_table_props = |props| Canvas.DataTableProps.{
 		DefaultIds => DefaultIds
 		Ids(sig) => Ids(sig.lift())
 	},
+	selection_mode: props.selection_mode,
 	selected: props.selected.lift(),
 	on_select: props.on_select.lift(),
+	selected_ids: props.selected_ids.lift(),
+	on_select_ids: match props.on_select_ids {
+		Ignore => Ignore
+		Handle(h) => Handle(h.lift())
+	},
 	on_activate: match props.on_activate {
 		Ignore => Ignore
 		Handle(h) => Handle(h.lift())
 	},
+	on_row_hover: match props.on_row_hover {
+		Ignore => Ignore
+		Handle(h) => Handle(h.lift())
+	},
+	search: props.search.lift(),
+	sort: props.sort.lift(),
+	on_column_press: match props.on_column_press {
+		Ignore => Ignore
+		Handle(h) => Handle(h.lift())
+	},
+	pinned_footer_ids: props.pinned_footer_ids.lift(),
 	visible_rows: props.visible_rows,
 	height: props.height,
 	density: props.density,

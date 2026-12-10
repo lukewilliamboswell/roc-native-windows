@@ -148,11 +148,11 @@ mod tests {
         let grants = run_pass(|| {
             vec![
                 register(Feature::Clipboard, install),
-                register(Feature::Grid, install),
+                register(Feature::Taskbar, install),
             ]
         })
         .unwrap();
-        assert!(grants.has(Feature::Clipboard) && grants.has(Feature::Grid));
+        assert!(grants.has(Feature::Clipboard) && grants.has(Feature::Taskbar));
         assert!(!grants.has(Feature::Http));
         assert_eq!(INSTALLED.get(), 2);
     }
@@ -177,9 +177,9 @@ mod tests {
 
     #[test]
     fn after_the_pass_a_registration_changes_nothing() {
-        run_pass(|| vec![register(Feature::Grid, install)]).unwrap();
+        run_pass(|| vec![register(Feature::Workers, install)]).unwrap();
         assert_eq!(register(Feature::Taskbar, install), WRONG_CONTEXT);
-        assert_eq!(register(Feature::Grid, install), WRONG_CONTEXT);
+        assert_eq!(register(Feature::Workers, install), WRONG_CONTEXT);
         assert_eq!(INSTALLED.get(), 1);
     }
 

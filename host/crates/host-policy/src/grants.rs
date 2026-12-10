@@ -45,7 +45,7 @@ pub enum Feature {
     Clipboard = 1,
     Direct3d = 2,
     Files = 3,
-    Grid = 4,
+    // 4 (`Grid`) retired in 0.4.0 when DataGrid moved to pure Roc.
     Http = 5,
     ImageCodecs = 6,
     Taskbar = 7,
@@ -65,11 +65,10 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 13] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
-        Self::Grid,
         Self::Http,
         Self::ImageCodecs,
         Self::Taskbar,
@@ -88,7 +87,6 @@ impl Feature {
             Self::Clipboard => "clipboard",
             Self::Direct3d => "direct3d",
             Self::Files => "files",
-            Self::Grid => "grid",
             Self::Http => "http",
             Self::ImageCodecs => "image_codecs",
             Self::Taskbar => "taskbar",
@@ -376,7 +374,7 @@ mod tests {
 
     #[test]
     fn the_platform_and_host_must_agree_on_every_entry() {
-        let (startup, _) = pass(&[Feature::Grid]);
+        let (startup, _) = pass(&[Feature::Taskbar]);
         assert!(matches!(
             startup.seal(&[REPEATED]),
             Err(StartupError::Mismatch {
@@ -384,7 +382,7 @@ mod tests {
                 reported: Some(REPEATED)
             })
         ));
-        let (startup, _) = pass(&[Feature::Grid]);
+        let (startup, _) = pass(&[Feature::Taskbar]);
         assert!(matches!(
             startup.seal(&[]),
             Err(StartupError::Mismatch {
@@ -392,7 +390,7 @@ mod tests {
                 reported: None
             })
         ));
-        let (startup, _) = pass(&[Feature::Grid]);
+        let (startup, _) = pass(&[Feature::Taskbar]);
         assert!(matches!(
             startup.seal(&[REGISTERED, REGISTERED]),
             Err(StartupError::Mismatch {
@@ -460,7 +458,7 @@ mod tests {
         assert!(startup.register(Feature::Http, Grant::None).is_err());
         assert!(
             startup
-                .register(Feature::Grid, Grant::Http(Vec::new()))
+                .register(Feature::Taskbar, Grant::Http(Vec::new()))
                 .is_err()
         );
     }
@@ -577,7 +575,7 @@ mod tests {
     #[test]
     fn feature_numbers_and_names_are_stable() {
         let numbers: Vec<u8> = Feature::ALL.iter().map(|feature| *feature as u8).collect();
-        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47]);
+        assert_eq!(numbers, [1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47]);
         assert_eq!(Feature::Cmd.to_string(), "Grants.cmd");
         assert_eq!(Feature::ImageCodecs.to_string(), "Grants.image_codecs");
         assert_eq!(Feature::Tray.to_string(), "Grants.tray");
