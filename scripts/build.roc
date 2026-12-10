@@ -818,28 +818,35 @@ check_linked_features! = |path, example| {
 		}
 	}
 	# Windows desktop integration features (Tray, Notifications, Print,
-	# SingleInstance) are vtable-gated behind their respective `Grants.*`
-	# entries (D11): only `tests/desktop-features` grants them here, so they
-	# must be linked there and dead-stripped from every other app (including
-	# `starter.exe`).
-	desktop = example == "desktop-features"
-	if dlls.contains("comdlg32.dll") != desktop {
+	# SingleInstance) are independently vtable-gated behind their respective
+	# `Grants.*` entries (D11): each binary may link only the desktop features
+	# it explicitly grants, while `starter`, `http`, `tcp`, and `native-input`
+	# must dead-strip all four.
+	has_tray = example == "desktop-features"
+	has_notifications = example == "desktop-features"
+	has_print = ["desktop-features", "files"].contains(example)
+	has_single_instance = ["desktop-features", "files", "programs"].contains(example)
+	if dlls.contains("comdlg32.dll") != has_print {
 		return Err(UnexpectedDesktopImports({ name: "comdlg32.dll", path }))
 	}
-	for name in [
-		"Shell_NotifyIconW",
-		"SetCurrentProcessExplicitAppUserModelID",
-		"PrintDlgExW",
-		"StartDocW",
-		"CreateMutexExW",
-		"AllowSetForegroundWindow",
-	] {
-		if text.contains(name) != desktop {
+	if text.contains("Shell_NotifyIconW") != has_tray {
+		return Err(UnexpectedDesktopImports({ name: "Shell_NotifyIconW", path }))
+	}
+	if text.contains("SetCurrentProcessExplicitAppUserModelID") != has_notifications {
+		return Err(UnexpectedDesktopImports({ name: "SetCurrentProcessExplicitAppUserModelID", path }))
+	}
+	for name in ["PrintDlgExW", "StartDocW"] {
+		if text.contains(name) != has_print {
+			return Err(UnexpectedDesktopImports({ name, path }))
+		}
+	}
+	for name in ["CreateMutexExW", "AllowSetForegroundWindow"] {
+		if text.contains(name) != has_single_instance {
 			return Err(UnexpectedDesktopImports({ name, path }))
 		}
 	}
 	toast_present = text.contains("ToastNotificationManager") or contains_utf16le(bytes, "ToastNotificationManager")
-	if toast_present != desktop {
+	if toast_present != has_notifications {
 		return Err(UnexpectedDesktopImports({ name: "ToastNotificationManager", path }))
 	}
 	Ok({})
