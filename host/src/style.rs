@@ -415,7 +415,7 @@ pub(crate) mod native {
     use crate::Result;
     use crate::backdrop::Material;
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT};
+    use windows_sys::Win32::Foundation::{COLORREF, HWND};
     use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IREADINGLAYOUT};
     use windows_sys::Win32::Graphics::Dwm::{
         DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND, DWMWCP_ROUND,
@@ -425,8 +425,6 @@ pub(crate) mod native {
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows_sys::Win32::UI::HiDpi::SystemParametersInfoForDpi;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-    const MAX_BACKBUFFER_PIXELS: i64 = 1_048_576;
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) enum FontRole {
@@ -800,108 +798,6 @@ pub(crate) mod native {
                     dark: crate::theme::system_dark(),
                     rtl: direction[0] == b'1' as u16,
                 }
-            }
-        }
-    }
-
-    /// Reusable off-screen bitmap per UI thread for flicker-free status bar painting.
-    struct BackBuffer {
-        dc: HDC,
-        bitmap: HBITMAP,
-        previous: HGDIOBJ,
-        width: i32,
-        height: i32,
-    }
-
-    impl BackBuffer {
-        fn ensure(slot: &mut Option<Self>, target: HDC, width: i32, height: i32) -> Option<HDC> {
-            if let Some(back) = slot.as_ref()
-                && back.width >= width
-                && back.height >= height
-            {
-                return Some(back.dc);
-            }
-            let (width, height) = slot.as_ref().map_or((width, height), |back| {
-                (back.width.max(width), back.height.max(height))
-            });
-            *slot = None;
-            // SAFETY: The DC and bitmap are owned by the buffer and freed on drop.
-            unsafe {
-                let dc = CreateCompatibleDC(target);
-                if dc.is_null() {
-                    return None;
-                }
-                let bitmap = CreateCompatibleBitmap(target, width, height);
-                if bitmap.is_null() {
-                    DeleteDC(dc);
-                    return None;
-                }
-                let previous = SelectObject(dc, bitmap);
-                *slot = Some(Self {
-                    dc,
-                    bitmap,
-                    previous,
-                    width,
-                    height,
-                });
-                Some(dc)
-            }
-        }
-    }
-
-    impl Drop for BackBuffer {
-        fn drop(&mut self) {
-            // SAFETY: The buffer owns both objects; deselect before deleting.
-            unsafe {
-                SelectObject(self.dc, self.previous);
-                crate::native::delete_object(self.bitmap);
-                DeleteDC(self.dc);
-            }
-        }
-    }
-
-    thread_local! {
-        static BACK_BUFFER: std::cell::RefCell<Option<BackBuffer>> =
-            const { std::cell::RefCell::new(None) };
-    }
-
-    /// Paint a window's client area off screen and copy it in one blit.
-    pub(crate) unsafe fn buffered(hwnd: HWND, dc: HDC, paint: impl FnOnce(HDC)) {
-        if dc.is_null() {
-            return;
-        }
-        // SAFETY: The shared memory DC's state is saved and restored around
-        // each paint; the target is this window's paint DC.
-        unsafe {
-            let mut client = RECT::default();
-            GetClientRect(hwnd, &mut client);
-            let (width, height) = (client.right, client.bottom);
-            let mut paint = Some(paint);
-            BACK_BUFFER.with(|back| {
-                let Ok(mut back) = back.try_borrow_mut() else {
-                    return;
-                };
-                if width <= 0 || height <= 0 {
-                    return;
-                }
-                let Some(memory) = BackBuffer::ensure(&mut back, dc, width, height) else {
-                    return;
-                };
-                let saved = SaveDC(memory);
-                SetLayout(memory, GetLayout(dc));
-                (paint.take().unwrap())(memory);
-                BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
-                RestoreDC(memory, saved);
-                if let Some(existing) = back.as_ref() {
-                    let existing_area = i64::from(existing.width) * i64::from(existing.height);
-                    let used_area = i64::from(width) * i64::from(height);
-                    if existing_area > MAX_BACKBUFFER_PIXELS && used_area * 4 < existing_area {
-                        *back = None;
-                    }
-                }
-            });
-            if let Some(paint) = paint {
-                paint(dc);
             }
         }
     }

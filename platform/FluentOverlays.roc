@@ -51,7 +51,7 @@ FluentOverlays := [].{
 	AnchorSpace : [ParentSpace, WindowSpace]
 
 	## Width preset for a modal Fluent 2 ContentDialog.
-	DialogSize : [Compact, Standard, Wide, Max]
+	DialogSize : [Compact, Standard, Wide, Max, Custom(U32)]
 
 	## Material behind an overlay surface (`overlay-backdrop`).
 	Backdrop : [Acrylic, Solid, Smoke]
@@ -797,6 +797,10 @@ FluentOverlays := [].{
 		Standard => { min_w: 320, max_w: 548 }
 		Wide => { min_w: 480, max_w: 760 }
 		Max => { min_w: 480, max_w: 1200 }
+		Custom(w) => {
+			clamped = if (w < 320) 320 else if (w > 1200) 1200 else w
+			{ min_w: 320, max_w: clamped }
+		}
 	}
 
 	## Encode a [Backdrop] as its `overlay-backdrop` wire word.
@@ -2541,12 +2545,12 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 			{
 				layout: Primitive.Layout.{
 					dir: Row,
-					gap: 8.0,
-					pad: Primitive.Edges.{ top: 5.0, right: 11.0, bottom: 6.0, left: 11.0 },
+					gap_token: "@space.gap",
+					pad_token: "@space.pad-y,@space.pad-x",
 					align: Center,
 					justify: Center,
 					shrink: 0.0,
-					min_h: Px(32.0),
+					min_h_token: "@size.control-h",
 				},
 				paint: chrome.box_paint,
 				a11y: Primitive.A11y.{ role: Role(Button) },

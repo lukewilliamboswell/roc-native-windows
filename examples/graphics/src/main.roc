@@ -6,6 +6,7 @@ import Readout
 import Regions
 import Series
 import pf.Canvas
+import pf.Dashboard
 import pf.Engine exposing [Elem, HandlerOf, Signal]
 import pf.Grants
 import pf.Ui
@@ -94,13 +95,15 @@ view = || {
 			appearance: Engine.const(design.appearance),
 			title: Engine.const(Title("Graphics")),
 			startup: { size: Size({ width: 1000, height: 760 }) },
-			status_bar: StatusBar({
-				text: status_summary,
-				trailing: [
-					{ text: status_zoom, width: 104 },
-					{ text: Engine.const("Vector Canvas"), width: 112 },
-				],
-			}),
+			status_bar: StatusBar(
+				Dashboard.status_bar({
+					text: status_summary,
+					trailing: [
+						{ text: status_zoom, width: 104 },
+						{ text: Engine.const("Vector Canvas"), width: 112 },
+					],
+				}),
+			),
 		},
 		Ui.vstack(
 			design.page,

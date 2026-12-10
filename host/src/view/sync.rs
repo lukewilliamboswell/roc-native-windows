@@ -2,17 +2,8 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum StatusChange {
-    None,
-    /// Its texts or pane widths.
-    Parts,
-    /// It appeared or went, which changes the content's height.
-    Presence,
-}
-
 impl Surface {
-    /// Carry the palette into the frame, status bar, overlays, and scene host,
+    /// Carry the palette into the frame, overlays, and scene host,
     /// then release unused brushes.
     pub(super) fn restyle(&mut self) {
         self.brushes.begin();
@@ -24,7 +15,6 @@ impl Surface {
         let redrawn = native::covered(switched || repaint, || {
             let redrawn = theme::frame(self.window, &self.palette, brush, self.framed);
             self.overlays.set_dark(dark);
-            self.style_status();
             redrawn
         });
         self.framed = Some(dark);
@@ -44,27 +34,10 @@ impl Surface {
         }
     }
 
-    pub(super) fn style_status(&mut self) {
-        if let Some(status) = &self.status {
-            let palette = &self.palette;
-            let background = palette.background();
-            let brush = self.brushes.get(background);
-            theme::set_colors(
-                status.handle,
-                brush,
-                background,
-                palette.foreground_on(background),
-                palette.dark(),
-                palette.high_contrast(),
-                palette.rtl(),
-            );
-        }
-    }
-
-    /// If `self.content` is (or wraps via `""` / `"ui-window-content"` /
-    /// `"ui-dialog-content"`) a single pure-primitive `prim-*` root, return
-    /// that primitive element's `Key` so the window mounts directly on top-level
-    /// `Surface.scene_host` (`allow_dcomp = true`) with zero child HWNDs.
+    /// If `self.content` is (or wraps via `""` / `"ui-window-content"`) a single
+    /// pure-primitive `prim-*` root, return that primitive element's `Key` so
+    /// the window mounts directly on top-level `Surface.scene_host`
+    /// (`allow_dcomp = true`) with zero child HWNDs.
     fn primitive_scene_root(&self, tree: &Tree) -> Result<Option<Key>> {
         let mut cur = self.content;
         loop {
@@ -79,13 +52,9 @@ impl Surface {
                 validate_pure_primitive(tree, cur)?;
                 return Ok(Some(cur));
             }
-            if matches!(tag.as_str(), "" | "ui-window-content" | "ui-dialog-content") {
+            if matches!(tag.as_str(), "" | "ui-window-content") {
                 let mut elems = node.children.iter().copied().filter(|&c| {
-                    tree.contains(c)
-                        && matches!(
-                            &tree.node(c).kind,
-                            Kind::Element(t) if t != "ui-dialog"
-                        )
+                    tree.contains(c) && matches!(&tree.node(c).kind, Kind::Element(_))
                 });
                 let Some(only) = elems.next() else {
                     return Ok(None);
@@ -109,7 +78,7 @@ impl Surface {
     fn sync_top_level_scene(
         &mut self,
         tree: &Tree,
-        wrapper: WindowDeclaration<'_>,
+        wrapper: WindowDeclaration,
         scene_root: Key,
         appearance: Appearance,
         changes: Option<&Changes>,
@@ -125,7 +94,6 @@ impl Surface {
         let backdrop_changed = self.backdrop != wrapper.backdrop;
         self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
-        let status_change = self.sync_status(wrapper.status)?;
 
         let background = self.palette.background();
         let dark = self.palette.dark();
@@ -137,18 +105,8 @@ impl Surface {
             self.framed = Some(dark);
             self.brushes.sweep();
         }
-        if status_change == StatusChange::Presence || restyle {
-            self.style_status();
-        }
-        let bar_height = if status_change != StatusChange::None || !self.mounted {
-            self.arrange_status_height()?
-        } else {
-            self.status_height_px
-        };
-        let inset_changed = bar_height != self.status_height_px;
-        self.status_height_px = bar_height;
 
-        if !self.mounted || restyle || backdrop_changed || status_change == StatusChange::Presence {
+        if !self.mounted || restyle || backdrop_changed {
             let _shader_bake = (self.backdrop.material == Material::Shader)
                 .then(|| crate::work::span(crate::work::Span::ShaderBake));
             self.sync_ground()?;
@@ -180,7 +138,7 @@ impl Surface {
             let mut host = host.borrow_mut();
             host.set_dpi(self.dpi);
             host.set_backdrop_colorref(background);
-            host.set_bottom_inset_px(bar_height);
+            host.set_bottom_inset_px(0);
             top_font_loaded = self
                 .appearance
                 .font
@@ -241,7 +199,7 @@ impl Surface {
             tree,
             &dirty_images,
             &dirty_shaders,
-            full_walk || inset_changed || changes.is_some_and(|c| !c.structure.is_empty()),
+            full_walk || changes.is_some_and(|c| !c.structure.is_empty()),
         )?;
 
         if let Some(active_drop) = self.active_scene_drop.get() {
@@ -260,13 +218,7 @@ impl Surface {
 
         if let Some(host) = &self.scene_host {
             let mut host = host.borrow_mut();
-            if fresh_host
-                || root_changed
-                || restyle
-                || backdrop_changed
-                || inset_changed
-                || status_change == StatusChange::Presence
-            {
+            if fresh_host || root_changed || restyle || backdrop_changed {
                 host.present_with_inset()?;
             } else {
                 host.present_with_inset_if_dirty()?;
@@ -288,7 +240,7 @@ impl Surface {
     fn sync_empty_surface(
         &mut self,
         tree: &Tree,
-        wrapper: WindowDeclaration<'_>,
+        wrapper: WindowDeclaration,
         appearance: Appearance,
     ) -> Result<bool> {
         self.content = wrapper.content;
@@ -304,7 +256,6 @@ impl Surface {
         let backdrop_changed = self.backdrop != wrapper.backdrop;
         self.backdrop = wrapper.backdrop;
         self.taskbar_progress = wrapper.taskbar_progress;
-        let status_change = self.sync_status(wrapper.status)?;
 
         let background = self.palette.background();
         let dark = self.palette.dark();
@@ -316,13 +267,7 @@ impl Surface {
             self.framed = Some(dark);
             self.brushes.sweep();
         }
-        if status_change == StatusChange::Presence || restyle {
-            self.style_status();
-        }
-        if status_change != StatusChange::None || !self.mounted {
-            self.status_height_px = self.arrange_status_height()?;
-        }
-        if !self.mounted || restyle || backdrop_changed || status_change == StatusChange::Presence {
+        if !self.mounted || restyle || backdrop_changed {
             let _shader_bake = (self.backdrop.material == Material::Shader)
                 .then(|| crate::work::span(crate::work::Span::ShaderBake));
             self.sync_ground()?;
@@ -387,7 +332,7 @@ impl Surface {
             let Kind::Element(tag) = &node.kind else {
                 continue;
             };
-            if tag == "ui-dialog" || !belongs_to_content(tree, key, scene_root) {
+            if !belongs_to_content(tree, key, scene_root) {
                 continue;
             }
             if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
@@ -663,7 +608,7 @@ impl Surface {
     pub(crate) fn sync_guarded(
         &mut self,
         tree: &Tree,
-        wrapper: WindowDeclaration<'_>,
+        wrapper: WindowDeclaration,
         _scopes: &BTreeMap<Key, Key>,
         _owner: Key,
         appearance: Appearance,
@@ -682,7 +627,7 @@ impl Surface {
     pub(crate) fn sync_changed_guarded(
         &mut self,
         tree: &Tree,
-        wrapper: WindowDeclaration<'_>,
+        wrapper: WindowDeclaration,
         scopes: &BTreeMap<Key, Key>,
         owner: Key,
         appearance: Appearance,
@@ -722,58 +667,12 @@ impl Surface {
             let effective_change =
                 font != self.font || ui_fonts.is_some() || self.ui_fonts.is_some();
             if effective_change {
-                if let Some(status) = &self.status {
-                    status.font(font);
-                }
                 self.font = font;
                 self.ui_fonts = ui_fonts;
                 self.repaint = true;
             }
         }
         Ok(true)
-    }
-
-    fn sync_status(
-        &mut self,
-        declaration: Option<crate::window_chrome::StatusDeclaration<'_>>,
-    ) -> Result<StatusChange> {
-        let Some(declaration) = declaration else {
-            return Ok(if self.status.take().is_some() {
-                StatusChange::Presence
-            } else {
-                StatusChange::None
-            });
-        };
-        let created = self.status.is_none();
-        if created {
-            self.status = Some(StatusBar::new(self.window, self.font)?);
-        }
-        let changed = self.status.as_mut().unwrap().update(declaration);
-        Ok(if created {
-            StatusChange::Presence
-        } else if changed {
-            StatusChange::Parts
-        } else {
-            StatusChange::None
-        })
-    }
-
-    /// Show new status texts in place and return the reserved status bar height
-    /// in physical pixels (`0` when no status bar is mounted).
-    pub(super) fn arrange_status_height(&mut self) -> Result<u32> {
-        if let Some(status) = &mut self.status {
-            let mut client = RECT::default();
-            // SAFETY: The client rectangle and app HWND are live.
-            unsafe { GetClientRect(self.window, &mut client) };
-            let height = status.arrange(
-                client.right,
-                client.bottom,
-                self.dpi,
-                self.preferences.text_scale,
-            )?;
-            return Ok(height.max(0) as u32);
-        }
-        Ok(0)
     }
 
     fn check_default_button(&self) -> Result<()> {
@@ -918,9 +817,6 @@ fn collect_scene_registries(
     let Kind::Element(tag) = &node.kind else {
         return;
     };
-    if tag == "ui-dialog" {
-        return;
-    }
     if node.attr("window-default").is_some_and(enabled_flag) {
         default_buttons.insert(key);
     }
@@ -1038,19 +934,15 @@ fn decode_wic_extra_asset(root: &Path, resolved_name: &str, is_ico: bool) -> Res
     }
 }
 
-/// Collect all `overlay-kind` wire nodes under `key` (excluding `ui-dialog`
-/// subtrees, which own their own top-level `Surface`).
+/// Collect all `overlay-kind` wire nodes under `key`.
 fn collect_overlay_keys(tree: &Tree, key: Key, out: &mut BTreeSet<Key>) {
     if !tree.contains(key) {
         return;
     }
     let node = tree.node(key);
-    let Kind::Element(tag) = &node.kind else {
+    let Kind::Element(_) = &node.kind else {
         return;
     };
-    if tag == "ui-dialog" {
-        return;
-    }
     if crate::scene::overlay::bridge::is_overlay_node(tree, key) {
         out.insert(key);
     }
@@ -1059,7 +951,7 @@ fn collect_overlay_keys(tree: &Tree, key: Key, out: &mut BTreeSet<Key>) {
     }
 }
 
-/// True when `key` sits inside `content` without crossing a `ui-dialog` boundary.
+/// True when `key` sits inside `content`.
 fn belongs_to_content(tree: &Tree, mut key: Key, content: Key) -> bool {
     loop {
         if key == content {
@@ -1068,9 +960,6 @@ fn belongs_to_content(tree: &Tree, mut key: Key, content: Key) -> bool {
         let Some(parent) = tree.parent(key) else {
             return false;
         };
-        if matches!(&tree.node(parent).kind, Kind::Element(tag) if tag == "ui-dialog") {
-            return false;
-        }
         key = parent;
     }
 }
@@ -1090,8 +979,8 @@ fn has_overlay_ancestor(tree: &Tree, mut key: Key, content: Key) -> bool {
 }
 
 /// Validate that every non-overlay element under `key` is a `prim-*` node,
-/// empty fragment, separate-surface `ui-dialog`, or data-only child projected
-/// by `SceneHost` / `RasterBridge` / `ShaderInputs` (zero legacy child HWNDs).
+/// empty fragment, or data-only child projected by `SceneHost` /
+/// `RasterBridge` / `ShaderInputs` (zero legacy child HWNDs).
 fn validate_pure_primitive(tree: &Tree, key: Key) -> Result<()> {
     if !tree.contains(key) {
         return Ok(());
@@ -1100,9 +989,6 @@ fn validate_pure_primitive(tree: &Tree, key: Key) -> Result<()> {
     let Kind::Element(tag) = &node.kind else {
         return Ok(());
     };
-    if tag == "ui-dialog" {
-        return Ok(());
-    }
     if tag == "ui-window" {
         return Err("Ui.window must be the single outermost element".into());
     }

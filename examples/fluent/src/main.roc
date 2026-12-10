@@ -3,6 +3,7 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 import FluentStyle
 import GalleryData
 import pf.Canvas
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
 import pf.Grants
 import pf.Ui
@@ -117,14 +118,16 @@ view = || {
 			appearance: appearance.map(GalleryData.appearance_for),
 			title: Engine.const(Title("Fluent 2 Gallery")),
 			startup: { size: Size({ width: 1120, height: 740 }) },
-			status_bar: StatusBar({
-				text: status_category,
-				trailing: [
-					{ text: status_theme, width: 196 },
-					{ text: status_mode, width: 112 },
-					{ text: status_backdrop, width: 152 },
-				],
-			}),
+			status_bar: StatusBar(
+				Dashboard.status_bar({
+					text: status_category,
+					trailing: [
+						{ text: status_theme, width: 196 },
+						{ text: status_mode, width: 112 },
+						{ text: status_backdrop, width: 152 },
+					],
+				}),
+			),
 		},
 		Ui.vstack(
 			design.shell,

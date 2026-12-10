@@ -1,6 +1,7 @@
 app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import HttpStyle
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
 import pf.Grants
 import pf.System
@@ -275,7 +276,7 @@ view = || {
 		{
 			appearance: Engine.const(design.appearance),
 			taskbar_progress: progress,
-			status_bar: StatusBar({ text: status_bar_text, trailing: [{ text: status_bar_trailing, width: 120 }] }),
+			status_bar: StatusBar(Dashboard.status_bar({ text: status_bar_text, trailing: [{ text: status_bar_trailing, width: 120 }] })),
 		},
 		content,
 	)

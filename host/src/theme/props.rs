@@ -114,10 +114,6 @@ fn set_colors_inner(
 pub(super) struct Colors {
     pub(super) brush: HBRUSH,
     pub(super) background: COLORREF,
-    pub(super) foreground: COLORREF,
-    pub(super) dark: bool,
-    pub(super) high_contrast: bool,
-    pub(super) rtl: bool,
 }
 
 pub(super) fn colors(hwnd: HWND) -> Option<Colors> {
@@ -133,10 +129,6 @@ pub(super) fn colors(hwnd: HWND) -> Option<Colors> {
         // SAFETY: As above.
         brush: unsafe { GetPropW(hwnd, BRUSH) } as HBRUSH,
         background: (packed & 0xff_ffff) as u32,
-        foreground: ((packed >> 24) & 0xff_ffff) as u32,
-        dark: packed & (1 << 48) != 0,
-        high_contrast: packed & (1 << 51) != 0,
-        rtl: packed & (1 << 52) != 0,
     })
 }
 

@@ -3,6 +3,7 @@ app [grants, main] {
 	time: "https://github.com/lukewilliamboswell/roc-time/releases/download/0.6.0/roc-time-EPUCLzWt4R5qArvySKHuGM1HM5Hc5q1X7pQwoQzx93jd.tar.zst",
 }
 
+import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
 import pf.Grants
 import pf.Ui
@@ -213,7 +214,7 @@ view = || {
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
-			status_bar: StatusBar({ text: open_text, trailing: [{ text: done_text }] }),
+			status_bar: StatusBar(Dashboard.status_bar({ text: open_text, trailing: [{ text: done_text }] })),
 		},
 		content,
 	)

@@ -2,6 +2,7 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import FilesStyle
 import logic.Inspector
+import pf.Dashboard
 import pf.Engine exposing [Elem, File, HandlerOf, Signal]
 import pf.Files
 import pf.Grants
@@ -116,13 +117,15 @@ view = || Ui.windows(
 							Selected(file) => Title("Compare ${file.name()}")
 						},
 					),
-					status_bar: StatusBar({
-						text: status_main,
-						trailing: [
-							{ text: status_view, width: 112 },
-							{ text: status_tab, width: 100 },
-						],
-					}),
+					status_bar: StatusBar(
+						Dashboard.status_bar({
+							text: status_main,
+							trailing: [
+								{ text: status_view, width: 112 },
+								{ text: status_tab, width: 100 },
+							],
+						}),
+					),
 					close: Handle(Engine.handle_by(row.key(), |key, _| close_window(key))),
 				},
 				Engine.when(row.key().map(|key| key == "main"), || main_inspector(), || comparison(entry)),

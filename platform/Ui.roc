@@ -67,7 +67,8 @@ Ui := [].{
 
 	WindowProps(ctx) := {
 		appearance : Signal(ctx, AppearanceProps) ?? Engine.const({}),
-		status_bar : [NoStatusBar, StatusBar(StatusBarProps(ctx))] ?? NoStatusBar,
+		status_bar : [NoStatusBar, StatusBar(Elem(ctx))] ?? NoStatusBar,
+		toast_layer : [NoToastLayer, ToastLayer(Elem(ctx))] ?? NoToastLayer,
 		taskbar_progress : Signal(ctx, Progress) ?? Engine.const(Idle),
 		title : Signal(ctx, WindowTitle) ?? Engine.const(AppTitle),
 		close : [UseDefaultClose, Handle(HandlerOf(ctx, {}))] ?? UseDefaultClose,
@@ -87,14 +88,6 @@ Ui := [].{
 	}
 
 	WindowTitle := [AppTitle, Title(Str)]
-
-	## A trailing native status pane with a width in device-independent pixels.
-	StatusPart(ctx) := { text : Signal(ctx, Str), width : U32 ?? 128 }
-
-	StatusBarProps(ctx) := {
-		text : Signal(ctx, Str),
-		trailing : List(StatusPart(ctx)) ?? [],
-	}
 
 	Rgb := { red : U8, green : U8, blue : U8 }
 
@@ -136,32 +129,73 @@ Ui := [].{
 	## Configure the app's outermost window or declare a member of `Ui.windows`.
 	window : WindowProps(ctx), Elem(ctx) -> Elem(ctx)
 	window = |props, content| {
-		root = Primitive.static_scroll(
+		scroll_body = Primitive.static_scroll(
 			{
 				axis: Y,
-				layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), h: Pct(100.0) },
+				layout: Primitive.Layout.{
+					dir: Column,
+					align: Stretch,
+					w: Pct(100.0),
+					grow: 1.0,
+					shrink: 1.0,
+					min_h: Px(0.0),
+				},
 				extra_attrs: [Engine.attr("spec-kind", "window-scroll")],
 			},
 			[content],
 		)
-		body = Engine.element("ui-window-content", [], [root])
-		chrome = match props.status_bar {
-			NoStatusBar => []
-			StatusBar(bar) => [
-				Engine.element(
-					"ui-status-bar",
-					[Engine.attr_s("text", bar.text)],
-					fresh_map(
-						bar.trailing,
-						|item| Engine.element(
-							"ui-status-part",
-							[Engine.attr_s("text", item.text), Engine.attr("width", item.width.to_str())],
-							[],
-						),
-					),
+		column_children = match props.status_bar {
+			NoStatusBar => [scroll_body]
+			StatusBar(bar) => [scroll_body, bar]
+		}
+		main_column = Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Column,
+					align: Stretch,
+					w: Pct(100.0),
+					h: Pct(100.0),
+					min_w: Px(0.0),
+					min_h: Px(0.0),
+				},
+			},
+			column_children,
+		)
+		frame_children = match props.toast_layer {
+			NoToastLayer => [main_column]
+			ToastLayer(layer) => [
+				main_column,
+				Primitive.static_box(
+					{
+						layout: Primitive.Layout.{
+							dir: Stack,
+							pos: Absolute,
+							inset: Primitive.Insets.{ top: Px(0.0), right: Px(0.0), bottom: Px(0.0), left: Px(0.0) },
+							align: Stretch,
+							justify: Start,
+						},
+						input: { pick: Pick(NotPickable) },
+						extra_attrs: [Engine.attr("spec-kind", "toast-layer")],
+					},
+					[layer],
 				),
 			]
 		}
+		root = Primitive.static_box(
+			{
+				layout: Primitive.Layout.{
+					dir: Stack,
+					align: Stretch,
+					w: Pct(100.0),
+					h: Pct(100.0),
+					min_w: Px(0.0),
+					min_h: Px(0.0),
+				},
+				extra_attrs: [Engine.attr("spec-kind", "window-frame")],
+			},
+			frame_children,
+		)
+		body = Engine.element("ui-window-content", [], [root])
 		tray_chrome = match props.tray {
 			NoTray => []
 			Tray(tray_props) => {
@@ -243,7 +277,7 @@ Ui := [].{
 			IgnorePlacement => with_minimize
 			Handle(handler) => with_minimize.append(placement_listener(handler))
 		}
-		Engine.element("ui-window", listeners, [body].concat(chrome).concat(tray_chrome))
+		Engine.element("ui-window", listeners, [body].concat(tray_chrome))
 	}
 
 	## Reference an asset declared in the app's assets.json catalog.
@@ -761,98 +795,38 @@ Ui := [].{
 	announce : Signal(ctx, AnnouncementEvent) -> Elem(ctx)
 	announce = FluentLayout.hosted_announce
 
+	## Width preset for a modal Fluent 2 ContentDialog.
+	DialogSize : FluentOverlays.DialogSize
+
 	DialogProps(ctx) := {
 		title : Signal(ctx, Str),
 		open : Signal(ctx, Bool),
 		on_close_request : HandlerOf(ctx, {}),
 		subtitle : Signal(ctx, Str) ?? Engine.const(""),
 		footer : [NoFooter, Footer(Elem(ctx))] ?? NoFooter,
+		size : DialogSize ?? Standard,
+		dismiss_on_outside : Bool ?? Bool.False,
+		initial_focus : Str ?? "",
+		return_focus : Str ?? "",
 	}
 
-	## Present an owned modal dialog while `open` is true. Supplying `subtitle`
-	## or `footer` frames the dialog in Fluent ContentDialog structure.
+	## Present an owned modal Fluent 2 ContentDialog while `open` is true,
+	## with sticky header, scrollable body, optional sticky footer, focus trap,
+	## and optional outside-click dismissal.
 	dialog : DialogProps(ctx), Elem(ctx) -> Elem(ctx)
-	dialog = |props, content| Engine.when(
-		props.open,
-		|| {
-			has_subtitle = props.subtitle.map(|value| !value.is_empty())
-			header = Engine.when(
-				has_subtitle,
-				|| Ui.vstack(
-					{ spacing: 4, padding: 0, align: Stretch },
-					[
-						Ui.text_with(props.title, { style: Subtitle }),
-						Ui.text_with(props.subtitle, { tone: SecondaryText }),
-					],
-				),
-				|| Ui.empty(),
-			)
-			dialog_content = match props.footer {
-				NoFooter => Engine.element(
-					"ui-dialog-content",
-					[],
-					[
-						Primitive.static_box(
-							{
-								layout: Primitive.Layout.{ dir: Column, w: Pct(100.0) },
-								paint: Primitive.Paint.{ fill_token: "@dialog.fill" },
-								extra_attrs: [
-									Engine.attr_s("layout-pad", has_subtitle.map(|show| if (show) "20,20,20,20" else "0,0,0,0")),
-									Engine.attr_s("layout-gap", has_subtitle.map(|show| if (show) "12" else "8")),
-									Engine.attr_s("layout-align", has_subtitle.map(|show| if (show) "stretch" else "start")),
-								],
-							},
-							[header, content],
-						),
-					],
-				)
-				Footer(footer_content) => Engine.element(
-					"ui-dialog-content",
-					[],
-					[
-						Primitive.static_box(
-							{
-								layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0) },
-								paint: Primitive.Paint.{ fill_token: "@dialog.fill" },
-							},
-							[
-								FluentLayout.hosted_vstack(
-									{ padding: 20, spacing: 12, align: Stretch },
-									[header, content],
-								),
-								Primitive.static_box(
-									{
-										layout: Primitive.Layout.{
-											dir: Column,
-											align: Stretch,
-											w: Pct(100.0),
-											pad: Primitive.edges_all(16.0),
-										},
-										paint: Primitive.Paint.{
-											fill_token: "@dialog.footer",
-											border_token: "@stroke.divider",
-											border_width: PerEdge(Primitive.Edges.{ top: 1.0, right: 0.0, bottom: 0.0, left: 0.0 }),
-										},
-										extra_attrs: [Engine.attr("spec-kind", "panel")],
-									},
-									[footer_content],
-								),
-							],
-						),
-					],
-				)
-			}
-			Engine.element(
-				"ui-dialog",
-				[
-					Engine.attr_s("dialog-title", props.title),
-					Engine.attr_s("dialog-subtitle", props.subtitle),
-					close_listener(props.on_close_request),
-				],
-				[dialog_content],
-			)
+	dialog = |props, content| FluentOverlays.hosted_dialog(
+		{
+			title: props.title,
+			open: props.open,
+			on_close_request: props.on_close_request,
+			subtitle: props.subtitle,
+			footer: props.footer,
+			size: props.size,
+			dismiss_on_outside: props.dismiss_on_outside,
+			initial_focus: props.initial_focus,
+			return_focus: props.return_focus,
 		},
-		|| Ui.empty(),
+		content,
 	)
 
 	## Where a `Ui.flyout` or `Ui.tooltip` is placed relative to its anchor.
@@ -1556,22 +1530,28 @@ Ui := [].{
 	## An optional pill badge shown beside a tab's label.
 	TabBadge : [NoBadge, Badge(Str)]
 
-	## Optional count badge and icon for one tab.
+	## Optional count badge, icon, close action, and dirty indicator for one tab.
 	TabProps(ctx) := {
 		badge : Signal(ctx, TabBadge) ?? Engine.const(NoBadge),
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
+		closable : Bool ?? Bool.False,
+		on_close : [NotClosable, OnClose(HandlerOf(ctx, {}))] ?? NotClosable,
+		dirty : Signal(ctx, Bool) ?? Engine.const(Bool.False),
 	}
 
-	## One tab: a key fixed for the strip's lifetime and a label, badge and icon that can change.
+	## One tab: a key fixed for the strip's lifetime and a label, badge, icon, and close state that can change.
 	Tab(ctx) := {
 		key : Str,
 		label : Signal(ctx, Str),
 		badge : Signal(ctx, TabBadge),
 		icon : Signal(ctx, CommandIcon),
+		closable : Bool,
+		on_close : [NotClosable, OnClose(HandlerOf(ctx, {}))],
+		dirty : Signal(ctx, Bool),
 	}
 
-	## Visual style for a native tab strip.
-	TabStyle : [Underline, Segmented]
+	## Visual style for a native tab strip (`Underline`, `Segmented`, or closable `Document` tabs).
+	TabStyle : [Underline, Segmented, Document]
 
 	## A native tab strip with an app-owned selection and active page.
 	TabsProps(ctx) := {
@@ -1580,11 +1560,37 @@ Ui := [].{
 		on_select : HandlerOf(ctx, Str),
 		style : TabStyle ?? Underline,
 		label_visibility : LabelVisibility ?? Visible,
+		on_add : [NoAdd, OnAdd(HandlerOf(ctx, {}))] ?? NoAdd,
+		add_tooltip : Str ?? "New tab",
+		overflow_picker : Bool ?? Bool.False,
+		trailing : Elem(ctx) ?? Ui.empty(),
 	}
 
 	## Use the selected key to mount the active page, for example with Engine.switch.
 	tabs : TabsProps(ctx), List(Tab(ctx)), Elem(ctx) -> Elem(ctx)
 	tabs = |props, items, page| {
+		overflow_button = if props.overflow_picker {
+			menu_items = fresh_map(
+				items,
+				|item| {
+					display = { label: item.label, dirty: item.dirty }.Engine.Signal.map(
+						|{ label, dirty }| if (dirty) "● ${label}" else label,
+					)
+					FluentOverlays.MenuItem.MenuAction({
+						key: item.key,
+						label: display,
+						on_select: props.on_select.from_payload_by(Engine.const({}), |_, _| item.key),
+					})
+				},
+			)
+			FluentOverlays.hosted_uncontrolled_menu_button(
+				Engine.const(""),
+				{ emphasis: Subtle, tooltip: Engine.const("All tabs") },
+				menu_items,
+			)
+		} else {
+			Ui.empty()
+		}
 		strip = FluentControls.hosted_tabs_strip(
 			{
 				label: props.label,
@@ -1592,16 +1598,30 @@ Ui := [].{
 				on_select: props.on_select,
 				style: props.style,
 				label_visibility: props.label_visibility,
+				on_add: props.on_add,
+				add_tooltip: props.add_tooltip,
+				overflow_button,
+				trailing: props.trailing,
 			},
 			fresh_map(
 				items,
-				|item| {
+				|item| FluentControls.TabItem.{
 					key: item.key,
 					label: item.label,
 					badge: item.badge,
 					icon: item.icon,
+					closable: item.closable,
+					on_close: item.on_close,
+					dirty: item.dirty,
 				},
 			),
+		)
+		tab_panel = Primitive.static_box(
+			{
+				layout: Primitive.Layout.{ dir: Column, align: Stretch, w: Pct(100.0), min_w: Px(0.0), min_h: Px(0.0) },
+				a11y: Primitive.A11y.{ role: Role(TabPanel) },
+			},
+			[page],
 		)
 		Primitive.static_box(
 			{
@@ -1612,7 +1632,7 @@ Ui := [].{
 					Engine.attr_s("spec-selected", props.selected),
 				],
 			},
-			[strip, page],
+			[strip, tab_panel],
 		)
 	}
 
@@ -1620,13 +1640,16 @@ Ui := [].{
 	tab : Str, Signal(ctx, Str) -> Tab(ctx)
 	tab = |key, label| Ui.tab_with(key, label, {})
 
-	## A tab with an optional count badge and/or icon.
+	## A tab with an optional count badge, icon, close button, and dirty indicator.
 	tab_with : Str, Signal(ctx, Str), TabProps(ctx) -> Tab(ctx)
 	tab_with = |key, label, props| Tab.{
 		key,
 		label,
 		badge: props.badge,
 		icon: props.icon,
+		closable: props.closable,
+		on_close: props.on_close,
+		dirty: props.dirty,
 	}
 
 	## Tabs with fixed labels.
@@ -3202,6 +3225,7 @@ tab_style_word : Ui.TabStyle -> Str
 tab_style_word = |style| match style {
 	Underline => "underline"
 	Segmented => "segmented"
+	Document => "document"
 }
 
 drop_style_word : Ui.DropTargetStyle -> Str
@@ -3216,8 +3240,8 @@ expect label_visibility_word(Visible) == "visible" and label_visibility_word(Acc
 ## Tab badges encode NoBadge as empty text and Badge as its display string.
 expect tab_badge_word(NoBadge) == "" and tab_badge_word(Badge("12")) == "12"
 
-## Tab styles encode Underline and Segmented for the native tab painter.
-expect tab_style_word(Underline) == "underline" and tab_style_word(Segmented) == "segmented"
+## Tab styles encode Underline, Segmented, and Document for the native tab painter.
+expect tab_style_word(Underline) == "underline" and tab_style_word(Segmented) == "segmented" and tab_style_word(Document) == "document"
 
 ## Drop target styles encode DropZone and Borderless for the native drop zone.
 expect drop_style_word(DropZone) == "drop-zone" and drop_style_word(Borderless) == "borderless"

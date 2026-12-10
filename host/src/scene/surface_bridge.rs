@@ -131,24 +131,6 @@ impl SceneHost {
         self.present_with_inset()
     }
 
-    /// Measure natural scene height in DIPs for a given width (used to size
-    /// modal `ui-dialog` surfaces before positioning and showing them).
-    pub(crate) fn measure_height_dip(&mut self, width_dip: f32) -> f32 {
-        let scale = self.scale();
-        self.layout_scene_with_splits(width_dip.max(1.0), 2000.0, scale);
-        self.scene
-            .root()
-            .and_then(|id| self.scene.node(id))
-            .map_or(0.0, |node| {
-                let own = node.abs_rect.height() as f32;
-                if node.kind == NodeKind::Scroll {
-                    (node.content_h as f32).max(own)
-                } else {
-                    own
-                }
-            })
-    }
-
     /// Lay out the scene to match the HWND's client rect minus any reserved
     /// bottom status-bar inset.
     pub(crate) fn layout_to_client_with_inset(&mut self) -> (u32, u32) {

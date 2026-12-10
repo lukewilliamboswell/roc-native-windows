@@ -65,17 +65,20 @@ FluentControls := [].{
 	LabelVisibility : [Visible, AccessibleOnly]
 
 	## Visual style for a Fluent tab strip (`tabs.md`).
-	TabStyle : [Underline, Segmented]
+	TabStyle : [Underline, Segmented, Document]
 
 	## Optional pill badge shown beside a tab's label.
 	TabBadge : [NoBadge, Badge(Str)]
 
-	## One tab item for `FluentControls.tab_strip`.
-	TabItem(ctx) : {
+	## One tab item for `FluentControls.tab_strip` and `FluentControls.hosted_tabs_strip`.
+	TabItem(ctx) := {
 		key : Str,
 		label : Signal(ctx, Str),
-		badge : Signal(ctx, TabBadge),
-		icon : Signal(ctx, IconInternal.CommandIcon),
+		badge : Signal(ctx, TabBadge) ?? Engine.const(NoBadge),
+		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
+		closable : Bool ?? Bool.False,
+		on_close : [NotClosable, OnClose(HandlerOf(ctx, {}))] ?? NotClosable,
+		dirty : Signal(ctx, Bool) ?? Engine.const(Bool.False),
 	}
 
 	## One command button inside `FluentControls.toolbar`.
@@ -295,13 +298,17 @@ FluentControls := [].{
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
-	## Props for `FluentControls.tab_strip`.
+	## Props for `FluentControls.tab_strip` and `FluentControls.hosted_tabs_strip`.
 	TabStripProps(ctx) := {
 		label : Signal(ctx, Str),
 		selected : Signal(ctx, Str),
 		on_select : HandlerOf(ctx, Str),
 		style : TabStyle ?? Underline,
 		label_visibility : LabelVisibility ?? Visible,
+		on_add : [NoAdd, OnAdd(HandlerOf(ctx, {}))] ?? NoAdd,
+		add_tooltip : Str ?? "New tab",
+		overflow_button : Elem(ctx) ?? Engine.text(""),
+		trailing : Elem(ctx) ?? Engine.text(""),
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
@@ -4000,8 +4007,8 @@ FluentControls := [].{
 			),
 		)
 		(row_layout, row_paint) = match props.style {
-			Underline => (
-				Engine.const(tab_strip_row_layout(Underline)),
+			Underline | Document => (
+				Engine.const(tab_strip_row_layout(props.style)),
 				Engine.const(Primitive.Paint.{}),
 			)
 			Segmented => (
@@ -4083,17 +4090,115 @@ FluentControls := [].{
 				border_width: Uniform(1.0),
 				radius: 6.0,
 			}
+			Document => Primitive.Paint.{
+				border_token: "@stroke.divider",
+				border_width: PerEdge(Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 1.0, left: 0.0 }),
+			}
 		}
-		tab_row = Primitive.static_box(
-			{
-				layout: tab_strip_row_layout(props.style),
-				paint: row_paint,
-			},
-			tab_nodes,
-		)
+		add_btn = match props.on_add {
+			NoAdd => empty_static_box()
+			OnAdd(on_add) => Primitive.static_box(
+				{
+					layout: {
+						dir: Row,
+						align: Center,
+						justify: Center,
+						w: Px(32.0),
+						h: Px(28.0),
+						shrink: 0.0,
+						layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 4.0 },
+					},
+					paint: {
+						fill_token: "@subtle.transparent",
+						hover_fill: "@subtle.secondary",
+						pressed_fill: "@subtle.tertiary",
+						focus_border: "@stroke.focus.outer",
+						border_width: Uniform(1.0),
+						radius: 4.0,
+						cursor: Pointer,
+						transitions: faster_fill_transitions,
+					},
+					a11y: { role: Role(Button), name: props.add_tooltip, actions: [Click, Focus] },
+					input: {
+						focusable: Focusable,
+						capture_pointer: CaptureOnPress,
+						on_click: OnClickRaw(on_add.from_payload_by(Engine.const({}), |_, _| {})),
+					},
+					extra_attrs: [
+						Engine.attr("spec-kind", "tab-add"),
+						Engine.attr("tooltip", props.add_tooltip),
+					],
+				},
+				[
+					Primitive.static_text_literal(
+						"\u(E710)",
+						{
+							style: {
+								font_family: "Segoe Fluent Icons",
+								font_size: 12.0,
+								color_token: "@text.primary",
+								align: Center,
+								wrap: NoWrap,
+							},
+						},
+					),
+				],
+			)
+		}
+		tab_row = match props.style {
+			Document => Primitive.static_box(
+				{
+					layout: {
+						dir: Row,
+						gap: 2.0,
+						align: End,
+						w: Pct(100.0),
+						min_w: Px(0.0),
+						min_h_token: "@size.tab-h",
+					},
+					paint: row_paint,
+				},
+				[
+					Primitive.static_scroll(
+						{
+							axis: X,
+							layout: {
+								dir: Row,
+								gap: 2.0,
+								align: End,
+								grow: 1.0,
+								shrink: 1.0,
+								min_w: Px(0.0),
+							},
+						},
+						tab_nodes.append(add_btn),
+					),
+					props.overflow_button,
+					props.trailing,
+				],
+			)
+			_ => Primitive.static_box(
+				{
+					layout: tab_strip_row_layout(props.style),
+					paint: row_paint,
+				},
+				tab_nodes,
+			)
+		}
+		root_layout = match props.style {
+			Document => Primitive.Layout.{
+				dir: Column,
+				gap: 0.0,
+				align: Stretch,
+				justify: Start,
+				w: Pct(100.0),
+				min_w: Px(0.0),
+			}
+			_ => tab_strip_root_layout
+		}
 		Primitive.static_box(
 			{
-				layout: tab_strip_root_layout,
+				layout: root_layout,
 				a11y: { role: Role(TabList) },
 				extra_attrs: [
 					Engine.attr("spec-kind", "tabs-strip"),
@@ -4178,12 +4283,12 @@ FluentControls := [].{
 			{
 				layout: {
 					dir: Row,
-					gap: 4.0,
+					gap_token: "@space.gap-sm",
 					pad: Primitive.edges_all(4.0),
 					align: Center,
 					fill_w: Bool.True,
 					min_w: Px(0.0),
-					min_h: Px(40.0),
+					min_h_token: "@size.toolbar-h",
 					wrap: Bool.True,
 				},
 				a11y: { role: Role(Toolbar) },
@@ -4845,6 +4950,18 @@ FluentControls := [].{
 			$i = $i + 1
 		}
 		next_idx = match key_ev.key {
+			"Tab" if key_ev.mods.ctrl =>
+				if key_ev.mods.shift {
+					match $current_idx {
+						At(idx) => if (idx == 0) count - 1 else idx - 1
+						Missing => count - 1
+					}
+				} else {
+					match $current_idx {
+						At(idx) => (idx + 1) % count
+						Missing => 0
+					}
+				}
 			"ArrowRight" =>
 				match $current_idx {
 					At(idx) => (idx + 1) % count
@@ -6302,6 +6419,14 @@ tab_strip_row_layout = |style| match style {
 		justify: Start,
 		w: Auto,
 	}
+	Document => Primitive.Layout.{
+		dir: Row,
+		gap: 2.0,
+		pad: Primitive.Edges.{ top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 },
+		align: End,
+		justify: Start,
+		w: Pct(100.0),
+	}
 }
 
 list_box_theme_specs : List((Engine.AttrName, (FluentTokens.Tokens -> Str)))
@@ -6429,7 +6554,7 @@ tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.stat
 				} else {
 					t.tab.text
 				}
-			Underline =>
+			Underline | Document =>
 				if sel {
 					if s.pressed {
 						t.tab.selected_pressed_text
@@ -6474,7 +6599,7 @@ tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.stat
 						transitions: motion_transitions(t.reduced_motion, [{ prop: "fill", duration_ms: FluentTokens.brush_transition_ms, ease: EaseOut }]),
 					}
 				}
-				Underline => {
+				Underline | Document => {
 					fill = if s.pressed {
 						if (t.tab.pressed_fill.a > 0) Color(t.tab.pressed_fill) else NoFill
 					} else if s.hovered {
@@ -6563,7 +6688,7 @@ tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.stat
 			|| Primitive.box({ layout: Engine.const(Primitive.Layout.{ w: Px(0.0), h: Px(0.0) }) }, []),
 		)
 		content_pad = match style {
-			Underline => Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 }
+			Underline | Document => Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 }
 			Segmented => Primitive.Edges.{ top: 5.0, right: 10.0, bottom: 5.0, left: 10.0 }
 		}
 		content_row = Primitive.box(
@@ -6585,7 +6710,7 @@ tab_item_view = |item, selected, on_select, style, tab_keys, tokens| Engine.stat
 			],
 		)
 		indicator_nodes = match style {
-			Segmented => []
+			Segmented | Document => []
 			Underline => [
 				Primitive.box(
 					{
@@ -7051,9 +7176,9 @@ hosted_button_view = |title, action, enabled, enter_action, icon, emphasis, tool
 	}
 
 	shape_pair = { has_glyph, has_title }.Engine.Signal
-	pad_str = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) "7,7,7,7" else "5,11,6,11")
-	gap_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and t) Present("8") else Absent)
-	min_w_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) Present("32") else Absent)
+	pad_str = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) "@space.pad-y,@space.pad-y,@space.pad-y,@space.pad-y" else "@space.pad-y,@space.pad-x,@space.pad-y,@space.pad-x")
+	gap_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and t) Present("@space.gap") else Absent)
+	min_w_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) Present("@size.control-h") else Absent)
 
 	a11y_name = { title, tooltip }.Engine.Signal.map(
 		|{ title: name, tooltip: desc }| optional_str(if (name.is_empty()) desc else name),
@@ -7127,7 +7252,7 @@ hosted_button_view = |title, action, enabled, enter_action, icon, emphasis, tool
 				align: Center,
 				justify: Center,
 				shrink: 0.0,
-				min_h: Px(32.0),
+				min_h_token: "@size.control-h",
 			},
 			paint: box_paint,
 			a11y: { role: Role(Button) },
@@ -8327,8 +8452,8 @@ hosted_search_box_body = |value, props| Engine.state(
 					dir: Stack,
 					w: Pct(100.0),
 					min_w: Px(64.0),
-					h: Px(32.0),
-					min_h: Px(32.0),
+					h_token: "@size.control-h",
+					min_h_token: "@size.control-h",
 				},
 				paint: {
 					disabled_fill: "@field.disabled.fill",
@@ -8457,7 +8582,7 @@ hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
 	fg_hover = is_selected.map(|sel| if (sel) "@tab.selected.text" else "@text.primary")
 	fg_pressed = is_selected.map(
 		|sel| match style {
-			Segmented => if (sel) "@tab.selected.text" else "@text.tertiary"
+			Segmented | Document => if (sel) "@tab.selected.text" else "@text.tertiary"
 			Underline => if (sel) "@text.secondary" else "@text.tertiary"
 		},
 	)
@@ -8530,17 +8655,96 @@ hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
 		|| empty_static_box(),
 	)
 
-	content_pad = match style {
-		Underline => Primitive.Edges.{ top: 10.0, right: 12.0, bottom: 10.0, left: 12.0 }
-		Segmented => Primitive.Edges.{ top: 5.0, right: 10.0, bottom: 5.0, left: 10.0 }
+	content_pad_token = match style {
+		Underline | Segmented => "@space.pad-y,@space.pad-x"
+		Document => "4,@space.pad-x,4,@space.pad-x"
 	}
+	dirty_dot = if style == Document {
+		Engine.when(
+			item.dirty,
+			|| Primitive.static_box(
+				{
+					layout: {
+						w: Px(6.0),
+						h: Px(6.0),
+						shrink: 0.0,
+						layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 6.0 },
+					},
+					paint: {
+						fill_token: "@accent.default",
+						radius: 3.0,
+					},
+					extra_attrs: [Engine.attr("spec-kind", "tab-dirty")],
+				},
+				[],
+			),
+			|| empty_static_box(),
+		)
+	} else {
+		empty_static_box()
+	}
+	close_btn = match (style, item.closable, item.on_close) {
+		(Document, Bool.True, OnClose(close_h)) => Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					w: Px(22.0),
+					h: Px(22.0),
+					align: Center,
+					justify: Center,
+					shrink: 0.0,
+					layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 4.0 },
+				},
+				paint: {
+					fill_token: "@subtle.transparent",
+					hover_fill: "@subtle.secondary",
+					pressed_fill: "@subtle.tertiary",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
+					radius: 4.0,
+					cursor: Pointer,
+					transitions: faster_fill_transitions,
+				},
+				a11y: { role: Role(Button), actions: [Click, Focus] },
+				input: {
+					focusable: Focusable,
+					capture_pointer: CaptureOnPress,
+					on_click: OnClickRaw(close_h.from_payload_by(Engine.const({}), |_, _| {})),
+				},
+				extra_attrs: [
+					Engine.attr("spec-kind", "tab-close"),
+					Engine.attr_s("a11y-name", item.label.map(|l| "Close ${l}")),
+					Engine.attr_s("tooltip", item.label.map(|l| "Close ${l}")),
+				],
+			},
+			[
+				Primitive.static_text_literal(
+					"\u(E711)",
+					{
+						style: {
+							font_family: "Segoe Fluent Icons",
+							font_size: 10.0,
+							color_token: "@text.secondary",
+							hover_color: "@text.primary",
+							align: Center,
+							wrap: NoWrap,
+						},
+					},
+				),
+			],
+		)
+		_ => empty_static_box()
+	}
+	label_layout = if (style == Document) Primitive.Layout.{ grow: 1.0, shrink: 1.0, min_w: Px(0.0) } else Primitive.Layout.{}
+	label_style_name = if (style == Document) "caption" else "body"
 	content_row = Primitive.static_box(
 		{
 			layout: {
 				dir: Row,
-				pad: content_pad,
+				pad_token: content_pad_token,
 				align: Center,
-				justify: Center,
+				justify: if (style == Document) Start else Center,
+				w: if (style == Document) Pct(100.0) else Auto,
 			},
 			extra_attrs: [Engine.attr("state-inherit", "parent")],
 		},
@@ -8549,11 +8753,12 @@ hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
 			Primitive.static_text(
 				item.label,
 				{
+					layout: label_layout,
 					style: {
-						text_style: "body",
+						text_style: label_style_name,
 						color: host_default_text_color_rgba,
-						align: Center,
-						wrap: NoWrap,
+						align: if (style == Document) Start else Center,
+						wrap: if (style == Document) Ellipsis else NoWrap,
 					},
 					extra_attrs: [
 						Engine.attr_s("color", fg_rest),
@@ -8563,11 +8768,13 @@ hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
 				},
 			),
 			badge_elem,
+			dirty_dot,
+			close_btn,
 		],
 	)
 
 	indicator_nodes = match style {
-		Segmented => []
+		Segmented | Document => []
 		Underline => [
 			Primitive.static_box(
 				{
@@ -8620,6 +8827,47 @@ hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
 				Engine.attr_s("border-color", is_selected.map(|sel| if (sel) "@stroke.control.default" else "@subtle.transparent")),
 			],
 		)
+		Document => (
+			Primitive.Paint.{
+				focus_border: "@stroke.focus.outer",
+				border_width: PerEdge(Primitive.Edges.{ top: 1.0, right: 1.0, bottom: 0.0, left: 1.0 }),
+				radius: 6.0,
+				cursor: Pointer,
+				transitions: brush_fill_transitions,
+			},
+			[
+				Engine.attr_s("fill", is_selected.map(|sel| if (sel) "@card.default" else "@subtle.transparent")),
+				Engine.attr_s("hover-fill", is_selected.map(|sel| if (sel) "@card.default" else "@tab.hover.fill")),
+				Engine.attr_s("pressed-fill", is_selected.map(|sel| if (sel) "@card.default" else "@tab.pressed.fill")),
+				Engine.attr_s("border-color", is_selected.map(|sel| if (sel) "@stroke.card.default" else "@subtle.transparent")),
+			],
+		)
+	}
+
+	item_layout = match style {
+		Document => Primitive.Layout.{
+			dir: Stack,
+			align: Stretch,
+			justify: Center,
+			shrink: 0.0,
+			min_w: Px(100.0),
+			max_w: Px(240.0),
+			min_h_token: "@size.tab-h",
+		}
+		Segmented => Primitive.Layout.{
+			dir: Stack,
+			align: Stretch,
+			justify: Center,
+			shrink: 0.0,
+			min_h_token: "@size.control-sm-h",
+		}
+		Underline => Primitive.Layout.{
+			dir: Stack,
+			align: Stretch,
+			justify: Center,
+			shrink: 0.0,
+			min_h_token: "@size.tab-h",
+		}
 	}
 
 	asset_icon_attr = Engine.attr_presence(
@@ -8632,15 +8880,23 @@ hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
 		),
 	)
 
+	close_attrs = match (item.closable, item.on_close) {
+		(Bool.True, OnClose(close_h)) => {
+			on_close_raw = close_h.from_payload_by(Engine.const({}), |_, _| {})
+			[
+				Engine.on("middle-click", on_close_raw),
+				Engine.on_key(
+					{ keymap: Engine.const(Engine.Keymap.prevent([Engine.Chord.plain("F4").with_ctrl()])) },
+					close_h.from_payload_by(Engine.const({}), |_, _| {}),
+				),
+			]
+		}
+		_ => []
+	}
+
 	Primitive.static_box(
 		{
-			layout: {
-				dir: Stack,
-				align: Stretch,
-				justify: Center,
-				shrink: 0.0,
-				min_h: Px(if (style == Underline) 40.0 else 28.0),
-			},
+			layout: item_layout,
 			paint: item_paint,
 			a11y: {
 				role: Role(Tab),
@@ -8658,7 +8914,9 @@ hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
 				Engine.attr_presence("a11y-name", optional_str_sig(item.label)),
 				Engine.attr_s("a11y-selected", is_selected.map(bool_word)),
 				asset_icon_attr,
-			].concat(style_attrs),
+			]
+				.concat(style_attrs)
+				.concat(close_attrs),
 		},
 		[content_row].concat(indicator_nodes),
 	)
@@ -8675,9 +8933,9 @@ hosted_toolbar_button_view = |btn| {
 	has_glyph = glyph_text.map(|s| !s.is_empty())
 	has_title = btn.title.map(|s| !s.is_empty())
 	shape_pair = { has_glyph, has_title }.Engine.Signal
-	pad_str = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) "7,7,7,7" else "5,10,6,10")
-	gap_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and t) Present("8") else Absent)
-	min_w_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) Present("32") else Absent)
+	pad_str = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) "@space.pad-y,@space.pad-y,@space.pad-y,@space.pad-y" else "@space.pad-y,@space.pad-x,@space.pad-y,@space.pad-x")
+	gap_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and t) Present("@space.gap") else Absent)
+	min_w_presence = shape_pair.map(|{ has_glyph: g, has_title: t }| if (g and !t) Present("@size.control-h") else Absent)
 	a11y_name = { title: btn.title, tooltip: btn.tooltip }.Engine.Signal.map(
 		|{ title: name, tooltip: desc }| optional_str(if (name.is_empty()) desc else name),
 	)
@@ -8736,7 +8994,7 @@ hosted_toolbar_button_view = |btn| {
 				align: Center,
 				justify: Center,
 				shrink: 0.0,
-				min_h: Px(32.0),
+				min_h_token: "@size.control-h",
 			},
 			paint: {
 				fill_token: "@subtle.transparent",

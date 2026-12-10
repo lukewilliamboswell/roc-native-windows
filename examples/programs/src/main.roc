@@ -1,8 +1,9 @@
 app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import CmdStyle
-import pf.Engine exposing [Elem, Signal]
 import pf.Cmd
+import pf.Dashboard
+import pf.Engine exposing [Elem, Signal]
 import pf.Grants
 import pf.Ui
 import pf.Worker
@@ -217,7 +218,7 @@ view = || {
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
-			status_bar: StatusBar({ text: status_text, trailing: [{ text: status_trailing, width: 132 }] }),
+			status_bar: StatusBar(Dashboard.status_bar({ text: status_text, trailing: [{ text: status_trailing, width: 132 }] })),
 		},
 		Ui.scroll_view({}, content),
 	)

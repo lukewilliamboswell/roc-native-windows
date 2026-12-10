@@ -12,17 +12,16 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::null;
-use windows_sys::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HANDLE, HWND};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DeleteObject, DrawTextW, HBRUSH, HDC,
-    HFONT, HGDIOBJ, InvalidateRect, LOGFONTW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
-    RDW_INVALIDATE, RedrawWindow,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, HBRUSH, HFONT, HGDIOBJ, InvalidateRect,
+    LOGFONTW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RedrawWindow,
 };
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetParent, GetWindowLongPtrW, SCROLLINFO, SWP_FRAMECHANGED, SendMessageW, SetPropW,
-    SetWindowPos, SetWindowTextW, WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    GWL_STYLE, GetParent, GetWindowLongPtrW, SCROLLINFO, SWP_FRAMECHANGED, SetPropW, SetWindowPos,
+    SetWindowTextW, WS_CHILD, WS_VISIBLE,
 };
 use windows_sys::core::PCWSTR;
 
@@ -90,34 +89,6 @@ pub(crate) fn set_window_pos(
     unsafe { SetWindowPos(hwnd, after, x, y, width, height, flags) != 0 }
 }
 
-/// Count every `WM_PAINT` that reaches `hwnd`'s own window procedure as a
-/// `paint` (`work::paint`), however it was sent.
-pub(crate) fn count_paints(hwnd: HWND) {
-    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
-    // SAFETY: The callback is static and the window belongs to this thread.
-    unsafe { SetWindowSubclass(hwnd, Some(paint_counter), 0x5043, 0) };
-}
-
-unsafe extern "system" fn paint_counter(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    id: usize,
-    _: usize,
-) -> LRESULT {
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_PAINT};
-    let _paint = (message == WM_PAINT).then(|| work::paint(hwnd as usize));
-    // SAFETY: Windows calls this on the window's thread with its payloads.
-    unsafe {
-        if message == WM_NCDESTROY {
-            RemoveWindowSubclass(hwnd, Some(paint_counter), id);
-        }
-        DefSubclassProc(hwnd, message, wparam, lparam)
-    }
-}
-
 /// Top-level windows whose visibility the app and Windows disagree on.
 #[derive(Default)]
 struct TopLevels {
@@ -164,113 +135,6 @@ fn on_screen(hwnd: HWND) -> bool {
         at = unsafe { GetParent(at) };
     }
     true
-}
-
-struct Deferred {
-    hwnd: HWND,
-    erase: bool,
-    frame: bool,
-}
-
-thread_local! {
-    static DEFERRED: RefCell<Vec<Deferred>> = const { RefCell::new(Vec::new()) };
-}
-
-const DEFER_PAINTS: usize = 0x4446;
-
-unsafe extern "system" fn deferring(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    id: usize,
-    _: usize,
-) -> LRESULT {
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        WM_ERASEBKGND, WM_NCDESTROY, WM_NCPAINT, WM_PAINT,
-    };
-    let mark = |erase: bool| {
-        DEFERRED.with(|deferred| {
-            if let Some(at) = deferred.borrow_mut().iter_mut().find(|at| at.hwnd == hwnd) {
-                if erase {
-                    at.erase = true;
-                } else {
-                    at.frame = true;
-                }
-            }
-        });
-    };
-    match message {
-        WM_PAINT => return 0,
-        WM_ERASEBKGND => {
-            mark(true);
-            return 0;
-        }
-        WM_NCPAINT => {
-            mark(false);
-            return 0;
-        }
-        WM_NCDESTROY => {
-            DEFERRED.with(|deferred| deferred.borrow_mut().retain(|at| at.hwnd != hwnd));
-            // SAFETY: Removing this subclass from the window it is on.
-            unsafe { RemoveWindowSubclass(hwnd, Some(deferring), id) };
-        }
-        _ => {}
-    }
-    // SAFETY: Windows calls this on the window's thread with its payloads.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
-}
-
-/// Defer synchronous `WM_PAINT`, `WM_ERASEBKGND`, and `WM_NCPAINT` sent to
-/// `hwnd` while `f` runs (for example `SB_SETTEXTW` / `SB_SETPARTS` on a
-/// status bar, which call `UpdateWindow` synchronously).
-pub(crate) fn defer_paints_during<R>(hwnd: HWND, f: impl FnOnce() -> R) -> R {
-    use windows_sys::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
-    if hwnd.is_null() || !on_screen(hwnd) {
-        return f();
-    }
-    let installed = DEFERRED.with(|deferred| {
-        let mut deferred = deferred.borrow_mut();
-        if deferred.iter().any(|at| at.hwnd == hwnd) {
-            false
-        } else {
-            deferred.push(Deferred {
-                hwnd,
-                erase: false,
-                frame: false,
-            });
-            true
-        }
-    });
-    if !installed {
-        return f();
-    }
-    struct Guard(HWND);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let entry = DEFERRED.with(|deferred| {
-                let mut deferred = deferred.borrow_mut();
-                deferred
-                    .iter()
-                    .position(|at| at.hwnd == self.0)
-                    .map(|index| deferred.swap_remove(index))
-            });
-            if let Some(at) = entry {
-                // SAFETY: The subclass was installed on this thread and the window is still live.
-                unsafe { RemoveWindowSubclass(at.hwnd, Some(deferring), DEFER_PAINTS) };
-                let flags =
-                    (if at.erase { RDW_ERASE } else { 0 }) | if at.frame { RDW_FRAME } else { 0 };
-                if flags != 0 && on_screen(at.hwnd) && !COVERED.with(std::cell::Cell::get) {
-                    redraw(at.hwnd, RDW_INVALIDATE | flags);
-                }
-            }
-        }
-    }
-    // SAFETY: Static callback installed on a live window owned by this thread.
-    unsafe { SetWindowSubclass(hwnd, Some(deferring), DEFER_PAINTS, 0) };
-    let _guard = Guard(hwnd);
-    f()
 }
 
 /// Invalidate the whole client area, erasing first when `erase` is set.
@@ -337,13 +201,6 @@ pub(crate) fn dwm_set_dword(hwnd: HWND, attribute: u32, value: u32) -> bool {
     }
 }
 
-/// `WM_SETFONT`, which remeasures and, with `redraw`, repaints a control.
-pub(crate) fn set_font(hwnd: HWND, font: HFONT, redraw: bool) {
-    touch(Op::SetFont, hwnd as usize);
-    // SAFETY: The font outlives the control's use of it.
-    unsafe { SendMessageW(hwnd, WM_SETFONT, font as usize, isize::from(redraw)) };
-}
-
 pub(crate) fn create_solid_brush(color: COLORREF) -> HBRUSH {
     count(Op::CreateBrush);
     // SAFETY: CreateSolidBrush has no pointer arguments.
@@ -381,26 +238,6 @@ pub(crate) fn set_prop(hwnd: HWND, name: PCWSTR, value: HANDLE) -> bool {
     touch(Op::SetProp, hwnd as usize);
     // SAFETY: The name is a static terminated string.
     unsafe { SetPropW(hwnd, name, value) != 0 }
-}
-
-/// `DrawTextW` with a terminated string or an explicit length. Measuring
-/// (`DT_CALCRECT`) is counted; painting is not.
-///
-/// # Safety
-/// `text` must point to `length` UTF-16 units, or be terminated when
-/// `length` is -1, and `dc` must be a live device context.
-pub(crate) unsafe fn draw_text(
-    dc: HDC,
-    text: PCWSTR,
-    length: i32,
-    rect: &mut RECT,
-    format: u32,
-) -> i32 {
-    if format & DT_CALCRECT != 0 {
-        count(Op::MeasureText);
-    }
-    // SAFETY: Upheld by the caller.
-    unsafe { DrawTextW(dc, text, length, rect, format) }
 }
 
 /// The GDI and USER objects this process holds, from `GetGuiResources`.

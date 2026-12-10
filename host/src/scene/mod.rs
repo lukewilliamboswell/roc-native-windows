@@ -1655,6 +1655,12 @@ impl SceneHost {
         Ok(Some(id))
     }
 
+    /// Return a scene node's laid-out bounds `(x0, y0, x1, y1)` in DIPs, if mounted.
+    pub(crate) fn node_abs_rect_dip(&self, node: NodeId) -> Option<(f64, f64, f64, f64)> {
+        let rect = self.scene.node(node)?.abs_rect;
+        Some((rect.x0, rect.y0, rect.x1, rect.y1))
+    }
+
     /// Resolve a scene node's screen-space `RECT` from its current layout bounds.
     pub(crate) fn node_screen_rect(&self, node: NodeId) -> Option<RECT> {
         if self.hwnd.is_null() {
@@ -3611,6 +3617,20 @@ impl SceneHost {
                             event: "overlay-open-request",
                             payload: String::new(),
                         });
+                    }
+                } else if message == WM_MBUTTONUP
+                    && let Some(mut cur) = self.scene.hit_test(x_dip, y_dip)
+                {
+                    loop {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: cur.0 as crate::wire::Key,
+                            event: "middle-click",
+                            payload: String::new(),
+                        });
+                        let Some(parent) = self.scene.node(cur).and_then(|n| n.parent) else {
+                            break;
+                        };
+                        cur = parent;
                     }
                 }
                 let _ = self.present_if_dirty();
