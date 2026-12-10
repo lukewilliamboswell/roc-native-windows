@@ -17,7 +17,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Clipboard, Cmd, Engine, Files, Grants, Notifications, Print, SingleInstance, System, Tcp, Tray, Ui, Worker]
+	exposes [Advanced, Canvas, Clipboard, Cmd, Engine, Files, GeoMap, Grants, Notifications, Print, SingleInstance, System, Tcp, Tray, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.9.0/engine-89c4j6jKR5nMdnByvNgPPwJN8QZZJx22PJq2TpicHTcf.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -96,6 +96,7 @@ import FluentDataGrid
 import FluentLayout
 import FluentOverlays
 import FluentPickers
+import GeoMap
 import GrantHost
 import Grants
 import Hosted
