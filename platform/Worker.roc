@@ -182,7 +182,7 @@ Worker := [].{
 	TaskProps(input, output, error) := {
 		name : Str,
 		run! : input => Try(output, error),
-		timeout : [Unlimited, Ms(U32)] ?? Unlimited,
+		timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited,
 		on_dispose : [Stop, Keep] ?? Stop,
 		on_cancel : [Stop, Finish] ?? Stop,
 		memory_expect : [Auto, Mib(U32)] ?? Auto,
@@ -215,7 +215,7 @@ Worker := [].{
 
 		## Ask for a job and carry this task's output reader with its input.
 		ask : Task(input, output, error), input -> Engine.Ask(output, Error(error))
-		ask = |t, input| Engine.ask_of(t, input)
+		ask = |t, input| EngineHost.make_ask(t.request(input), |raw| t.result(raw))
 
 		## The task's name, as the props record gave it: what a request
 		## carries, what the monitor and a spec's `expect-pending-work` name
@@ -305,7 +305,7 @@ Worker := [].{
 	## pool queues the jobs beyond `maxWorkers` by itself.
 	gather : work, Signal(ctx, List(input)), (Signal(In(ctx, Engine.Gathered(output, Error(error))), Engine.Gathered(output, Error(error))) -> Elem(In(ctx, Engine.Gathered(output, Error(error))))) -> Elem(ctx)
 		where [work.request : work, input -> Engine.Request, work.result : work, Engine.Result -> Try(output, Error(error)), input.is_eq : input, input -> Bool, output.is_eq : output, output -> Bool, error.is_eq : error, error -> Bool]
-	gather = |work, inputs, body| Engine.gather(work, inputs, body)
+	gather = |work, inputs, body| Engine.gather(|input| EngineHost.make_ask(work.request(input), |raw| work.result(raw)), inputs, body)
 
 	## A snapshot of the worker pool's memory budget and job counts.
 	##
@@ -397,7 +397,7 @@ Worker := [].{
 		name : Str,
 		run! : input => Try(Stream(Try(update, error)), error),
 		keep : [All, Latest] ?? All,
-		timeout : [Unlimited, Ms(U32)] ?? Unlimited,
+		timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited,
 		memory_expect : [Auto, Mib(U32)] ?? Auto,
 		memory_limit : [Unlimited, Mib(U32)] ?? Unlimited,
 	}
@@ -442,7 +442,7 @@ Worker := [].{
 		## reaction, one turn each: each update in order, then the end.
 		## Disposing the site stops the job.
 		ask : StreamTask(input, update, error), input -> Engine.Ask(Frame(update), StreamError(error))
-		ask = |t, input| Engine.ask_of(t, input)
+		ask = |t, input| EngineHost.make_ask(t.request(input), |raw| t.result(raw))
 
 		## The raw request of a stream on `input`, for the asker protocol and
 		## pure tests: a subscription that holds one slot of the engine's
@@ -606,7 +606,7 @@ Worker := [].{
 	PreparedTaskProps(state, input, output, error) := {
 		name : Str,
 		run! : (state, input => Try(output, error)),
-		timeout : [Unlimited, Ms(U32)] ?? Unlimited,
+		timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited,
 		on_dispose : [Stop, Keep] ?? Stop,
 		on_cancel : [Stop, Finish] ?? Stop,
 		memory_expect : [Auto, Mib(U32)] ?? Auto,
@@ -650,7 +650,7 @@ Worker := [].{
 
 		## Ask over a preparation with this task's own result reader retained.
 		ask : PreparedTask(init, state, input, output, error), Question(init, input) -> Engine.Ask(output, Error(error))
-		ask = |t, input| Engine.ask_of(t, input)
+		ask = |t, input| EngineHost.make_ask(t.request(input), |raw| t.result(raw))
 
 		## The raw request to run the task on `input` over the preparation's
 		## `init`, for the asker protocol and pure tests. Both are snapshots,
@@ -947,12 +947,11 @@ refusal_of = |why| match why {
 	NanKeys => NanKeys
 }
 
-## Use the shared timeout conversion so Ms(0) cannot become no deadline.
-timeout_ms_of : [Unlimited, Ms(U32)] -> U32
+## Convert a non-zero millisecond timeout (or `Unlimited`) to wire milliseconds.
+timeout_ms_of : [Unlimited, Ms(Engine.Milliseconds)] -> U32
 timeout_ms_of = |timeout| match timeout {
 	Unlimited => 0
-	Ms(0) => crash "contract: a timeout of Ms(0) would be read as no timeout; write Unlimited for none"
-	Ms(ms) => ms
+	Ms(ms) => ms.to_u32()
 }
 
 ## Maximum declared memory in MiB (1 TiB).

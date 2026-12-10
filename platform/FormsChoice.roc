@@ -1058,8 +1058,7 @@ FormsChoice := [].{
 			)
 
 			chips_list = Engine.each(
-				indexed_tags,
-				|entry| "${entry.idx.to_str()}-${entry.tag.label}",
+				indexed_tags.map(|items| Engine.Rows.distinct(items, |entry| "${entry.idx.to_str()}-${entry.tag.label}")),
 				|row| {
 					item = row.item()
 					on_remove = on_change_l.lift_row().from_payload_by(
@@ -1349,8 +1348,7 @@ suggestion_popup_list = |cfg| {
 				|| Engine.when(
 					has_rows,
 					|| Engine.each(
-						indexed,
-						|r| "${r.idx.to_str()}-${r.label}",
+						indexed.map(|items| Engine.Rows.distinct(items, |r| "${r.idx.to_str()}-${r.label}")),
 						|row| {
 							entry = row.item()
 							opt_id = { lid: cfg.list_id.lift_row(), e: entry }.Engine.Signal.map(|{ lid, e }| "${lid}-opt-${e.idx.to_str()}")

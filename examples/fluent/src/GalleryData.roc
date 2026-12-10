@@ -585,7 +585,7 @@ GalleryData := [].{
 		Err(OutOfRange) => { ..row, feedback: Invalid("Score must be between 0 and 100") }
 	}
 
-	## Numeric sort key for Engine.sort_by supporting Asc/Desc on Component, Category, and Score.
+	## Numeric sort key for Engine.QueryPlan supporting Asc/Desc on Component, Category, and Score.
 	metric_sort_key : MetricRow, Ui.MultiSort -> I64
 	metric_sort_key = |row, terms| match terms.first() {
 		Ok({ column: "score", direction: Asc }) => row.score.to_i64()

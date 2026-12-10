@@ -528,7 +528,7 @@ line_zoom_x_bench_canvas = |size| {
 				}),
 				stroke: Same(Engine.const(Token("@viz.5"))),
 				stroke_width: Same(Engine.const(1.5)),
-				clip: clip_rect,
+				clip: Clip(clip_rect),
 			},
 		],
 	)
@@ -1074,7 +1074,7 @@ tile_canvas = |size, interaction, colors| {
 				key: "tiles",
 				kind: Shapes(Engine.const(geometry)),
 				fill: PerMark(colors),
-				hover: Engine.const({ fill: Color(Canvas.rgb(0, 0, 0)) }),
+				hover: Hover(Engine.const({ fill: Color(Canvas.rgb(0, 0, 0)) })),
 				pick: PickFill,
 			},
 		],

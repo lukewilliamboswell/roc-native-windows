@@ -1648,8 +1648,7 @@ Ui := [].{
 	options_s : Signal(ctx, List(Choice)) -> Elem(ctx)
 	options_s = |choices|
 		Engine.each(
-			choices.map(|items| items.map(|item| { key: item.key, label: item.label })),
-			|choice| choice.key,
+			choices.map(|items| Engine.Rows.distinct(items.map(|item| { key: item.key, label: item.label }), |choice| choice.key)),
 			|row| {
 				choice = row.item()
 				Ui.option(choice.map(|item| item.label), { key: choice.map(|item| item.key) })
@@ -2003,6 +2002,7 @@ Ui := [].{
 			k.is_eq : k, k -> Bool,
 			k.to_hash : k, Hasher -> Hasher,
 			q.is_eq : q, q -> Bool,
+			s.order_relative_to : s, s -> [Before, Same, After],
 		]
 	data_grid = FluentDataGrid.data_grid
 
@@ -2120,17 +2120,17 @@ Ui := [].{
 		nodes,
 	)
 
-	## Draw one element per row of a table, ordered by `sort` and then by
-	## key: the common case of `Engine.table_view` that keeps every row.
-	## A write to some rows costs those rows. Use it for the options of a
-	## combo box or list box, the rows of a list view or data grid, and the
-	## nodes of a tree view.
+	## Draw one element per row of a table, ordered by `sort` (ties keep the
+	## order their keys entered the table): the common case of `Engine.table_view`
+	## that keeps every row. A write to some rows costs those rows. Use it for the
+	## options of a combo box or list box, the rows of a list view or data grid,
+	## and the nodes of a tree view.
 	rows_by : Engine.Cell(st, Engine.Table(k, v)), (k, v -> s), (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> Elem(Engine.ViewRow(ctx, k))) -> Elem(ctx)
-		where [ctx.store : () -> Engine.Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, k.order_relative_to : k, k -> [Before, Same, After], s.order_relative_to : s, s -> [Before, Same, After]]
+		where [ctx.store : () -> Engine.Reach(ctx, st), k.is_eq : k, k -> Bool, k.to_hash : k, Hasher -> Hasher, s.order_relative_to : s, s -> [Before, Same, After]]
 	rows_by = |table, sort, template|
 		Engine.table_view(
 			table,
-			{ query: Engine.const({}), plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort }), window: Engine.const(Engine.every_row) },
+			{ query: Engine.const({}), plan: |_| { keep: |_, _| Bool.True, sort }, window: Engine.const(Engine.every_row) },
 			template,
 		)
 
@@ -3887,7 +3887,7 @@ expect {
 				source: TableSource({
 					table: cells.orders,
 					query: Engine.const({}),
-					plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort: |k, _| k }),
+					plan: |_| { keep: |_, _| Bool.True, sort: |k, _| k },
 					row_key: |k| k.to_str(),
 				}),
 				columns: [

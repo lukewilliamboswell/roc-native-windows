@@ -766,8 +766,7 @@ Dashboard := [].{
 									},
 									[
 										Engine.each(
-											overflow_sig,
-											|item| item.key,
+											overflow_sig.map(|items| Engine.Rows.distinct(items, |item| item.key)),
 											|row| {
 												it = row.item()
 												on_pick = nav_l.lift_row()
@@ -830,9 +829,9 @@ Dashboard := [].{
 				],
 			},
 			[
-				Engine.each(leading_rows, |r| r.item.key, render_crumb),
+				Engine.each(leading_rows.map(|items| Engine.Rows.distinct(items, |r| r.item.key)), render_crumb),
 				overflow_view,
-				Engine.each(trailing_rows, |r| r.item.key, render_crumb),
+				Engine.each(trailing_rows.map(|items| Engine.Rows.distinct(items, |r| r.item.key)), render_crumb),
 			],
 		)
 	}
@@ -1669,8 +1668,7 @@ Dashboard := [].{
 						},
 						[
 							Engine.each(
-								indexed_results,
-								|row| row.cmd.key,
+								indexed_results.map(|items| Engine.Rows.distinct(items, |row| row.cmd.key)),
 								|row| {
 									it = row.item()
 									is_active = { active: active_sig.lift_row(), it }.Engine.Signal.map(|{ active, it: r }| r.idx == active)
@@ -2461,7 +2459,7 @@ Dashboard := [].{
 			},
 			[
 				FluentLayout.hosted_announce_tracked(announcement_sig),
-				Engine.each(visible_sig, |t| t.id.to_str(), toast_card),
+				Engine.each(visible_sig.map(|items| Engine.Rows.distinct(items, |t| t.id.to_str())), toast_card),
 			],
 		)
 	}
@@ -3758,11 +3756,15 @@ Dashboard := [].{
 						nav_pill("First", can_prev, on_first),
 						nav_pill("Prev", can_prev, on_prev),
 						Engine.each(
-							slots_sig,
-							|entry| match entry.slot {
-								Page(n) => "p-${n.to_str()}"
-								Ellipsis => "e-${entry.idx.to_str()}"
-							},
+							slots_sig.map(
+								|items| Engine.Rows.distinct(
+									items,
+									|entry| match entry.slot {
+										Page(n) => "p-${n.to_str()}"
+										Ellipsis => "e-${entry.idx.to_str()}"
+									},
+								),
+							),
 							|row| {
 								it = row.item()
 								is_ellipsis = it.map(|e| e.slot == Ellipsis)
@@ -5897,7 +5899,7 @@ expect [
 ## trim_separators strips leading, trailing, and consecutive duplicate MenuSeparators.
 expect Dashboard.trim_separators([MenuSeparator, MenuSeparator]).is_empty()
 
-## Mounting core Dashboard components produces valid wire batches without errors.
+## Mounting core Dashboard content widgets produces valid wire batches without errors.
 expect {
 	prog = Engine.program(
 		|| Engine.state(
@@ -5906,7 +5908,6 @@ expect {
 				checked: Bool.False,
 				palette_open: Bool.True,
 				drawer_open: Bool.True,
-				toasts: Dashboard.ToastQueue.empty({}).push({ title: "Ready", message: "Connected", severity: Success, action: Action({ key: "undo", label: "Undo" }) }).0,
 				page: 1.U32,
 				seg: "24h",
 			},
@@ -5916,14 +5917,12 @@ expect {
 				set_chk = st.set_value(|s, c| { ..s, checked: c })
 				set_pal = st.set_value(|s, o| { ..s, palette_open: o })
 				set_drw = st.set_value(|s, _| { ..s, drawer_open: Bool.False })
-				set_toasts = st.set_value(|s, q| { ..s, toasts: q })
-				on_toast_act = st.set_value(|s, _| s)
 				set_page = st.set_value(|s, p| { ..s, page: p })
 				set_seg = st.set_value(|s, v| { ..s, seg: v })
 				noop_click = st.set_value(|s, _| s)
 				noop_unit = st.set_value(|s, _| s)
 
-				body = Dashboard.density_scope(
+				Dashboard.density_scope(
 					Compact,
 					Ui.vstack(
 						{ spacing: 8 },
@@ -6031,6 +6030,26 @@ expect {
 						],
 					),
 				)
+			},
+		),
+	)
+	Engine.mounts(prog) > 0
+}
+
+## Mounting Dashboard navigation shell, status bar, and toast stack in a window produces valid wire batches.
+expect {
+	prog = Engine.program(
+		|| Engine.state(
+			{
+				selected: "home",
+				toasts: Dashboard.ToastQueue.empty({}).push({ title: "Ready", message: "Connected", severity: Success, action: Action({ key: "undo", label: "Undo" }) }).0,
+			},
+			|st| {
+				sig = st.signal()
+				set_sel = st.set_value(|s, k| { ..s, selected: k })
+				set_toasts = st.set_value(|s, q| { ..s, toasts: q })
+				on_toast_act = st.set_value(|s, _| s)
+				noop_click = st.set_value(|s, _| s)
 
 				shell = Dashboard.navigation_view(
 					{
@@ -6047,7 +6066,7 @@ expect {
 							children: [{ key: "logs", label: Engine.const("Logs"), icon: File }],
 						}),
 					],
-					body,
+					Ui.text(Engine.const("Body")),
 				)
 
 				Ui.window(

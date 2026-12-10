@@ -106,7 +106,7 @@ view = || Ui.window(
 				source: TableSource({
 					table: cells.rows,
 					query: Engine.const({}),
-					plan: |_| Engine.sort_by({ keep: |_, _| Bool.True, sort: |key, _| key }),
+					plan: |_| { keep: |_, _| Bool.True, sort: |key, _| key },
 					row_key: U64.to_str,
 					row_name: RowName(|key, _| row_label(key)),
 					find_row: FindRow(find_virtual_row),

@@ -350,19 +350,21 @@ series_page = || {
 		{
 			key: "normal-band",
 			kind: Rects({ x: Engine.const([0.0]), y: Same(Engine.const(120.0)), w: Same(Engine.const(w)), h: Same(Engine.const(50.0)) }),
-			fill_gradient: Engine.const(
-				Gradient(
-					Linear({
-						angle_deg: 90.0,
-						stops: [
-							Canvas.token_stop("@viz.3*0.24", 0.0),
-							Canvas.token_stop("@viz.3*0.12", 0.5),
-							Canvas.token_stop("@viz.3*0.03", 1.0),
-						],
-					}),
+			fill_gradient: FillGradient(
+				Engine.const(
+					Gradient(
+						Linear({
+							angle_deg: 90.0,
+							stops: [
+								Canvas.token_stop("@viz.3*0.24", 0.0),
+								Canvas.token_stop("@viz.3*0.12", 0.5),
+								Canvas.token_stop("@viz.3*0.03", 1.0),
+							],
+						}),
+					),
 				),
 			),
-			clip: plot_clip,
+			clip: Clip(plot_clip),
 		},
 		{
 			key: "readings",
@@ -370,7 +372,7 @@ series_page = || {
 			stroke: Same(Engine.const(Token("@viz.5"))),
 			stroke_width: Same(Engine.const(1.5)),
 			join: Round,
-			clip: plot_clip,
+			clip: Clip(plot_clip),
 		},
 		{
 			key: "axis-rule",
@@ -419,7 +421,7 @@ series_page = || {
 			fit: Fill,
 			reference: "series-chart",
 			test_id: "series-chart",
-			brush_bounds: plot_clip,
+			brush_bounds: BrushBounds(plot_clip),
 			interaction: Interactive({
 				viewport,
 				motion: animated_motion,
@@ -652,7 +654,7 @@ graph_page = || {
 							fill: PerMark(Engine.const(nodes.map(|node| Token(Charts.Core.series_channel(node.group).token)))),
 							stroke: Same(Engine.const(Token("@card.default"))),
 							stroke_width: Same(Engine.const(2.0)),
-							hover: Engine.const({ stroke: Token("@accent.default") }),
+							hover: Hover(Engine.const({ stroke: Token("@accent.default") })),
 							pick: PickFill,
 							preserve_color_in_high_contrast: Bool.True,
 							a11y: Labelled({ name: "Stages", role_description: "stage", labels: Engine.const(Graph.names) }),

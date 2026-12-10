@@ -13,7 +13,7 @@ HostEffects := [].{
 	Credentials : ServiceWire.Credentials
 
 	## Configure a text HTTP request. Method literals are checked and timeouts are per request.
-	HttpProps := { url : Str, method : ServiceWire.Method ?? "GET", headers : List((Str, Str)) ?? [], body : Str ?? "", timeout : [Unlimited, Ms(U32)] ?? Unlimited, cache : Cache ?? Default, credentials : Credentials ?? SameOrigin }
+	HttpProps := { url : Str, method : ServiceWire.Method ?? "GET", headers : List((Str, Str)) ?? [], body : Str ?? "", timeout : [Unlimited, Ms(Engine.Milliseconds)] ?? Unlimited, cache : Cache ?? Default, credentials : Credentials ?? SameOrigin }
 
 	## Send an HTTP request. The app classifies every returned status.
 	http : HttpProps -> Engine.Ask(ServiceWire.Response, ServiceWire.HttpFailure)
@@ -30,8 +30,8 @@ HostEffects := [].{
 
 	## Sample the wall clock each time the live interval fires. A tick whose
 	## wall clock cannot be read delivers `Unavailable`; the interval keeps running.
-	interval : U32 -> Engine.Ask(I64, [Refused, Unavailable])
-	interval = |delay| clock(4, delay, Subscription)
+	interval : Engine.Milliseconds -> Engine.Ask(I64, [Refused, Unavailable])
+	interval = |delay| clock(4, delay.to_u32(), Subscription)
 
 	## Read one local or session storage value, preserving empty strings.
 	storage_get : [Local, Session], Str -> Engine.Ask(Str, [Missing, Refused])

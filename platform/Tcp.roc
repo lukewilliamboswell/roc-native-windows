@@ -1,3 +1,4 @@
+import engine.Engine
 import engine.EngineHost
 import engine.WireCodec
 import HandleWire
@@ -40,7 +41,7 @@ Tcp := [].{
 	## Where to connect. `extra_roots` adds trusted roots (PEM
 	## certificates) for TLS on this connection, now or at a later
 	## `start_tls!`. It adds trust; it never removes a check.
-	ConnectProps := { host : Str, port : U16, connect_timeout : [Ms(U32)] ?? Ms(5_000), io_timeout : [Ms(U32), Unlimited] ?? Ms(30_000), extra_roots : [None, Pem(List(U8))] ?? None }
+	ConnectProps := { host : Str, port : U16, connect_timeout : [Ms(Engine.Milliseconds)] ?? Ms(5_000), io_timeout : [Ms(Engine.Milliseconds), Unlimited] ?? Ms(30_000), extra_roots : [None, Pem(List(U8))] ?? None }
 
 	## Why a connect failed. `NotPermitted`: the app's grant does not list
 	## the endpoint as written. `TimedOut`: `connect_timeout` passed.
@@ -193,11 +194,11 @@ request = |tls, props| {
 	{ host, port, connect_timeout, io_timeout, extra_roots } = props
 	Ms(connect_ms) = connect_timeout
 	(io_kind, io_ms) = match io_timeout {
-		Ms(ms) => (0, ms)
+		Ms(ms) => (0, ms.to_u32())
 		Unlimited => (1, 0)
 	}
 	head = [if (tls) 1 else 0, port.to_u8_wrap(), port.shr_zf_wrap(8).to_u8_wrap()]
-	timeouts = ServiceWire.put_u32(ServiceWire.put_u32(head, connect_ms).append(io_kind), io_ms)
+	timeouts = ServiceWire.put_u32(ServiceWire.put_u32(head, connect_ms.to_u32()).append(io_kind), io_ms)
 	named = ServiceWire.put_str(timeouts, host)
 	match extra_roots {
 		None => named.append(0)

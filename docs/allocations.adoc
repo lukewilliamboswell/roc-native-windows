@@ -119,7 +119,7 @@ The failure byte of a worker job's answer (`host/src/effects/workers.rs`).
 [cols="2,2,4",options="header"]
 |===
 | Subsystem | Range | Notes
-| Core | 1–15 | 1 contract, 2 resource limit, 3 out of memory, 6 unavailable.
+| Core | 1–15 | 1 contract, 2 resource limit, 3 out of memory, 4 app crash, 5 expect failed, 6 unavailable, 7 executor, 8 internal.
 | Workers and waits | 16–23 | A job abandoned after a waiting effect (`Interrupted`), and other wait outcomes.
 | Host-owned handles | 24–31 | Handle transfer failures.
 | TCP and TLS | 32–39 | Reserved.

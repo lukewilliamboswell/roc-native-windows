@@ -137,11 +137,11 @@ store = Engine.store(
 
 cells = store.cells()
 
-plan : Query -> Engine.QueryPlan(U64, Stock.Item, (U64, U64))
-plan = |query| Engine.sort_by({
+plan : Query -> Engine.QueryPlan(U64, Stock.Item, U64)
+plan = |query| {
 	keep: |_, item| keep_item(query, item),
 	sort: |key, item| sort_key(query, key, item),
-})
+}
 
 keep_item : Query, Stock.Item -> Bool
 keep_item = |query, item| {

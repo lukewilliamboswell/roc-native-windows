@@ -510,8 +510,7 @@ tool_card = |design| {
 						design.output_lines,
 						[
 							Engine.each(
-								cells.tool_lines.signal(),
-								|line| line.key,
+								cells.tool_lines.signal().map(|items| Engine.Rows.distinct(items, |line| line.key)),
 								|row| Ui.text_with(row.item().map(|line| line.text), design.output_line),
 							),
 						],
@@ -582,8 +581,7 @@ report_card = |design| {
 					design.facts,
 					[
 						Engine.each(
-							cells.report_lines.signal(),
-							|line| line.key,
+							cells.report_lines.signal().map(|items| Engine.Rows.distinct(items, |line| line.key)),
 							|row| Ui.text_with(row.item().map(|line| line.text), design.fact),
 						),
 					],

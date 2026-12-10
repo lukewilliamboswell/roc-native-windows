@@ -2039,7 +2039,7 @@ collections_page = || {
 						source: TableSource({
 							table: cells.metrics,
 							query: metrics_sort,
-							plan: |terms| Engine.sort_by({ keep: |_, _| Bool.True, sort: |_, row| GalleryData.metric_sort_key(row, terms) }),
+							plan: |terms| { keep: |_, _| Bool.True, sort: |_, row| GalleryData.metric_sort_key(row, terms) },
 							row_key: U64.to_str,
 						}),
 						visible_rows: 5,
@@ -2164,8 +2164,7 @@ collections_page = || {
 								design.tight,
 								[
 									Engine.each(
-										queue_sig,
-										|item| item.key,
+										queue_sig.map(|items| Engine.Rows.distinct(items, |item| item.key)),
 										|row| {
 											it = row.item()
 											src_id = it.map(|i| "queue-src-${i.key}")
@@ -3027,7 +3026,7 @@ graphics_page = || {
 							{
 								key: "hero-gradient",
 								kind: Rects({ x: Engine.const([16.0]), y: Same(Engine.const(16.0)), w: Same(Engine.const(748.0)), h: Same(Engine.const(228.0)) }),
-								fill_gradient: band_gradient,
+								fill_gradient: FillGradient(band_gradient),
 							},
 							{
 								key: "grid-h",
@@ -3047,7 +3046,7 @@ graphics_page = || {
 									w: Same(Engine.const(76.0)),
 									h: PerMark(Engine.const([74.0, 102.0, 62.0, 92.0])),
 								}),
-								fill_gradient: bars_gradient,
+								fill_gradient: FillGradient(bars_gradient),
 							},
 							{
 								key: "edges",

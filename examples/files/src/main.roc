@@ -144,8 +144,7 @@ design = FilesStyle.{}
 view : () -> Elem(Engine.StoreRoot(_))
 view = || Ui.windows(
 	Engine.each(
-		cells.windows.signal(),
-		|entry| entry.key,
+		cells.windows.signal().map(|items| Engine.Rows.distinct(items, |entry| entry.key)),
 		|row| {
 			entry = row.item()
 			queue = cells.queue.signal()
