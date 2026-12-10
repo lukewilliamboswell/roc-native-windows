@@ -336,7 +336,11 @@ view = |boot| {
 				cells.active_link.signal().map(|raw| !raw.is_empty()),
 				|| Engine.element(
 					"prim-text",
-					[Engine.test_id("active-deep-link")],
+					[
+						Engine.test_id("active-deep-link"),
+						Engine.attr("color", "@text.secondary"),
+						Engine.attr("text-style", "caption"),
+					],
 					[Engine.text_s(cells.active_link.signal())],
 				),
 				|| Ui.empty(),
@@ -540,7 +544,11 @@ view = |boot| {
 				cells.placement_display.signal().map(|p| !p.is_empty()),
 				|| Engine.element(
 					"prim-text",
-					[Engine.test_id("window-placement")],
+					[
+						Engine.test_id("window-placement"),
+						Engine.attr("color", "@text.secondary"),
+						Engine.attr("text-style", "caption"),
+					],
 					[Engine.text_s(cells.placement_display.signal())],
 				),
 				|| Ui.empty(),
@@ -771,7 +779,7 @@ todo_row = |item| {
 			design.task,
 			[
 				Ui.hstack(
-					design.task_commands,
+					{ spacing: 8, align: Center },
 					[
 						Ui.checkbox(
 							item.map(|todo| todo.title),
@@ -784,7 +792,11 @@ todo_row = |item| {
 								),
 							},
 						),
-						Ui.spacer(),
+					],
+				),
+				Ui.wrap(
+					{ spacing_x: 6, spacing_y: 6 },
+					[
 						Ui.button(
 							item.map(|todo| "Move up ${todo.title}"),
 							{

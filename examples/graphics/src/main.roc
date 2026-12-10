@@ -530,7 +530,15 @@ series_page = || {
 					{ spacing: 8, align: Center },
 					[
 						Ui.text_with(cells.export_status.signal(), design.caption),
-						Engine.element("prim-text", [Engine.test_id("export-state")], [Engine.text_s(cells.export_state.signal())]),
+						Engine.element(
+							"prim-text",
+							[
+								Engine.test_id("export-state"),
+								Engine.attr("color", "@text.tertiary"),
+								Engine.attr("text-style", "caption"),
+							],
+							[Engine.text_s(cells.export_state.signal())],
+						),
 					],
 				),
 				Canvas.view(
@@ -818,7 +826,7 @@ regions_page = || {
 	Ui.panel(
 		design.card,
 		Ui.vstack(
-			{ spacing: 8, align: Stretch },
+			{ spacing: 6, align: Stretch },
 			[
 				Ui.hstack(
 					design.toolbar_row,
@@ -834,7 +842,15 @@ regions_page = || {
 							{ spacing: 8, align: Center },
 							[
 								Ui.text_with(cells.map_gesture_note.signal(), design.caption),
-								Engine.element("prim-text", [Engine.test_id("map-selection-mode")], [Engine.text_s(cells.map_selection_mode.signal())]),
+								Engine.element(
+									"prim-text",
+									[
+										Engine.test_id("map-selection-mode"),
+										Engine.attr("color", "@text.tertiary"),
+										Engine.attr("text-style", "caption"),
+									],
+									[Engine.text_s(cells.map_selection_mode.signal())],
+								),
 							],
 						),
 					],
@@ -852,7 +868,7 @@ regions_page = || {
 				GeoMap.map({
 					description: Described({ label: Engine.const("Rainfall by region"), details: Engine.const(Details("12 regions shaded by annual rainfall with stations and runoff flows")) }),
 					world: Engine.const(home_rect),
-					height: Fixed(380),
+					height: Fixed(320),
 					fit: Contain,
 					y_axis: YDown,
 					viewport,
@@ -989,6 +1005,7 @@ regions_page = || {
 								),
 							),
 							visible_rows: 12,
+							height: Fill,
 							density: Compact,
 						},
 					}),
@@ -1067,7 +1084,6 @@ analytics_page = || {
 		Ui.vstack(
 			{ spacing: 12, align: Stretch },
 			[
-				Engine.element("prim-text", [Engine.test_id("analytics-svg-state")], [Engine.text_s(cells.analytics_svg_state.signal())]),
 				Charts.chart_card(
 					{
 						title: Engine.const("Quarterly telemetry"),
@@ -1075,11 +1091,25 @@ analytics_page = || {
 						canvas_reference: "analytics-line",
 						on_export_svg: Handle(on_export_line_svg),
 						legend: Legend(
-							Charts.legend({
-								items: Engine.const(Analytics.line_legend_items),
-								visibility: vis,
-								on_toggle,
-							}),
+							Ui.hstack(
+								{ spacing: 12, align: Center, justify: SpaceBetween },
+								[
+									Charts.legend({
+										items: Engine.const(Analytics.line_legend_items),
+										visibility: vis,
+										on_toggle,
+									}),
+									Engine.element(
+										"prim-text",
+										[
+											Engine.test_id("analytics-svg-state"),
+											Engine.attr("color", "@text.tertiary"),
+											Engine.attr("text-style", "caption"),
+										],
+										[Engine.text_s(cells.analytics_svg_state.signal())],
+									),
+								],
+							),
 						),
 						data_table: DataTable({
 							label: Engine.const("Telemetry table"),
@@ -1097,6 +1127,7 @@ analytics_page = || {
 					Charts.line_chart({
 						series: Engine.const(Analytics.line_series),
 						description: Described({ label: Engine.const("Quarterly telemetry line chart") }),
+						width: Fixed(860),
 						height: Fixed(220),
 						x_title: "Month",
 						y_title: "Rate",

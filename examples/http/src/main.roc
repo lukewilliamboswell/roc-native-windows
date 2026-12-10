@@ -402,7 +402,11 @@ view = |boot| {
 				cells.placement_display.signal().map(|p| !p.is_empty()),
 				|| Engine.element(
 					"prim-text",
-					[Engine.test_id("window-placement")],
+					[
+						Engine.test_id("window-placement"),
+						Engine.attr("color", "@text.secondary"),
+						Engine.attr("text-style", "caption"),
+					],
 					[Engine.text_s(cells.placement_display.signal())],
 				),
 				|| Ui.empty(),

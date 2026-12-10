@@ -474,7 +474,7 @@ FormsHistory := [].{
 				Primitive.static_box(
 					{
 						layout: { h: Px(1.0), w: Pct(100.0), layout_margin: Primitive.Edges.{ top: 16.0 } },
-						paint: { fill_token: "@stroke.divider.default" },
+						paint: { fill_token: "@stroke.divider" },
 						a11y: { hidden: Bool.True },
 					},
 					[],
@@ -658,7 +658,7 @@ FormsHistory := [].{
 											|| Primitive.static_box(
 												{
 													layout: { h: Px(1.0), grow: 1.0, min_w: Px(16.0) },
-													paint: { fill_token: "@stroke.divider.default" },
+													paint: { fill_token: "@stroke.divider" },
 													a11y: { hidden: Bool.True },
 												},
 												[],
@@ -683,7 +683,7 @@ empty_box = |{}| Primitive.static_box({ layout: { w: Px(0.0), h: Px(0.0) } }, []
 
 step_circle_fill : FormsHistory.StepStatus, Bool -> Str
 step_circle_fill = |status, is_active| match status {
-	Error => "@status.critical.bg"
+	Error => "@badge.critical.fill"
 	Completed => "@accent.default"
 	Active => "@accent.default"
 	Upcoming | Skipped => if (is_active) "@accent.default" else "@control.default"
@@ -691,14 +691,14 @@ step_circle_fill = |status, is_active| match status {
 
 step_circle_border : FormsHistory.StepStatus, Bool -> Str
 step_circle_border = |status, is_active| match status {
-	Error => "@status.critical.fg"
+	Error => "@badge.critical.text"
 	Completed | Active => "@accent.default"
 	Upcoming | Skipped => if (is_active) "@accent.default" else "@stroke.control.default"
 }
 
 step_circle_text : FormsHistory.StepStatus, Bool -> Str
 step_circle_text = |status, is_active| match status {
-	Error => "@status.critical.fg"
+	Error => "@badge.critical.text"
 	Completed | Active => "@text.on-accent"
 	Upcoming | Skipped => if (is_active) "@text.on-accent" else "@text.secondary"
 }
@@ -811,7 +811,7 @@ build_wizard_header_items = |steps, active_sig, navigation, on_step_change| {
 				Primitive.static_box(
 					{
 						layout: { h: Px(1.0), grow: 1.0, min_w: Px(16.0) },
-						paint: { fill_token: "@stroke.divider.default" },
+						paint: { fill_token: "@stroke.divider" },
 						a11y: { hidden: Bool.True },
 					},
 					[],

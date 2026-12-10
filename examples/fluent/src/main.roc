@@ -3036,7 +3036,7 @@ graphics_page = || {
 									y: Engine.const([70.0, 70.0, 140.0, 140.0, 210.0, 210.0]),
 									runs: Engine.const([2, 2, 2]),
 								}),
-								stroke: Same(Engine.const(Token("@viz.grid"))),
+								stroke: Same(Engine.const(Token("@viz.gridline"))),
 								stroke_width: Same(Engine.const(1.0)),
 							},
 							{

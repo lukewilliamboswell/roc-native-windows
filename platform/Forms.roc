@@ -368,7 +368,7 @@ Forms := [].{
 				Primitive.static_box(
 					{
 						layout: { h: Px(1.0), w: Pct(100.0), layout_margin: Primitive.Edges.{ bottom: 12.0 } },
-						paint: { fill_token: "@stroke.divider.default" },
+						paint: { fill_token: "@stroke.divider" },
 						a11y: { hidden: Bool.True },
 					},
 					[],

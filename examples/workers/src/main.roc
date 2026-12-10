@@ -689,7 +689,11 @@ enterprise_stock_grid = |query| {
 				[
 					Engine.element(
 						"prim-text",
-						[Engine.test_id("picked-summary")],
+						[
+							Engine.test_id("picked-summary"),
+							Engine.attr("color", "@text.secondary"),
+							Engine.attr("text-style", "caption"),
+						],
 						[Engine.text_s(picked_count.map(|n| "${n.to_str()} row(s) selected"))],
 					),
 					Ui.spacer(),

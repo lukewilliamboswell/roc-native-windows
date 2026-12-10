@@ -593,7 +593,11 @@ brush_drag_bench_canvas = |size| {
 			),
 			Engine.element(
 				"prim-text",
-				[Engine.test_id("bench-brush-state")],
+				[
+					Engine.test_id("bench-brush-state"),
+					Engine.attr("color", "@text.secondary"),
+					Engine.attr("text-style", "caption"),
+				],
 				[
 					Engine.text_s(
 						cells.brush.signal().map(
@@ -709,7 +713,15 @@ export_png_bench = |size| {
 				design.commands,
 				[
 					command("Export PNG 2x", [cells.export_seq.update(|n| n + 1)]),
-					Engine.element("prim-text", [Engine.test_id("bench-export-status")], [Engine.text_s(cells.export_status.signal())]),
+					Engine.element(
+						"prim-text",
+						[
+							Engine.test_id("bench-export-status"),
+							Engine.attr("color", "@text.secondary"),
+							Engine.attr("text-style", "caption"),
+						],
+						[Engine.text_s(cells.export_status.signal())],
+					),
 				],
 			),
 			Canvas.view(
@@ -868,7 +880,15 @@ map_rect_lasso_bench = |size| {
 	Ui.vstack(
 		design.rows,
 		[
-			Engine.element("prim-text", [Engine.test_id("bench-map-gesture")], [Engine.text_s(cells.map_gesture.signal())]),
+			Engine.element(
+				"prim-text",
+				[
+					Engine.test_id("bench-map-gesture"),
+					Engine.attr("color", "@text.secondary"),
+					Engine.attr("text-style", "caption"),
+				],
+				[Engine.text_s(cells.map_gesture.signal())],
+			),
 			GeoMap.map({
 				description: Described({ label: Engine.const("Rect and lasso benchmark") }),
 				world: Engine.const(Canvas.world_rect(0.0, 0.0, side, side)),
