@@ -4,15 +4,29 @@ import CmdStyle
 import pf.Cmd
 import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
+import pf.Format
 import pf.Grants
+import pf.SingleInstance
+import pf.System
 import pf.Ui
 import pf.Worker
 
 main : Engine.Program(_)
-main = Engine.program_store({}, |_| store, |_| view()).with_workers([follow_tool.registration(), report.registration(), hash_file.registration()])
+main = Engine.program_store(
+	{ url_schemes: ["roc-programs"] },
+	|boot| store_with_boot(boot),
+	|_| view(),
+).with_workers([follow_tool.registration(), report.registration(), hash_file.registration()])
 
-## `cmd` lets the app run programs; `files` gives it the file picker; `clipboard` copies digests.
-grants = Grants.use([Grants.workers, Grants.cmd, Grants.files, Grants.clipboard])
+## `cmd` lets the app run programs; `files` gives it the file picker; `clipboard` copies digests;
+## `single_instance` forwards `roc-programs://` activations to the running window.
+grants = Grants.use([
+	Grants.workers,
+	Grants.cmd,
+	Grants.files,
+	Grants.clipboard,
+	Grants.single_instance({ app_id: "Roc.Programs" }),
+])
 
 # ── 1. A bundled tool, followed as it runs ─────────────────────────────
 
@@ -171,9 +185,58 @@ OutputLine : { key : Str, text : Str }
 
 HashRequest : [NoFile, Chosen(U64, Engine.File)]
 
+TimerPhase : [TimerIdle, TimerStarting(U64), TimerRunning(U64, System.Mark), TimerFinishing(U64, System.Mark)]
+
+initial_timer : TimerPhase
+initial_timer = TimerIdle
+
+LaunchCommand : [NoCommand, LaunchTool, LaunchScript]
+
+parse_launch_url : Str -> LaunchCommand
+parse_launch_url = |raw| {
+	trimmed = raw.trim()
+	if trimmed.starts_with("roc-programs://run/tool") {
+		LaunchTool
+	} else if trimmed.starts_with("roc-programs://run/script") {
+		LaunchScript
+	} else {
+		NoCommand
+	}
+}
+
+store_with_boot = |boot| {
+	boot_url = match Engine.boot_url(boot) {
+		Ok(raw) => raw
+		Err(NoUrl) => ""
+	}
+	cmd = parse_launch_url(boot_url)
+	Engine.store(
+		Console,
+		{
+			launch_url: Engine.cell(boot_url),
+			tool: Engine.cell(if (cmd == LaunchTool) { serial: 1, running: Bool.True } else idle),
+			tool_badge: Engine.cell(if (cmd == LaunchTool) Running else Idle),
+			tool_lines: Engine.cell([]),
+			tool_status: Engine.cell(if (cmd == LaunchTool) "Running…" else "Not run yet."),
+			report: Engine.cell(if (cmd == LaunchScript) { serial: 1, running: Bool.True } else idle),
+			report_badge: Engine.cell(if (cmd == LaunchScript) Running else Idle),
+			report_lines: Engine.cell([]),
+			report_status: Engine.cell(if (cmd == LaunchScript) "Running…" else "Not run yet."),
+			hash: Engine.cell(NoFile),
+			hash_badge: Engine.cell(Idle),
+			hash_status: Engine.cell("Choose a file to hash."),
+			hash_digest: Engine.cell(""),
+			hash_copy_status: Engine.cell(""),
+			timer: Engine.cell(initial_timer),
+			last_duration: Engine.cell(""),
+		}.Engine.Cells,
+	)
+}
+
 store = Engine.store(
 	Console,
 	{
+		launch_url: Engine.cell(""),
 		tool: Engine.cell(idle),
 		tool_badge: Engine.cell(Idle),
 		tool_lines: Engine.cell([]),
@@ -187,10 +250,28 @@ store = Engine.store(
 		hash_status: Engine.cell("Choose a file to hash."),
 		hash_digest: Engine.cell(""),
 		hash_copy_status: Engine.cell(""),
+		timer: Engine.cell(initial_timer),
+		last_duration: Engine.cell(""),
 	}.Engine.Cells,
 )
 
 cells = store.cells()
+
+start_timer : Engine.Write(_)
+start_timer = cells.timer.update(
+	|phase| match phase {
+		TimerIdle => TimerStarting(1)
+		TimerStarting(seq) | TimerRunning(seq, _) | TimerFinishing(seq, _) => TimerStarting(seq + 1)
+	},
+)
+
+stop_timer : Engine.Write(_)
+stop_timer = cells.timer.update(
+	|phase| match phase {
+		TimerRunning(seq, started) => TimerFinishing(seq, started)
+		_ => TimerIdle
+	},
+)
 
 view : () -> Elem(Engine.StoreRoot(_))
 view = || {
@@ -200,8 +281,15 @@ view = || {
 		report: cells.report_badge.signal(),
 		hash: cells.hash_badge.signal(),
 	}.Signal.map(|state| state)
-	status_text = badges.map(window_status_summary)
+	status_text = { badges, last_duration: cells.last_duration.signal() }.Signal.map(
+		|{ badges: b, last_duration }| {
+			base = window_status_summary(b)
+			if (last_duration.is_empty()) base else "${base} · Last: ${last_duration}"
+		},
+	)
 	status_trailing = badges.map(window_status_trailing)
+	any_running = badges.map(|b| b.tool == Running or b.report == Running or b.hash == Running)
+	status_dot = any_running.map(|running| if (running) Dot(Accent) else Dot(Positive))
 	content = Ui.vstack(
 		design.page,
 		[
@@ -212,13 +300,131 @@ view = || {
 					Ui.text_with("Three ways an app uses Cmd from a worker task. Each command runs as you, with no shell between the app and the program.", design.subtitle),
 				],
 			),
+			Dashboard.command_bar({
+				label: Engine.const("Program actions"),
+				primary: [
+					Command({
+						key: "start-tool",
+						label: Engine.const("Start bundled tool"),
+						icon: IconGlyph(Codepoint(0xE768)),
+						enabled: cells.tool.signal().map(|now| !now.running),
+						on_press: Engine.handle(
+							|_| [
+								cells.tool.update(start),
+								cells.tool_badge.set(Running),
+								cells.tool_lines.set([]),
+								cells.tool_status.set("Running…"),
+								start_timer,
+							],
+						),
+					}),
+					Command({
+						key: "start-script",
+						label: Engine.const("Start PowerShell script"),
+						icon: IconGlyph(Refresh),
+						enabled: cells.report.signal().map(|now| !now.running),
+						on_press: Engine.handle(
+							|_| [
+								cells.report.update(start),
+								cells.report_badge.set(Running),
+								cells.report_status.set("Running…"),
+								start_timer,
+							],
+						),
+					}),
+					Separator,
+					Command({
+						key: "clear-outputs",
+						label: Engine.const("Reset outputs"),
+						icon: IconGlyph(Delete),
+						enabled: any_running.map(|r| !r),
+						on_press: Engine.handle(
+							|_| [
+								cells.tool_lines.set([]),
+								cells.tool_badge.set(Idle),
+								cells.tool_status.set("Not run yet."),
+								cells.report_lines.set([]),
+								cells.report_badge.set(Idle),
+								cells.report_status.set("Not run yet."),
+								cells.hash_digest.set(""),
+								cells.hash_badge.set(Idle),
+								cells.hash_status.set("Choose a file to hash."),
+								cells.last_duration.set(""),
+							],
+						),
+					}),
+				],
+			}),
+			Engine.when(
+				cells.launch_url.signal().map(|raw| !raw.is_empty()),
+				|| Ui.info_bar({
+					severity: Engine.const(Informational),
+					title: Engine.const("Launch activation"),
+					message: cells.launch_url.signal(),
+					dismiss: Dismissible(Engine.handle(|_| [cells.launch_url.set("")])),
+				}),
+				|| Ui.empty(),
+			),
 			Ui.vstack(design.cards, [tool_card(design), report_card(design), hash_card(design)]),
+			Engine.watch(
+				Engine.const({}),
+				|_| [SingleInstance.activations({})],
+				Engine.react(
+					|_, res| match res {
+						Ok({ url: Url(raw), .. }) => {
+							base = [cells.launch_url.set(raw)]
+							match parse_launch_url(raw) {
+								LaunchTool => base.concat([
+									cells.tool.update(start),
+									cells.tool_badge.set(Running),
+									cells.tool_lines.set([]),
+									cells.tool_status.set("Running…"),
+									start_timer,
+								])
+								LaunchScript => base.concat([
+									cells.report.update(start),
+									cells.report_badge.set(Running),
+									cells.report_status.set("Running…"),
+									start_timer,
+								])
+								NoCommand => base
+							}
+						}
+						_ => []
+					},
+				),
+			),
+			Engine.watch_latest(
+				cells.timer.signal(),
+				|phase| match phase {
+					TimerStarting(_) | TimerFinishing(_, _) => [System.monotonic({})]
+					TimerIdle | TimerRunning(_, _) => []
+				},
+				Engine.react(
+					|phase, result| match (phase, result) {
+						(TimerStarting(seq), Ok(started)) => [cells.timer.set(TimerRunning(seq, started))]
+						(TimerFinishing(_, started), Ok(finished)) => match finished.elapsed_ms_since(started) {
+							Ok(ms) => [
+								cells.last_duration.set(Format.duration_ms(ms.to_i64_wrap(), {})),
+								cells.timer.set(TimerIdle),
+							]
+							Err(_) => [cells.timer.set(TimerIdle)]
+						}
+						_ => [cells.timer.set(TimerIdle)]
+					},
+				),
+			),
 		],
 	)
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
-			status_bar: StatusBar(Dashboard.status_bar({ text: status_text, trailing: [{ text: status_trailing, width: 132 }] })),
+			status_bar: StatusBar(
+				Dashboard.status_bar({
+					text: status_text,
+					trailing: [{ text: status_trailing, dot: status_dot, width: 140 }],
+				}),
+			),
 		},
 		Ui.scroll_view({}, content),
 	)
@@ -270,6 +476,7 @@ tool_card = |design| {
 									cells.tool_badge.set(Running),
 									cells.tool_lines.set([]),
 									cells.tool_status.set("Running…"),
+									start_timer,
 								],
 							),
 						},
@@ -321,11 +528,12 @@ tool_card = |design| {
 							cells.tool_badge.set(Exited(code)),
 							cells.tool_status.set("Finished with exit code ${code.to_str()}."),
 						]
-						Ok(Ended) => [cells.tool.update(finish)]
+						Ok(Ended) => [cells.tool.update(finish), stop_timer]
 						Err(problem) => [
 							cells.tool.update(finish),
 							cells.tool_badge.set(Failed),
 							cells.tool_status.set(stream_problem(problem)),
+							stop_timer,
 						]
 					},
 				),
@@ -359,6 +567,7 @@ report_card = |design| {
 									cells.report.update(start),
 									cells.report_badge.set(Running),
 									cells.report_status.set("Running…"),
+									start_timer,
 								],
 							),
 						},
@@ -390,11 +599,13 @@ report_card = |design| {
 							cells.report_badge.set(Exited(0)),
 							cells.report_lines.set(keyed(lines)),
 							cells.report_status.set("The script printed ${count(lines.len(), "line")}."),
+							stop_timer,
 						]
 						Err(problem) => [
 							cells.report.update(finish),
 							cells.report_badge.set(Failed),
 							cells.report_status.set(task_problem(problem, format_report_error)),
+							stop_timer,
 						]
 					},
 				),
@@ -430,6 +641,7 @@ hash_card = |design| {
 										cells.hash_status.set("Hashing ${file.name()}…"),
 										cells.hash_digest.set(""),
 										cells.hash_copy_status.set(""),
+										start_timer,
 									]
 									Err(_) => []
 								},
@@ -469,10 +681,12 @@ hash_card = |design| {
 								cells.hash_badge.set(Exited(0)),
 								cells.hash_status.set("SHA-256 of ${name}"),
 								cells.hash_digest.set(digest),
+								stop_timer,
 							]
 							Err(problem) => [
 								cells.hash_badge.set(Failed),
 								cells.hash_status.set(task_problem(problem, format_hash_error)),
+								stop_timer,
 							]
 						}
 					},
@@ -553,4 +767,8 @@ expect sha256_digest("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b78
 expect sha256_digest("E3 B0 C4 42 98 FC 1C 14 9A FB F4 C8 99 6F B9 24 27 AE 41 E4 64 9B 93 4C A4 95 99 1B 78 52 B8 55") == Ok("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
 expect sha256_digest("SHA256 hash of notes.txt:") == Err(NotDigest)
 expect text_lines("one\r\n\r\ntwo".to_utf8()) == ["one", "two"]
+expect parse_launch_url("roc-programs://run/tool") == LaunchTool
+expect parse_launch_url("roc-programs://run/script") == LaunchScript
+expect parse_launch_url("roc-programs://home") == NoCommand
+expect Format.duration_ms(1450, {}) == "1s 450ms"
 expect Engine.mounts(main) > 0

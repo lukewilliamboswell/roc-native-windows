@@ -4,7 +4,10 @@ import Server
 import TcpStyle
 import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
+import pf.Format
+import pf.Forms
 import pf.Grants
+import pf.System
 import pf.Tcp
 import pf.Ui
 import pf.Worker
@@ -224,6 +227,25 @@ stream_failure_title = |problem| match problem {
 	_ => "Stream failed"
 }
 
+# ── Endpoint validation & timing ───────────────────────────────────────
+
+port_mask : Forms.MaskPattern
+port_mask = Forms.compile_mask("#####") ?? Forms.mask_us_postal
+
+EndpointInput : { host : Str, port : U16 }
+
+validate_endpoint : Str, Str -> Forms.Check(EndpointInput)
+validate_endpoint = |raw_host, raw_port|
+	{
+		host: Forms.Check.required("host", "tcp-host", "Enter a host name.", raw_host),
+		port: Forms.Check.port("port", "tcp-port", "Enter a TCP port from 1 to 65535.", raw_port),
+	}.Forms.Check
+
+ClockPhase : [ClockIdle, ClockStarting(U64), ClockRunning(U64, System.Mark), ClockFinishing(U64, System.Mark)]
+
+initial_clock : ClockPhase
+initial_clock = ClockIdle
+
 # ── The page ───────────────────────────────────────────────────────────
 
 ## The page's connection: none, being opened, held in state between
@@ -245,6 +267,7 @@ store = Engine.store(
 	Wire,
 	{
 		host: Engine.cell(Server.config.host),
+		port: Engine.cell("443"),
 		local: Engine.cell(Server.config.local != NoLocal),
 		path: Engine.cell("/"),
 		serial: Engine.cell(0.U64),
@@ -256,20 +279,46 @@ store = Engine.store(
 		stream_status: Engine.cell("Streams a GET on a connection of its own."),
 		stream_lines: Engine.cell([]),
 		error_banner: Engine.cell(NoFailure),
+		inspector_open: Engine.cell(Bool.False),
+		bytes_received: Engine.cell(0.U64),
+		clock: Engine.cell(initial_clock),
+		last_duration: Engine.cell(""),
 	}.Engine.Cells,
 )
 
 cells = store.cells()
 
-## Where the form points: the typed host on 443 over TLS, or the dev
-## build's local test server.
-target_of : Str, Bool -> Target
-target_of = |host, local| local_target(host, local, Server.config.local)
+start_clock : Engine.Write(_)
+start_clock = cells.clock.update(
+	|phase| match phase {
+		ClockIdle => ClockStarting(1)
+		ClockStarting(seq) | ClockRunning(seq, _) | ClockFinishing(seq, _) => ClockStarting(seq + 1)
+	},
+)
 
-local_target : Str, Bool, Server.Local -> Target
-local_target = |host, local, server| match server {
+stop_clock : Engine.Write(_)
+stop_clock = cells.clock.update(
+	|phase| match phase {
+		ClockRunning(seq, started) => ClockFinishing(seq, started)
+		_ => ClockIdle
+	},
+)
+
+## Where the form points: the typed host and validated port over TLS, or the dev
+## build's local test server.
+target_of : Str, Str, Bool -> Target
+target_of = |host, raw_port, local| local_target(host, raw_port, local, Server.config.local)
+
+local_target : Str, Str, Bool, Server.Local -> Target
+local_target = |host, raw_port, local, server| match server {
 	Local({ host: local_host, port }) if local => { host: local_host, port, security: Plain }
-	_ => { host: host.trim(), port: 443, security: Tls }
+	_ => {
+		parsed_port = match Forms.Check.port("port", "tcp-port", "Invalid port", raw_port).to_try() {
+			Ok(p) => p
+			Err(_) => 443
+		}
+		{ host: host.trim(), port: parsed_port, security: Tls }
+	}
 }
 
 describe : Target -> Str
@@ -349,12 +398,17 @@ window_status_text = |{ session, streaming, error }| match error {
 	}
 }
 
+lines_byte_count : List(Str) -> U64
+lines_byte_count = |lines| lines.fold(0.U64, |acc, line| acc + line.count_utf8_bytes() + 2)
+
 view : () -> Elem(Engine.StoreRoot(_))
 view = || {
 	design = TcpStyle.{}
 	session = cells.session.signal()
 	streaming = cells.streaming.signal()
 	error_banner = cells.error_banner.signal()
+	bytes_text = cells.bytes_received.signal().map(|n| Format.bytes(n, {}))
+	duration_text = cells.last_duration.signal().map(|d| if (d.is_empty()) "—" else d)
 	status_text = { session, streaming, error: error_banner }.Signal.map(window_status_text)
 	status_trailing = session.map(connection_badge_label)
 	banner_title = error_banner.map(
@@ -368,6 +422,13 @@ view = || {
 			Failure({ title: _, message }) => message
 			NoFailure => ""
 		},
+	)
+	target = target_signal()
+	endpoint_check = { host: cells.host.signal(), port: cells.port.signal() }.Signal.map(
+		|{ host, port }| validate_endpoint(host, port),
+	)
+	validation_summary = endpoint_check.map(
+		|chk| if (chk.is_valid()) "Valid host and port" else "${chk.errors().len().to_str()} validation issue(s)",
 	)
 	content = Ui.vstack(
 		design.page,
@@ -389,13 +450,65 @@ view = || {
 				}),
 				|| Ui.vstack({}, []),
 			),
-			Ui.vstack(design.cards, [connection_card(design), ask_card(design), stream_card(design)]),
+			Ui.vstack(design.cards, [connection_card(design, endpoint_check), ask_card(design), stream_card(design)]),
+			Dashboard.drawer(
+				{
+					open: cells.inspector_open.signal(),
+					on_close: Engine.handle(|_| [cells.inspector_open.set(Bool.False)]),
+					title: Engine.const("Connection inspector"),
+					subtitle: target.map(describe),
+				},
+				Ui.vstack(
+					{ spacing: 12, align: Stretch },
+					[
+						Dashboard.property_grid(
+							{},
+							[
+								{ key: "endpoint", label: Engine.const("Target"), value: Ui.text(target.map(describe)) },
+								{ key: "state", label: Engine.const("Session"), value: Ui.text(session.map(connection_badge_label)) },
+								{ key: "requests", label: Engine.const("Requests"), value: Ui.text(session.map(request_count_label)) },
+								{ key: "bytes", label: Engine.const("Received"), value: Ui.text(bytes_text) },
+								{ key: "latency", label: Engine.const("Last round-trip"), value: Ui.text(duration_text) },
+								{ key: "validation", label: Engine.const("Endpoint check"), value: Ui.text(validation_summary) },
+							],
+						),
+					],
+				),
+			),
+			Engine.watch_latest(
+				cells.clock.signal(),
+				|phase| match phase {
+					ClockStarting(_) | ClockFinishing(_, _) => [System.monotonic({})]
+					ClockIdle | ClockRunning(_, _) => []
+				},
+				Engine.react(
+					|phase, result| match (phase, result) {
+						(ClockStarting(seq), Ok(started)) => [cells.clock.set(ClockRunning(seq, started))]
+						(ClockFinishing(_, started), Ok(finished)) => match finished.elapsed_ms_since(started) {
+							Ok(ms) => [
+								cells.last_duration.set(Format.duration_ms(ms.to_i64_wrap(), {})),
+								cells.clock.set(ClockIdle),
+							]
+							Err(_) => [cells.clock.set(ClockIdle)]
+						}
+						_ => [cells.clock.set(ClockIdle)]
+					},
+				),
+			),
 		],
 	)
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
-			status_bar: StatusBar(Dashboard.status_bar({ text: status_text, trailing: [{ text: status_trailing, width: 148 }] })),
+			status_bar: StatusBar(
+				Dashboard.status_bar({
+					text: status_text,
+					trailing: [
+						{ text: bytes_text, width: 88 },
+						{ text: status_trailing, width: 148 },
+					],
+				}),
+			),
 		},
 		Ui.scroll_view({}, content),
 	)
@@ -419,9 +532,9 @@ card = |design, title, badge_text, badge_tone, explanation, body| Ui.panel(
 	),
 )
 
-target_signal = || { host: cells.host.signal(), local: cells.local.signal() }.Signal.map(|{ host, local }| target_of(host, local))
+target_signal = || { host: cells.host.signal(), port: cells.port.signal(), local: cells.local.signal() }.Signal.map(|{ host, port, local }| target_of(host, port, local))
 
-connection_card = |design| {
+connection_card = |design, endpoint_check| {
 	session = cells.session.signal()
 	target = target_signal()
 	opening_progress = session.map(
@@ -429,6 +542,22 @@ connection_card = |design| {
 			Opening(_, _) => Ui.Progress.Indeterminate
 			_ => Ui.Progress.Idle
 		},
+	)
+	host_feedback : Signal(_, Forms.Feedback)
+	host_feedback = { chk: endpoint_check, raw: cells.host.signal() }.Signal.map(
+		|{ chk, raw }| match chk.field_feedback("host") {
+			Invalid(msg) => Invalid(msg)
+			_ => if (raw.contains(":")) Warning("Put the port in the Port field; grants admit port 443.") else Clear
+		},
+	)
+	port_feedback : Signal(_, Forms.Feedback)
+	port_feedback = { chk: endpoint_check, local: cells.local.signal() }.Signal.map(
+		|{ chk, local }|
+			if local {
+				Clear
+			} else {
+				chk.field_feedback("port")
+			},
 	)
 	card(
 		design,
@@ -440,15 +569,46 @@ connection_card = |design| {
 			Ui.hstack(
 				design.form,
 				[
-					Ui.text_field(
-						cells.host.signal(),
+					Ui.flex(
+						1,
+						Forms.field(
+							{
+								label: Engine.const("Host"),
+								label_placement: AccessibleOnly,
+								density: Compact,
+								feedback: host_feedback,
+							},
+							Ui.text_field(
+								cells.host.signal(),
+								{
+									label: "Host",
+									placeholder: "example.com",
+									tooltip: Engine.const("Host name to connect to on port 443 over TLS"),
+									enabled: cells.local.signal().map(|local| !local),
+									on_input: Engine.handle(|typed| [cells.host.set(typed)]),
+								},
+							),
+						),
+					),
+					Forms.field(
 						{
-							label: "Host",
-							placeholder: "example.com",
-							tooltip: Engine.const("Host name to connect to on port 443 over TLS"),
-							enabled: cells.local.signal().map(|local| !local),
-							on_input: Engine.handle(|typed| [cells.host.set(typed)]),
+							label: Engine.const("Port"),
+							density: Compact,
+							width: Fixed(104),
+							feedback: port_feedback,
 						},
+						Forms.masked_text_field(
+							cells.port.signal(),
+							{
+								label: Engine.const("Port"),
+								label_visibility: AccessibleOnly,
+								pattern: port_mask,
+								placeholder: "443",
+								width: Fixed(96),
+								enabled: cells.local.signal().map(|local| !local),
+								on_change: Engine.handle(|raw| [cells.port.set(raw)]),
+							},
+						),
 					),
 				].concat(local_toggle(Server.config.local)),
 			),
@@ -471,6 +631,7 @@ connection_card = |design| {
 									cells.session.set(Opening(serial + 1, t)),
 									cells.connection_status.set("Connecting to ${describe(t)}…"),
 									cells.error_banner.set(NoFailure),
+									start_clock,
 								],
 							),
 						},
@@ -489,6 +650,15 @@ connection_card = |design| {
 									cells.error_banner.set(NoFailure),
 								],
 							),
+						},
+					),
+					Ui.button(
+						"Inspector",
+						{
+							emphasis: Subtle,
+							icon: Engine.const(IconGlyph(Info)),
+							tooltip: Engine.const("Open the connection metrics and endpoint inspector drawer"),
+							on_press: Engine.handle(|_| [cells.inspector_open.update(|shown| !shown)]),
 						},
 					),
 					Ui.progress_ring(opening_progress, { label: "Connection activity", size: 20 }),
@@ -510,18 +680,20 @@ connection_card = |design| {
 					|asked, result| {
 						t = match asked {
 							Some(_, opened) => opened
-							NoneAsked => target_of("", Bool.False)
+							NoneAsked => target_of("", "443", Bool.False)
 						}
 						match result {
 							Ok(connection) => [
 								cells.session.set(Connected({ connection, target: t, requests: 0 })),
 								cells.connection_status.set("Connected to ${describe(t)}."),
 								cells.error_banner.set(NoFailure),
+								stop_clock,
 							]
 							Err(problem) => [
 								cells.session.set(Disconnected),
 								cells.connection_status.set("Not connected."),
 								cells.error_banner.set(Failure({ title: connect_failure_title(problem), message: task_problem(problem, format_connect_problem) })),
+								stop_clock,
 							]
 						}
 					},
@@ -585,6 +757,7 @@ ask_card = |design| {
 										cells.session.set(Asking(serial + 1, held, path)),
 										cells.answer_status.set("Sending HEAD ${path}…"),
 										cells.error_banner.set(NoFailure),
+										start_clock,
 									]
 									Connected(_) => [cells.answer_status.set("A path starts with / and has no spaces.")]
 									_ => []
@@ -613,11 +786,14 @@ ask_card = |design| {
 						(Some(_, held, _), Ok({ connection, head })) => {
 							requests = held.requests + 1
 							status = head.first() ?? "No status line"
+							bytes = lines_byte_count(head)
 							[
 								cells.session.set(Connected({ ..held, connection, requests })),
 								cells.answer_status.set("${status}: request ${requests.to_str()} on this connection."),
 								cells.head.set(keyed(head)),
+								cells.bytes_received.update(|n| n + bytes),
 								cells.error_banner.set(NoFailure),
+								stop_clock,
 							]
 						}
 						(_, Err(problem)) => [
@@ -626,6 +802,7 @@ ask_card = |design| {
 							cells.connection_status.set("Not connected."),
 							cells.answer_status.set("Request failed."),
 							cells.error_banner.set(Failure({ title: ask_failure_title(problem), message: task_problem(problem, format_ask_problem) })),
+							stop_clock,
 						]
 						(NoneAsked, Ok(_)) => []
 					},
@@ -667,6 +844,7 @@ stream_card = |design| {
 											cells.stream_lines.set([]),
 											cells.stream_status.set("Streaming GET ${path} from ${describe(t)}…"),
 											cells.error_banner.set(NoFailure),
+											start_clock,
 										]
 									} else {
 										[cells.stream_status.set("A path starts with / and has no spaces.")]
@@ -700,15 +878,20 @@ stream_card = |design| {
 				},
 				Engine.react(
 					|_, frame| match frame {
-						Ok(Update(text)) => [cells.stream_lines.update(|lines| lines.append({ key: lines.len().to_str(), text }))]
+						Ok(Update(text)) => [
+							cells.stream_lines.update(|lines| lines.append({ key: lines.len().to_str(), text })),
+							cells.bytes_received.update(|n| n + text.count_utf8_bytes() + 2),
+						]
 						Ok(Ended) => [
 							cells.streaming.set(NotStreaming),
 							cells.stream_status.update(|_| "The server ended the response."),
+							stop_clock,
 						]
 						Err(problem) => [
 							cells.streaming.set(NotStreaming),
 							cells.stream_status.set("Stream failed."),
 							cells.error_banner.set(Failure({ title: stream_failure_title(problem), message: stream_problem(problem) })),
+							stop_clock,
 						]
 					},
 				),
@@ -784,4 +967,8 @@ expect stream_badge_label(NotStreaming, 3) == "3 lines"
 expect connect_failure_title(Failed(Tls(Tls(Expired)))) == "TLS handshake failed"
 expect ask_failure_title(Failed(Io(Truncated))) == "TLS stream truncated"
 expect count(1, "line") == "1 line"
+expect validate_endpoint("example.com", "443").is_valid()
+expect !validate_endpoint("", "99999").is_valid()
+expect Format.bytes(2048, {}) == "2.0 KiB"
+expect Format.duration_ms(45, {}) == "45ms"
 expect Engine.mounts(main) > 0
