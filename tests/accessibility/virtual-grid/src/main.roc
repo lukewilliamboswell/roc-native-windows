@@ -155,7 +155,7 @@ expect row_indices(4) == [0, 1, 2, 3]
 ## `row_label` formats zero-based row indices so row 75,000 is named `"Row 75000"`.
 expect row_label(0) == "Row 0"
 
-## `row_label` matches the Proposal 06 Section 5.2 probe target at index 75,000.
+## `row_label` matches the UIA accessibility probe target at index 75,000.
 expect row_label(75_000) == "Row 75000"
 
 ## `row_code` formats deterministic tabular codes.

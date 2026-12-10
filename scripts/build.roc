@@ -550,6 +550,10 @@ hygiene_extensions = [".roc", ".rs", ".toml", ".adoc", ".md", ".yml", ".yaml", "
 
 internal_dir_prefix = Str.concat("docs/", "internal/")
 
+design_proposals_prefix = Str.concat("docs/design/", "proposals")
+
+design_fluent_prefix = Str.concat("docs/design/", "fluent")
+
 wip_dir_prefix = Str.concat("wip", "/")
 
 windows_users_bs = Str.concat("c:\\", "users\\")
@@ -558,10 +562,10 @@ windows_users_fs = Str.concat("c:/", "users/")
 
 synthetic_users = ["alice", "bob", "me", "user", "example", "yourname"]
 
-# Tracked source and doc files must not leak personal Windows user paths,
-# and once the internal scratch directory is removed, must not reference it
-# or the untracked scratch directory. (`platform/` and `cli/` are enforced
-# unconditionally.)
+# Tracked source and doc files must not leak personal Windows user paths or
+# reference removed design directories. Once the internal scratch directory is
+# removed, tracked files must not reference it or the untracked scratch
+# directory either (`platform/` and `cli/` are enforced unconditionally).
 check_repo_hygiene! = || {
 	_ = Stdout.line!("+ repo hygiene (no leaked personal paths or stale internal refs)")
 	listed = command("git", ["ls-files"]).capture!() ? |error| ListTrackedFilesFailed(Str.inspect(error))
@@ -584,6 +588,12 @@ hygiene_issues = |file, contents, check_internal| {
 	var $issues = []
 	if has_personal_user_path(contents) {
 		$issues = $issues.append("  ${file}: contains a personal Windows user path")
+	}
+	if contents.contains(design_proposals_prefix) {
+		$issues = $issues.append("  ${file}: references ${design_proposals_prefix}")
+	}
+	if contents.contains(design_fluent_prefix) {
+		$issues = $issues.append("  ${file}: references ${design_fluent_prefix}")
 	}
 	if check_internal and contents.contains(internal_dir_prefix) {
 		$issues = $issues.append("  ${file}: references ${internal_dir_prefix}")
@@ -645,6 +655,8 @@ expect has_wip_ref("${wip_dir_prefix}notes.md")
 expect !has_wip_ref("equip/tools")
 expect hygiene_issues("platform/Cmd.roc", "clean", Bool.True) == []
 expect hygiene_issues("docs/a.adoc", "See ${internal_dir_prefix}x.md", Bool.True).len() == 1
+expect hygiene_issues("docs/a.adoc", "See ${design_proposals_prefix}/x.md", Bool.False).len() == 1
+expect hygiene_issues("host/src/scene/mod.rs", "See ${design_fluent_prefix}/x.md", Bool.False).len() == 1
 
 ui_internal_leaks = ["encode_a11y_announce", "announce_attr", "with_raster_binding", "surface_input"]
 

@@ -524,7 +524,7 @@ pub fn percent_decode(input: &str) -> Result<String, ToastXmlError> {
     String::from_utf8(out).map_err(|_| ToastXmlError::MalformedLaunchArgs)
 }
 
-/// Encode structured activation arguments using the Proposal 05 `v=1` grammar:
+/// Encode structured activation arguments using the `v=1` query grammar:
 /// `v=1&tag=<pct>&group=<pct>&action=<pct>&payload=<pct>`.
 ///
 /// An empty `action` encodes [`ToastActionTarget::Body`]; a non-empty `action`

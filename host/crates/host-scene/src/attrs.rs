@@ -1388,7 +1388,7 @@ const TOP: ElevationMapping = ElevationMapping::Absolute(ElevationAnchor::Top);
 
 /// Parse `paint-elevation-border`.
 ///
-/// Presets follow `docs/design/fluent/tokens.json` `elevationBorder`:
+/// Fluent 2 elevation-border presets:
 /// `control-light` / `control-dark`, `accent-light` / `accent-dark`,
 /// `text-light` / `text-dark`, `circle-light` / `circle-dark`, plus
 /// `text-focused:<#accent>,<#base>` (2 DIP hard-edge bottom band in `accent`,
@@ -1441,7 +1441,7 @@ const fn shadow(offset_y: f32, blur: f32, rgba: u32) -> ShadowLayer {
     }
 }
 
-/// Fluent 2 shadow presets from `docs/design/fluent/tokens.json` `shadow`.
+/// Fluent 2 shadow presets.
 fn shadow_preset(name: &str) -> Option<&'static [ShadowLayer]> {
     const CARD_REST_LIGHT: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_000A)];
     const CARD_HOVER_LIGHT: [ShadowLayer; 1] = [shadow(2.0, 4.0, 0x0000_001A)];

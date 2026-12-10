@@ -1,6 +1,5 @@
 //! Win32 DirectComposition overlay host for the four Fluent 2 overlay
-//! surfaces: Flyout, Menu, Tooltip and Dialog (`docs/design/fluent/`
-//! `flyout.md`, `menu.md`, `tooltip.md`, `dialog.md`).
+//! surfaces: Flyout, Menu, Tooltip, and Dialog.
 //!
 //! The module has two layers:
 //!
@@ -200,8 +199,8 @@ pub(crate) enum OverlayPlacement {
     Top,
     /// Above the anchor, right edges aligned. Flips below when it does not fit.
     TopEnd,
-    /// Below the anchor, left edges aligned (`BottomEdgeAlignedLeft`: menu
-    /// buttons, `menu.md`). Flips above when it does not fit below.
+    /// Below the anchor, left edges aligned (`BottomEdgeAlignedLeft`, used by
+    /// menu buttons). Flips above when it does not fit below.
     BottomStart,
     /// Below the anchor, centred on it. Flips above when it does not fit.
     Bottom,
@@ -213,8 +212,8 @@ pub(crate) enum OverlayPlacement {
     /// Left of the anchor, vertically centred on it. Flips to the right when it
     /// does not fit.
     Left,
-    /// Right of the anchor, top edges aligned (submenus, `menu.md`). Flips to
-    /// the left when it does not fit; bottom-aligns when too low.
+    /// Right of the anchor, top edges aligned (submenus). Flips to the left
+    /// when it does not fit; bottom-aligns when too low.
     RightStart,
     /// Right of the anchor, vertically centred on it. Flips to the left when it
     /// does not fit.
@@ -252,7 +251,7 @@ pub(crate) struct PlacementMetrics {
 }
 
 impl PlacementMetrics {
-    /// `flyout.md`: 4 DIP gap to target and window edge, min 96 x 40.
+    /// Flyout placement: 4 DIP gap to target and window edge, min 96 x 40.
     pub(crate) const fn flyout(dpi: u32) -> Self {
         Self {
             dpi,
@@ -262,7 +261,7 @@ impl PlacementMetrics {
         }
     }
 
-    /// `menu.md`: menus share the flyout gap and margin, min 96 x 32.
+    /// Menu placement: 4 DIP gap and margin, min 96 x 32.
     pub(crate) const fn menu(dpi: u32) -> Self {
         Self {
             dpi,
@@ -272,7 +271,7 @@ impl PlacementMetrics {
         }
     }
 
-    /// `menu.md` submenu placement: `x = subItem.right - 4` (4 DIP overlap).
+    /// Submenu placement: `x = subItem.right - 4` (4 DIP overlap).
     pub(crate) const fn submenu(dpi: u32) -> Self {
         Self {
             gap_dip: -4,
@@ -280,7 +279,7 @@ impl PlacementMetrics {
         }
     }
 
-    /// `menu.md` context menu: top-left at the pointer, no gap.
+    /// Context menu placement: top-left at the pointer, no gap.
     pub(crate) const fn context_menu(dpi: u32) -> Self {
         Self {
             gap_dip: 0,
@@ -288,8 +287,8 @@ impl PlacementMetrics {
         }
     }
 
-    /// `tooltip.md`: 20 (mouse) / 12 (keyboard) / 44 (touch) gap, clamped
-    /// 2 DIP (`TOOLTIP_TOLERANCE`) inside the work area, no minimum size.
+    /// Tooltip placement: 20 (mouse) / 12 (keyboard) / 44 (touch) DIP gap,
+    /// clamped 2 DIP (`TOOLTIP_TOLERANCE`) inside the work area, no minimum size.
     pub(crate) const fn tooltip(dpi: u32, trigger: TooltipTrigger) -> Self {
         let gap_dip = match trigger {
             TooltipTrigger::Pointer => 20,
@@ -304,7 +303,7 @@ impl PlacementMetrics {
         }
     }
 
-    /// `dialog.md`: centred, min 320 x 184, 4 DIP from the work-area edge.
+    /// Dialog placement: centered, min 320 x 184, 4 DIP from the work-area edge.
     pub(crate) const fn dialog(dpi: u32) -> Self {
         Self {
             dpi,
@@ -362,10 +361,10 @@ fn clamp_axis(pos: i32, len: i32, lo: i32, hi: i32) -> i32 {
 ///
 /// - Vertical placements open on the preferred side, flip to the opposite
 ///   side when only that fits, and otherwise stay on the preferred side
-///   shrunk to the space there, never below the minimum size (`flyout.md`).
-/// - `RightStart` follows `menu.md` submenu rules: right, else left, else
-///   against the edge with more room; bottom-aligned with the anchor when it
-///   would run off the bottom, then the top of the bounds.
+///   shrunk to the space there, never below the minimum size.
+/// - `RightStart` follows submenu rules: right, else left, else against the
+///   edge with more room; bottom-aligned with the anchor when it would run
+///   off the bottom, then the top of the bounds.
 /// - `Cursor` follows the context-menu rule: shift left / up by its own size
 ///   when it would overflow.
 /// - `CenterInOwner` centres on the anchor.
@@ -549,7 +548,7 @@ pub(crate) enum TooltipTrigger {
     Touch,
 }
 
-/// Tooltip delays in milliseconds (`tooltip.md` §2 Timing).
+/// Tooltip delays in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TooltipTiming {
     pub(crate) pointer_initial_ms: u64,
@@ -561,8 +560,8 @@ pub(crate) struct TooltipTiming {
     /// A tooltip opened within this long after another closed (or while one
     /// is visible) uses the re-show delay (`BETWEEN_SHOW_DELAY_MS`).
     pub(crate) reshow_window_ms: u64,
-    /// Grace after the pointer leaves the safe zone before a visible tooltip
-    /// hides. `tooltip.md` closes at once (0); re-entering cancels the hide.
+    /// Grace period after the pointer leaves the safe zone before a visible
+    /// tooltip hides. Defaults to 0 (closes immediately); re-entering cancels.
     pub(crate) hide_delay_ms: u64,
 }
 
@@ -625,8 +624,8 @@ impl Default for TooltipTiming {
     }
 }
 
-/// `tooltip.md` `IsSpecialKey`: these keys leave an open tooltip open; any
-/// other key down (Escape included) closes it.
+/// Keys that leave an open tooltip visible; any other key down (including
+/// Escape) closes it.
 pub(crate) const fn tooltip_key_keeps_open(vk: u16) -> bool {
     matches!(
         vk,
@@ -693,9 +692,9 @@ impl<K> TooltipUpdate<K> {
     }
 }
 
-/// Pure tooltip hover / focus scheduler (`tooltip.md` §2-3). One automatic
-/// tooltip exists at a time. Time is passed in as monotonic milliseconds;
-/// the shell arms a timer for `deadline()` and calls `tick`.
+/// Pure tooltip hover and focus scheduler. One automatic tooltip exists at a
+/// time. Time is passed in as monotonic milliseconds; the shell arms a timer
+/// for `deadline()` and calls `tick`.
 #[derive(Clone, Debug)]
 pub(crate) struct TooltipController<K> {
     timing: TooltipTiming,
@@ -1034,15 +1033,15 @@ pub(crate) struct OverlayEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PressOutcome {
     pub(crate) events: Vec<OverlayEvent>,
-    /// True when the press must not reach the window under it
-    /// (`flyout.md`: an outside press that light-dismisses is consumed).
+    /// True when the press must not reach the window under it (an outside
+    /// press that triggers light dismiss is consumed).
     pub(crate) consume: bool,
 }
 
 /// Errors from opening or managing overlays.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayError {
-    /// Only one dialog may be open per owner (`dialog.md` §3).
+    /// Only one dialog may be open per owner.
     DialogAlreadyOpen { open: OverlayId },
     /// The requested parent is not open.
     UnknownParent { parent: OverlayId },
@@ -1277,8 +1276,8 @@ impl OverlayManager {
     }
 
     /// Escape: close every tooltip (any key closes a tooltip) and the topmost
-    /// other overlay, one level per press. Dialogs close too (`dialog.md`:
-    /// Escape always dismisses unless the app cancels).
+    /// other overlay, one level per press. Dialogs close too unless the app
+    /// cancels dismissal.
     pub(crate) fn escape(&mut self) -> Vec<OverlayEvent> {
         let mut events = self.dismiss_tooltips(DismissReason::Escape);
         if let Some(top) = self
@@ -1484,8 +1483,8 @@ impl BackdropEnvironment {
     }
 }
 
-/// Choose the backdrop for `kind` (`flyout.md` *Material*, `tooltip.md` §2,
-/// `dialog.md` §2).
+/// Choose the backdrop for `kind` based on OS backdrop support, High Contrast,
+/// and transparency settings.
 pub(crate) const fn choose_backdrop(
     kind: OverlayKind,
     env: BackdropEnvironment,
@@ -2255,10 +2254,9 @@ pub(crate) fn owner_client_screen_rect(owner: HWND) -> Option<OverlayRect> {
     Some(OverlayRect::from_origin_size(origin.x, origin.y, w, h))
 }
 
-/// The bounds an overlay is placed in: the work area of the monitor nearest
-/// the anchor, further constrained to the owner window for flyouts
-/// (`flyout.md` *Windowing*: `ShouldConstrainToRootBounds`), and inset by
-/// `12 * scale` inside the owner's client area for dialogs (`dialog.md` §5).
+/// Bounds an overlay is placed in: the work area of the monitor nearest the
+/// anchor, constrained to the owner window for flyouts, and inset by
+/// `12 * scale` inside the owner's client area for dialogs.
 fn placement_bounds(
     kind: OverlayKind,
     owner: HWND,

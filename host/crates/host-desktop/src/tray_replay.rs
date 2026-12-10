@@ -317,7 +317,7 @@ pub struct TrayState {
     menu_state: TrayMenuState,
 }
 
-/// Alias matching Proposal 05 §2.2 naming (`host_desktop::tray_replay::TrayReplay`).
+/// Public alias for [`TrayState`] (`host_desktop::tray_replay::TrayReplay`).
 pub type TrayReplay = TrayState;
 
 impl TrayState {

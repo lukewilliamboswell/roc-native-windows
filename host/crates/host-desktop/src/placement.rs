@@ -1,7 +1,7 @@
 //! Debounced window placement persistence state machine, coordinate
 //! conversion, wire codec, and `MONITOR_DEFAULTTONEAREST` startup clamping.
 //!
-//! Implements Proposal 05 §6 in pure Rust:
+//! Pure-Rust components:
 //! - [`PlacementTracker`]: suppresses startup chatter until settled, suppresses
 //!   emissions during interactive drag/resize (`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`),
 //!   coalesces rapid `WM_MOVE` / `WM_SIZE` / `WM_DPICHANGED` updates with a
@@ -23,7 +23,7 @@ pub const DEFAULT_DEBOUNCE_MS: u64 = 250;
 /// Default short coalesce window in milliseconds after `WM_EXITSIZEMOVE`.
 pub const EXIT_SIZE_MOVE_DEBOUNCE_MS: u64 = 100;
 
-/// Win32 timer ID constant reserved in Proposal 05 §7.1 (`"PLAC"`).
+/// Win32 timer ID reserved for debounced placement saves (`"PLAC"`).
 pub const PLACEMENT_DEBOUNCE_TIMER_ID: usize = 0x504C_4143;
 
 /// Minimum normal client dimension in DIPs.
@@ -117,7 +117,7 @@ impl fmt::Display for PlacementWireError {
 impl std::error::Error for PlacementWireError {}
 
 impl WindowPlacement {
-    /// Encode as `"<x>,<y>,<width>,<height>,<mode>,<dpi>"` matching Proposal 05 §6.3.
+    /// Encode as `"<x>,<y>,<width>,<height>,<mode>,<dpi>"` for `"window-placement"` events.
     #[must_use]
     pub fn encode_wire(&self) -> String {
         format!(
@@ -449,8 +449,8 @@ impl Default for PlacementTracker {
 }
 
 impl PlacementTracker {
-    /// Create a tracker with Proposal 05's default timing (250 ms regular
-    /// debounce, 100 ms coalesce after `WM_EXITSIZEMOVE`).
+    /// Create a tracker with default timing (250 ms regular debounce, 100 ms
+    /// coalesce after `WM_EXITSIZEMOVE`).
     #[must_use]
     pub const fn new() -> Self {
         Self::with_debounce(DEFAULT_DEBOUNCE_MS, EXIT_SIZE_MOVE_DEBOUNCE_MS)

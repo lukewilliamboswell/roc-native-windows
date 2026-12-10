@@ -786,7 +786,7 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(icon_img, "a11y-role", "image");
                 s.set_attr(icon_img, "a11y-name", "Status Icon");
 
-                // Wave 2C: TabList + Tab items (ControlType.Tab + ControlType.TabItem + ISelectionItemProvider).
+                // TabList + Tab items (ControlType.Tab + ControlType.TabItem + ISelectionItemProvider).
                 let tab_list = NodeId(100);
                 s.create_node(tab_list, NodeKind::Box);
                 s.set_attr(tab_list, "layout-h", "36");
@@ -808,14 +808,14 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(tab_settings, "a11y-selected", "false");
                 s.set_children(tab_list, &[tab_files, tab_settings]);
 
-                // Wave 2C: ComboBox (ControlType.ComboBox).
+                // ComboBox (ControlType.ComboBox).
                 let combo = NodeId(110);
                 s.create_node(combo, NodeKind::Box);
                 s.set_attr(combo, "layout-h", "32");
                 s.set_attr(combo, "a11y-role", "combo-box");
                 s.set_attr(combo, "a11y-name", "Region Picker");
 
-                // Wave 2C: ListBox + ListBoxOption (ControlType.List + ControlType.ListItem + ISelectionItemProvider).
+                // ListBox + ListBoxOption (ControlType.List + ControlType.ListItem + ISelectionItemProvider).
                 let list_box = NodeId(120);
                 s.create_node(list_box, NodeKind::Box);
                 s.set_attr(list_box, "layout-h", "64");
@@ -835,7 +835,7 @@ fn live_uia_status_button_slider_and_cjk_text_input() {
                 s.set_attr(opt_low, "a11y-selected", "false");
                 s.set_children(list_box, &[opt_high, opt_low]);
 
-                // Wave 2C: Toolbar (ControlType.ToolBar).
+                // Toolbar (ControlType.ToolBar).
                 let toolbar = NodeId(130);
                 s.create_node(toolbar, NodeKind::Box);
                 s.set_attr(toolbar, "layout-h", "36");

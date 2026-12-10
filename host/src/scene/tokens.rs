@@ -6,8 +6,8 @@
 //! `SystemFacts` / `FluentTokens.derive` recomputation.
 //!
 //! Every color derivation, alpha composite, contrast check, and High Contrast
-//! slot mapping matches `platform/FluentTokens.roc` and
-//! `docs/design/fluent/tokens.json` 1:1 to the exact `#RRGGBBAA` byte.
+//! slot mapping matches `platform/FluentTokens.roc` 1:1 to the exact
+//! `#RRGGBBAA` byte.
 
 use super::choice::{ChoiceKind, ChoicePalette};
 use super::split_pane::SplitPanePalette;
@@ -610,7 +610,7 @@ pub(crate) struct SceneTokens {
     split_disabled: Rgba,
     split_grip: Rgba,
 
-    // Grid, Drag-and-Drop, and Scrollbars (Proposal 01)
+    // Grid, drag-and-drop, and scrollbars
     grid_bg: Rgba,
     grid_border: Rgba,
     grid_header_bg: Rgba,
@@ -633,7 +633,7 @@ pub(crate) struct SceneTokens {
     scroll_thumb_pressed: Rgba,
     scroll_track: Rgba,
 
-    // Data visualization (Proposal 02)
+    // Data visualization
     viz_cat: [Rgba; 8],
     viz_seq: [Rgba; 5],
     viz_div: [Rgba; 5],
@@ -648,7 +648,7 @@ pub(crate) struct SceneTokens {
     viz_brush_fill: Rgba,
     viz_brush_stroke: Rgba,
 
-    // Geographic map chrome (Proposal 07)
+    // Geographic map chrome
     map_water: Rgba,
     map_land: Rgba,
     map_land_stroke: Rgba,
@@ -3342,7 +3342,7 @@ mod tests {
             ui_font: "Segoe UI Variable Text".to_owned(),
         });
 
-        // Proposal 01: @grid.*, @dnd.*, @scroll.*
+        // Grid, drag-and-drop, and scrollbar tokens (@grid.*, @dnd.*, @scroll.*)
         assert_eq!(
             light.resolve_color("@grid.bg").as_deref(),
             Some("#FFFFFFB3")
@@ -3393,7 +3393,7 @@ mod tests {
             Some(aquatic_hc().highlight)
         );
 
-        // Proposal 02: @viz.* (exact byte-for-byte parity with FluentTokens.roc)
+        // Data visualization tokens (@viz.* — exact byte-for-byte parity with FluentTokens.roc)
         assert_eq!(light.resolve_color("@viz.1").as_deref(), Some("#B57D00FF"));
         assert_eq!(light.resolve_color("@viz.5").as_deref(), Some("#0072B2FF"));
         assert_eq!(dark.resolve_color("@viz.1").as_deref(), Some("#E69F00FF"));
@@ -3440,7 +3440,7 @@ mod tests {
             Some(with_alpha(aquatic_hc().highlight, 0x40))
         );
 
-        // Proposal 07: @map.*
+        // Geographic map tokens (@map.*)
         assert_eq!(
             light.resolve_color("@map.water").as_deref(),
             Some("#F4F7FBFF")
