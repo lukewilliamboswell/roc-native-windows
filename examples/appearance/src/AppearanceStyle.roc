@@ -26,6 +26,9 @@ AppearanceStyle := {
 	surfaces : Ui.GridProps ?? { columns: AutoFill({ min_width: 260 }), column_gap: 16, row_gap: 16 },
 	inset_sample : Ui.PanelProps ?? { surface: Inset, border: Subtle, width: Fill, padding: 16, radius: 8 },
 	tint_sample : Ui.PanelProps ?? { surface: AccentTint, border: Subtle, width: Fill, padding: 16, radius: 8 },
+	density_columns : Ui.GridProps ?? { columns: AutoFill({ min_width: 240 }), column_gap: 12, row_gap: 12 },
+	density_sample : Ui.PanelProps ?? { surface: Inset, border: Subtle, width: Fill, padding: 12, radius: 8 },
+	header_between : Ui.StackProps ?? { spacing: 12, align: Center, justify: SpaceBetween },
 	tab_page : Ui.StackProps ?? { spacing: 10, padding: Axes({ x: 12, y: 12 }) },
 	art : { width : U32, height : U32 } ?? { width: 32, height: 32 },
 }

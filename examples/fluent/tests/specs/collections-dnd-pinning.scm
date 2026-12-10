@@ -1,0 +1,28 @@
+(test "Collections & Data: virtualized DataGrid pinning & CustomCell, TreeGrid, in-scene drag-reorder, and anchored flyout"
+  (setup (window-size 1120 740))
+  (steps
+    (select (list-box "Categories") "collections")
+    (expect-visible (text "Editable DataGrid"))
+    (expect-visible (text "Multi-Column TreeGrid"))
+    (expect-visible (text "In-Scene Drag-Reorder & Anchored Flyout"))
+
+    ; Pure-Roc virtualized ListView sorting
+    (press-column (list-view "Control catalog") "name")
+    (expect-sort (list-view "Control catalog") "name" ascending)
+
+    ; Pure-Roc virtualized DataGrid with PinLeft + CustomCell + inline editing
+    (begin-cell (data-grid "Component quality metrics") 2 "score")
+    (fill-cell (data-grid "Component quality metrics") "95")
+    (commit-cell (data-grid "Component quality metrics"))
+    (expect-cell-text (data-grid "Component quality metrics") 2 "score" "95")
+
+    ; In-scene drag-and-drop reordering via Advanced.Primitives drag-source & drop-zone
+    (expect-visible (text "Queue order: default > iris > forest > amber"))
+    (drag-drop (test-id "queue-src-amber") (test-id "queue-dst-default") before)
+    (expect-visible (text "Queue order: amber > default > iris > forest"))
+    (expect-visible (text "Moved amber before default."))
+
+    ; Coordinate-anchored Fluent flyout toggle
+    (expect-visible (text "Flyout: Closed"))
+    (click (button "Open anchored flyout"))
+    (expect-visible (text "Flyout: Open"))))

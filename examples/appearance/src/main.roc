@@ -8,7 +8,11 @@ import pf.Grants
 import pf.Ui
 
 main : Engine.Program(_)
-main = Engine.program_store({}, |_| store, |_| view())
+main = Engine.program_store(
+	{ media: Dashboard.breakpoint_queries },
+	|boot| store.with_initial(cells.breakpoint, Dashboard.initial_breakpoint(boot)),
+	|boot| view(Dashboard.initial_breakpoint(boot)),
+)
 
 grants = Grants.use([Grants.image_codecs, Grants.direct3d])
 
@@ -23,6 +27,7 @@ Choices : {
 	backdrop : Str,
 	border : Str,
 	corners : Str,
+	density : Str,
 }
 
 initial : Choices
@@ -36,13 +41,18 @@ initial = {
 	backdrop: "solid",
 	border: "system",
 	corners: "system",
+	density: "standard",
 }
+
+initial_breakpoint_value : Dashboard.Breakpoint
+initial_breakpoint_value = Expanded
 
 store = Engine.store(
 	Personalisation,
 	{
 		choices: Engine.cell(initial),
 		saved: Engine.cell(initial),
+		breakpoint: Engine.cell(initial_breakpoint_value),
 		status: Engine.cell(""),
 		previews: Engine.cell(Bool.True),
 		notifications: Engine.cell(Bool.True),
@@ -55,6 +65,7 @@ store = Engine.store(
 		passcode: Engine.cell(""),
 		syncing: Engine.cell(Bool.False),
 		contrast_range: Engine.cell(Ui.RangeValue.{ low: 20, high: 75 }),
+		scope_checked: Engine.cell(Bool.True),
 	}.Engine.Cells,
 )
 
@@ -78,7 +89,30 @@ appearance_for = |choices| {
 		border: border_for(choices),
 		corners: corners_for(choices),
 		backdrop: backdrop_for(choices),
+		density: density_for(choices.density),
 	}
+}
+
+density_for : Str -> Ui.Density
+density_for = |key| match key {
+	"compact" => Compact
+	"comfortable" => Comfortable
+	_ => Standard
+}
+
+density_label : Str -> Str
+density_label = |key| match key {
+	"compact" => "Compact"
+	"comfortable" => "Comfortable"
+	_ => "Standard"
+}
+
+breakpoint_label : Dashboard.Breakpoint -> Str
+breakpoint_label = |bp| match bp {
+	Compact => "Compact (< 640 DIP)"
+	Medium => "Medium (640-1007 DIP)"
+	Expanded => "Expanded (1008-1439 DIP)"
+	Wide => "Wide (>= 1440 DIP)"
 }
 
 border_for : Choices -> [SystemBorder, AccentBorder, CustomBorder(Ui.Rgb), NoBorder]
@@ -211,9 +245,11 @@ any_section_matches = |query| all_section_keywords.any(|keywords| matches_filter
 choice : Str, Str -> Ui.Choice
 choice = |key, label| Ui.Choice.{ key, label }
 
-view : () -> Elem(Engine.StoreRoot(_))
-view = || {
+view : Dashboard.Breakpoint -> Elem(Engine.StoreRoot(_))
+view = |initial_bp| {
 	choices = cells.choices.signal()
+	breakpoint = cells.breakpoint.signal()
+	density_sig = choices.map(|c| c.density)
 	Ui.window(
 		{
 			appearance: choices.map(appearance_for),
@@ -228,32 +264,57 @@ view = || {
 				}),
 			),
 		},
-		Ui.vstack(
-			design.page,
-			[
-				Ui.vstack(
-					design.intro,
-					[
-						Ui.hstack(
-							design.header,
-							[
-								Ui.asset_image(Engine.const(Ui.asset("app-art")), { description: Decorative, width: design.art.width, height: design.art.height }),
-								Ui.text_with("Personalisation", design.title),
-							],
-						),
-						Ui.text_with("Choose a mode and a theme. The whole window restyles as you go.", design.subtitle),
-					],
-				),
-				Ui.hstack(design.columns, [controls(), preview()]),
-				Ui.grid(
-					design.surfaces,
-					[
-						Ui.panel(design.inset_sample, sample_surface("Inset surface", "Cards and grouped settings sit on the window surface.")),
-						Ui.panel(design.tint_sample, sample_surface("Accent tint", "A tinted surface marks the current or featured item.")),
-						Ui.panel(hero_card, sample_surface("Shader surface", "A hero card bakes its own pixel shader for its size.")),
-					],
-				),
-			],
+		Ui.scroll_view(
+			{ axis: Vertical, height: Fill, width: Fill },
+			Ui.vstack(
+				design.page,
+				[
+					Dashboard.watch_breakpoint({
+						initial: initial_bp,
+						on_change: |bp| [cells.breakpoint.set(bp)],
+					}),
+					Ui.vstack(
+						design.intro,
+						[
+							Ui.hstack(
+								design.header_between,
+								[
+									Ui.hstack(
+										design.header,
+										[
+											Ui.asset_image(Engine.const(Ui.asset("app-art")), { description: Decorative, width: design.art.width, height: design.art.height }),
+											Ui.text_with("Personalisation", design.title),
+										],
+									),
+									Ui.hstack(
+										design.row,
+										[
+											Ui.badge(breakpoint.map(breakpoint_label), { tone: Engine.const(Accent) }),
+											Ui.badge(density_sig.map(|d| "Density: ${density_label(d)}"), { tone: Engine.const(Secondary) }),
+										],
+									),
+								],
+							),
+							Ui.text_with(
+								{ bp: breakpoint, d: density_sig }.Engine.Signal.map(
+									|s| "Choose a mode, theme, and density. Viewport: ${breakpoint_label(s.bp)} · Window density: ${density_label(s.d)}.",
+								),
+								design.subtitle,
+							),
+						],
+					),
+					Ui.hstack(design.columns, [controls(), preview()]),
+					density_comparison_card(),
+					Ui.grid(
+						design.surfaces,
+						[
+							Ui.panel(design.inset_sample, sample_surface("Inset surface", "Cards and grouped settings sit on the window surface.")),
+							Ui.panel(design.tint_sample, sample_surface("Accent tint", "A tinted surface marks the current or featured item.")),
+							Ui.panel(hero_card, sample_surface("Shader surface", "A hero card bakes its own pixel shader for its size.")),
+						],
+					),
+				],
+			),
 		),
 	)
 }
@@ -336,6 +397,17 @@ controls = || {
 				Ui.options([choice("system", "System"), choice("rounded", "Rounded"), choice("small", "Small rounded"), choice("square", "Square")]),
 			),
 			Ui.text_with("Window frame border and corner rounding apply on Windows 11.", design.hint),
+		]),
+		group([
+			Ui.radio_group(
+				{
+					label: "Density",
+					selected: choices.map(|current| current.density),
+					on_select: set(|current, density| { ..current, density }),
+				},
+				Ui.radios([choice("compact", "Compact"), choice("standard", "Standard"), choice("comfortable", "Comfortable")]),
+			),
+			Ui.text_with("Scales Fluent 2 control heights, padding, and gaps with 0 extra Roc turns.", design.hint),
 		]),
 		group([
 			setting(
@@ -691,6 +763,61 @@ setting = |control, hint| Ui.vstack(design.setting, [control, Ui.text_with(Engin
 sample_surface : Str, Str -> Elem(ctx)
 sample_surface = |name, detail| Ui.vstack(design.setting, [Ui.text_with(Engine.const(name), design.section), Ui.text_with(Engine.const(detail), design.hint)])
 
+density_comparison_card : () -> Elem(Engine.StoreRoot(_))
+density_comparison_card = || {
+	scope_on = cells.scope_checked.signal()
+	card([
+		Ui.text_with("Subtree Density Scope Comparison", design.section),
+		Ui.text_with(
+			"Each column below pins a local Dashboard.density_scope override independent of the window-wide density.",
+			design.hint,
+		),
+		Ui.grid(
+			design.density_columns,
+			[
+				density_scope_tile(Compact, "Compact scope", "Dense 28 DIP controls for high-density data panes.", scope_on),
+				density_scope_tile(Standard, "Standard scope", "Balanced 32 DIP WinUI 3 desktop defaults.", scope_on),
+				density_scope_tile(Comfortable, "Comfortable scope", "Relaxed 40 DIP touch-friendly rhythm.", scope_on),
+			],
+		),
+	])
+}
+
+density_scope_tile : Ui.Density, Str, Str, Signal(Engine.StoreRoot(_), Bool) -> Elem(Engine.StoreRoot(_))
+density_scope_tile = |density, heading, caption, checked|
+	Dashboard.density_scope(
+		density,
+		Ui.panel(
+			design.density_sample,
+			Ui.vstack(
+				design.group,
+				[
+					Ui.text_with(Engine.const(heading), design.section),
+					Ui.text_with(Engine.const(caption), design.hint),
+					Ui.hstack(
+						design.row,
+						[
+							Ui.button(
+								Engine.const("${heading} button"),
+								{
+									emphasis: Accent,
+									on_press: Engine.handle(|_| [cells.status.set("Activated ${heading} button.")]),
+								},
+							),
+							Ui.checkbox(
+								Engine.const("${heading} toggle"),
+								{
+									checked,
+									on_change: Engine.handle(|v| [cells.scope_checked.set(v)]),
+								},
+							),
+						],
+					),
+				],
+			),
+		),
+	)
+
 channels : Ui.Rgb -> List(U8)
 channels = |color| [color.red, color.green, color.blue]
 
@@ -761,6 +888,9 @@ expect match border_for({ ..initial, border: "none" }) {
 expect corners_for({ ..initial, corners: "rounded" }) == Rounded
 expect corners_for({ ..initial, corners: "small" }) == SmallRounded
 expect corners_for({ ..initial, corners: "square" }) == Square
+expect appearance_for({ ..initial, density: "compact" }).density == Compact
+expect appearance_for({ ..initial, density: "comfortable" }).density == Comfortable
+expect breakpoint_label(Medium) == "Medium (640-1007 DIP)"
 
 expect matches_filter("", icons_keywords)
 expect matches_filter("  ICON ", icons_keywords)
