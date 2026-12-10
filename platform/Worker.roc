@@ -8,7 +8,7 @@ import engine.WireCodec
 
 ## Background Roc tasks, streaming tasks, and prepared stateful workers.
 ##
-## **When to use:** Offloading CPU-heavy work, file streaming, subprocesses (`Cmd`),
+## **When to use:** Offload CPU-heavy work, file streaming, subprocesses (`Cmd`),
 ## or TCP/TLS I/O (`Tcp`) off the UI thread.
 ## **Where to start:** Add `Grants.workers` to `grants`, declare a task with
 ## `Worker.task` or `Worker.stream`, register it via `Program.with_workers`, and
@@ -148,7 +148,7 @@ Worker := [].{
 	##   and two tasks with one name are a contract error.
 	## - `run!`: what a job does with its input. It answers `Ok(output)`, or
 	##   `Err(error)` for a failure the app expects (input that does not
-	##   parse, a file the browser can no longer read, a builder over its
+	##   parse, a file the host can no longer read, a builder over its
 	##   bound). A pure calculation is written as a lambda,
 	##   `run!: |text| Ok(count_words(text))`.
 	## - `timeout`: `Ms(ms)` stops a job that has not answered `ms`

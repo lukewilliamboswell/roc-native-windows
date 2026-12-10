@@ -5301,7 +5301,7 @@ expect {
 		and scroll_bad.all(|p| Primitive.decode_scroll(p).is_err())
 }
 
-## Layout defaults and Wave 3/4 `wrap` + `stack_below` fields preserve zero defaults and mount cleanly.
+## Layout defaults and responsive `wrap` + `stack_below` fields preserve zero defaults and mount cleanly.
 expect {
 	defaults = Primitive.Layout.{}
 	responsive = Primitive.Layout.{ dir: Row, wrap: Bool.True, stack_below: 640.0 }

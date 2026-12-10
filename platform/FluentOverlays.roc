@@ -5,9 +5,8 @@ import IconInternal
 import Primitive
 import SystemFacts
 
-## Pure-Roc Fluent 2 overlay surfaces (menu, flyout, tooltip and ContentDialog)
-## composed from `Primitive` `prim-box` overlay nodes, aligned 1:1 with
-## `docs/design/fluent/{menu,flyout,tooltip,dialog}.md`. Overlay roots carry the
+## Pure-Roc Fluent 2 overlay surfaces (menu, flyout, tooltip, and ContentDialog)
+## composed from `Primitive` `prim-box` overlay nodes. Overlay roots carry the
 ## `overlay-*` wire markers the Win32 overlay host lifts into popup surfaces and
 ## receive `overlay-dismiss` (Escape, click outside, dialog close) back.
 FluentOverlays := [].{
@@ -56,22 +55,22 @@ FluentOverlays := [].{
 	## Material behind an overlay surface (`overlay-backdrop`).
 	Backdrop : [Acrylic, Solid, Smoke]
 
-	## Colors for one menu item interaction state (`menu.md` §2).
+	## Colors for one menu item interaction state.
 	MenuItemStateTokens : FluentTokens.MenuItemStateTokens
 
-	## Chevron colors of a menu (drop-down) button (`menu.md` §2 DropDownButton chevron).
+	## Chevron colors of a menu (drop-down) button.
 	MenuButtonChevronTokens : FluentTokens.MenuButtonChevronTokens
 
 	## Resolved MenuFlyout presenter, item, separator and menu-button chevron tokens.
 	MenuTokens : FluentTokens.MenuTokens
 
-	## Resolved FlyoutPresenter surface tokens (`flyout.md` §2).
+	## Resolved FlyoutPresenter surface tokens.
 	FlyoutTokens : FluentTokens.FlyoutTokens
 
-	## Resolved ToolTip surface and text tokens (`tooltip.md` §2).
+	## Resolved ToolTip surface and text tokens.
 	TooltipTokens : FluentTokens.TooltipTokens
 
-	## Resolved ContentDialog smoke, surface, area and text tokens (`dialog.md` §2, §4).
+	## Resolved ContentDialog smoke, surface, area, and text tokens.
 	DialogTokens : FluentTokens.DialogTokens
 
 	## Complete overlay token set: the shared Fluent tokens plus every overlay surface.
@@ -140,7 +139,7 @@ FluentOverlays := [].{
 	## Whether a menu level is the top-level presenter or a cascading submenu.
 	MenuLevel : [RootMenu, NestedMenu]
 
-	## The effect of one key inside an open menu level (`menu.md` §3).
+	## The effect of one key press inside an open menu level.
 	MenuKeyAction : [Move(U64), OpenSubmenu(U64), CloseSubmenu, Dismiss, Invoke(U64)]
 
 	## Resolved visual state of one menu row.
@@ -194,9 +193,9 @@ FluentOverlays := [].{
 	## or the caller decides.
 	TooltipVisibility(ctx) : [Automatic, Controlled(Signal(ctx, Bool))]
 
-	## Props for `FluentOverlays.tooltip`. Delays default to `tooltip.md` §2:
-	## 2x the default 400 ms mouse hover time to show, 600 ms to re-show
-	## (our rule), and the 83 ms `controlFaster` fade out.
+	## Props for `FluentOverlays.tooltip`. Delays default to 800 ms to show
+	## (2x the 400 ms mouse hover time), 600 ms to re-show, and the 83 ms
+	## `controlFaster` fade out.
 	TooltipProps(ctx) := {
 		text : Signal(ctx, Str),
 		visibility : TooltipVisibility(ctx) ?? Automatic,
@@ -269,7 +268,7 @@ FluentOverlays := [].{
 	default_dark : OverlayTokens
 	default_dark = derive(SystemFacts.default_dark)
 
-	## Pure-Roc Fluent 2 MenuFlyout presenter (`menu.md`): radius 8, 1 DIP
+	## Pure-Roc Fluent 2 MenuFlyout presenter: radius 8, 1 DIP
 	## `stroke.surface.flyout` border (2 DIP `windowText` in HC), acrylic, 32 DIP
 	## min height, keyboard navigation with wrapping, Home/End, cascading
 	## submenus and type-ahead, `a11y-role="menu"` with `menu-item` rows.
@@ -333,7 +332,7 @@ FluentOverlays := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 DropDownButton (`menu.md` §1): a Standard button body
+	## Pure-Roc Fluent 2 DropDownButton: a Standard button body
 	## with a trailing 12 DIP down chevron (`U+E96E` fallback glyph at 8), opening
 	## its menu `BottomStart` on click, Space / Enter, Alt+Down or F4, exposing
 	## `a11y-expanded` and returning focus to the button when the menu closes.
@@ -361,7 +360,7 @@ FluentOverlays := [].{
 		items,
 	)
 
-	## Pure-Roc Fluent 2 context menu (`menu.md` §1 Context menu placement):
+	## Pure-Roc Fluent 2 context menu:
 	## opens on right-click (`button == 2`), Shift+F10 or the ContextMenu key on
 	## `content`, placed at the cursor (`overlay-placement="cursor"`).
 	context_menu : ContextMenuProps(ctx), List(MenuItem(ctx)), Elem(ctx), Signal(ctx, OverlayTokens) -> Elem(ctx)
@@ -486,7 +485,7 @@ FluentOverlays := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 Flyout (`flyout.md`): radius 8, acrylic, 1 DIP
+	## Pure-Roc Fluent 2 Flyout: radius 8, acrylic, 1 DIP
 	## `stroke.surface.flyout` border (2 DIP `windowText` in HC), WinUI content
 	## padding 16 / 15 / 16 / 17 inside the border, 96 x 40 min and 456 x 758 max,
 	## `shadow.flyout`, light dismiss and Escape (`overlay-dismiss`).
@@ -537,7 +536,7 @@ FluentOverlays := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 ToolTip (`tooltip.md`) attached to `owner`: radius 4,
+	## Pure-Roc Fluent 2 ToolTip attached to `owner`: radius 4,
 	## acrylic, 1 DIP `stroke.surface.flyout` border, padding 9 / 6 / 9 / 8 inside
 	## the border, `caption` text in `text.primary`, 320 DIP max width,
 	## `shadow.tooltip`, never focusable, `a11y-role="tooltip"`.
@@ -728,7 +727,7 @@ FluentOverlays := [].{
 		)
 	}
 
-	## Pure-Roc Fluent 2 ContentDialog (`dialog.md`): modal, centred over a
+	## Pure-Roc Fluent 2 ContentDialog: modal, centered over a
 	## `background.smoke.default` smoke layer, 320..548 wide and 184..756 tall,
 	## radius 8, 1 DIP `stroke.surface.default` border (2 DIP `windowText` in HC),
 	## a 24 DIP `background.layer.alt` content area with a `subtitle` title and
@@ -820,7 +819,7 @@ FluentOverlays := [].{
 	}
 
 	## Whether the host light-dismisses an overlay kind on an outside press
-	## (`flyout.md` §3; dialogs have no light dismiss, tooltips never take input).
+	## (menus and flyouts light-dismiss; dialogs do not; tooltips never take input).
 	dismisses_on_outside : OverlayKind -> Bool
 	dismisses_on_outside = |kind| match kind {
 		Menu | Flyout => Bool.True
@@ -852,7 +851,7 @@ FluentOverlays := [].{
 	first_focusable : List(MenuEntry) -> MenuFocus
 	first_focusable = |entries| scan_focusable(entries, 0, Next)
 
-	## Step keyboard focus within one menu level (`menu.md` §3): Down/Up move to
+	## Step keyboard focus within one menu level: Down/Up move to
 	## the next/previous focusable row and wrap, skipping separators and disabled
 	## rows (from `NoFocus` Down picks the first, Up the last); Home/End jump;
 	## Right opens a focused submenu; Left closes a submenu; Escape closes a
@@ -942,20 +941,20 @@ FluentOverlays := [].{
 		Disabled => menu.disabled
 	}
 
-	## Label indent of a menu level (`menu.md` §1): 0 with neither checks nor
+	## Label indent of a menu level in DIPs: 0 with neither checks nor
 	## icons, 28 with either, 56 with both.
 	menu_label_indent : Bool, Bool -> F32
 	menu_label_indent = |has_check, has_icon| (if (has_check) 28.0 else 0.0) + (if (has_icon) 28.0 else 0.0)
 
 	## Whether a key opens a menu button's menu besides click / Space / Enter:
-	## Alt+Down or F4 (`menu.md` §3, our rule matching SplitButton and ComboBox).
+	## Alt+Down or F4 (matching SplitButton and ComboBox).
 	is_menu_open_key : Primitive.KeyEvent -> Bool
 	is_menu_open_key = |key_ev|
 		(key_ev.key == "ArrowDown" and key_ev.mods.alt and !key_ev.mods.ctrl)
 			or (key_ev.key == "F4" and !key_ev.mods.alt and !key_ev.mods.ctrl and !key_ev.mods.shift)
 
 	## Whether a key requests a context menu: Shift+F10 or the ContextMenu
-	## (Application) key (`menu.md` §1).
+	## (Application) key.
 	is_context_menu_key : Primitive.KeyEvent -> Bool
 	is_context_menu_key = |key_ev|
 		(key_ev.key == "F10" and key_ev.mods.shift and !key_ev.mods.ctrl and !key_ev.mods.alt)
@@ -1074,7 +1073,7 @@ overlay_layout = |open, placement, open_layout| {
 	}
 }
 
-## MenuFlyoutPresenter (`menu.md` §1): padding 0 / 2 / 0 / 2, min 96 x 32.
+## MenuFlyoutPresenter layout: padding 0 / 2 / 0 / 2, min 96 x 32.
 menu_open_layout : Primitive.Insets -> Primitive.Layout
 menu_open_layout = |inset| Primitive.Layout.{
 	dir: Column,
@@ -1085,7 +1084,7 @@ menu_open_layout = |inset| Primitive.Layout.{
 	min_h: Px(32.0),
 }
 
-## FlyoutPresenter (`flyout.md` §1): WinUI padding 16 / 15 / 16 / 17 inside the border, min 96 x 40, max 456 x 758.
+## FlyoutPresenter layout: WinUI padding 16 / 15 / 16 / 17 inside the border, min 96 x 40, max 456 x 758.
 flyout_open_layout : Primitive.Insets -> Primitive.Layout
 flyout_open_layout = |inset| Primitive.Layout.{
 	dir: Column,
@@ -1098,7 +1097,7 @@ flyout_open_layout = |inset| Primitive.Layout.{
 	max_h: Px(758.0),
 }
 
-## ContentDialog (`dialog.md` §1) with configurable `min_w`/`max_w` bounds.
+## ContentDialog layout with configurable `min_w`/`max_w` bounds.
 dialog_open_layout_sized : Primitive.Insets, U32, U32 -> Primitive.Layout
 dialog_open_layout_sized = |inset, min_w, max_w| Primitive.Layout.{
 	dir: Column,
@@ -1735,7 +1734,7 @@ menu_item_box = |site, row, dismiss| {
 
 	Primitive.box(
 		{
-			# Item margin 4 / 2 / 4 / 2 and WinUI narrow padding 11 / 4 / 11 / 5 (`menu.md` §1),
+			# Item margin 4 / 2 / 4 / 2 and WinUI narrow padding 11 / 4 / 11 / 5,
 			# less the 2 DIP focus-ring border reserved on every side.
 			layout: Engine.const(
 				Primitive.Layout.{
@@ -1764,7 +1763,7 @@ menu_item_box = |site, row, dismiss| {
 	)
 }
 
-## A cascading submenu presenter anchored to its row (`menu.md` §1 Submenu placement).
+## A cascading submenu presenter anchored to its parent row.
 submenu_overlay : Str, Engine.State(ctx, MenuNav), List(U64), List(FluentOverlays.MenuItem(ctx)), Signal(ctx, Str), Signal(ctx, Bool), HandlerOf(ctx, {}), Signal(ctx, FluentOverlays.OverlayTokens) -> Elem(ctx)
 submenu_overlay = |reference, local, path, items, label, open, dismiss, tokens| Primitive.box(
 	{
@@ -1875,7 +1874,7 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 				}
 			},
 		)
-		# Elevation border (`button.md`): a 1 DIP bottom (Light) or top (Dark Standard) band.
+		# Elevation border: a 1 DIP bottom (Light) or top (Dark Standard) band.
 		show_elev = visual.map(
 			|v| !v.t.high_contrast and !v.focused and v.colors.bottom_border != v.colors.border and v.colors.bottom_border.a > 0,
 		)
@@ -1952,7 +1951,7 @@ menu_button_view = |title, props, items, tokens| Engine.state(
 			},
 			[
 				Primitive.text(title_l, { style: visual.map(|v| text_paint_aligned(v.t.base.typography.body, v.colors.text, Center, Ellipsis)) }),
-				# AnimatedChevronDownSmall fallback: U+E96E at 8 in a 12 x 12 box (`menu.md` §1).
+				# AnimatedChevronDownSmall fallback: U+E96E at 8 DIP in a 12 x 12 box.
 				Primitive.text(
 					Engine.const("\u(E96E)"),
 					{
@@ -2574,7 +2573,7 @@ hosted_menu_button_view = |title, props, items| Engine.state(
 			},
 			[
 				Primitive.static_text(title_l, { layout: Primitive.Layout.{ shrink: 0.0 }, style: chrome.text_paint }),
-				# AnimatedChevronDownSmall fallback: U+E96E at 8 in a 12 x 12 box (`menu.md` §1).
+				# AnimatedChevronDownSmall fallback: U+E96E at 8 DIP in a 12 x 12 box.
 				Primitive.static_text_literal(
 					"\u(E96E)",
 					{
@@ -2889,7 +2888,7 @@ expect {
 		and kinds.map(|kind| FluentOverlays.shadow_preset(kind, hc)) == [NoShadow, NoShadow, NoShadow, NoShadow]
 }
 
-## Light overlay tokens match `tokens.json` `color.light` / `material` exactly.
+## Light overlay tokens match Fluent 2 Light surface and material colors.
 expect {
 	t = FluentOverlays.default_light
 	hex = FluentTokens.format_rgba
@@ -2946,7 +2945,7 @@ expect {
 		and !t.dark
 }
 
-## Dark overlay tokens match `tokens.json` `color.dark` / `material` exactly.
+## Dark overlay tokens match Fluent 2 Dark surface and material colors.
 expect {
 	t = FluentOverlays.default_dark
 	hex = FluentTokens.format_rgba
@@ -3136,7 +3135,7 @@ expect {
 		and focus_in_level(opened, []) == NoFocus
 }
 
-## Row visual precedence, label indents, and opening / context-menu keys follow `menu.md`.
+## Row visual precedence, label indents, and opening/context-menu keys match Fluent 2 menu rules.
 expect {
 	k = |key, mods| Primitive.KeyEvent.{ key, mods }
 	none = Primitive.KeyMods.{}
@@ -3232,7 +3231,7 @@ expect {
 	bytes > 0
 }
 
-## Uncontrolled self-hosted Wave 4A wrappers (`hosted_uncontrolled_menu_button`,
+## Uncontrolled self-hosted overlay wrappers (`hosted_uncontrolled_menu_button`,
 ## `hosted_uncontrolled_context_menu`, and `hosted_dialog`) compile in any `ctx`,
 ## keep `Elem(ctx)` children without lifting, and mount cleanly via Engine.mounts.
 expect {

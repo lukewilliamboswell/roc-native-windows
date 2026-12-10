@@ -1,16 +1,17 @@
-## A native Windows desktop platform powered by DirectComposition, Fluent 2,
-## and roc-signals.
+## Native Windows desktop platform built on DirectComposition, Fluent 2,
+## and `roc-signals`.
 ##
 ## ## Where to Start
 ##
-## - **Tier 1 (Core — every app):** `Engine` (reactive state & lifecycle),
-##   `Ui` (Fluent 2 controls & `Ui.asset`), and `Grants` (startup capability
-##   grants; start with `grants = Grants.none`).
+## - **Tier 1 (Core — every app):** `Engine` (reactive state, tables, effects,
+##   and app lifecycle), `Ui` (Fluent 2 controls, layout, dialogs, and
+##   `Ui.asset`), and `Grants` (startup capability grants; default to
+##   `grants = Grants.none`).
 ## - **Tier 2 (Rich UI & Data — pure Roc, zero grants):** `Canvas` (retained
-##   2D vector graphics & `Canvas.Geometry`), `Charts` (statistical & micro
-##   charts + `Charts.Core`), `Dashboard` (adaptive shell, breakpoints, density
-##   scoping, overlays, KPI widgets, and status bar), `Format` (synchronous
-##   locale formatting & CSV), `Forms` (enterprise form layout, `Check`
+##   2D vector graphics and `Canvas.Geometry`), `Charts` (statistical and micro
+##   charts plus `Charts.Core`), `Dashboard` (adaptive shell, breakpoints,
+##   density scoping, overlays, KPI widgets, and status bar), `Format`
+##   (synchronous locale formatting and CSV), `Forms` (form layout, `Check`
 ##   validation, `number_box`, searchable choice, `date_range_picker`,
 ##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
 ##   thematic maps).

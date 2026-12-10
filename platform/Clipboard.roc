@@ -4,10 +4,10 @@ import Engine
 import Primitive
 import ServiceWire
 
-## App-authored clipboard requests. Windows denies requests without native
-## clipboard authority.
+## App-authored clipboard requests. Windows denies writes without `Grants.clipboard`
+## and active user-gesture authority.
 ##
-## **When to use:** Writing text or images to the Windows clipboard from an app
+## **When to use:** Write text or images to the Windows clipboard from an app
 ## command or effect handler.
 ## **Where to start:** Add `Grants.clipboard` to `grants`, then call
 ## `Clipboard.text`, `Clipboard.copy_canvas`, or `Clipboard.copy_png_bytes`,
@@ -17,8 +17,9 @@ Clipboard := [].{
 	## Failure returned by `Clipboard.copy_canvas` and `Clipboard.copy_png_bytes`.
 	ImageCopyError : [NotAllowed, Unavailable, TooLarge, InvalidImage, NotFound, Refused]
 
-	## `Refused` means the request was not admitted. An answer outside the
-	## clipboard service's contract is a contract violation.
+	## Write UTF-8 text to the Windows clipboard. Requires `Grants.clipboard` and
+	## active user-gesture authority. `NotAllowed` means authority was missing;
+	## `Refused` means the in-flight bound rejected the request.
 	text : Str -> Engine.Ask({}, [NotAllowed, Unavailable, Refused])
 	text = |value| EngineHost.service_ask(
 		{

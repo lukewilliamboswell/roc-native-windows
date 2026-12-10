@@ -5,12 +5,12 @@ import ServiceWire
 
 ## Single-instance session coordination and warm-launch activation forwarding.
 ##
-## **When to use:** Ensuring only one instance of an application runs per Windows user
-## session and forwarding subsequent launches (custom protocol URIs and Explorer-opened
-## files) straight into the running instance.
-## **Where to start:** Add `Grants.single_instance({ app_id: "Acme.App" })` to `grants`,
-## declare `url_schemes` / `launch_files` on `Engine.ProgramProps`, and subscribe with
-## `SingleInstance.activations`.
+## **When to use:** Run only one instance of an app per Windows user session and
+## forward subsequent launches (custom protocol URIs and Explorer-opened files)
+## into the running instance.
+## **Where to start:** Add `Grants.single_instance({ app_id: "Acme.App" })` to
+## `grants`, declare `url_schemes` and/or `launch_files` on `Engine.ProgramProps`,
+## and subscribe with `SingleInstance.activations`.
 SingleInstance := [].{
 
 	## Activation forwarded from a subsequent launch of the application.
@@ -24,6 +24,9 @@ SingleInstance := [].{
 	}
 
 	## Subscribe to activations forwarded from subsequent launches of this app.
+	## Requires `Grants.single_instance`. Keep this in a long-lived `Engine.watch`
+	## site; disposing the site cancels the subscription. To receive Explorer-opened
+	## file handles, also declare `launch_files: AcceptLaunchFiles` and `Grants.files`.
 	activations : {} -> Engine.Ask(LaunchActivation, [NotPermitted, Refused])
 	activations = |_| EngineHost.service_ask(
 		{

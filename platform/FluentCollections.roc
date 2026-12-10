@@ -32,7 +32,7 @@ FluentCollections := [].{
 	ColumnWidth : [Auto, Fixed(U32), Fill, Weighted(U32)]
 
 	## A report column. Widths and `min_width` are in DIPs; a column never
-	## shrinks below `min_width` (`data-grid.md` §5, default 20).
+	## shrinks below `min_width` (default 20 DIP).
 	Column := {
 		key : Str,
 		heading : Str,
@@ -51,7 +51,7 @@ FluentCollections := [].{
 	## Visual density scale for rows (`Compact` 28 DIP, `Standard` 32 DIP, `Comfortable` 40 DIP).
 	Density : [Compact, Standard, Comfortable]
 
-	## ListView keyboard selection modes (`list-view.md` §3).
+	## ListView keyboard selection modes (`Single`, `Multiple`, `Extended`).
 	ListSelectionMode : [Single, Multiple, Extended]
 
 	## A row key the keyboard cursor or range anchor rests on, if any.
@@ -145,10 +145,10 @@ FluentCollections := [].{
 	## Why a flat tree description cannot be shown.
 	TreeError : [EmptyKey, DuplicateKey(Str), MissingParent({ key : Str, parent : Str }), Cycle(Str)]
 
-	## What a key press on a focused tree row asks for (`tree-view.md` §3).
+	## Action requested by a key press on a focused tree row.
 	TreeKeyAction : [Focus(Str), Expand(Str), Collapse(Str), ExpandSubtree(Str), Select(Str)]
 
-	## Resolved ListView colours (`list-view.md` §2/§4, `data-grid.md` §2/§4).
+	## Resolved ListView colors for Light, Dark, and High Contrast themes.
 	ListViewTheme : {
 		bg : Rgba,
 		border : Rgba,
@@ -183,7 +183,7 @@ FluentCollections := [].{
 		font_family : Str,
 	}
 
-	## Resolved TreeView colours (`tree-view.md` §2/§4).
+	## Resolved TreeView colors for Light, Dark, and High Contrast themes.
 	TreeViewTheme : {
 		bg : Rgba,
 		border : Rgba,
@@ -1324,7 +1324,7 @@ FluentCollections := [].{
 		Ok($rows)
 	}
 
-	## Apply a ListView key press (`list-view.md` §3).
+	## Apply a ListView keyboard navigation or selection key press.
 	step_list_selection : List(Str), ListSelection, ListSelectionMode, U64, Primitive.KeyEvent -> Try(ListSelection, [Ignored])
 	step_list_selection = |keys, state, mode, page_size, key_ev| {
 		count = keys.len()
@@ -1372,7 +1372,7 @@ FluentCollections := [].{
 		}
 	}
 
-	## Apply a TreeView / TreeGrid key press to the focused visible row (`tree-view.md` §3).
+	## Apply a TreeView or TreeGrid key press to the focused visible row.
 	step_tree_key : List(VisibleTreeRow), Str, Primitive.KeyEvent -> Try(TreeKeyAction, [Ignored])
 	step_tree_key = |rows, focused, key_ev| {
 		if key_ev.mods.alt or key_ev.mods.meta or key_ev.mods.shift {
@@ -1453,7 +1453,7 @@ FluentCollections := [].{
 			"\u(E76C)"
 		}
 
-	## Left offset in DIPs of a tree row's content (`tree-view.md` §1).
+	## Left offset in DIPs of a tree row's content (`4 + 16 * depth + 40`).
 	tree_content_offset : U32 -> U32
 	tree_content_offset = |depth| 4 + 16 * depth + 40
 

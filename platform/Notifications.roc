@@ -2,12 +2,13 @@ import engine.EngineHost
 import Engine
 import ServiceWire
 
-## Native Windows 11 toast notifications, action routing, and Action Center management.
+## Windows 11 toast notifications, action buttons, and Action Center management.
 ##
-## **When to use:** Posting native Windows toast alerts with optional action buttons,
-## grouping/tags, expiration, and activation callbacks routed back into Roc state.
-## **Where to start:** Add `Grants.notifications({ app_id: "Acme.App" })` to `grants`,
-## call `Notifications.send` from an effect plan, and subscribe to clicks with `Notifications.events`.
+## **When to use:** Post Windows toast alerts with optional action buttons,
+## grouping/tags, expiration, and click callbacks routed back into Roc state.
+## **Where to start:** Add `Grants.notifications({ app_id: "Acme.App" })` to
+## `grants`, call `Notifications.send` from an effect plan, and subscribe to
+## clicks and dismissals with `Notifications.events`.
 Notifications := [].{
 
 	## Presentation scenario hint for Windows 11 Action Center.
@@ -29,7 +30,10 @@ Notifications := [].{
 		activation : ActivationKind ?? Foreground,
 	}
 
-	## Declarative toast notification payload. All text is XML-escaped by the host.
+	## Declarative toast notification payload. The host XML-escapes all text fields.
+	## `scenario` defaults to `DefaultScenario`, `sound` to `DefaultSound`,
+	## `suppress_popup` to `False`, `expiration` to `DefaultExpiration`, images to
+	## `NoImage`, and `actions` to `[]` (at most 5 buttons, with unique `id`s).
 	ToastProps := {
 		title : Str,
 		body : Str ?? "",
@@ -90,7 +94,11 @@ Notifications := [].{
 		Dismissed({ tag : Str, group : Str, reason : DismissReason }),
 	]
 
-	## Send a native Windows toast notification (or replace an existing toast with the same `tag` and `group`).
+	## Send a Windows toast notification, or replace an existing toast with the
+	## same `tag` and `group`. Requires `Grants.notifications`. Returns
+	## `Err(NotPermitted)` without the grant or `Err(InvalidContent(..))` if a
+	## field exceeds WinRT bounds (such as more than 5 actions or an expiration
+	## outside `1..=2,592,000` seconds).
 	send : ToastProps -> Engine.Ask({}, SendError)
 	send = |props| EngineHost.service_ask(
 		{
@@ -103,7 +111,8 @@ Notifications := [].{
 		read_send,
 	)
 
-	## Remove a single toast notification identified by `tag` and `group` from Action Center.
+	## Remove a single toast identified by `tag` and `group` from Action Center.
+	## Requires `Grants.notifications`.
 	dismiss : { tag : Str, group : Str } -> Engine.Ask({}, DismissError)
 	dismiss = |{ tag, group }| EngineHost.service_ask(
 		{
@@ -116,7 +125,7 @@ Notifications := [].{
 		read_dismiss,
 	)
 
-	## Remove every toast notification in `group` from Action Center.
+	## Remove every toast in `group` from Action Center. Requires `Grants.notifications`.
 	dismiss_group : Str -> Engine.Ask({}, DismissError)
 	dismiss_group = |group| EngineHost.service_ask(
 		{
@@ -129,7 +138,8 @@ Notifications := [].{
 		read_dismiss,
 	)
 
-	## Clear all toast notifications belonging to this application from Action Center.
+	## Remove all toasts belonging to this app from Action Center. Requires
+	## `Grants.notifications`.
 	clear_all : {} -> Engine.Ask({}, [NotPermitted, Unavailable, Refused])
 	clear_all = |_| EngineHost.service_ask(
 		{
@@ -142,7 +152,8 @@ Notifications := [].{
 		read_clear_all,
 	)
 
-	## Query whether Windows currently permits notifications for this application.
+	## Check whether Windows currently allows notifications for this app's AUMID.
+	## Requires `Grants.notifications`.
 	status : {} -> Engine.Ask(Status, [NotPermitted, Refused])
 	status = |_| EngineHost.service_ask(
 		{
@@ -155,7 +166,9 @@ Notifications := [].{
 		read_status,
 	)
 
-	## Subscribe to toast activation and dismissal events while this app is running.
+	## Subscribe to toast activation and dismissal events while the app is running.
+	## Requires `Grants.notifications`. Keep this in a long-lived `Engine.watch`
+	## site; disposing the site cancels the subscription.
 	events : {} -> Engine.Ask(Event, [NotPermitted, Refused])
 	events = |_| EngineHost.service_ask(
 		{

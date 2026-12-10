@@ -6,8 +6,7 @@ import FluentTokens
 import Primitive
 import SystemFacts
 
-## Pure-Roc Fluent 2 date and time pickers (`docs/design/fluent/date-picker.md`,
-## `docs/design/fluent/time-picker.md`) composed from `Primitive` and
+## Pure-Roc Fluent 2 date and time pickers composed from `Primitive` and
 ## `FluentTokens`, plus the pure Gregorian civil-date and clock-time domain
 ## they validate against. Decoupled from `Ui` to avoid circular imports.
 FluentPickers := [].{
@@ -161,10 +160,10 @@ FluentPickers := [].{
 		cursor : Bool,
 	}
 
-	## Day-cell colors (`date-picker.md` §2 "Day cell", §4 high contrast).
+	## Calendar day-cell colors across Light, Dark, and High Contrast themes.
 	DayTokens : FluentTokens.PickerDayTokens
 
-	## Looping-selector item colors (`date-picker.md` §2 "DatePicker spinner", `time-picker.md` §2).
+	## Looping-selector item colors for date and time spinners.
 	ItemTokens : FluentTokens.PickerItemTokens
 
 	## Flat surface colors (fill, border, and the text drawn on it).
@@ -218,9 +217,9 @@ FluentPickers := [].{
 	}
 
 	## Props for `FluentPickers.time_picker` and `FluentPickers.hosted_time_picker`.
-	## `minute_increment` follows `time-picker.md` (0 means 60; values above 59 fall
-	## back to 1). `on_change` re-delivers the current selection for events that
-	## commit nothing, as for the date picker.
+	## `minute_increment` maps 0 to 60 (only `:00`), keeps 1–59, and falls back
+	## to 1 for values above 59. `on_change` re-delivers the current selection
+	## for events that commit nothing, as for the date picker.
 	TimePickerProps(ctx) := {
 		label : Signal(ctx, Str),
 		on_change : HandlerOf(ctx, TimeSelection),
@@ -235,7 +234,7 @@ FluentPickers := [].{
 		on_system_facts : [NoHandler, Handle(Handler(ctx))] ?? NoHandler,
 	}
 
-	## Pure-Roc Fluent 2 date picker (`date-picker.md`): an editable 32 DIP field for
+	## Pure-Roc Fluent 2 date picker: an editable 32 DIP field for
 	## ISO `YYYY-MM-DD` entry (Enter or leaving the field commits, Escape reverts,
 	## invalid text keeps the draft and shows `system.critical` feedback) with a
 	## trailing calendar toggle (U+E787) that expands a keyboard-navigable 6×7 month
@@ -256,7 +255,7 @@ FluentPickers := [].{
 		hosted_date_picker_view(value, props),
 	)
 
-	## Pure-Roc Fluent 2 time picker (`time-picker.md`): an editable 32 DIP field for
+	## Pure-Roc Fluent 2 time picker: an editable 32 DIP field for
 	## `HH:MM` (or `h:MM AM`) entry with the same commit / revert / invalid rules as
 	## the date picker, and a trailing clock toggle (U+E823) that expands the
 	## looping hour / minute / period selector with Accept (U+E8FB) and Dismiss
@@ -891,7 +890,7 @@ FluentPickers := [].{
 			}
 		}
 
-	## Normalize `MinuteIncrement` (`time-picker.md` §1): 0 means 60 (only ":00"),
+	## Normalize `MinuteIncrement`: 0 means 60 (only ":00"),
 	## 1–59 are kept, anything else falls back to the default 1.
 	normalize_increment : U8 -> U8
 	normalize_increment = |increment|
@@ -1893,7 +1892,7 @@ date_picker_view = |value, props, tokens| Engine.state(
 	},
 )
 
-## The month calendar (`date-picker.md` §1 "Flyout (CalendarView)"): header with
+## The month calendar flyout: header with
 ## Previous / Next, weekday row, and a single-tab-stop 6×7 day grid.
 calendar_view : {
 	state : Signal(ctx, DateLocal),
@@ -2086,7 +2085,7 @@ DayLook : {
 	text : FluentTokens.Rgba,
 }
 
-## Day-cell state matrix (`date-picker.md` §2): disabled > today > selected > rest,
+## Day-cell state precedence: disabled > today > selected > rest,
 ## each with its hover / pressed variants.
 day_look : FluentPickers.PickerTokens, FluentPickers.DayCellModel, { hovered : Bool, pressed : Bool } -> DayLook
 day_look = |picker, model, pointer| {
@@ -2543,7 +2542,7 @@ time_column_ref = |column| match column {
 	PeriodColumn => "period"
 }
 
-## The looping-selector flyout (`time-picker.md` §1 "Flyout"): equal-width hour /
+## The looping-selector time flyout: equal-width hour /
 ## minute (/ period) columns, then the Accept / Dismiss row.
 time_panel_view : {
 	pending : Signal(ctx, FluentPickers.CivilTime),
