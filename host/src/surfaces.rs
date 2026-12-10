@@ -781,9 +781,9 @@ mod native {
         if let Some((width, height)) = startup.size
             && startup.state != StartupState::Fullscreen
         {
-            // Proposal 05 §6.2: when restoring to an explicit virtual-screen coordinate
-            // on a mixed-DPI multi-monitor setup, query the target monitor's DPI before
-            // computing the outer frame size so the first frame matches the saved DIPs.
+            // When restoring to an explicit virtual-screen coordinate on a mixed-DPI
+            // multi-monitor setup, query the target monitor's DPI before computing the
+            // outer frame size so the first frame matches the saved DIPs.
             let dpi = match startup.position {
                 StartupPosition::At(x, y) => {
                     // SAFETY: `MonitorFromPoint` and `GetDpiForWindow` validate inputs.

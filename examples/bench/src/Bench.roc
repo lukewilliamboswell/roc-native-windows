@@ -315,7 +315,7 @@ Bench := [].{
 		(0.U64).until(count).fold([], |out, index| out.append(Color(Canvas.data_viz_hue(hues, index + phase))))
 	}
 
-	# --- Proposal 02 Analytical Chart Benchmark Generators ---
+	# --- Analytical Chart Benchmark Generators ---
 
 	## Deterministic dense scatter coordinates + categorical `@viz.*` fills for
 	## `chart-100k-scatter` (up to 100k symbols on binary slots 3/4/1).
@@ -386,7 +386,7 @@ Bench := [].{
 		},
 	]
 
-	# --- Proposal 07 Spatial GeoMap Benchmark Generators ---
+	# --- Spatial GeoMap Benchmark Generators ---
 
 	## Deterministic choropleth values for `count` tiled polygons.
 	tile_values : U64 -> List(Try(F64, [Missing, Insufficient]))
@@ -506,7 +506,7 @@ expect Bench.columns(10) == 4
 expect Bench.tiles(10).len() == 10
 expect Bench.tile_colors(3, 0) != Bench.tile_colors(3, 1)
 
-## New Proposal 01, 02, and 07 benchmark scenarios parse and generate valid datasets.
+## Virtual grid, chart, and spatial map benchmark scenarios parse and generate valid datasets.
 expect {
 	Bench.parse(Ok("virtual-grid-100k"), Ok("100000")) == { scenario: VirtualGrid100k, size: 100_000 }
 		and Bench.row_count({ scenario: VirtualGrid100k, size: 100_000 }) == 100_000

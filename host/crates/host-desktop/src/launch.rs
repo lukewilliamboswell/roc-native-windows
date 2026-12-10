@@ -1,7 +1,7 @@
 //! Startup & second-instance command-line classification, custom URL scheme
 //! validation, single-instance IPC naming, and `WM_COPYDATA` payload framing.
 //!
-//! Enforces Proposal 05 §5 launch provenance invariants:
+//! Launch provenance invariants:
 //! - Only explicitly allowlisted custom URI schemes become `Boot.url` (max 16
 //!   schemes, 2..=32 ASCII `[a-z][a-z0-9+.-]*`, excluding built-in and
 //!   dangerous OS/web schemes such as `http`, `https`, `file`, `javascript`,
@@ -107,9 +107,8 @@ impl fmt::Display for SchemeError {
 
 impl std::error::Error for SchemeError {}
 
-/// Normalize a custom URL scheme to lowercase ASCII and validate it against
-/// Proposal 05 §5.1 rules (`2..=32` bytes, `^[a-z][a-z0-9+.-]*$`, not in
-/// [`FORBIDDEN_SCHEMES`]).
+/// Normalize a custom URL scheme to lowercase ASCII and validate its format
+/// (`2..=32` bytes, `^[a-z][a-z0-9+.-]*$`, not in [`FORBIDDEN_SCHEMES`]).
 pub fn normalize_and_validate_scheme(raw: &str) -> Result<String, SchemeError> {
     if raw.is_empty() {
         return Err(SchemeError::Empty);
@@ -330,7 +329,7 @@ where
 }
 
 /// Deterministic session-local mutex name (`Local\roc-nw-si-<32 hex chars>`)
-/// derived from `app_id` per Proposal 05 §5.3.
+/// derived from `app_id`.
 #[must_use]
 pub fn single_instance_mutex_name(app_id: &str) -> String {
     let tag = single_instance_hash_prefix(app_id);
@@ -338,7 +337,7 @@ pub fn single_instance_mutex_name(app_id: &str) -> String {
 }
 
 /// Deterministic `HWND_MESSAGE` IPC window class name
-/// (`RocSingleInstance_<32 hex chars>`) derived from `app_id` per Proposal 05 §5.3.
+/// (`RocSingleInstance_<32 hex chars>`) derived from `app_id`.
 #[must_use]
 pub fn single_instance_ipc_class(app_id: &str) -> String {
     let tag = single_instance_hash_prefix(app_id);

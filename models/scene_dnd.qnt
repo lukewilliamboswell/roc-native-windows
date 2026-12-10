@@ -4,7 +4,7 @@
  * Formal state-machine specification of composable in-scene drag-and-drop
  * (`host-scene` `DragState` machine paired with `Engine.OrderedTable` reorder).
  *
- * Grounded in Proposal 01 §2.4 & §4.2:
+ * Lifecycle and safety invariants:
  * - `Idle -> Pending -> Dragging -> Idle` lifecycle.
  * - Sub-threshold release returns to `Idle` without starting a drag or dropping.
  * - `Drop` never fires without a preceding threshold-crossing `DragStart`.

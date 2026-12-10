@@ -1380,9 +1380,9 @@ impl SceneHost {
         })
     }
 
-    /// Populate this `SceneHost` with a Fluent 2 styled tooltip surface
-    /// (`docs/design/fluent/tooltip.md`) for controls carrying a plain `tooltip`
-    /// attribute, returning its preferred `(width, height)` in DIPs.
+    /// Populate this `SceneHost` with a Fluent 2 styled tooltip surface for
+    /// controls carrying a plain `tooltip` attribute, returning its preferred
+    /// `(width, height)` in DIPs.
     pub(crate) fn sync_plain_tooltip(
         &mut self,
         text: &str,

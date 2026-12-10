@@ -57,10 +57,10 @@ use super::{
 /// Owner-window timer ID driving automatic tooltip hover/hide deadlines.
 pub(crate) const OVERLAY_TOOLTIP_TIMER_ID: usize = 0x4F56_4C54;
 
-/// Default automatic tooltip initial hover delay (`tooltip.md` §2).
+/// Default automatic tooltip initial hover delay in milliseconds.
 pub(crate) const DEFAULT_TOOLTIP_DELAY_MS: u64 = 800;
 
-/// Default automatic tooltip warm re-show delay (`tooltip.md` §2).
+/// Default automatic tooltip warm re-show delay in milliseconds.
 pub(crate) const DEFAULT_TOOLTIP_RESHOW_MS: u64 = 600;
 
 /// Backdrop word declared on the wire (`overlay-backdrop`).
@@ -729,9 +729,9 @@ fn focus_initial_overlay_node(
     }
     if kind == OverlayKind::Dialog {
         let order = host.scene().focusable_order();
-        // Per `dialog.md` §3: first focusable node inside the dialog body
-        // (skipping header close icon and footer), else `window-default` button,
-        // else first footer/eligible control.
+        // Focus the first focusable node inside the dialog body (skipping the
+        // header close icon and footer), else `window-default`, else the first
+        // eligible control.
         if let Some(&body_node) = order.iter().find(|&&id| {
             let k = id.0 as WireKey;
             tree.contains(k)

@@ -11,19 +11,19 @@
  * builds from the scene (`A11yTree`: `ExpandCollapse` state from
  * `a11y-expanded`, `SelectionItem.IsSelected`, `IsEnabled`).
  *
- * Grounded in:
- * - `docs/design/fluent/list-view.md` (Single mode, selection follows focus,
- *   one tab stop, virtualisation keeps the focused item realised),
- * - `docs/design/fluent/tree-view.md` (Right expands then enters the first
- *   child; Left collapses then walks to the parent; collapsing an ancestor of
- *   the focused item moves focus to the collapsed item; removing the
- *   selected node clears the selection; disabled tree ignores input; UIA
- *   `ExpandCollapseState` Expanded / Collapsed / LeafNode),
- * - the pure-Roc Fluent collection controls in `platform/FluentCollections.roc`
- *   (with the editable DataGrid companion in `platform/FluentDataGrid.roc`),
- *   which keep this state in Roc and render the viewport slice as `prim-box`
- *   rows inside a `prim-scroll`, and `host-a11y` (`A11yTree`), which exposes
- *   the rendered rows to UIA through `accesskit_windows`.
+ * Behavior modeled:
+ * - ListView: Single mode, selection follows focus, one tab stop, and
+ *   virtualization keeps the focused item realized.
+ * - TreeView: Right expands then enters the first child; Left collapses then
+ *   walks to the parent; collapsing an ancestor of the focused item moves focus
+ *   to the collapsed item; removing the selected node clears the selection; a
+ *   disabled tree ignores input; UIA `ExpandCollapseState` is Expanded,
+ *   Collapsed, or LeafNode.
+ * - Implementation: the pure-Roc Fluent collection controls in
+ *   `platform/FluentCollections.roc` (with the editable DataGrid companion in
+ *   `platform/FluentDataGrid.roc`) keep this state in Roc and render the
+ *   viewport slice as `prim-box` rows inside a `prim-scroll`, while `host-a11y`
+ *   (`A11yTree`) exposes the rendered rows to UIA through `accesskit_windows`.
  *
  * Scope & Fidelity Notes:
  * - Parent links are fixed (`PARENT`); structural edits toggle `live` and swap

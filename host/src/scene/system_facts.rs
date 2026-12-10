@@ -37,8 +37,7 @@ impl Rgba {
     }
 }
 
-/// All 8 Win32 `GetSysColor` slots active under a High Contrast theme
-/// (matching `color.highContrast.$win32` in `docs/design/fluent/tokens.json`).
+/// All 8 Win32 `GetSysColor` slots active under a High Contrast theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ContrastPalette {
     pub(crate) window: Rgba,

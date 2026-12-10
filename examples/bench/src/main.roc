@@ -316,11 +316,11 @@ scenario = |config| match config.scenario {
 	)
 	CanvasHoverSweep => tile_canvas(config.size, Interactive({ on_mark: Handle(Engine.handle(|_| [])) }), Engine.const(Bench.tile_colors(config.size, 0)))
 
-	# --- Proposal 01 Virtualized DataGrid Scenarios ---
+	# --- Virtualized DataGrid Scenarios ---
 	VirtualGrid100k => virtual_enterprise_grid(config.size, Bool.False)
 	StickyGridScroll => virtual_enterprise_grid(config.size, Bool.True)
 
-	# --- Proposal 02 Analytical Chart Scenarios ---
+	# --- Analytical Chart Scenarios ---
 	Chart100kScatter => scatter_bench_canvas(config.size)
 	Chart100kLineZoomX => line_zoom_x_bench_canvas(config.size)
 	ChartCrosshairSweep => crosshair_sweep_bench()
@@ -328,7 +328,7 @@ scenario = |config| match config.scenario {
 	ChartThemeFlip => theme_flip_dashboard()
 	ChartExportPng2x => export_png_bench(config.size)
 
-	# --- Proposal 07 Spatial GeoMap Scenarios ---
+	# --- Spatial GeoMap Scenarios ---
 	MapChoroplethPan => map_choropleth_bench(config.size)
 	MapZoomScaleBar => map_scale_bar_bench(config.size)
 	MapSymbolsAtlas => map_symbols_atlas_bench(config.size)
@@ -338,7 +338,7 @@ scenario = |config| match config.scenario {
 	MapTableTwinSync => map_table_twin_bench(config.size)
 }
 
-# --- Proposal 01 Virtual Grid Helpers ---
+# --- Virtual Grid Helpers ---
 
 virtual_enterprise_grid = |size, with_summary| {
 	summary_total = if (with_summary) Summary(Engine.const("Rows: ${Format.integer(size.to_i64_wrap(), {})}")) else NoSummary
@@ -445,7 +445,7 @@ virtual_enterprise_grid = |size, with_summary| {
 	})
 }
 
-# --- Proposal 02 Analytical Chart Helpers ---
+# --- Analytical Chart Helpers ---
 
 scatter_bench_canvas = |size| {
 	pts = Bench.scatter_points(size)
@@ -752,7 +752,7 @@ export_png_bench = |size| {
 	)
 }
 
-# --- Proposal 07 Spatial GeoMap Helpers ---
+# --- Spatial GeoMap Helpers ---
 
 map_choropleth_bench = |size| {
 	side = Bench.columns(size).to_f32()
