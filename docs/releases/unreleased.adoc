@@ -6,3 +6,24 @@
 See link:0.3.0.adoc[the 0.3.0 release notes] for changes in that version.
 
 == Unreleased changes
+
+=== Breaking: Platform API organization (`Grants`, `Canvas`, `Advanced`, and direct `pf.*` imports)
+
+* Retired `Win` (`platform/Win.roc`). Import platform modules directly from `pf` (`import pf.Engine`, `import pf.Grants`, `import pf.Ui`, `import pf.Canvas`, `import pf.Files`, `import pf.Clipboard`, `import pf.Cmd`, `import pf.System`, `import pf.Tcp`, `import pf.Worker`), and replace `Win.asset` with `Ui.asset`.
+* Renamed `Features` to `Grants` (`platform/Grants.roc`), renamed the app requirement from `native : Features.Config` to `grants : Grants.Config`, renamed `Features.Registration` to `Grants.Grant`, and added `Grants.none` as the zero-authority default alongside `Grants.use([...])`.
+* Extracted retained 2D vector graphics out of `Ui` into a dedicated `Canvas` module (`Canvas.view`, `Canvas.data_table`, `Canvas.world_rect`, `Canvas.viewport_rest`, `Canvas.data_viz`, and nested `Canvas.Geometry`), removing top-level `Geometry` and the duplicate `Ui.geometry_*` wrappers and reducing `Ui` from 316 to 239 symbols.
+* Removed duplicate `Files.folder_button` (use `Ui.folder_button`) and duplicate `Ui.FileFilter` (use `Files.FileFilter`), and hid internal plumbing helpers (`with_raster_binding`, `surface_input`, `encode_a11y_announce`) from `Ui` while moving `announce_attr` to `Advanced.Primitives.announce_attr`.
+* Restructured `Advanced` into five nested sub-namespaces (`Advanced.Primitives`, `Advanced.Tokens`, `Advanced.Overlay`, `Advanced.Layout`, and `Advanced.Wire`), removing the empty top-level `Layout` and `Wire` sidebar entries from `roc docs`.
+* Added `When to use` / `Where to start` module headers across all exposed modules, common-first declaration ordering in `Ui`, `docs/search-config.tsv` for `roc docs`, a 3-tier module map in `docs/index.adoc`, and an automated `roc docs` hygiene check in `scripts/build.roc`.
+
+=== Windows UI Automation and AccessKit parity
+
+* Extended `host-scene` and `host-a11y` with `Header`, `TreeGrid`, and `RowHeader` roles, `row-span` / `col-span`, `multiselectable`, `a11y-stable-key`, live announcements (`Ui.announce`, `Announcement` `Assertive`, and automatic `a11y-announce` on `InfoBar` and field/picker validation), and expanded `on_a11y_action` (`Expand`/`Collapse`, selection actions) on menus and pickers.
+* Added `host/src/scene/uia_ext.rs` and a `ProviderHook` seam in the patched `accesskit_windows 0.35.3` crate for `UIA_LabeledByPropertyId`, `UIA_DescribedByPropertyId`, `Header`/`HeaderItem` sort direction, `IGridProvider`/`ITableProvider`, `ISelectionProvider`, `ExpandCollapse`, `IWindowProvider` (`IsModal`), `UIA_ControllerForPropertyId`, `UiaRaiseNotificationEvent` with `LiveRegionChanged` fallback, `IItemContainerProvider`/`IVirtualizedItemProvider` for 100k-row virtual collections, and multi-window/overlay focus continuity (`FocusBookmark` and `force_reannounce_focus`).
+* Promoted the headless Windows UI Automation probe (`tests/accessibility/run.ps1 -Mode Headless`, covering 11 targets including a 100k-row `virtual-grid` fixture) to an always-on PR CI gate.
+
+=== Tooling, examples, and fixes
+
+* Added `blueprint run example -- <name> [--dev] [--skip-host] [--target ...] [--config ...]` to build and launch a single example locally without rebuilding every example.
+* Added multi-resolution Fluent 2 app icons and manifests to the showcase examples, upgraded Blueprint to 0.14.1, and verified examples and the Reading List starter with Roc 0.1.0.
+* Fixed blank overlay popups caused by in-scene fallback layout insets, modal dialog compositing, fixed CSS grid bounds, `CustomPalette` tokens, and missing Zig runtime staging in `scripts/build.roc`.
