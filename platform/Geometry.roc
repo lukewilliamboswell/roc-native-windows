@@ -72,7 +72,8 @@ Geometry := {
 	## Build an immutable RGEO v1 Geometry from typed features.
 	##
 	## Features keep their input order; each feature's box spans all of its
-	## points, control points included.
+	## points, control points included. Rejects inputs above 1,000,000 features,
+	## 4,000,000 verbs or coordinate pairs, or 32 MiB encoded with `TooLarge`.
 	build : List(Feature) -> Try(Geometry, GeometryError)
 	build = |features| {
 		check_limits({ features: features.len(), verbs: 0, pairs: 0 })?
@@ -147,7 +148,10 @@ Geometry := {
 		Geometry.build($parsed)
 	}
 
-	## Validate prebuilt RGEO v1 bytes (e.g., produced by offline asset tooling).
+	## Validate prebuilt RGEO v1 bytes (for example, produced by offline asset
+	## tooling). Rejects buffers over 32 MiB, more than 8 LODs, more than
+	## 1,000,000 features, or more than 4,000,000 verbs or coordinate pairs
+	## with `TooLarge`.
 	from_bytes : List(U8) -> Try(Geometry, GeometryError)
 	from_bytes = |bytes| {
 		if bytes.take_first(4) != magic {
@@ -279,10 +283,8 @@ Geometry := {
 	## Direction of world +Y (`canvas-y`); `YUp` suits charts and maps.
 	CanvasYAxis : [YDown, YUp]
 
-	## Committed viewport relative to the fitted rest view (`canvas-viewport`).
-	## A world point `(x, y)` is drawn where the rest view draws
-	## `(x * scale_x + tx, y * scale_y + ty)`.
-	## Parameters for [Geometry.viewport_for_bounds].
+	## Parameters for [Geometry.viewport_for_bounds]. `padding_frac` defaults to
+	## `0.08` and clamps to `0.0..=0.45`; zoom clamps to `[min_zoom, max_zoom]`.
 	ViewportBoundsProps := {
 		home : WorldRect,
 		target : WorldRect,
@@ -295,6 +297,9 @@ Geometry := {
 		max_zoom : F32 ?? 256.0,
 	}
 
+	## Committed viewport relative to the fitted rest view (`canvas-viewport`).
+	## A world point `(x, y)` is drawn where the rest view draws
+	## `(x * scale_x + tx, y * scale_y + ty)`.
 	Viewport := {
 		tx : F32 ?? 0.0,
 		ty : F32 ?? 0.0,
@@ -312,10 +317,12 @@ Geometry := {
 		uniform = |tx, ty, scale| Viewport.{ tx, ty, scale_x: scale, scale_y: scale }
 	}
 
-	## Compute the [Viewport] that centres and fits `target` inside a canvas
+	## Compute the [Viewport] that centers and fits `target` inside a canvas
 	## whose rest world is `home` at logical DIP size `(canvas_w, canvas_h)`.
-	## Clamps uniform zoom to `[min_zoom, max_zoom]` and supports
-	## `Contain`/`Cover`/`Fill`/`NoFit` and `YUp`/`YDown`.
+	## Clamps uniform zoom to `[min_zoom, max_zoom]` and `padding_frac` to
+	## `0.0..=0.45`, supporting `Contain`, `Cover`, `Fill`, `NoFit`, `YUp`, and
+	## `YDown`. Returns `Viewport.rest` if `home` or canvas dimensions are
+	## non-positive or non-finite.
 	viewport_for_bounds : ViewportBoundsProps -> Viewport
 	viewport_for_bounds = |props| {
 		{ home, target, canvas_w, canvas_h, fit, y_axis, padding_frac, min_zoom, max_zoom } = props

@@ -4,9 +4,9 @@ import FluentOverlays
 import FluentPickers
 import Primitive
 
-## Platform-private enterprise form validation pipeline: Roc record-builder
-## applicative `Check(a)`, built-in field validators, per-field `FieldState` /
-## `FormMeta` lifecycle tracking, `focus_first_invalid`, `dirty_guard`, and
+## Platform-private form validation pipeline: Roc record-builder applicative
+## `Check(a)`, built-in field validators, per-field `FieldState` and `FormMeta`
+## lifecycle tracking, `focus_first_invalid`, `dirty_guard`, and
 ## `unsaved_changes_dialog`.
 FormsValidation := [].{
 
@@ -485,8 +485,8 @@ FormsValidation := [].{
 		on_cancel : HandlerOf(ctx, {}),
 	}
 
-	## Reusable Fluent 2 confirmation dialog (`FluentOverlays.hosted_dialog`) for
-	## unsaved-changes window close / route navigation prompts.
+	## Fluent 2 confirmation dialog for unsaved-changes window close and
+	## route-navigation prompts.
 	unsaved_changes_dialog : UnsavedChangesDialogProps(ctx) -> Elem(ctx)
 	unsaved_changes_dialog = |props| {
 		cancel_click = props.on_cancel.from_payload_by(Engine.const({}), |_, _| {})

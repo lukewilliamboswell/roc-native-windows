@@ -298,7 +298,8 @@ ChartCore := [].{
 			_ => 0.0
 		}
 
-		## Extend continuous domain bounds outward to crisp Wilkinson/decade boundaries.
+		## Extend continuous domain bounds outward to clean Wilkinson or decade
+		## boundaries (using at least 2 target ticks).
 		nice : Scale, U64 -> Scale
 		nice = |Scale.(inner), target_ticks| {
 			count = target_ticks.max(2)
@@ -738,8 +739,9 @@ ChartCore := [].{
 		clip : PlotFrame -> Canvas.LayerClip
 		clip = |frame| ClipRect(Geometry.WorldRect.{ x: frame.plot.x, y: frame.plot.y, w: frame.plot.w, h: frame.plot.h })
 
-		## Build screen-space gridlines, axis baseline/ticks, tabular tick labels,
-		## and optional axis title layers styled with `@viz.*` tokens (0 Roc turns on re-theme).
+		## Build screen-space gridlines, axis baseline and ticks, tabular tick
+		## labels, and optional axis title layers styled with `@viz.*` tokens so
+		## theme changes update on the host without a Roc turn.
 		axis_layers : PlotFrame, AxisSpec, Signal(ctx, List(Tick)) -> List(Canvas.Layer(ctx))
 		axis_layers = |frame, spec, ticks_sig| {
 			key_prefix = match spec.placement {
@@ -1236,8 +1238,8 @@ ChartCore := [].{
 		}
 	}
 
-	## Screen-space crosshair hairline and snapped series-point highlight rings
-	## (paints uncached above world layers with zero `LayerCaches` invalidation).
+	## Screen-space crosshair hairline and snapped series-point highlight rings.
+	## Paints uncached above world layers so cached world layers stay valid.
 	crosshair_layers : PlotFrame, Signal(ctx, CrosshairState), Signal(ctx, List({ y_dip : F32, token : Str })) -> List(Canvas.Layer(ctx))
 	crosshair_layers = |frame, state_sig, markers_sig| {
 		plot = frame.plot
@@ -1332,6 +1334,8 @@ ChartCore := [].{
 
 	## Convert a committed [BrushRange] inside `home` world bounds into a target
 	## [Canvas.Viewport] honoring `lock` (`Both`, `X`, or `Y`) for brush-to-zoom.
+	## Zoom clamps to `1.0..=256.0`; non-positive `home` bounds return
+	## `Canvas.viewport_rest`.
 	viewport_for_brush : BrushRange, Geometry.WorldRect, Canvas.AxisLock -> Canvas.Viewport
 	viewport_for_brush = |range, home, lock| {
 		hw = home.w.to_f64()
@@ -1446,7 +1450,7 @@ ChartCore := [].{
 		SeriesChannel.{ token, fallback_light, fallback_dark, dash, marker }
 	}
 
-	# --- Pure-Roc VectorScene IR & Deterministic SVG Export ---
+	# --- VectorScene IR & Deterministic SVG Export ---
 
 	## Stroke style for a pure [VectorPaint].
 	VectorStroke := {
@@ -1505,8 +1509,8 @@ ChartCore := [].{
 		is_eq : _
 	}
 
-	## Pure geometric scene IR consumed by [Core.emit_svg] and external PDF
-	## emitters such as `roc-pdf`.
+	## Signal-free geometric scene IR consumed by [Core.emit_svg] and
+	## external PDF emitters such as `roc-pdf`.
 	VectorScene := {
 		width : F32,
 		height : F32,
@@ -1527,8 +1531,10 @@ ChartCore := [].{
 		is_eq : _
 	}
 
-	## Emit standalone, deterministic, XML-escaped, WCAG-labelled SVG markup from
-	## a pure [VectorScene].
+	## Emit standalone, deterministic, XML-escaped SVG markup from a
+	## [VectorScene]. `precision` clamps to `6` decimal places; when
+	## `include_aria` is `True`, adds `role="img"`, `aria-label`, `<title>`, and
+	## `<desc>`.
 	emit_svg : VectorScene, SvgOptions -> Str
 	emit_svg = |scene, opts| {
 		prec = opts.precision.min(6)

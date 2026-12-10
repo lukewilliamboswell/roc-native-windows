@@ -7,7 +7,7 @@ import System
 
 ## Platform-private typed numeric input (`number_box`), exact fixed-point
 ## `Decimal` (`I128` mantissa + scale `0..=18`), locale-aware formatting and
-## parsing (consuming `System.LocaleInfo`), and bounded pure-Roc recursive-descent
+## parsing (consuming `System.LocaleInfo`), and bounded recursive-descent
 ## arithmetic expression evaluation (`+`, `-`, `*`, `/`, parens).
 FormsNumber := [].{
 
@@ -403,8 +403,8 @@ FormsNumber := [].{
 		Ok(Decimal.{ unscaled, scale: frac_len.to_u8_wrap() })
 	}
 
-	## Safe bounded pure-Roc recursive-descent arithmetic expression evaluator (`+`, `-`, `*`, `/`, parens).
-	## Enforces max token count (128) and max recursion depth (32) with exact `Decimal` math.
+	## Bounded recursive-descent arithmetic expression evaluator (`+`, `-`, `*`, `/`, parens).
+	## Enforces max token count (`128`) and max recursion depth (`32`) with exact `Decimal` math.
 	eval_expression_decimal : Str, LocaleNumberSpec -> Try(Decimal, NumberParseError)
 	eval_expression_decimal = |raw, locale| {
 		tokens = tokenize_expr(raw, locale)?
@@ -594,9 +594,9 @@ FormsNumber := [].{
 		AboveMax => "Value is above the maximum."
 	}
 
-	## Pure-Roc Fluent 2 enterprise `NumberBox` control: tabular numerals, right/end
-	## alignment, `SpinButton` a11y role, Up/Down/PageUp/PageDown + focused wheel
-	## stepping, optional `Inline`/`Compact` spin buttons, and arithmetic expression commit.
+	## Fluent 2 `NumberBox` control: tabular numerals, end alignment, `SpinButton`
+	## a11y role, `Up`/`Down`/`PageUp`/`PageDown` and focused wheel stepping,
+	## optional `Inline`/`Compact` spin buttons, and arithmetic expression commit.
 	number_box : Signal(ctx, NumberSelection), NumberBoxProps(ctx) -> Elem(ctx)
 	number_box = |value, props| Engine.state(
 		initial_number_local,

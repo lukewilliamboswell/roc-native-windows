@@ -357,9 +357,10 @@ FormsChoice := [].{
 
 	# --- Interactive Controls ---
 
-	## Pure-Roc Fluent 2 `AutoSuggestBox` with local fuzzy/prefix/substring filtering
-	## or `Engine.watch_latest` debounced async lookup, `OverlayBridge` flyout popup,
-	## `a11y-controls` / `a11y-active-descendant`, and Up/Down/Enter/Escape keyboard nav.
+	## Fluent 2 `AutoSuggestBox` with local fuzzy/prefix/substring filtering or
+	## `Engine.watch_latest` debounced async lookup, a floating flyout popup,
+	## `a11y-controls`/`a11y-active-descendant`, and `Up`/`Down`/`Enter`/`Escape`
+	## keyboard navigation.
 	auto_suggest_box : AutoSuggestBoxProps(ctx, k) -> Elem(ctx)
 	auto_suggest_box = |props| Engine.state(
 		{
@@ -644,9 +645,9 @@ FormsChoice := [].{
 		},
 	)
 
-	## Pure-Roc Fluent 2 searchable combo box supporting local or async `SuggestionSource`,
-	## rich option subtitles & group headers, clear button, `Alt+Down`/`F4` toggle, and
-	## revert-on-Escape/blur.
+	## Fluent 2 searchable combo box supporting local or async `SuggestionSource`,
+	## option subtitles and group headers, clear button, `Alt+Down`/`F4` toggle,
+	## and revert on `Escape` or blur.
 	searchable_combo_box : SearchableComboBoxProps(ctx, k) -> Elem(ctx)
 		where [k.is_eq : k, k -> Bool]
 	searchable_combo_box = |props| Engine.state(
@@ -877,9 +878,10 @@ FormsChoice := [].{
 		},
 	)
 
-	## Pure-Roc Fluent 2 multi-select `TagPicker` (`TokenizingTextBox`): inline
-	## dismissible chips, Backspace chip highlight/removal, delimiter paste splitting,
-	## `max_tags`, allowlist or freeform creation, and searchable popup list.
+	## Fluent 2 multi-select `TagPicker` (`TokenizingTextBox`): inline
+	## dismissible chips, `Backspace` chip highlight/removal, delimiter paste
+	## splitting, `max_tags`, allowlist or freeform creation, and a searchable
+	## popup list.
 	tag_picker : TagPickerProps(ctx, k) -> Elem(ctx)
 		where [k.is_eq : k, k -> Bool]
 	tag_picker = |props| Engine.state(

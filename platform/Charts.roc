@@ -8,12 +8,13 @@ import Primitive
 import SystemFacts
 import Ui
 
-## Pure-Roc Fluent 2 statistical charts, inline micro-charts, interactive legends,
+## Fluent 2 statistical charts, inline micro-charts, interactive legends,
 ## dashboard chart cards, and analytical primitives (`Charts.Core`).
 ##
-## **When to use:** Rendering KPI sparklines, line/area/bar/histogram/scatter/bubble/
-## donut/pie/heatmap/waterfall/box/Gantt charts, or composing custom analytical plots
-## with zero capability grants and zero-turn Fluent theme reactivity.
+## **When to use:** Rendering KPI sparklines, line, area, bar, histogram, scatter,
+## bubble, donut, pie, heatmap, waterfall, box, or Gantt charts, or composing
+## custom plots with automatic light, dark, and High Contrast theme updates and no
+## capability grants.
 ## **Where to start:** Mount a micro-chart (`Charts.sparkline`, `Charts.bullet_chart`)
 ## or core chart (`Charts.line_chart`, `Charts.bar_chart`, `Charts.donut_chart`),
 ## wrap it in `Charts.chart_card` with `Charts.legend`, or reach into `Charts.Core`
@@ -169,7 +170,8 @@ Charts := [].{
 		description : Ui.GraphicDescription(ctx) ?? Decorative,
 	}
 
-	## Compact vertical mini-bar strip with optional peak highlighting.
+	## Compact vertical mini-bar strip with an optional accent highlight on the
+	## maximum bar (`highlight_max`).
 	spark_bar : SparkBarProps(ctx) -> Elem(ctx)
 	spark_bar = |props| {
 		w_dip = width_dip_hint(props.width, 96.0)
@@ -211,7 +213,7 @@ Charts := [].{
 	}
 
 	## Stephen Few bullet graph with qualitative background bands (`@viz.seq.1..3`),
-	## actual value bar, and crisp 2 DIP target tick mark.
+	## an actual value bar, and a 2 DIP target tick mark.
 	bullet_chart : BulletProps(ctx) -> Elem(ctx)
 	bullet_chart = |props| {
 		w_dip = width_dip_hint(props.width, 200.0)
@@ -519,7 +521,7 @@ Charts := [].{
 	}
 
 	## Overlapping, stacked, or 100%-normalized area chart with theme-reactive
-	## alpha fills and crisp top boundary strokes.
+	## alpha fills and 2 DIP top boundary strokes.
 	area_chart : AreaChartProps(ctx) -> Elem(ctx)
 	area_chart = |props| {
 		w_dip = width_dip_hint(props.width, 640.0)
@@ -1474,8 +1476,9 @@ Charts := [].{
 		orientation : [HorizontalWrap, VerticalList] ?? HorizontalWrap,
 	}
 
-	## Interactive Fluent 2 legend rendering `@viz.*` swatches that toggle series
-	## visibility on click/Space/Enter and optionally solo a series.
+	## Interactive Fluent 2 legend rendering `@viz.*` swatches as focusable
+	## toggle buttons (`a11y-checked`) that invoke `on_toggle` on click, `Space`,
+	## or `Enter`.
 	legend : LegendProps(ctx) -> Elem(ctx)
 	legend = |props| {
 		render_item = |item_entry| {
@@ -1547,9 +1550,9 @@ Charts := [].{
 		legend : [NoLegend, Legend(Elem(ctx))] ?? NoLegend,
 	}
 
-	## Complete Fluent 2 dashboard chart frame: title, subtitle, action toolbar
-	## (Reset Zoom, Toggle Data Table, Copy PNG, Export SVG), chart slot,
-	## optional legend, and toggleable accessible [Canvas.data_table].
+	## Fluent 2 dashboard chart frame combining a title, optional subtitle,
+	## action toolbar (Reset zoom, Copy PNG when `canvas_reference` is set,
+	## Export SVG), chart slot, optional legend, and collapsible [Canvas.data_table].
 	chart_card : ChartCardProps(ctx), Elem(ctx) -> Elem(ctx)
 	chart_card = |props, chart_elem| {
 		var $actions = []
@@ -1670,9 +1673,9 @@ Charts := [].{
 		extra_layers : List(ExtraLayer(ctx)) ?? [],
 	}
 
-	## Composable plot frame escape hatch wrapping arbitrary caller-supplied
-	## [Canvas.Layer] entries with axes, plot clipping, zoom/brush chrome, and
-	## accessibility metadata (ideal for custom visuals and `roc-graph-layout`).
+	## Plot-frame container wrapping caller-supplied [Canvas.Layer] entries with
+	## optional axes, plot clipping, zoom/brush behavior, and accessibility
+	## metadata (for custom charts or packages such as `roc-graph-layout`).
 	custom_plot : CustomPlotProps(ctx), List(Canvas.Layer(ctx)) -> Elem(ctx)
 	custom_plot = |props, data_layers| {
 		w_dip = width_dip_hint(props.width, 640.0)
@@ -1704,7 +1707,7 @@ Charts := [].{
 		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, data_layers, axes, props.extra_layers)
 	}
 
-	# --- Pure VectorScene Export Builders (for ChartCore.emit_svg & roc-pdf) ---
+	# --- VectorScene Export Builders (for Charts.Core.emit_svg & roc-pdf) ---
 
 	## Props for [Charts.line_scene].
 	LineSceneProps := {
@@ -1718,8 +1721,8 @@ Charts := [].{
 		is_eq : _
 	}
 
-	## Build a pure, signal-free `Charts.Core.VectorScene` for a line chart so it
-	## can be exported directly to SVG (`Charts.Core.emit_svg`) or `roc-pdf`.
+	## Build a signal-free `Charts.Core.VectorScene` for a line chart, ready for
+	## `Charts.Core.emit_svg` or `roc-pdf`.
 	line_scene : LineSceneProps -> ChartCore.VectorScene
 	line_scene = |{ title, description, width, height, series, curve }| {
 		frame = ChartCore.PlotFrame.compute({ width, height })
@@ -1810,7 +1813,7 @@ Charts := [].{
 		is_eq : _
 	}
 
-	## Build a pure, signal-free `Charts.Core.VectorScene` for a grouped vertical bar chart.
+	## Build a signal-free `Charts.Core.VectorScene` for a grouped vertical bar chart.
 	bar_scene : BarSceneProps -> ChartCore.VectorScene
 	bar_scene = |{ title, description, width, height, categories, series }| {
 		frame = ChartCore.PlotFrame.compute({ width, height })

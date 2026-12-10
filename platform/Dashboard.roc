@@ -9,7 +9,7 @@ import Primitive
 import Ui
 
 ## Adaptive application shell, responsive breakpoints, density scoping, overlays,
-## executive KPI widgets, and interactive Fluent 2 status bar.
+## KPI widgets, and interactive Fluent 2 status bar.
 ##
 ## **When to use:** Building multi-pane desktop dashboards, toolbars, navigation
 ## shells, command palettes, slide-over drawers, passive toasts, KPI cards, gauges,
@@ -73,7 +73,7 @@ Dashboard := [].{
 	}
 
 	## Subscribe to discrete viewport breakpoint transitions via `Engine.media_changes`
-	## (zero Roc turns between crossings). Mount once inside the root view; calls
+	## without waking Roc between crossings. Mount once inside the root view; calls
 	## `on_change` only when the derived [Breakpoint] changes.
 	watch_breakpoint : WatchBreakpointProps(st) -> Elem(ctx)
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
@@ -198,9 +198,10 @@ Dashboard := [].{
 		}
 	}
 
-	## Responsive Fluent 2 `NavigationView` shell supporting `Expanded` (240 DIP pane),
-	## `Compact` (48 DIP icon rail with tooltips & group flyouts), and `Minimal`
-	## (hamburger top bar opening a left-anchored overlay drawer).
+	## Responsive Fluent 2 `NavigationView` shell supporting `Expanded` (`pane_width`,
+	## clamped to `180..=400` DIP, default `240`), `Compact` (48 DIP icon rail with
+	## tooltips and group flyouts), and `Minimal` (top hamburger bar opening a
+	## left-anchored overlay drawer).
 	navigation_view : NavigationViewProps(ctx), List(NavEntry(ctx)), Elem(ctx) -> Elem(ctx)
 	navigation_view = |props, entries, content| {
 		effective_mode = props.breakpoint.map(|bp| Dashboard.resolve_nav_mode(props.mode, bp))
@@ -1516,9 +1517,9 @@ Dashboard := [].{
 		fresh_map(sorted, |entry| entry.cmd)
 	}
 
-	## Modal fuzzy-search command palette (`Ctrl+K`) built on
-	## `FluentOverlays.hosted_dialog`, with live screen-reader result-count
-	## announcements (`a11y-announce`).
+	## Modal fuzzy-search command palette toggled by `Ctrl+K` (when
+	## `register_shortcut` is `True`), with keyboard result navigation and live
+	## screen-reader result-count announcements (`a11y-announce`).
 	command_palette : CommandPaletteProps(ctx) -> Elem(ctx)
 		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	command_palette = |props| {
@@ -1830,7 +1831,8 @@ Dashboard := [].{
 		footer : [NoFooter, Footer(Elem(ctx))] ?? NoFooter,
 	}
 
-	## Resolve the clamped DIP width of a [DrawerSize].
+	## Resolve a [DrawerSize] to DIPs: `Narrow` (`320`), `Standard` (`420`),
+	## `Wide` (`560`), or `Custom(w)` clamped to `260..=900`.
 	drawer_width_dip : DrawerSize -> U32
 	drawer_width_dip = |size| match size {
 		Narrow => 320
@@ -1839,7 +1841,9 @@ Dashboard := [].{
 		Custom(w) => w.max(260).min(900)
 	}
 
-	## Slide-over or inline inspector / filter `Drawer` docked to `Start` or `End`.
+	## Slide-over (`Overlay`) or flex (`Inline`) inspector/filter `Drawer` docked
+	## to `Start` or `End`. Closes on `Escape` and, in `Overlay` mode when
+	## `dismiss_on_outside` is `True`, on backdrop click.
 	drawer : DrawerProps(ctx), Elem(ctx) -> Elem(ctx)
 	drawer = |props, body| {
 		width = Dashboard.drawer_width_dip(props.size).to_f32()
@@ -2310,9 +2314,10 @@ Dashboard := [].{
 		anchor : ToastAnchor ?? BottomEnd,
 	}
 
-	## Passive click-through toast stack (`PickMode::NotPickable` backdrop,
-	## interactive cards, hover pause/resume, and automatic Proposal 06
-	## `a11y-announce` screen-reader notifications). Mount inside
+	## Passive click-through toast stack whose empty backdrop ignores pointer
+	## hits while individual toast cards stay interactive. Supports hover
+	## pause/resume and automatic screen-reader live announcements
+	## (`a11y-announce`). Mount inside
 	## `Ui.window({ toast_layer: ToastLayer(Dashboard.toast_stack(...)) }, content)`.
 	toast_stack : ToastStackProps(ctx) -> Elem(ctx)
 	toast_stack = |props| {
@@ -2740,8 +2745,8 @@ Dashboard := [].{
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 	}
 
-	## Executive Fluent 2 KPI metric card with tabular numerals, semantic trend
-	## pill, optional sparkline slot, and optional click drill-down.
+	## Fluent 2 KPI metric card with tabular numerals, semantic trend pill,
+	## optional sparkline slot, and optional click drill-down.
 	kpi_card : KpiCardProps(ctx) -> Elem(ctx)
 	kpi_card = |props| {
 		a11y_summary = { label: props.label, value: props.value, delta: props.delta }.Engine.Signal.map(
@@ -3094,8 +3099,8 @@ Dashboard := [].{
 		}
 	}
 
-	## Crisp DPI-independent circular or 240-degree speedometer gauge built on
-	## `Geometry.arc` with centered tabular readout and `Progress` UIA role.
+	## Vector circular (`Ring`) or 240-degree (`SemiCircle`) gauge built on
+	## `Geometry.arc` with a centered tabular readout and `Progress` UIA role.
 	gauge : GaugeProps(ctx) -> Elem(ctx)
 	gauge = |props| {
 		d = props.diameter.max(48).to_f32()

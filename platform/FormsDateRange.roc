@@ -5,10 +5,10 @@ import FluentPickers
 import FormsValidation
 import Primitive
 
-## Platform-private enterprise date-range and date-time pickers:
-## `DateRange`, 8 built-in `DateRangePreset`s (including leap-year & quarter
-## boundary handling), single/dual-month range calendar with hover preview and
-## `first_day_of_week`, `date_range_picker`, and combined `date_time_picker`.
+## Platform-private date-range and date-time pickers: `DateRange`, 8 built-in
+## `DateRangePreset`s (handling leap years and quarter boundaries), single- or
+## dual-month range calendar with hover preview and `first_day_of_week`,
+## `date_range_picker`, and combined `date_time_picker`.
 FormsDateRange := [].{
 
 	## Inclusive Gregorian date range guaranteed to satisfy `start <= end`.
@@ -258,8 +258,9 @@ FormsDateRange := [].{
 
 	# --- Interactive Controls ---
 
-	## Pure-Roc Fluent 2 `DateRangePicker` with preset rail, single/dual-month range
-	## calendar, hover range preview, `first_day_of_week`, blackout dates, and `Clear`/`Apply`.
+	## Fluent 2 `DateRangePicker` with a preset rail, single- or dual-month range
+	## calendar, hover range preview, `first_day_of_week`, blackout dates, and
+	## `Clear`/`Apply` actions.
 	date_range_picker : DateRangePickerProps(ctx) -> Elem(ctx)
 	date_range_picker = |props| Engine.state(
 		{

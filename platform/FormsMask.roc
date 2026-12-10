@@ -4,8 +4,8 @@ import FormsValidation
 import Primitive
 
 ## Platform-private pattern-masked text input (`masked_text_field`), mask
-## pattern compiler (`compile_mask`), enterprise presets, and caret-preserving
-## edit & paste reconciliation wired to Wave 1B-3's `selection-range` / `selection-change`.
+## pattern compiler (`compile_mask`), built-in presets, and caret-preserving
+## edit and paste reconciliation wired to `selection-range` / `selection-change`.
 FormsMask := [].{
 
 	## One slot of a compiled input mask.
@@ -46,7 +46,7 @@ FormsMask := [].{
 	## Error returned by `compile_mask`.
 	MaskError : [EmptyPattern, NoInputSlots, DanglingEscape]
 
-	## Pure-Roc edit reconciliation result.
+	## Edit reconciliation result.
 	MaskResult : {
 		## Raw unmasked slot characters (e.g. `"5551234567"`).
 		raw : Str,
@@ -147,7 +147,7 @@ FormsMask := [].{
 	mask_iso_date : MaskPattern
 	mask_iso_date = must_compile("####-##-##")
 
-	## Preset: Enterprise SKU `"UUU-####-**"`.
+	## Preset: Alphanumeric SKU `"UUU-####-**"`.
 	mask_sku : MaskPattern
 	mask_sku = must_compile("UUU-####-**")
 
@@ -262,9 +262,9 @@ FormsMask := [].{
 		on_commit : [NoHandler, Handle(HandlerOf(ctx, MaskResult))] ?? NoHandler,
 	}
 
-	## Pure-Roc Fluent 2 pattern-masked text field wired to `selection-range` /
-	## `selection-change` for smooth mid-string editing, literal-skipping Backspace,
-	## and formatted/unformatted paste.
+	## Fluent 2 pattern-masked text field wired to `selection-range` and
+	## `selection-change` for mid-string editing, literal-skipping `Backspace`,
+	## and formatted or unformatted paste.
 	masked_text_field : Signal(ctx, Str), MaskedTextFieldProps(ctx) -> Elem(ctx)
 	masked_text_field = |value, props| Engine.state(
 		{ focused: Bool.False, caret: 0.U64, requested_caret: Unset },

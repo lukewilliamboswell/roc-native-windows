@@ -63,7 +63,8 @@ GeoMap := [].{
 		AnchoredTooltip(AnchoredTooltipProps(ctx)),
 	]
 
-	## Scale bar display policy (forwarded to host-painted 0-turn `Canvas.ScaleBarConfig`).
+	## Scale bar display policy, forwarded to `Canvas.ScaleBarConfig` and updated
+	## by the host during pan and zoom without a Roc turn.
 	ScaleBarConfig : Canvas.ScaleBarConfig
 
 	## Named camera preset rendered as a jump chip in the top-left HUD slot.
@@ -131,10 +132,11 @@ GeoMap := [].{
 		test_id : Str ?? "",
 	}
 
-	## Render a complete interactive Fluent 2 thematic geographic map combining
+	## Render an interactive Fluent 2 thematic geographic map combining
 	## `Canvas.view`, `Canvas.hud` (jump chips, active selection count chip,
-	## zoom/reset controls, corner legend, attribution), host 0-turn `scale_bar`,
-	## optional `Ui.anchored_tooltip`, and optional `Canvas.with_table` twin.
+	## zoom and reset controls, corner legend, and attribution), a host-painted
+	## `scale_bar`, an optional `Ui.anchored_tooltip`, and an optional
+	## `Canvas.with_table` twin.
 	map : MapProps(ctx) -> Elem(ctx)
 		where [ctx.outside_rows : () -> Engine.OutsideRows(ctx)]
 	map = |props| {
@@ -372,7 +374,8 @@ GeoMap := [].{
 
 	## Resolve concrete RGBA swatches for a [PaletteSpec].
 	## `CategoricalTokens` resolves to the light-scheme `@viz.1`..`@viz.8` defaults
-	## for inspection/auditing; use `palette_mark_colors` for 0-turn token binding.
+	## for inspection and auditing; use `palette_mark_colors` for host-resolved
+	## token binding.
 	palette_colors : PaletteSpec -> List(Canvas.Rgba)
 	palette_colors = |spec| match spec {
 		ViridisLight => viridis_light_palette
@@ -384,8 +387,9 @@ GeoMap := [].{
 		Custom(colors) => colors
 	}
 
-	## Resolve [Canvas.MarkColor] swatches for a [PaletteSpec] (`CategoricalTokens`
-	## emits host-resolved `"@viz.1"`..`"@viz.8"` tokens for 0-turn re-theming).
+	## Resolve [Canvas.MarkColor] swatches for a [PaletteSpec]. `CategoricalTokens`
+	## emits host-resolved `"@viz.1"`..`"@viz.8"` tokens that re-theme without a
+	## Roc turn.
 	palette_mark_colors : PaletteSpec -> List(Canvas.MarkColor)
 	palette_mark_colors = |spec| match spec {
 		CategoricalTokens => [
@@ -571,7 +575,8 @@ GeoMap := [].{
 			palette,
 		)
 
-	## Redundant outline dash pattern mapped cleanly to `slot::STROKE_DASH` (slot 16).
+	## Outline dash pattern used as a redundant non-color visual cue (matching
+	## [GeoMap.dash_palette]).
 	DashStyle : [Solid, Dashed, Dotted, DashDot]
 
 	## Layer dash palette matching [DashStyle] indices `0..=3`.
@@ -891,8 +896,8 @@ GeoMap := [].{
 		a11y : Canvas.LayerA11y(ctx) ?? Unlabelled,
 	}
 
-	## Props for `MapLayer.FlowLines` (curved origin-destination quadratic Bézier arcs
-	## with per-flow `stroke_width` slot 15, `dash_index` slot 16, and arrowheads).
+	## Props for `MapLayer.FlowLines`: curved origin-destination quadratic Bézier
+	## arcs with per-flow stroke widths, dash styles, and optional arrowheads.
 	FlowLinesProps(ctx) := {
 		key : Str,
 		flows : Signal(ctx, List(FlowRecord)),
@@ -919,7 +924,7 @@ GeoMap := [].{
 		is_eq : _
 	}
 
-	## Optional centroid glyph atlas for `MapLayer.Coverage` (uses `symbol_index` slot 17).
+	## Optional centroid glyph atlas for `MapLayer.Coverage`.
 	CoverageAtlasProps(ctx) := {
 		geometry : Signal(ctx, Canvas.GeometrySource),
 		centroids_x : Signal(ctx, List(F32)),
@@ -1101,7 +1106,7 @@ linear_to_srgb = |linear| {
 	scaled.max(0).min(255).to_u8_wrap()
 }
 
-## Exact non-negative cube root via 10-step Newton iteration.
+## Non-negative cube root via 12-step Newton iteration.
 cbrt_f64 : F64 -> F64
 cbrt_f64 = |x| {
 	if x <= 0.0 {
@@ -1119,7 +1124,7 @@ cbrt_f64 = |x| {
 	$y
 }
 
-## Accurate `exp(-u)` for `u >= 0.0` via range reduction by `ln(2)` + 12-term Taylor series.
+## Accurate `exp(-u)` for `u >= 0.0` via range reduction by `ln(2)` and a 14-term Taylor series.
 exp_neg_f64 : F64 -> F64
 exp_neg_f64 = |u| {
 	if u <= 0.0 {
@@ -2343,7 +2348,7 @@ wire_table_activate = |table, feature_bounds, home_world, zoom_handler| match zo
 }
 
 # ---------------------------------------------------------------------------
-# Exhaustive Pure-Roc Expect Tests
+# Expect Tests
 
 geomap_mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
 geomap_mount_wire_bytes = |view| {
