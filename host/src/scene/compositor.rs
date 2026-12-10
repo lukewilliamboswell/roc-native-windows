@@ -33,8 +33,8 @@ use windows::Win32::Graphics::Dxgi::{
 use windows_core::{GUID, HRESULT, Interface};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, HDC, ReleaseDC, SetDIBitsToDevice,
-    WindowFromDC,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, HDC, ReleaseDC, SRCCOPY,
+    SetDIBitsToDevice, StretchDIBits, WindowFromDC,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::core::w;
@@ -932,6 +932,214 @@ fn blit_frame_to_dc(hdc: HDC, width: u32, height: u32, pixels: &[u8]) {
             DIB_RGB_COLORS,
         );
     }
+}
+
+/// Composite a premultiplied BGRA8 strip over opaque white paper (`#FFFFFF`)
+/// and blit it into a printer (or memory) `HDC` at the device rectangle for
+/// `band` via `StretchDIBits` (top-down 32bpp `BI_RGB` DIB).
+pub(crate) fn blit_print_band_to_dc(
+    hdc: HDC,
+    layout: &host_desktop::print_layout::PageLayout,
+    band: &host_desktop::print_layout::BandSlice,
+    premul_bgra: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Result<()> {
+    if hdc.is_null() {
+        return Err("null printer device context".to_owned());
+    }
+    if layout.target_width_px == 0 || band.height_px == 0 {
+        return Ok(());
+    }
+    if !composite_premul_over_backdrop(
+        layout.target_width_px,
+        band.height_px,
+        premul_bgra,
+        &ChildBackdrop::Solid([0xFF, 0xFF, 0xFF]),
+        scratch,
+    ) {
+        return Err("print band pixel buffer length mismatch".to_owned());
+    }
+    blit_opaque_band_to_dc(hdc, layout, band, scratch)
+}
+
+/// Blit an already-opaque white-composited top-down 32bpp BGRA8 strip to `hdc`.
+fn blit_opaque_band_to_dc(
+    hdc: HDC,
+    layout: &host_desktop::print_layout::PageLayout,
+    band: &host_desktop::print_layout::BandSlice,
+    opaque_bgra: &[u8],
+) -> Result<()> {
+    let expected = (layout.target_width_px as usize)
+        .checked_mul(band.height_px as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "print band dimensions overflowed".to_owned())?;
+    if opaque_bgra.len() != expected {
+        return Err("opaque print band length mismatch".to_owned());
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: i32::try_from(layout.target_width_px)
+                .map_err(|_| "print band width overflowed i32".to_owned())?,
+            // Negative height selects a top-down DIB matching `vello_cpu` row order.
+            biHeight: -i32::try_from(band.height_px)
+                .map_err(|_| "print band height overflowed i32".to_owned())?,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..BITMAPINFOHEADER::default()
+        },
+        bmiColors: Default::default(),
+    };
+    let dest_x = i32::try_from(layout.device_dest_x_px)
+        .map_err(|_| "print dest x overflowed i32".to_owned())?;
+    let dest_y =
+        i32::try_from(band.device_y_px).map_err(|_| "print dest y overflowed i32".to_owned())?;
+    let dest_w = i32::try_from(layout.device_dest_width_px)
+        .map_err(|_| "print dest width overflowed i32".to_owned())?;
+    let dest_h = i32::try_from(band.device_height_px)
+        .map_err(|_| "print dest height overflowed i32".to_owned())?;
+    let src_w = i32::try_from(layout.target_width_px)
+        .map_err(|_| "print src width overflowed i32".to_owned())?;
+    let src_h =
+        i32::try_from(band.height_px).map_err(|_| "print src height overflowed i32".to_owned())?;
+    // SAFETY: `opaque_bgra` has exact length `target_width_px * band.height_px * 4`
+    // and remains valid across `StretchDIBits`.
+    let scanlines = unsafe {
+        StretchDIBits(
+            hdc,
+            dest_x,
+            dest_y,
+            dest_w,
+            dest_h,
+            0,
+            0,
+            src_w,
+            src_h,
+            opaque_bgra.as_ptr().cast(),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        )
+    };
+    if scanlines == 0 {
+        return Err("StretchDIBits failed while spooling print band".to_owned());
+    }
+    Ok(())
+}
+
+/// Rasterize `scene` (laid out at `content_size_dip` inside wrapper root
+/// `wrapper_root`) into horizontal strips of at most `band_height_px` pixels,
+/// composite each strip onto opaque white paper, and blit it into `hdc` via
+/// `StretchDIBits`.
+///
+/// The caller may pass `cancel_check` to abort cleanly between bands when a
+/// print job is cancelled.
+pub(crate) fn paint_scene_to_printer_dc<F>(
+    hdc: HDC,
+    scene: &mut Scene,
+    wrapper_root: host_scene::NodeId,
+    content_size_dip: (f32, f32),
+    layout: &host_desktop::print_layout::PageLayout,
+    band_height_px: u32,
+    mut cancel_check: F,
+) -> Result<bool>
+where
+    F: FnMut() -> bool,
+{
+    let bands = host_desktop::print_layout::slice_bands(layout, band_height_px)
+        .map_err(|e| e.to_string())?;
+    let band_w = u16::try_from(layout.target_width_px)
+        .map_err(|_| "print render width exceeds u16::MAX".to_owned())?;
+    let max_band_h = u16::try_from(band_height_px.min(layout.target_height_px).max(1))
+        .map_err(|_| "print band height exceeds u16::MAX".to_owned())?;
+    let render_scale_x = (f64::from(layout.render_dpi_x) / host_desktop::print_layout::DIP_PER_INCH)
+        .max(0.25) as f32;
+    let y_aspect = f64::from(layout.render_dpi_y) / f64::from(layout.render_dpi_x.max(1));
+
+    // Perform initial layout once at the content's logical size and render DPI.
+    scene.layout(
+        content_size_dip.0.max(1.0),
+        content_size_dip.1.max(1.0),
+        render_scale_x,
+    );
+
+    let mut renderer = SceneRenderer::new(band_w.max(1), max_band_h);
+    let mut scratch = Vec::new();
+    for band in &bands {
+        if cancel_check() {
+            return Ok(false);
+        }
+        let bh = u16::try_from(band.height_px)
+            .map_err(|_| "print band height exceeds u16::MAX".to_owned())?;
+        let tx = layout.offset_x_dip;
+        let ty = (layout.offset_y_dip - band.y_offset_dip) * y_aspect;
+        let sx = layout.scale;
+        let sy = layout.scale * y_aspect;
+        let transform = format!("origin(0,0) translate({tx:.4},{ty:.4}) scale({sx:.6},{sy:.6})");
+        scene.set_attr(wrapper_root, "transform", &transform);
+        let frame = renderer.render_bgra_premul(scene, band_w, bh);
+        blit_print_band_to_dc(hdc, layout, band, &frame.pixels, &mut scratch)?;
+    }
+    Ok(true)
+}
+
+/// Rasterize `scene` (laid out at `content_size_dip` inside `wrapper_root`)
+/// into a single full white-paper BGRA8 buffer at `(layout.target_width_px,
+/// layout.target_height_px)` using the exact same banded pipeline as
+/// `paint_scene_to_printer_dc` (used by deterministic spec print assertions).
+pub(crate) fn render_scene_page_white_bgra(
+    scene: &mut Scene,
+    wrapper_root: host_scene::NodeId,
+    content_size_dip: (f32, f32),
+    layout: &host_desktop::print_layout::PageLayout,
+    band_height_px: u32,
+) -> Result<Vec<u8>> {
+    let bands = host_desktop::print_layout::slice_bands(layout, band_height_px)
+        .map_err(|e| e.to_string())?;
+    let band_w = u16::try_from(layout.target_width_px)
+        .map_err(|_| "print render width exceeds u16::MAX".to_owned())?;
+    let max_band_h = u16::try_from(band_height_px.min(layout.target_height_px).max(1))
+        .map_err(|_| "print band height exceeds u16::MAX".to_owned())?;
+    let render_scale_x = (f64::from(layout.render_dpi_x) / host_desktop::print_layout::DIP_PER_INCH)
+        .max(0.25) as f32;
+    let y_aspect = f64::from(layout.render_dpi_y) / f64::from(layout.render_dpi_x.max(1));
+
+    scene.layout(
+        content_size_dip.0.max(1.0),
+        content_size_dip.1.max(1.0),
+        render_scale_x,
+    );
+
+    let total_bytes = (layout.target_width_px as usize)
+        .checked_mul(layout.target_height_px as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "spec print page buffer overflowed".to_owned())?;
+    let mut page = Vec::with_capacity(total_bytes);
+    let mut renderer = SceneRenderer::new(band_w.max(1), max_band_h);
+    let mut scratch = Vec::new();
+    for band in &bands {
+        let bh = u16::try_from(band.height_px)
+            .map_err(|_| "print band height exceeds u16::MAX".to_owned())?;
+        let tx = layout.offset_x_dip;
+        let ty = (layout.offset_y_dip - band.y_offset_dip) * y_aspect;
+        let sx = layout.scale;
+        let sy = layout.scale * y_aspect;
+        let transform = format!("origin(0,0) translate({tx:.4},{ty:.4}) scale({sx:.6},{sy:.6})");
+        scene.set_attr(wrapper_root, "transform", &transform);
+        let frame = renderer.render_bgra_premul(scene, band_w, bh);
+        if !composite_premul_over_backdrop(
+            layout.target_width_px,
+            band.height_px,
+            &frame.pixels,
+            &ChildBackdrop::Solid([0xFF, 0xFF, 0xFF]),
+            &mut scratch,
+        ) {
+            return Err("spec print band length mismatch".to_owned());
+        }
+        page.extend_from_slice(&scratch);
+    }
+    Ok(page)
 }
 
 /// Ensure `null` import stays unused-free if needed on future refactors.

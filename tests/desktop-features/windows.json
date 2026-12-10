@@ -1,0 +1,7 @@
+{
+  "id": "org.roc-lang.test.desktop-features",
+  "version": "0.1.0",
+  "publisher": "Roc Native Windows",
+  "display_name": "Desktop Features Test",
+  "aumid": "Roc.DesktopFeatures"
+}

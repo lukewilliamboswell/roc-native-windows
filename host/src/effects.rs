@@ -29,9 +29,9 @@ mod workers;
 
 use host_policy::grants::Feature;
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -336,6 +336,11 @@ pub(crate) enum ModalDialog {
         owner: HWND,
         message: String,
     },
+    Print {
+        owner: HWND,
+        id: u32,
+        job: crate::print::PreparedPrintJob,
+    },
 }
 
 pub(crate) struct FileHandles(Vec<u64>);
@@ -382,13 +387,20 @@ pub(crate) enum ModalOutcome {
         owner: HWND,
         job: files::SaveJob,
     },
+    Print {
+        id: u32,
+        job: crate::print::PreparedPrintJob,
+        outcome: crate::print::DialogOutcome,
+    },
     Canceled,
 }
 
 impl ModalDialog {
     pub(crate) fn ask_id(&self) -> Option<u32> {
         match *self {
-            Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } => Some(id),
+            Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } | Self::Print { id, .. } => {
+                Some(id)
+            }
             Self::Open { .. }
             | Self::Folder { .. }
             | Self::Save { .. }
@@ -403,6 +415,7 @@ impl ModalDialog {
             Self::Folder { .. } | Self::FolderAsk { .. } => "folder picker",
             Self::Save { .. } => "Save As dialog",
             Self::SaveError { .. } => "save error message box",
+            Self::Print { .. } => "print dialog",
         }
     }
 
@@ -413,6 +426,11 @@ impl ModalDialog {
         if let Self::SaveError { owner, message } = self {
             show_save_error(owner, &message);
             return Ok(ModalOutcome::Canceled);
+        }
+        if let Self::Print { owner, id, job } = self {
+            let outcome = crate::print::open_dialog_via_vtable(owner, &job)
+                .unwrap_or(crate::print::DialogOutcome::PrinterUnavailable);
+            return Ok(ModalOutcome::Print { id, job, outcome });
         }
         let operations = file_operations()?;
         match self {
@@ -523,7 +541,7 @@ impl ModalDialog {
                 Some(job) => ModalOutcome::Save { owner, job },
                 None => ModalOutcome::Canceled,
             }),
-            Self::SaveError { .. } => unreachable!(),
+            Self::SaveError { .. } | Self::Print { .. } => unreachable!(),
         }
     }
 }
@@ -729,6 +747,8 @@ pub(crate) struct SpecOptions {
     pub(crate) regional: crate::spec::regional::Regional,
     pub(crate) machine_id: Option<String>,
     pub(crate) worker_limit: usize,
+    pub(crate) launch_url: Option<String>,
+    pub(crate) launch_files: Vec<PathBuf>,
 }
 
 pub(crate) struct SpecState {
@@ -737,6 +757,8 @@ pub(crate) struct SpecState {
     pub(crate) clipboard_writes: usize,
     pub(crate) clipboard_text: String,
     pub(crate) clipboard_busy: bool,
+    pub(crate) notifications: crate::notifications::VirtualNotificationSink,
+    pub(crate) printer: crate::print::SpecPrinter,
 }
 
 impl SpecState {
@@ -755,6 +777,8 @@ impl SpecState {
             clipboard_writes: 0,
             clipboard_text: String::new(),
             clipboard_busy: false,
+            notifications: crate::notifications::VirtualNotificationSink::default(),
+            printer: crate::print::SpecPrinter::default(),
         }
     }
 }
@@ -790,6 +814,12 @@ pub(crate) struct Effects {
     media_snapshot: MediaSnapshot,
     /// Active `Engine.media_changes` subscriptions (kind 16, edge-triggered only).
     media_subs: HashMap<u32, MediaSub>,
+    /// Active `Notifications.events` subscriptions (kind 211).
+    notification_subs: BTreeSet<u32>,
+    /// Active `SingleInstance.activations` subscriptions (kind 224).
+    single_instance_subs: BTreeSet<u32>,
+    /// Application display name used for unpackaged AUMID registration.
+    display_name: String,
     /// The delivery queues of open streaming requests (kind 184).
     streams: streams::Streams,
     timers: HashMap<u32, Timer>,
@@ -839,6 +869,9 @@ impl Effects {
             capacity_subs: HashMap::new(),
             media_snapshot: MediaSnapshot::default(),
             media_subs: HashMap::new(),
+            notification_subs: BTreeSet::new(),
+            single_instance_subs: BTreeSet::new(),
+            display_name: String::new(),
             streams: streams::Streams::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
@@ -855,6 +888,10 @@ impl Effects {
             kinds: HashMap::new(),
             pool: pool::Pool::new(lower_worker_thread_priority),
         })
+    }
+
+    pub(crate) fn declarations(&self) -> &Declarations {
+        &self.declarations
     }
 
     pub(crate) fn media_snapshot(&self) -> MediaSnapshot {
@@ -1590,6 +1627,8 @@ impl Effects {
         let timer = self.timers.remove(&id);
         let cap_sub = self.capacity_subs.remove(&id).is_some();
         let media_sub = self.media_subs.remove(&id).is_some();
+        let notif_sub = self.notification_subs.remove(&id);
+        let si_sub = self.single_instance_subs.remove(&id);
         self.streams.close(id);
         let worker_cancelled = self
             .workers
@@ -1600,6 +1639,8 @@ impl Effects {
                 || timer.is_some()
                 || cap_sub
                 || media_sub
+                || notif_sub
+                || si_sub
                 || worker_cancelled
                 || self.flights.contains_key(&id))
         {
@@ -2232,6 +2273,180 @@ impl Effects {
             18 => {
                 reader.string()?;
             }
+            crate::notifications::KIND_SEND => {
+                if !handles.is_empty() {
+                    return Err("notification send takes no handles".into());
+                }
+                let raw = reader.raw(reader.rest().len())?;
+                let req = crate::notifications::decode_send_request(raw)?;
+                let Some(app_id) = crate::grants::notifications_app_id()
+                    .filter(|_| crate::notifications::is_installed())
+                else {
+                    self.answer(id, crate::notifications::not_permitted_answer());
+                    return Ok(());
+                };
+                if let Some(spec) = &mut self.spec {
+                    let ans = spec.notifications.send(req);
+                    self.answer(id, ans);
+                    return Ok(());
+                }
+                let Some(job) = crate::notifications::make_live_send_job(
+                    app_id,
+                    self.display_name.clone(),
+                    req,
+                ) else {
+                    self.answer(id, crate::notifications::not_permitted_answer());
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 15_000,
+                        timed_out: crate::notifications::err_answer(8),
+                        finish_on_cancel: false,
+                        unavailable: crate::notifications::refused_answer(),
+                    },
+                    move |_, _| Outcome::Bytes(job()),
+                );
+            }
+            crate::notifications::KIND_DISMISS => {
+                if !handles.is_empty() {
+                    return Err("notification dismiss takes no handles".into());
+                }
+                let raw = reader.raw(reader.rest().len())?;
+                let req = crate::notifications::decode_dismiss_request(raw)?;
+                let Some(app_id) = crate::grants::notifications_app_id()
+                    .filter(|_| crate::notifications::is_installed())
+                else {
+                    self.answer(id, crate::notifications::not_permitted_answer());
+                    return Ok(());
+                };
+                if let Some(spec) = &mut self.spec {
+                    let ans = spec.notifications.dismiss(req);
+                    self.answer(id, ans);
+                    return Ok(());
+                }
+                let Some(job) = crate::notifications::make_live_dismiss_job(
+                    app_id,
+                    self.display_name.clone(),
+                    req,
+                ) else {
+                    self.answer(id, crate::notifications::not_permitted_answer());
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 15_000,
+                        timed_out: crate::notifications::err_answer(8),
+                        finish_on_cancel: false,
+                        unavailable: crate::notifications::refused_answer(),
+                    },
+                    move |_, _| Outcome::Bytes(job()),
+                );
+            }
+            crate::notifications::KIND_CLEAR_ALL => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err("notification clear_all takes no payload or handles".into());
+                }
+                let Some(app_id) = crate::grants::notifications_app_id()
+                    .filter(|_| crate::notifications::is_installed())
+                else {
+                    self.answer(id, crate::notifications::not_permitted_answer());
+                    return Ok(());
+                };
+                if let Some(spec) = &mut self.spec {
+                    let ans = spec.notifications.clear_all();
+                    self.answer(id, ans);
+                    return Ok(());
+                }
+                let Some(job) = crate::notifications::make_live_clear_all_job(
+                    app_id,
+                    self.display_name.clone(),
+                ) else {
+                    self.answer(id, crate::notifications::not_permitted_answer());
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 15_000,
+                        timed_out: crate::notifications::err_answer(8),
+                        finish_on_cancel: false,
+                        unavailable: crate::notifications::refused_answer(),
+                    },
+                    move |_, _| Outcome::Bytes(job()),
+                );
+            }
+            crate::notifications::KIND_EVENTS => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err(
+                        "notification events subscription takes no payload or handles".into(),
+                    );
+                }
+                if !crate::notifications::is_installed()
+                    || crate::grants::notifications_app_id().is_none()
+                {
+                    self.answer(id, crate::notifications::not_permitted_answer());
+                    return Ok(());
+                }
+                self.notification_subs.insert(id);
+                if self.request == Some((id, crate::notifications::KIND_EVENTS)) {
+                    self.request = None;
+                }
+            }
+            crate::notifications::KIND_STATUS => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err("notification status takes no payload or handles".into());
+                }
+                let Some(app_id) = crate::grants::notifications_app_id()
+                    .filter(|_| crate::notifications::is_installed())
+                else {
+                    self.answer(id, crate::notifications::not_permitted_answer());
+                    return Ok(());
+                };
+                if let Some(spec) = &self.spec {
+                    let status = spec.notifications.status();
+                    self.answer(id, crate::notifications::status_answer(status));
+                    return Ok(());
+                }
+                let Some(job) =
+                    crate::notifications::make_live_status_job(app_id, self.display_name.clone())
+                else {
+                    self.answer(id, crate::notifications::not_permitted_answer());
+                    return Ok(());
+                };
+                self.spawn(
+                    id,
+                    WorkOptions {
+                        timeout: 15_000,
+                        timed_out: crate::notifications::status_answer(
+                            crate::notifications::NotificationStatus::Unavailable,
+                        ),
+                        finish_on_cancel: false,
+                        unavailable: crate::notifications::refused_answer(),
+                    },
+                    move |_, _| Outcome::Bytes(job()),
+                );
+            }
+            crate::single_instance::KIND_ACTIVATIONS => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err(
+                        "single-instance activations subscription takes no payload or handles"
+                            .into(),
+                    );
+                }
+                if !crate::single_instance::is_installed()
+                    || crate::grants::single_instance_app_id().is_none()
+                {
+                    self.answer(id, crate::single_instance::not_permitted_answer());
+                    return Ok(());
+                }
+                self.single_instance_subs.insert(id);
+                if self.request == Some((id, crate::single_instance::KIND_ACTIVATIONS)) {
+                    self.request = None;
+                }
+            }
             _ => return Err(format!("unsupported effect kind {kind}")),
         }
         Ok(())
@@ -2431,8 +2646,212 @@ impl Effects {
                 }
             }
             ModalOutcome::Save { owner, job } => self.spawn_save_job(owner, job),
+            ModalOutcome::Print { id, job, outcome } => {
+                if active == Some((id, true)) {
+                    return Ok(());
+                }
+                match outcome {
+                    crate::print::DialogOutcome::Cancelled => {
+                        self.answer(id, crate::print::cancelled_answer());
+                    }
+                    crate::print::DialogOutcome::PrinterUnavailable => {
+                        self.answer(id, crate::print::unavailable_answer());
+                    }
+                    crate::print::DialogOutcome::PageRangeInvalid => {
+                        self.answer(id, crate::print::page_range_invalid_answer());
+                    }
+                    crate::print::DialogOutcome::Print(choice) => {
+                        let Some(spool) = crate::print::make_spool_job_via_vtable(job, choice)
+                        else {
+                            self.answer(id, crate::print::not_permitted_answer());
+                            return Ok(());
+                        };
+                        self.spawn(
+                            id,
+                            WorkOptions {
+                                timeout: 0,
+                                timed_out: Vec::new(),
+                                finish_on_cancel: false,
+                                unavailable: crate::print::refused_answer(),
+                            },
+                            move |stop, _| Outcome::Bytes(spool(stop)),
+                        );
+                    }
+                }
+                Ok(())
+            }
             ModalOutcome::Canceled => Ok(()),
         }
+    }
+
+    /// Record the application display name used for unpackaged AUMID registration.
+    pub(crate) fn set_display_name(&mut self, name: String) {
+        self.display_name = name;
+    }
+
+    /// Prepare a `Print.scene` (216) or `Print.pages` (217) service request on
+    /// the UI thread. In `--test` mode, executes immediately against `SpecPrinter`;
+    /// in live mode returns `Ok(Some(ModalDialog::Print { .. }))`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_print(
+        &mut self,
+        id: u32,
+        kind: u16,
+        owner: HWND,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+        tree: &crate::wire::Tree,
+        screen_tokens: &crate::scene::tokens::SceneTokens,
+        default_viewport_dip: (f32, f32),
+    ) -> Result<Option<ModalDialog>> {
+        if !handles.is_empty() {
+            return Err("print request takes no handles".into());
+        }
+        let raw = reader.raw(reader.rest().len())?;
+        let decoded = match kind {
+            crate::print::KIND_SCENE => crate::print::decode_scene_request(raw),
+            crate::print::KIND_PAGES => crate::print::decode_pages_request(raw),
+            _ => return Err(format!("unsupported print effect kind {kind}")),
+        };
+        let req = match decoded {
+            Ok(req) => req,
+            Err(err) if err.starts_with("too_many_pages:") => {
+                self.answer(
+                    id,
+                    crate::print::too_many_pages_answer(
+                        host_desktop::print_layout::MAX_PRINT_PAGES,
+                    ),
+                );
+                return Ok(None);
+            }
+            Err(err) if err == "invalid_target" => {
+                self.answer(id, crate::print::invalid_target_answer());
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        if !crate::print::is_installed() {
+            self.answer(id, crate::print::not_permitted_answer());
+            return Ok(None);
+        }
+        let job =
+            match crate::print::prepare_print_job(req, tree, screen_tokens, default_viewport_dip) {
+                Ok(job) => job,
+                Err(err_ans) => {
+                    self.answer(id, err_ans);
+                    return Ok(None);
+                }
+            };
+        if let Some(spec) = &mut self.spec {
+            let ans = spec.printer.run(job);
+            self.answer(id, ans);
+            return Ok(None);
+        }
+        Ok(Some(ModalDialog::Print { owner, id, job }))
+    }
+
+    /// Mint read-only `Engine.File` handles for cold-start Boot Section 16 or
+    /// warm-start `SingleInstance.activations`. Only mints when
+    /// `declarations.accept_launch_files` and `Grants.files` are both active.
+    pub(crate) fn mint_launch_files(
+        &self,
+        paths: &[String],
+        extra_refused: u64,
+    ) -> (Vec<u8>, FileHandles) {
+        if !self.declarations.accept_launch_files || FILES.get().is_none() {
+            let total_refused = extra_refused
+                .saturating_add(paths.len() as u64)
+                .min(u64::from(u32::MAX)) as u32;
+            let mut record = Vec::with_capacity(8);
+            record.extend_from_slice(&0u32.to_le_bytes());
+            record.extend_from_slice(&total_refused.to_le_bytes());
+            return (record, FileHandles::new(Vec::new()));
+        }
+        let mut entries = Vec::new();
+        let mut refused = extra_refused;
+        let cap = files::remaining_handles();
+        for p in paths {
+            if entries.len() >= cap {
+                refused = refused.saturating_add(1);
+                continue;
+            }
+            match files::Entry::open_picked(Path::new(p)) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => refused = refused.saturating_add(1),
+            }
+        }
+        let accepted = entries.len() as u32;
+        let refused_u32 = refused.min(u64::from(u32::MAX)) as u32;
+        let mut record = Vec::new();
+        record.extend_from_slice(&accepted.to_le_bytes());
+        record.extend_from_slice(&refused_u32.to_le_bytes());
+        match files::mint_entries(entries, &mut record) {
+            Some(handles) => (record, FileHandles::new(handles)),
+            None => {
+                let all_refused = refused
+                    .saturating_add(u64::from(accepted))
+                    .min(u64::from(u32::MAX)) as u32;
+                let mut fallback = Vec::with_capacity(8);
+                fallback.extend_from_slice(&0u32.to_le_bytes());
+                fallback.extend_from_slice(&all_refused.to_le_bytes());
+                (fallback, FileHandles::new(Vec::new()))
+            }
+        }
+    }
+
+    /// Poll live WinRT and virtual-sink notification events and deliver them to
+    /// all active `Notifications.events` subscriptions. Returns `true` if any
+    /// foreground toast activation arrived.
+    pub(crate) fn poll_desktop_events(&mut self) -> bool {
+        let mut events = crate::notifications::poll_live_events();
+        if let Some(spec) = &mut self.spec {
+            events.extend(spec.notifications.drain_events());
+        }
+        let mut foreground = false;
+        let subs: Vec<u32> = self.notification_subs.iter().copied().collect();
+        for ev in events {
+            if matches!(
+                ev,
+                crate::notifications::NotificationEvent::Activated {
+                    foreground: true,
+                    ..
+                }
+            ) {
+                foreground = true;
+            }
+            let encoded = ev.encode_answer();
+            for &sub_id in &subs {
+                self.answer(sub_id, encoded.clone());
+            }
+        }
+        foreground
+    }
+
+    /// Deliver a forwarded single-instance activation (from live `WM_COPYDATA`
+    /// or spec `(second-instance ...)`) to every active `SingleInstance.activations`
+    /// subscription.
+    pub(crate) fn deliver_single_instance_activation(
+        &mut self,
+        url: Option<&str>,
+        file_paths: &[String],
+        extra_refused: u64,
+    ) -> Result<()> {
+        let subs: Vec<u32> = self.single_instance_subs.iter().copied().collect();
+        if subs.is_empty() {
+            return Ok(());
+        }
+        for sub_id in subs {
+            let (files_body, handles) = self.mint_launch_files(file_paths, extra_refused);
+            let record =
+                crate::single_instance::encode_activation_answer(url, &files_body, handles.len());
+            let raw_handles = handles.take();
+            if raw_handles.is_empty() {
+                self.answer(sub_id, record);
+            } else {
+                self.send_files(EFFECT_NODE, sub_id, record, raw_handles)?;
+            }
+        }
+        Ok(())
     }
 
     /// Decode a programmatic file or folder picker service ask (kinds 59 and 60).
@@ -2846,6 +3265,8 @@ mod tests {
             regional: Default::default(),
             machine_id: None,
             worker_limit,
+            launch_url: None,
+            launch_files: Vec::new(),
         }
     }
 
@@ -3209,6 +3630,8 @@ mod tests {
             regional: Default::default(),
             machine_id: None,
             worker_limit: 1,
+            launch_url: None,
+            launch_files: Vec::new(),
         }));
         effects.spec_mut().unwrap().clipboard_busy = true;
         let mut request = Reader::new(b"\x01\0\0\0a\x00\x55");

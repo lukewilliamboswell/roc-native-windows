@@ -80,6 +80,25 @@ impl Startup {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WindowVisibility {
+    #[default]
+    Visible,
+    Hidden,
+    Minimized,
+}
+
+impl WindowVisibility {
+    fn read(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            None | Some("visible") => Ok(Self::Visible),
+            Some("hidden") => Ok(Self::Hidden),
+            Some("minimized") => Ok(Self::Minimized),
+            Some(_) => Err("invalid window visibility declaration".into()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Declaration {
     id: Key,
@@ -89,6 +108,8 @@ struct Declaration {
     title: Title,
     request: Option<Key>,
     startup: Startup,
+    visibility: WindowVisibility,
+    tray: Option<Key>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -433,6 +454,9 @@ impl WindowPlan {
                 if tag == "ui-status-bar" {
                     self.dependencies
                         .extend(elements(tree, child).map(|(part, _)| part));
+                } else if tag == "ui-tray" {
+                    self.dependencies
+                        .extend(elements(tree, child).map(|(part, _)| part));
                 }
             }
         }
@@ -496,7 +520,9 @@ fn declare_window(
     wrapper: Option<Key>,
     managed: bool,
 ) -> Result<Declaration> {
-    let content = WindowDeclaration::read(tree, wrapper, ROOT)?.content;
+    let chrome = WindowDeclaration::read(tree, wrapper, ROOT)?;
+    let content = chrome.content;
+    let tray = chrome.tray;
     let title = match wrapper.and_then(|key| tree.node(key).attr("window-title")) {
         None | Some("app") => Title::App,
         Some(raw) if raw.starts_with("text:") => Title::Text(raw[5..].into()),
@@ -511,6 +537,8 @@ fn declare_window(
         wrapper.and_then(|key| tree.node(key).attr("startup-state")),
         wrapper.and_then(|key| tree.node(key).attr("startup-size")),
     )?;
+    let visibility =
+        WindowVisibility::read(wrapper.and_then(|key| tree.node(key).attr("window-visibility")))?;
     Ok(Declaration {
         id,
         wrapper,
@@ -519,6 +547,8 @@ fn declare_window(
         title,
         request,
         startup,
+        visibility,
+        tray,
     })
 }
 
@@ -539,6 +569,8 @@ fn declare_dialog(tree: &Tree, key: Key, body: Key, owner: Key) -> Result<Declar
         title,
         request,
         startup: Startup::default(),
+        visibility: WindowVisibility::Visible,
+        tray: None,
     })
 }
 
@@ -601,7 +633,7 @@ pub(crate) fn clamp_window_rect_to_work_area(
 mod native {
     use super::{
         Declaration, PlacementRect, PlanCache, Startup, StartupPosition, StartupState, Title,
-        clamp_window_rect_to_work_area,
+        WindowVisibility, clamp_window_rect_to_work_area,
     };
     use crate::Result;
     use crate::display_preferences::DisplayPreferences;
@@ -613,21 +645,196 @@ mod native {
     use crate::window_chrome::WindowDeclaration;
     use crate::window_icons::WindowIcons;
     use crate::wire::{Changes, Key, ROOT, Tree};
+    use host_desktop::placement::{
+        MonitorRect, PLACEMENT_DEBOUNCE_TIMER_ID, PlacementEvent, PlacementTracker, RectI32,
+        STANDARD_DPI, WindowMode, WindowPlacement, placement_from_workspace_rect,
+        px_to_dip_clamped,
+    };
     use std::collections::{BTreeMap, BTreeSet};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HWND, RECT};
-    #[cfg(test)]
-    use windows_sys::Win32::Graphics::Gdi::MonitorFromWindow;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+        GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromRect, MonitorFromWindow,
     };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetWindowLongPtrW,
-        GetWindowRect, IsWindow, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowLongPtrW, ShowWindow,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
+        DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect,
+        GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+        KillTimer, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+        SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+        WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
     };
+    use windows_sys::core::w;
+
+    type GetDpiForMonitorFn = unsafe extern "system" fn(HMONITOR, u32, *mut u32, *mut u32) -> i32;
+
+    /// Query a monitor's effective DPI dynamically via `shcore.dll` (zero static
+    /// `shcore.dll` import on `starter.exe`), falling back to `fallback_dpi`.
+    fn monitor_effective_dpi(monitor: HMONITOR, fallback_dpi: u32) -> u32 {
+        static GET_DPI: OnceLock<Option<GetDpiForMonitorFn>> = OnceLock::new();
+        let func = *GET_DPI.get_or_init(|| {
+            // SAFETY: Loading system `shcore.dll` and resolving `GetDpiForMonitor`
+            // keeps it process-resident and avoids adding a static import.
+            unsafe {
+                let module = LoadLibraryW(w!("shcore.dll"));
+                if module.is_null() {
+                    return None;
+                }
+                let proc = GetProcAddress(module, c"GetDpiForMonitor".as_ptr().cast())?;
+                Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetDpiForMonitorFn,
+                >(proc))
+            }
+        });
+        if let Some(get_dpi) = func
+            && !monitor.is_null()
+        {
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            // MDT_EFFECTIVE_DPI = 0
+            // SAFETY: Valid HMONITOR and writable u32 out-pointers.
+            if unsafe { get_dpi(monitor, 0, &mut dpi_x, &mut dpi_y) } == 0 && dpi_x >= 48 {
+                return dpi_x;
+            }
+        }
+        fallback_dpi.max(STANDARD_DPI)
+    }
+
+    /// Sample the current [`WindowPlacement`] of a live top-level window using
+    /// `GetWindowPlacement` + `MonitorFromWindow` + `AdjustWindowRectExForDpi`.
+    pub(crate) fn sample_window_placement(
+        hwnd: HWND,
+        cached_normal: Option<(i32, i32, u32, u32)>,
+        is_fullscreen: bool,
+    ) -> Option<WindowPlacement> {
+        if hwnd.is_null() {
+            return None;
+        }
+        // SAFETY: `hwnd` is a live top-level window owned by this UI thread.
+        unsafe {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..WINDOWPLACEMENT::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp) == 0 {
+                return None;
+            }
+            let dpi = GetDpiForWindow(hwnd).max(STANDARD_DPI);
+            let mode = if is_fullscreen {
+                WindowMode::Fullscreen
+            } else if wp.showCmd == SW_SHOWMAXIMIZED as u32 {
+                WindowMode::Maximized
+            } else if wp.showCmd == SW_SHOWMINIMIZED as u32 || IsIconic(hwnd) != 0 {
+                WindowMode::Minimized
+            } else {
+                WindowMode::Normal
+            };
+
+            if mode == WindowMode::Normal {
+                let mut outer = RECT::default();
+                let mut client = RECT::default();
+                if GetWindowRect(hwnd, &mut outer) != 0 && GetClientRect(hwnd, &mut client) != 0 {
+                    let client_w = (client.right - client.left).max(1) as u32;
+                    let client_h = (client.bottom - client.top).max(1) as u32;
+                    return Some(WindowPlacement {
+                        x: outer.left,
+                        y: outer.top,
+                        width: px_to_dip_clamped(client_w, dpi),
+                        height: px_to_dip_clamped(client_h, dpi),
+                        mode,
+                        dpi,
+                    });
+                }
+            }
+
+            if let Some((x, y, width, height)) = cached_normal {
+                return Some(WindowPlacement {
+                    x,
+                    y,
+                    width,
+                    height,
+                    mode,
+                    dpi,
+                });
+            }
+
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..MONITORINFO::default()
+            };
+            let mon_rect = if GetMonitorInfoW(monitor, &mut info) != 0 {
+                MonitorRect {
+                    monitor: RectI32 {
+                        left: info.rcMonitor.left,
+                        top: info.rcMonitor.top,
+                        right: info.rcMonitor.right,
+                        bottom: info.rcMonitor.bottom,
+                    },
+                    work: RectI32 {
+                        left: info.rcWork.left,
+                        top: info.rcWork.top,
+                        right: info.rcWork.right,
+                        bottom: info.rcWork.bottom,
+                    },
+                    dpi: monitor_effective_dpi(monitor, dpi),
+                }
+            } else {
+                MonitorRect {
+                    monitor: RectI32 {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    },
+                    work: RectI32 {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    },
+                    dpi,
+                }
+            };
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut frame = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let (nc_w, nc_h) = if AdjustWindowRectExForDpi(
+                &mut frame,
+                style & !WS_VSCROLL,
+                0,
+                extended,
+                mon_rect.dpi,
+            ) != 0
+            {
+                (
+                    (frame.right - frame.left).max(0) as u32,
+                    (frame.bottom - frame.top).max(0) as u32,
+                )
+            } else {
+                (0, 0)
+            };
+            let ws = RectI32 {
+                left: wp.rcNormalPosition.left,
+                top: wp.rcNormalPosition.top,
+                right: wp.rcNormalPosition.right,
+                bottom: wp.rcNormalPosition.bottom,
+            };
+            Some(placement_from_workspace_rect(
+                ws, &mon_rect, nc_w, nc_h, mode,
+            ))
+        }
+    }
 
     impl From<RECT> for PlacementRect {
         fn from(rect: RECT) -> Self {
@@ -655,7 +862,23 @@ mod native {
         if let Some((width, height)) = startup.size
             && startup.state != StartupState::Fullscreen
         {
-            size_client(hwnd, width, height)?;
+            // Proposal 05 §6.2: when restoring to an explicit virtual-screen coordinate
+            // on a mixed-DPI multi-monitor setup, query the target monitor's DPI before
+            // computing the outer frame size so the first frame matches the saved DIPs.
+            let dpi = match startup.position {
+                StartupPosition::At(x, y) => {
+                    // SAFETY: `MonitorFromPoint` and `GetDpiForWindow` validate inputs.
+                    let target_mon =
+                        unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+                    let fallback = unsafe { GetDpiForWindow(hwnd) }.max(STANDARD_DPI);
+                    monitor_effective_dpi(target_mon, fallback)
+                }
+                StartupPosition::System | StartupPosition::Centered => {
+                    // SAFETY: `hwnd` is a live window on this UI thread.
+                    unsafe { GetDpiForWindow(hwnd) }.max(STANDARD_DPI)
+                }
+            };
+            size_client_for_dpi(hwnd, width, height, dpi)?;
         }
         if startup.position == StartupPosition::System
             && startup.state != StartupState::Fullscreen
@@ -748,11 +971,11 @@ mod native {
         Ok(())
     }
 
-    /// Give a window a client area of `width` by `height` DIP at its DPI.
-    fn size_client(hwnd: HWND, width: u32, height: u32) -> Result<()> {
+    /// Give a window a client area of `width` by `height` DIP at `dpi`.
+    fn size_client_for_dpi(hwnd: HWND, width: u32, height: u32, dpi: u32) -> Result<()> {
         // SAFETY: The validated HWND belongs to this thread and has yet to be shown.
         unsafe {
-            let dpi = GetDpiForWindow(hwnd).max(96);
+            let dpi = dpi.max(STANDARD_DPI);
             let scale = |value: u32| crate::scale(dpi, value as i32);
             let mut rect = RECT {
                 left: 0,
@@ -1007,6 +1230,12 @@ mod native {
         /// The tree revision this window last synced at. While its
         /// declaration's subtree is no newer, nothing it shows changed.
         synced: u64,
+        /// Whether this top-level window is currently hidden to the system tray.
+        hidden_to_tray: bool,
+        /// Last visibility mode applied to the HWND.
+        applied_visibility: WindowVisibility,
+        /// Pure debouncing state machine for `"window-placement"` persistence.
+        placement: PlacementTracker,
     }
 
     impl Drop for Mounted {
@@ -1200,6 +1429,9 @@ mod native {
                             title: String::new(),
                             window,
                             synced: 0,
+                            hidden_to_tray: false,
+                            applied_visibility: wanted.visibility,
+                            placement: PlacementTracker::new(),
                         },
                     );
                     opened.push(id);
@@ -1210,7 +1442,50 @@ mod native {
                     window.title = title;
                 }
                 let redeclared = window.declaration != wanted;
+                let visibility_changed = !opened.contains(&id)
+                    && window.declaration.owner.is_none()
+                    && window.applied_visibility != wanted.visibility;
                 window.declaration = wanted;
+                if visibility_changed {
+                    let hwnd = window.window.0;
+                    let target_vis = window.declaration.visibility;
+                    window.applied_visibility = target_vis;
+                    match target_vis {
+                        WindowVisibility::Hidden => {
+                            window.hidden_to_tray = true;
+                            if self.driven {
+                                crate::native::shown_by_app(hwnd, false);
+                            } else {
+                                // SAFETY: Live top-level HWND owned by this UI thread.
+                                unsafe { ShowWindow(hwnd, SW_HIDE) };
+                            }
+                        }
+                        WindowVisibility::Visible => {
+                            window.hidden_to_tray = false;
+                            if self.driven {
+                                crate::native::shown_by_app(hwnd, true);
+                            } else {
+                                // SAFETY: Live top-level HWND owned by this UI thread.
+                                unsafe {
+                                    ShowWindow(hwnd, SW_SHOW);
+                                    if IsIconic(hwnd) != 0 {
+                                        ShowWindow(hwnd, SW_RESTORE);
+                                    }
+                                    SetForegroundWindow(hwnd);
+                                }
+                            }
+                        }
+                        WindowVisibility::Minimized => {
+                            window.hidden_to_tray = false;
+                            if self.driven {
+                                crate::native::shown_by_app(hwnd, false);
+                            } else {
+                                // SAFETY: Live top-level HWND owned by this UI thread.
+                                unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+                            }
+                        }
+                    }
+                }
                 let scope = window
                     .declaration
                     .wrapper
@@ -1306,22 +1581,49 @@ mod native {
                     }
                     self.mounted.get_mut(&id).unwrap().modal = Some(guard);
                 } else if self.driven {
+                    let hidden = entry.declaration.visibility == WindowVisibility::Hidden;
+                    let minimized = entry.declaration.visibility == WindowVisibility::Minimized
+                        || entry.declaration.startup.state == StartupState::Minimized;
+                    if let Some(m) = self.mounted.get_mut(&id) {
+                        m.hidden_to_tray = hidden;
+                    }
                     // The driver keeps it hidden; the app shows it.
-                    crate::native::shown_by_app(
-                        hwnd,
-                        entry.declaration.startup.state != StartupState::Minimized,
-                    );
+                    crate::native::shown_by_app(hwnd, !hidden && !minimized);
+                    if let Some(initial) =
+                        sample_window_placement(hwnd, None, self.is_fullscreen(id))
+                        && let Some(m) = self.mounted.get_mut(&id)
+                    {
+                        m.placement.mark_settled(initial);
+                    }
                 } else {
-                    // SAFETY: The validated surface already owns all its native children.
-                    let show = match entry.declaration.startup.state {
-                        StartupState::Minimized => SW_SHOWMINNOACTIVE,
-                        StartupState::Maximized => SW_SHOWMAXIMIZED,
-                        StartupState::Normal | StartupState::Fullscreen => SW_SHOWNORMAL,
-                    };
-                    unsafe { ShowWindow(hwnd, show) };
-                    if show == SW_SHOWMAXIMIZED {
-                        // The synchronous WM_SIZE is suppressed while the registry is borrowed.
-                        self.mounted.get_mut(&id).unwrap().surface.arrange(tree)?;
+                    if entry.declaration.visibility == WindowVisibility::Hidden {
+                        if let Some(m) = self.mounted.get_mut(&id) {
+                            m.hidden_to_tray = true;
+                        }
+                        // SAFETY: Live top-level HWND owned by this UI thread.
+                        unsafe { ShowWindow(hwnd, SW_HIDE) };
+                    } else {
+                        // SAFETY: The validated surface already owns all its native children.
+                        let show = if entry.declaration.visibility == WindowVisibility::Minimized {
+                            SW_SHOWMINNOACTIVE
+                        } else {
+                            match entry.declaration.startup.state {
+                                StartupState::Minimized => SW_SHOWMINNOACTIVE,
+                                StartupState::Maximized => SW_SHOWMAXIMIZED,
+                                StartupState::Normal | StartupState::Fullscreen => SW_SHOWNORMAL,
+                            }
+                        };
+                        unsafe { ShowWindow(hwnd, show) };
+                        if show == SW_SHOWMAXIMIZED {
+                            // The synchronous WM_SIZE is suppressed while the registry is borrowed.
+                            self.mounted.get_mut(&id).unwrap().surface.arrange(tree)?;
+                        }
+                    }
+                    if let Some(initial) =
+                        sample_window_placement(hwnd, None, self.is_fullscreen(id))
+                        && let Some(m) = self.mounted.get_mut(&id)
+                    {
+                        m.placement.mark_settled(initial);
                     }
                 }
             }
@@ -1444,6 +1746,245 @@ mod native {
                     && unsafe { GetWindowLongPtrW(entry.window.0, GWL_STYLE) } as u32 & WS_POPUP
                         != 0
             })
+        }
+
+        /// Whether the window is currently hidden to the system tray.
+        #[cfg(test)]
+        pub(crate) fn is_hidden_to_tray(&self, id: Key) -> bool {
+            self.mounted
+                .get(&id)
+                .is_some_and(|entry| entry.hidden_to_tray)
+        }
+
+        /// The primary non-dialog window ID, if mounted.
+        pub(crate) fn primary_window_id(&self) -> Option<Key> {
+            self.order.iter().copied().find(|&id| !self.is_dialog(id))
+        }
+
+        /// The `<ui-tray>` node declared on any mounted top-level window (first wins),
+        /// paired with its owning window ID.
+        pub(crate) fn tray_declaration(&self) -> Option<(Key, Key)> {
+            self.order.iter().copied().find_map(|id| {
+                let entry = self.mounted.get(&id)?;
+                entry.declaration.tray.map(|tray_key| (id, tray_key))
+            })
+        }
+
+        /// Wrapper node that listens for `"minimize-request"`, if any.
+        pub(crate) fn minimize_target(&self, tree: &Tree, id: Key) -> Option<Key> {
+            let wrapper = self.mounted.get(&id)?.declaration.wrapper?;
+            tree.mounted_event(wrapper, "minimize-request")
+                .map(|_| wrapper)
+        }
+
+        /// Wrapper node that listens for `"window-placement"`, if any.
+        pub(crate) fn placement_target(&self, tree: &Tree, id: Key) -> Option<Key> {
+            let wrapper = self.mounted.get(&id)?.declaration.wrapper?;
+            tree.mounted_event(wrapper, "window-placement")
+                .map(|_| wrapper)
+        }
+
+        /// Whether the primary window is currently hidden to the system tray.
+        pub(crate) fn is_primary_hidden_to_tray(&self) -> bool {
+            self.primary_window_id()
+                .and_then(|id| self.mounted.get(&id))
+                .is_some_and(|e| e.hidden_to_tray)
+        }
+
+        /// Restore and focus the primary window (e.g. when `Tray.quit` triggers
+        /// `close-request` under `leave_guarded`, or when `SingleInstance` forwards
+        /// an activation).
+        pub(crate) fn restore_primary_window(&mut self, include_hidden: bool) {
+            let Some(id) = self.primary_window_id() else {
+                return;
+            };
+            let Some(entry) = self.mounted.get_mut(&id) else {
+                return;
+            };
+            if entry.hidden_to_tray && !include_hidden {
+                return;
+            }
+            let hwnd = entry.window.0;
+            if entry.hidden_to_tray {
+                entry.hidden_to_tray = false;
+                entry.applied_visibility = WindowVisibility::Visible;
+                if self.driven {
+                    crate::native::shown_by_app(hwnd, true);
+                    return;
+                }
+                // SAFETY: Live top-level HWND owned by this UI thread.
+                unsafe {
+                    ShowWindow(hwnd, SW_SHOW);
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+                return;
+            }
+            if !self.driven {
+                // SAFETY: Live top-level HWND owned by this UI thread.
+                unsafe {
+                    if IsWindowVisible(hwnd) == 0 {
+                        return;
+                    }
+                    if IsIconic(hwnd) != 0 {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    SetForegroundWindow(hwnd);
+                }
+            }
+        }
+
+        fn apply_placement_events(
+            hwnd: HWND,
+            driven: bool,
+            events: Vec<PlacementEvent>,
+        ) -> Option<WindowPlacement> {
+            let mut emitted = None;
+            for ev in events {
+                match ev {
+                    PlacementEvent::ScheduleTimer { delay_ms } if !driven => {
+                        let ms = u32::try_from(delay_ms).unwrap_or(u32::MAX).max(1);
+                        // SAFETY: Live top-level HWND owned by this UI thread.
+                        unsafe { SetTimer(hwnd, PLACEMENT_DEBOUNCE_TIMER_ID, ms, None) };
+                    }
+                    PlacementEvent::CancelTimer if !driven => {
+                        // SAFETY: Live top-level HWND owned by this UI thread.
+                        unsafe { KillTimer(hwnd, PLACEMENT_DEBOUNCE_TIMER_ID) };
+                    }
+                    PlacementEvent::Emit(placement) => emitted = Some(placement),
+                    PlacementEvent::ScheduleTimer { .. } | PlacementEvent::CancelTimer => {}
+                }
+            }
+            emitted
+        }
+
+        pub(crate) fn on_enter_size_move(&mut self, id: Key) {
+            let driven = self.driven;
+            if let Some(entry) = self.mounted.get_mut(&id)
+                && entry.declaration.owner.is_none()
+            {
+                let events = entry.placement.on_enter_size_move();
+                let _ = Self::apply_placement_events(entry.window.0, driven, events);
+            }
+        }
+
+        pub(crate) fn on_placement_changed(
+            &mut self,
+            id: Key,
+            now_ms: u64,
+        ) -> Option<WindowPlacement> {
+            let driven = self.driven;
+            let fullscreen = self.is_fullscreen(id);
+            let entry = self.mounted.get_mut(&id)?;
+            if entry.declaration.owner.is_some() {
+                return None;
+            }
+            let sampled = sample_window_placement(
+                entry.window.0,
+                entry.placement.cached_normal(),
+                fullscreen,
+            )?;
+            let events = entry.placement.on_update(sampled, now_ms);
+            Self::apply_placement_events(entry.window.0, driven, events)
+        }
+
+        pub(crate) fn on_exit_size_move(
+            &mut self,
+            id: Key,
+            now_ms: u64,
+        ) -> Option<WindowPlacement> {
+            let driven = self.driven;
+            let fullscreen = self.is_fullscreen(id);
+            let entry = self.mounted.get_mut(&id)?;
+            if entry.declaration.owner.is_some() {
+                return None;
+            }
+            let sampled = sample_window_placement(
+                entry.window.0,
+                entry.placement.cached_normal(),
+                fullscreen,
+            )?;
+            let events = entry.placement.on_exit_size_move(sampled, now_ms);
+            Self::apply_placement_events(entry.window.0, driven, events)
+        }
+
+        pub(crate) fn on_placement_timer(
+            &mut self,
+            id: Key,
+            now_ms: u64,
+        ) -> Option<WindowPlacement> {
+            let driven = self.driven;
+            let entry = self.mounted.get_mut(&id)?;
+            if entry.declaration.owner.is_some() {
+                return None;
+            }
+            if !driven {
+                // One-shot timer: stop it so it does not keep firing every 250 ms.
+                // SAFETY: Live top-level HWND owned by this UI thread.
+                unsafe { KillTimer(entry.window.0, PLACEMENT_DEBOUNCE_TIMER_ID) };
+            }
+            let events = entry.placement.on_timer(now_ms);
+            Self::apply_placement_events(entry.window.0, driven, events)
+        }
+
+        pub(crate) fn on_window_close_flush(&mut self, id: Key) -> Option<WindowPlacement> {
+            let driven = self.driven;
+            let entry = self.mounted.get_mut(&id)?;
+            if entry.declaration.owner.is_some() {
+                return None;
+            }
+            let events = entry.placement.on_close();
+            Self::apply_placement_events(entry.window.0, driven, events)
+        }
+
+        /// Update a window's placement tracker deterministically from spec steps
+        /// (`move-window`, `resize-window`, `set-window-mode`).
+        pub(crate) fn spec_update_placement(
+            &mut self,
+            id: Key,
+            mutate: impl FnOnce(WindowPlacement) -> WindowPlacement,
+            now_ms: u64,
+        ) -> Option<WindowPlacement> {
+            let fullscreen = self.is_fullscreen(id);
+            let entry = self.mounted.get_mut(&id)?;
+            if entry.declaration.owner.is_some() {
+                return None;
+            }
+            let current = entry.placement.latest().or_else(|| {
+                sample_window_placement(entry.window.0, entry.placement.cached_normal(), fullscreen)
+            })?;
+            let next = mutate(current);
+            let events = entry.placement.on_update(next, now_ms);
+            Self::apply_placement_events(entry.window.0, true, events)
+        }
+
+        /// Fire any spec-clock placement debounce timers whose deadline `<= now_ms`.
+        pub(crate) fn spec_advance_placement_timers(
+            &mut self,
+            now_ms: u64,
+        ) -> Vec<(Key, WindowPlacement)> {
+            let mut out = Vec::new();
+            let ids = self.order.clone();
+            for id in ids {
+                if let Some(entry) = self.mounted.get_mut(&id)
+                    && entry.declaration.owner.is_none()
+                    && entry.placement.is_timer_armed()
+                    && entry
+                        .placement
+                        .deadline_ms()
+                        .is_some_and(|deadline| now_ms >= deadline)
+                {
+                    let events = entry.placement.on_timer(now_ms);
+                    if let Some(placement) =
+                        Self::apply_placement_events(entry.window.0, true, events)
+                    {
+                        out.push((id, placement));
+                    }
+                }
+            }
+            out
         }
 
         pub(crate) fn poll(&mut self) {

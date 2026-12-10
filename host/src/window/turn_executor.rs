@@ -419,9 +419,9 @@ impl TurnExecutor {
     }
 
     /// Mount Roc on the window thread before any engine thread starts.
-    pub(super) fn mount(&mut self, boot: &[u8]) -> Result<Vec<u8>> {
+    pub(super) fn mount(&mut self, boot: &[u8], launch_handles: &[u64]) -> Result<Vec<u8>> {
         match self {
-            Self::Inline(engine) => Ok(engine.mount(boot)),
+            Self::Inline(engine) => Ok(engine.mount(boot, launch_handles)),
             Self::EngineThread(_) => {
                 Err("Roc mount must run before engine thread promotion".into())
             }

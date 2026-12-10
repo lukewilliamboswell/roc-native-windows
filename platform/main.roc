@@ -9,7 +9,7 @@
 ## - **Tier 2 (Rich UI & Data — pure Roc, zero grants):** `Canvas` (retained
 ##   2D vector graphics & `Canvas.Geometry`).
 ## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Tcp`,
-##   `System`, and `Worker`.
+##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
 ##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
 platform ""
@@ -17,7 +17,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Clipboard, Cmd, Engine, Files, Grants, System, Tcp, Ui, Worker]
+	exposes [Advanced, Canvas, Clipboard, Cmd, Engine, Files, Grants, Notifications, Print, SingleInstance, System, Tcp, Tray, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.9.0/engine-89c4j6jKR5nMdnByvNgPPwJN8QZZJx22PJq2TpicHTcf.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -67,8 +67,12 @@ platform ""
 		"roc_windows_register_grid": GrantHost.grid!,
 		"roc_windows_register_http": GrantHost.http!,
 		"roc_windows_register_image_codecs": GrantHost.image_codecs!,
+		"roc_windows_register_notifications": GrantHost.notifications!,
+		"roc_windows_register_print": GrantHost.print!,
+		"roc_windows_register_single_instance": GrantHost.single_instance!,
 		"roc_windows_register_taskbar": GrantHost.taskbar!,
 		"roc_windows_register_tcp": GrantHost.tcp!,
+		"roc_windows_register_tray": GrantHost.tray!,
 		"roc_windows_register_workers": GrantHost.workers!,
 	}
 	targets: {
@@ -96,11 +100,15 @@ import GrantHost
 import Grants
 import Hosted
 import JobInputHost
+import Notifications
+import Print
 import ProgramCore
+import SingleInstance
 import StreamHost
 import System
 import Tcp
 import TcpHost
+import Tray
 import Ui
 import WaitHost
 import Worker
@@ -119,10 +127,10 @@ Handle : Box(EngineHost.App(Store))
 version_for_host : () -> U32
 version_for_host = || (ProgramCore.driver(main)).version
 
-## The program's declaration sections (2, 6, 10, 11, 12, 14 and 15), which tell
+## The program's declaration sections (2, 6, 10, 11, 12, 14, 15 and 16), which tell
 ## the host what to read before mount: storage keys, media queries, the zone
-## span, session keys, declared environment variables, the startup profile and
-## the worker memory budget.
+## span, session keys, declared environment variables, the startup profile,
+## the worker memory budget, and launch URL schemes / file handling.
 keys_for_host : () -> List(U8)
 keys_for_host = || ((ProgramCore.driver(main)).keys)()
 
@@ -132,10 +140,10 @@ keys_for_host = || ((ProgramCore.driver(main)).keys)()
 register_for_host! : () => List(U8)
 register_for_host! = || GrantHost.run_all!(grants)
 
-## Mount with the boot bytes the host read for those declarations.
-init_for_host! : List(U8) => Step
-init_for_host! = |boot| {
-	(state, cmds, work) = ((ProgramCore.driver(main)).init)(boot)
+## Mount with the boot bytes and staged launch file handles the host prepared.
+init_for_host! : List(U8), List(Box(U64)) => Step
+init_for_host! = |boot, launch_handles| {
+	(state, cmds, work) = ProgramCore.init_with_handles(main, boot, launch_handles)
 	{ cmds, state: Box.box(state), work }
 }
 

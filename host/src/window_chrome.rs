@@ -7,6 +7,7 @@ use crate::wire::{Key, Kind, Tree};
 pub(crate) struct WindowDeclaration<'a> {
     pub(crate) content: Key,
     pub(crate) status: Option<StatusDeclaration<'a>>,
+    pub(crate) tray: Option<Key>,
     pub(crate) taskbar_progress: Progress,
     pub(crate) appearance: Appearance,
     /// Only the Windows host applies the backdrop.
@@ -25,6 +26,7 @@ impl<'a> WindowDeclaration<'a> {
             return Ok(Self {
                 content: content_root,
                 status: None,
+                tray: None,
                 taskbar_progress: Progress::Idle,
                 appearance: Appearance::default(),
                 backdrop: Backdrop::default(),
@@ -33,6 +35,7 @@ impl<'a> WindowDeclaration<'a> {
 
         let mut content = None;
         let mut status = None;
+        let mut tray = None;
         let children = elements(tree, wrapper);
         for (child, tag) in children {
             match tag {
@@ -40,6 +43,7 @@ impl<'a> WindowDeclaration<'a> {
                 "ui-status-bar" if status.is_none() => {
                     status = Some(StatusDeclaration::read(tree, child)?)
                 }
+                "ui-tray" if tray.is_none() => tray = Some(child),
                 _ => return Err(format!("unexpected or repeated window declaration {tag:?}")),
             }
         }
@@ -50,6 +54,7 @@ impl<'a> WindowDeclaration<'a> {
         Ok(Self {
             content: content.ok_or("Ui.window needs a content element")?,
             status,
+            tray,
             taskbar_progress: Progress::parse(
                 tree.node(wrapper).attr("taskbar-progress").unwrap_or(""),
             )?,

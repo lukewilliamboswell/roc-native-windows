@@ -301,6 +301,8 @@ mod tests {
             regional: Default::default(),
             machine_id: None,
             worker_limit,
+            launch_url: None,
+            launch_files: Vec::new(),
         }));
         (effects, receive)
     }

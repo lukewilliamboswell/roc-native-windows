@@ -95,6 +95,32 @@ Grants := [].{
 		grant = tcp_grant(endpoints)
 		GrantHost.grant(|| GrantHost.tcp!(grant))
 	}
+
+	## Enable the Windows notification area (system tray) icon and tray menu.
+	tray : Grant
+	tray = GrantHost.grant(GrantHost.tray!)
+
+	## Enable native Windows 11 toast notifications under the declared
+	## AppUserModelID (`app_id`, 2 to 4 dot-separated ASCII segments such as
+	## `"Acme.Notebook"`). The host checks `app_id` at startup.
+	notifications : { app_id : Str } -> Grant
+	notifications = |{ app_id }| {
+		grant = app_id_grant(app_id)
+		GrantHost.grant(|| GrantHost.notifications!(grant))
+	}
+
+	## Enable user-confirmed native Windows printing via `PrintDlgExW`.
+	print : Grant
+	print = GrantHost.grant(GrantHost.print!)
+
+	## Enforce a single running instance per user session for `app_id` and
+	## forward subsequent launches (custom protocol URIs and Explorer-opened
+	## files) to the primary instance.
+	single_instance : { app_id : Str } -> Grant
+	single_instance = |{ app_id }| {
+		grant = app_id_grant(app_id)
+		GrantHost.grant(|| GrantHost.single_instance!(grant))
+	}
 }
 
 ## The TCP grant as the host's policy reads it (`host-policy`'s `tcp`).
@@ -108,4 +134,10 @@ tcp_grant = |endpoints| endpoints.fold(
 	},
 )
 
+## The string grant (`app_id`) as the host's notifications and single-instance
+## policies read it.
+app_id_grant : Str -> List(U8)
+app_id_grant = |app_id| ServiceWire.put_str([], app_id)
+
 expect tcp_grant([Exact("a", 389), AnyHostOn(636), AnyEndpoint]) == [3, 0, 0, 0, 1, 1, 0, 0, 0, 97, 133, 1, 0, 0, 2, 124, 2, 0, 0, 3]
+expect app_id_grant("Acme.App") == [8, 0, 0, 0, 'A', 'c', 'm', 'e', '.', 'A', 'p', 'p']

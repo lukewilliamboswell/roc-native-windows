@@ -36,7 +36,7 @@ PackageOptions : { config : Str, target : Str, optimization : Optimization, form
 
 MsiMetadata : { id : Str, version : Str, publisher : Str }
 
-AppMetadata : { installer : MsiMetadata, icon : Try(Str, [Missing]), display_name : Try(Str, [Missing]) }
+AppMetadata : { installer : MsiMetadata, icon : Try(Str, [Missing]), display_name : Try(Str, [Missing]), aumid : Try(Str, [Missing]) }
 
 app_manifest = "windows.json"
 
@@ -1144,6 +1144,18 @@ spec_setup = |expr| {
 			}
 			Ok(("setup-env", [key, value]))
 		}
+		Form([Word("launch-url", _), Quoted(url, url_pos)], _) => {
+			if url.is_empty() or url.to_utf8().contains(0) {
+				return Err(spec_error(url_pos, "Expected a nonempty launch URL without NUL"))
+			}
+			Ok(("setup-launch-url", [url]))
+		}
+		Form([Word("launch-file", _), Quoted(path, path_pos)], _) => {
+			if path.is_empty() or path.to_utf8().contains(0) or path.contains("..") {
+				return Err(spec_error(path_pos, "Expected a relative fixture path for launch-file"))
+			}
+			Ok(("setup-launch-file", [path]))
+		}
 		_ => Err(spec_error(at, "Unknown setup form or invalid arguments"))
 	}?
 	Ok({ pos: at, op, fields })
@@ -1369,6 +1381,75 @@ spec_step = |expr| {
 			w = spec_number(width, "window width in DIPs", 1, 16384)?
 			h = spec_number(height, "window height in DIPs", 1, 16384)?
 			Ok([w, h])
+		}
+		("move-window", [x, y]) => {
+			px = spec_number(x, "window x in pixels", -32768, 32767)?
+			py = spec_number(y, "window y in pixels", -32768, 32767)?
+			Ok([px, py])
+		}
+		("set-window-mode", [Word(mode, _)]) if ["normal", "maximized", "minimized", "fullscreen"].contains(mode) =>
+			Ok([mode])
+		("tray-click", []) | ("tray-double-click", []) | ("tray-middle-click", []) | ("tray-context-menu", []) | ("tray-restart-explorer", []) | ("expect-window-hidden", []) | ("expect-window-visible", []) =>
+			Ok([])
+		("expect-tray-tooltip", [Quoted(text, _)]) => Ok([text])
+		("expect-toast", [Quoted(title_sub, _)]) => Ok(["", title_sub])
+		("expect-toast", [Quoted(tag, _), Quoted(title_sub, _)]) => Ok([tag, title_sub])
+		("expect-toast-count", [count]) =>
+			spec_number(count, "expected toast count", 0, 4294967295).map_ok(|n| [n])
+		("activate-toast", [Quoted(tag, _)]) if !tag.is_empty() => Ok([tag, ""])
+		("activate-toast", [Quoted(tag, _), Quoted(action_id, _)]) if !tag.is_empty() => Ok([tag, action_id])
+		("dismiss-toast", [Quoted(tag, _)]) if !tag.is_empty() => Ok([tag, "user-canceled"])
+		("dismiss-toast", [Quoted(tag, _), Word(reason, _)]) if !tag.is_empty() and ["user-canceled", "application-hidden", "timed-out"].contains(reason) =>
+			Ok([tag, reason])
+		("set-notification-status", [Word(status, _)]) if ["enabled", "disabled-for-app", "disabled-for-user", "disabled-by-policy", "unavailable"].contains(status) =>
+			Ok([status])
+		("stub-print", [Word("ok", _)]) => Ok(["ok", "1", ""])
+		("stub-print", [Word("ok", _), copies]) => {
+			c = spec_number(copies, "print copies", 1, 999)?
+			Ok(["ok", c, ""])
+		}
+		("stub-print", [Word("ok", _), copies, Quoted(range, _)]) => {
+			c = spec_number(copies, "print copies", 1, 999)?
+			Ok(["ok", c, range])
+		}
+		("stub-print", [Word(kind, _)]) if ["cancelled", "unavailable"].contains(kind) => Ok([kind])
+		("stub-print", [Word("spool-failed", _), code]) => {
+			n = spec_number(code, "spool error code", 0, 4294967295)?
+			Ok(["spool-failed", n])
+		}
+		("expect-printed", [Quoted(doc_name, _), pages]) => {
+			p = spec_number(pages, "expected printed pages", 0, 4294967295)?
+			Ok([doc_name, p, ""])
+		}
+		("expect-printed", [Quoted(doc_name, _), pages, copies]) => {
+			p = spec_number(pages, "expected printed pages", 0, 4294967295)?
+			c = spec_number(copies, "expected printed copies", 1, 4294967295)?
+			Ok([doc_name, p, c])
+		}
+		("expect-print-pixel", [page, x, y, Quoted(hex, hex_pos)]) => {
+			p = spec_number(page, "1-based page number", 1, 256)?
+			px = spec_number(x, "pixel x", 0, 65535)?
+			py = spec_number(y, "pixel y", 0, 65535)?
+			if !hex.starts_with("#") or (hex.to_utf8().len() != 7 and hex.to_utf8().len() != 9) {
+				return Err(spec_error(hex_pos, "Expected #RRGGBB or #RRGGBBAA color hex"))
+			}
+			Ok([p, px, py, hex])
+		}
+		("second-instance", []) => Ok([])
+		("second-instance", [.. as si_args]) => {
+			var $out = []
+			for item in si_args {
+				match item {
+					Quoted(text, item_pos) => {
+						if text.is_empty() or text.to_utf8().contains(0) {
+							return Err(spec_error(item_pos, "Expected a nonempty launch argument without NUL"))
+						}
+						$out = $out.append(text)
+					}
+					_ => return Err(spec_error(at, "Expected quoted launch arguments for second-instance"))
+				}
+			}
+			Ok($out)
 		}
 		("dismiss", [locator]) => spec_native_surface(locator, "dialog")
 		("expect-clipboard", [count, Quoted(value, _)]) =>
@@ -2222,7 +2303,7 @@ package! = |options| {
 	}
 	stage = Env.create_temp_dir_in!(Path.utf8("dist"), ".windows-")?
 	file = stage.join("candidate.${extension}")
-	saved = match write_package!(built, options.format, metadata, settings.display_name, stage, file) {
+	saved = match write_package!(built, options.format, metadata, settings.display_name, settings.aumid, stage, file) {
 		Ok({}) => Path.rename!(file, path)
 		Err(problem) => Err(problem)
 	}
@@ -2235,7 +2316,7 @@ empty_metadata : MsiMetadata
 empty_metadata = { id: "", version: "", publisher: "" }
 
 empty_app_metadata : AppMetadata
-empty_app_metadata = { installer: empty_metadata, icon: Err(Missing), display_name: Err(Missing) }
+empty_app_metadata = { installer: empty_metadata, icon: Err(Missing), display_name: Err(Missing), aumid: Err(Missing) }
 
 ManifestJsonError : [
 	TooLarge,
@@ -2257,6 +2338,7 @@ MetadataError : [
 	UnknownField(Str),
 	FieldNotString(Str),
 	InvalidDisplayName,
+	InvalidAumid,
 ]
 
 format_manifest_json_error : ManifestJsonError -> Str
@@ -2281,6 +2363,31 @@ format_metadata_error = |err| match err {
 	UnknownField(name) => "unknown field ${name}"
 	FieldNotString(key) => "${key} must be a string"
 	InvalidDisplayName => "display_name must be a Windows-safe ASCII name of at most 64 bytes"
+	InvalidAumid => "aumid must be 2 to 4 dot-separated ASCII segments (3..=128 bytes), such as Acme.TodoApp"
+}
+
+valid_aumid : Str -> Bool
+valid_aumid = |aumid| {
+	bytes = aumid.to_utf8()
+	if bytes.len() < 3 or bytes.len() > 128 {
+		return Bool.False
+	}
+	segments = aumid.split_on(".")
+	if segments.len() < 2 or segments.len() > 4 {
+		return Bool.False
+	}
+	segments.all(
+		|seg| {
+			sb = seg.to_utf8()
+			match sb.first() {
+				Ok(first) if (first >= 'A' and first <= 'Z') or (first >= 'a' and first <= 'z') =>
+					sb.drop_first(1).all(
+						|b| (b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9') or b == '_' or b == '-',
+					)
+				_ => Bool.False
+			}
+		},
+	)
 }
 
 parse_metadata : Str -> Try(AppMetadata, MetadataError)
@@ -2289,17 +2396,22 @@ parse_metadata = |source| {
 	if fields.contains("capabilities") {
 		return Err(MovedCapabilities)
 	}
-	known_fields(fields, ["id", "version", "publisher", "icon", "display_name"]) ? |UnknownField(name)| UnknownField(name)
+	known_fields(fields, ["id", "version", "publisher", "icon", "display_name", "aumid"]) ? |UnknownField(name)| UnknownField(name)
 	display_name = optional_manifest_text(fields, "display_name") ? |FieldNotString(key)| FieldNotString(key)
 	match display_name {
 		Ok(title) if !valid_display_name(title) => return Err(InvalidDisplayName)
+		_ => {}
+	}
+	aumid = optional_manifest_text(fields, "aumid") ? |FieldNotString(key)| FieldNotString(key)
+	match aumid {
+		Ok(aid) if !valid_aumid(aid) => return Err(InvalidAumid)
 		_ => {}
 	}
 	id = optional_manifest_text(fields, "id") ? |FieldNotString(key)| FieldNotString(key)
 	version = optional_manifest_text(fields, "version") ? |FieldNotString(key)| FieldNotString(key)
 	publisher = optional_manifest_text(fields, "publisher") ? |FieldNotString(key)| FieldNotString(key)
 	icon = optional_manifest_text(fields, "icon") ? |FieldNotString(key)| FieldNotString(key)
-	Ok({ installer: { id: id ?? "", version: version ?? "", publisher: publisher ?? "" }, icon, display_name })
+	Ok({ installer: { id: id ?? "", version: version ?? "", publisher: publisher ?? "" }, icon, display_name, aumid })
 }
 
 optional_manifest_text : Dict(Str, Str), Str -> Try(Try(Str, [Missing]), [FieldNotString(Str)])
@@ -2488,14 +2600,18 @@ download! = |url, limit| {
 	response.read_to_end!(MaxBytes(limit)).map_err(|problem| DownloadFailed(url, Str.inspect(problem)))
 }
 
-write_package! = |built, format, metadata, display_name, stage, file| {
+write_package! = |built, format, metadata, display_name, aumid, stage, file| {
 	if format == Msi {
 		helper = msi_helper!(stage)?
 		id = if (metadata.id.is_empty()) "org.roc-lang.local.${built.name}" else metadata.id
 		common = [built.target, built.name, id, metadata.version, metadata.publisher, built.dir, file.display()]
-		args = match display_name {
+		with_name = match display_name {
 			Ok(title) => common.append(title)
 			Err(Missing) => common
+		}
+		args = match aumid {
+			Ok(aid) => with_name.append("--aumid").append(aid)
+			Err(Missing) => with_name
 		}
 		outcome = Cmd.new(OsStr.from_str(helper)).args(args.map(OsStr.from_str)).inherit_stdio().run!()?
 		check_exit(outcome.status, "MSI packaging")
@@ -2959,7 +3075,7 @@ expect {
 }
 expect parse_text(["package"]) == Ok(Package({ config: "", target: "", optimization: Speed, format: Msi, id: "", version: "", publisher: "" }))
 expect parse_text(["package", "--format", "zip", "--profile=size", "--target=arm64mingw"]) == Ok(Package({ config: "", target: "arm64mingw", optimization: Size, format: Zip, id: "", version: "", publisher: "" }))
-expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing) })
+expect parse_metadata("{\"id\":\"com.example.app\",\"version\":\"1.2.3\"}") == Ok({ installer: { id: "com.example.app", version: "1.2.3", publisher: "" }, icon: Err(Missing), display_name: Err(Missing), aumid: Err(Missing) })
 expect parse_metadata("{\"capabilities\":{\"version\":1,\"http\":{\"origins\":[\"https://example.com\"]}}}") == Err(MovedCapabilities)
 expect parse_metadata("{\"id\":\"com.example.app\",\"capabilities\":{}}") == Err(MovedCapabilities)
 expect format_metadata_error(MovedCapabilities) == moved_capabilities
@@ -3476,6 +3592,9 @@ expect {
 
 expect parse_metadata("{\"display_name\":\"Reading List\"}").map_ok(|settings| settings.display_name) == Ok(Ok("Reading List"))
 expect parse_metadata("{\"display_name\":\"bad/name\"}").is_err()
+expect parse_metadata("{\"aumid\":\"Acme.TodoApp\"}").map_ok(|settings| settings.aumid) == Ok(Ok("Acme.TodoApp"))
+expect parse_metadata("{\"aumid\":\"Single\"}").is_err()
+expect parse_metadata("{\"aumid\":\"1Bad.App\"}").is_err()
 expect ["", "Árbol", "A|B", "Reserved [X]", "CON", "Ends in space "].all(|name| !valid_display_name(name))
 
 expect {
@@ -3671,4 +3790,21 @@ expect {
 		"(test \"a\" (setup (env \"APP_FLAG\" \"1\") (env \"app_flag\" \"2\")) (steps (expect-visible (window \"Main\"))))",
 	]
 	invalid.keep_if(|source| spec_parse("bad-env.scm", source).is_ok()) == []
+}
+
+## Desktop integration spec verbs parse and validate arguments cleanly.
+expect {
+	valid = spec_parse(
+		"desktop.scm",
+		"(test \"desktop\" (setup (launch-url \"myapp://doc/1\") (launch-file \"sample.txt\")) (steps (move-window -120 40) (set-window-mode maximized) (expect-toast \"t1\" \"Due\") (expect-toast-count 1) (activate-toast \"t1\" \"open\") (dismiss-toast \"t2\" timed-out) (set-notification-status disabled-for-app) (stub-print ok 2 \"1-2\") (expect-printed \"Report\" 2 2) (expect-print-pixel 1 10 10 \"#FF0000\") (second-instance \"myapp://doc/2\") (tray-click) (tray-restart-explorer) (expect-tray-tooltip \"Ready\")))",
+	)
+	invalid = [
+		"(test \"a\" (setup (launch-url \"\")) (steps (await-work)))",
+		"(test \"a\" (steps (set-window-mode invalid)))",
+		"(test \"a\" (steps (set-notification-status bogus)))",
+		"(test \"a\" (steps (stub-print ok 0)))",
+		"(test \"a\" (steps (expect-print-pixel 0 1 1 \"#FFFFFF\")))",
+		"(test \"a\" (steps (expect-print-pixel 1 1 1 \"red\")))",
+	]
+	valid.is_ok() and invalid.all(|source| spec_parse("desktop.scm", source).is_err())
 }

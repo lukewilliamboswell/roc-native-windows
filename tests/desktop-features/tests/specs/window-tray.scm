@@ -1,0 +1,16 @@
+(test "window placement, minimize-to-tray, explorer replay, and tray quit"
+  (steps
+    (expect-window-visible)
+    (expect-tray-tooltip "Desktop Test (0)")
+    (move-window 120 80)
+    (resize-window 800 600)
+    (advance-time 300)
+    (expect-text (test-id "placement") "120,80,800x600,normal")
+    (set-window-mode minimized)
+    (expect-window-hidden)
+    (tray-restart-explorer)
+    (tray-click)
+    (expect-window-visible)
+    (expect-tray-tooltip "Desktop Test (1)")
+    (click (button "Force Quit"))
+    (expect-exit)))

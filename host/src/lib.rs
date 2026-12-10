@@ -42,11 +42,15 @@ mod modal;
 mod native;
 #[cfg(windows)]
 mod net;
+#[cfg(windows)]
+mod notifications;
 #[cfg(any(test, windows))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod observe;
 #[cfg(test)]
 mod oracle;
+#[cfg(windows)]
+mod print;
 #[cfg(any(test, windows))]
 mod raster;
 #[cfg(windows)]
@@ -62,6 +66,8 @@ mod rooted;
 pub(crate) mod scene;
 #[cfg(any(test, windows))]
 mod shader;
+#[cfg(windows)]
+mod single_instance;
 #[cfg(any(test, windows))]
 mod spec;
 #[cfg(any(test, windows))]
@@ -76,6 +82,8 @@ mod taskbar;
 mod test_host;
 #[cfg(windows)]
 mod theme;
+#[cfg(windows)]
+mod tray;
 #[cfg(windows)]
 mod typeface;
 #[cfg(windows)]

@@ -45,6 +45,13 @@ GrantHost := [].{
 	## `ServiceWire.put_str` writes it.
 	http! : List(U8) => U8
 	image_codecs! : () => U8
+
+	## Takes the granted AppUserModelID: `ServiceWire.put_str([], app_id)`.
+	notifications! : List(U8) => U8
+	print! : () => U8
+
+	## Takes the granted application identity: `ServiceWire.put_str([], app_id)`.
+	single_instance! : List(U8) => U8
 	taskbar! : () => U8
 
 	## Takes the granted endpoints: a 32-bit count, then each endpoint as a
@@ -52,5 +59,6 @@ GrantHost := [].{
 	## and the port as a 32-bit number; 2 `AnyHostOn`, then the port; 3
 	## `AnyEndpoint`).
 	tcp! : List(U8) => U8
+	tray! : () => U8
 	workers! : () => U8
 }
