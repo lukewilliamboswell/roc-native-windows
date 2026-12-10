@@ -66,9 +66,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
           echo "RELEASE_BASE_URL=https://github.com/$GITHUB_REPOSITORY/releases/download/$version" >> "$GITHUB_ENV"
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
-        with:
-          sha256-aarch64-darwin: 9e77d5bd2582e395221dab7486a2219fd91aa2ca5cfcc8b4e1503d13ce2b2197
+      - uses: ./.github/actions/setup-blueprint
       - id: renderer
         uses: lukewilliamboswell/roc-automation/actions/blueprint-tool@ca31a848926b19ec2aed867c481ef691b55aaeb8
         with:
@@ -175,7 +173,7 @@ jobs:
           (cd examples/tcp && roc ../../cli/windows.roc -- test --check --config dev --specs tests/dev)
           (cd examples/tcp && roc ../../cli/windows.roc -- test --check --specs tests/live)
 
-          for test_app in tests/native-input tests/cmd-ungranted; do
+          for test_app in tests/native-input tests/cmd-ungranted tests/desktop-features; do
             (cd "$test_app" && roc ../../cli/windows.roc -- test --check)
             (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
             (cd "$test_app" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
@@ -184,7 +182,9 @@ jobs:
           for example in starter http files programs tcp; do
             (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
           done
-          (cd tests/native-input && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
+          for test_app in tests/native-input tests/desktop-features; do
+            (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
+          done
 
   smoke:
     name: Verify the generated app and x64 installer

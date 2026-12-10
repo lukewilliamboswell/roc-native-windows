@@ -37,11 +37,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+      - uses: ./.github/actions/setup-blueprint
         with:
           cache: 'true'
           cache-workload: windows-platform
-          sha256-x86_64-linux: 803a164d15070b9ef6e02a7a3fad6d9ceed1497bd7c52fe00d12e64483244e54
       - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
         with:
           version: nightly
@@ -70,11 +69,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+      - uses: ./.github/actions/setup-blueprint
         with:
           cache: 'true'
           cache-workload: windows-platform
-          sha256-aarch64-darwin: 9e77d5bd2582e395221dab7486a2219fd91aa2ca5cfcc8b4e1503d13ce2b2197
       - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
         with:
           version: nightly
@@ -97,11 +95,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+      - uses: ./.github/actions/setup-blueprint
         with:
           cache: 'true'
           cache-workload: windows-platform
-          sha256-x86_64-linux: 803a164d15070b9ef6e02a7a3fad6d9ceed1497bd7c52fe00d12e64483244e54
       - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
         with:
           version: nightly
@@ -120,6 +117,70 @@ jobs:
           eval "$(tests/serve-bundle.sh dist/platform)"
           blueprint run build
 
+  verify-roc-release:
+    name: Verify bundle with Roc 0.1.0
+    needs: platform
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
+        with:
+          version: '0.1.0'
+          cache: 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: platform-bundle
+          path: dist/platform
+      - name: Verify platform bundle with Roc 0.1.0
+        shell: bash
+        env:
+          ROC_WINDOWS_STRICT: '1'
+        run: |
+          set -euo pipefail
+          roc_version=$(roc version)
+          echo "Verifying platform bundle with: $roc_version"
+          test "$roc_version" = "Roc compiler version 0.1.0"
+
+          eval "$(tests/serve-bundle.sh dist/platform)"
+
+          roc check platform/main.roc
+          roc test platform/main.roc
+          roc check cli/windows.roc
+          roc test cli/windows.roc
+
+          # Build the Programs example's helper binary (never checked in).
+          zig cc -target x86_64-windows-gnu -Os -s examples/programs/tool/progress.c -o examples/programs/assets/progress.exe
+
+          for example in starter counter todos workers files http appearance variants programs tcp graphics fluent bench; do
+            (cd "examples/$example" && roc ../../cli/windows.roc -- test --check)
+            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
+            if [[ "$example" != "bench" ]]; then
+              (cd "examples/$example" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
+            fi
+          done
+
+          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --config dev --specs tests/dev)
+          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --specs tests/live)
+
+          for test_app in tests/native-input tests/cmd-ungranted tests/desktop-features; do
+            (cd "$test_app" && roc ../../cli/windows.roc -- test --check)
+            (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
+            (cd "$test_app" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
+          done
+
+          for example in starter http files programs tcp; do
+            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
+          done
+          for test_app in tests/native-input tests/desktop-features; do
+            (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
+          done
+
   windows:
     name: Windows x64 behavior
     needs: platform
@@ -129,11 +190,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: lukewilliamboswell/roc-automation/actions/setup-blueprint@ca31a848926b19ec2aed867c481ef691b55aaeb8
+      - uses: ./.github/actions/setup-blueprint
         with:
           cache: 'true'
           cache-workload: windows-platform
-          sha256-x86_64-windows: f059628577e1b36e6698d84c5b3dd2a1cf588a3f6c1acf6a85c443048fa8daad
       - name: Ensure unzip is available for setup-roc
         shell: bash
         run: |
@@ -285,7 +345,7 @@ jobs:
           # The Programs example's tool is built, never checked in.
           zig cc -target aarch64-windows-gnu -Os -s examples/programs/tool/progress.c -o examples/programs/assets/progress.exe
           # Counter currently has a demo and no test-mode scenario.
-          for app in examples/{starter,todos,workers,files,http,appearance,variants,programs,tcp,graphics,fluent} tests/native-input tests/cmd-ungranted; do
+          for app in examples/{starter,todos,workers,files,http,appearance,variants,programs,tcp,graphics,fluent} tests/native-input tests/cmd-ungranted tests/desktop-features; do
             (cd "$app" && roc ../../cli/windows.roc -- test --stage-native --target arm64mingw)
             mkdir -p "$staging/scenarios/$app"
             cp -R "$app/build/spec-executables/arm64mingw/." "$staging/scenarios/$app/"

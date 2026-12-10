@@ -1,0 +1,53 @@
+name: Set up Blueprint 0.15.0
+description: Download and SHA-256 verify Blueprint 0.15.0, add it to PATH, and optionally cache Blueprint v1/artifacts downloads.
+
+inputs:
+  cache:
+    description: Restore and save Blueprint v1/artifacts download bytes; requires cache-workload and Blueprint.lock
+    default: 'false'
+  cache-workload:
+    description: Logical tool-set identity for scoping the Blueprint artifact cache
+    default: ''
+
+outputs:
+  blueprint-path:
+    description: Absolute path of the installed blueprint executable
+    value: ${{ steps.install.outputs.blueprint-path }}
+  system:
+    description: Release system name selected for this runner
+    value: ${{ steps.install.outputs.system }}
+  version:
+    description: Installed roc-blueprint release version
+    value: ${{ steps.install.outputs.version }}
+  sha256:
+    description: Verified SHA-256 digest of the installed blueprint executable
+    value: ${{ steps.install.outputs.sha256 }}
+  artifacts-directory:
+    description: Directory containing Blueprint v1/artifacts downloads when caching is enabled
+    value: ${{ steps.install.outputs.artifacts-directory }}
+  cache-key:
+    description: Artifact cache key when caching is enabled
+    value: ${{ steps.install.outputs.cache-key }}
+  cache-hit:
+    description: Whether the exact artifact cache key was restored
+    value: ${{ steps.downloads.outputs.cache-hit || 'false' }}
+
+runs:
+  using: composite
+  steps:
+    - id: install
+      name: Download and verify Blueprint 0.15.0
+      shell: bash
+      env:
+        INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_CACHE_WORKLOAD: ${{ inputs.cache-workload }}
+        INSTALLER: ${{ github.action_path }}/setup_blueprint.py
+      run: '"${{ runner.os == ''Windows'' && ''python'' || ''python3'' }}" "$INSTALLER"'
+
+    - id: downloads
+      name: Cache verified Blueprint downloads
+      if: inputs.cache == 'true'
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ steps.install.outputs.artifacts-directory }}
+        key: ${{ steps.install.outputs.cache-key }}
