@@ -388,8 +388,15 @@ view = |initial_bp| {
 				}),
 			),
 		},
-		Ui.vstack(
-			design.shell,
+		Engine.element(
+			"prim-box",
+			[
+				Engine.attr("layout-dir", "column"),
+				Engine.attr("layout-align", "stretch"),
+				Engine.attr("layout-w", "100%"),
+				Engine.attr("layout-h", "100%"),
+				Engine.attr("layout-min-h", "0"),
+			],
 			[
 				Dashboard.watch_breakpoint({
 					initial: initial_bp,
@@ -404,7 +411,18 @@ view = |initial_bp| {
 				Ui.announce(cells.announcement.signal()),
 				top_bar(),
 				Ui.divider({}),
-				shell_navigation(breakpoint),
+				Engine.element(
+					"prim-box",
+					[
+						Engine.attr("layout-dir", "column"),
+						Engine.attr("layout-align", "stretch"),
+						Engine.attr("layout-grow", "1"),
+						Engine.attr("layout-w", "100%"),
+						Engine.attr("layout-min-w", "0"),
+						Engine.attr("layout-min-h", "0"),
+					],
+					[shell_navigation(breakpoint)],
+				),
 				inspector_drawer(),
 				Dashboard.command_palette({
 					open: cells.palette_open.signal(),
@@ -429,7 +447,7 @@ top_bar = || {
 	active_cat = category.map(GalleryData.find_category)
 	breadcrumbs = active_cat.map(
 		|cat| [
-			{ key: "tokens", label: "Fluent 2 Gallery" },
+			{ key: "root", label: "Fluent 2 Gallery" },
 			{ key: cat.key, label: cat.label },
 		],
 	)
@@ -448,7 +466,7 @@ top_bar = || {
 								Ui.icon({ glyph: Engine.const(Home), size: 18, tone: Engine.const(Accent) }),
 								Dashboard.breadcrumb_bar({
 									items: breadcrumbs,
-									on_navigate: Engine.handle(|key| [cells.category.set(key)]),
+									on_navigate: Engine.handle(|key| [cells.category.set(if (key == "root") "tokens" else key)]),
 									label: Engine.const("Gallery location"),
 								}),
 								Ui.badge(
@@ -847,40 +865,54 @@ content_pane : () -> Elem(Engine.StoreRoot(_))
 content_pane = || {
 	category = cells.category.signal()
 	active_cat = category.map(GalleryData.find_category)
-	Ui.scroll_view(
-		design.content_scroll,
-		Ui.vstack(
-			design.content_page,
-			[
+	Engine.element(
+		"prim-box",
+		[
+			Engine.test_id("gallery-content"),
+			Engine.attr("layout-dir", "column"),
+			Engine.attr("layout-align", "stretch"),
+			Engine.attr("layout-grow", "1"),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("layout-min-w", "0"),
+			Engine.attr("layout-min-h", "0"),
+		],
+		[
+			Ui.scroll_view(
+				design.content_scroll,
 				Ui.vstack(
-					design.page_header,
+					design.content_page,
 					[
-						Ui.hstack(
-							design.page_title_row,
+						Ui.vstack(
+							design.page_header,
 							[
-								Ui.text_with(active_cat.map(|c| c.label), design.page_title),
-								Ui.badge(active_cat.map(|c| c.badge), { tone: Engine.const(Secondary) }),
+								Ui.hstack(
+									design.page_title_row,
+									[
+										Ui.text_with(active_cat.map(|c| c.label), design.page_title),
+										Ui.badge(active_cat.map(|c| c.badge), { tone: Engine.const(Secondary) }),
+									],
+								),
+								Ui.text_with(active_cat.map(|c| c.subtitle), design.subtitle),
 							],
 						),
-						Ui.text_with(active_cat.map(|c| c.subtitle), design.subtitle),
+						Ui.divider({}),
+						Engine.switch(
+							category,
+							["tokens", "basic-input", "text-pickers", "collections", "layout", "status-overlays", "graphics"],
+							|key| match key {
+								"basic-input" => basic_input_page()
+								"text-pickers" => text_pickers_page()
+								"collections" => collections_page()
+								"layout" => layout_page()
+								"status-overlays" => status_overlays_page()
+								"graphics" => graphics_page()
+								_ => tokens_page()
+							},
+						),
 					],
 				),
-				Ui.divider({}),
-				Engine.switch(
-					category,
-					["tokens", "basic-input", "text-pickers", "collections", "layout", "status-overlays", "graphics"],
-					|key| match key {
-						"basic-input" => basic_input_page()
-						"text-pickers" => text_pickers_page()
-						"collections" => collections_page()
-						"layout" => layout_page()
-						"status-overlays" => status_overlays_page()
-						"graphics" => graphics_page()
-						_ => tokens_page()
-					},
-				),
-			],
-		),
+			),
+		],
 	)
 }
 
@@ -2140,39 +2172,51 @@ collections_page = || {
 											dst_id = it.map(|i| "queue-dst-${i.key}")
 											Engine.element(
 												"prim-box",
-												Advanced.Primitives.drag_source_attrs({
-													key: it.map(|i| i.key),
-													channel: "palette-queue",
-													axis: VerticalOnly,
-													ghost: CompactPill("Palette item"),
-												}).append(Engine.test_id_s(src_id)),
+												[
+													Engine.attr("layout-dir", "column"),
+													Engine.attr("layout-w", "100%"),
+													Engine.test_id_s(src_id),
+												].concat(
+													Advanced.Primitives.drag_source_attrs({
+														key: it.map(|i| i.key),
+														channel: "palette-queue",
+														axis: VerticalOnly,
+														ghost: CompactPill("Palette item"),
+													}),
+												),
 												[
 													Engine.element(
 														"prim-box",
-														Advanced.Primitives.drop_zone_attrs({
-															key: it.map(|i| i.key),
-															accepts: ["palette-queue"],
-															modes: BeforeAfter,
-															axis: VerticalSplit,
-															on_drop: Engine.handle(
-																|res| match res {
-																	Ok(ev) => [
-																		cells.priority_queue.update(
-																			|items| GalleryData.reorder_queue(items, ev.source_key, ev.target_key, ev.placement),
-																		),
-																		cells.queue_status.set(
-																			"Moved ${ev.source_key} ${
-																				match ev.placement {
-																					Before => "before"
-																					_ => "after"
-																				}
-																			} ${ev.target_key}.",
-																		),
-																	]
-																	Err(_) => []
-																},
-															),
-														}).append(Engine.test_id_s(dst_id)),
+														[
+															Engine.attr("layout-dir", "column"),
+															Engine.attr("layout-w", "100%"),
+															Engine.test_id_s(dst_id),
+														].concat(
+															Advanced.Primitives.drop_zone_attrs({
+																key: it.map(|i| i.key),
+																accepts: ["palette-queue"],
+																modes: BeforeAfter,
+																axis: VerticalSplit,
+																on_drop: Engine.handle(
+																	|res| match res {
+																		Ok(ev) => [
+																			cells.priority_queue.update(
+																				|items| GalleryData.reorder_queue(items, ev.source_key, ev.target_key, ev.placement),
+																			),
+																			cells.queue_status.set(
+																				"Moved ${ev.source_key} ${
+																					match ev.placement {
+																						Before => "before"
+																						_ => "after"
+																					}
+																				} ${ev.target_key}.",
+																			),
+																		]
+																		Err(_) => []
+																	},
+																),
+															}),
+														),
 														[
 															Ui.panel(
 																design.inset_box,

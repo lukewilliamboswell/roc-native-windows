@@ -80,8 +80,10 @@
     (expect-visible (text "Compact layout tightens stack gaps to 4/8 DIP."))
     (click (toolbar-button "Save"))
     (expect-visible (text "Toolbar: Saved layout changes."))
+    (wheel (test-id "gallery-content") 10 50 0 600)
     (drop-files (file-drop-target "Drop design assets") "tests/fixtures/sample.txt")
     (expect-visible (text "Received 1 file(s): sample.txt"))
+    (wheel (test-id "gallery-content") 10 50 0 -600)
 
     ; Status & Overlays + ContentDialog
     (select (list-box "Categories") "status-overlays")

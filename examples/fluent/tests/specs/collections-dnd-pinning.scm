@@ -16,7 +16,8 @@
     (commit-cell (data-grid "Component quality metrics"))
     (expect-cell-text (data-grid "Component quality metrics") 2 "score" "95")
 
-    ; In-scene drag-and-drop reordering via Advanced.Primitives drag-source & drop-zone
+    ; Scroll down so the drag-reorder card is inside the viewport, then test in-scene drag-and-drop
+    (wheel (test-id "gallery-content") 10 50 0 600)
     (expect-visible (text "Queue order: default > iris > forest > amber"))
     (drag-drop (test-id "queue-src-amber") (test-id "queue-dst-default") before)
     (expect-visible (text "Queue order: amber > default > iris > forest"))

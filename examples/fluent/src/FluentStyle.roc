@@ -23,7 +23,7 @@ FluentStyle := {
 	card_stack : Ui.StackProps ?? { spacing: 8, align: Stretch },
 	card_header : Ui.StackProps ?? { spacing: 2, align: Stretch },
 	section_grid : Ui.GridProps ?? { columns: FixedColumns(2), column_gap: 12, row_gap: 8 },
-	kpi_grid : Ui.GridProps ?? { columns: AutoFill({ min_width: 200 }), column_gap: 10, row_gap: 8 },
+	kpi_grid : Ui.GridProps ?? { columns: AutoFill({ min_width: 170 }), column_gap: 10, row_gap: 8 },
 	chart_grid : Ui.GridProps ?? { columns: AutoFill({ min_width: 280 }), column_gap: 12, row_gap: 10 },
 	swatch_grid : Ui.GridProps ?? { columns: FixedColumns(4), column_gap: 10, row_gap: 10 },
 	autofill_grid : Ui.GridProps ?? { columns: AutoFill({ min_width: 140 }), column_gap: 10, row_gap: 8 },
