@@ -28,7 +28,9 @@ use host_scene::{A11yAnnouncement, NodeId};
 use windows::Win32::UI::Accessibility::IRawElementProviderSimple;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_ESCAPE, VK_SHIFT, VK_TAB,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
     WM_CANCELMODE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_LBUTTONDOWN,
@@ -48,7 +50,8 @@ use super::{BackdropEnvironment, OverlayBackdrop, PlacedOverlay, choose_backdrop
 use super::{
     DismissReason, OVERLAY_EVENTS, OverlayEvent, OverlayId, OverlayKind, OverlayPlacement,
     OverlayRect, OverlayRequest, OverlayStack, PlacementMetrics, TooltipController, TooltipTiming,
-    TooltipTrigger, TooltipUpdate, is_overlay_window, tooltip_key_keeps_open,
+    TooltipTrigger, TooltipUpdate, is_overlay_window, owner_client_screen_rect,
+    tooltip_key_keeps_open,
 };
 
 /// Owner-window timer ID driving automatic tooltip hover/hide deadlines.
@@ -92,7 +95,7 @@ pub(crate) enum WireTooltipTrigger {
 }
 
 /// Parsed wire attributes for one `FluentOverlays.roc` overlay root node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WireOverlaySpec {
     pub(crate) kind: OverlayKind,
     pub(crate) open: bool,
@@ -100,6 +103,9 @@ pub(crate) struct WireOverlaySpec {
     pub(crate) backdrop: WireOverlayBackdrop,
     pub(crate) dismiss_on_outside: bool,
     pub(crate) modal: bool,
+    pub(crate) gap_dip_override: Option<i32>,
+    pub(crate) min_w_dip: Option<f32>,
+    pub(crate) max_w_dip: Option<f32>,
     #[cfg(test)]
     pub(crate) smoke: Option<[u8; 4]>,
     pub(crate) dark: bool,
@@ -135,10 +141,16 @@ pub(crate) const fn default_placement_for_kind(kind: OverlayKind) -> OverlayPlac
 /// `"auto"` and unknown values using `default_placement_for_kind(kind)`.
 pub(crate) fn parse_overlay_placement(raw: Option<&str>, kind: OverlayKind) -> OverlayPlacement {
     match raw.map(str::trim) {
+        Some("top-start") => OverlayPlacement::TopStart,
+        Some("top") => OverlayPlacement::Top,
+        Some("top-end") => OverlayPlacement::TopEnd,
         Some("bottom-start") => OverlayPlacement::BottomStart,
         Some("bottom") => OverlayPlacement::Bottom,
-        Some("top") => OverlayPlacement::Top,
+        Some("bottom-end") => OverlayPlacement::BottomEnd,
+        Some("left-start") => OverlayPlacement::LeftStart,
+        Some("left") => OverlayPlacement::Left,
         Some("right-start") => OverlayPlacement::RightStart,
+        Some("right") => OverlayPlacement::Right,
         Some("cursor") => OverlayPlacement::Cursor,
         Some("center") => OverlayPlacement::CenterInOwner,
         Some("auto") | None | Some(_) => default_placement_for_kind(kind),
@@ -271,6 +283,13 @@ pub(crate) fn parse_overlay_spec_with_default(
         .or_else(|| parse_bool_attr(node.attr("a11y-modal")))
         .unwrap_or(kind == OverlayKind::Dialog);
 
+    let gap_dip_override = node
+        .attr("overlay-gap-dip")
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .map(|gap| gap.clamp(0, 64));
+    let min_w_dip = parse_px_attr(node.attr("overlay-min-w"));
+    let max_w_dip = parse_px_attr(node.attr("overlay-max-w"));
+
     #[cfg(test)]
     let smoke = {
         let smoke_raw = theme_node
@@ -314,6 +333,9 @@ pub(crate) fn parse_overlay_spec_with_default(
         backdrop,
         dismiss_on_outside,
         modal,
+        gap_dip_override,
+        min_w_dip,
+        max_w_dip,
         #[cfg(test)]
         smoke,
         dark,
@@ -400,7 +422,7 @@ fn default_measure_bounds(kind: OverlayKind) -> (f32, f32) {
         OverlayKind::Menu => (480.0, 720.0),
         OverlayKind::Flyout => (456.0, 758.0),
         OverlayKind::Tooltip => (320.0, 200.0),
-        OverlayKind::Dialog => (448.0, 756.0),
+        OverlayKind::Dialog => (548.0, 756.0),
     }
 }
 
@@ -447,29 +469,57 @@ fn pin_overlay_root_to_viewport(host: &mut SceneHost, key: WireKey) {
     scene.set_attr(root_id, "layout-h", "100%");
 }
 
+fn owner_client_dip(owner: HWND, scale: f32) -> Option<(f32, f32)> {
+    let rect = owner_client_screen_rect(owner)?;
+    let safe_scale = scale.max(0.25);
+    Some((
+        rect.width() as f32 / safe_scale,
+        rect.height() as f32 / safe_scale,
+    ))
+}
+
 fn measure_overlay_dip(
     host: &mut SceneHost,
     node: &WireNode,
     spec: &WireOverlaySpec,
     metrics: PlacementMetrics,
+    owner_client: Option<(f32, f32)>,
 ) -> (f32, f32) {
     let (default_w, default_h) = default_measure_bounds(spec.kind);
-    let max_w = parse_px_attr(node.attr("layout-max-w"));
+    let max_w = spec
+        .max_w_dip
+        .or_else(|| parse_px_attr(node.attr("layout-max-w")));
     let max_h = parse_px_attr(node.attr("layout-max-h"));
-    let avail_w = parse_px_attr(node.attr("layout-w"))
+    let dialog_clamp = if spec.kind == OverlayKind::Dialog {
+        owner_client.map(|(cw, ch)| ((cw - 24.0).max(1.0), (ch - 24.0).max(1.0)))
+    } else {
+        None
+    };
+
+    let mut avail_w = parse_px_attr(node.attr("layout-w"))
         .or(max_w)
         .unwrap_or(default_w);
-    let avail_h = parse_px_attr(node.attr("layout-h"))
+    let mut avail_h = parse_px_attr(node.attr("layout-h"))
         .or(max_h)
         .unwrap_or(default_h);
+    if let Some((cw, ch)) = dialog_clamp {
+        avail_w = avail_w.min(cw);
+        avail_h = avail_h.min(ch);
+    }
 
     let (measured_w, measured_h) = host.measure_preferred_dip(avail_w, avail_h);
-    let min_w = parse_px_attr(node.attr("layout-min-w"))
+    let mut min_w = spec
+        .min_w_dip
+        .or_else(|| parse_px_attr(node.attr("layout-min-w")))
         .unwrap_or(metrics.min_size_dip.0 as f32)
         .max(1.0);
-    let min_h = parse_px_attr(node.attr("layout-min-h"))
+    let mut min_h = parse_px_attr(node.attr("layout-min-h"))
         .unwrap_or(metrics.min_size_dip.1 as f32)
         .max(1.0);
+    if let Some((cw, ch)) = dialog_clamp {
+        min_w = min_w.min(cw);
+        min_h = min_h.min(ch);
+    }
     let mut w = measured_w.max(min_w);
     let mut h = measured_h.max(min_h);
     if let Some(limit) = max_w {
@@ -478,7 +528,11 @@ fn measure_overlay_dip(
     if let Some(limit) = max_h {
         h = h.min(limit.max(min_h));
     }
-    (w, h)
+    if let Some((cw, ch)) = dialog_clamp {
+        w = w.min(cw);
+        h = h.min(ch);
+    }
+    (w.max(1.0), h.max(1.0))
 }
 
 fn placement_metrics_for(
@@ -487,7 +541,7 @@ fn placement_metrics_for(
     dpi: u32,
     tooltip_trigger: TooltipTrigger,
 ) -> PlacementMetrics {
-    match spec.kind {
+    let mut metrics = match spec.kind {
         OverlayKind::Menu if has_parent_overlay => PlacementMetrics::submenu(dpi),
         OverlayKind::Menu if spec.placement == OverlayPlacement::Cursor => {
             PlacementMetrics::context_menu(dpi)
@@ -496,7 +550,11 @@ fn placement_metrics_for(
         OverlayKind::Flyout => PlacementMetrics::flyout(dpi),
         OverlayKind::Tooltip => PlacementMetrics::tooltip(dpi, tooltip_trigger),
         OverlayKind::Dialog => PlacementMetrics::dialog(dpi),
+    };
+    if let Some(gap) = spec.gap_dip_override {
+        metrics.gap_dip = gap;
     }
+    metrics
 }
 
 fn owner_window_rect(owner: HWND) -> Option<OverlayRect> {
@@ -614,11 +672,82 @@ fn find_autofocus_wire_key(tree: &WireTree, root_key: WireKey) -> Option<WireKey
     None
 }
 
-fn focus_initial_overlay_node(host: &mut SceneHost, tree: &WireTree, root_key: WireKey) {
+fn find_window_default_wire_key(tree: &WireTree, root_key: WireKey) -> Option<WireKey> {
+    let mut stack = vec![root_key];
+    while let Some(k) = stack.pop() {
+        if !tree.contains(k) {
+            continue;
+        }
+        if k != root_key && is_overlay_node(tree, k) {
+            continue;
+        }
+        let node = tree.node(k);
+        if parse_bool_attr(node.attr("window-default")) == Some(true) {
+            return Some(k);
+        }
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    None
+}
+
+fn has_ancestor_spec_kind(
+    tree: &WireTree,
+    mut key: WireKey,
+    stop: WireKey,
+    spec_kind: &str,
+) -> bool {
+    loop {
+        if !tree.contains(key) {
+            return false;
+        }
+        if tree.node(key).attr("spec-kind") == Some(spec_kind) {
+            return true;
+        }
+        if key == stop {
+            return false;
+        }
+        let Some(parent) = tree.parent(key) else {
+            return false;
+        };
+        key = parent;
+    }
+}
+
+fn focus_initial_overlay_node(
+    host: &mut SceneHost,
+    tree: &WireTree,
+    root_key: WireKey,
+    kind: OverlayKind,
+) {
     if let Some(af_key) = find_autofocus_wire_key(tree, root_key) {
         let _ = host.focus_node_or_first(NodeId(af_key as u64));
         if host.scene().focused().is_some() {
             return;
+        }
+    }
+    if kind == OverlayKind::Dialog {
+        let order = host.scene().focusable_order();
+        // Per `dialog.md` §3: first focusable node inside the dialog body
+        // (skipping header close icon and footer), else `window-default` button,
+        // else first footer/eligible control.
+        if let Some(&body_node) = order.iter().find(|&&id| {
+            let k = id.0 as WireKey;
+            tree.contains(k)
+                && !has_ancestor_spec_kind(tree, k, root_key, "dialog-footer")
+                && !has_ancestor_spec_kind(tree, k, root_key, "dialog-close")
+        }) {
+            let _ = host.focus_node_or_first(body_node);
+            if host.scene().focused().is_some() {
+                return;
+            }
+        }
+        if let Some(def_key) = find_window_default_wire_key(tree, root_key) {
+            let _ = host.focus_node_or_first(NodeId(def_key as u64));
+            if host.scene().focused().is_some() {
+                return;
+            }
         }
     }
     let _ = host.focus_first_eligible();
@@ -894,6 +1023,7 @@ impl OverlayBridge {
                     let next_parent = find_parent_overlay_key(tree, key, &desired_set);
                     spec.kind == active.spec.kind
                         && spec.modal == active.spec.modal
+                        && spec.dismiss_on_outside == active.spec.dismiss_on_outside
                         && next_parent == active.parent_wire_key
                 });
             if !keep {
@@ -969,7 +1099,9 @@ impl OverlayBridge {
                     let a11y = host.sync_wire_tree(tree, key)?;
                     let anns = host.take_pending_announcements();
                     prepare_overlay_root_for_measure(&mut host, wire_node, key);
-                    let size = measure_overlay_dip(&mut host, wire_node, &spec, metrics);
+                    let owner_client = owner_client_dip(self.owner_hwnd, scale);
+                    let size =
+                        measure_overlay_dip(&mut host, wire_node, &spec, metrics, owner_client);
                     pin_overlay_root_to_viewport(&mut host, key);
                     (size, a11y, anns)
                 };
@@ -1017,11 +1149,13 @@ impl OverlayBridge {
             request.transient_backdrop =
                 spec.backdrop == WireOverlayBackdrop::Acrylic && spec.kind != OverlayKind::Dialog;
             request.modal = spec.modal;
+            request.dismiss_on_outside = spec.dismiss_on_outside;
             request.anchor_host_hwnd = parent_id
                 .and_then(|pid| self.stack.hwnd(pid))
                 .unwrap_or(self.owner_hwnd);
             request.anchor_node = find_anchor_wire_key(tree, key).map(|k| NodeId(k as u64));
 
+            let owner_client = owner_client_dip(self.owner_hwnd, scale);
             let id = self
                 .stack
                 .open_measured(&request, |host| {
@@ -1030,10 +1164,10 @@ impl OverlayBridge {
                     host.set_tokens(self.tokens.clone());
                     let a11y = host.sync_wire_tree(tree, key)?;
                     if request.focusable {
-                        focus_initial_overlay_node(host, tree, key);
+                        focus_initial_overlay_node(host, tree, key, spec.kind);
                     }
                     prepare_overlay_root_for_measure(host, wire_node, key);
-                    let size = measure_overlay_dip(host, wire_node, &spec, metrics);
+                    let size = measure_overlay_dip(host, wire_node, &spec, metrics, owner_client);
                     pin_overlay_root_to_viewport(host, key);
                     Ok((size, a11y))
                 })
@@ -1066,6 +1200,9 @@ impl OverlayBridge {
                 backdrop: WireOverlayBackdrop::Acrylic,
                 dismiss_on_outside: false,
                 modal: false,
+                gap_dip_override: None,
+                min_w_dip: None,
+                max_w_dip: None,
                 #[cfg(test)]
                 smoke: None,
                 dark,
@@ -1236,6 +1373,11 @@ impl OverlayBridge {
                     self.harvest_stack_events();
                     return !events.is_empty();
                 }
+                if vk == VK_TAB && self.has_modal_dialog() {
+                    // SAFETY: Read-only Win32 modifier state query.
+                    let shift = unsafe { (GetKeyState(i32::from(VK_SHIFT)) as u16 & 0x8000) != 0 };
+                    return self.trap_modal_tab(shift);
+                }
                 let tip_update = self.tooltip_controller.key_down(vk, self.now_ms());
                 self.apply_tooltip_update(tip_update);
                 if !tooltip_key_keeps_open(vk) {
@@ -1280,6 +1422,97 @@ impl OverlayBridge {
             .values()
             .filter(|entry| self.stack.contains(entry.id))
             .count()
+    }
+
+    /// True if a live modal dialog is currently open in this bridge.
+    pub(crate) fn has_modal_dialog(&self) -> bool {
+        self.active
+            .values()
+            .any(|entry| entry.spec.modal && self.stack.contains(entry.id))
+    }
+
+    /// Cycle keyboard focus (`Tab` / `Shift+Tab`) strictly inside the active
+    /// modal dialog's `SceneHost`, wrapping at both ends so focus never escapes
+    /// to the disabled owner window.
+    pub(crate) fn trap_modal_tab(&mut self, shift: bool) -> bool {
+        let Some((id, host_rc)) = self
+            .active
+            .values()
+            .find(|entry| entry.spec.modal && self.stack.contains(entry.id))
+            .map(|entry| (entry.id, entry.host.clone()))
+        else {
+            return false;
+        };
+        let (a11y_events, announcements) = match host_rc.try_borrow_mut() {
+            Ok(mut host) => {
+                if shift {
+                    let _ = host.scene_mut().focus_prev();
+                } else {
+                    let _ = host.scene_mut().focus_next();
+                }
+                let _ = host.present_if_dirty();
+                let a11y = host.sync_a11y();
+                let anns = host.take_pending_announcements();
+                (a11y, anns)
+            }
+            Err(_) => (None, Vec::new()),
+        };
+        if let Some(hwnd) = self.stack.hwnd(id)
+            && !hwnd.is_null()
+        {
+            // SAFETY: Claim keyboard focus on the live modal overlay HWND outside borrows.
+            unsafe {
+                SetFocus(hwnd);
+            }
+        }
+        if let Some(events) = a11y_events {
+            events.raise();
+        }
+        A11yShell::raise_pending_announcements(announcements);
+        true
+    }
+
+    /// Focus wire node `key` inside whichever currently open overlay `SceneHost`
+    /// owns it (supporting `Engine.command(Focus(ref))` targeting `initial_focus`
+    /// inside an open dialog or flyout). Returns `true` if handled.
+    pub(crate) fn focus_node_in_open_overlay(&mut self, key: WireKey) -> bool {
+        let target = NodeId(key as u64);
+        let found = self.active.values().find_map(|entry| {
+            if !self.stack.contains(entry.id) {
+                return None;
+            }
+            let live = entry
+                .host
+                .try_borrow()
+                .ok()
+                .is_some_and(|h| h.scene().is_live_in_tree(target));
+            live.then(|| (entry.id, entry.host.clone()))
+        });
+        let Some((id, host_rc)) = found else {
+            return false;
+        };
+        let (a11y_events, announcements) = match host_rc.try_borrow_mut() {
+            Ok(mut host) => {
+                let a11y = host.focus_node_or_first(target);
+                let _ = host.present_if_dirty();
+                let anns = host.take_pending_announcements();
+                (a11y, anns)
+            }
+            Err(_) => (None, Vec::new()),
+        };
+        if let Some(hwnd) = self.stack.hwnd(id)
+            && !hwnd.is_null()
+        {
+            // SAFETY: Claim keyboard focus on the live overlay HWND outside borrows.
+            unsafe {
+                SetFocus(hwnd);
+            }
+        }
+        if let Some(events) = a11y_events {
+            events.raise();
+        }
+        A11yShell::raise_pending_announcements(announcements);
+        true
     }
 
     /// Borrow the live `SceneHost` backing open overlay `key`.

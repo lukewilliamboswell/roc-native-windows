@@ -1,5 +1,6 @@
 //! The little-endian Roc signals command stream and its retained node tree.
 
+use crate::media_query::{MediaSnapshot, ParsedMediaQuery};
 use crate::{Result, regional::Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -221,6 +222,7 @@ impl Declarations {
     pub(crate) fn environment(
         &self,
         snapshot: &Snapshot,
+        media: &MediaSnapshot,
         mut lookup: impl FnMut(bool, &str) -> Option<String>,
         env_lookup: impl FnMut(&str) -> Option<String>,
     ) -> Vec<u8> {
@@ -235,7 +237,12 @@ impl Declarations {
         );
         put_section(&mut result, 3, &[1]);
         put_section(&mut result, 4, &[1]);
-        put_section(&mut result, 6, &vec![0; self.media_queries.len()]);
+        let media_flags: Vec<u8> = self
+            .media_queries
+            .iter()
+            .map(|q| u8::from(ParsedMediaQuery::parse(q).matches(media)))
+            .collect();
+        put_section(&mut result, 6, &media_flags);
         put_section(&mut result, 7, &snapshot.now.to_le_bytes());
         put_section(&mut result, 8, &snapshot.seed);
         let mut languages = (snapshot.languages.len() as u32).to_le_bytes().to_vec();
@@ -267,10 +274,11 @@ impl Declarations {
     pub(crate) fn boot(
         &self,
         snapshot: &Snapshot,
+        media: &MediaSnapshot,
         lookup: impl FnMut(bool, &str) -> Option<String>,
         env_lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Vec<u8>> {
-        let mut result = self.environment(snapshot, lookup, env_lookup);
+        let mut result = self.environment(snapshot, media, lookup, env_lookup);
         let mut startup = Reader::new(&self.startup);
         match startup.u8()? {
             0 => {
@@ -2035,13 +2043,26 @@ mod tests {
     fn boot_read_copies_declared_storage_and_frames_sections() {
         let source = Declarations {
             local_keys: vec!["key".into()],
+            media_queries: vec![
+                "(min-width: 1008px)".into(),
+                "(prefers-color-scheme: dark)".into(),
+                "(max-width: 639px)".into(),
+            ],
             env_vars: vec!["APP_FLAG".into(), "APP_EMPTY".into(), "APP_UNSET".into()],
             startup: vec![0],
             ..Declarations::default()
         };
+        let media = MediaSnapshot {
+            width_dip: 1280.0,
+            height_dip: 800.0,
+            dark: true,
+            reduced_motion: false,
+            forced_colors: false,
+        };
         let bytes = source
             .boot(
                 &Snapshot::simulated(123, 3),
+                &media,
                 |session, key| {
                     assert!(!session);
                     assert_eq!(key, "key");
@@ -2068,6 +2089,9 @@ mod tests {
                 assert_eq!(values.u32().unwrap(), 1);
                 assert_eq!(values.str().unwrap(), "key");
                 assert_eq!(values.str().unwrap(), "value");
+            }
+            if tag == 6 {
+                assert_eq!(section, &[1, 1, 0]);
             }
             if tag == 12 {
                 let mut values = Reader::new(section);

@@ -3349,3 +3349,373 @@ fn bridge_hosted_flyout_tooltip_submenu_and_context_menu_with_fallback_insets_re
         DestroyWindow(owner);
     }
 }
+
+#[test]
+fn place_all_twelve_canonical_placements_and_point_anchors() {
+    let anchor = OverlayRect::new(400, 400, 520, 440);
+    let mut metrics = PlacementMetrics::flyout(96);
+    metrics.gap_dip = 8;
+
+    let top_start = place_overlay_rect(
+        anchor,
+        (200, 80),
+        OverlayPlacement::TopStart,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        top_start.rect,
+        OverlayRect::from_origin_size(400, 312, 200, 80)
+    );
+    assert_eq!(top_start.side, OverlaySide::Above);
+
+    let top_end = place_overlay_rect(
+        anchor,
+        (200, 80),
+        OverlayPlacement::TopEnd,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        top_end.rect,
+        OverlayRect::from_origin_size(320, 312, 200, 80)
+    );
+    assert_eq!(top_end.side, OverlaySide::Above);
+
+    let bottom_end = place_overlay_rect(
+        anchor,
+        (200, 80),
+        OverlayPlacement::BottomEnd,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        bottom_end.rect,
+        OverlayRect::from_origin_size(320, 448, 200, 80)
+    );
+    assert_eq!(bottom_end.side, OverlaySide::Below);
+
+    let left_start = place_overlay_rect(
+        anchor,
+        (160, 80),
+        OverlayPlacement::LeftStart,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        left_start.rect,
+        OverlayRect::from_origin_size(232, 400, 160, 80)
+    );
+    assert_eq!(left_start.side, OverlaySide::Left);
+    assert!(!left_start.flipped);
+
+    // LeftStart flips to Right near the left monitor edge.
+    let near_left = OverlayRect::new(20, 400, 80, 440);
+    let flipped_left = place_overlay_rect(
+        near_left,
+        (160, 80),
+        OverlayPlacement::LeftStart,
+        MONITOR,
+        metrics,
+    );
+    assert_eq!(
+        flipped_left.rect,
+        OverlayRect::from_origin_size(88, 400, 160, 80)
+    );
+    assert_eq!(flipped_left.side, OverlaySide::Right);
+    assert!(flipped_left.flipped);
+
+    // Vertically centred Left and Right placements.
+    let left_mid = place_overlay_rect(anchor, (160, 80), OverlayPlacement::Left, MONITOR, metrics);
+    assert_eq!(
+        left_mid.rect,
+        OverlayRect::from_origin_size(232, 380, 160, 80)
+    );
+    assert_eq!(left_mid.side, OverlaySide::Left);
+
+    let right_mid =
+        place_overlay_rect(anchor, (160, 80), OverlayPlacement::Right, MONITOR, metrics);
+    assert_eq!(
+        right_mid.rect,
+        OverlayRect::from_origin_size(528, 380, 160, 80)
+    );
+    assert_eq!(right_mid.side, OverlaySide::Right);
+
+    // Point anchor (0x0 rect, e.g. canvas crosshair) places cleanly around the point.
+    let pt = OverlayRect::point(600, 500);
+    let tip = place_overlay_rect(pt, (120, 40), OverlayPlacement::Top, MONITOR, metrics);
+    assert_eq!(tip.rect, OverlayRect::from_origin_size(540, 452, 120, 40));
+    assert_eq!(tip.side, OverlaySide::Above);
+}
+
+#[test]
+fn manager_dialog_honors_opt_in_dismiss_on_outside() {
+    let mut manager = OverlayManager::new();
+    let (dialog, _) = manager
+        .open_with_dismiss(
+            OverlayKind::Dialog,
+            None,
+            OverlayRect::new(200, 200, 600, 500),
+            None,
+            true,
+        )
+        .unwrap();
+
+    // Deactivation (Alt-Tab) keeps the dialog open even with opt-in outside click.
+    assert!(manager.deactivate(DismissReason::Deactivated).is_empty());
+    assert!(manager.contains(dialog));
+
+    // Clicking inside the dialog does not dismiss it.
+    let inside = manager.outside_press(300, 300);
+    assert!(inside.events.is_empty());
+    assert!(!inside.consume);
+    assert!(manager.contains(dialog));
+
+    // An inner popup above the dialog closes first on outside click without closing the dialog.
+    let (menu, _) = manager
+        .open(
+            OverlayKind::Menu,
+            Some(dialog),
+            OverlayRect::new(250, 260, 450, 400),
+            None,
+        )
+        .unwrap();
+    let first_click = manager.outside_press(50, 50);
+    assert_eq!(
+        dismissed(&first_click.events),
+        vec![(menu.get(), DismissReason::OutsideClick)]
+    );
+    assert!(first_click.consume);
+    assert!(manager.contains(dialog));
+
+    // A second click outside the dialog now dismisses the dialog itself and consumes the press.
+    let second_click = manager.outside_press(50, 50);
+    assert_eq!(
+        dismissed(&second_click.events),
+        vec![(dialog.get(), DismissReason::OutsideClick)]
+    );
+    assert!(second_click.consume);
+    assert!(manager.is_empty());
+}
+
+#[test]
+fn bridge_parses_extended_placements_gap_override_and_dialog_bounds() {
+    use super::overlay::bridge::{parse_overlay_placement, parse_overlay_spec};
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+
+    // Canonical 12-anchor set maps 1:1; non-canonical aliases fall back to kind default.
+    assert_eq!(
+        parse_overlay_placement(Some("top-start"), OverlayKind::Flyout),
+        OverlayPlacement::TopStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("top"), OverlayKind::Flyout),
+        OverlayPlacement::Top
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("top-end"), OverlayKind::Flyout),
+        OverlayPlacement::TopEnd
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("bottom-start"), OverlayKind::Flyout),
+        OverlayPlacement::BottomStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("bottom"), OverlayKind::Flyout),
+        OverlayPlacement::Bottom
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("bottom-end"), OverlayKind::Flyout),
+        OverlayPlacement::BottomEnd
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("left-start"), OverlayKind::Flyout),
+        OverlayPlacement::LeftStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("left"), OverlayKind::Flyout),
+        OverlayPlacement::Left
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("right-start"), OverlayKind::Flyout),
+        OverlayPlacement::RightStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("right"), OverlayKind::Flyout),
+        OverlayPlacement::Right
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("cursor"), OverlayKind::Flyout),
+        OverlayPlacement::Cursor
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("center"), OverlayKind::Flyout),
+        OverlayPlacement::CenterInOwner
+    );
+    // Reject non-canonical aliases: fall back to kind default (Menu => BottomStart).
+    assert_eq!(
+        parse_overlay_placement(Some("top-center"), OverlayKind::Menu),
+        OverlayPlacement::BottomStart
+    );
+    assert_eq!(
+        parse_overlay_placement(Some("bottom-center"), OverlayKind::Menu),
+        OverlayPlacement::BottomStart
+    );
+
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "overlay-kind", Some("dialog"))
+        .attr(1, "overlay-open", Some("true"))
+        .attr(1, "overlay-placement", Some("center"))
+        .attr(1, "overlay-dismiss-on-outside", Some("true"))
+        .attr(1, "overlay-min-w", Some("480"))
+        .attr(1, "overlay-max-w", Some("760"))
+        .attr(1, "overlay-gap-dip", Some("8"));
+    c.apply(&mut tree).unwrap();
+    let spec = parse_overlay_spec(&tree, tree.key(1).unwrap()).unwrap();
+    assert!(spec.dismiss_on_outside);
+    assert_eq!(spec.min_w_dip, Some(480.0));
+    assert_eq!(spec.max_w_dip, Some(760.0));
+    assert_eq!(spec.gap_dip_override, Some(8));
+}
+
+#[test]
+fn bridge_dialog_clamps_to_owner_inset_traps_modal_tab_and_restores_focus() {
+    use super::overlay::bridge::OverlayBridge;
+    use super::overlay::owner_client_screen_rect;
+    use crate::wire::Tree as WireTree;
+    use crate::wire_builder::Commands;
+
+    let owner = create_owner(w!("OverlayBridge Dialog Clamp And Focus Trap"));
+    let owner_client = owner_client_screen_rect(owner).expect("owner client rect");
+
+    let mut tree = WireTree::new();
+    let mut c = Commands::new();
+    // Wide dialog (min 480, max 1200) with two focusable buttons and opt-in outside dismiss.
+    c.element(1, 0, 0, "prim-box")
+        .attr(1, "overlay-kind", Some("dialog"))
+        .attr(1, "overlay-open", Some("true"))
+        .attr(1, "overlay-placement", Some("center"))
+        .attr(1, "overlay-dismiss-on-outside", Some("true"))
+        .attr(1, "overlay-modal", Some("true"))
+        .attr(1, "overlay-min-w", Some("480"))
+        .attr(1, "overlay-max-w", Some("1200"))
+        .attr(1, "layout-dir", Some("column"))
+        .attr(1, "layout-w", Some("1200"))
+        .attr(1, "layout-h", Some("900"))
+        .attr(1, "fill", Some("#F3F3F3FF"))
+        .element(2, 1, 0, "prim-box")
+        .attr(2, "spec-kind", Some("dialog-body"))
+        .attr(2, "layout-dir", Some("column"))
+        .element(3, 2, 0, "prim-box")
+        .attr(3, "focusable", Some("true"))
+        .attr(3, "layout-w", Some("100"))
+        .attr(3, "layout-h", Some("32"))
+        .element(4, 1, 0, "prim-box")
+        .attr(4, "spec-kind", Some("dialog-footer"))
+        .attr(4, "layout-dir", Some("row"))
+        .element(5, 4, 0, "prim-box")
+        .attr(5, "focusable", Some("true"))
+        .attr(5, "layout-w", Some("100"))
+        .attr(5, "layout-h", Some("32"));
+    c.apply(&mut tree).expect("apply dialog tree");
+    let dialog_key = tree.key(1).unwrap();
+    let body_btn = NodeId(tree.key(3).unwrap() as u64);
+    let footer_btn = NodeId(tree.key(5).unwrap() as u64);
+
+    let mut bridge = OverlayBridge::new(owner);
+    bridge.set_allow_dcomp(false);
+    bridge
+        .sync_from_wire(&tree, &[dialog_key], |_| None, 1.0)
+        .expect("open clamped modal dialog");
+    assert!(bridge.is_open(dialog_key));
+    assert!(!owner_enabled(owner));
+
+    // Dialog must be clamped strictly inside owner_client_rect inset by 12 DIP.
+    let placed = bridge
+        .active_overlay_placed(dialog_key)
+        .expect("placed dialog");
+    assert!(
+        placed.rect.width() <= owner_client.width() - 24 + 1,
+        "dialog width {} must clamp to owner client {} - 24",
+        placed.rect.width(),
+        owner_client.width()
+    );
+    assert!(
+        placed.rect.height() <= owner_client.height() - 24 + 1,
+        "dialog height {} must clamp to owner client {} - 24",
+        placed.rect.height(),
+        owner_client.height()
+    );
+
+    // Initial focus lands on the body button (not the footer).
+    {
+        let host = bridge.active_overlay_host(dialog_key).expect("dialog host");
+        assert_eq!(host.scene().focused(), Some(body_btn));
+    }
+
+    // Modal Tab cycles body -> footer -> wraps back to body; Shift+Tab wraps body -> footer.
+    assert!(bridge.trap_modal_tab(false));
+    assert_eq!(
+        bridge
+            .active_overlay_host(dialog_key)
+            .unwrap()
+            .scene()
+            .focused(),
+        Some(footer_btn)
+    );
+    assert!(bridge.trap_modal_tab(false));
+    assert_eq!(
+        bridge
+            .active_overlay_host(dialog_key)
+            .unwrap()
+            .scene()
+            .focused(),
+        Some(body_btn)
+    );
+    assert!(bridge.trap_modal_tab(true));
+    assert_eq!(
+        bridge
+            .active_overlay_host(dialog_key)
+            .unwrap()
+            .scene()
+            .focused(),
+        Some(footer_btn)
+    );
+
+    // Programmatic focus targeting a wire key inside the open overlay succeeds.
+    assert!(bridge.focus_node_in_open_overlay(tree.key(3).unwrap()));
+    assert_eq!(
+        bridge
+            .active_overlay_host(dialog_key)
+            .unwrap()
+            .scene()
+            .focused(),
+        Some(body_btn)
+    );
+
+    // Drain focus/blur events generated during Tab cycling, then verify outside click dismisses.
+    let _ = bridge.drain_events();
+    let consumed = bridge
+        .stack()
+        .outside_press(owner_client.left + 2, owner_client.top + 2);
+    assert!(consumed);
+    assert!(owner_enabled(owner));
+    let events = bridge.drain_events();
+    assert_eq!(
+        events,
+        vec![SceneWireEvent {
+            node: dialog_key,
+            event: "overlay-dismiss",
+            payload: "outside-click".to_owned(),
+        }]
+    );
+
+    drop(bridge);
+    // SAFETY: Destroying our own owner window.
+    unsafe {
+        DestroyWindow(owner);
+    }
+}

@@ -58,7 +58,7 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmExtendFrameIntoClientArea,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    ClientToScreen, GetMonitorInfoW, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
@@ -71,13 +71,13 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, SetActiveWindow, SetFocus, VK_BACK,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LMENU, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RIGHT, VK_RMENU, VK_SPACE, VK_UP,
+    VK_PRIOR, VK_RIGHT, VK_RMENU, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWPSTRUCT, CallNextHookEx, CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW,
-    DestroyWindow, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowRect,
-    GetWindowThreadProcessId, HC_ACTION, HHOOK, HTTRANSPARENT, HWND_TOP, IDC_ARROW, IsChild,
-    IsWindow, LoadCursorW, MA_NOACTIVATE, MOUSEHOOKSTRUCT, PostMessageW, RegisterClassExW,
+    DestroyWindow, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetClientRect, GetForegroundWindow,
+    GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTTRANSPARENT, HWND_TOP, IDC_ARROW,
+    IsChild, IsWindow, LoadCursorW, MA_NOACTIVATE, MOUSEHOOKSTRUCT, PostMessageW, RegisterClassExW,
     SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOZORDER, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
     UnhookWindowsHookEx, WA_INACTIVE, WH_CALLWNDPROC, WH_KEYBOARD, WH_MOUSE, WM_ACTIVATE,
@@ -190,20 +190,35 @@ impl From<OverlayRect> for RECT {
     }
 }
 
-/// Where an overlay opens relative to its anchor.
+/// Where an overlay opens relative to its anchor (canonical 12-anchor set).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverlayPlacement {
+    /// Above the anchor, left edges aligned. Flips below when it does not fit.
+    TopStart,
+    /// Above the anchor, centred on it (flyout and tooltip default). Flips
+    /// below when it does not fit.
+    Top,
+    /// Above the anchor, right edges aligned. Flips below when it does not fit.
+    TopEnd,
     /// Below the anchor, left edges aligned (`BottomEdgeAlignedLeft`: menu
     /// buttons, `menu.md`). Flips above when it does not fit below.
     BottomStart,
     /// Below the anchor, centred on it. Flips above when it does not fit.
     Bottom,
-    /// Above the anchor, centred on it (flyout and tooltip default). Flips
-    /// below when it does not fit.
-    Top,
+    /// Below the anchor, right edges aligned. Flips above when it does not fit.
+    BottomEnd,
+    /// Left of the anchor, top edges aligned. Flips to the right when it does
+    /// not fit; bottom-aligns when too low.
+    LeftStart,
+    /// Left of the anchor, vertically centred on it. Flips to the right when it
+    /// does not fit.
+    Left,
     /// Right of the anchor, top edges aligned (submenus, `menu.md`). Flips to
     /// the left when it does not fit; bottom-aligns when too low.
     RightStart,
+    /// Right of the anchor, vertically centred on it. Flips to the left when it
+    /// does not fit.
+    Right,
     /// Top-left corner at the anchor's top-left point (context menu at the
     /// pointer). Opens leftward / upward when it would overflow.
     Cursor,
@@ -394,10 +409,20 @@ pub(crate) fn place_overlay_rect(
     let mut flipped = false;
 
     let (x, y, side) = match placement {
-        OverlayPlacement::BottomStart | OverlayPlacement::Bottom | OverlayPlacement::Top => {
+        OverlayPlacement::TopStart
+        | OverlayPlacement::Top
+        | OverlayPlacement::TopEnd
+        | OverlayPlacement::BottomStart
+        | OverlayPlacement::Bottom
+        | OverlayPlacement::BottomEnd => {
             let below_space = bounds.bottom - anchor.bottom.saturating_add(gap);
             let above_space = anchor.top.saturating_sub(gap) - bounds.top;
-            let prefer_below = placement != OverlayPlacement::Top;
+            let prefer_below = matches!(
+                placement,
+                OverlayPlacement::BottomStart
+                    | OverlayPlacement::Bottom
+                    | OverlayPlacement::BottomEnd
+            );
             let (preferred, opposite) = if prefer_below {
                 (below_space, above_space)
             } else {
@@ -417,10 +442,10 @@ pub(crate) fn place_overlay_rect(
             } else {
                 anchor.top.saturating_sub(gap).saturating_sub(h)
             };
-            let x = if placement == OverlayPlacement::BottomStart {
-                anchor.left
-            } else {
-                anchor.left + (anchor.width() - w) / 2
+            let x = match placement {
+                OverlayPlacement::BottomStart | OverlayPlacement::TopStart => anchor.left,
+                OverlayPlacement::BottomEnd | OverlayPlacement::TopEnd => anchor.right - w,
+                _ => anchor.left + (anchor.width() - w) / 2,
             };
             let side = if below {
                 OverlaySide::Below
@@ -429,27 +454,52 @@ pub(crate) fn place_overlay_rect(
             };
             (x, y, side)
         }
-        OverlayPlacement::RightStart => {
+        OverlayPlacement::LeftStart
+        | OverlayPlacement::Left
+        | OverlayPlacement::RightStart
+        | OverlayPlacement::Right => {
+            let prefer_right = matches!(
+                placement,
+                OverlayPlacement::RightStart | OverlayPlacement::Right
+            );
             let right_x = anchor.right.saturating_add(gap);
             let left_x = anchor.left.saturating_sub(gap).saturating_sub(w);
-            let (x, side) = if right_x.saturating_add(w) <= bounds.right {
-                (right_x, OverlaySide::Right)
+            let (x, side) = if prefer_right {
+                if right_x.saturating_add(w) <= bounds.right {
+                    (right_x, OverlaySide::Right)
+                } else if left_x >= bounds.left {
+                    flipped = true;
+                    (left_x, OverlaySide::Left)
+                } else if bounds.right - anchor.right >= anchor.left - bounds.left {
+                    (bounds.right - w, OverlaySide::Right)
+                } else {
+                    flipped = true;
+                    (bounds.left, OverlaySide::Left)
+                }
             } else if left_x >= bounds.left {
-                flipped = true;
                 (left_x, OverlaySide::Left)
-            } else if bounds.right - anchor.right >= anchor.left - bounds.left {
-                (bounds.right - w, OverlaySide::Right)
+            } else if right_x.saturating_add(w) <= bounds.right {
+                flipped = true;
+                (right_x, OverlaySide::Right)
+            } else if anchor.left - bounds.left >= bounds.right - anchor.right {
+                (bounds.left, OverlaySide::Left)
             } else {
                 flipped = true;
-                (bounds.left, OverlaySide::Left)
+                (bounds.right - w, OverlaySide::Right)
             };
-            let mut y = anchor.top;
-            if y.saturating_add(h) > bounds.bottom {
-                y = anchor.bottom - h;
-            }
-            if y < bounds.top {
-                y = bounds.top;
-            }
+            let y = match placement {
+                OverlayPlacement::LeftStart | OverlayPlacement::RightStart => {
+                    let mut y = anchor.top;
+                    if y.saturating_add(h) > bounds.bottom {
+                        y = anchor.bottom - h;
+                    }
+                    if y < bounds.top {
+                        y = bounds.top;
+                    }
+                    y
+                }
+                _ => anchor.top + (anchor.height() - h) / 2,
+            };
             (x, y, side)
         }
         OverlayPlacement::Cursor => {
@@ -974,6 +1024,10 @@ pub(crate) struct OverlayEntry {
     /// Presses here do not light-dismiss (the overlay's own target button,
     /// so a second click toggles it closed instead of reopening it).
     pub(crate) pass_through: Option<OverlayRect>,
+    /// Whether an outside pointer press dismisses this overlay. Defaults to
+    /// `kind.light_dismiss()`, and can be opted in on `OverlayKind::Dialog` via
+    /// `overlay-dismiss-on-outside="true"`.
+    pub(crate) dismiss_on_outside: bool,
 }
 
 /// The result of a pointer press routed through light dismiss.
@@ -1142,6 +1196,19 @@ impl OverlayManager {
         rect: OverlayRect,
         pass_through: Option<OverlayRect>,
     ) -> Result<(OverlayId, Vec<OverlayEvent>), OverlayError> {
+        self.open_with_dismiss(kind, parent, rect, pass_through, kind.light_dismiss())
+    }
+
+    /// Open an overlay with explicit `dismiss_on_outside` behavior (e.g.
+    /// opt-in outside-click dismissal on `OverlayKind::Dialog`).
+    pub(crate) fn open_with_dismiss(
+        &mut self,
+        kind: OverlayKind,
+        parent: Option<OverlayId>,
+        rect: OverlayRect,
+        pass_through: Option<OverlayRect>,
+        dismiss_on_outside: bool,
+    ) -> Result<(OverlayId, Vec<OverlayEvent>), OverlayError> {
         if let Some(parent) = parent {
             match self.get(parent) {
                 None => return Err(OverlayError::UnknownParent { parent }),
@@ -1198,6 +1265,7 @@ impl OverlayManager {
             parent,
             rect,
             pass_through,
+            dismiss_on_outside,
         });
         events.push(OverlayEvent::Opened { id, kind });
         Ok((id, events))
@@ -1275,6 +1343,19 @@ impl OverlayManager {
         let closed_popup = !dismissed.is_empty();
         let inside_popup = hit.is_some_and(|(_, kind)| kind.light_dismiss());
         events.extend(dismissed);
+        if !closed_popup
+            && hit.is_none()
+            && let Some(dialog_id) = self.modal_dialog()
+            && self
+                .get(dialog_id)
+                .is_some_and(|entry| entry.dismiss_on_outside)
+        {
+            events.extend(self.dismiss(dialog_id, DismissReason::OutsideClick));
+            return PressOutcome {
+                events,
+                consume: true,
+            };
+        }
         PressOutcome {
             events,
             consume: closed_popup && !inside_popup,
@@ -1778,6 +1859,8 @@ pub(crate) struct OverlayRequest {
     pub(crate) transient_backdrop: bool,
     /// Disable the owner window while this overlay is open (true for modal dialogs).
     pub(crate) modal: bool,
+    /// Whether an outside pointer press dismisses this overlay (opt-in for dialogs).
+    pub(crate) dismiss_on_outside: bool,
     /// Owner or parent overlay HWND hosting `anchor_node` for
     /// `UIA_ControllerForPropertyId` (defaults to the stack's owner HWND when null).
     pub(crate) anchor_host_hwnd: HWND,
@@ -1807,6 +1890,7 @@ impl OverlayRequest {
             dark: false,
             transient_backdrop: kind != OverlayKind::Dialog,
             modal: kind == OverlayKind::Dialog,
+            dismiss_on_outside: kind.light_dismiss(),
             anchor_host_hwnd: null_mut(),
             anchor_node: None,
         }
@@ -1844,6 +1928,7 @@ enum OverlayBinding {
 struct OverlayWindowInfo {
     kind: OverlayKind,
     activating: bool,
+    modal: bool,
     owner: HWND,
     binding: OverlayBinding,
 }
@@ -2139,26 +2224,77 @@ pub(crate) fn monitor_work_area(anchor: OverlayRect) -> Result<OverlayRect, Over
     Ok(OverlayRect::from(info.rcWork))
 }
 
+/// Return the owner window's client rectangle in physical screen pixels, if live
+/// and non-empty.
+pub(crate) fn owner_client_screen_rect(owner: HWND) -> Option<OverlayRect> {
+    if owner.is_null() {
+        return None;
+    }
+    let mut client = RECT::default();
+    // SAFETY: `GetClientRect` validates `owner` and writes to our local `RECT`.
+    if unsafe { GetClientRect(owner, &mut client) } == 0 {
+        return None;
+    }
+    let w = client.right - client.left;
+    let h = client.bottom - client.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: `ClientToScreen` converts the live client origin to screen pixels.
+    if unsafe { ClientToScreen(owner, &mut origin) } == 0 {
+        return None;
+    }
+    Some(OverlayRect::from_origin_size(origin.x, origin.y, w, h))
+}
+
 /// The bounds an overlay is placed in: the work area of the monitor nearest
 /// the anchor, further constrained to the owner window for flyouts
-/// (`flyout.md` *Windowing*: `ShouldConstrainToRootBounds`).
+/// (`flyout.md` *Windowing*: `ShouldConstrainToRootBounds`), and inset by
+/// `12 * scale` inside the owner's client area for dialogs (`dialog.md` §5).
 fn placement_bounds(
     kind: OverlayKind,
     owner: HWND,
     anchor: OverlayRect,
-) -> Result<OverlayRect, OverlayError> {
+    metrics: PlacementMetrics,
+) -> Result<(OverlayRect, PlacementMetrics), OverlayError> {
     let work = monitor_work_area(anchor)?;
-    if kind != OverlayKind::Flyout || owner.is_null() {
-        return Ok(work);
+    match kind {
+        OverlayKind::Flyout if !owner.is_null() => {
+            let mut owner_rect = RECT::default();
+            // SAFETY: `owner` is a window on this thread; `owner_rect` is writable.
+            if unsafe { GetWindowRect(owner, &mut owner_rect) } == 0 {
+                return Ok((work, metrics));
+            }
+            Ok((
+                OverlayRect::from(owner_rect)
+                    .intersect(work)
+                    .unwrap_or(work),
+                metrics,
+            ))
+        }
+        OverlayKind::Dialog if !owner.is_null() => {
+            let work_inset = work.inset(metrics.px(metrics.margin_dip).max(0));
+            let effective_work = if work_inset.is_empty() {
+                work
+            } else {
+                work_inset
+            };
+            if let Some(client) = owner_client_screen_rect(owner) {
+                let pad = dip_to_px(12.0, metrics.dpi).max(0);
+                let client_inset = client.inset(pad);
+                if !client_inset.is_empty()
+                    && let Some(clamped) = client_inset.intersect(effective_work)
+                {
+                    let mut adjusted = metrics;
+                    adjusted.margin_dip = 0;
+                    return Ok((clamped, adjusted));
+                }
+            }
+            Ok((work, metrics))
+        }
+        _ => Ok((work, metrics)),
     }
-    let mut owner_rect = RECT::default();
-    // SAFETY: `owner` is a window on this thread; `owner_rect` is writable.
-    if unsafe { GetWindowRect(owner, &mut owner_rect) } == 0 {
-        return Ok(work);
-    }
-    Ok(OverlayRect::from(owner_rect)
-        .intersect(work)
-        .unwrap_or(work))
 }
 
 /// A borderless top-level overlay window backed by `SceneHost`.
@@ -2223,6 +2359,7 @@ impl OverlaySurface {
                 OverlayWindowInfo {
                     kind,
                     activating,
+                    modal,
                     owner,
                     binding,
                 },
@@ -2391,8 +2528,8 @@ impl OverlaySurface {
             dip_to_px(f64::from(size_dip.0.max(1.0)).ceil(), metrics.dpi),
             dip_to_px(f64::from(size_dip.1.max(1.0)).ceil(), metrics.dpi),
         );
-        let bounds = placement_bounds(self.kind, self.owner, anchor)?;
-        let placed = place_overlay_rect(anchor, size, placement, bounds, metrics);
+        let (bounds, effective_metrics) = placement_bounds(self.kind, self.owner, anchor, metrics)?;
+        let placed = place_overlay_rect(anchor, size, placement, bounds, effective_metrics);
         self.place_rect(placed.rect)?;
         self.placed = Some(placed);
         Ok(placed)
@@ -2619,9 +2756,11 @@ fn stack_op_with_focus_policy<R>(
             .iter()
             .any(|e| matches!(e, OverlayEvent::Opened { .. }));
         let had_activating_closing = closing.iter().any(|(s, _)| s.activating);
-        let wants_restore = closing
-            .iter()
-            .any(|(s, reason)| s.activating && should_restore_owner_focus(*reason));
+        let wants_restore = closing.iter().any(|(s, reason)| {
+            s.activating
+                && (should_restore_owner_focus(*reason)
+                    || (s.modal && *reason == DismissReason::OutsideClick))
+        });
         let restore_bookmark =
             if !has_opened && had_activating_closing && !inner.has_activating_surface() {
                 let bm = inner.focus_bookmark.take();
@@ -2770,11 +2909,12 @@ impl OverlayStack {
         let placed = surface.place(request.anchor, size_dip, request.placement, request.metrics)?;
 
         let (id, _) = stack_op(&self.inner, |manager| {
-            match manager.open(
+            match manager.open_with_dismiss(
                 request.kind,
                 request.parent,
                 placed.rect,
                 request.pass_through,
+                request.dismiss_on_outside,
             ) {
                 Ok((id, events)) => (events, Ok(id)),
                 Err(error) => (Vec::new(), Err(error)),
@@ -3294,6 +3434,27 @@ unsafe extern "system" fn overlay_proc(
                 trigger_popup_dismiss(hwnd, DismissReason::Escape, true);
                 return 0;
             }
+        }
+        WM_KEYDOWN
+            if wparam as u16 == VK_TAB && window_info(hwnd, |info| info.modal) == Some(true) =>
+        {
+            // Trap Tab / Shift+Tab strictly inside modal dialogs so focus never
+            // escapes to the owner window or Win32 default dialog navigation.
+            if let Some(host) = lookup_host(hwnd) {
+                let (a11y_events, announcements) = match host.try_borrow_mut() {
+                    Ok(mut host) => {
+                        let (_, a11y) = host.handle_message(message, wparam, lparam);
+                        let anns = host.take_pending_announcements();
+                        (a11y, anns)
+                    }
+                    Err(_) => (None, Vec::new()),
+                };
+                if let Some(events) = a11y_events {
+                    events.raise();
+                }
+                A11yShell::raise_pending_announcements(announcements);
+            }
+            return 0;
         }
         WM_ACTIVATE if (wparam & 0xFFFF) as u32 == WA_INACTIVE => {
             let other = lparam as HWND;

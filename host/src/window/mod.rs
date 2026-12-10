@@ -5,6 +5,7 @@ use crate::buffer_bridge::{
 };
 use crate::display_preferences::DisplaySettings;
 use crate::effects::{Effects, SpecOptions};
+use crate::media_query::MediaSnapshot;
 use crate::modal;
 use crate::raster_bridge::{Attachment, Bridge as RasterBridge, Update as RasterUpdate};
 use crate::surfaces::{OwnedWindow, SpecSurface, SurfaceRegistry};
@@ -29,6 +30,7 @@ use windows_sys::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
     NM_KILLFOCUS, NM_SETFOCUS, NMHDR, WM_MOUSEHOVER, WM_MOUSELEAVE,
 };
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, GetKeyboardState, SetFocus, SetKeyboardState, VK_CONTROL, VK_ESCAPE,
     VK_F4, VK_MENU, VK_RETURN, VK_SHIFT,
@@ -174,8 +176,11 @@ impl App {
             .effects
             .snapshot(true)
             .map_err(|fact| fact.to_string())?;
+        let initial_media = app.compute_media_snapshot();
+        app.effects.set_media_snapshot(initial_media);
         let boot = declarations.boot(
             &facts,
+            &initial_media,
             |session, key| app.effects.boot_value(session, key),
             |key| app.effects.boot_env(key),
         )?;
@@ -769,6 +774,7 @@ impl App {
         self.private.extend(buffer_bindings);
         self.publish_buffers(buffers, &changes.changed)?;
         self.queue_system_facts();
+        self.sync_media_snapshot();
         let focus_changed = self.dirty.focus_changed_since(turn_start_focus);
         for (op, id) in references {
             if let Some(key) = self.tree.reference(id)
@@ -776,6 +782,12 @@ impl App {
                 && !self.window_blocked(owner)
                 && let Some(surface) = self.surface.at_mut(owner)
             {
+                if op == 1
+                    && !focus_changed
+                    && surface.overlays_mut().focus_node_in_open_overlay(key)
+                {
+                    continue;
+                }
                 let key_dirty = self.dirty.is_dirty(key);
                 surface.reference_guarded(&self.tree, op, key, focus_changed, key_dirty)?;
             }
@@ -997,8 +1009,70 @@ impl App {
         }
     }
 
+    /// Compute the live `MediaSnapshot` from the primary non-dialog top-level window
+    /// and OS preferences. Preserves the last non-empty viewport size while minimized.
+    fn compute_media_snapshot(&self) -> MediaSnapshot {
+        let all = self.surface.all();
+        let selected = self.surface.selected();
+        let primary = all
+            .iter()
+            .find(|s| !s.is_dialog && s.id == selected)
+            .or_else(|| all.iter().find(|s| !s.is_dialog));
+        let facts = primary
+            .and_then(|s| self.surface.at(s.id))
+            .or_else(|| self.surface.current())
+            .map_or_else(
+                || self.display_settings.system_facts(96),
+                crate::view::Surface::system_facts,
+            );
+        let hwnd = primary
+            .map(|s| s.handle)
+            .or_else(|| self.surface.legacy_handle())
+            .unwrap_or(null_mut());
+        let forced_colors = facts.high_contrast.is_some();
+        if !hwnd.is_null() {
+            // SAFETY: `hwnd` is a live window on this UI thread and `rect` is writable.
+            let iconic = unsafe { IsIconic(hwnd) } != 0;
+            let mut rect = RECT::default();
+            if !iconic && unsafe { GetClientRect(hwnd, &mut rect) } != 0 {
+                let w_px = rect.right - rect.left;
+                let h_px = rect.bottom - rect.top;
+                if w_px > 0 && h_px > 0 {
+                    // SAFETY: `GetDpiForWindow` validates `hwnd`.
+                    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                    return MediaSnapshot::from_client_px(
+                        w_px as u32,
+                        h_px as u32,
+                        dpi as f32 / 96.0,
+                        facts.dark,
+                        facts.reduced_motion,
+                        forced_colors,
+                    );
+                }
+            }
+        }
+        let prev = self.effects.media_snapshot();
+        MediaSnapshot {
+            width_dip: prev.width_dip,
+            height_dip: prev.height_dip,
+            dark: facts.dark,
+            reduced_motion: facts.reduced_motion,
+            forced_colors,
+        }
+    }
+
+    /// Re-evaluate active `Engine.media_changes` subscriptions against the current
+    /// window/OS media snapshot. Fires zero Roc turns unless a subscribed boolean flips.
+    pub(super) fn sync_media_snapshot(&mut self) {
+        let next = self.compute_media_snapshot();
+        if self.effects.update_media_snapshot(next) {
+            self.wake();
+        }
+    }
+
     fn sync_system_facts(&mut self) -> Result<()> {
         self.queue_system_facts();
+        self.sync_media_snapshot();
         self.drain_private()
     }
 
@@ -2596,6 +2670,13 @@ pub(crate) unsafe extern "system" fn window_proc(
                             WM_SIZE => {
                                 if let Some(surface) = app.surface.at_mut(id) {
                                     surface.resize(&app.tree)?;
+                                }
+                                if wparam as u32 != SIZE_MINIMIZED {
+                                    let w = (lparam as u32) & 0xFFFF;
+                                    let h = ((lparam as u32) >> 16) & 0xFFFF;
+                                    if w > 0 && h > 0 {
+                                        app.sync_media_snapshot();
+                                    }
                                 }
                             }
                             WM_DPICHANGED => {

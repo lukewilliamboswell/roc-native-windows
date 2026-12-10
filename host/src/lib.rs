@@ -34,6 +34,8 @@ mod drop_target;
 mod effects;
 #[cfg(windows)]
 mod grants;
+#[cfg(any(test, windows))]
+mod media_query;
 #[cfg(windows)]
 mod modal;
 #[cfg(windows)]

@@ -847,6 +847,9 @@ impl App {
                 self.one_surface(&locator).map(|_| ())
             }
             ("tab" | "shift-tab", []) => self.spec_tab(step.command == "shift-tab"),
+            ("resize-window", [width, height]) => {
+                self.spec_resize_window(number(width)?, number(height)?)
+            }
             ("folder", []) => Ok(()),
             ("folder", [name]) => self.spec_folder(name),
             ("clipboard-busy", []) => {
@@ -1044,6 +1047,24 @@ impl App {
     fn run_simulated(&mut self, number: usize) -> Result<()> {
         let response = self.effects.spec_mut()?.simulated.run(number)?;
         self.effects.send_simulated(response);
+        self.poll()
+    }
+
+    fn spec_resize_window(&mut self, width_dip: u32, height_dip: u32) -> Result<()> {
+        if !(1..=16_384).contains(&width_dip) || !(1..=16_384).contains(&height_dip) {
+            return Err("resize-window dimensions must be in 1..=16384 DIPs".into());
+        }
+        let surface = self
+            .surface
+            .all()
+            .into_iter()
+            .find(|s| !s.is_dialog)
+            .ok_or("resize-window requires an open top-level window")?;
+        size_window(surface.handle, (width_dip as i32, height_dip as i32))?;
+        if let Some(target) = self.surface.at_mut(surface.id) {
+            target.resize(&self.tree)?;
+        }
+        self.sync_media_snapshot();
         self.poll()
     }
 
