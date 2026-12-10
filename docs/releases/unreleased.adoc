@@ -16,6 +16,14 @@ See link:0.3.0.adoc[the 0.3.0 release notes] for changes in that version.
 * Restructured `Advanced` into five nested sub-namespaces (`Advanced.Primitives`, `Advanced.Tokens`, `Advanced.Overlay`, `Advanced.Layout`, and `Advanced.Wire`), removing the empty top-level `Layout` and `Wire` sidebar entries from `roc docs`.
 * Added `When to use` / `Where to start` module headers across all exposed modules, common-first declaration ordering in `Ui`, `docs/search-config.tsv` for `roc docs`, a 3-tier module map in `docs/index.adoc`, and an automated `roc docs` hygiene check in `scripts/build.roc`.
 
+=== Tokens, density, responsive media queries, and overlays
+
+* Unified `Ui.RowDensity` into `Ui.Density` (`Compact`, `Standard`, `Comfortable`) and added `Ui.AppearanceProps.density` plus subtree `density` inheritance with 20 `@size.*`, `@space.*`, and `@text.*` metric tokens re-resolved in `SceneHost` with zero Roc turns on density changes.
+* Expanded `SceneTokens` and `Advanced.Tokens` with `@grid.*`, `@dnd.*`, `@scroll.*`, `@viz.*`, and `@map.*` semantic tokens across Light, Dark, and High Contrast, plus `@token*alpha`, semicolon-delimited token lists, and gradient-stop `@token` resolution.
+* Wired live CSS MQ3/MQ4 media queries (`min`/`max-width`/`height`, range comparisons, `prefers-color-scheme`, `prefers-reduced-motion`, `forced-colors`) for Boot Section 6 and edge-triggered `Engine.media_changes` subscriptions (zero Roc turns during window drags unless a breakpoint boolean flips), plus `(resize-window W H)` in the spec runner.
+* Upgraded overlays (`Advanced.Overlay` and `FluentOverlays`) with 12 canonical `Placement` anchors, `overlay-anchor-rect` / `overlay-anchor-space` coordinate anchoring (`hosted_anchored_tooltip`, `hosted_anchored_flyout`), `overlay-gap-dip`, `DialogSize` (`overlay-min-w` / `overlay-max-w`), opt-in `dismiss_on_outside` on dialogs, modal `Tab` / `Shift+Tab` focus trapping, and `F6` / `Shift+F6` landmark cycling.
+* Extended `System.LocaleInfo` with `percent_symbol` and `first_day_of_week`, and added `RowGroup`, `MenuBar`, `Navigation`, `TabPanel`, `Alert`, and `SpinButton` accessibility roles alongside `pos_in_set`, `set_size`, `landmark`, `required`, `active_descendant`, and `controls`.
+
 === Windows UI Automation and AccessKit parity
 
 * Extended `host-scene` and `host-a11y` with `Header`, `TreeGrid`, and `RowHeader` roles, `row-span` / `col-span`, `multiselectable`, `a11y-stable-key`, live announcements (`Ui.announce`, `Announcement` `Assertive`, and automatic `a11y-announce` on `InfoBar` and field/picker validation), and expanded `on_a11y_action` (`Expand`/`Collapse`, selection actions) on menus and pickers.
