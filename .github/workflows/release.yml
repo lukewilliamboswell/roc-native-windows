@@ -28,7 +28,7 @@ permissions:
 
 env:
   ROC_RELEASE_VERSION: '0.1.0'
-  ROC_BUILD_NIGHTLY: 'nightly-2026-11-26-890d6c8'
+  ROC_BUILD_NIGHTLY: 'nightly-2026-12-09-43f9ac8'
 
 concurrency:
   group: windows-release-${{ github.ref }}

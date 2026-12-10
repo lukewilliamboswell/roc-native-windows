@@ -2,7 +2,7 @@ app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint
 
 import pf.Recipes
 
-tooling = { compiler: "nightly-2026-11-26-890d6c8" }
+tooling = { compiler: "nightly-2026-12-09-43f9ac8" }
 
 docs_tool = |system|
 	if (system == "x86_64-windows") Unavailable else Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.12.1/roc-docs-{system}")(system)

@@ -9,7 +9,7 @@ write your own app, start at xref:apps.adoc#get-started[Create and package a sta
 Install the x64 Windows builds of
 https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.15.0[Blueprint 0.15.0]
 and the pinned Roc nightly
-(https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8[`nightly-2026-11-26-890d6c8`]).
+(https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-12-09-43f9ac8[`nightly-2026-12-09-43f9ac8`]).
 Put `blueprint.exe` and `roc.exe` on your PowerShell path. Pull-request CI,
 platform bundling, and internal repository scripts (`scripts/*.roc`) use the
 pinned nightly, while release CI verifies the examples, Reading List starter,
@@ -1178,7 +1178,7 @@ Roc as `roc`, Zig 0.17.1, and Rustup.
 `Blueprint.roc` names the tooling compiler and `Blueprint.lock` carries
 the fetched digests. `rust-toolchain.toml` selects the Rust version and
 Windows targets. Pull-request CI and platform/script builds use the pinned
-Roc nightly validated by this checkout (`nightly-2026-11-26-890d6c8`), while
+Roc nightly validated by this checkout (`nightly-2026-12-09-43f9ac8`), while
 release CI verifies the examples, Reading List starter, and installers with
 versioned https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0].
 
