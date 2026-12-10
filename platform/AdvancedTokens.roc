@@ -219,7 +219,127 @@ AdvancedTokens := [].{
 		DialogContent,
 		DialogFooter,
 		DialogSeparator,
+		# Grid, drag-and-drop, and scrollbars
+		GridBg,
+		GridBorder,
+		GridHeaderBg,
+		GridHeaderText,
+		GridHeaderHover,
+		GridHeaderPressed,
+		GridLine,
+		GridRowBg,
+		GridRowAlt,
+		GridRowHover,
+		GridRowSelected,
+		GridCellSelected,
+		GridCellFocus,
+		GridStickyShadow,
+		DndIndicator,
+		DndTargetFill,
+		DndGhostBorder,
+		ScrollThumb,
+		ScrollThumbHover,
+		ScrollThumbPressed,
+		ScrollTrack,
+		# Data visualization
+		Viz1,
+		Viz2,
+		Viz3,
+		Viz4,
+		Viz5,
+		Viz6,
+		Viz7,
+		Viz8,
+		VizSeq1,
+		VizSeq2,
+		VizSeq3,
+		VizSeq4,
+		VizSeq5,
+		VizDiv1,
+		VizDiv2,
+		VizDiv3,
+		VizDiv4,
+		VizDiv5,
+		VizPaper,
+		VizGridline,
+		VizAxis,
+		VizLabel,
+		VizTitle,
+		VizCrosshair,
+		VizPositive,
+		VizNegative,
+		VizBrushFill,
+		VizBrushStroke,
+		# Geographic map chrome
+		MapWater,
+		MapLand,
+		MapLandStroke,
+		MapSeparator,
+		MapLabel,
+		MapLabelHalo,
+		MapSelection,
+		MapScalebarBg,
+		MapScalebarInk,
 	]
+
+	## Visual density scale for controls, spacing, rows, and typography.
+	Density : FluentTokens.Density
+
+	## Density-scaled DIP metrics matching `host/src/scene/tokens.rs::DensityMetrics`.
+	DensityMetrics : FluentTokens.DensityMetrics
+
+	## Constant DIP metric table for a [Density] preset.
+	density_metrics : Density -> DensityMetrics
+	density_metrics = FluentTokens.density_metrics
+
+	## Host-resolved density-scaled DIP metric `@token` (`@size.*`, `@space.*`, `@text.*`).
+	MetricToken : [
+		SizeControlH,
+		SizeControlSmH,
+		SizeRowH,
+		SizeNavItemH,
+		SizeHeaderH,
+		SizeToolbarH,
+		SizeTabH,
+		SizeStatusBarH,
+		SizeIcon,
+		SpacePadX,
+		SpacePadY,
+		SpaceCardPad,
+		SpacePagePad,
+		SpaceGap,
+		SpaceGapSm,
+		SpaceGapLg,
+		TextBodySize,
+		TextBodyLh,
+		TextCaptionSize,
+		TextCaptionLh,
+	]
+
+	## Encode a [MetricToken] to its exact `SceneTokens::resolve_metric_for` wire token string.
+	encode_metric_token : MetricToken -> Str
+	encode_metric_token = |metric| match metric {
+		SizeControlH => "@size.control-h"
+		SizeControlSmH => "@size.control-sm-h"
+		SizeRowH => "@size.row-h"
+		SizeNavItemH => "@size.nav-item-h"
+		SizeHeaderH => "@size.header-h"
+		SizeToolbarH => "@size.toolbar-h"
+		SizeTabH => "@size.tab-h"
+		SizeStatusBarH => "@size.status-bar-h"
+		SizeIcon => "@size.icon"
+		SpacePadX => "@space.pad-x"
+		SpacePadY => "@space.pad-y"
+		SpaceCardPad => "@space.card-pad"
+		SpacePagePad => "@space.page-pad"
+		SpaceGap => "@space.gap"
+		SpaceGapSm => "@space.gap-sm"
+		SpaceGapLg => "@space.gap-lg"
+		TextBodySize => "@text.body-size"
+		TextBodyLh => "@text.body-lh"
+		TextCaptionSize => "@text.caption-size"
+		TextCaptionLh => "@text.caption-lh"
+	}
 
 	## Host-resolved Fluent 2 optical typography ramp (`text-style`).
 	TextStyle : [
@@ -291,4 +411,36 @@ expect {
 		and AdvancedTokens.data_viz_hue(light, 0) == light.categorical_1
 		and AdvancedTokens.data_viz_hue(light, 8) == light.categorical_1
 		and light.categorical_1 != dark.categorical_1
+}
+
+## Every MetricToken encodes to its exact SceneTokens wire name and density_metrics scales across presets.
+expect {
+	pairs : List((AdvancedTokens.MetricToken, Str))
+	pairs = [
+		(SizeControlH, "@size.control-h"),
+		(SizeControlSmH, "@size.control-sm-h"),
+		(SizeRowH, "@size.row-h"),
+		(SizeNavItemH, "@size.nav-item-h"),
+		(SizeHeaderH, "@size.header-h"),
+		(SizeToolbarH, "@size.toolbar-h"),
+		(SizeTabH, "@size.tab-h"),
+		(SizeStatusBarH, "@size.status-bar-h"),
+		(SizeIcon, "@size.icon"),
+		(SpacePadX, "@space.pad-x"),
+		(SpacePadY, "@space.pad-y"),
+		(SpaceCardPad, "@space.card-pad"),
+		(SpacePagePad, "@space.page-pad"),
+		(SpaceGap, "@space.gap"),
+		(SpaceGapSm, "@space.gap-sm"),
+		(SpaceGapLg, "@space.gap-lg"),
+		(TextBodySize, "@text.body-size"),
+		(TextBodyLh, "@text.body-lh"),
+		(TextCaptionSize, "@text.caption-size"),
+		(TextCaptionLh, "@text.caption-lh"),
+	]
+	pairs.len() == 20
+		and pairs.all(|(m, expected)| AdvancedTokens.encode_metric_token(m) == expected)
+		and AdvancedTokens.density_metrics(Compact).size_control_h == 24.0
+		and AdvancedTokens.density_metrics(Standard).size_control_h == 32.0
+		and AdvancedTokens.density_metrics(Comfortable).size_control_h == 38.0
 }

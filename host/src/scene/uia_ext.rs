@@ -175,6 +175,10 @@ pub(crate) struct UiaSidecarSnapshot {
     /// Overlay HWNDs (stored as `usize` for `Send + Sync`) controlled by an
     /// opener/anchor node (`UIA_ControllerForPropertyId`).
     pub(crate) controller_for: HashMap<AkNodeId, Vec<usize>>,
+    /// Same-HWND `a11y-controls` providers for nodes that also have cross-HWND
+    /// overlay targets, so `UIA_ControllerForPropertyId` merges both without
+    /// clobbering AccessKit's same-HWND `controls` relation.
+    pub(crate) same_hwnd_controls: HashMap<AkNodeId, Vec<SendProvider>>,
     /// Live viewport/content metrics for scroll containers (`IScrollProvider`).
     pub(crate) scroll_metrics: HashMap<AkNodeId, ScrollA11yMetrics>,
     /// Backing row indices for virtualized collections (`IItemContainerProvider`).
@@ -345,14 +349,26 @@ impl ProviderHook for HostProviderHook {
         if property_id != UIA_ControllerForPropertyId {
             return None;
         }
-        let overlay_hwnds: Vec<usize> = {
+        let (overlay_hwnds, same_hwnd): (Vec<usize>, Vec<SendProvider>) = {
             let guard = self.snapshot.read().ok()?;
-            guard.controller_for.get(&node_id)?.clone()
+            let hwnds = guard.controller_for.get(&node_id)?.clone();
+            let local = guard
+                .same_hwnd_controls
+                .get(&node_id)
+                .cloned()
+                .unwrap_or_default();
+            (hwnds, local)
         };
         if overlay_hwnds.is_empty() {
             return None;
         }
-        let mut providers: Vec<IUnknown> = Vec::with_capacity(overlay_hwnds.len());
+        let mut providers: Vec<IUnknown> =
+            Vec::with_capacity(same_hwnd.len() + overlay_hwnds.len());
+        for local in same_hwnd {
+            if let Ok(unk) = local.0.cast::<IUnknown>() {
+                providers.push(unk);
+            }
+        }
         for raw_hwnd in overlay_hwnds {
             let overlay_hwnd = raw_hwnd as HWND;
             if overlay_hwnd.is_null() {

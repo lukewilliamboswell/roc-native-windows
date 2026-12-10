@@ -13,6 +13,165 @@ use super::choice::{ChoiceKind, ChoicePalette};
 use super::collections::{DataGridPalette, ListViewPalette, TreeViewPalette};
 use super::split_pane::SplitPanePalette;
 use super::system_facts::{ContrastPalette, CustomPalette, Rgba, SystemFacts};
+pub(crate) use crate::style::Density;
+
+/// WinUI 3 density metric table (all 20 `@size.*`, `@space.*`, `@text.*` DIP scalars).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DensityMetrics {
+    pub(crate) size_control_h: f32,
+    pub(crate) size_control_sm_h: f32,
+    pub(crate) size_row_h: f32,
+    pub(crate) size_nav_item_h: f32,
+    pub(crate) size_header_h: f32,
+    pub(crate) size_toolbar_h: f32,
+    pub(crate) size_tab_h: f32,
+    pub(crate) size_status_bar_h: f32,
+    pub(crate) size_icon: f32,
+    pub(crate) space_pad_x: f32,
+    pub(crate) space_pad_y: f32,
+    pub(crate) space_card_pad: f32,
+    pub(crate) space_page_pad: f32,
+    pub(crate) space_gap: f32,
+    pub(crate) space_gap_sm: f32,
+    pub(crate) space_gap_lg: f32,
+    pub(crate) text_body_size: f32,
+    pub(crate) text_body_lh: f32,
+    pub(crate) text_caption_size: f32,
+    pub(crate) text_caption_lh: f32,
+}
+
+/// Const DIP metric table for `Compact`, `Standard`, and `Comfortable` density.
+#[must_use]
+pub(crate) const fn metrics_for(density: Density) -> DensityMetrics {
+    match density {
+        Density::Compact => DensityMetrics {
+            size_control_h: 24.0,
+            size_control_sm_h: 22.0,
+            size_row_h: 28.0,
+            size_nav_item_h: 32.0,
+            size_header_h: 36.0,
+            size_toolbar_h: 36.0,
+            size_tab_h: 32.0,
+            size_status_bar_h: 24.0,
+            size_icon: 14.0,
+            space_pad_x: 8.0,
+            space_pad_y: 3.0,
+            space_card_pad: 12.0,
+            space_page_pad: 12.0,
+            space_gap: 6.0,
+            space_gap_sm: 4.0,
+            space_gap_lg: 10.0,
+            text_body_size: 13.0,
+            text_body_lh: 18.0,
+            text_caption_size: 11.0,
+            text_caption_lh: 14.0,
+        },
+        Density::Standard => DensityMetrics {
+            size_control_h: 32.0,
+            size_control_sm_h: 28.0,
+            size_row_h: 32.0,
+            size_nav_item_h: 40.0,
+            size_header_h: 44.0,
+            size_toolbar_h: 44.0,
+            size_tab_h: 40.0,
+            size_status_bar_h: 28.0,
+            size_icon: 16.0,
+            space_pad_x: 12.0,
+            space_pad_y: 5.0,
+            space_card_pad: 16.0,
+            space_page_pad: 20.0,
+            space_gap: 8.0,
+            space_gap_sm: 6.0,
+            space_gap_lg: 16.0,
+            text_body_size: 14.0,
+            text_body_lh: 20.0,
+            text_caption_size: 12.0,
+            text_caption_lh: 16.0,
+        },
+        Density::Comfortable => DensityMetrics {
+            size_control_h: 38.0,
+            size_control_sm_h: 34.0,
+            size_row_h: 40.0,
+            size_nav_item_h: 44.0,
+            size_header_h: 52.0,
+            size_toolbar_h: 52.0,
+            size_tab_h: 44.0,
+            size_status_bar_h: 32.0,
+            size_icon: 18.0,
+            space_pad_x: 16.0,
+            space_pad_y: 8.0,
+            space_card_pad: 20.0,
+            space_page_pad: 24.0,
+            space_gap: 12.0,
+            space_gap_sm: 8.0,
+            space_gap_lg: 20.0,
+            text_body_size: 14.0,
+            text_body_lh: 22.0,
+            text_caption_size: 12.0,
+            text_caption_lh: 16.0,
+        },
+    }
+}
+
+/// Resolve a `@size.*`, `@space.*`, or `@text.*` density metric token to its DIP scalar.
+#[must_use]
+pub(crate) fn resolve_metric_for(density: Density, token: &str) -> Option<f32> {
+    let key = token.trim();
+    let key = key.strip_prefix('@').unwrap_or(key);
+    let m = metrics_for(density);
+    Some(match key {
+        "size.control-h" => m.size_control_h,
+        "size.control-sm-h" => m.size_control_sm_h,
+        "size.row-h" => m.size_row_h,
+        "size.nav-item-h" => m.size_nav_item_h,
+        "size.header-h" => m.size_header_h,
+        "size.toolbar-h" => m.size_toolbar_h,
+        "size.tab-h" => m.size_tab_h,
+        "size.status-bar-h" => m.size_status_bar_h,
+        "size.icon" => m.size_icon,
+        "space.pad-x" => m.space_pad_x,
+        "space.pad-y" => m.space_pad_y,
+        "space.card-pad" => m.space_card_pad,
+        "space.page-pad" => m.space_page_pad,
+        "space.gap" => m.space_gap,
+        "space.gap-sm" => m.space_gap_sm,
+        "space.gap-lg" => m.space_gap_lg,
+        "text.body-size" => m.text_body_size,
+        "text.body-lh" => m.text_body_lh,
+        "text.caption-size" => m.text_caption_size,
+        "text.caption-lh" => m.text_caption_lh,
+        _ => return None,
+    })
+}
+
+/// Returns `true` if a color/gradient/list attribute value contains at least one `@token` reference.
+#[must_use]
+pub(crate) fn has_color_token(value: &str) -> bool {
+    if !value.contains('@') {
+        return false;
+    }
+    value.split(';').any(|entry| {
+        let trimmed = entry.trim();
+        if trimmed.starts_with('@') {
+            return true;
+        }
+        if let Some((name, rest)) = trimmed.split_once('(')
+            && let Some(body) = rest.strip_suffix(')')
+        {
+            let skip = match name.trim() {
+                "linear" => 1,
+                "radial" => 3,
+                _ => return false,
+            };
+            return body.split(',').skip(skip).any(|stop| {
+                stop.trim()
+                    .rsplit_once('@')
+                    .is_some_and(|(color_part, _)| color_part.trim().starts_with('@'))
+            });
+        }
+        false
+    })
+}
 
 const WHITE: Rgba = Rgba::rgb(255, 255, 255);
 const BLACK: Rgba = Rgba::rgb(0, 0, 0);
@@ -263,6 +422,7 @@ pub(crate) struct SceneTokens {
     pub(crate) dark: bool,
     pub(crate) high_contrast: bool,
     pub(crate) reduced_motion: bool,
+    pub(crate) density: Density,
     pub(crate) accent_input: Rgba,
     pub(crate) contrast_palette: Option<ContrastPalette>,
     pub(crate) custom_palette: Option<CustomPalette>,
@@ -450,6 +610,55 @@ pub(crate) struct SceneTokens {
     split_dragging: Rgba,
     split_disabled: Rgba,
     split_grip: Rgba,
+
+    // Grid, Drag-and-Drop, and Scrollbars (Proposal 01)
+    grid_bg: Rgba,
+    grid_border: Rgba,
+    grid_header_bg: Rgba,
+    grid_header_text: Rgba,
+    grid_header_hover: Rgba,
+    grid_header_pressed: Rgba,
+    grid_line: Rgba,
+    grid_row_bg: Rgba,
+    grid_row_alt: Rgba,
+    grid_row_hover: Rgba,
+    grid_row_selected: Rgba,
+    grid_cell_selected: Rgba,
+    grid_cell_focus: Rgba,
+    grid_sticky_shadow: Rgba,
+    dnd_indicator: Rgba,
+    dnd_target_fill: Rgba,
+    dnd_ghost_border: Rgba,
+    scroll_thumb: Rgba,
+    scroll_thumb_hover: Rgba,
+    scroll_thumb_pressed: Rgba,
+    scroll_track: Rgba,
+
+    // Data visualization (Proposal 02)
+    viz_cat: [Rgba; 8],
+    viz_seq: [Rgba; 5],
+    viz_div: [Rgba; 5],
+    viz_paper: Rgba,
+    viz_gridline: Rgba,
+    viz_axis: Rgba,
+    viz_label: Rgba,
+    viz_title: Rgba,
+    viz_crosshair: Rgba,
+    viz_positive: Rgba,
+    viz_negative: Rgba,
+    viz_brush_fill: Rgba,
+    viz_brush_stroke: Rgba,
+
+    // Geographic map chrome (Proposal 07)
+    map_water: Rgba,
+    map_land: Rgba,
+    map_land_stroke: Rgba,
+    map_separator: Rgba,
+    map_label: Rgba,
+    map_label_halo: Rgba,
+    map_selection: Rgba,
+    map_scalebar_bg: Rgba,
+    map_scalebar_ink: Rgba,
 }
 
 impl Default for SceneTokens {
@@ -593,11 +802,14 @@ impl SceneTokens {
         } else {
             hc.window
         };
+        let on_window = |color: Rgba| readable(color, hc.window_text, hc.window, 3.0);
+        let toward = |color: Rgba, pct: u8| mix(hc.window, color, pct);
 
         Self {
             dark,
             high_contrast: true,
             reduced_motion,
+            density: Density::Standard,
             accent_input: with_alpha(accent_input, 255),
             contrast_palette: Some(hc),
             custom_palette: None,
@@ -785,6 +997,76 @@ impl SceneTokens {
             split_dragging: hc.highlight,
             split_disabled: hc.window,
             split_grip: hc.button_text,
+
+            // Grid, DnD, Scrollbars
+            grid_bg: hc.window,
+            grid_border: hc.gray_text,
+            grid_header_bg: hc.window,
+            grid_header_text: hc.window_text,
+            grid_header_hover: hc.highlight,
+            grid_header_pressed: hc.highlight,
+            grid_line: hc.gray_text,
+            grid_row_bg: hc.window,
+            grid_row_alt: hc.window,
+            grid_row_hover: hc.highlight,
+            grid_row_selected: hc.highlight,
+            grid_cell_selected: hc.highlight,
+            grid_cell_focus: hc.highlight,
+            grid_sticky_shadow: hc.gray_text,
+            dnd_indicator: hc.highlight,
+            dnd_target_fill: hc.highlight,
+            dnd_ghost_border: hc.highlight,
+            scroll_thumb: hc.button_text,
+            scroll_thumb_hover: hc.highlight,
+            scroll_thumb_pressed: hc.highlight,
+            scroll_track: hc.window,
+
+            // Data visualization (matching `FluentTokens.roc::data_viz_high_contrast`)
+            viz_cat: [
+                on_window(hc.highlight),
+                on_window(hc.hotlight),
+                on_window(hc.window_text),
+                on_window(hc.gray_text),
+                on_window(hc.button_text),
+                on_window(hc.highlight_text),
+                on_window(hc.highlight),
+                on_window(hc.hotlight),
+            ],
+            viz_seq: [
+                toward(hc.window_text, 20),
+                toward(hc.window_text, 40),
+                toward(hc.window_text, 60),
+                toward(hc.window_text, 80),
+                toward(hc.window_text, 100),
+            ],
+            viz_div: [
+                on_window(hc.highlight),
+                toward(hc.highlight, 50),
+                toward(hc.window_text, 15),
+                toward(hc.hotlight, 50),
+                on_window(hc.hotlight),
+            ],
+            viz_paper: hc.window,
+            viz_gridline: hc.gray_text,
+            viz_axis: hc.window_text,
+            viz_label: hc.window_text,
+            viz_title: hc.window_text,
+            viz_crosshair: hc.highlight,
+            viz_positive: hc.highlight,
+            viz_negative: hc.hotlight,
+            viz_brush_fill: with_alpha(hc.highlight, 0x40),
+            viz_brush_stroke: hc.highlight,
+
+            // Geographic map chrome
+            map_water: hc.window,
+            map_land: hc.window,
+            map_land_stroke: hc.window_text,
+            map_separator: hc.window,
+            map_label: hc.window_text,
+            map_label_halo: hc.window,
+            map_selection: hc.highlight,
+            map_scalebar_bg: hc.window,
+            map_scalebar_ink: hc.window_text,
         }
     }
 
@@ -1167,10 +1449,72 @@ impl SceneTokens {
             rgba(0x00, 0x00, 0x00, 0x0F)
         };
 
+        let grid_header_bg = if dark {
+            custom.map_or(Rgba::rgb(0x2D, 0x2D, 0x2D), |cp| mix(cp.surface, WHITE, 4))
+        } else {
+            TRANSPARENT_WHITE
+        };
+        let (viz_cat, viz_seq, viz_div) = if dark {
+            (
+                [
+                    Rgba::rgb(0xE6, 0x9F, 0x00),
+                    Rgba::rgb(0x56, 0xB4, 0xE9),
+                    Rgba::rgb(0x00, 0x9E, 0x73),
+                    Rgba::rgb(0xF0, 0xE4, 0x42),
+                    Rgba::rgb(0x26, 0x87, 0xBD),
+                    Rgba::rgb(0xD5, 0x5E, 0x00),
+                    Rgba::rgb(0xCC, 0x79, 0xA7),
+                    Rgba::rgb(0x99, 0x99, 0x99),
+                ],
+                [
+                    Rgba::rgb(0x1B, 0x3A, 0x57),
+                    Rgba::rgb(0x24, 0x60, 0x9A),
+                    Rgba::rgb(0x31, 0x82, 0xBD),
+                    Rgba::rgb(0x6B, 0xAE, 0xD6),
+                    Rgba::rgb(0xC6, 0xDB, 0xEF),
+                ],
+                [
+                    Rgba::rgb(0xF4, 0xA5, 0x82),
+                    Rgba::rgb(0xB6, 0x5A, 0x3E),
+                    Rgba::rgb(0x4A, 0x4A, 0x4A),
+                    Rgba::rgb(0x3F, 0x7F, 0xAF),
+                    Rgba::rgb(0x92, 0xC5, 0xDE),
+                ],
+            )
+        } else {
+            (
+                [
+                    Rgba::rgb(0xB5, 0x7D, 0x00),
+                    Rgba::rgb(0x43, 0x8E, 0xB8),
+                    Rgba::rgb(0x00, 0x9A, 0x70),
+                    Rgba::rgb(0x90, 0x88, 0x27),
+                    Rgba::rgb(0x00, 0x72, 0xB2),
+                    Rgba::rgb(0xD5, 0x5E, 0x00),
+                    Rgba::rgb(0xBB, 0x6F, 0x99),
+                    Rgba::rgb(0x86, 0x86, 0x86),
+                ],
+                [
+                    Rgba::rgb(0xDE, 0xEB, 0xF7),
+                    Rgba::rgb(0x9E, 0xCA, 0xE1),
+                    Rgba::rgb(0x6B, 0xAE, 0xD6),
+                    Rgba::rgb(0x31, 0x82, 0xBD),
+                    Rgba::rgb(0x08, 0x51, 0x9C),
+                ],
+                [
+                    Rgba::rgb(0xCA, 0x00, 0x20),
+                    Rgba::rgb(0xF4, 0xA5, 0x82),
+                    Rgba::rgb(0xD4, 0xD4, 0xD4),
+                    Rgba::rgb(0x92, 0xC5, 0xDE),
+                    Rgba::rgb(0x05, 0x71, 0xB0),
+                ],
+            )
+        };
+
         Self {
             dark,
             high_contrast: false,
             reduced_motion,
+            density: Density::Standard,
             accent_input: accent_opaque,
             contrast_palette: None,
             custom_palette: custom,
@@ -1362,14 +1706,133 @@ impl SceneTokens {
             split_dragging: control_alt_quaternary,
             split_disabled: TRANSPARENT_WHITE,
             split_grip: control_strong_default,
+
+            // Grid, DnD, Scrollbars
+            grid_bg: card_default,
+            grid_border: stroke_divider,
+            grid_header_bg,
+            grid_header_text: text_secondary,
+            grid_header_hover: subtle_secondary,
+            grid_header_pressed: subtle_tertiary,
+            grid_line: stroke_divider,
+            grid_row_bg: TRANSPARENT_WHITE,
+            grid_row_alt: subtle_tertiary,
+            grid_row_hover: subtle_secondary,
+            grid_row_selected: subtle_secondary,
+            grid_cell_selected: with_alpha(accent_default, if dark { 0x2E } else { 0x1F }),
+            grid_cell_focus: focus_outer,
+            grid_sticky_shadow: if dark {
+                rgba(0x00, 0x00, 0x00, 0x40)
+            } else {
+                rgba(0x00, 0x00, 0x00, 0x18)
+            },
+            dnd_indicator: accent_default,
+            dnd_target_fill: with_alpha(accent_default, if dark { 0x29 } else { 0x1A }),
+            dnd_ghost_border: stroke_surface_flyout,
+            scroll_thumb: control_strong_default,
+            scroll_thumb_hover: if dark {
+                rgba(0xFF, 0xFF, 0xFF, 0xB3)
+            } else {
+                rgba(0x00, 0x00, 0x00, 0x99)
+            },
+            scroll_thumb_pressed: if dark {
+                rgba(0xFF, 0xFF, 0xFF, 0xD9)
+            } else {
+                rgba(0x00, 0x00, 0x00, 0xBD)
+            },
+            scroll_track: if dark {
+                rgba(0xFF, 0xFF, 0xFF, 0x0D)
+            } else {
+                rgba(0x00, 0x00, 0x00, 0x0A)
+            },
+
+            // Data visualization
+            viz_cat,
+            viz_seq,
+            viz_div,
+            viz_paper: TRANSPARENT_WHITE,
+            viz_gridline: if dark {
+                rgba(0xFF, 0xFF, 0xFF, 0x14)
+            } else {
+                rgba(0x00, 0x00, 0x00, 0x14)
+            },
+            viz_axis: if dark {
+                rgba(0xFF, 0xFF, 0xFF, 0x38)
+            } else {
+                rgba(0x00, 0x00, 0x00, 0x38)
+            },
+            viz_label: text_secondary,
+            viz_title: text_primary,
+            viz_crosshair: if dark {
+                rgba(0xFF, 0xFF, 0xFF, 0x59)
+            } else {
+                rgba(0x00, 0x00, 0x00, 0x4D)
+            },
+            viz_positive: system_success,
+            viz_negative: system_critical,
+            viz_brush_fill: with_alpha(accent_default, if dark { 0x38 } else { 0x2E }),
+            viz_brush_stroke: accent_default,
+
+            // Geographic map chrome
+            map_water: if dark {
+                Rgba::rgb(0x14, 0x19, 0x23)
+            } else {
+                Rgba::rgb(0xF4, 0xF7, 0xFB)
+            },
+            map_land: if dark {
+                Rgba::rgb(0x23, 0x2A, 0x38)
+            } else {
+                Rgba::rgb(0xE8, 0xED, 0xF5)
+            },
+            map_land_stroke: if dark {
+                Rgba::rgb(0x46, 0x53, 0x68)
+            } else {
+                Rgba::rgb(0xB4, 0xC0, 0xD2)
+            },
+            map_separator: if dark {
+                rgba(0x18, 0x1A, 0x1F, 0xB3)
+            } else {
+                rgba(0xF8, 0xF9, 0xFB, 0xB3)
+            },
+            map_label: if dark {
+                Rgba::rgb(0xE2, 0xE8, 0xF0)
+            } else {
+                Rgba::rgb(0x1E, 0x29, 0x3B)
+            },
+            map_label_halo: if dark {
+                rgba(0x18, 0x1A, 0x1F, 0xE6)
+            } else {
+                rgba(0xF8, 0xF9, 0xFB, 0xE6)
+            },
+            map_selection: accent_default,
+            map_scalebar_bg: if dark {
+                rgba(0x1E, 0x24, 0x30, 0xCC)
+            } else {
+                rgba(0xFF, 0xFF, 0xFF, 0xCC)
+            },
+            map_scalebar_ink: if dark {
+                Rgba::rgb(0xE2, 0xE8, 0xF0)
+            } else {
+                Rgba::rgb(0x1E, 0x29, 0x3B)
+            },
         }
     }
 
-    /// Resolve a semantic `@token` (or bare `token` name) to its [`Rgba`] color.
+    /// Resolve a semantic `@token` (or bare `token` name), optionally suffixed
+    /// with `*<alpha>` (`0.0..=1.0`), to its [`Rgba`] color.
     #[must_use]
     pub(crate) fn resolve_rgba(&self, token: &str) -> Option<Rgba> {
         let name = token.trim();
-        let key = name.strip_prefix('@').unwrap_or(name);
+        let raw_key = name.strip_prefix('@').unwrap_or(name);
+        let (key, alpha_mul) = if let Some((base, alpha_str)) = raw_key.rsplit_once('*') {
+            let alpha = alpha_str.trim().parse::<f32>().ok()?;
+            if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+                return None;
+            }
+            (base.trim(), Some(alpha))
+        } else {
+            (raw_key, None)
+        };
         let color = match key {
             // Text
             "text.primary" => self.text_primary,
@@ -1565,7 +2028,78 @@ impl SceneTokens {
             "dialog.footer" => self.dialog_footer,
             "dialog.separator" => self.dialog_separator,
 
+            // Grid, Drag-and-Drop, and Scrollbars
+            "grid.bg" => self.grid_bg,
+            "grid.border" => self.grid_border,
+            "grid.header.bg" => self.grid_header_bg,
+            "grid.header.text" => self.grid_header_text,
+            "grid.header.hover" => self.grid_header_hover,
+            "grid.header.pressed" => self.grid_header_pressed,
+            "grid.line" => self.grid_line,
+            "grid.row.bg" => self.grid_row_bg,
+            "grid.row.alt" => self.grid_row_alt,
+            "grid.row.hover" => self.grid_row_hover,
+            "grid.row.selected" => self.grid_row_selected,
+            "grid.cell.selected" => self.grid_cell_selected,
+            "grid.cell.focus" => self.grid_cell_focus,
+            "grid.sticky.shadow" => self.grid_sticky_shadow,
+            "dnd.indicator" => self.dnd_indicator,
+            "dnd.target.fill" => self.dnd_target_fill,
+            "dnd.ghost.border" => self.dnd_ghost_border,
+            "scroll.thumb" => self.scroll_thumb,
+            "scroll.thumb.hover" => self.scroll_thumb_hover,
+            "scroll.thumb.pressed" => self.scroll_thumb_pressed,
+            "scroll.track" => self.scroll_track,
+
+            // Data visualization
+            "viz.1" => self.viz_cat[0],
+            "viz.2" => self.viz_cat[1],
+            "viz.3" => self.viz_cat[2],
+            "viz.4" => self.viz_cat[3],
+            "viz.5" => self.viz_cat[4],
+            "viz.6" => self.viz_cat[5],
+            "viz.7" => self.viz_cat[6],
+            "viz.8" => self.viz_cat[7],
+            "viz.seq.1" => self.viz_seq[0],
+            "viz.seq.2" => self.viz_seq[1],
+            "viz.seq.3" => self.viz_seq[2],
+            "viz.seq.4" => self.viz_seq[3],
+            "viz.seq.5" => self.viz_seq[4],
+            "viz.div.1" => self.viz_div[0],
+            "viz.div.2" => self.viz_div[1],
+            "viz.div.3" => self.viz_div[2],
+            "viz.div.4" => self.viz_div[3],
+            "viz.div.5" => self.viz_div[4],
+            "viz.paper" => self.viz_paper,
+            "viz.gridline" => self.viz_gridline,
+            "viz.axis" => self.viz_axis,
+            "viz.label" => self.viz_label,
+            "viz.title" => self.viz_title,
+            "viz.crosshair" => self.viz_crosshair,
+            "viz.positive" => self.viz_positive,
+            "viz.negative" => self.viz_negative,
+            "viz.brush.fill" => self.viz_brush_fill,
+            "viz.brush.stroke" => self.viz_brush_stroke,
+
+            // Geographic map chrome
+            "map.water" => self.map_water,
+            "map.land" => self.map_land,
+            "map.land.stroke" => self.map_land_stroke,
+            "map.separator" => self.map_separator,
+            "map.label" => self.map_label,
+            "map.label.halo" => self.map_label_halo,
+            "map.selection" => self.map_selection,
+            "map.scalebar.bg" => self.map_scalebar_bg,
+            "map.scalebar.ink" => self.map_scalebar_ink,
+
             _ => return None,
+        };
+        let color = match alpha_mul {
+            Some(alpha) => with_alpha(
+                color,
+                (f32::from(color.a) * alpha).round().clamp(0.0, 255.0) as u8,
+            ),
+            None => color,
         };
         Some(color)
     }
@@ -1574,6 +2108,64 @@ impl SceneTokens {
     #[must_use]
     pub(crate) fn resolve_color(&self, token: &str) -> Option<String> {
         self.resolve_rgba(token).map(Rgba::format_hex)
+    }
+
+    /// Resolve a color attribute value containing a single `@token[*alpha]`, a
+    /// `;`-separated token/color list, or `linear(...)`/`radial(...)` gradient
+    /// stop `@token[*alpha]` references.
+    #[must_use]
+    pub(crate) fn resolve_color_attr(&self, value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        for (idx, part) in value.split(';').enumerate() {
+            if idx > 0 {
+                out.push(';');
+            }
+            let trimmed = part.trim();
+            if trimmed.starts_with('@') {
+                if let Some(hex) = self.resolve_color(trimmed) {
+                    out.push_str(&hex);
+                }
+            } else if let Some(resolved_grad) = self.resolve_gradient_tokens(trimmed) {
+                out.push_str(&resolved_grad);
+            } else {
+                out.push_str(trimmed);
+            }
+        }
+        out
+    }
+
+    fn resolve_gradient_tokens(&self, value: &str) -> Option<String> {
+        let (name, rest) = value.split_once('(')?;
+        let body = rest.strip_suffix(')')?;
+        let name_trimmed = name.trim();
+        let skip = match name_trimmed {
+            "linear" => 1,
+            "radial" => 3,
+            _ => return None,
+        };
+        let mut out = String::with_capacity(value.len() + 16);
+        out.push_str(name_trimmed);
+        out.push('(');
+        for (idx, part) in body.split(',').enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let trimmed = part.trim();
+            if idx >= skip
+                && let Some((color_part, offset_part)) = trimmed.rsplit_once('@')
+                && color_part.trim().starts_with('@')
+            {
+                if let Some(hex) = self.resolve_color(color_part.trim()) {
+                    out.push_str(&hex);
+                }
+                out.push('@');
+                out.push_str(offset_part.trim());
+            } else {
+                out.push_str(trimmed);
+            }
+        }
+        out.push(')');
+        Some(out)
     }
 
     /// Resolve a `text-tone` shortcut (`"primary"`, `"secondary"`, `"tertiary"`,
@@ -1596,12 +2188,24 @@ impl SceneTokens {
         Some(color.format_hex())
     }
 
+    /// Resolve a `text-style` shortcut using this token table's active density
+    /// and UI font family.
+    #[must_use]
+    pub(crate) fn resolve_text_style(&self, style: &str) -> Option<TextStylePreset<'_>> {
+        self.resolve_text_style_for(self.density, style)
+    }
+
     /// Resolve a `text-style` shortcut (`"caption"`, `"body"`, `"body-strong"`,
     /// `"subtitle"`, `"title"`, `"heading"`, `"monospace"`, `"badge"`, plus ramp
     /// entries `"body-large"`, `"body-large-strong"`, `"title-large"`, `"display"`)
-    /// using this token table's active UI font family.
+    /// for an explicit [`Density`] and this token table's active UI font family.
     #[must_use]
-    pub(crate) fn resolve_text_style(&self, style: &str) -> Option<TextStylePreset<'_>> {
+    pub(crate) fn resolve_text_style_for(
+        &self,
+        density: Density,
+        style: &str,
+    ) -> Option<TextStylePreset<'_>> {
+        let m = metrics_for(density);
         let preset = match style.trim() {
             "badge" => TextStylePreset {
                 font_family: &self.small_font,
@@ -1611,21 +2215,21 @@ impl SceneTokens {
             },
             "caption" => TextStylePreset {
                 font_family: &self.small_font,
-                font_size: 12.0,
+                font_size: m.text_caption_size,
                 font_weight: 400,
-                line_height: Some(16.0),
+                line_height: Some(m.text_caption_lh),
             },
             "body" => TextStylePreset {
                 font_family: &self.body_font,
-                font_size: 14.0,
+                font_size: m.text_body_size,
                 font_weight: 400,
-                line_height: Some(20.0),
+                line_height: Some(m.text_body_lh),
             },
             "body-strong" => TextStylePreset {
                 font_family: &self.body_font,
-                font_size: 14.0,
+                font_size: m.text_body_size,
                 font_weight: 600,
-                line_height: Some(20.0),
+                line_height: Some(m.text_body_lh),
             },
             "body-large" => TextStylePreset {
                 font_family: &self.body_font,
@@ -1665,9 +2269,9 @@ impl SceneTokens {
             },
             "monospace" => TextStylePreset {
                 font_family: "Consolas",
-                font_size: 14.0,
+                font_size: m.text_body_size,
                 font_weight: 400,
-                line_height: Some(20.0),
+                line_height: Some(m.text_body_lh),
             },
             _ => return None,
         };
@@ -2835,6 +3439,364 @@ mod tests {
         assert_eq!(
             SceneTokens::from_system_facts(&sys_light_facts),
             SceneTokens::default_light()
+        );
+    }
+
+    #[test]
+    fn density_metrics_and_density_aware_typography_match_proposal_03() {
+        for (
+            density,
+            expected_ctrl_h,
+            expected_row_h,
+            expected_pad_x,
+            expected_pad_y,
+            expected_body,
+            expected_body_lh,
+            expected_caption,
+            expected_caption_lh,
+        ) in [
+            (
+                Density::Compact,
+                24.0,
+                28.0,
+                8.0,
+                3.0,
+                13.0,
+                18.0,
+                11.0,
+                14.0,
+            ),
+            (
+                Density::Standard,
+                32.0,
+                32.0,
+                12.0,
+                5.0,
+                14.0,
+                20.0,
+                12.0,
+                16.0,
+            ),
+            (
+                Density::Comfortable,
+                38.0,
+                40.0,
+                16.0,
+                8.0,
+                14.0,
+                22.0,
+                12.0,
+                16.0,
+            ),
+        ] {
+            let m = metrics_for(density);
+            assert_eq!(m.size_control_h, expected_ctrl_h);
+            assert_eq!(m.size_row_h, expected_row_h);
+            assert_eq!(m.space_pad_x, expected_pad_x);
+            assert_eq!(m.space_pad_y, expected_pad_y);
+            assert_eq!(m.text_body_size, expected_body);
+            assert_eq!(m.text_body_lh, expected_body_lh);
+            assert_eq!(m.text_caption_size, expected_caption);
+            assert_eq!(m.text_caption_lh, expected_caption_lh);
+
+            assert_eq!(
+                resolve_metric_for(density, "@size.control-h"),
+                Some(expected_ctrl_h)
+            );
+            assert_eq!(
+                resolve_metric_for(density, "@size.row-h"),
+                Some(expected_row_h)
+            );
+            assert_eq!(
+                resolve_metric_for(density, "@space.pad-x"),
+                Some(expected_pad_x)
+            );
+            assert_eq!(
+                resolve_metric_for(density, "@space.pad-y"),
+                Some(expected_pad_y)
+            );
+            assert_eq!(
+                resolve_metric_for(density, "@text.body-size"),
+                Some(expected_body)
+            );
+            assert_eq!(
+                resolve_metric_for(density, "@text.body-lh"),
+                Some(expected_body_lh)
+            );
+            assert_eq!(
+                resolve_metric_for(density, "@text.caption-size"),
+                Some(expected_caption)
+            );
+            assert_eq!(
+                resolve_metric_for(density, "@text.caption-lh"),
+                Some(expected_caption_lh)
+            );
+        }
+
+        // Verify all 20 metric token names resolve cleanly.
+        for name in [
+            "@size.control-h",
+            "@size.control-sm-h",
+            "@size.row-h",
+            "@size.nav-item-h",
+            "@size.header-h",
+            "@size.toolbar-h",
+            "@size.tab-h",
+            "@size.status-bar-h",
+            "@size.icon",
+            "@space.pad-x",
+            "@space.pad-y",
+            "@space.card-pad",
+            "@space.page-pad",
+            "@space.gap",
+            "@space.gap-sm",
+            "@space.gap-lg",
+            "@text.body-size",
+            "@text.body-lh",
+            "@text.caption-size",
+            "@text.caption-lh",
+        ] {
+            assert!(
+                resolve_metric_for(Density::Standard, name).is_some(),
+                "missing metric token {name}"
+            );
+        }
+        assert_eq!(resolve_metric_for(Density::Standard, "@size.nope"), None);
+
+        // Density-aware typography scales body/body-strong/monospace/caption while anchoring title/heading.
+        let tokens = SceneTokens::default_light();
+        let compact_body = tokens
+            .resolve_text_style_for(Density::Compact, "body")
+            .unwrap();
+        assert_eq!(compact_body.font_size, 13.0);
+        assert_eq!(compact_body.line_height, Some(18.0));
+        let comf_body_strong = tokens
+            .resolve_text_style_for(Density::Comfortable, "body-strong")
+            .unwrap();
+        assert_eq!(comf_body_strong.font_size, 14.0);
+        assert_eq!(comf_body_strong.font_weight, 600);
+        assert_eq!(comf_body_strong.line_height, Some(22.0));
+        let compact_title = tokens
+            .resolve_text_style_for(Density::Compact, "title")
+            .unwrap();
+        assert_eq!(compact_title.font_size, 28.0);
+        assert_eq!(compact_title.line_height, Some(36.0));
+    }
+
+    #[test]
+    fn v040_grid_dnd_scroll_viz_map_tokens_alpha_lists_and_gradients() {
+        let light = SceneTokens::default_light();
+        let dark = SceneTokens::default_dark();
+        let hc = SceneTokens::from_system_facts(&SystemFacts {
+            dark: true,
+            high_contrast: Some(aquatic_hc()),
+            accent: DEFAULT_WINUI_ACCENT,
+            custom_palette: None,
+            dpi_scale: 1.0,
+            reduced_motion: false,
+            ui_font: "Segoe UI Variable Text".to_owned(),
+        });
+
+        // Proposal 01: @grid.*, @dnd.*, @scroll.*
+        assert_eq!(
+            light.resolve_color("@grid.bg").as_deref(),
+            Some("#FFFFFFB3")
+        );
+        assert_eq!(
+            light.resolve_color("@grid.header.bg").as_deref(),
+            Some("#FFFFFF00")
+        );
+        assert_eq!(
+            light.resolve_color("@grid.cell.selected").as_deref(),
+            Some("#005FB81F")
+        );
+        assert_eq!(
+            light.resolve_color("@grid.sticky.shadow").as_deref(),
+            Some("#00000018")
+        );
+        assert_eq!(
+            dark.resolve_color("@grid.header.bg").as_deref(),
+            Some("#2D2D2DFF")
+        );
+        assert_eq!(
+            dark.resolve_color("@grid.cell.selected").as_deref(),
+            Some("#60CDFF2E")
+        );
+        assert_eq!(
+            dark.resolve_color("@grid.sticky.shadow").as_deref(),
+            Some("#00000040")
+        );
+        assert_eq!(
+            light.resolve_color("@dnd.target.fill").as_deref(),
+            Some("#005FB81A")
+        );
+        assert_eq!(
+            dark.resolve_color("@dnd.target.fill").as_deref(),
+            Some("#60CDFF29")
+        );
+        assert_eq!(
+            light.resolve_color("@scroll.thumb.hover").as_deref(),
+            Some("#00000099")
+        );
+        assert_eq!(
+            dark.resolve_color("@scroll.thumb.hover").as_deref(),
+            Some("#FFFFFFB3")
+        );
+        assert_eq!(hc.resolve_rgba("@grid.bg"), Some(aquatic_hc().window));
+        assert_eq!(
+            hc.resolve_rgba("@grid.cell.selected"),
+            Some(aquatic_hc().highlight)
+        );
+
+        // Proposal 02: @viz.* (exact byte-for-byte parity with FluentTokens.roc)
+        assert_eq!(light.resolve_color("@viz.1").as_deref(), Some("#B57D00FF"));
+        assert_eq!(light.resolve_color("@viz.5").as_deref(), Some("#0072B2FF"));
+        assert_eq!(dark.resolve_color("@viz.1").as_deref(), Some("#E69F00FF"));
+        assert_eq!(dark.resolve_color("@viz.5").as_deref(), Some("#2687BDFF"));
+        assert_eq!(
+            light.resolve_color("@viz.seq.1").as_deref(),
+            Some("#DEEBF7FF")
+        );
+        assert_eq!(
+            light.resolve_color("@viz.seq.5").as_deref(),
+            Some("#08519CFF")
+        );
+        assert_eq!(
+            dark.resolve_color("@viz.div.3").as_deref(),
+            Some("#4A4A4AFF")
+        );
+        assert_eq!(
+            light.resolve_color("@viz.paper").as_deref(),
+            Some("#FFFFFF00")
+        );
+        assert_eq!(
+            light.resolve_color("@viz.gridline").as_deref(),
+            Some("#00000014")
+        );
+        assert_eq!(
+            dark.resolve_color("@viz.gridline").as_deref(),
+            Some("#FFFFFF14")
+        );
+        assert_eq!(
+            light.resolve_color("@viz.brush.fill").as_deref(),
+            Some("#005FB82E")
+        );
+        assert_eq!(
+            dark.resolve_color("@viz.brush.fill").as_deref(),
+            Some("#60CDFF38")
+        );
+        assert_eq!(hc.resolve_rgba("@viz.paper"), Some(aquatic_hc().window));
+        assert_eq!(
+            hc.resolve_rgba("@viz.gridline"),
+            Some(aquatic_hc().gray_text)
+        );
+        assert_eq!(
+            hc.resolve_rgba("@viz.brush.fill"),
+            Some(with_alpha(aquatic_hc().highlight, 0x40))
+        );
+
+        // Proposal 07: @map.*
+        assert_eq!(
+            light.resolve_color("@map.water").as_deref(),
+            Some("#F4F7FBFF")
+        );
+        assert_eq!(
+            light.resolve_color("@map.land").as_deref(),
+            Some("#E8EDF5FF")
+        );
+        assert_eq!(
+            light.resolve_color("@map.land.stroke").as_deref(),
+            Some("#B4C0D2FF")
+        );
+        assert_eq!(
+            light.resolve_color("@map.separator").as_deref(),
+            Some("#F8F9FBB3")
+        );
+        assert_eq!(
+            light.resolve_color("@map.label").as_deref(),
+            Some("#1E293BFF")
+        );
+        assert_eq!(
+            light.resolve_color("@map.label.halo").as_deref(),
+            Some("#F8F9FBE6")
+        );
+        assert_eq!(
+            light.resolve_color("@map.selection").as_deref(),
+            Some("#005FB8FF")
+        );
+        assert_eq!(
+            light.resolve_color("@map.scalebar.bg").as_deref(),
+            Some("#FFFFFFCC")
+        );
+        assert_eq!(
+            light.resolve_color("@map.scalebar.ink").as_deref(),
+            Some("#1E293BFF")
+        );
+        assert_eq!(
+            dark.resolve_color("@map.water").as_deref(),
+            Some("#141923FF")
+        );
+        assert_eq!(
+            dark.resolve_color("@map.land").as_deref(),
+            Some("#232A38FF")
+        );
+        assert_eq!(
+            dark.resolve_color("@map.land.stroke").as_deref(),
+            Some("#465368FF")
+        );
+        assert_eq!(
+            dark.resolve_color("@map.selection").as_deref(),
+            Some("#60CDFFFF")
+        );
+        assert_eq!(hc.resolve_rgba("@map.water"), Some(aquatic_hc().window));
+        assert_eq!(hc.resolve_rgba("@map.land"), Some(aquatic_hc().button));
+        assert_eq!(
+            hc.resolve_rgba("@map.selection"),
+            Some(aquatic_hc().highlight)
+        );
+
+        // `@token*alpha` suffix (clamped/validated 0.0..=1.0)
+        assert_eq!(
+            light.resolve_color("@viz.5*0.35").as_deref(),
+            Some("#0072B259")
+        );
+        assert_eq!(
+            light.resolve_color("@viz.5*0.02").as_deref(),
+            Some("#0072B205")
+        );
+        assert_eq!(
+            light.resolve_color("@viz.5*0.0").as_deref(),
+            Some("#0072B200")
+        );
+        assert_eq!(
+            light.resolve_color("@viz.5*1.0").as_deref(),
+            Some("#0072B2FF")
+        );
+        assert_eq!(light.resolve_color("@viz.5*1.5"), None);
+        assert_eq!(light.resolve_color("@viz.5*-0.1"), None);
+        assert_eq!(light.resolve_color("@viz.5*NaN"), None);
+
+        // `;`-separated token lists
+        assert_eq!(
+            light.resolve_color_attr("@viz.1;#FF0000FF;@viz.5*0.35"),
+            "#B57D00FF;#FF0000FF;#0072B259"
+        );
+        assert_eq!(
+            dark.resolve_color_attr("@stroke.focus.outer;@stroke.focus.inner"),
+            "#FFFFFFFF;#000000B3"
+        );
+
+        // Gradient stop `@token` & `@token*alpha` resolution (`rsplit_once('@')`)
+        assert!(has_color_token("linear(90,@viz.5*0.35@0,@viz.5*0.02@1)"));
+        assert!(has_color_token("radial(0.5,0.5,0.5,@viz.1@0,@viz.2*0.5@1)"));
+        assert!(!has_color_token("linear(90,#FF0000FF@0,#0000FFFF@1)"));
+        assert_eq!(
+            light.resolve_color_attr("linear(90,@viz.5*0.35@0,@viz.5*0.02@1)"),
+            "linear(90,#0072B259@0,#0072B205@1)"
+        );
+        assert_eq!(
+            dark.resolve_color_attr("radial(0.5,0.5,0.5,@viz.1@0,#00000000@1)"),
+            "radial(0.5,0.5,0.5,#E69F00FF@0,#00000000@1)"
         );
     }
 }

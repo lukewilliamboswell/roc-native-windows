@@ -125,7 +125,7 @@ Canvas := [].{
 		on_activate : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 		visible_rows : U32 ?? 8,
 		height : Ui.ControlHeight ?? AutoRows,
-		density : Ui.RowDensity ?? Standard,
+		density : Ui.Density ?? Standard,
 		label_visibility : Ui.LabelVisibility ?? Visible,
 	}
 

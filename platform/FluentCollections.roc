@@ -45,8 +45,8 @@ FluentCollections := [].{
 	## app sorts the rows; the chevron only shows the order it chose.
 	ColumnSort : [Unsorted, Ascending(Str), Descending(Str)]
 
-	## Vertical spacing for report rows (`data-grid.md` §1).
-	RowDensity : [Compact, Standard, Comfortable]
+	## Visual density scale for controls, spacing, rows, and typography.
+	Density : [Compact, Standard, Comfortable]
 
 	## ListView selection modes (`list-view.md` §3).
 	ListSelectionMode : [Single, Multiple, Extended]
@@ -168,7 +168,7 @@ FluentCollections := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
-		density : RowDensity ?? Standard,
+		density : Density ?? Standard,
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
@@ -934,7 +934,7 @@ numerals_word = |numerals| match numerals {
 	Tabular => "tabular"
 }
 
-density_word : FluentCollections.RowDensity -> Str
+density_word : FluentCollections.Density -> Str
 density_word = |density| match density {
 	Compact => "compact"
 	Standard => "standard"

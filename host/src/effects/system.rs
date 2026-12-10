@@ -113,6 +113,8 @@ pub(super) fn locale_info_answer(code: u8, info: Option<&regional::LocaleInfo>) 
         put_str(&mut body, &info.list_separator);
         put_str(&mut body, &info.short_date_pattern);
         put_str(&mut body, &info.short_time_pattern);
+        put_str(&mut body, &info.percent_symbol);
+        body.push(info.first_day_of_week);
         service_answer(true, LOCALE_INFO_TAG, 0, &body)
     } else {
         service_answer(true, LOCALE_INFO_TAG, 0, &[code])
@@ -423,6 +425,8 @@ mod tests {
             list_separator: ";".into(),
             short_date_pattern: "dd.MM.yyyy".into(),
             short_time_pattern: "HH:mm".into(),
+            percent_symbol: "%".into(),
+            first_day_of_week: 0,
         };
         let encoded = locale_info_answer(OK, Some(&sample));
         assert!(encoded.starts_with(&[32, 1, 87, 0]));
@@ -442,6 +446,8 @@ mod tests {
             list_separator: reader.string().unwrap().to_owned(),
             short_date_pattern: reader.string().unwrap().to_owned(),
             short_time_pattern: reader.string().unwrap().to_owned(),
+            percent_symbol: reader.string().unwrap().to_owned(),
+            first_day_of_week: reader.u8().unwrap(),
         };
         assert!(reader.done());
         assert_eq!(decoded, sample);
@@ -476,6 +482,8 @@ mod tests {
         let _list_sep = live_reader.string().unwrap();
         let _short_date = live_reader.string().unwrap();
         let _short_time = live_reader.string().unwrap();
+        assert!(!live_reader.string().unwrap().is_empty());
+        assert!(live_reader.u8().unwrap() <= 6);
         assert!(live_reader.done());
     }
 }

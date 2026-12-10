@@ -264,6 +264,22 @@ impl A11yShellInner {
             }
         }
 
+        snap.same_hwnd_controls.clear();
+        let controlled_owners: Vec<accesskit::NodeId> =
+            snap.controller_for.keys().copied().collect();
+        for owner_ak_id in controlled_owners {
+            if let Some(emitted) = self.tree.emitted_node(owner_ak_id) {
+                let local: Vec<SendProvider> = emitted
+                    .controls()
+                    .iter()
+                    .filter_map(|&cid| self.adapter.provider_for_node(cid).map(SendProvider))
+                    .collect();
+                if !local.is_empty() {
+                    snap.same_hwnd_controls.insert(owner_ak_id, local);
+                }
+            }
+        }
+
         snap.container_providers.clear();
         snap.container_item_control_types.clear();
         snap.materialized_rows.clear();
@@ -553,8 +569,25 @@ impl A11yShell {
             .collect();
         if targets.is_empty() {
             snap.controller_for.remove(&ak_id);
+            snap.same_hwnd_controls.remove(&ak_id);
         } else {
             snap.controller_for.insert(ak_id, targets);
+            let local: Vec<SendProvider> = inner
+                .tree
+                .emitted_node(ak_id)
+                .map(|emitted| {
+                    emitted
+                        .controls()
+                        .iter()
+                        .filter_map(|&cid| inner.adapter.provider_for_node(cid).map(SendProvider))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if local.is_empty() {
+                snap.same_hwnd_controls.remove(&ak_id);
+            } else {
+                snap.same_hwnd_controls.insert(ak_id, local);
+            }
         }
     }
 
@@ -2460,5 +2493,80 @@ mod tests {
             }
             assert!(shell.provider_for_node(NodeId(10)).is_some());
         });
+    }
+
+    #[test]
+    fn live_uia_controller_for_merges_same_hwnd_controls_and_overlay_hwnd() {
+        let _uia_guard = super::lock_live_uia_test();
+        let overlay = LiveShellHarness::spawn(
+            "Overlay Popup",
+            |s, _shell, _hwnd| {
+                let root = NodeId(100);
+                s.create_node(root, NodeKind::Box);
+                s.set_attr(root, "layout-w", "160");
+                s.set_attr(root, "layout-h", "80");
+                s.set_attr(root, "a11y-role", "menu");
+                s.set_attr(root, "a11y-name", "Popup menu");
+                s.set_root(Some(root));
+            },
+            None,
+        );
+        let overlay_hwnd_raw = overlay.hwnd_raw;
+
+        let owner = LiveShellHarness::spawn(
+            "Owner Merge Window",
+            move |s, shell, _hwnd| {
+                let root = NodeId(1);
+                s.create_node(root, NodeKind::Box);
+                s.set_attr(root, "layout-w", "320");
+                s.set_attr(root, "layout-h", "120");
+
+                let panel = NodeId(11);
+                s.create_node(panel, NodeKind::Box);
+                s.set_attr(panel, "layout-w", "120");
+                s.set_attr(panel, "layout-h", "32");
+                s.set_attr(panel, "a11y-id", "local-panel");
+                s.set_attr(panel, "a11y-role", "tab-panel");
+                s.set_attr(panel, "a11y-name", "Local panel");
+
+                let btn = NodeId(10);
+                s.create_node(btn, NodeKind::Box);
+                s.set_attr(btn, "layout-w", "120");
+                s.set_attr(btn, "layout-h", "32");
+                s.set_attr(btn, "a11y-role", "button");
+                s.set_attr(btn, "a11y-name", "Merged controller");
+                s.set_attr(btn, "a11y-controls", "local-panel");
+                s.set_attr(btn, "focusable", "true");
+
+                s.set_children(root, &[btn, panel]);
+                s.set_root(Some(root));
+                let _ = s.set_focus(Some(btn));
+
+                shell.set_controller_for(btn, vec![overlay_hwnd_raw as HWND]);
+            },
+            None,
+        );
+
+        // SAFETY: Live COM MTA IUIAutomation queries for merged ControllerFor.
+        unsafe {
+            let _com = crate::win32::com::Apartment::mta().expect("CoInitializeEx MTA");
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .expect("CoCreateInstance(CUIAutomation)");
+            let owner_root = uia
+                .ElementFromHandle(WinRsHwnd(owner.hwnd_raw as *mut _))
+                .expect("ElementFromHandle(owner)");
+            let btn = wait_uia_control(
+                &uia,
+                &owner_root,
+                "Merged controller",
+                UIA_ButtonControlTypeId.0,
+            );
+            let controlled = btn.CurrentControllerFor().expect("CurrentControllerFor");
+            assert_eq!(
+                controlled.Length().expect("ControllerFor.Length"),
+                2,
+                "ControllerFor must preserve same-HWND a11y-controls alongside cross-HWND overlay targets"
+            );
+        }
     }
 }

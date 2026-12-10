@@ -527,14 +527,18 @@ pub enum A11yRole {
     Cell,
     ColumnHeader,
     RowHeader,
+    RowGroup,
     Tree,
     TreeItem,
+    MenuBar,
     Menu,
     MenuItem,
     Dialog,
     Tooltip,
     Splitter,
     Status,
+    Alert,
+    Navigation,
     Button,
     Link,
     CheckBox,
@@ -542,6 +546,7 @@ pub enum A11yRole {
     Radio,
     RadioGroup,
     Slider,
+    SpinButton,
     TextInput,
     MultilineTextInput,
     Search,
@@ -555,6 +560,7 @@ pub enum A11yRole {
     Label,
     TabList,
     Tab,
+    TabPanel,
     ComboBox,
     ListBox,
     ListBoxOption,
@@ -671,6 +677,10 @@ pub struct A11yProps {
     pub value_text: Option<String>,
     pub labelled_by: Option<String>,
     pub described_by: Option<String>,
+    /// Space/comma-separated `a11y-id` references to controlled elements (`a11y-controls`).
+    pub controls: Option<String>,
+    /// `a11y-id` reference to the active descendant within a composite widget (`a11y-active-descendant`).
+    pub active_descendant: Option<String>,
     pub actions: A11yActions,
     /// 0-based row index within a table / grid / tree (`a11y-row-index`).
     pub row_index: Option<usize>,
@@ -684,8 +694,16 @@ pub struct A11yProps {
     pub row_span: Option<usize>,
     /// Column span for merged grid/table cells (`a11y-col-span`, >= 1).
     pub col_span: Option<usize>,
+    /// 1-based position in set (`a11y-pos-in-set`, >= 1).
+    pub pos_in_set: Option<usize>,
+    /// Total set size (`a11y-set-size`, >= 1).
+    pub set_size: Option<usize>,
     /// 1-based hierarchical level for tree items and headings (`a11y-level`).
     pub level: Option<usize>,
+    /// Whether this region participates in `F6` / `Shift+F6` landmark cycling (`a11y-landmark`).
+    pub landmark: bool,
+    /// Whether this form input is required (`a11y-required`).
+    pub required: bool,
     /// Whether a dialog is modal (`a11y-modal`).
     pub modal: bool,
     /// Whether a collection/grid allows multiple selected items (`a11y-multiselectable`).

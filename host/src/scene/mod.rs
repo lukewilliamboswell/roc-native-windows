@@ -89,7 +89,7 @@ use self::icu::IcuWordBreaker;
 use self::split_pane::{
     SplitOrientation, SplitPanePalette, SplitPaneWidget, SplitTarget, is_synth_split_node,
 };
-use self::tokens::SceneTokens;
+use self::tokens::{Density, SceneTokens};
 
 /// Maximum packaged `.ttf`/`.otf` font file size loaded into `Scene` (16 MiB,
 /// matching `host/src/typeface.rs`).
@@ -518,9 +518,13 @@ pub(crate) struct SceneHost {
     synced_attrs: HashMap<NodeId, BTreeMap<String, String>>,
     /// Compact host-owned Fluent 2 semantic token table derived once per appearance change.
     tokens: SceneTokens,
-    /// Nodes currently carrying `@token`, `text-style`, or `text-tone` attributes
-    /// for O(tokenized-nodes) live appearance re-resolution with zero Roc turns.
+    /// Nodes currently carrying `@token`, `text-style`, `text-tone`, or `density`
+    /// attributes for O(tokenized-nodes) live appearance/density re-resolution
+    /// with zero Roc turns.
     tokenized_nodes: HashSet<NodeId>,
+    /// Effective resolved `Density` per synced scene node (inherited down the
+    /// scene tree from window `tokens.density` and subtree `density="..."` overrides).
+    node_density: HashMap<NodeId, Density>,
     choices: HashMap<NodeId, ChoiceWidget>,
     choice_targets: HashMap<NodeId, ChoiceTarget>,
     collections: HashMap<NodeId, CollectionWidget>,
@@ -589,6 +593,7 @@ impl SceneHost {
             synced_attrs: HashMap::new(),
             tokens: SceneTokens::default_light(),
             tokenized_nodes: HashSet::new(),
+            node_density: HashMap::new(),
             choices: HashMap::new(),
             choice_targets: HashMap::new(),
             collections: HashMap::new(),
@@ -653,30 +658,40 @@ impl SceneHost {
     }
 
     /// Replace the active `SceneTokens` table and re-resolve every tracked
-    /// `@token`, `text-style`, `text-tone`, and host-themed projected widget
-    /// in place without touching Roc.
+    /// `@token` (color & density metric), `text-style`, `text-tone`, and
+    /// host-themed projected widget in place without touching Roc.
     pub(crate) fn set_tokens(&mut self, tokens: SceneTokens) {
         if self.tokens == tokens {
             return;
         }
+        let density_changed = self.tokens.density != tokens.density;
         self.tokens = tokens;
         self.measure_cache = None;
         self.scene.set_reduced_motion(self.tokens.reduced_motion);
         self.scene
             .set_forced_colors(self.tokens.contrast_palette.map(|p| p.forced_colors()));
 
+        if density_changed && let Some(root) = self.scene.root() {
+            self.recompute_subtree_density(root, self.tokens.density, false);
+        }
+
         let tokenized: Vec<NodeId> = self.tokenized_nodes.iter().copied().collect();
         for id in tokenized {
             let Some(attrs) = self.synced_attrs.get(&id) else {
                 continue;
             };
+            let eff_density = self
+                .node_density
+                .get(&id)
+                .copied()
+                .unwrap_or(self.tokens.density);
             for (k, v) in attrs {
-                if is_token_color_attr(k, v) {
-                    let resolved = resolve_attr_value(&self.tokens, k, v);
+                if is_token_color_attr(k, v) || is_token_metric_attr(k, v) {
+                    let resolved = resolve_attr_value(&self.tokens, eff_density, k, v);
                     self.scene.set_attr(id, k, &resolved);
                 }
             }
-            apply_text_shortcuts(&mut self.scene, &self.tokens, id, attrs);
+            apply_text_shortcuts(&mut self.scene, &self.tokens, eff_density, id, attrs);
         }
 
         let open_popup_owner = self.open_combo_popup.as_ref().map(|p| p.owner_node);
@@ -897,7 +912,15 @@ impl SceneHost {
         self.context_menu_targets.clear();
         let inherited_ctx_menu =
             overlay::bridge::context_menu_open_event(tree, root_key).map(|ev| ev.node);
-        self.sync_wire_node(tree, root_key, root_key, inherited_ctx_menu, &mut live_ids)?;
+        let root_density = self.tokens.density;
+        self.sync_wire_node(
+            tree,
+            root_key,
+            root_key,
+            inherited_ctx_menu,
+            root_density,
+            &mut live_ids,
+        )?;
 
         // Remove stale nodes that disappeared from the wire subtree.
         let stale: Vec<NodeId> = self
@@ -933,6 +956,7 @@ impl SceneHost {
             self.synced_nodes.remove(&id);
             self.synced_attrs.remove(&id);
             self.tokenized_nodes.remove(&id);
+            self.node_density.remove(&id);
         }
 
         let root_id = NodeId(root_key as u64);
@@ -961,12 +985,90 @@ impl SceneHost {
         Ok(self.a11y.sync(&mut self.scene, &self.title))
     }
 
+    /// Recompute `node_density` across the subtree rooted at `node_id` given
+    /// `inherited_density`. When `re_resolve` is `true`, any node whose effective
+    /// density changed has its density metric attributes and `text-style`
+    /// presets re-resolved immediately.
+    pub(super) fn recompute_subtree_density(
+        &mut self,
+        node_id: NodeId,
+        inherited_density: Density,
+        re_resolve: bool,
+    ) {
+        let own_override = self
+            .synced_attrs
+            .get(&node_id)
+            .and_then(|a| a.get("density"))
+            .and_then(|v| parse_density_attr(Some(v.as_str())));
+        let own_density = own_override.unwrap_or(inherited_density);
+        let prev = self.node_density.insert(node_id, own_density);
+        if re_resolve
+            && prev != Some(own_density)
+            && let Some(attrs) = self.synced_attrs.get(&node_id)
+        {
+            for (k, v) in attrs {
+                if is_token_metric_attr(k, v) {
+                    let resolved = resolve_attr_value(&self.tokens, own_density, k, v);
+                    self.scene.set_attr(node_id, k, &resolved);
+                }
+            }
+            apply_text_shortcuts(&mut self.scene, &self.tokens, own_density, node_id, attrs);
+        }
+        let children: Vec<NodeId> = self
+            .scene
+            .node(node_id)
+            .map(|n| n.children.clone())
+            .unwrap_or_default();
+        for child in children {
+            self.recompute_subtree_density(child, own_density, re_resolve);
+        }
+    }
+
+    /// Move keyboard focus to the first focusable descendant of the next (or
+    /// previous when `reverse` is true) mounted `a11y-landmark="true"` region,
+    /// wrapping around. Returns `false` if no focusable landmark exists.
+    pub(crate) fn cycle_landmark(&mut self, reverse: bool) -> bool {
+        let Some(root) = self.scene.root() else {
+            return false;
+        };
+        let mut landmarks: Vec<(NodeId, NodeId)> = Vec::new();
+        collect_focusable_landmarks(&self.scene, root, &mut landmarks);
+        if landmarks.is_empty() {
+            return false;
+        }
+        let current_idx = self.scene.focused().and_then(|focused| {
+            let mut cur = Some(focused);
+            let mut depth = 0usize;
+            while let Some(id) = cur {
+                if let Some(idx) = landmarks.iter().position(|(lm, _)| *lm == id) {
+                    return Some(idx);
+                }
+                depth += 1;
+                if depth > self.scene.node_count() {
+                    break;
+                }
+                cur = self.scene.node(id).and_then(|n| n.parent);
+            }
+            None
+        });
+        let len = landmarks.len();
+        let next_idx = match current_idx {
+            Some(idx) if reverse => (idx + len - 1) % len,
+            Some(idx) => (idx + 1) % len,
+            None if reverse => len - 1,
+            None => 0,
+        };
+        let (_, target) = landmarks[next_idx];
+        self.scene.set_focus(Some(target))
+    }
+
     fn sync_wire_node(
         &mut self,
         tree: &WireTree,
         key: WireKey,
         root_key: WireKey,
         inherited_ctx_menu: Option<WireKey>,
+        inherited_density: Density,
         live_ids: &mut HashSet<NodeId>,
     ) -> Result<Option<NodeId>> {
         if !tree.contains(key) {
@@ -994,6 +1096,9 @@ impl SceneHost {
         };
         let id = NodeId(key as u64);
         live_ids.insert(id);
+        let own_density = parse_density_attr(node.attr("density")).unwrap_or(inherited_density);
+        let prev_density = self.node_density.insert(id, own_density);
+        let density_changed = prev_density.is_some() && prev_density != Some(own_density);
         if let Some(menu_key) = active_ctx_menu {
             self.context_menu_targets.insert(id, menu_key);
         }
@@ -1184,12 +1289,26 @@ impl SceneHost {
             }
 
             let primary = if let Some(&p_key) = pane_keys.first() {
-                self.sync_wire_node(tree, p_key, root_key, active_ctx_menu, live_ids)?
+                self.sync_wire_node(
+                    tree,
+                    p_key,
+                    root_key,
+                    active_ctx_menu,
+                    own_density,
+                    live_ids,
+                )?
             } else {
                 None
             };
             let secondary = if let Some(&s_key) = pane_keys.get(1) {
-                self.sync_wire_node(tree, s_key, root_key, active_ctx_menu, live_ids)?
+                self.sync_wire_node(
+                    tree,
+                    s_key,
+                    root_key,
+                    active_ctx_menu,
+                    own_density,
+                    live_ids,
+                )?
             } else {
                 None
             };
@@ -1293,7 +1412,7 @@ impl SceneHost {
                 self.ensure_fonts_for_text(v);
             }
             if k == "text-style" || k == "text-tone" {
-                if prev_attrs.get(k) != Some(v) {
+                if prev_attrs.get(k) != Some(v) || (k == "text-style" && density_changed) {
                     shortcuts_dirty = true;
                 }
                 next_attrs.insert(k.clone(), v.clone());
@@ -1310,8 +1429,9 @@ impl SceneHost {
                     .node(id)
                     .and_then(|n| n.text_edit.as_ref())
                     .is_some_and(|e| e.committed_text() != *v);
-            if prev_attrs.get(k) != Some(v) || controlled_drift {
-                let resolved = resolve_attr_value(&self.tokens, k, v);
+            let metric_re_resolve = density_changed && is_token_metric_attr(k, v);
+            if prev_attrs.get(k) != Some(v) || controlled_drift || metric_re_resolve {
+                let resolved = resolve_attr_value(&self.tokens, own_density, k, v);
                 self.scene.set_attr(id, k, &resolved);
                 if matches!(
                     k.as_str(),
@@ -1355,7 +1475,7 @@ impl SceneHost {
             }
         }
         if shortcuts_dirty {
-            apply_text_shortcuts(&mut self.scene, &self.tokens, id, &next_attrs);
+            apply_text_shortcuts(&mut self.scene, &self.tokens, own_density, id, &next_attrs);
         }
         if has_semantic {
             self.tokenized_nodes.insert(id);
@@ -1379,9 +1499,14 @@ impl SceneHost {
                 {
                     continue;
                 }
-                if let Some(child_id) =
-                    self.sync_wire_node(tree, child_key, root_key, active_ctx_menu, live_ids)?
-                {
+                if let Some(child_id) = self.sync_wire_node(
+                    tree,
+                    child_key,
+                    root_key,
+                    active_ctx_menu,
+                    own_density,
+                    live_ids,
+                )? {
                     child_ids.push(child_id);
                 }
             }
@@ -2170,6 +2295,16 @@ impl SceneHost {
             return Err("the located primitive cannot take keyboard focus".into());
         }
         self.scene.set_input_modifiers(mods);
+        if matches!(key, SceneKey::Named(ref s) if s == "F6")
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.meta
+            && self.cycle_landmark(mods.shift)
+        {
+            self.scene.set_input_modifiers(Modifiers::default());
+            self.spec_finish();
+            return Ok(());
+        }
         if key == SceneKey::Tab && self.try_handle_grid_tab(mods) {
             self.scene.set_input_modifiers(Modifiers::default());
             self.spec_finish();
@@ -3232,6 +3367,18 @@ impl SceneHost {
                             }
                             return (true, None);
                         }
+                    }
+                    if matches!(key, SceneKey::Named(ref s) if s == "F6")
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                        && self.cycle_landmark(mods.shift)
+                    {
+                        ime::update_ime_window_position(self.hwnd, &mut self.scene);
+                        self.collect_scene_events();
+                        let _ = self.present_if_dirty();
+                        let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                        return (true, a11y);
                     }
                     if key == SceneKey::Tab && self.try_handle_grid_tab(mods) {
                         ime::update_ime_window_position(self.hwnd, &mut self.scene);
@@ -5261,6 +5408,48 @@ fn apply_cursor(cursor: CursorKind) {
     }
 }
 
+fn first_focusable_in_subtree(scene: &Scene, node_id: NodeId) -> Option<NodeId> {
+    let node = scene.node(node_id)?;
+    if !node.is_enabled() {
+        return None;
+    }
+    if node.is_focus_eligible() {
+        return Some(node_id);
+    }
+    for &cid in &node.children {
+        if let Some(found) = first_focusable_in_subtree(scene, cid) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_focusable_landmarks(scene: &Scene, node_id: NodeId, out: &mut Vec<(NodeId, NodeId)>) {
+    let Some(node) = scene.node(node_id) else {
+        return;
+    };
+    if !node.is_enabled() {
+        return;
+    }
+    if node.a11y.landmark
+        && let Some(first_focusable) = first_focusable_in_subtree(scene, node_id)
+    {
+        out.push((node_id, first_focusable));
+    }
+    for &cid in &node.children {
+        collect_focusable_landmarks(scene, cid, out);
+    }
+}
+
+pub(super) fn parse_density_attr(value: Option<&str>) -> Option<Density> {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("compact") => Some(Density::Compact),
+        Some(v) if v.eq_ignore_ascii_case("standard") => Some(Density::Standard),
+        Some(v) if v.eq_ignore_ascii_case("comfortable") => Some(Density::Comfortable),
+        _ => None,
+    }
+}
+
 fn is_color_attr(key: &str) -> bool {
     matches!(
         key,
@@ -5286,56 +5475,107 @@ fn is_color_attr(key: &str) -> bool {
             | "text-edit-selection"
             | "text-edit-caret"
             | "text-edit-placeholder-color"
+            | "layer-fill"
+            | "layer-stroke"
+            | "layer-hover-fill"
+            | "layer-hover-stroke"
+            | "canvas-brush-style"
+            | "canvas-focus-ring"
     )
 }
 
 fn is_token_color_attr(key: &str, value: &str) -> bool {
-    (is_color_attr(key) && value.starts_with('@'))
-        || (key == "canvas-focus-ring" && value.contains('@'))
+    is_color_attr(key) && tokens::has_color_token(value)
+}
+
+fn is_metric_attr(key: &str) -> bool {
+    matches!(
+        key,
+        "layout-w"
+            | "layout-h"
+            | "layout-min-w"
+            | "layout-min-h"
+            | "layout-max-w"
+            | "layout-max-h"
+            | "layout-gap"
+            | "layout-row-gap"
+            | "layout-col-gap"
+            | "layout-pad"
+            | "layout-margin"
+            | "font-size"
+            | "text-line-height"
+    )
+}
+
+pub(super) fn is_token_metric_attr(key: &str, value: &str) -> bool {
+    is_metric_attr(key) && value.contains('@')
 }
 
 pub(super) fn is_semantic_attr(key: &str, value: &str) -> bool {
-    key == "text-style" || key == "text-tone" || is_token_color_attr(key, value)
+    key == "text-style"
+        || key == "text-tone"
+        || key == "density"
+        || is_token_color_attr(key, value)
+        || is_token_metric_attr(key, value)
 }
 
 pub(super) fn has_non_empty(attrs: &BTreeMap<String, String>, key: &str) -> bool {
     attrs.get(key).is_some_and(|v| !v.trim().is_empty())
 }
 
+fn format_metric_dip(v: f32) -> String {
+    if v.fract().abs() < f32::EPSILON {
+        format!("{}", v as i32)
+    } else {
+        format!("{v}")
+    }
+}
+
 pub(super) fn resolve_attr_value<'a>(
     tokens: &SceneTokens,
+    density: Density,
     key: &str,
     value: &'a str,
 ) -> std::borrow::Cow<'a, str> {
-    if key == "canvas-focus-ring"
-        && value.contains('@')
-        && let Some((outer, inner)) = value.split_once(';')
-    {
-        let resolve_part = |part: &str| {
-            let trimmed = part.trim();
-            if trimmed.starts_with('@') {
-                tokens.resolve_color(trimmed).unwrap_or_default()
-            } else {
-                trimmed.to_owned()
+    if is_color_attr(key) && tokens::has_color_token(value) {
+        return std::borrow::Cow::Owned(tokens.resolve_color_attr(value));
+    }
+    if is_metric_attr(key) && value.contains('@') {
+        if value.contains(',') {
+            let mut out = String::with_capacity(value.len());
+            for (idx, part) in value.split(',').enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let trimmed = part.trim();
+                if trimmed.starts_with('@') {
+                    if let Some(dip) = tokens::resolve_metric_for(density, trimmed) {
+                        out.push_str(&format_metric_dip(dip));
+                    }
+                } else {
+                    out.push_str(trimmed);
+                }
             }
-        };
-        return std::borrow::Cow::Owned(format!("{};{}", resolve_part(outer), resolve_part(inner)));
+            return std::borrow::Cow::Owned(out);
+        }
+        return std::borrow::Cow::Owned(
+            tokens::resolve_metric_for(density, value)
+                .map(format_metric_dip)
+                .unwrap_or_default(),
+        );
     }
-    if is_color_attr(key) && value.starts_with('@') {
-        std::borrow::Cow::Owned(tokens.resolve_color(value).unwrap_or_default())
-    } else {
-        std::borrow::Cow::Borrowed(value)
-    }
+    std::borrow::Cow::Borrowed(value)
 }
 
 pub(super) fn apply_text_shortcuts(
     scene: &mut Scene,
     tokens: &SceneTokens,
+    density: Density,
     id: NodeId,
     attrs: &BTreeMap<String, String>,
 ) {
     if let Some(style_name) = attrs.get("text-style")
-        && let Some(preset) = tokens.resolve_text_style(style_name)
+        && let Some(preset) = tokens.resolve_text_style_for(density, style_name)
     {
         if !has_non_empty(attrs, "font-family") {
             scene.set_attr(id, "font-family", preset.font_family);
@@ -5375,7 +5615,8 @@ fn default_attr_value(key: &str) -> &'static str {
         "layout-pos" => "relative",
         "layout-inset" => ",,,",
         "clip" | "multiline" | "edit-multiline" | "read-only" | "edit-read-only" | "focusable"
-        | "a11y-disabled" | "a11y-read-only" | "a11y-invalid" => "false",
+        | "a11y-disabled" | "a11y-read-only" | "a11y-invalid" | "a11y-landmark"
+        | "a11y-required" => "false",
         "enabled" | "edit-enabled" => "true",
         "cursor" => "default",
         "capture-pointer" => "none",
@@ -6586,5 +6827,215 @@ mod token_engine_tests {
         if let Err(payload) = client_res {
             std::panic::resume_unwind(payload);
         }
+    }
+
+    #[test]
+    fn scene_host_density_subtree_inheritance_zero_turn_switch_and_canvas_tokens() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        // Root inherits window density (initially Standard)
+        cmd.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-w", Some("400"))
+            .attr(1, "layout-h", Some("300"));
+        // Child A inherits window density with metric tokens + body text-style
+        cmd.element(2, 1, 0, "prim-box")
+            .attr(2, "layout-h", Some("@size.control-h"))
+            .attr(2, "layout-pad", Some("@space.pad-y,@space.pad-x"));
+        cmd.element(3, 2, 0, "prim-text")
+            .attr(3, "text-style", Some("body"))
+            .text(4, 3, 0, "Window density");
+        // Subtree B explicitly pinned to Comfortable
+        cmd.element(5, 1, 0, "prim-box")
+            .attr(5, "density", Some("comfortable"));
+        cmd.element(6, 5, 0, "prim-box")
+            .attr(6, "density", Some("inherit"))
+            .attr(6, "layout-h", Some("@size.control-h"));
+        cmd.element(7, 6, 0, "prim-text")
+            .attr(7, "text-style", Some("body"))
+            .text(8, 7, 0, "Pinned comfortable");
+        // Canvas layer with gradient stop tokens + @map stroke
+        cmd.element(9, 1, 0, "prim-canvas")
+            .attr(9, "canvas-world", Some("0,0,100,100"))
+            .attr(
+                9,
+                "canvas-brush-style",
+                Some("@viz.brush.fill;@viz.brush.stroke"),
+            );
+        cmd.element(10, 9, 0, "prim-layer")
+            .attr(10, "layer-kind", Some("rects"))
+            .attr(
+                10,
+                "layer-fill",
+                Some("linear(90,@viz.5*0.35@0,@viz.5*0.02@1)"),
+            )
+            .attr(10, "layer-stroke", Some("@map.land.stroke"));
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let box_a = NodeId(tree.key(2).unwrap() as u64);
+        let text_a = NodeId(tree.key(3).unwrap() as u64);
+        let box_b = NodeId(tree.key(6).unwrap() as u64);
+        let text_b = NodeId(tree.key(7).unwrap() as u64);
+        let layer_id = NodeId(tree.key(10).unwrap() as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "Density & Canvas Token Test");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.scene_mut().layout(400.0, 300.0, 1.0);
+
+        // Initial: window Standard (32 DIP, 14px/20lh body), pinned subtree Comfortable (38 DIP, 14px/22lh body)
+        assert_eq!(host.scene().node(box_a).unwrap().abs_rect.height(), 32.0);
+        assert_eq!(host.scene().node(box_a).unwrap().layout_props.pad.top, 5.0);
+        assert_eq!(
+            host.scene().node(box_a).unwrap().layout_props.pad.left,
+            12.0
+        );
+        assert_eq!(
+            host.scene().node(text_a).unwrap().text_props.font_size,
+            14.0
+        );
+        assert_eq!(
+            host.scene().node(text_a).unwrap().text_props.line_height,
+            Some(20.0)
+        );
+        assert_eq!(host.scene().node(box_b).unwrap().abs_rect.height(), 38.0);
+        assert_eq!(
+            host.scene().node(text_b).unwrap().text_props.line_height,
+            Some(22.0)
+        );
+        assert!(host.tokenized_nodes.contains(&layer_id));
+
+        // 0-Roc-turn live switch to Dark + Compact via SceneHost::set_tokens
+        let mut dark_compact = super::tokens::SceneTokens::default_dark();
+        dark_compact.density = super::tokens::Density::Compact;
+        host.set_tokens(dark_compact);
+        host.scene_mut().layout(400.0, 300.0, 1.0);
+
+        // Inheriting subtree updates to Compact (24 DIP, pad 3/8, 13px/18lh body)
+        assert_eq!(host.scene().node(box_a).unwrap().abs_rect.height(), 24.0);
+        assert_eq!(host.scene().node(box_a).unwrap().layout_props.pad.top, 3.0);
+        assert_eq!(host.scene().node(box_a).unwrap().layout_props.pad.left, 8.0);
+        assert_eq!(
+            host.scene().node(text_a).unwrap().text_props.font_size,
+            13.0
+        );
+        assert_eq!(
+            host.scene().node(text_a).unwrap().text_props.line_height,
+            Some(18.0)
+        );
+        // Pinned Comfortable subtree remains 38 DIP / 22lh body!
+        assert_eq!(host.scene().node(box_b).unwrap().abs_rect.height(), 38.0);
+        assert_eq!(
+            host.scene().node(text_b).unwrap().text_props.line_height,
+            Some(22.0)
+        );
+
+        // Fast-sync changing Subtree B's density from comfortable -> compact updates descendants immediately
+        let _ = tree.take_changes();
+        let mut fast = Commands::new();
+        fast.attr(5, "density", Some("compact"));
+        fast.apply(&mut tree).unwrap();
+        let changes = tree.take_changes();
+        host.sync_wire_changes(&tree, root_key, &changes).unwrap();
+        host.scene_mut().layout(400.0, 300.0, 1.0);
+        assert_eq!(host.scene().node(box_b).unwrap().abs_rect.height(), 24.0);
+        assert_eq!(
+            host.scene().node(text_b).unwrap().text_props.font_size,
+            13.0
+        );
+    }
+
+    #[test]
+    fn f6_and_shift_f6_cycle_mounted_focusable_landmarks_and_skip_empty_or_disabled() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "layout-w", Some("400"))
+            .attr(1, "layout-h", Some("300"));
+        // Landmark 1: Navigation with two focusable buttons (first should be targeted)
+        cmd.element(2, 1, 0, "prim-box")
+            .attr(2, "a11y-role", Some("navigation"))
+            .attr(2, "a11y-landmark", Some("true"));
+        cmd.element(3, 2, 0, "prim-box")
+            .attr(3, "focusable", Some("true"))
+            .attr(3, "a11y-role", Some("button"));
+        cmd.element(4, 2, 0, "prim-box")
+            .attr(4, "focusable", Some("true"))
+            .attr(4, "a11y-role", Some("button"));
+        // Landmark 2: Empty landmark (no focusable children -> skipped)
+        cmd.element(5, 1, 0, "prim-box")
+            .attr(5, "a11y-role", Some("region"))
+            .attr(5, "a11y-landmark", Some("true"));
+        cmd.element(6, 5, 0, "prim-text")
+            .text(7, 6, 0, "Static only");
+        // Landmark 3: Disabled landmark (skipped)
+        cmd.element(8, 1, 0, "prim-box")
+            .attr(8, "a11y-landmark", Some("true"))
+            .attr(8, "a11y-disabled", Some("true"));
+        cmd.element(9, 8, 0, "prim-box")
+            .attr(9, "focusable", Some("true"));
+        // Landmark 4: Main content with focusable TextEdit
+        cmd.element(10, 1, 0, "prim-box")
+            .attr(10, "a11y-role", Some("region"))
+            .attr(10, "a11y-landmark", Some("true"));
+        cmd.element(11, 10, 0, "prim-text-edit");
+        // Landmark 5: Focusable landmark container itself
+        cmd.element(12, 1, 0, "prim-box")
+            .attr(12, "a11y-role", Some("toolbar"))
+            .attr(12, "a11y-landmark", Some("true"))
+            .attr(12, "focusable", Some("true"));
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let nav_first = NodeId(tree.key(3).unwrap() as u64);
+        let nav_second = NodeId(tree.key(4).unwrap() as u64);
+        let main_edit = NodeId(tree.key(11).unwrap() as u64);
+        let toolbar_lm = NodeId(tree.key(12).unwrap() as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "F6 Landmark Test");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.scene_mut().layout(400.0, 300.0, 1.0);
+
+        // No focus yet -> F6 moves to first focusable landmark (nav_first)
+        assert!(host.cycle_landmark(false));
+        assert_eq!(host.scene().focused(), Some(nav_first));
+
+        // Focus second child inside Landmark 1 -> F6 jumps to Landmark 4 (skipping 2 & 3)
+        assert!(host.scene_mut().set_focus(Some(nav_second)));
+        assert!(host.cycle_landmark(false));
+        assert_eq!(host.scene().focused(), Some(main_edit));
+
+        // F6 -> Landmark 5
+        assert!(host.cycle_landmark(false));
+        assert_eq!(host.scene().focused(), Some(toolbar_lm));
+
+        // F6 wraps around -> Landmark 1
+        assert!(host.cycle_landmark(false));
+        assert_eq!(host.scene().focused(), Some(nav_first));
+
+        // Shift+F6 wraps backwards -> Landmark 5 -> Landmark 4
+        assert!(host.cycle_landmark(true));
+        assert_eq!(host.scene().focused(), Some(toolbar_lm));
+        assert!(host.cycle_landmark(true));
+        assert_eq!(host.scene().focused(), Some(main_edit));
+
+        // End-to-end via spec_key with F6 (0 Roc wire key-down events emitted)
+        host.drain_wire_events();
+        host.spec_key(
+            main_edit,
+            None,
+            host_scene::Key::Named("F6".to_owned()),
+            host_scene::Modifiers::default(),
+        )
+        .unwrap();
+        assert_eq!(host.scene().focused(), Some(toolbar_lm));
+        assert!(
+            !host
+                .drain_wire_events()
+                .iter()
+                .any(|ev| ev.event == "key-down"),
+            "F6 landmark cycling must be host-internal without emitting key-down"
+        );
     }
 }

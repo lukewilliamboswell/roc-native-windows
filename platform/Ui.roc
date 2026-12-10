@@ -53,6 +53,9 @@ Ui := [].{
 	## tints, outlines and secondary text with readable contrast.
 	Tokens := { window : Rgb, surface : Rgb, text : Rgb }
 
+	## Visual density scale for controls, spacing, rows, and typography.
+	Density : [Compact, Standard, Comfortable]
+
 	## The scheme picks light or dark colors. The accent applies to panels
 	## and text that opt into accent styling. The backdrop fills the window
 	## behind its content. Contrast themes override all.
@@ -64,6 +67,7 @@ Ui := [].{
 		font : TextFont ?? SystemFont,
 		border : [SystemBorder, AccentBorder, CustomBorder(Rgb), NoBorder] ?? SystemBorder,
 		corners : [SystemCorners, Rounded, SmallRounded, Square] ?? SystemCorners,
+		density : Density ?? Standard,
 		backdrop : Backdrop ?? Solid,
 	}
 
@@ -1523,9 +1527,6 @@ Ui := [].{
 		numerals : [Proportional, Tabular] ?? Proportional,
 	}
 
-	## Vertical spacing for report rows.
-	RowDensity : [Compact, Standard, Comfortable]
-
 	## Semantic tone for a report cell's text or pill badge.
 	SemanticTone : [Primary, Secondary, Accent, Positive, Warning, Critical]
 
@@ -1548,7 +1549,7 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
-		density : RowDensity ?? Standard,
+		density : Density ?? Standard,
 		label_visibility : LabelVisibility ?? Visible,
 	}
 
@@ -1620,7 +1621,7 @@ Ui := [].{
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		visible_rows : U32 ?? 8,
 		height : ControlHeight ?? AutoRows,
-		density : RowDensity ?? Standard,
+		density : Density ?? Standard,
 		sort : Signal(ctx, ColumnSort) ?? Engine.const(Unsorted),
 		on_column_press : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 		on_paste : [Ignore, Handle(HandlerOf(ctx, Try(GridPaste, GridPasteError)))] ?? Ignore,
@@ -2496,7 +2497,7 @@ column_width_word = |width| match width {
 	Weighted(weight) => "fill:${weight.max(1).to_str()}"
 }
 
-density_word : Ui.RowDensity -> Str
+density_word : Ui.Density -> Str
 density_word = |density| match density {
 	Compact => "compact"
 	Standard => "standard"
@@ -2729,11 +2730,12 @@ progress_word = |state|
 		Determinate({ completed, total }) => "${completed.min(total).to_str()}/${total.to_str()}"
 	}
 
-## Encode `scheme;accent;palette;caption` (with optional `;font` and optional
-## `;border;corners`) for the host. Each field is `system` or a value:
+## Encode the canonical 8-segment `scheme;accent;palette;caption;font;border;corners;density`
+## appearance string for the host. Each field is `system` or a value:
 ## `light`/`dark`, `r,g,b`, six `/`-separated colors (light window, surface,
 ## text, then dark), `accent`/`r,g,b`, `packaged|face|family|asset`,
-## `system`/`accent`/`none`/`r,g,b`, and `system`/`rounded`/`small-rounded`/`square`.
+## `system`/`accent`/`none`/`r,g,b`, `system`/`rounded`/`small-rounded`/`square`,
+## and `compact`/`standard`/`comfortable`.
 appearance_word : Ui.AppearanceProps -> Str
 appearance_word = |appearance| {
 	scheme = match appearance.scheme {
@@ -2770,14 +2772,8 @@ appearance_word = |appearance| {
 		SmallRounded => "small-rounded"
 		Square => "square"
 	}
-	base = "${scheme};${accent};${palette};${caption}"
-	if border != "system" or corners != "system" {
-		"${base};${font};${border};${corners}"
-	} else if font != "system" {
-		"${base};${font}"
-	} else {
-		base
-	}
+	density = density_word(appearance.density)
+	"${scheme};${accent};${palette};${caption};${font};${border};${corners};${density}"
 }
 
 ## Encode a backdrop as `solid`, `mica`, `mica-alt`, `acrylic`, or
@@ -2819,8 +2815,8 @@ escape_appearance_part = |text|
 rgb_word : Ui.Rgb -> Str
 rgb_word = |rgb| "${rgb.red.to_str()},${rgb.green.to_str()},${rgb.blue.to_str()}"
 
-## Default appearance encodes to four system fields without a font segment.
-expect appearance_word({}) == "system;system;system;system"
+## Default appearance encodes to the canonical eight-segment wire format.
+expect appearance_word({}) == "system;system;system;system;system;system;system;standard"
 
 ## Backdrops encode separately from the appearance word, with shader parameters on their own lines.
 expect {
@@ -2830,20 +2826,20 @@ expect {
 	materials == ["solid", "mica", "mica-alt", "acrylic"]
 		and bare == "shader\nglow.cso"
 		and tuned == "shader\nglow.cso\nhue=0.5\nstrength=2"
-		and appearance_word({ backdrop: Mica }) == "system;system;system;system"
+		and appearance_word({ backdrop: Mica }) == "system;system;system;system;system;system;system;standard"
 }
 
-## Custom dark scheme, accent, and accent caption encode to four fields.
-expect appearance_word({ scheme: Dark, accent: CustomAccent({ red: 1, green: 2, blue: 3 }), caption: AccentCaption }) == "dark;1,2,3;system;accent"
+## Custom dark scheme, accent, accent caption, and density encode cleanly in 8 segments.
+expect appearance_word({ scheme: Dark, accent: CustomAccent({ red: 1, green: 2, blue: 3 }), caption: AccentCaption, density: Compact }) == "dark;1,2,3;system;accent;system;system;system;compact"
 
 ## Custom light/dark palette tokens and custom caption encode cleanly.
 expect {
 	tokens = |n| { window: { red: n, green: n, blue: n }, surface: { red: n, green: 0, blue: 0 }, text: { red: 0, green: 0, blue: n } }
 	word = appearance_word({ scheme: Light, palette: CustomPalette({ light: tokens(9), dark: tokens(8) }), caption: CustomCaption({ red: 4, green: 5, blue: 6 }) })
-	word == "light;system;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6"
+	word == "light;system;9,9,9/9,0,0/0,0,9/8,8,8/8,0,0/0,0,8;4,5,6;system;system;system;standard"
 }
 
-## Packaged appearance fonts append a fifth segment with percent-escaped family and asset.
+## Packaged appearance fonts encode in the fifth segment with percent-escaped family and asset.
 expect {
 	plain = appearance_word({
 		scheme: Dark,
@@ -2856,19 +2852,20 @@ expect {
 			face: BoldItalic,
 		}),
 	})
-	plain == "dark;system;system;system;packaged|regular|App Sans|fonts/App-Regular.ttf"
-		and escaped == "system;system;system;system;packaged|bold-italic|A%7CB%3BC%25D|fonts/100%25%7Csemi%3Bbold.ttf"
+	plain == "dark;system;system;system;packaged|regular|App Sans|fonts/App-Regular.ttf;system;system;standard"
+		and escaped == "system;system;system;system;packaged|bold-italic|A%7CB%3BC%25D|fonts/100%25%7Csemi%3Bbold.ttf;system;system;standard"
 }
 
 ## Button emphasis maps Standard, Accent, Subtle, and Critical to wire words.
 expect [Standard, Accent, Subtle, Critical].map(button_emphasis_word) == ["standard", "accent", "subtle", "critical"]
 
-## Appearance border and corners append sixth and seventh segments while keeping defaults at four or five segments.
+## Appearance border, corners, and density encode in segments six, seven, and eight.
 expect {
 	accent_rounded = appearance_word({
 		scheme: Dark,
 		border: AccentBorder,
 		corners: Rounded,
+		density: Compact,
 	})
 	custom_small = appearance_word({
 		font: PackagedFont({ asset: "fonts/App.otf", family: "App Sans" }),
@@ -2878,10 +2875,11 @@ expect {
 	none_square = appearance_word({
 		border: NoBorder,
 		corners: Square,
+		density: Comfortable,
 	})
-	accent_rounded == "dark;system;system;system;system;accent;rounded"
-		and custom_small == "system;system;system;system;packaged|regular|App Sans|fonts/App.otf;12,34,56;small-rounded"
-		and none_square == "system;system;system;system;system;none;square"
+	accent_rounded == "dark;system;system;system;system;accent;rounded;compact"
+		and custom_small == "system;system;system;system;packaged|regular|App Sans|fonts/App.otf;12,34,56;small-rounded;standard"
+		and none_square == "system;system;system;system;system;none;square;comfortable"
 }
 
 ## Semantic vector glyphs encode to standard Segoe Fluent Icons codepoints and CommandIcon keeps ICO paths compatible.

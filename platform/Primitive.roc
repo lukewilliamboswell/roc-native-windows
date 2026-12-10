@@ -69,6 +69,21 @@ Primitive := [].{
 		grid_columns : GridColumns ?? NoGrid,
 		row_gap : F32 ?? 0.0,
 		col_gap : F32 ?? 0.0,
+
+		## Density metric `@token` override for `layout-gap` (e.g. `"@space.gap"`).
+		gap_token : Str ?? "",
+
+		## Density metric `@token` override for `layout-pad` (e.g. `"@space.pad-y,@space.pad-x"` or `"@space.card-pad"`).
+		pad_token : Str ?? "",
+
+		## Density metric `@token` override for `layout-min-h` when `min_h == Auto` (e.g. `"@size.control-h"`).
+		min_h_token : Str ?? "",
+
+		## Density metric `@token` override for `layout-h` when `h == Auto` (e.g. `"@size.control-h"`).
+		h_token : Str ?? "",
+
+		## Density metric `@token` override for `layout-w` when `w == Auto` (e.g. `"@size.icon"`).
+		w_token : Str ?? "",
 	}.{
 		is_eq : _
 	}
@@ -326,6 +341,12 @@ Primitive := [].{
 		Figure,
 		List,
 		ListItem,
+		RowGroup,
+		MenuBar,
+		Navigation,
+		TabPanel,
+		Alert,
+		SpinButton,
 	]
 
 	## Live-region announcement politeness (`a11y-live`).
@@ -375,6 +396,24 @@ Primitive := [].{
 
 		## Localized role name announced instead of the default.
 		role_description : Str ?? "",
+
+		## 1-based position within a set (`a11y-pos-in-set`).
+		pos_in_set : [Unset, Pos(U64)] ?? Unset,
+
+		## Total number of items in the set (`a11y-set-size`).
+		set_size : [Unset, Size(U64)] ?? Unset,
+
+		## Marks a major desktop landmark region for `F6` / `Shift+F6` cycling (`a11y-landmark`).
+		landmark : Bool ?? Bool.False,
+
+		## Marks a required form input (`a11y-required`).
+		required : Bool ?? Bool.False,
+
+		## Space-separated or single `a11y-id` of the currently active descendant (`a11y-active-descendant`).
+		active_descendant : Str ?? "",
+
+		## Space-separated `a11y-id` references of elements controlled by this element (`a11y-controls`).
+		controls : Str ?? "",
 	}.{
 		is_eq : _
 	}
@@ -994,6 +1033,18 @@ Primitive := [].{
 	}
 
 	# --- Zero-hole static attribute encoders ---
+
+	## Encode a subtree `density` attribute (`"compact"`, `"standard"`, `"comfortable"`, `"inherit"`).
+	density_attr : [Compact, Standard, Comfortable, Inherit] -> Attr(ctx)
+	density_attr = |density| {
+		word = match density {
+			Compact => "compact"
+			Standard => "standard"
+			Comfortable => "comfortable"
+			Inherit => "inherit"
+		}
+		Engine.attr("density", word)
+	}
 
 	## Encode only non-default [Layout] fields as static `Engine.attr` values (0 signal holes).
 	static_layout_attrs : Layout -> List(Attr(ctx))
@@ -1835,6 +1886,12 @@ Primitive := [].{
 		Figure => "figure"
 		List => "list"
 		ListItem => "list-item"
+		RowGroup => "row-group"
+		MenuBar => "menu-bar"
+		Navigation => "navigation"
+		TabPanel => "tab-panel"
+		Alert => "alert"
+		SpinButton => "spin-button"
 	}
 
 	encode_live : Live -> Str
@@ -2394,10 +2451,14 @@ append_static_layout_attrs = |attrs, l| {
 	if l.dir != Column {
 		$out = $out.append(Engine.attr("layout-dir", Primitive.encode_dir(l.dir)))
 	}
-	if l.gap != 0.0 {
+	if !l.gap_token.is_empty() {
+		$out = $out.append(Engine.attr("layout-gap", l.gap_token))
+	} else if l.gap != 0.0 {
 		$out = $out.append(Engine.attr("layout-gap", l.gap.to_str()))
 	}
-	if has_non_zero_edges(l.pad) {
+	if !l.pad_token.is_empty() {
+		$out = $out.append(Engine.attr("layout-pad", l.pad_token))
+	} else if has_non_zero_edges(l.pad) {
 		$out = $out.append(Engine.attr("layout-pad", Primitive.encode_edges(l.pad)))
 	}
 	if has_non_zero_edges(l.layout_margin) {
@@ -2422,13 +2483,17 @@ append_static_layout_attrs = |attrs, l| {
 		$out = $out.append(Engine.attr("layout-shrink", l.shrink.to_str()))
 	}
 	match l.w {
-		Auto => {}
+		Auto => {
+			$out = append_non_empty_attr($out, "layout-w", l.w_token)
+		}
 		dim => {
 			$out = $out.append(Engine.attr("layout-w", Primitive.encode_dim(dim)))
 		}
 	}
 	match l.h {
-		Auto => {}
+		Auto => {
+			$out = append_non_empty_attr($out, "layout-h", l.h_token)
+		}
 		dim => {
 			$out = $out.append(Engine.attr("layout-h", Primitive.encode_dim(dim)))
 		}
@@ -2440,7 +2505,9 @@ append_static_layout_attrs = |attrs, l| {
 		}
 	}
 	match l.min_h {
-		Auto => {}
+		Auto => {
+			$out = append_non_empty_attr($out, "layout-min-h", l.min_h_token)
+		}
 		dim => {
 			$out = $out.append(Engine.attr("layout-min-h", Primitive.encode_dim(dim)))
 		}
@@ -2784,6 +2851,26 @@ append_static_a11y_attrs = |attrs, a| {
 		$out = $out.append(Engine.attr("a11y-hidden", "true"))
 	}
 	$out = append_non_empty_attr($out, "a11y-role-description", a.role_description)
+	match a.pos_in_set {
+		Unset => {}
+		Pos(n) => {
+			$out = $out.append(Engine.attr("a11y-pos-in-set", n.to_str()))
+		}
+	}
+	match a.set_size {
+		Unset => {}
+		Size(n) => {
+			$out = $out.append(Engine.attr("a11y-set-size", n.to_str()))
+		}
+	}
+	if a.landmark {
+		$out = $out.append(Engine.attr("a11y-landmark", "true"))
+	}
+	if a.required {
+		$out = $out.append(Engine.attr("a11y-required", "true"))
+	}
+	$out = append_non_empty_attr($out, "a11y-active-descendant", a.active_descendant)
+	$out = append_non_empty_attr($out, "a11y-controls", a.controls)
 	$out
 }
 
@@ -2953,8 +3040,8 @@ append_layout_attrs : List(Attr(ctx)), Signal(ctx, Primitive.Layout) -> List(Att
 append_layout_attrs = |attrs, sig| {
 	var $out = attrs
 	$out = $out.append(Engine.attr_s("layout-dir", sig.map(|l| Primitive.encode_dir(l.dir))))
-	$out = $out.append(Engine.attr_presence("layout-gap", sig.map(|l| if (l.gap != 0.0) Present(l.gap.to_str()) else Absent)))
-	$out = $out.append(Engine.attr_presence("layout-pad", sig.map(|l| if (has_non_zero_edges(l.pad)) Present(Primitive.encode_edges(l.pad)) else Absent)))
+	$out = $out.append(Engine.attr_presence("layout-gap", sig.map(|l| if (!l.gap_token.is_empty()) Present(l.gap_token) else if (l.gap != 0.0) Present(l.gap.to_str()) else Absent)))
+	$out = $out.append(Engine.attr_presence("layout-pad", sig.map(|l| if (!l.pad_token.is_empty()) Present(l.pad_token) else if (has_non_zero_edges(l.pad)) Present(Primitive.encode_edges(l.pad)) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-margin", sig.map(|l| if (has_non_zero_edges(l.layout_margin)) Present(Primitive.encode_edges(l.layout_margin)) else Absent)))
 	$out = $out.append(Engine.attr_s("layout-align", sig.map(|l| Primitive.encode_align(l.align))))
 	$out = $out.append(Engine.attr_presence("layout-align-self", sig.map(|l| if (l.align_self != Auto) Present(Primitive.encode_align_self(l.align_self)) else Absent)))
@@ -2962,10 +3049,40 @@ append_layout_attrs = |attrs, sig| {
 	$out = $out.append(Engine.attr_s("layout-justify", sig.map(|l| Primitive.encode_justify(l.justify))))
 	$out = $out.append(Engine.attr_presence("layout-grow", sig.map(|l| if (l.grow != 0.0) Present(l.grow.to_str()) else Absent)))
 	$out = $out.append(Engine.attr_presence("layout-shrink", sig.map(|l| if (l.shrink != 1.0) Present(l.shrink.to_str()) else Absent)))
-	$out = $out.append(Engine.attr_presence("layout-w", sig.map(|l| optional_dim(l.w))))
-	$out = $out.append(Engine.attr_presence("layout-h", sig.map(|l| optional_dim(l.h))))
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-w",
+			sig.map(
+				|l| match l.w {
+					Auto => optional_str(l.w_token)
+					dim => Present(Primitive.encode_dim(dim))
+				},
+			),
+		),
+	)
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-h",
+			sig.map(
+				|l| match l.h {
+					Auto => optional_str(l.h_token)
+					dim => Present(Primitive.encode_dim(dim))
+				},
+			),
+		),
+	)
 	$out = $out.append(Engine.attr_presence("layout-min-w", sig.map(|l| optional_dim(l.min_w))))
-	$out = $out.append(Engine.attr_presence("layout-min-h", sig.map(|l| optional_dim(l.min_h))))
+	$out = $out.append(
+		Engine.attr_presence(
+			"layout-min-h",
+			sig.map(
+				|l| match l.min_h {
+					Auto => optional_str(l.min_h_token)
+					dim => Present(Primitive.encode_dim(dim))
+				},
+			),
+		),
+	)
 	$out = $out.append(Engine.attr_presence("layout-max-w", sig.map(|l| optional_dim(l.max_w))))
 	$out = $out.append(Engine.attr_presence("layout-max-h", sig.map(|l| optional_dim(l.max_h))))
 	$out = $out.append(Engine.attr_presence("layout-pos", sig.map(|l| if (l.pos == Absolute) Present("absolute") else Absent)))
@@ -3237,6 +3354,32 @@ append_a11y_attrs = |attrs, sig| {
 	)
 	$out = $out.append(Engine.attr_presence("a11y-hidden", sig.map(|a| if (a.hidden) Present("true") else Absent)))
 	$out = $out.append(Engine.attr_presence("a11y-role-description", sig.map(|a| optional_str(a.role_description))))
+	$out = $out.append(
+		Engine.attr_presence(
+			"a11y-pos-in-set",
+			sig.map(
+				|a| match a.pos_in_set {
+					Unset => Absent
+					Pos(n) => Present(n.to_str())
+				},
+			),
+		),
+	)
+	$out = $out.append(
+		Engine.attr_presence(
+			"a11y-set-size",
+			sig.map(
+				|a| match a.set_size {
+					Unset => Absent
+					Size(n) => Present(n.to_str())
+				},
+			),
+		),
+	)
+	$out = $out.append(Engine.attr_presence("a11y-landmark", sig.map(|a| if (a.landmark) Present("true") else Absent)))
+	$out = $out.append(Engine.attr_presence("a11y-required", sig.map(|a| if (a.required) Present("true") else Absent)))
+	$out = $out.append(Engine.attr_presence("a11y-active-descendant", sig.map(|a| optional_str(a.active_descendant))))
+	$out = $out.append(Engine.attr_presence("a11y-controls", sig.map(|a| optional_str(a.controls))))
 	$out
 }
 
@@ -3662,6 +3805,12 @@ expect {
 		Figure,
 		List,
 		ListItem,
+		RowGroup,
+		MenuBar,
+		Navigation,
+		TabPanel,
+		Alert,
+		SpinButton,
 	].map(Primitive.encode_role)
 	actions = Primitive.encode_a11y_actions([
 		Click,
@@ -3724,6 +3873,12 @@ expect {
 			"figure",
 			"list",
 			"list-item",
+			"row-group",
+			"menu-bar",
+			"navigation",
+			"tab-panel",
+			"alert",
+			"spin-button",
 		]
 		and actions == "click,focus,set-value,increment,decrement,expand,collapse,select,add-to-selection,remove-from-selection"
 		and axes == ["y", "x", "both"]
@@ -4707,4 +4862,56 @@ expect {
 		and default_image == bare_image
 		and icon_shape == expected_shape
 		and composed_bytes > 0
+}
+
+## Static Layout metric token overrides, density_attr, and 0.4.0 A11y fields emit exact wire attributes with zero signal holes.
+expect {
+	actual = mount_wire_bytes(
+		|| Primitive.static_box(
+			{
+				layout: {
+					dir: Row,
+					gap_token: "@space.gap",
+					pad_token: "@space.pad-y,@space.pad-x",
+					w_token: "@size.icon",
+					h_token: "@size.control-h",
+					min_h_token: "@size.control-sm-h",
+				},
+				a11y: {
+					role: Role(Navigation),
+					landmark: Bool.True,
+					required: Bool.True,
+					pos_in_set: Pos(2),
+					set_size: Size(5),
+					active_descendant: "opt-2",
+					controls: "panel-1 panel-2",
+				},
+				extra_attrs: [Primitive.density_attr(Compact)],
+			},
+			[],
+		),
+	)
+	expected = mount_wire_bytes(
+		|| Engine.element(
+			"prim-box",
+			[
+				Engine.attr("layout-dir", "row"),
+				Engine.attr("layout-gap", "@space.gap"),
+				Engine.attr("layout-pad", "@space.pad-y,@space.pad-x"),
+				Engine.attr("layout-w", "@size.icon"),
+				Engine.attr("layout-h", "@size.control-h"),
+				Engine.attr("layout-min-h", "@size.control-sm-h"),
+				Engine.attr("a11y-role", "navigation"),
+				Engine.attr("a11y-pos-in-set", "2"),
+				Engine.attr("a11y-set-size", "5"),
+				Engine.attr("a11y-landmark", "true"),
+				Engine.attr("a11y-required", "true"),
+				Engine.attr("a11y-active-descendant", "opt-2"),
+				Engine.attr("a11y-controls", "panel-1 panel-2"),
+				Engine.attr("density", "compact"),
+			],
+			[],
+		),
+	)
+	actual == expected
 }

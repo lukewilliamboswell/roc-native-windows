@@ -26,8 +26,9 @@ use super::collections::{CollectionKind, CollectionTarget};
 use super::split_pane::SplitTarget;
 use super::{
     SCENE_HOSTS, SceneHost, SceneWireEvent, apply_text_shortcuts, client_area_animation,
-    default_attr_value, find_theme_carrier_child, has_non_empty, is_semantic_attr, notify_root,
-    overlay, resolve_attr_value, system_facts,
+    default_attr_value, find_theme_carrier_child, has_non_empty, is_semantic_attr,
+    is_token_metric_attr, notify_root, overlay, parse_density_attr, resolve_attr_value,
+    system_facts,
 };
 
 /// Convert top-down premultiplied BGRA8 (`crate::raster::Pixels.bgra`) into
@@ -333,6 +334,17 @@ impl SceneHost {
                             "@stroke.focus.outer;@stroke.focus.inner".to_owned(),
                         );
                     }
+                    let inherited_density = self
+                        .scene
+                        .node(id)
+                        .and_then(|n| n.parent)
+                        .and_then(|p| self.node_density.get(&p).copied())
+                        .unwrap_or(self.tokens.density);
+                    let own_density =
+                        parse_density_attr(effective_attrs.get("density").map(String::as_str))
+                            .unwrap_or(inherited_density);
+                    let prev_density = self.node_density.insert(id, own_density);
+                    let density_changed = prev_density != Some(own_density);
                     let mut next_attrs = BTreeMap::new();
                     let mut shortcuts_dirty = false;
                     let mut has_semantic = false;
@@ -355,7 +367,9 @@ impl SceneHost {
                             self.ensure_fonts_for_text(v);
                         }
                         if k == "text-style" || k == "text-tone" {
-                            if prev_attrs.get(k) != Some(v) {
+                            if prev_attrs.get(k) != Some(v)
+                                || (k == "text-style" && density_changed)
+                            {
                                 shortcuts_dirty = true;
                             }
                             next_attrs.insert(k.clone(), v.clone());
@@ -372,8 +386,9 @@ impl SceneHost {
                                 .node(id)
                                 .and_then(|n| n.text_edit.as_ref())
                                 .is_some_and(|e| e.committed_text() != *v);
-                        if prev_attrs.get(k) != Some(v) || controlled_drift {
-                            let resolved = resolve_attr_value(&self.tokens, k, v);
+                        let metric_re_resolve = density_changed && is_token_metric_attr(k, v);
+                        if prev_attrs.get(k) != Some(v) || controlled_drift || metric_re_resolve {
+                            let resolved = resolve_attr_value(&self.tokens, own_density, k, v);
                             self.scene.set_attr(id, k, &resolved);
                             if matches!(
                                 k.as_str(),
@@ -425,7 +440,13 @@ impl SceneHost {
                         }
                     }
                     if shortcuts_dirty {
-                        apply_text_shortcuts(&mut self.scene, &self.tokens, id, &next_attrs);
+                        apply_text_shortcuts(
+                            &mut self.scene,
+                            &self.tokens,
+                            own_density,
+                            id,
+                            &next_attrs,
+                        );
                     }
                     if has_semantic {
                         self.tokenized_nodes.insert(id);
@@ -433,6 +454,16 @@ impl SceneHost {
                         self.tokenized_nodes.remove(&id);
                     }
                     self.synced_attrs.insert(id, next_attrs);
+                    if density_changed {
+                        let children: Vec<NodeId> = self
+                            .scene
+                            .node(id)
+                            .map(|n| n.children.clone())
+                            .unwrap_or_default();
+                        for child in children {
+                            self.recompute_subtree_density(child, own_density, true);
+                        }
+                    }
                     if kind == NodeKind::Text && updated_texts.insert(key) {
                         let text = tree.caption(key);
                         self.ensure_fonts_for_text(&text);
@@ -632,13 +663,18 @@ impl SceneHost {
                 self.scene.set_attr(id, "fill", accent_tint);
             }
         } else {
+            let eff_density = self
+                .node_density
+                .get(&id)
+                .copied()
+                .unwrap_or(self.tokens.density);
             let prev = self.synced_attrs.get(&id);
             for attr in ["border-color", "border-width", "fill"] {
                 let val = prev
                     .and_then(|attrs| attrs.get(attr))
                     .map(String::as_str)
                     .unwrap_or_else(|| default_attr_value(attr));
-                let resolved = resolve_attr_value(&self.tokens, attr, val);
+                let resolved = resolve_attr_value(&self.tokens, eff_density, attr, val);
                 self.scene.set_attr(id, attr, &resolved);
             }
         }

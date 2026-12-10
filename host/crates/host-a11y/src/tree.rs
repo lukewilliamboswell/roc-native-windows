@@ -536,8 +536,17 @@ impl A11yTree {
         if let Some(span) = a11y.col_span {
             ak_node.set_column_span(span);
         }
+        if let Some(pos) = a11y.pos_in_set {
+            ak_node.set_position_in_set(pos);
+        }
+        if let Some(size) = a11y.set_size {
+            ak_node.set_size_of_set(size);
+        }
         if let Some(level) = a11y.level {
             ak_node.set_level(level);
+        }
+        if a11y.required {
+            ak_node.set_required();
         }
         if a11y.modal {
             ak_node.set_modal();
@@ -563,6 +572,18 @@ impl A11yTree {
             let refs = resolve_id_refs(scene, node_id, raw, id_lookup);
             if !refs.is_empty() {
                 ak_node.set_described_by(refs);
+            }
+        }
+        if let Some(ref raw) = a11y.active_descendant {
+            let refs = resolve_id_refs(scene, node_id, raw, id_lookup);
+            if let Some(&first) = refs.first() {
+                ak_node.set_active_descendant(first);
+            }
+        }
+        if let Some(ref raw) = a11y.controls {
+            let refs = resolve_id_refs(scene, node_id, raw, id_lookup);
+            if !refs.is_empty() {
+                ak_node.set_controls(refs);
             }
         }
 
@@ -1251,14 +1272,18 @@ fn resolve_role(
         Some(A11yRole::Cell) => Role::Cell,
         Some(A11yRole::ColumnHeader) => Role::ColumnHeader,
         Some(A11yRole::RowHeader) => Role::RowHeader,
+        Some(A11yRole::RowGroup) => Role::RowGroup,
         Some(A11yRole::Tree) => Role::Tree,
         Some(A11yRole::TreeItem) => Role::TreeItem,
+        Some(A11yRole::MenuBar) => Role::MenuBar,
         Some(A11yRole::Menu) => Role::Menu,
         Some(A11yRole::MenuItem) => Role::MenuItem,
         Some(A11yRole::Dialog) => Role::Dialog,
         Some(A11yRole::Tooltip) => Role::Tooltip,
         Some(A11yRole::Splitter) => Role::Splitter,
         Some(A11yRole::Status) => Role::Status,
+        Some(A11yRole::Alert) => Role::Alert,
+        Some(A11yRole::Navigation) => Role::Navigation,
         Some(A11yRole::Button) => Role::Button,
         Some(A11yRole::Link) => Role::Link,
         Some(A11yRole::CheckBox) => Role::CheckBox,
@@ -1266,6 +1291,7 @@ fn resolve_role(
         Some(A11yRole::Radio) => Role::RadioButton,
         Some(A11yRole::RadioGroup) => Role::RadioGroup,
         Some(A11yRole::Slider) => Role::Slider,
+        Some(A11yRole::SpinButton) => Role::SpinButton,
         Some(A11yRole::TextInput) => text_input_role(input_mode, multiline),
         Some(A11yRole::MultilineTextInput) => text_input_role(input_mode, true),
         Some(A11yRole::Search) => {
@@ -1285,6 +1311,7 @@ fn resolve_role(
         Some(A11yRole::Label) => Role::Label,
         Some(A11yRole::TabList) => Role::TabList,
         Some(A11yRole::Tab) => Role::Tab,
+        Some(A11yRole::TabPanel) => Role::TabPanel,
         Some(A11yRole::ComboBox) => Role::ComboBox,
         Some(A11yRole::ListBox) => Role::ListBox,
         Some(A11yRole::ListBoxOption) => Role::ListBoxOption,
@@ -1323,5 +1350,71 @@ fn format_numeric(n: f64) -> String {
         format!("{}", n as i64)
     } else {
         format!("{n}")
+    }
+}
+
+#[cfg(test)]
+mod v040_a11y_schema_tests {
+    use accesskit::Role;
+    use host_scene::{NodeId, NodeKind, Scene};
+
+    use super::{A11yTree, scene_to_a11y_id};
+
+    #[test]
+    fn maps_all_six_new_roles_and_extended_a11y_properties() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        scene.create_node(root, NodeKind::Box);
+
+        let role_cases = [
+            (NodeId(10), "row-group", Role::RowGroup),
+            (NodeId(11), "menu-bar", Role::MenuBar),
+            (NodeId(12), "navigation", Role::Navigation),
+            (NodeId(13), "tab-panel", Role::TabPanel),
+            (NodeId(14), "alert", Role::Alert),
+            (NodeId(15), "spin-button", Role::SpinButton),
+        ];
+        let mut children = Vec::new();
+        for (id, role_word, _) in role_cases {
+            scene.create_node(id, NodeKind::Box);
+            scene.set_attr(id, "a11y-role", role_word);
+            scene.set_attr(id, "a11y-id", &format!("n-{}", id.0));
+            children.push(id);
+        }
+
+        // SpinButton with required, pos_in_set, set_size, active_descendant, controls
+        let spin = NodeId(15);
+        scene.set_attr(spin, "a11y-required", "true");
+        scene.set_attr(spin, "a11y-pos-in-set", "2");
+        scene.set_attr(spin, "a11y-set-size", "7");
+        scene.set_attr(spin, "a11y-active-descendant", "n-13");
+        scene.set_attr(spin, "a11y-controls", "n-13 n-14");
+        scene.set_attr(NodeId(12), "a11y-landmark", "true");
+
+        scene.set_children(root, &children);
+        scene.set_root(Some(root));
+
+        let mut tree = A11yTree::new();
+        let update = tree.build_initial_update(&mut scene, "Test");
+        let by_id: std::collections::HashMap<_, _> = update.nodes.into_iter().collect();
+
+        for (id, _, expected_role) in role_cases {
+            let node = by_id.get(&scene_to_a11y_id(id)).expect("node exposed");
+            assert_eq!(node.role(), expected_role);
+        }
+
+        let spin_node = by_id.get(&scene_to_a11y_id(spin)).expect("spin node");
+        assert!(spin_node.is_required());
+        assert_eq!(spin_node.position_in_set(), Some(2));
+        assert_eq!(spin_node.size_of_set(), Some(7));
+        assert_eq!(
+            spin_node.active_descendant(),
+            Some(scene_to_a11y_id(NodeId(13)))
+        );
+        assert_eq!(
+            spin_node.controls(),
+            &[scene_to_a11y_id(NodeId(13)), scene_to_a11y_id(NodeId(14))]
+        );
+        assert!(scene.node(NodeId(12)).unwrap().a11y.landmark);
     }
 }

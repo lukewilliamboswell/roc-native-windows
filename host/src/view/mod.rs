@@ -799,7 +799,9 @@ impl Surface {
         if font_loaded && let Some(font) = &self.appearance.font {
             facts.ui_font.clone_from(&font.family);
         }
-        crate::scene::tokens::SceneTokens::from_system_facts(&facts)
+        let mut tokens = crate::scene::tokens::SceneTokens::from_system_facts(&facts);
+        tokens.density = self.appearance.density;
+        tokens
     }
 
     pub(crate) fn propagate_scene_tokens(&mut self) {
@@ -1271,7 +1273,8 @@ mod tests {
             .borrow()
             .canvas_focus_ring_debug(canvas_id)
             .unwrap();
-        let dark_appearance = Appearance::parse("dark;system;system;system").unwrap();
+        let dark_appearance =
+            Appearance::parse("dark;system;system;system;system;system;system;standard").unwrap();
         let wrapper = WindowDeclaration::read(&tree, Some(win_key), content_key).unwrap();
         let mut scopes = BTreeMap::new();
         for (k, _) in tree.nodes() {

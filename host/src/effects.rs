@@ -3926,6 +3926,8 @@ offset 100 60",
         assert!(!reader.string().unwrap().is_empty()); // list_separator
         assert!(!reader.string().unwrap().is_empty()); // short_date_pattern
         assert!(!reader.string().unwrap().is_empty()); // short_time_pattern
+        assert!(!reader.string().unwrap().is_empty()); // percent_symbol
+        assert!(reader.u8().unwrap() <= 6); // first_day_of_week
         assert!(reader.done());
 
         // Spec mode returns deterministic US-English conventions with the spec locale tag.

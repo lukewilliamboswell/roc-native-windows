@@ -112,7 +112,10 @@ mod tests {
             SendMessageW(bar.handle, SB_SETTEXTW, 1, p1.as_ptr() as LPARAM);
         }
 
-        for appearance_str in ["", "dark;0,120,215;system;system"] {
+        for appearance_str in [
+            "",
+            "dark;0,120,215;system;system;system;system;system;standard",
+        ] {
             let appearance = crate::style::Appearance::parse(appearance_str).unwrap();
             let palette = Palette::new(&appearance, window.0);
             let bg = palette.background();

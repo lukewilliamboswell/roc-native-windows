@@ -918,6 +918,67 @@ encode_token = |token| match token {
 	DialogContent => "@dialog.content"
 	DialogFooter => "@dialog.footer"
 	DialogSeparator => "@dialog.separator"
+	# Grid, drag-and-drop, and scrollbars
+	GridBg => "@grid.bg"
+	GridBorder => "@grid.border"
+	GridHeaderBg => "@grid.header.bg"
+	GridHeaderText => "@grid.header.text"
+	GridHeaderHover => "@grid.header.hover"
+	GridHeaderPressed => "@grid.header.pressed"
+	GridLine => "@grid.line"
+	GridRowBg => "@grid.row.bg"
+	GridRowAlt => "@grid.row.alt"
+	GridRowHover => "@grid.row.hover"
+	GridRowSelected => "@grid.row.selected"
+	GridCellSelected => "@grid.cell.selected"
+	GridCellFocus => "@grid.cell.focus"
+	GridStickyShadow => "@grid.sticky.shadow"
+	DndIndicator => "@dnd.indicator"
+	DndTargetFill => "@dnd.target.fill"
+	DndGhostBorder => "@dnd.ghost.border"
+	ScrollThumb => "@scroll.thumb"
+	ScrollThumbHover => "@scroll.thumb.hover"
+	ScrollThumbPressed => "@scroll.thumb.pressed"
+	ScrollTrack => "@scroll.track"
+	# Data visualization
+	Viz1 => "@viz.1"
+	Viz2 => "@viz.2"
+	Viz3 => "@viz.3"
+	Viz4 => "@viz.4"
+	Viz5 => "@viz.5"
+	Viz6 => "@viz.6"
+	Viz7 => "@viz.7"
+	Viz8 => "@viz.8"
+	VizSeq1 => "@viz.seq.1"
+	VizSeq2 => "@viz.seq.2"
+	VizSeq3 => "@viz.seq.3"
+	VizSeq4 => "@viz.seq.4"
+	VizSeq5 => "@viz.seq.5"
+	VizDiv1 => "@viz.div.1"
+	VizDiv2 => "@viz.div.2"
+	VizDiv3 => "@viz.div.3"
+	VizDiv4 => "@viz.div.4"
+	VizDiv5 => "@viz.div.5"
+	VizPaper => "@viz.paper"
+	VizGridline => "@viz.gridline"
+	VizAxis => "@viz.axis"
+	VizLabel => "@viz.label"
+	VizTitle => "@viz.title"
+	VizCrosshair => "@viz.crosshair"
+	VizPositive => "@viz.positive"
+	VizNegative => "@viz.negative"
+	VizBrushFill => "@viz.brush.fill"
+	VizBrushStroke => "@viz.brush.stroke"
+	# Geographic map chrome
+	MapWater => "@map.water"
+	MapLand => "@map.land"
+	MapLandStroke => "@map.land.stroke"
+	MapSeparator => "@map.separator"
+	MapLabel => "@map.label"
+	MapLabelHalo => "@map.label.halo"
+	MapSelection => "@map.selection"
+	MapScalebarBg => "@map.scalebar.bg"
+	MapScalebarInk => "@map.scalebar.ink"
 }
 
 ## Encode an [AdvancedTokens.TextStyle] to its exact `SceneTokens::resolve_text_style`
@@ -1466,6 +1527,72 @@ expect {
 		(DialogSeparator, "@dialog.separator"),
 	]
 	pairs.len() == 99 and pairs.all(|(token, expected)| encode_token(token) == expected)
+}
+
+## Every 0.4.0 grid, drag-and-drop, scrollbar, data-viz, and map token encodes to its exact SceneTokens wire name.
+expect {
+	pairs : List((AdvancedTokens.Token, Str))
+	pairs = [
+		(GridBg, "@grid.bg"),
+		(GridBorder, "@grid.border"),
+		(GridHeaderBg, "@grid.header.bg"),
+		(GridHeaderText, "@grid.header.text"),
+		(GridHeaderHover, "@grid.header.hover"),
+		(GridHeaderPressed, "@grid.header.pressed"),
+		(GridLine, "@grid.line"),
+		(GridRowBg, "@grid.row.bg"),
+		(GridRowAlt, "@grid.row.alt"),
+		(GridRowHover, "@grid.row.hover"),
+		(GridRowSelected, "@grid.row.selected"),
+		(GridCellSelected, "@grid.cell.selected"),
+		(GridCellFocus, "@grid.cell.focus"),
+		(GridStickyShadow, "@grid.sticky.shadow"),
+		(DndIndicator, "@dnd.indicator"),
+		(DndTargetFill, "@dnd.target.fill"),
+		(DndGhostBorder, "@dnd.ghost.border"),
+		(ScrollThumb, "@scroll.thumb"),
+		(ScrollThumbHover, "@scroll.thumb.hover"),
+		(ScrollThumbPressed, "@scroll.thumb.pressed"),
+		(ScrollTrack, "@scroll.track"),
+		(Viz1, "@viz.1"),
+		(Viz2, "@viz.2"),
+		(Viz3, "@viz.3"),
+		(Viz4, "@viz.4"),
+		(Viz5, "@viz.5"),
+		(Viz6, "@viz.6"),
+		(Viz7, "@viz.7"),
+		(Viz8, "@viz.8"),
+		(VizSeq1, "@viz.seq.1"),
+		(VizSeq2, "@viz.seq.2"),
+		(VizSeq3, "@viz.seq.3"),
+		(VizSeq4, "@viz.seq.4"),
+		(VizSeq5, "@viz.seq.5"),
+		(VizDiv1, "@viz.div.1"),
+		(VizDiv2, "@viz.div.2"),
+		(VizDiv3, "@viz.div.3"),
+		(VizDiv4, "@viz.div.4"),
+		(VizDiv5, "@viz.div.5"),
+		(VizPaper, "@viz.paper"),
+		(VizGridline, "@viz.gridline"),
+		(VizAxis, "@viz.axis"),
+		(VizLabel, "@viz.label"),
+		(VizTitle, "@viz.title"),
+		(VizCrosshair, "@viz.crosshair"),
+		(VizPositive, "@viz.positive"),
+		(VizNegative, "@viz.negative"),
+		(VizBrushFill, "@viz.brush.fill"),
+		(VizBrushStroke, "@viz.brush.stroke"),
+		(MapWater, "@map.water"),
+		(MapLand, "@map.land"),
+		(MapLandStroke, "@map.land.stroke"),
+		(MapSeparator, "@map.separator"),
+		(MapLabel, "@map.label"),
+		(MapLabelHalo, "@map.label.halo"),
+		(MapSelection, "@map.selection"),
+		(MapScalebarBg, "@map.scalebar.bg"),
+		(MapScalebarInk, "@map.scalebar.ink"),
+	]
+	pairs.len() == 58 and pairs.all(|(token, expected)| encode_token(token) == expected)
 }
 
 ## Every TextStyle preset encodes to the exact SceneTokens::resolve_text_style wire name.

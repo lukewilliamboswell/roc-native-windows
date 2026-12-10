@@ -7,8 +7,8 @@ use crate::theme::ground;
 use crate::work::Op;
 use windows_sys::Win32::Foundation::RECT;
 
-const LIGHT: &str = "light;0,120,215;system;system";
-const DARK: &str = "dark;0,120,215;system;system";
+const LIGHT: &str = "light;0,120,215;system;system;system;system;system;standard";
+const DARK: &str = "dark;0,120,215;system;system;system;system;system;standard";
 
 /// A single-surface page with text on the window ground and a card box.
 fn page(c: &mut Commands) {

@@ -27,6 +27,9 @@ pub(crate) struct LocaleInfo {
     pub(crate) list_separator: String,
     pub(crate) short_date_pattern: String,
     pub(crate) short_time_pattern: String,
+    pub(crate) percent_symbol: String,
+    /// Windows `LOCALE_IFIRSTDAYOFWEEK` convention: `0` = Monday .. `6` = Sunday.
+    pub(crate) first_day_of_week: u8,
 }
 
 impl LocaleInfo {
@@ -45,6 +48,8 @@ impl LocaleInfo {
             list_separator: ",".into(),
             short_date_pattern: "M/d/yyyy".into(),
             short_time_pattern: "h:mm tt".into(),
+            percent_symbol: "%".into(),
+            first_day_of_week: 6,
         }
     }
 }
@@ -291,6 +296,8 @@ mod native {
             list_separator: locale_string(LOCALE_SLIST)?,
             short_date_pattern: locale_string(LOCALE_SSHORTDATE)?,
             short_time_pattern: locale_string(LOCALE_SSHORTTIME)?,
+            percent_symbol: locale_string(LOCALE_SPERCENT)?,
+            first_day_of_week: locale_u8(LOCALE_IFIRSTDAYOFWEEK)?,
         })
     }
 
@@ -660,6 +667,15 @@ mod native {
             assert!(
                 !info.short_time_pattern.is_empty(),
                 "short_time_pattern should not be empty"
+            );
+            assert!(
+                !info.percent_symbol.is_empty(),
+                "percent_symbol should not be empty"
+            );
+            assert!(
+                info.first_day_of_week <= 6,
+                "unexpected first_day_of_week: {}",
+                info.first_day_of_week
             );
         }
     }

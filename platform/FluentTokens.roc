@@ -7,6 +7,105 @@ FluentTokens := [].{
 	## Straight-alpha sRGB color (`#RRGGBBAA` on the wire).
 	Rgba : SystemFacts.Rgba
 
+	## Visual density scale for controls, spacing, rows, and typography.
+	Density : [Compact, Standard, Comfortable]
+
+	## Density-scaled DIP metrics matching `host/src/scene/tokens.rs::DensityMetrics`
+	## and Proposal 03 §2.2.2.
+	DensityMetrics : {
+		size_control_h : F32,
+		size_control_sm_h : F32,
+		size_row_h : F32,
+		size_nav_item_h : F32,
+		size_header_h : F32,
+		size_toolbar_h : F32,
+		size_tab_h : F32,
+		size_status_bar_h : F32,
+		size_icon : F32,
+		space_pad_x : F32,
+		space_pad_y : F32,
+		space_card_pad : F32,
+		space_page_pad : F32,
+		space_gap : F32,
+		space_gap_sm : F32,
+		space_gap_lg : F32,
+		text_body_size : F32,
+		text_body_lh : F32,
+		text_caption_size : F32,
+		text_caption_lh : F32,
+	}
+
+	## Constant DIP metric table for a [Density] preset.
+	density_metrics : Density -> DensityMetrics
+	density_metrics = |density| match density {
+		Compact => {
+			size_control_h: 24.0,
+			size_control_sm_h: 22.0,
+			size_row_h: 28.0,
+			size_nav_item_h: 32.0,
+			size_header_h: 36.0,
+			size_toolbar_h: 36.0,
+			size_tab_h: 32.0,
+			size_status_bar_h: 24.0,
+			size_icon: 14.0,
+			space_pad_x: 8.0,
+			space_pad_y: 3.0,
+			space_card_pad: 12.0,
+			space_page_pad: 12.0,
+			space_gap: 6.0,
+			space_gap_sm: 4.0,
+			space_gap_lg: 10.0,
+			text_body_size: 13.0,
+			text_body_lh: 18.0,
+			text_caption_size: 11.0,
+			text_caption_lh: 14.0,
+		}
+		Standard => {
+			size_control_h: 32.0,
+			size_control_sm_h: 28.0,
+			size_row_h: 32.0,
+			size_nav_item_h: 40.0,
+			size_header_h: 44.0,
+			size_toolbar_h: 44.0,
+			size_tab_h: 40.0,
+			size_status_bar_h: 28.0,
+			size_icon: 16.0,
+			space_pad_x: 12.0,
+			space_pad_y: 5.0,
+			space_card_pad: 16.0,
+			space_page_pad: 20.0,
+			space_gap: 8.0,
+			space_gap_sm: 6.0,
+			space_gap_lg: 16.0,
+			text_body_size: 14.0,
+			text_body_lh: 20.0,
+			text_caption_size: 12.0,
+			text_caption_lh: 16.0,
+		}
+		Comfortable => {
+			size_control_h: 38.0,
+			size_control_sm_h: 34.0,
+			size_row_h: 40.0,
+			size_nav_item_h: 44.0,
+			size_header_h: 52.0,
+			size_toolbar_h: 52.0,
+			size_tab_h: 44.0,
+			size_status_bar_h: 32.0,
+			size_icon: 18.0,
+			space_pad_x: 16.0,
+			space_pad_y: 8.0,
+			space_card_pad: 20.0,
+			space_page_pad: 24.0,
+			space_gap: 12.0,
+			space_gap_sm: 8.0,
+			space_gap_lg: 20.0,
+			text_body_size: 14.0,
+			text_body_lh: 22.0,
+			text_caption_size: 12.0,
+			text_caption_lh: 16.0,
+		}
+	}
+
 	## WinUI 3 motion durations (milliseconds) from `docs/design/fluent/tokens.json`.
 	control_faster_ms : U32
 	control_faster_ms = 83
@@ -462,6 +561,62 @@ FluentTokens := [].{
 		categorical_8 : Rgba,
 		sequential : List(Rgba),
 		diverging : List(Rgba),
+		paper : Rgba,
+		gridline : Rgba,
+		axis : Rgba,
+		label : Rgba,
+		title : Rgba,
+		crosshair : Rgba,
+		positive : Rgba,
+		negative : Rgba,
+		brush_fill : Rgba,
+		brush_stroke : Rgba,
+	}
+
+	## Resolved virtual grid scene tokens (`@grid.*`).
+	GridSceneTokens : {
+		bg : Rgba,
+		border : Rgba,
+		header_bg : Rgba,
+		header_text : Rgba,
+		header_hover : Rgba,
+		header_pressed : Rgba,
+		line : Rgba,
+		row_bg : Rgba,
+		row_alt : Rgba,
+		row_hover : Rgba,
+		row_selected : Rgba,
+		cell_selected : Rgba,
+		cell_focus : Rgba,
+		sticky_shadow : Rgba,
+	}
+
+	## Resolved drag-and-drop indicator tokens (`@dnd.*`).
+	DndTokens : {
+		indicator : Rgba,
+		target_fill : Rgba,
+		ghost_border : Rgba,
+	}
+
+	## Resolved scrollbar thumb and track tokens (`@scroll.*`).
+	ScrollBarTokens : {
+		thumb : Rgba,
+		thumb_hover : Rgba,
+		thumb_pressed : Rgba,
+		track : Rgba,
+	}
+
+	## Resolved geographic map canvas chrome tokens (`@map.*`).
+	MapTokens : {
+		water : Rgba,
+		land : Rgba,
+		land_stroke : Rgba,
+		separator : Rgba,
+		label : Rgba,
+		label_halo : Rgba,
+		selection : Rgba,
+		scalebar_bg : Rgba,
+		scalebar_ink : Rgba,
 	}
 
 	## The eight categorical hues in order.
@@ -760,6 +915,10 @@ FluentTokens := [].{
 		scroll_view : ScrollViewTokens,
 		split_pane : SplitPaneTokens,
 		picker : PickerTokens,
+		grid_scene : GridSceneTokens,
+		dnd : DndTokens,
+		scrollbar : ScrollBarTokens,
+		map : MapTokens,
 	}
 
 	## Derive the full Fluent 2 token set from a [SystemFacts] snapshot.
@@ -865,8 +1024,8 @@ derive_typography = |ui_font| {
 ## Okabe-Ito hues darkened (light) or lightened (dark) just enough to reach
 ## 3:1 on the scheme's window and card surfaces, with ColorBrewer-style
 ## Blues and RdBu ramps ordered by distance from the surface.
-data_viz_standard : Bool -> FluentTokens.DataVizTokens
-data_viz_standard = |dark|
+data_viz_standard : Bool, SystemFacts.Rgba, SystemFacts.Rgba, SystemFacts.Rgba, SystemFacts.Rgba, SystemFacts.Rgba -> FluentTokens.DataVizTokens
+data_viz_standard = |dark, accent_default, text_primary, text_secondary, system_success, system_critical|
 	if dark {
 		{
 			categorical_1: SystemFacts.rgb(0xE6, 0x9F, 0x00),
@@ -891,6 +1050,16 @@ data_viz_standard = |dark|
 				SystemFacts.rgb(0x3F, 0x7F, 0xAF),
 				SystemFacts.rgb(0x92, 0xC5, 0xDE),
 			],
+			paper: transparent_white,
+			gridline: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x14),
+			axis: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x38),
+			label: text_secondary,
+			title: text_primary,
+			crosshair: SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x59),
+			positive: system_success,
+			negative: system_critical,
+			brush_fill: FluentTokens.with_alpha(accent_default, 0x38),
+			brush_stroke: accent_default,
 		}
 	} else {
 		{
@@ -916,6 +1085,16 @@ data_viz_standard = |dark|
 				SystemFacts.rgb(0x92, 0xC5, 0xDE),
 				SystemFacts.rgb(0x05, 0x71, 0xB0),
 			],
+			paper: transparent_white,
+			gridline: SystemFacts.rgba(0x00, 0x00, 0x00, 0x14),
+			axis: SystemFacts.rgba(0x00, 0x00, 0x00, 0x38),
+			label: text_secondary,
+			title: text_primary,
+			crosshair: SystemFacts.rgba(0x00, 0x00, 0x00, 0x4D),
+			positive: system_success,
+			negative: system_critical,
+			brush_fill: FluentTokens.with_alpha(accent_default, 0x2E),
+			brush_stroke: accent_default,
 		}
 	}
 
@@ -943,6 +1122,16 @@ data_viz_high_contrast = |hc| {
 			toward(hc.hotlight, 50),
 			on_window(hc.hotlight),
 		],
+		paper: hc.window,
+		gridline: hc.gray_text,
+		axis: hc.window_text,
+		label: hc.window_text,
+		title: hc.window_text,
+		crosshair: hc.highlight,
+		positive: hc.hotlight,
+		negative: hc.highlight,
+		brush_fill: FluentTokens.with_alpha(hc.highlight, 0x40),
+		brush_stroke: hc.highlight,
 	}
 }
 
@@ -1459,6 +1648,44 @@ derive_high_contrast = |hc, reduced_motion, typography| {
 				disabled: { fill: hc.window, border: hc.gray_text, bottom_border: hc.gray_text, text: hc.gray_text },
 			},
 		},
+		grid_scene: {
+			bg: hc.window,
+			border: hc.button_text,
+			header_bg: hc.window,
+			header_text: hc.window_text,
+			header_hover: hc.highlight,
+			header_pressed: hc.highlight,
+			line: hc.button_text,
+			row_bg: hc.window,
+			row_alt: hc.window,
+			row_hover: hc.highlight,
+			row_selected: hc.highlight,
+			cell_selected: hc.highlight,
+			cell_focus: hc.window_text,
+			sticky_shadow: hc.button_text,
+		},
+		dnd: {
+			indicator: hc.highlight,
+			target_fill: hc.highlight,
+			ghost_border: hc.window_text,
+		},
+		scrollbar: {
+			thumb: hc.button_text,
+			thumb_hover: hc.highlight,
+			thumb_pressed: hc.highlight,
+			track: hc.window,
+		},
+		map: {
+			water: hc.window,
+			land: hc.button,
+			land_stroke: hc.window_text,
+			separator: hc.window,
+			label: hc.window_text,
+			label_halo: hc.window,
+			selection: hc.highlight,
+			scalebar_bg: hc.window,
+			scalebar_ink: hc.window_text,
+		},
 	}
 }
 
@@ -1905,7 +2132,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		progress,
 		badge,
 		typography,
-		data_viz: data_viz_standard(dark),
+		data_viz: data_viz_standard(dark, accent_default, text_primary, text_secondary, system_success, system_critical),
 		control_alt_secondary,
 		control_alt_tertiary,
 		control_strong_default,
@@ -2091,6 +2318,44 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 				disabled: { fill: transparent_white, border: transparent_white, bottom_border: transparent_white, text: text_disabled },
 			},
 			command: subtle_btn,
+		},
+		grid_scene: {
+			bg: card_default,
+			border: stroke_divider_default,
+			header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else transparent_white,
+			header_text: text_secondary,
+			header_hover: subtle_secondary,
+			header_pressed: subtle_tertiary,
+			line: stroke_divider_default,
+			row_bg: transparent_white,
+			row_alt: subtle_tertiary,
+			row_hover: subtle_secondary,
+			row_selected: subtle_secondary,
+			cell_selected: FluentTokens.with_alpha(accent_default, if (dark) 0x2E else 0x1F),
+			cell_focus: focus_outer,
+			sticky_shadow: if (dark) SystemFacts.rgba(0x00, 0x00, 0x00, 0x40) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x18),
+		},
+		dnd: {
+			indicator: accent_default,
+			target_fill: FluentTokens.with_alpha(accent_default, if (dark) 0x29 else 0x1A),
+			ghost_border: stroke_surface_flyout,
+		},
+		scrollbar: {
+			thumb: control_strong_default,
+			thumb_hover: if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xB3) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x99),
+			thumb_pressed: if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xD9) else SystemFacts.rgba(0x00, 0x00, 0x00, 0xBD),
+			track: if (dark) SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0x0D) else SystemFacts.rgba(0x00, 0x00, 0x00, 0x0A),
+		},
+		map: {
+			water: if (dark) SystemFacts.rgb(0x14, 0x19, 0x23) else SystemFacts.rgb(0xF4, 0xF7, 0xFB),
+			land: if (dark) SystemFacts.rgb(0x23, 0x2A, 0x38) else SystemFacts.rgb(0xE8, 0xED, 0xF5),
+			land_stroke: if (dark) SystemFacts.rgb(0x46, 0x53, 0x68) else SystemFacts.rgb(0xB4, 0xC0, 0xD2),
+			separator: if (dark) SystemFacts.rgba(0x18, 0x1A, 0x1F, 0xB3) else SystemFacts.rgba(0xF8, 0xF9, 0xFB, 0xB3),
+			label: if (dark) SystemFacts.rgb(0xE2, 0xE8, 0xF0) else SystemFacts.rgb(0x1E, 0x29, 0x3B),
+			label_halo: if (dark) SystemFacts.rgba(0x18, 0x1A, 0x1F, 0xE6) else SystemFacts.rgba(0xF8, 0xF9, 0xFB, 0xE6),
+			selection: accent_default,
+			scalebar_bg: if (dark) SystemFacts.rgba(0x1E, 0x24, 0x30, 0xCC) else SystemFacts.rgba(0xFF, 0xFF, 0xFF, 0xCC),
+			scalebar_ink: if (dark) SystemFacts.rgb(0xE2, 0xE8, 0xF0) else SystemFacts.rgb(0x1E, 0x29, 0x3B),
 		},
 	}
 }
@@ -2871,4 +3136,100 @@ expect {
 	cases.all(|facts| FluentTokens.derive(facts) == derive_uncached(facts))
 		and FluentTokens.default_light == derive_uncached(SystemFacts.default_light)
 		and FluentTokens.default_dark == derive_uncached(SystemFacts.default_dark)
+}
+
+## 0.4.0 density metrics, grid/dnd/scrollbar, chart chrome, and map tokens match host/src/scene/tokens.rs byte-for-byte.
+expect {
+	c = FluentTokens.density_metrics(Compact)
+	s = FluentTokens.density_metrics(Standard)
+	f = FluentTokens.density_metrics(Comfortable)
+	l = FluentTokens.default_light
+	d = FluentTokens.default_dark
+	fmt = FluentTokens.format_rgba
+
+	aquatic = SystemFacts.ContrastPalette.{
+		window: SystemFacts.rgb(0x20, 0x20, 0x20),
+		window_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		highlight: SystemFacts.rgb(0x8E, 0xE3, 0xF0),
+		highlight_text: SystemFacts.rgb(0x26, 0x3B, 0x50),
+		button: SystemFacts.rgb(0x20, 0x20, 0x20),
+		button_text: SystemFacts.rgb(0xFF, 0xFF, 0xFF),
+		hotlight: SystemFacts.rgb(0x75, 0xE9, 0xFC),
+		gray_text: SystemFacts.rgb(0xA6, 0xA6, 0xA6),
+	}
+	hc = FluentTokens.derive({ ..SystemFacts.default_dark, high_contrast: HighContrast(aquatic) })
+
+	density_ok =
+		c.size_control_h == 24.0
+			and s.size_control_h == 32.0
+			and f.size_control_h == 38.0
+			and c.size_row_h == 28.0
+			and s.size_row_h == 32.0
+			and f.size_row_h == 40.0
+			and c.space_pad_x == 8.0
+			and c.space_pad_y == 3.0
+			and s.space_pad_x == 12.0
+			and s.space_pad_y == 5.0
+			and f.space_pad_x == 16.0
+			and f.space_pad_y == 8.0
+			and c.text_body_size == 13.0
+			and s.text_body_size == 14.0
+			and f.text_body_size == 14.0
+			and c.text_body_lh == 18.0
+			and s.text_body_lh == 20.0
+			and f.text_body_lh == 22.0
+
+	grid_ok =
+		fmt(l.grid_scene.bg) == "#FFFFFFB3"
+			and fmt(l.grid_scene.header_bg) == "#FFFFFF00"
+			and fmt(l.grid_scene.cell_selected) == "#005FB81F"
+			and fmt(l.grid_scene.sticky_shadow) == "#00000018"
+			and fmt(d.grid_scene.header_bg) == "#2D2D2DFF"
+			and fmt(d.grid_scene.cell_selected) == "#60CDFF2E"
+			and fmt(d.grid_scene.sticky_shadow) == "#00000040"
+			and fmt(l.dnd.target_fill) == "#005FB81A"
+			and fmt(d.dnd.target_fill) == "#60CDFF29"
+			and fmt(l.scrollbar.thumb_hover) == "#00000099"
+			and fmt(d.scrollbar.thumb_hover) == "#FFFFFFB3"
+			and hc.grid_scene.bg == aquatic.window
+			and hc.grid_scene.cell_selected == aquatic.highlight
+
+	viz_ok =
+		fmt(l.data_viz.paper) == "#FFFFFF00"
+			and fmt(l.data_viz.gridline) == "#00000014"
+			and fmt(l.data_viz.axis) == "#00000038"
+			and fmt(l.data_viz.crosshair) == "#0000004D"
+			and fmt(l.data_viz.brush_fill) == "#005FB82E"
+			and fmt(d.data_viz.gridline) == "#FFFFFF14"
+			and fmt(d.data_viz.axis) == "#FFFFFF38"
+			and fmt(d.data_viz.crosshair) == "#FFFFFF59"
+			and fmt(d.data_viz.brush_fill) == "#60CDFF38"
+			and hc.data_viz.paper == aquatic.window
+			and hc.data_viz.gridline == aquatic.gray_text
+			and hc.data_viz.brush_fill == FluentTokens.with_alpha(aquatic.highlight, 0x40)
+
+	map_ok =
+		fmt(l.map.water) == "#F4F7FBFF"
+			and fmt(l.map.land) == "#E8EDF5FF"
+			and fmt(l.map.land_stroke) == "#B4C0D2FF"
+			and fmt(l.map.separator) == "#F8F9FBB3"
+			and fmt(l.map.label) == "#1E293BFF"
+			and fmt(l.map.label_halo) == "#F8F9FBE6"
+			and fmt(l.map.selection) == "#005FB8FF"
+			and fmt(l.map.scalebar_bg) == "#FFFFFFCC"
+			and fmt(l.map.scalebar_ink) == "#1E293BFF"
+			and fmt(d.map.water) == "#141923FF"
+			and fmt(d.map.land) == "#232A38FF"
+			and fmt(d.map.land_stroke) == "#465368FF"
+			and fmt(d.map.separator) == "#181A1FB3"
+			and fmt(d.map.label) == "#E2E8F0FF"
+			and fmt(d.map.label_halo) == "#181A1FE6"
+			and fmt(d.map.selection) == "#60CDFFFF"
+			and fmt(d.map.scalebar_bg) == "#1E2430CC"
+			and fmt(d.map.scalebar_ink) == "#E2E8F0FF"
+			and hc.map.water == aquatic.window
+			and hc.map.land == aquatic.button
+			and hc.map.selection == aquatic.highlight
+
+	density_ok and grid_ok and viz_ok and map_ok
 }

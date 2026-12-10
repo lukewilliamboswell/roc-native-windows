@@ -3,7 +3,7 @@
 use super::*;
 use crate::work::Op;
 
-const LIGHT: &str = "light;0,120,215;system;system";
+const LIGHT: &str = "light;0,120,215;system;system;system;system;system;standard";
 
 /// A single-surface column of `n` scene texts and buttons, in that rotation,
 /// with wire ids from 10.
@@ -75,7 +75,11 @@ fn scheme_switch_repaints_the_frame_once() {
     let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
     host.resync();
     let work = host.apply(|c| {
-        c.attr(WINDOW, "appearance", Some("dark;0,120,215;system;system"));
+        c.attr(
+            WINDOW,
+            "appearance",
+            Some("dark;0,120,215;system;system;system;system;system;standard"),
+        );
     });
     work.at_most(&[
         (Op::RedrawAllChildren, 1),
@@ -92,7 +96,11 @@ fn scheme_switch_invalidates_nothing_beyond_the_frame_redraw() {
     let mut host = TestHost::mount(LIGHT, |c| column(c, 30));
     host.resync();
     let work = host.apply(|c| {
-        c.attr(WINDOW, "appearance", Some("dark;0,120,215;system;system"));
+        c.attr(
+            WINDOW,
+            "appearance",
+            Some("dark;0,120,215;system;system;system;system;system;standard"),
+        );
     });
     work.at_most(&[(Op::Invalidate, 0), (Op::InvalidateErase, 0)]);
 }
@@ -100,10 +108,17 @@ fn scheme_switch_invalidates_nothing_beyond_the_frame_redraw() {
 // With an accent title bar, a hue tick writes only the changed caption colour.
 #[test]
 fn accent_caption_hue_writes_only_the_changed_colour() {
-    let mut host = TestHost::mount("light;0,120,215;system;accent", |c| column(c, 3));
+    let mut host = TestHost::mount(
+        "light;0,120,215;system;accent;system;system;system;standard",
+        |c| column(c, 3),
+    );
     host.resync();
     let work = host.apply(|c| {
-        c.attr(WINDOW, "appearance", Some("light;0,200,56;system;accent"));
+        c.attr(
+            WINDOW,
+            "appearance",
+            Some("light;0,200,56;system;accent;system;system;system;standard"),
+        );
     });
     work.at_most(&[(Op::DwmSet, 1), (Op::DwmSetRedundant, 0)]);
 }
