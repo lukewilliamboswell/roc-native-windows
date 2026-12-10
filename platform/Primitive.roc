@@ -421,6 +421,38 @@ Primitive := [].{
 	## Pointer capture policy (`capture-pointer`).
 	CapturePointer : [NoCapture, CaptureOnPress]
 
+	## Wheel routing policy (`wheel-policy`).
+	WheelPolicy : [Default, CaptureWhenFocused]
+
+	## Unicode scalar maximum length cap for `prim-text-edit` (`max-length`).
+	MaxLength : [Unlimited, MaxChars(U32)]
+
+	## Unicode scalar `(anchor, focus)` selection range inside `prim-text-edit`
+	## (`selection-range` attr and `selection-change` event payload `<anchor>,<focus>`).
+	SelectionRange := {
+		anchor : U64,
+		focus : U64,
+	}.{
+		is_eq : _
+	}
+
+	## Controlled selection range for `Primitive.static_text_edit` without an
+	## unconditional signal hole.
+	StaticSelectionRange(ctx) : [
+		Uncontrolled,
+		SelectionRange(SelectionRange),
+		SelectionRangeS(Signal(ctx, [Unset, Range(SelectionRange)])),
+	]
+
+	## Decoded `wheel` event payload (`<dx>,<dy>,<mods>`).
+	WheelEvent := {
+		dx : F64,
+		dy : F64,
+		mods : KeyMods,
+	}.{
+		is_eq : _
+	}
+
 	## Decoded `pointer-down` / `pointer-move` / `pointer-up` payload (`x_frac,y_frac,x_dip,y_dip,button`).
 	PointerEvent := {
 		x_frac : F64,
@@ -501,6 +533,15 @@ Primitive := [].{
 	## Decoding error for `scroll` payloads.
 	ScrollDecodeError : [WrongFieldCount(U64), InvalidField(ScrollField, FloatError)]
 
+	## Decoding error for `selection-change` payloads (`<anchor>,<focus>`).
+	SelectionDecodeError : [WrongFieldCount(U64), InvalidAnchor(Str), InvalidFocus(Str)]
+
+	## Delta field within a [WheelEvent] wire payload.
+	WheelField : [Dx, Dy]
+
+	## Decoding error for `wheel` payloads (`<dx>,<dy>,<mods>`).
+	WheelDecodeError : [WrongFieldCount(U64), InvalidDelta(WheelField, FloatError), InvalidMods([UnknownModifier(Str)])]
+
 	## Input attributes and event listeners shared by interactive primitives.
 	Input(ctx) := {
 		focusable : Signal(ctx, Bool) ?? Engine.const(Bool.False),
@@ -508,6 +549,7 @@ Primitive := [].{
 
 		## `Auto` hits painted geometry for shape paths and the layout box otherwise.
 		pick : [Auto, Pick(PickMode)] ?? Auto,
+		wheel_policy : WheelPolicy ?? Default,
 		on_click : [NoHandler, OnClick(HandlerOf(ctx, Engine.Click)), OnClickRaw(Handler(ctx))] ?? NoHandler,
 		on_pointer_down : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
 		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
@@ -516,6 +558,7 @@ Primitive := [].{
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
 		on_key_up : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_wheel : [NoHandler, Handle(HandlerOf(ctx, Try(WheelEvent, WheelDecodeError)))] ?? NoHandler,
 		on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(A11yActionEvent, A11yActionDecodeError)))] ?? NoHandler,
 	}
 
@@ -529,6 +572,7 @@ Primitive := [].{
 
 		## `Auto` hits painted geometry for shape paths and the layout box otherwise.
 		pick : [Auto, Pick(PickMode)] ?? Auto,
+		wheel_policy : WheelPolicy ?? Default,
 		on_click : [NoHandler, OnClick(HandlerOf(ctx, Engine.Click)), OnClickRaw(Handler(ctx))] ?? NoHandler,
 		on_pointer_down : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
 		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
@@ -537,6 +581,7 @@ Primitive := [].{
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
 		on_key_up : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_wheel : [NoHandler, Handle(HandlerOf(ctx, Try(WheelEvent, WheelDecodeError)))] ?? NoHandler,
 		on_a11y_action : [NoHandler, Handle(HandlerOf(ctx, Try(A11yActionEvent, A11yActionDecodeError)))] ?? NoHandler,
 	}
 
@@ -790,6 +835,8 @@ Primitive := [].{
 		placeholder_color : Rgba ?? SystemFacts.rgb(0x66, 0x66, 0x66),
 		selection_color : Rgba ?? SystemFacts.rgba(0x00, 0x67, 0xC0, 96),
 		caret_color : Rgba ?? SystemFacts.rgb(0x1A, 0x1A, 0x1A),
+		text_align : TextAlign ?? Start,
+		numerals : Numerals ?? Proportional,
 
 		## Semantic token overrides (`@token.name`), used instead of the RGBA
 		## fields when non-empty.
@@ -808,6 +855,9 @@ Primitive := [].{
 		input_mode : TextEditMode ?? Plain,
 		multiline : Bool ?? Bool.False,
 		read_only : Bool ?? Bool.False,
+		max_length : MaxLength ?? Unlimited,
+		selection_range : Signal(ctx, [Unset, Range(SelectionRange)]) ?? Engine.const(Unset),
+		wheel_policy : WheelPolicy ?? Default,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		layout : Signal(ctx, Layout) ?? Engine.const({}),
 		style : Signal(ctx, TextEditStyle) ?? Engine.const({}),
@@ -815,6 +865,8 @@ Primitive := [].{
 		on_input : Handler(ctx),
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_selection_change : [NoHandler, Handle(HandlerOf(ctx, Try(SelectionRange, SelectionDecodeError)))] ?? NoHandler,
+		on_wheel : [NoHandler, Handle(HandlerOf(ctx, Try(WheelEvent, WheelDecodeError)))] ?? NoHandler,
 		reference : Str ?? "",
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
@@ -829,6 +881,14 @@ Primitive := [].{
 		}
 		ref_count = if (props.reference.is_empty()) 0 else 1
 		ro_count = if (props.read_only) 1 else 0
+		max_len_count = match props.max_length {
+			Unlimited => 0
+			MaxChars(_) => 1
+		}
+		wheel_policy_count = match props.wheel_policy {
+			Default => 0
+			CaptureWhenFocused => 1
+		}
 		focus_count = match props.on_focus_change {
 			NoHandler => 0
 			Handle(_) => 1
@@ -837,7 +897,15 @@ Primitive := [].{
 			NoHandler => 0
 			Handle(_) => 1
 		}
-		cap = ref_count + ro_count + 12 + focus_count + key_count + 21 + 21 + props.extra_attrs.len()
+		sel_event_count = match props.on_selection_change {
+			NoHandler => 0
+			Handle(_) => 1
+		}
+		wheel_event_count = match props.on_wheel {
+			NoHandler => 0
+			Handle(_) => 1
+		}
+		cap = ref_count + ro_count + max_len_count + wheel_policy_count + 15 + focus_count + key_count + sel_event_count + wheel_event_count + 21 + 21 + props.extra_attrs.len()
 		var $attrs = List.with_capacity(cap)
 		if !props.reference.is_empty() {
 			$attrs = $attrs.append(Engine.ref(props.reference))
@@ -849,9 +917,34 @@ Primitive := [].{
 		$attrs = $attrs.append(Engine.attr("placeholder", props.placeholder))
 		$attrs = $attrs.append(Engine.attr("input-mode", encode_text_edit_mode(props.input_mode)))
 		$attrs = $attrs.append(Engine.attr("multiline", bool_word(props.multiline)))
+		match props.max_length {
+			Unlimited => {}
+			MaxChars(limit) => {
+				$attrs = $attrs.append(Engine.attr("max-length", limit.to_str()))
+			}
+		}
+		$attrs = $attrs.append(
+			Engine.attr_presence(
+				"selection-range",
+				props.selection_range.map(
+					|sel| match sel {
+						Unset => Absent
+						Range(r) => Present(Primitive.encode_selection_range(r))
+					},
+				),
+			),
+		)
+		match props.wheel_policy {
+			Default => {}
+			CaptureWhenFocused => {
+				$attrs = $attrs.append(Engine.attr("wheel-policy", Primitive.encode_wheel_policy(CaptureWhenFocused)))
+			}
+		}
 		$attrs = $attrs.append(Engine.attr_s("enabled", props.enabled.map(bool_word)))
 		$attrs = $attrs.append(Engine.attr_s("font-family", props.style.map(|s| s.font_family)))
 		$attrs = $attrs.append(Engine.attr_s("font-size", props.style.map(|s| s.font_size.to_str())))
+		$attrs = $attrs.append(Engine.attr_s("text-align", props.style.map(|s| Primitive.encode_text_align(s.text_align))))
+		$attrs = $attrs.append(Engine.attr_presence("text-tabular", props.style.map(|s| if (s.numerals == Tabular) Present("true") else Absent)))
 		$attrs = $attrs.append(Engine.attr_s("color", props.style.map(|s| if (!s.color_token.is_empty()) s.color_token else SystemFacts.format_rgba(s.color))))
 		$attrs = $attrs.append(
 			Engine.attr_s(
@@ -884,6 +977,18 @@ Primitive := [].{
 				$attrs = $attrs.append(Engine.on("key-down", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_key(payload))))
 			}
 		}
+		match props.on_selection_change {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("selection-change", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_selection_change(payload))))
+			}
+		}
+		match props.on_wheel {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("wheel", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_wheel(payload))))
+			}
+		}
 		$attrs = append_layout_attrs($attrs, props.layout)
 		$attrs = append_a11y_attrs($attrs, effective_a11y)
 		$attrs = append_all($attrs, props.extra_attrs)
@@ -897,6 +1002,9 @@ Primitive := [].{
 		input_mode : TextEditMode ?? Plain,
 		multiline : Bool ?? Bool.False,
 		read_only : Bool ?? Bool.False,
+		max_length : MaxLength ?? Unlimited,
+		selection_range : StaticSelectionRange(ctx) ?? Uncontrolled,
+		wheel_policy : WheelPolicy ?? Default,
 		enabled : StaticEnabled(ctx) ?? Enabled,
 		layout : Layout ?? {},
 		style : TextEditStyle ?? {},
@@ -904,11 +1012,13 @@ Primitive := [].{
 		on_input : Handler(ctx),
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_selection_change : [NoHandler, Handle(HandlerOf(ctx, Try(SelectionRange, SelectionDecodeError)))] ?? NoHandler,
+		on_wheel : [NoHandler, Handle(HandlerOf(ctx, Try(WheelEvent, WheelDecodeError)))] ?? NoHandler,
 		reference : Str ?? "",
 		extra_attrs : List(Attr(ctx)) ?? [],
 	}
 
-	## Emit a `prim-text-edit` with static non-default attributes (only `value` and optional `enabled` are signal holes).
+	## Emit a `prim-text-edit` with static non-default attributes (only `value` and optional `enabled`/`selection_range` are signal holes).
 	static_text_edit : StaticTextEditProps(ctx) -> Elem(ctx)
 	static_text_edit = |props| {
 		effective_a11y = if props.read_only {
@@ -918,7 +1028,7 @@ Primitive := [].{
 		}
 		layout_cap = if (props.layout == default_layout) 0 else 4
 		a11y_cap = if (effective_a11y == default_a11y) 0 else 4
-		cap = 10 + layout_cap + a11y_cap + props.extra_attrs.len()
+		cap = 15 + layout_cap + a11y_cap + props.extra_attrs.len()
 		var $attrs = List.with_capacity(cap)
 		if !props.reference.is_empty() {
 			$attrs = $attrs.append(Engine.ref(props.reference))
@@ -935,6 +1045,37 @@ Primitive := [].{
 		}
 		if props.multiline {
 			$attrs = $attrs.append(Engine.attr("multiline", "true"))
+		}
+		match props.max_length {
+			Unlimited => {}
+			MaxChars(limit) => {
+				$attrs = $attrs.append(Engine.attr("max-length", limit.to_str()))
+			}
+		}
+		match props.selection_range {
+			Uncontrolled => {}
+			SelectionRange(r) => {
+				$attrs = $attrs.append(Engine.attr("selection-range", Primitive.encode_selection_range(r)))
+			}
+			SelectionRangeS(sig) => {
+				$attrs = $attrs.append(
+					Engine.attr_presence(
+						"selection-range",
+						sig.map(
+							|sel| match sel {
+								Unset => Absent
+								Range(r) => Present(Primitive.encode_selection_range(r))
+							},
+						),
+					),
+				)
+			}
+		}
+		match props.wheel_policy {
+			Default => {}
+			CaptureWhenFocused => {
+				$attrs = $attrs.append(Engine.attr("wheel-policy", Primitive.encode_wheel_policy(CaptureWhenFocused)))
+			}
 		}
 		match props.enabled {
 			Enabled => {}
@@ -957,6 +1098,18 @@ Primitive := [].{
 			NoHandler => {}
 			Handle(handler) => {
 				$attrs = $attrs.append(Engine.on("key-down", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_key(payload))))
+			}
+		}
+		match props.on_selection_change {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("selection-change", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_selection_change(payload))))
+			}
+		}
+		match props.on_wheel {
+			NoHandler => {}
+			Handle(handler) => {
+				$attrs = $attrs.append(Engine.on("wheel", handler.from_payload_by(Engine.const({}), |_, payload| Primitive.decode_wheel(payload))))
 			}
 		}
 		$attrs = append_static_layout_attrs($attrs, props.layout)
@@ -1842,6 +1995,15 @@ Primitive := [].{
 		Password => "password"
 	}
 
+	encode_wheel_policy : WheelPolicy -> Str
+	encode_wheel_policy = |policy| match policy {
+		Default => "default"
+		CaptureWhenFocused => "capture-when-focused"
+	}
+
+	encode_selection_range : SelectionRange -> Str
+	encode_selection_range = |range| "${range.anchor.to_str()},${range.focus.to_str()}"
+
 	encode_role : Role -> Str
 	encode_role = |role| match role {
 		Status => "status"
@@ -2185,6 +2347,36 @@ Primitive := [].{
 				content_w = parse_finite_f64(cw_s) ? |err| InvalidField(ContentW, err)
 				content_h = parse_finite_f64(ch_s) ? |err| InvalidField(ContentH, err)
 				Ok(ScrollEvent.{ x, y, view_w, view_h, content_w, content_h })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode `<anchor>,<focus>` into a [SelectionRange] (Unicode scalar indices).
+	decode_selection_change : Str -> Try(SelectionRange, SelectionDecodeError)
+	decode_selection_change = |payload| {
+		parts = payload.split_on(",")
+		match parts {
+			[anchor_s, focus_s] => {
+				anchor = U64.from_str(anchor_s.trim()) ? |_| InvalidAnchor(anchor_s)
+				focus = U64.from_str(focus_s.trim()) ? |_| InvalidFocus(focus_s)
+				Ok(SelectionRange.{ anchor, focus })
+			}
+			_ => Err(WrongFieldCount(parts.len()))
+		}
+	}
+
+	## Decode `<dx>,<dy>,<mods>` into a [WheelEvent].
+	decode_wheel : Str -> Try(WheelEvent, WheelDecodeError)
+	decode_wheel = |payload| {
+		parts = payload.split_on(",")
+		match parts {
+			[dx_s, dy_s, .. as mod_parts] if !mod_parts.is_empty() => {
+				dx = parse_finite_f64(dx_s) ? |err| InvalidDelta(Dx, err)
+				dy = parse_finite_f64(dy_s) ? |err| InvalidDelta(Dy, err)
+				mods_raw = Str.join_with(mod_parts, ",")
+				mods = parse_key_mods(mods_raw) ? |UnknownModifier(token)| InvalidMods(UnknownModifier(token))
+				Ok(WheelEvent.{ dx, dy, mods })
 			}
 			_ => Err(WrongFieldCount(parts.len()))
 		}
@@ -2749,6 +2941,12 @@ append_static_text_edit_style_attrs = |attrs, s| {
 	if s.font_size != 14.0 {
 		$out = $out.append(Engine.attr("font-size", s.font_size.to_str()))
 	}
+	if s.text_align != Start {
+		$out = $out.append(Engine.attr("text-align", Primitive.encode_text_align(s.text_align)))
+	}
+	if s.numerals == Tabular {
+		$out = $out.append(Engine.attr("text-tabular", "true"))
+	}
 	if !s.color_token.is_empty() {
 		$out = $out.append(Engine.attr("color", s.color_token))
 	} else if s.color != host_default_text_color {
@@ -2895,6 +3093,12 @@ static_input_attr_count = |input| {
 			$n = $n + 1
 		}
 	}
+	match input.wheel_policy {
+		Default => {}
+		CaptureWhenFocused => {
+			$n = $n + 1
+		}
+	}
 	match input.on_click {
 		NoHandler => {}
 		_ => {
@@ -2943,6 +3147,12 @@ static_input_attr_count = |input| {
 			$n = $n + 1
 		}
 	}
+	match input.on_wheel {
+		NoHandler => {}
+		Handle(_) => {
+			$n = $n + 1
+		}
+	}
 	match input.on_a11y_action {
 		NoHandler => {}
 		Handle(_) => {
@@ -2974,6 +3184,12 @@ append_static_input_attrs = |attrs, input| {
 		Auto => {}
 		Pick(mode) => {
 			$out = $out.append(Engine.attr("pick", Primitive.encode_pick(mode)))
+		}
+	}
+	match input.wheel_policy {
+		Default => {}
+		CaptureWhenFocused => {
+			$out = $out.append(Engine.attr("wheel-policy", Primitive.encode_wheel_policy(CaptureWhenFocused)))
 		}
 	}
 	match input.on_click {
@@ -3025,6 +3241,12 @@ append_static_input_attrs = |attrs, input| {
 		NoHandler => {}
 		Handle(handler) => {
 			$out = $out.append(Engine.on("key-up", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_key(p))))
+		}
+	}
+	match input.on_wheel {
+		NoHandler => {}
+		Handle(handler) => {
+			$out = $out.append(Engine.on("wheel", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_wheel(p))))
 		}
 	}
 	match input.on_a11y_action {
@@ -3398,6 +3620,12 @@ input_attr_count = |input| {
 			$n = $n + 1
 		}
 	}
+	match input.wheel_policy {
+		Default => {}
+		CaptureWhenFocused => {
+			$n = $n + 1
+		}
+	}
 	match input.on_click {
 		NoHandler => {}
 		_ => {
@@ -3446,6 +3674,12 @@ input_attr_count = |input| {
 			$n = $n + 1
 		}
 	}
+	match input.on_wheel {
+		NoHandler => {}
+		Handle(_) => {
+			$n = $n + 1
+		}
+	}
 	match input.on_a11y_action {
 		NoHandler => {}
 		Handle(_) => {
@@ -3468,6 +3702,12 @@ append_input_attrs = |attrs, input| {
 		Auto => {}
 		Pick(mode) => {
 			$out = $out.append(Engine.attr("pick", Primitive.encode_pick(mode)))
+		}
+	}
+	match input.wheel_policy {
+		Default => {}
+		CaptureWhenFocused => {
+			$out = $out.append(Engine.attr("wheel-policy", Primitive.encode_wheel_policy(CaptureWhenFocused)))
 		}
 	}
 	match input.on_click {
@@ -3519,6 +3759,12 @@ append_input_attrs = |attrs, input| {
 		NoHandler => {}
 		Handle(handler) => {
 			$out = $out.append(Engine.on("key-up", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_key(p))))
+		}
+	}
+	match input.on_wheel {
+		NoHandler => {}
+		Handle(handler) => {
+			$out = $out.append(Engine.on("wheel", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_wheel(p))))
 		}
 	}
 	match input.on_a11y_action {
@@ -4914,4 +5160,80 @@ expect {
 		),
 	)
 	actual == expected
+}
+
+## SelectionChange and Wheel decoders parse valid wire payloads and reject malformed ones.
+expect {
+	sel_ok = Primitive.decode_selection_change("2,7")
+	sel_rev = Primitive.decode_selection_change("5,1")
+	sel_bad = ["", "2", "2,3,4", "-1,2", "a,2", "2,b"]
+	wheel_plain = Primitive.decode_wheel("0,-48,")
+	wheel_plus = Primitive.decode_wheel("12.5,-24,ctrl+shift")
+	wheel_comma = Primitive.decode_wheel("-6,18,alt,meta")
+	wheel_bad = ["", "0,-48", "nan,0,", "0,1e301,", "0,-48,hyper"]
+	sel_ok == Ok(Primitive.SelectionRange.{ anchor: 2, focus: 7 })
+		and sel_rev == Ok(Primitive.SelectionRange.{ anchor: 5, focus: 1 })
+		and sel_bad.all(|p| Primitive.decode_selection_change(p).is_err())
+		and wheel_plain == Ok(Primitive.WheelEvent.{ dx: 0.0, dy: -48.0, mods: Primitive.KeyMods.{} })
+		and wheel_plus == Ok(Primitive.WheelEvent.{ dx: 12.5, dy: -24.0, mods: Primitive.KeyMods.{ ctrl: Bool.True, shift: Bool.True } })
+		and wheel_comma == Ok(Primitive.WheelEvent.{ dx: -6.0, dy: 18.0, mods: Primitive.KeyMods.{ alt: Bool.True, meta: Bool.True } })
+		and wheel_bad.all(|p| Primitive.decode_wheel(p).is_err())
+		and Primitive.encode_selection_range(Primitive.SelectionRange.{ anchor: 3, focus: 9 }) == "3,9"
+		and Primitive.encode_wheel_policy(Default) == "default"
+		and Primitive.encode_wheel_policy(CaptureWhenFocused) == "capture-when-focused"
+}
+
+## `static_text_edit` and `static_box` emit `text-align`, `text-tabular`, `max-length`, `selection-range`, `wheel-policy`, `selection-change`, and `wheel` accurately with zero extra holes when defaulted.
+expect {
+	actual_edit = mount_wire_bytes(
+		|| Engine.state(
+			"123.45",
+			|local| Primitive.static_text_edit({
+				value: local.signal(),
+				on_input: local.set_value(|_, next| next),
+				style: { text_align: End, numerals: Tabular },
+				max_length: MaxChars(12),
+				selection_range: SelectionRange(Primitive.SelectionRange.{ anchor: 0, focus: 6 }),
+				wheel_policy: CaptureWhenFocused,
+			}),
+		),
+	)
+	expected_edit = mount_wire_bytes(
+		|| Engine.state(
+			"123.45",
+			|local| Engine.element(
+				"prim-text-edit",
+				[
+					Engine.attr_s("value", local.signal()),
+					Engine.attr("max-length", "12"),
+					Engine.attr("selection-range", "0,6"),
+					Engine.attr("wheel-policy", "capture-when-focused"),
+					Engine.attr("text-align", "end"),
+					Engine.attr("text-tabular", "true"),
+					Engine.attr("color", "#1A1A1AFF"),
+					Engine.attr("placeholder-color", "#666666FF"),
+					Engine.attr("selection-color", "#0067C060"),
+					Engine.attr("caret-color", "#1A1A1AFF"),
+					Engine.on("input", local.set_value(|_, next| next)),
+				],
+				[],
+			),
+		),
+	)
+	actual_box = mount_wire_bytes(
+		|| Primitive.static_box({ input: { focusable: Focusable, wheel_policy: CaptureWhenFocused } }, []),
+	)
+	expected_box = mount_wire_bytes(
+		|| Engine.element(
+			"prim-box",
+			[
+				Engine.attr("focusable", "true"),
+				Engine.attr("wheel-policy", "capture-when-focused"),
+			],
+			[],
+		),
+	)
+	actual_edit == expected_edit
+		and actual_box == expected_box
+		and Primitive.static_input_attrs(Primitive.StaticInput.{}).is_empty()
 }

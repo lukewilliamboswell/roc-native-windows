@@ -14,7 +14,7 @@ use crate::types::{
     AnnouncementKind, AnnouncementPoliteness, CapturePolicy, CursorKind, EdgeWidths,
     ElevationAnchor, ElevationBorder, ElevationMapping, ElevationStop, FillRule, GridColumns,
     ImageFit, InputMode, LayoutDir, NodeId, PickMode, ScrollAxis, ShadowLayer, ShapeBar, ShapeKind,
-    StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D,
+    StrokeCap, StrokeJoin, StrokeScaling, TextAlign, TextWrap, Transform2D, WheelPolicy,
 };
 
 /// Default font family matching Windows 11 Fluent 2 (Spike A optical-size finding).
@@ -425,6 +425,14 @@ pub struct TextEditProps {
     pub placeholder_color: Color,
     pub selection_color: Color,
     pub caret_color: Color,
+    /// Horizontal alignment (`text-align="start|center|end"`).
+    pub align: TextAlign,
+    /// OpenType tabular numerals (`tnum=1`, `text-tabular="true|false"`).
+    pub tabular: bool,
+    /// Optional Unicode scalar cap (`max-length="<u32>"`).
+    pub max_length: Option<u32>,
+    /// Optional controlled Unicode scalar selection (`selection-range="<anchor>,<focus>"`).
+    pub selection_range: Option<(usize, usize)>,
 }
 
 impl Default for TextEditProps {
@@ -442,16 +450,21 @@ impl Default for TextEditProps {
             placeholder_color: Color::from_rgba8(255, 255, 255, 138),
             selection_color: Color::from_rgba8(96, 205, 255, 110),
             caret_color: Color::from_rgba8(255, 255, 255, 255),
+            align: TextAlign::Start,
+            tabular: false,
+            max_length: None,
+            selection_range: None,
         }
     }
 }
 
-/// Input routing properties (`focusable`, `capture-pointer`).
+/// Input routing properties (`focusable`, `capture-pointer`, `pick`, `wheel-policy`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputProps {
     pub focusable: bool,
     pub capture_pointer: CapturePolicy,
     pub pick: PickMode,
+    pub wheel_policy: WheelPolicy,
 }
 
 /// Resolve the requested font family to an optical-size Segoe UI Variable stack
@@ -1175,6 +1188,31 @@ pub fn parse_stroke_dash(value: &str) -> Option<(Vec<f64>, f64)> {
 #[must_use]
 pub fn parse_usize(value: &str) -> Option<usize> {
     value.trim().parse::<usize>().ok()
+}
+
+/// Parse `max-length` (`<u32>` Unicode scalar cap; empty or invalid = unlimited).
+#[must_use]
+pub fn parse_max_length(value: &str) -> Option<u32> {
+    value.trim().parse::<u32>().ok()
+}
+
+/// Parse `selection-range` (`<anchor>,<focus>` Unicode scalar indices).
+#[must_use]
+pub fn parse_selection_range(value: &str) -> Option<(usize, usize)> {
+    let trimmed = value.trim();
+    let (a, f) = trimmed.split_once(',')?;
+    let anchor = a.trim().parse::<usize>().ok()?;
+    let focus = f.trim().parse::<usize>().ok()?;
+    Some((anchor, focus))
+}
+
+/// Parse `wheel-policy` (`capture-when-focused` | `default` / empty).
+#[must_use]
+pub fn parse_wheel_policy(value: &str) -> WheelPolicy {
+    match value.trim() {
+        "capture-when-focused" => WheelPolicy::CaptureWhenFocused,
+        _ => WheelPolicy::Default,
+    }
 }
 
 /// Parse `a11y-sort` (`ascending` | `descending`; anything else clears it).

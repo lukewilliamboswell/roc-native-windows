@@ -1,16 +1,21 @@
 //! Text editing state (`parley::PlainEditor` + password masking + IME composing
 //! guard + pluggable `WordBreaker`).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use kurbo::Rect;
+use parley::setting::Tag;
 use parley::{
-    BoundingBox, FontContext, FontFamily, Layout, LayoutContext, PlainEditor, StyleProperty,
+    Alignment, BoundingBox, FontContext, FontFamily, FontFeature, FontFeatures, Layout,
+    LayoutContext, PlainEditor, StyleProperty,
 };
 use peniko::Color;
 
 use crate::attrs::{TextEditProps, resolve_font_stack};
-use crate::types::{ColorBrush, InputMode};
+use crate::types::{ColorBrush, InputMode, TextAlign};
+
+const TABULAR_NUMS_FEATURES: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnum"), 1)];
 
 /// Default password masking character (`U+2022 BULLET`).
 pub const DEFAULT_PASSWORD_MASK: char = '•';
@@ -216,6 +221,31 @@ pub fn utf16_units_to_utf8_byte(utf8_str: &str, utf16_offset: usize) -> usize {
     utf8_str.len()
 }
 
+/// Convert a Unicode scalar (character) index into a UTF-8 byte offset inside `s`,
+/// clamping to `s.len()`.
+#[must_use]
+pub fn char_idx_to_utf8_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
+}
+
+/// Convert a UTF-8 byte offset inside `s` (clamped down to a valid character boundary)
+/// into a Unicode scalar (character) index.
+#[must_use]
+pub fn utf8_byte_to_char_idx(s: &str, byte_idx: usize) -> usize {
+    let clamped = clamp_char_boundary(s, byte_idx);
+    s[..clamped].chars().count()
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalar values without splitting
+/// multi-byte UTF-8 sequences.
+#[must_use]
+pub fn truncate_scalars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
 /// Retained text-editor state for a `prim-text-edit` node.
 ///
 /// Unifies plain-text editing (`parley::PlainEditor<ColorBrush>`), password
@@ -241,13 +271,22 @@ pub struct TextEditState {
     ime_active: bool,
     /// Deferred controlled `value` pushed from Roc while IME composition was active.
     pending_controlled_value: Option<String>,
+    /// Deferred controlled `selection-range` pushed from Roc while IME composition was active.
+    pending_controlled_selection: Option<(usize, usize)>,
+    /// Last emitted Unicode scalar `(anchor, focus)` selection watermark for `SelectionChange`.
+    last_reported_selection: (usize, usize),
     /// Observer counters (useful for invariants and diagnostics).
     ime_deferred_count: usize,
     ime_settled_count: usize,
-    /// Cached styling to avoid redundant editor style rebuilds.
+    ime_selection_deferred_count: usize,
+    ime_selection_settled_count: usize,
+    /// Cached styling and constraints to avoid redundant editor style rebuilds.
     font_family: String,
     font_size: f32,
     color: Color,
+    align: TextAlign,
+    tabular: bool,
+    max_length: Option<u32>,
     width: Option<f32>,
     scale: f32,
 }
@@ -264,6 +303,13 @@ impl std::fmt::Debug for TextEditState {
                 "has_pending_controlled_value",
                 &self.pending_controlled_value.is_some(),
             )
+            .field(
+                "has_pending_controlled_selection",
+                &self.pending_controlled_selection.is_some(),
+            )
+            .field("align", &self.align)
+            .field("tabular", &self.tabular)
+            .field("max_length", &self.max_length)
             .field("committed_len", &self.committed_text().len())
             .finish()
     }
@@ -274,11 +320,13 @@ impl TextEditState {
     #[must_use]
     pub fn new(props: &TextEditProps) -> Self {
         let mut editor = PlainEditor::new(props.font_size.max(1.0));
+        editor.set_alignment(text_align_to_parley(props.align));
         apply_editor_styles(
             &mut editor,
             &props.font_family,
             props.font_size,
             props.color,
+            props.tabular,
         );
         let mut state = Self {
             editor,
@@ -292,22 +340,31 @@ impl TextEditState {
             fallback_selection: None,
             ime_active: false,
             pending_controlled_value: None,
+            pending_controlled_selection: None,
+            last_reported_selection: (0, 0),
             ime_deferred_count: 0,
             ime_settled_count: 0,
+            ime_selection_deferred_count: 0,
+            ime_selection_settled_count: 0,
             font_family: props.font_family.clone(),
             font_size: props.font_size,
             color: props.color,
+            align: props.align,
+            tabular: props.tabular,
+            max_length: props.max_length,
             width: None,
             scale: 1.0,
         };
         if !props.value.is_empty() {
             state.set_value_immediate(&props.value);
         }
+        state.last_reported_selection = state.selection_char_range();
         state
     }
 
     /// Reconcile style and configuration properties from `TextEditProps`
-    /// (excluding controlled `value`, which goes through `sync_controlled_value`).
+    /// (excluding controlled `value` and `selection_range`, which go through
+    /// `sync_controlled_value` and `sync_controlled_selection`).
     pub fn apply_props(
         &mut self,
         props: &TextEditProps,
@@ -317,19 +374,28 @@ impl TextEditState {
         self.multiline = props.multiline;
         self.read_only = props.read_only;
         self.enabled = props.enabled;
+        self.max_length = props.max_length;
+
+        if self.align != props.align {
+            self.align = props.align;
+            self.editor.set_alignment(text_align_to_parley(self.align));
+        }
 
         let style_changed = self.font_family != props.font_family
             || (self.font_size - props.font_size).abs() > f32::EPSILON
-            || self.color != props.color;
+            || self.color != props.color
+            || self.tabular != props.tabular;
         if style_changed {
             self.font_family.clone_from(&props.font_family);
             self.font_size = props.font_size;
             self.color = props.color;
+            self.tabular = props.tabular;
             apply_editor_styles(
                 &mut self.editor,
                 &self.font_family,
                 self.font_size,
                 self.color,
+                self.tabular,
             );
         }
 
@@ -389,6 +455,24 @@ impl TextEditState {
         self.enabled
     }
 
+    /// Current horizontal text alignment.
+    #[must_use]
+    pub const fn align(&self) -> TextAlign {
+        self.align
+    }
+
+    /// Whether OpenType tabular numerals (`tnum=1`) are active.
+    #[must_use]
+    pub const fn is_tabular(&self) -> bool {
+        self.tabular
+    }
+
+    /// Optional Unicode scalar maximum length cap.
+    #[must_use]
+    pub const fn max_length(&self) -> Option<u32> {
+        self.max_length
+    }
+
     /// True if an IME composition session or preedit range is active.
     #[must_use]
     pub fn is_composing(&self) -> bool {
@@ -401,6 +485,12 @@ impl TextEditState {
         self.pending_controlled_value.is_some()
     }
 
+    /// True if a controlled selection sync from Roc is deferred waiting for IME end.
+    #[must_use]
+    pub fn has_pending_controlled_selection(&self) -> bool {
+        self.pending_controlled_selection.is_some()
+    }
+
     /// Number of controlled syncs deferred while IME was composing.
     #[must_use]
     pub const fn ime_deferred_count(&self) -> usize {
@@ -411,6 +501,18 @@ impl TextEditState {
     #[must_use]
     pub const fn ime_settled_count(&self) -> usize {
         self.ime_settled_count
+    }
+
+    /// Number of controlled selection syncs deferred while IME was composing.
+    #[must_use]
+    pub const fn ime_selection_deferred_count(&self) -> usize {
+        self.ime_selection_deferred_count
+    }
+
+    /// Number of deferred controlled selection syncs settled on IME commit/end.
+    #[must_use]
+    pub const fn ime_selection_settled_count(&self) -> usize {
+        self.ime_selection_settled_count
     }
 
     /// Return the committed text (the real secret in `Password` mode; committed
@@ -469,6 +571,56 @@ impl TextEditState {
         true
     }
 
+    /// Reconcile a controlled `selection-range` attribute from Roc (Unicode scalar indices).
+    ///
+    /// **IME composition invariant (`models/scene_input.qnt`):**
+    /// Never clobbers active IME composition while `is_composing()` is true; instead
+    /// records `pending_controlled_selection` and settles it cleanly on
+    /// `ime_end_composition`.
+    ///
+    /// Returns `true` if the selection changed immediately, `false` if deferred
+    /// or unchanged.
+    pub fn sync_controlled_selection(
+        &mut self,
+        range: (usize, usize),
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) -> bool {
+        if self.is_composing() {
+            self.pending_controlled_selection = Some(range);
+            self.ime_selection_deferred_count += 1;
+            return false;
+        }
+        let max_c = self.committed_char_count();
+        let clamped = (range.0.min(max_c), range.1.min(max_c));
+        if self.selection_char_range() == clamped {
+            self.last_reported_selection = clamped;
+            return false;
+        }
+        self.select_char_range(clamped.0, clamped.1, font_cx, layout_cx);
+        self.last_reported_selection = self.selection_char_range();
+        true
+    }
+
+    /// If not currently in an IME composition session and the Unicode scalar
+    /// `(anchor, focus)` selection differs from the last emitted watermark,
+    /// advance the watermark and return `Some((anchor, focus))`.
+    ///
+    /// Returns `None` while `is_composing()` is true so `SelectionChange` events
+    /// are deferred until IME composition ends.
+    pub fn take_selection_change(&mut self) -> Option<(usize, usize)> {
+        if self.is_composing() {
+            return None;
+        }
+        let current = self.selection_char_range();
+        if current != self.last_reported_selection {
+            self.last_reported_selection = current;
+            Some(current)
+        } else {
+            None
+        }
+    }
+
     fn set_value_immediate(&mut self, value: &str) {
         self.fallback_selection = None;
         let sanitized = self.sanitize_input(value);
@@ -486,6 +638,64 @@ impl TextEditState {
                 self.editor.set_text(&masked);
             }
         }
+        self.last_reported_selection = self.selection_char_range();
+    }
+
+    fn committed_char_count(&self) -> usize {
+        match self.mode {
+            InputMode::Plain => self.editor.text().chars().count(),
+            InputMode::Password => self.secret.chars().count(),
+        }
+    }
+
+    fn allowed_insert_chars(&self) -> Option<usize> {
+        let cap = self.max_length? as usize;
+        let current = self.committed_char_count();
+        let selected = self.selected_char_count();
+        let remaining = current.saturating_sub(selected);
+        Some(cap.saturating_sub(remaining))
+    }
+
+    fn replace_selection_with_capped(
+        &mut self,
+        capped: &str,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        match self.mode {
+            InputMode::Plain => {
+                if let Some((a, f)) = self.fallback_selection.take() {
+                    let mut updated = self.editor.raw_text().to_owned();
+                    let start = clamp_char_boundary(&updated, a.min(f).min(updated.len()));
+                    let end = clamp_char_boundary(&updated, a.max(f).min(updated.len()));
+                    updated.replace_range(start..end, capped);
+                    let next_byte = start + capped.len();
+                    self.editor.set_text(&updated);
+                    self.select_byte_range(next_byte, next_byte, font_cx, layout_cx);
+                } else {
+                    self.editor
+                        .driver(font_cx, layout_cx)
+                        .insert_or_replace_selection(capped);
+                }
+            }
+            InputMode::Password => {
+                self.fallback_selection = None;
+                let sel = self.password_selection_char_range();
+                let start_b = self.secret_char_to_byte(sel.start);
+                let end_b = self.secret_char_to_byte(sel.end);
+                self.secret.replace_range(start_b..end_b, capped);
+                let inserted_chars = capped.chars().count();
+                let next_pos = sel.start + inserted_chars;
+                self.password_sel = (next_pos, next_pos);
+                let masked: String =
+                    std::iter::repeat_n(self.mask_char, self.secret.chars().count()).collect();
+                self.editor.set_text(&masked);
+                let byte_pos = next_pos * self.mask_len();
+                self.editor
+                    .driver(font_cx, layout_cx)
+                    .select_byte_range(byte_pos, byte_pos);
+            }
+        }
     }
 
     fn sanitize_input(&self, text: &str) -> String {
@@ -498,8 +708,8 @@ impl TextEditState {
         }
     }
 
-    /// Insert or replace the current selection with user text. Returns `true`
-    /// if text changed.
+    /// Insert or replace the current selection with user text, enforcing
+    /// `max_length` by Unicode scalar count. Returns `true` if text changed.
     pub fn insert_str(
         &mut self,
         text: &str,
@@ -509,39 +719,25 @@ impl TextEditState {
         if !self.enabled || self.read_only || text.is_empty() {
             return false;
         }
-        self.fallback_selection = None;
         let sanitized = self.sanitize_input(text);
         if sanitized.is_empty() {
             return false;
         }
-        match self.mode {
-            InputMode::Plain => {
-                self.editor
-                    .driver(font_cx, layout_cx)
-                    .insert_or_replace_selection(&sanitized);
-            }
-            InputMode::Password => {
-                let sel = self.password_selection_char_range();
-                let start_b = self.secret_char_to_byte(sel.start);
-                let end_b = self.secret_char_to_byte(sel.end);
-                self.secret.replace_range(start_b..end_b, &sanitized);
-                let inserted_chars = sanitized.chars().count();
-                let next_pos = sel.start + inserted_chars;
-                self.password_sel = (next_pos, next_pos);
-                let masked: String =
-                    std::iter::repeat_n(self.mask_char, self.secret.chars().count()).collect();
-                self.editor.set_text(&masked);
-                let byte_pos = next_pos * self.mask_len();
-                self.editor
-                    .driver(font_cx, layout_cx)
-                    .select_byte_range(byte_pos, byte_pos);
-            }
+        let capped = match self.allowed_insert_chars() {
+            Some(0) => return false,
+            Some(limit) => truncate_scalars(&sanitized, limit),
+            None => sanitized.as_str(),
+        };
+        if capped.is_empty() {
+            return false;
         }
+        self.replace_selection_with_capped(capped, font_cx, layout_cx);
         true
     }
 
-    /// Replace the current selection (including with empty text). Used by
-    /// `Action::ReplaceSelectedText` from accessibility clients.
+    /// Replace the current selection (including with empty text), enforcing
+    /// `max_length` by Unicode scalar count. Used by `Action::ReplaceSelectedText`
+    /// from accessibility clients and cut operations.
     pub fn replace_selected_text(
         &mut self,
         text: &str,
@@ -551,32 +747,17 @@ impl TextEditState {
         if !self.enabled || self.read_only {
             return false;
         }
-        self.fallback_selection = None;
         let sanitized = self.sanitize_input(text);
-        match self.mode {
-            InputMode::Plain => {
-                self.editor
-                    .driver(font_cx, layout_cx)
-                    .insert_or_replace_selection(&sanitized);
-            }
-            InputMode::Password => {
-                let sel = self.password_selection_char_range();
-                let start_b = self.secret_char_to_byte(sel.start);
-                let end_b = self.secret_char_to_byte(sel.end);
-                self.secret.replace_range(start_b..end_b, &sanitized);
-                let inserted_chars = sanitized.chars().count();
-                let next_pos = sel.start + inserted_chars;
-                self.password_sel = (next_pos, next_pos);
-                let masked: String =
-                    std::iter::repeat_n(self.mask_char, self.secret.chars().count()).collect();
-                self.editor.set_text(&masked);
-                let byte_pos = next_pos * self.mask_len();
-                self.editor
-                    .driver(font_cx, layout_cx)
-                    .select_byte_range(byte_pos, byte_pos);
-            }
+        let capped = match self.allowed_insert_chars() {
+            Some(limit) => truncate_scalars(&sanitized, limit),
+            None => sanitized.as_str(),
+        };
+        if !sanitized.is_empty() && capped.is_empty() && self.selected_char_count() == 0 {
+            return false;
         }
-        true
+        let before = self.committed_text();
+        self.replace_selection_with_capped(capped, font_cx, layout_cx);
+        self.committed_text() != before
     }
 
     /// Delete one character (or active selection) backward.
@@ -874,6 +1055,32 @@ impl TextEditState {
             (self.editor.raw_selection().text_range().is_empty() && len > 0).then_some((0, len));
     }
 
+    /// Select a Unicode scalar (character) range inside `committed_text()`,
+    /// clamping both `anchor` and `focus` safely to valid UTF-8 boundaries.
+    pub fn select_char_range(
+        &mut self,
+        anchor: usize,
+        focus: usize,
+        font_cx: &mut FontContext,
+        layout_cx: &mut LayoutContext<ColorBrush>,
+    ) {
+        match self.mode {
+            InputMode::Password => {
+                let max_c = self.secret.chars().count();
+                let a = anchor.min(max_c);
+                let f = focus.min(max_c);
+                let mask_len = self.mask_len();
+                self.select_byte_range(a * mask_len, f * mask_len, font_cx, layout_cx);
+            }
+            InputMode::Plain => {
+                let text = self.editor.raw_text();
+                let a_byte = char_idx_to_utf8_byte(text, anchor);
+                let f_byte = char_idx_to_utf8_byte(text, focus);
+                self.select_byte_range(a_byte, f_byte, font_cx, layout_cx);
+            }
+        }
+    }
+
     /// Select a UTF-8 byte range inside `displayed_text()`.
     pub fn select_byte_range(
         &mut self,
@@ -958,8 +1165,10 @@ impl TextEditState {
 
     /// Handle `GCS_RESULTSTR` during IME composition.
     ///
-    /// Clears any preedit range, inserts the committed text, and drops any stale
-    /// pre-commit deferred controlled value (since user input supersedes it).
+    /// Clears any preedit range, inserts the committed text (enforcing
+    /// `max_length` on the committed text without truncating preedit), and drops
+    /// any stale pre-commit deferred controlled value/selection (since user input
+    /// supersedes them).
     pub fn ime_commit(
         &mut self,
         result: &str,
@@ -969,42 +1178,62 @@ impl TextEditState {
         if self.mode == InputMode::Password || !self.enabled || self.read_only {
             return self.committed_text();
         }
+        self.fallback_selection = None;
         let sanitized = self.sanitize_input(result);
-        {
-            let mut drv = self.editor.driver(font_cx, layout_cx);
-            drv.clear_compose();
-            if !sanitized.is_empty() {
-                drv.insert_or_replace_selection(&sanitized);
-            }
+        self.editor.driver(font_cx, layout_cx).clear_compose();
+        let capped = match self.allowed_insert_chars() {
+            Some(limit) => truncate_scalars(&sanitized, limit),
+            None => sanitized.as_str(),
+        };
+        if !capped.is_empty() {
+            self.editor
+                .driver(font_cx, layout_cx)
+                .insert_or_replace_selection(capped);
         }
         if self.pending_controlled_value.take().is_some() {
             self.ime_settled_count += 1;
+        }
+        if self.pending_controlled_selection.take().is_some() {
+            self.ime_selection_settled_count += 1;
         }
         self.committed_text()
     }
 
     /// Handle `WM_IME_ENDCOMPOSITION` (composition finished or cancelled).
     ///
-    /// Clears any lingering preedit and settles any deferred controlled value so
-    /// deferred Roc updates are never lost (`!imeDroppedPending`).
+    /// Clears any lingering preedit and settles any deferred controlled value and
+    /// deferred controlled selection so deferred Roc updates are never lost
+    /// (`!imeDroppedPending`).
     pub fn ime_end_composition(
         &mut self,
         font_cx: &mut FontContext,
         layout_cx: &mut LayoutContext<ColorBrush>,
     ) -> bool {
         self.ime_active = false;
+        let mut changed = false;
         if self.editor.is_composing() {
             self.editor.driver(font_cx, layout_cx).clear_compose();
+            changed = true;
         }
         if let Some(pending) = self.pending_controlled_value.take() {
             self.ime_settled_count += 1;
             if self.committed_text() != pending {
                 self.set_value_immediate(&pending);
                 self.editor.refresh_layout(font_cx, layout_cx);
-                return true;
+                changed = true;
             }
         }
-        false
+        if let Some(pending_sel) = self.pending_controlled_selection.take() {
+            self.ime_selection_settled_count += 1;
+            let max_c = self.committed_char_count();
+            let clamped = (pending_sel.0.min(max_c), pending_sel.1.min(max_c));
+            if self.selection_char_range() != clamped {
+                self.select_char_range(clamped.0, clamped.1, font_cx, layout_cx);
+                changed = true;
+            }
+            self.last_reported_selection = self.selection_char_range();
+        }
+        changed
     }
 
     /// Return the current caret geometry in editor-local coordinates.
@@ -1114,6 +1343,29 @@ impl TextEditState {
         }
     }
 
+    /// Return the directional `(anchor, focus)` Unicode scalar (character) indices
+    /// of the active selection.
+    #[must_use]
+    pub fn selection_char_range(&self) -> (usize, usize) {
+        match self.mode {
+            InputMode::Password => {
+                let max_c = self.secret.chars().count();
+                (
+                    self.password_sel.0.min(max_c),
+                    self.password_sel.1.min(max_c),
+                )
+            }
+            InputMode::Plain => {
+                let (anchor_b, focus_b) = self.selection_endpoints();
+                let text = self.editor.raw_text();
+                (
+                    utf8_byte_to_char_idx(text, anchor_b),
+                    utf8_byte_to_char_idx(text, focus_b),
+                )
+            }
+        }
+    }
+
     /// Return the currently selected plain text (empty in `Password` mode so
     /// secrets are never copied to the clipboard).
     #[must_use]
@@ -1146,11 +1398,19 @@ impl TextEditState {
     /// Return the count of selected Unicode scalar values.
     #[must_use]
     pub fn selected_char_count(&self) -> usize {
-        let r = self.selection_byte_range();
-        self.editor
-            .raw_text()
-            .get(r)
-            .map_or(0, |s| s.chars().count())
+        match self.mode {
+            InputMode::Password => {
+                let r = self.password_selection_char_range();
+                r.end - r.start
+            }
+            InputMode::Plain => {
+                let r = self.selection_byte_range();
+                self.editor
+                    .raw_text()
+                    .get(r)
+                    .map_or(0, |s| s.chars().count())
+            }
+        }
     }
 
     fn mask_len(&self) -> usize {
@@ -1175,11 +1435,20 @@ impl TextEditState {
     }
 }
 
+fn text_align_to_parley(align: TextAlign) -> Alignment {
+    match align {
+        TextAlign::Start => Alignment::Start,
+        TextAlign::Center => Alignment::Center,
+        TextAlign::End => Alignment::End,
+    }
+}
+
 fn apply_editor_styles(
     editor: &mut PlainEditor<ColorBrush>,
     font_family: &str,
     font_size: f32,
     color: Color,
+    tabular: bool,
 ) {
     let stack = resolve_font_stack(font_family, font_size);
     let styles = editor.edit_styles();
@@ -1188,4 +1457,13 @@ fn apply_editor_styles(
     ));
     styles.insert(StyleProperty::FontSize(font_size.max(1.0)));
     styles.insert(StyleProperty::Brush(ColorBrush(color)));
+    if tabular {
+        styles.insert(StyleProperty::FontFeatures(FontFeatures::List(
+            Cow::Borrowed(&TABULAR_NUMS_FEATURES),
+        )));
+    } else {
+        styles.insert(StyleProperty::FontFeatures(FontFeatures::List(
+            Cow::Borrowed(&[]),
+        )));
+    }
 }

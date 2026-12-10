@@ -255,6 +255,8 @@ AdvancedPrimitives := [].{
 		placeholder_color : SolidBrush ?? Token(FieldPlaceholder),
 		selection_color : SolidBrush ?? Token(FieldSelection),
 		caret_color : SolidBrush ?? Token(FieldCaret),
+		text_align : TextAlign ?? Start,
+		numerals : Numerals ?? Proportional,
 	}.{
 		is_eq : _
 	}
@@ -293,6 +295,21 @@ AdvancedPrimitives := [].{
 	## Pointer capture policy (`NoCapture` or `CaptureOnPress`).
 	CapturePointer : Primitive.CapturePointer
 
+	## Wheel routing policy (`Default` or `CaptureWhenFocused`).
+	WheelPolicy : Primitive.WheelPolicy
+
+	## Unicode scalar maximum length cap for `text_edit` (`Unlimited` or `MaxChars(U32)`).
+	MaxLength : Primitive.MaxLength
+
+	## Unicode scalar `(anchor, focus)` selection range inside `text_edit`.
+	SelectionRange : Primitive.SelectionRange
+
+	## Controlled selection range for `text_edit` without an unconditional signal hole.
+	StaticSelectionRange(ctx) : Primitive.StaticSelectionRange(ctx)
+
+	## Decoded `wheel` event payload (`dx`, `dy`, `mods`).
+	WheelEvent : Primitive.WheelEvent
+
 	## Decoded `pointer-down` / `pointer-move` / `pointer-up` event payload.
 	PointerEvent : Primitive.PointerEvent
 
@@ -328,6 +345,23 @@ AdvancedPrimitives := [].{
 
 	## Decoding error for `scroll` event payloads.
 	ScrollDecodeError : Primitive.ScrollDecodeError
+
+	## Decoding error for `selection-change` event payloads.
+	SelectionDecodeError : Primitive.SelectionDecodeError
+
+	## Delta field within a [WheelEvent] wire payload.
+	WheelField : Primitive.WheelField
+
+	## Decoding error for `wheel` event payloads.
+	WheelDecodeError : Primitive.WheelDecodeError
+
+	## Decode `<anchor>,<focus>` into a [SelectionRange].
+	decode_selection_change : Str -> Try(SelectionRange, SelectionDecodeError)
+	decode_selection_change = Primitive.decode_selection_change
+
+	## Decode `<dx>,<dy>,<mods>` into a [WheelEvent].
+	decode_wheel : Str -> Try(WheelEvent, WheelDecodeError)
+	decode_wheel = Primitive.decode_wheel
 
 	## Focusability without an unconditional signal hole (`NotFocusable`, `Focusable`, `FocusableS`).
 	Focusable(ctx) : Primitive.StaticFocusable(ctx)
@@ -511,18 +545,23 @@ AdvancedPrimitives := [].{
 		input_mode : TextEditMode ?? Plain,
 		lines : TextEditLines ?? SingleLine,
 		editability : Editability ?? Editable,
+		max_length : MaxLength ?? Unlimited,
+		selection_range : StaticSelectionRange(ctx) ?? Uncontrolled,
+		wheel_policy : WheelPolicy ?? Default,
 		enabled : EnabledState(ctx) ?? Enabled,
 		layout : Layout ?? {},
 		style : TextEditStyle ?? {},
 		on_focus_change : [NoHandler, Handle(HandlerOf(ctx, Bool))] ?? NoHandler,
 		on_key_down : [NoHandler, Handle(HandlerOf(ctx, Try(KeyEvent, KeyDecodeError)))] ?? NoHandler,
+		on_selection_change : [NoHandler, Handle(HandlerOf(ctx, Try(SelectionRange, SelectionDecodeError)))] ?? NoHandler,
+		on_wheel : [NoHandler, Handle(HandlerOf(ctx, Try(WheelEvent, WheelDecodeError)))] ?? NoHandler,
 		reference : Str ?? "",
 		test_id : Str ?? "",
 	}
 
 	## Emit a `prim-text-edit` native text-editing surface with static
-	## non-default attributes (only `value` and optional `EnabledS` allocate
-	## signal holes).
+	## non-default attributes (only `value` and optional `EnabledS`/`SelectionRangeS`
+	## allocate signal holes).
 	text_edit : TextEditProps(ctx) -> Elem(ctx)
 	text_edit = |props| Primitive.static_text_edit({
 		value: props.value,
@@ -530,6 +569,9 @@ AdvancedPrimitives := [].{
 		input_mode: props.input_mode,
 		multiline: props.lines == MultiLine,
 		read_only: props.editability == ReadOnly,
+		max_length: props.max_length,
+		selection_range: props.selection_range,
+		wheel_policy: props.wheel_policy,
 		enabled: props.enabled,
 		layout: props.layout,
 		style: to_prim_text_edit_style(props.style),
@@ -537,6 +579,8 @@ AdvancedPrimitives := [].{
 		on_input: props.on_input,
 		on_focus_change: props.on_focus_change,
 		on_key_down: props.on_key_down,
+		on_selection_change: props.on_selection_change,
+		on_wheel: props.on_wheel,
 		reference: props.reference,
 		extra_attrs: text_edit_extra_attrs(props.style, props.test_id),
 	})
@@ -1200,6 +1244,8 @@ to_prim_text_edit_style = |s| {
 		placeholder_color,
 		selection_color,
 		caret_color,
+		text_align: s.text_align,
+		numerals: s.numerals,
 		color_token,
 		placeholder_color_token,
 		selection_color_token,
@@ -1224,6 +1270,7 @@ to_prim_input = |input| {
 		focusable,
 		capture_pointer: input.capture_pointer,
 		pick: input.pick,
+		wheel_policy: input.wheel_policy,
 		on_click: input.on_click,
 		on_pointer_down: input.on_pointer_down,
 		on_pointer_move: input.on_pointer_move,
@@ -1232,6 +1279,7 @@ to_prim_input = |input| {
 		on_focus_change: input.on_focus_change,
 		on_key_down: input.on_key_down,
 		on_key_up: input.on_key_up,
+		on_wheel: input.on_wheel,
 		on_a11y_action: input.on_a11y_action,
 	}
 }
@@ -1910,4 +1958,51 @@ expect {
 		and spinning_shape == expected_shape
 		and asset_img == expected_img
 		and edit_bytes == expected_edit
+}
+
+## `AdvancedPrimitives.text_edit` forwards `text_align`, `numerals`, `max_length`, `selection_range`, and `wheel_policy`, and re-exports selection/wheel decoders.
+expect {
+	numeric_edit = mount_wire_bytes(
+		|| Engine.state(
+			"42.00",
+			|local| AdvancedPrimitives.text_edit({
+				value: local.signal(),
+				on_input: local.set_value(|_, next| next),
+				a11y: Described({ role: Role(SpinButton), name: "Amount" }),
+				max_length: MaxChars(16),
+				selection_range: SelectionRange(Primitive.SelectionRange.{ anchor: 0, focus: 5 }),
+				wheel_policy: CaptureWhenFocused,
+				style: { text_align: End, numerals: Tabular },
+			}),
+		),
+	)
+	expected_numeric = mount_wire_bytes(
+		|| Engine.state(
+			"42.00",
+			|local| Engine.element(
+				"prim-text-edit",
+				[
+					Engine.attr_s("value", local.signal()),
+					Engine.attr("max-length", "16"),
+					Engine.attr("selection-range", "0,5"),
+					Engine.attr("wheel-policy", "capture-when-focused"),
+					Engine.attr("text-align", "end"),
+					Engine.attr("text-tabular", "true"),
+					Engine.attr("color", "@text.primary"),
+					Engine.attr("placeholder-color", "@field.placeholder"),
+					Engine.attr("selection-color", "@field.selection"),
+					Engine.attr("caret-color", "@field.caret"),
+					Engine.on("input", local.set_value(|_, next| next)),
+					Engine.attr("a11y-role", "spin-button"),
+					Engine.attr("a11y-name", "Amount"),
+				],
+				[],
+			),
+		),
+	)
+	sel = AdvancedPrimitives.decode_selection_change("1,4")
+	whl = AdvancedPrimitives.decode_wheel("0,-48,ctrl")
+	numeric_edit == expected_numeric
+		and sel == Ok(Primitive.SelectionRange.{ anchor: 1, focus: 4 })
+		and whl == Ok(Primitive.WheelEvent.{ dx: 0.0, dy: -48.0, mods: Primitive.KeyMods.{ ctrl: Bool.True } })
 }

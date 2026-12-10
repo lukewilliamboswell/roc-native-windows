@@ -185,6 +185,17 @@ pub enum CapturePolicy {
     OnPress,
 }
 
+/// Wheel routing policy (`wheel-policy` wire attr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WheelPolicy {
+    #[default]
+    Default,
+    /// When the focused node (or a descendant) is hit by the pointer, capture
+    /// wheel input as `SceneEvent::Wheel` instead of scrolling ancestor scroll
+    /// containers.
+    CaptureWhenFocused,
+}
+
 /// Layout container direction (`layout-dir` wire attr).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LayoutDir {
@@ -774,6 +785,21 @@ pub enum SceneEvent {
     TextInput {
         node: NodeId,
         text: String,
+    },
+    /// Selection / caret change inside a `prim-text-edit` (`selection-change`,
+    /// payload `<anchor>,<focus>` in Unicode scalar indices).
+    SelectionChange {
+        node: NodeId,
+        anchor: usize,
+        focus: usize,
+    },
+    /// Wheel input captured by a focused node opting into
+    /// `wheel-policy="capture-when-focused"` (`wheel`, payload `<dx>,<dy>,<mods>`).
+    Wheel {
+        node: NodeId,
+        dx: f32,
+        dy: f32,
+        mods: Modifiers,
     },
     Scroll {
         node: NodeId,

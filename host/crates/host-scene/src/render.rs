@@ -1110,6 +1110,7 @@ fn paint_text_edit(
     ctx.push_clip_layer(&clip_path);
 
     let origin = Point::new(rect.x0 + f64::from(pad.left), rect.y0 + f64::from(pad.top));
+    let inner_w = (rect.width() - f64::from(pad.left + pad.right)).max(1.0);
 
     let is_empty = scene
         .nodes
@@ -1123,8 +1124,9 @@ fn paint_text_edit(
             font_size: props.font_size,
             font_weight: 400,
             color: props.placeholder_color,
-            align: TextAlign::Start,
+            align: props.align,
             wrap: TextWrap::Nowrap,
+            tabular: props.tabular,
             ..TextProps::default()
         };
         let layout = build_parley_text_layout(
@@ -1136,7 +1138,13 @@ fn paint_text_edit(
             None,
             1.0,
         );
-        draw_text_layout(ctx, resources, &layout, transform, origin, true);
+        let align_offset = match props.align {
+            TextAlign::Start => 0.0,
+            TextAlign::Center => ((inner_w - f64::from(layout.width())) * 0.5).max(0.0),
+            TextAlign::End => (inner_w - f64::from(layout.width())).max(0.0),
+        };
+        let placeholder_origin = Point::new(origin.x + align_offset, origin.y);
+        draw_text_layout(ctx, resources, &layout, transform, placeholder_origin, true);
     }
 
     if let Some(node) = scene.nodes.get_mut(&node_id)
@@ -1179,7 +1187,17 @@ fn paint_text_edit(
                 ctx.set_paint(props.caret_color);
                 ctx.fill_rect(&caret_rect);
             } else {
-                let fallback = Rect::new(0.0, 0.0, 1.5, f64::from(props.font_size * 1.25));
+                let caret_x = match props.align {
+                    TextAlign::Start => 0.0,
+                    TextAlign::Center => (inner_w * 0.5 - 0.75).max(0.0),
+                    TextAlign::End => (inner_w - 1.5).max(0.0),
+                };
+                let fallback = Rect::new(
+                    caret_x,
+                    0.0,
+                    caret_x + 1.5,
+                    f64::from(props.font_size * 1.25),
+                );
                 ctx.set_transform(transform * Affine::translate((origin.x, origin.y)));
                 ctx.set_paint(props.caret_color);
                 ctx.fill_rect(&fallback);

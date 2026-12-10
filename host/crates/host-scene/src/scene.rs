@@ -20,9 +20,10 @@ use crate::attrs::{
     TextProps, apply_a11y_attr, parse_a11y_announce, parse_align, parse_align_self, parse_bool,
     parse_color, parse_dimension, parse_edges, parse_elevation_border, parse_f32, parse_fill_rule,
     parse_gradient, parse_grid_columns, parse_image_fit, parse_inset, parse_justify,
-    parse_length_pct_auto, parse_pick, parse_shadows, parse_shape_bars, parse_signed_edges,
-    parse_state_inherit, parse_stroke_cap, parse_stroke_dash, parse_stroke_join,
-    parse_stroke_scaling, parse_transform, parse_transitions, resolve_font_stack,
+    parse_length_pct_auto, parse_max_length, parse_pick, parse_selection_range, parse_shadows,
+    parse_shape_bars, parse_signed_edges, parse_state_inherit, parse_stroke_cap, parse_stroke_dash,
+    parse_stroke_join, parse_stroke_scaling, parse_transform, parse_transitions,
+    parse_wheel_policy, resolve_font_stack,
 };
 use crate::buffer::{BufferErrorCode, PreparedBuffer};
 use crate::canvas::{
@@ -35,7 +36,7 @@ use crate::types::{
     A11yAnnouncement, A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, EdgeWidths,
     FillRule, GridColumns, ImageFit, InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId,
     NodeKind, PickMode, PointerButton, PointerKind, SceneEvent, ScrollAxis, ShapeKind, TextAlign,
-    TextWrap, Transform2D,
+    TextWrap, Transform2D, WheelPolicy,
 };
 use crate::viewport::{
     GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, Motion, ViewportChange, ViewportFrame,
@@ -1106,9 +1107,17 @@ impl Scene {
             }
             NodeKind::TextEdit => {
                 node.text_edit_props.value = text.to_owned();
+                let controlled_sel = node.text_edit_props.selection_range;
                 if let Some(edit) = node.text_edit.as_mut()
                     && edit.sync_controlled_value(text, &mut self.font_cx, &mut self.layout_cx)
                 {
+                    if let Some(range) = controlled_sel {
+                        let _ = edit.sync_controlled_selection(
+                            range,
+                            &mut self.font_cx,
+                            &mut self.layout_cx,
+                        );
+                    }
                     node.content_rev += 1;
                     let bounds = node.damage_bounds();
                     self.damage.mark_rect(bounds);
@@ -1943,6 +1952,11 @@ impl Scene {
                     node.invalidate_text_layout();
                     visual_changed = true;
                 }
+                if node.text_edit_props.align != align {
+                    node.text_edit_props.align = align;
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
+                    visual_changed = true;
+                }
             }
             "text-wrap" => {
                 let wrap = match value.trim() {
@@ -1980,11 +1994,16 @@ impl Scene {
                 }
             }
             "text-tabular" => {
-                let tabular = value.trim() == "true";
+                let tabular = parse_bool(value).unwrap_or(false);
                 if node.text_props.tabular != tabular {
                     node.text_props.tabular = tabular;
                     node.invalidate_text_layout();
                     layout_changed = true;
+                    visual_changed = true;
+                }
+                if node.text_edit_props.tabular != tabular {
+                    node.text_edit_props.tabular = tabular;
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
                     visual_changed = true;
                 }
             }
@@ -2095,8 +2114,32 @@ impl Scene {
             // --- Text-edit attrs ---
             "value" | "edit-value" => {
                 node.text_edit_props.value = value.to_owned();
+                let controlled_sel = node.text_edit_props.selection_range;
                 if let Some(edit) = node.text_edit.as_mut()
                     && edit.sync_controlled_value(value, &mut self.font_cx, &mut self.layout_cx)
+                {
+                    if let Some(range) = controlled_sel {
+                        let _ = edit.sync_controlled_selection(
+                            range,
+                            &mut self.font_cx,
+                            &mut self.layout_cx,
+                        );
+                    }
+                    visual_changed = true;
+                }
+            }
+            "max-length" => {
+                let cap = parse_max_length(value);
+                if node.text_edit_props.max_length != cap {
+                    node.text_edit_props.max_length = cap;
+                    apply_node_text_edit_props(node, &mut self.font_cx, &mut self.layout_cx);
+                }
+            }
+            "selection-range" => {
+                let range = parse_selection_range(value);
+                node.text_edit_props.selection_range = range;
+                if let (Some(edit), Some(r)) = (node.text_edit.as_mut(), range)
+                    && edit.sync_controlled_selection(r, &mut self.font_cx, &mut self.layout_cx)
                 {
                     visual_changed = true;
                 }
@@ -2187,6 +2230,9 @@ impl Scene {
             "pick" => {
                 // Takes effect on the next hit test; nothing repaints.
                 node.input_props.pick = parse_pick(value).unwrap_or_default();
+            }
+            "wheel-policy" => {
+                node.input_props.wheel_policy = parse_wheel_policy(value);
             }
 
             _ => {}
@@ -3241,6 +3287,13 @@ impl Scene {
                         &mut self.font_cx,
                         &mut self.layout_cx,
                     );
+                    if let Some((anchor, focus)) = edit.take_selection_change() {
+                        self.events.push(SceneEvent::SelectionChange {
+                            node: focus_target,
+                            anchor,
+                            focus,
+                        });
+                    }
                 }
                 let bounds = node.damage_bounds();
                 self.damage.mark_rect(bounds);
@@ -3358,6 +3411,13 @@ impl Scene {
                     &mut self.font_cx,
                     &mut self.layout_cx,
                 );
+                if let Some((anchor, focus)) = edit.take_selection_change() {
+                    self.events.push(SceneEvent::SelectionChange {
+                        node: target,
+                        anchor,
+                        focus,
+                    });
+                }
             }
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
@@ -4360,6 +4420,7 @@ impl Scene {
         }
 
         let mut text_changed: Option<String> = None;
+        let mut selection_changed: Option<(usize, usize)> = None;
         if let Some(node) = self.nodes.get_mut(&focused)
             && node.kind == NodeKind::TextEdit
         {
@@ -4433,6 +4494,9 @@ impl Scene {
                     }
                     _ => {}
                 }
+                if touched {
+                    selection_changed = edit.take_selection_change();
+                }
             }
             if touched {
                 self.damage.mark_rect(bounds);
@@ -4443,6 +4507,13 @@ impl Scene {
             self.events.push(SceneEvent::TextInput {
                 node: focused,
                 text,
+            });
+        }
+        if let Some((anchor, focus)) = selection_changed {
+            self.events.push(SceneEvent::SelectionChange {
+                node: focused,
+                anchor,
+                focus,
             });
         }
         self.events.push(SceneEvent::KeyDown {
@@ -4495,12 +4566,20 @@ impl Scene {
             && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
         {
             let committed = edit.committed_text();
+            let selection_changed = edit.take_selection_change();
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
             self.events.push(SceneEvent::TextInput {
                 node: focused,
                 text: committed,
             });
+            if let Some((anchor, focus)) = selection_changed {
+                self.events.push(SceneEvent::SelectionChange {
+                    node: focused,
+                    anchor,
+                    focus,
+                });
+            }
         }
     }
 
@@ -4531,12 +4610,20 @@ impl Scene {
         let edit = node.text_edit.as_mut()?;
         let cut = edit.cut_selected_text(&mut self.font_cx, &mut self.layout_cx)?;
         let committed = edit.committed_text();
+        let selection_changed = edit.take_selection_change();
         let bounds = node.damage_bounds();
         self.damage.mark_rect(bounds);
         self.events.push(SceneEvent::TextInput {
             node: focused,
             text: committed,
         });
+        if let Some((anchor, focus)) = selection_changed {
+            self.events.push(SceneEvent::SelectionChange {
+                node: focused,
+                anchor,
+                focus,
+            });
+        }
         Some(cut)
     }
 
@@ -4559,12 +4646,20 @@ impl Scene {
             && edit.insert_str(text, &mut self.font_cx, &mut self.layout_cx)
         {
             let committed = edit.committed_text();
+            let selection_changed = edit.take_selection_change();
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
             self.events.push(SceneEvent::TextInput {
                 node: focused,
                 text: committed,
             });
+            if let Some((anchor, focus)) = selection_changed {
+                self.events.push(SceneEvent::SelectionChange {
+                    node: focused,
+                    anchor,
+                    focus,
+                });
+            }
             return true;
         }
         false
@@ -4580,8 +4675,16 @@ impl Scene {
         }
         if let Some(edit) = node.text_edit.as_mut() {
             edit.select_all(&mut self.font_cx, &mut self.layout_cx);
+            let selection_changed = edit.take_selection_change();
             let bounds = node.damage_bounds();
             self.damage.mark_rect(bounds);
+            if let Some((anchor, focus)) = selection_changed {
+                self.events.push(SceneEvent::SelectionChange {
+                    node: id,
+                    anchor,
+                    focus,
+                });
+            }
             return true;
         }
         false
@@ -4663,9 +4766,17 @@ impl Scene {
         };
         if let Some(edit) = node.text_edit.as_mut() {
             let changed = edit.ime_end_composition(&mut self.font_cx, &mut self.layout_cx);
+            let selection_changed = edit.take_selection_change();
             if changed {
                 let bounds = node.damage_bounds();
                 self.damage.mark_rect(bounds);
+            }
+            if let Some((anchor, focus)) = selection_changed {
+                self.events.push(SceneEvent::SelectionChange {
+                    node: target,
+                    anchor,
+                    focus,
+                });
             }
         }
     }
@@ -4731,11 +4842,60 @@ impl Scene {
     /// `Shift` to swap axes.
     /// Over an interactive `prim-canvas` the wheel zooms (`wheel:zoom`, or
     /// `Ctrl` with `wheel:ctrl-zoom`) or pans (`wheel:scroll`) it instead.
+    /// When the focused node (or an ancestor) opts into
+    /// `wheel-policy="capture-when-focused"` and the pointer hits inside its
+    /// subtree, emits `SceneEvent::Wheel` and consumes the wheel before scroll
+    /// container fallthrough.
     pub fn wheel(&mut self, x_dip: f32, y_dip: f32, dx_dip: f32, dy_dip: f32, mods: Modifiers) {
-        if self.input_open() && self.canvas_wheel(x_dip, y_dip, dx_dip, dy_dip, mods) {
+        if !self.input_open() {
+            return;
+        }
+        if self.canvas_wheel(x_dip, y_dip, dx_dip, dy_dip, mods) {
+            return;
+        }
+        if self.focused_wheel(x_dip, y_dip, dx_dip, dy_dip, mods) {
             return;
         }
         self.scroll(x_dip, y_dip, dx_dip, dy_dip);
+    }
+
+    fn focused_wheel(
+        &mut self,
+        x_dip: f32,
+        y_dip: f32,
+        dx_dip: f32,
+        dy_dip: f32,
+        mods: Modifiers,
+    ) -> bool {
+        let Some(focused) = self.focused else {
+            return false;
+        };
+        if !self.is_live_in_tree(focused)
+            || !self
+                .nodes
+                .get(&focused)
+                .is_some_and(SceneNode::is_focus_eligible)
+        {
+            return false;
+        }
+        let Some(capture_node) = self.find_ancestor(focused, |n| {
+            n.is_enabled() && n.input_props.wheel_policy == WheelPolicy::CaptureWhenFocused
+        }) else {
+            return false;
+        };
+        let Some(hit) = self.hit_test(x_dip, y_dip) else {
+            return false;
+        };
+        if self.find_ancestor(hit, |n| n.id == capture_node).is_none() {
+            return false;
+        }
+        self.events.push(SceneEvent::Wheel {
+            node: capture_node,
+            dx: dx_dip,
+            dy: dy_dip,
+            mods,
+        });
+        true
     }
 
     /// Scroll the nearest `prim-scroll` ancestor of the node under the

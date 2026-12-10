@@ -3995,6 +3995,26 @@ impl SceneHost {
                         payload: text,
                     });
                 }
+                SceneEvent::SelectionChange {
+                    node,
+                    anchor,
+                    focus,
+                } => {
+                    self.pending_wire_events.push(SceneWireEvent {
+                        node: node.0 as WireKey,
+                        event: "selection-change",
+                        payload: format!("{anchor},{focus}"),
+                    });
+                }
+                SceneEvent::Wheel { node, dx, dy, mods } => {
+                    if !is_effectively_disabled(&self.scene, node) {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "wheel",
+                            payload: format!("{dx},{dy},{}", format_mods_plus(mods)),
+                        });
+                    }
+                }
                 SceneEvent::Scroll {
                     node,
                     x,
@@ -4139,6 +4159,8 @@ impl SceneHost {
             | SceneEvent::KeyDown { node, .. }
             | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
+            | SceneEvent::SelectionChange { node, .. }
+            | SceneEvent::Wheel { node, .. }
             | SceneEvent::Scroll { node, .. }
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
@@ -4323,6 +4345,8 @@ impl SceneHost {
             | SceneEvent::KeyDown { node, .. }
             | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
+            | SceneEvent::SelectionChange { node, .. }
+            | SceneEvent::Wheel { node, .. }
             | SceneEvent::Scroll { node, .. }
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
@@ -5093,6 +5117,8 @@ impl SceneHost {
             | SceneEvent::KeyDown { node, .. }
             | SceneEvent::KeyUp { node, .. }
             | SceneEvent::TextInput { node, .. }
+            | SceneEvent::SelectionChange { node, .. }
+            | SceneEvent::Wheel { node, .. }
             | SceneEvent::Scroll { node, .. }
             | SceneEvent::A11yAction { node, .. }
             | SceneEvent::Mark { node, .. }
@@ -5281,6 +5307,23 @@ fn format_mods(mods: Modifiers) -> String {
         mod_parts.push("meta");
     }
     mod_parts.join(",")
+}
+
+fn format_mods_plus(mods: Modifiers) -> String {
+    let mut mod_parts = Vec::with_capacity(4);
+    if mods.ctrl {
+        mod_parts.push("ctrl");
+    }
+    if mods.alt {
+        mod_parts.push("alt");
+    }
+    if mods.shift {
+        mod_parts.push("shift");
+    }
+    if mods.meta {
+        mod_parts.push("meta");
+    }
+    mod_parts.join("+")
 }
 
 fn format_key_payload(key: &SceneKey, mods: Modifiers) -> String {
@@ -5615,8 +5658,8 @@ fn default_attr_value(key: &str) -> &'static str {
         "layout-pos" => "relative",
         "layout-inset" => ",,,",
         "clip" | "multiline" | "edit-multiline" | "read-only" | "edit-read-only" | "focusable"
-        | "a11y-disabled" | "a11y-read-only" | "a11y-invalid" | "a11y-landmark"
-        | "a11y-required" => "false",
+        | "text-tabular" | "a11y-disabled" | "a11y-read-only" | "a11y-invalid"
+        | "a11y-landmark" | "a11y-required" => "false",
         "enabled" | "edit-enabled" => "true",
         "cursor" => "default",
         "capture-pointer" => "none",
@@ -7036,6 +7079,64 @@ mod token_engine_tests {
                 .iter()
                 .any(|ev| ev.event == "key-down"),
             "F6 landmark cycling must be host-internal without emitting key-down"
+        );
+    }
+
+    #[test]
+    fn scene_host_forwards_selection_change_and_focused_wheel_wire_events() {
+        let mut tree = Tree::new();
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-scroll")
+            .attr(1, "scroll-axis", Some("y"))
+            .attr(1, "layout-w", Some("300"))
+            .attr(1, "layout-h", Some("100"));
+        cmd.element(2, 1, 0, "prim-box")
+            .attr(2, "layout-dir", Some("column"))
+            .attr(2, "layout-w", Some("300"))
+            .attr(2, "layout-h", Some("300"));
+        cmd.element(3, 2, 0, "prim-text-edit")
+            .attr(3, "layout-w", Some("200"))
+            .attr(3, "layout-h", Some("36"))
+            .attr(3, "value", Some("1234"))
+            .attr(3, "wheel-policy", Some("capture-when-focused"));
+        cmd.apply(&mut tree).unwrap();
+
+        let root_key = tree.key(1).unwrap();
+        let edit_wire = tree.key(3).unwrap();
+        let edit_node = NodeId(edit_wire as u64);
+
+        let mut host = SceneHost::new(null_mut(), false, "Selection & Wheel Wire Test");
+        host.sync_wire_tree(&tree, root_key).unwrap();
+        host.scene_mut().layout(300.0, 100.0, 1.0);
+        host.drain_wire_events();
+
+        assert!(host.scene_mut().set_focus(Some(edit_node)));
+        assert!(host.scene_mut().select_all_text(edit_node));
+        host.scene_mut().wheel(
+            50.0,
+            18.0,
+            0.0,
+            -48.0,
+            host_scene::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..host_scene::Modifiers::default()
+            },
+        );
+        host.collect_scene_events();
+        let wire_events = host.drain_wire_events();
+
+        assert!(
+            wire_events.iter().any(|ev| {
+                ev.node == edit_wire && ev.event == "selection-change" && ev.payload == "0,4"
+            }),
+            "expected selection-change wire event 0,4, got {wire_events:?}"
+        );
+        assert!(
+            wire_events.iter().any(|ev| {
+                ev.node == edit_wire && ev.event == "wheel" && ev.payload == "0,-48,ctrl+shift"
+            }),
+            "expected wheel wire event 0,-48,ctrl+shift, got {wire_events:?}"
         );
     }
 }
