@@ -1274,7 +1274,7 @@ FluentDataGrid := [].{
 				Engine.attr("layout-sticky", "top"),
 				Engine.attr("fill", "@grid.header.bg"),
 				Engine.attr("border-color", "@grid.line"),
-				Engine.attr("border-width", "0 0 1 0"),
+				Engine.attr("border-width", "0,0,1,0"),
 				Engine.attr("a11y-role", "header"),
 				Engine.attr("spec-kind", "grid-header-row"),
 			],
@@ -1359,7 +1359,9 @@ FluentDataGrid := [].{
 			Fixed(px) => Primitive.Layout.{ h: Px(px.max(64).to_f32()), w: Pct(100.0) }
 			AutoRows => {
 				footer_h = if (has_summary) row_h else 0.0
-				body_h = props.visible_rows.max(1).to_f32() * row_h + header_height + footer_h + 2.0
+				# Reserve border (2 DIP) + horizontal scrollbar gutter (12 DIP for `axis: Both, scrollbar: Gutter`)
+				# so every visible row and the sticky bottom summary footer render completely unobscured.
+				body_h = props.visible_rows.max(1).to_f32() * row_h + header_height + footer_h + 14.0
 				Primitive.Layout.{ h: Px(body_h), w: Pct(100.0) }
 			}
 		}
@@ -1587,7 +1589,7 @@ sticky_attrs_for_column = |ctrl_sig, cols, col_idx, has_multi_checkbox| {
 						}
 						$i = $i + 1
 					}
-					{ edge: Present("left"), inset: Present("0 auto 0 ${$left.to_str()}"), bg: Present("@grid.row.bg") }
+					{ edge: Present("left"), inset: Present("0,auto,0,${$left.to_str()}"), bg: Present("@grid.row.bg") }
 				}
 				PinRight => {
 					var $right = 0.0
@@ -1598,7 +1600,7 @@ sticky_attrs_for_column = |ctrl_sig, cols, col_idx, has_multi_checkbox| {
 						}
 						$i = $i + 1
 					}
-					{ edge: Present("right"), inset: Present("0 ${$right.to_str()} 0 auto"), bg: Present("@grid.row.bg") }
+					{ edge: Present("right"), inset: Present("0,${$right.to_str()},0,auto"), bg: Present("@grid.row.bg") }
 				}
 			}
 		},
@@ -1634,7 +1636,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 					Engine.attr("layout-align", "center"),
 					Engine.attr("layout-justify", "center"),
 					Engine.attr("layout-sticky", "left"),
-					Engine.attr("layout-inset", "0 auto 0 0"),
+					Engine.attr("layout-inset", "0,auto,0,0"),
 					Engine.attr("fill", "@grid.header.bg"),
 					Engine.attr("a11y-role", "column-header"),
 					Engine.attr("a11y-name", "Select all"),
@@ -1785,8 +1787,8 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 							Engine.attr("layout-pad", "8"),
 							Engine.attr("layout-gap", "6"),
 							Engine.attr("layout-w", "200"),
-							Engine.attr("fill", "@surface.flyout"),
-							Engine.attr("border-color", "@stroke.surface-flyout"),
+							Engine.attr("fill", "@card.elevated"),
+							Engine.attr("border-color", "@stroke.surface.flyout"),
 							Engine.attr("border-width", "1"),
 							Engine.attr("radius", "6"),
 						],
@@ -1857,7 +1859,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 			}
 		sticky_a = sticky_attrs_for_column(ctrl_sig, col_meta, col_idx, has_multi_checkbox)
 		border_r = match props.grid_lines {
-			Vertical | Both => "0 1 0 0"
+			Vertical | Both => "0,1,0,0"
 			NoGridLines | Horizontal => "0"
 		}
 		header_cell = Engine.element(
@@ -1867,7 +1869,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 				Engine.attr("spec-col-key", col_key),
 				Engine.attr("layout-dir", "row"),
 				Engine.attr("layout-align", "center"),
-				Engine.attr("layout-pad", "0 4 0 12"),
+				Engine.attr("layout-pad", "0,4,0,8"),
 				Engine.attr("layout-gap", "4"),
 				Engine.attr("layout-h", "100%"),
 				Engine.attr("layout-min-w", "0"),
@@ -1936,7 +1938,7 @@ build_summary_row = |props, ctrl_sig, tracks_sig, col_meta, has_multi_checkbox| 
 				[
 					Engine.attr("layout-dir", "row"),
 					Engine.attr("layout-align", "center"),
-					Engine.attr("layout-pad", "0 12"),
+					Engine.attr("layout-pad", "0,8"),
 					Engine.attr("fill", "@grid.header.bg"),
 				].concat(sticky_a),
 				text_elem,
@@ -1954,7 +1956,7 @@ build_summary_row = |props, ctrl_sig, tracks_sig, col_meta, has_multi_checkbox| 
 			Engine.attr("layout-sticky", "bottom"),
 			Engine.attr("fill", "@grid.header.bg"),
 			Engine.attr("border-color", "@grid.line"),
-			Engine.attr("border-width", "1 0 0 0"),
+			Engine.attr("border-width", "1,0,0,0"),
 			Engine.attr("spec-kind", "grid-summary-row"),
 			Engine.attr("a11y-role", "group"),
 			Engine.attr("a11y-name", "Summary"),
@@ -2031,7 +2033,7 @@ build_grid_row = |props, key, row, row_key_fn, row_name_opt, on_row_reorder_opt,
 					Engine.attr("layout-align", "center"),
 					Engine.attr("layout-justify", "center"),
 					Engine.attr("layout-sticky", "left"),
-					Engine.attr("layout-inset", "0 auto 0 0"),
+					Engine.attr("layout-inset", "0,auto,0,0"),
 					Engine.attr("fill", "@grid.row.bg"),
 					Engine.attr("cursor", "pointer"),
 					Engine.attr("a11y-role", "cell"),
@@ -2075,7 +2077,7 @@ build_grid_row = |props, key, row, row_key_fn, row_name_opt, on_row_reorder_opt,
 	}
 
 	row_border_w = match props.grid_lines {
-		Horizontal | Both => "0 0 1 0"
+		Horizontal | Both => "0,0,1,0"
 		NoGridLines | Vertical => "0"
 	}
 
@@ -2368,7 +2370,11 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 				[
 					Engine.element(
 						"prim-text",
-						[Engine.attr("font-family", "Segoe Fluent Icons"), Engine.attr("font-size", "14")],
+						[
+							Engine.attr("font-family", "Segoe Fluent Icons"),
+							Engine.attr("font-size", "14"),
+							Engine.attr_s("color", chk_sig.map(|on| if (on) "@accent.default" else "@text.secondary")),
+						],
 						[Engine.text_s(chk_sig.map(|on| if (on) "\u(E73A)" else "\u(E739)"))],
 					),
 				],
@@ -2386,7 +2392,7 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 
 	sticky_a = sticky_attrs_for_column(ctrl_sig, col_meta, col_idx, has_multi_checkbox)
 	rest_border_w = match props.grid_lines {
-		Vertical | Both => "0 1 0 0"
+		Vertical | Both => "0,1,0,0"
 		NoGridLines | Horizontal => "0"
 	}
 	(border_color_sig, border_width_sig, cell_fill_sig) =
@@ -2395,7 +2401,7 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 				{ active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
 					|{ active, invalid }|
 						if invalid {
-							"@system.critical"
+							"@text.critical"
 						} else if active {
 							"@grid.cell.focus"
 						} else {
@@ -2408,7 +2414,7 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 				{ active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
 					|{ active, invalid }|
 						if invalid {
-							"@system.critical-bg"
+							"@badge.critical.fill"
 						} else if active {
 							"@grid.cell.selected"
 						} else {
@@ -2431,7 +2437,7 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 		Engine.attr("spec-cell-editable", if (editable) "true" else "false"),
 		Engine.attr("layout-dir", "row"),
 		Engine.attr("layout-align", "center"),
-		Engine.attr("layout-pad", "0 12"),
+		Engine.attr("layout-pad", "0,8"),
 		Engine.attr("layout-h", "100%"),
 		Engine.attr("layout-min-w", "0"),
 		Engine.attr("overflow", "clip"),
@@ -2505,7 +2511,7 @@ render_inline_text_editor = |heading, placeholder, draft_sig, controller, on_com
 			Engine.attr("placeholder", placeholder),
 			Engine.attr("layout-w", "100%"),
 			Engine.attr("layout-h", "26"),
-			Engine.attr("fill", "@field.bg"),
+			Engine.attr("fill", "@control.input-active"),
 			Engine.attr("border-color", "@accent.default"),
 			Engine.attr("border-width", "1"),
 			Engine.attr("radius", "4"),
@@ -2528,7 +2534,7 @@ render_inline_choice_editor = |heading, options, current_sig, key, row, controll
 		|opt| Engine.element(
 			"prim-box",
 			[
-				Engine.attr("layout-pad", "2 6"),
+				Engine.attr("layout-pad", "2,6"),
 				Engine.attr("radius", "4"),
 				Engine.attr("cursor", "pointer"),
 				Engine.attr_s("fill", current_sig.map(|cur| if (cur == opt.key or cur == opt.label) "@accent.default" else "@subtle.secondary")),
@@ -2592,7 +2598,7 @@ render_text_cell = |value_sig, has_tone, tone_sig, has_pres, pres_sig, align, nu
 	inner =
 		if has_pres {
 			pill_bg_sig = { tone: tone_sig, pres: pres_sig }.Engine.Signal.map(|{ tone, pres }| presentation_fill_token(tone, pres))
-			pad_sig = pres_sig.map(|p| if (p == Plain) "0" else "2 8")
+			pad_sig = pres_sig.map(|p| if (p == Plain) "0" else "2,8")
 			rad_sig = pres_sig.map(|p| if (p == Plain) "0" else "10")
 			Engine.element(
 				"prim-box",
@@ -2624,10 +2630,10 @@ tone_token : FluentDataGrid.SemanticTone -> Str
 tone_token = |tone| match tone {
 	Primary => "@text.primary"
 	Secondary => "@text.secondary"
-	Accent => "@accent.text"
-	Positive => "@system.success"
-	Warning => "@system.caution"
-	Critical => "@system.critical"
+	Accent => "@text.accent"
+	Positive => "@text.success"
+	Warning => "@text.warning"
+	Critical => "@text.critical"
 }
 
 presentation_fill_token : FluentDataGrid.SemanticTone, FluentDataGrid.CellPresentation -> Str
@@ -2635,9 +2641,9 @@ presentation_fill_token = |tone, pres| match pres {
 	Plain => "#00000000"
 	Pill =>
 		match tone {
-			Positive => "@system.success-bg"
-			Warning => "@system.caution-bg"
-			Critical => "@system.critical-bg"
+			Positive => "@badge.success.fill"
+			Warning => "@badge.warning.fill"
+			Critical => "@badge.critical.fill"
 			Accent => "@subtle.secondary"
 			Primary | Secondary => "@subtle.secondary"
 		}

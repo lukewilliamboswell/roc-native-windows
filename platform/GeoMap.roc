@@ -175,6 +175,24 @@ GeoMap := [].{
 			NoTableTwin => props.height
 			SplitTableTwin(_) => Fill
 		}
+		effective_scale_bar = match props.scale_bar {
+			NoScaleBar => NoScaleBar
+			ScaleBar(sb) =>
+				if !props.attribution.is_empty() and sb.anchor == BottomRight and sb.margin_y < 50.0 {
+					ScaleBar(
+						Primitive.ScaleBarSpec.{
+							meters_per_world_unit: sb.meters_per_world_unit,
+							units: sb.units,
+							anchor: sb.anchor,
+							margin_x: sb.margin_x,
+							margin_y: sb.margin_y + 38.0,
+							max_width_dip: sb.max_width_dip,
+						},
+					)
+				} else {
+					ScaleBar(sb)
+				}
+		}
 		canvas_elem = Canvas.view(
 			{
 				description: props.description,
@@ -183,7 +201,7 @@ GeoMap := [].{
 				world: props.world,
 				fit: props.fit,
 				y_axis: props.y_axis,
-				scale_bar: Engine.const(props.scale_bar),
+				scale_bar: Engine.const(effective_scale_bar),
 				reference: effective_canvas_ref,
 				a11y_threshold: props.a11y_threshold,
 				test_id: props.test_id,

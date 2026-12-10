@@ -436,12 +436,12 @@ FluentCollections := [].{
 												Engine.attr_s("spec-row-key", g_key),
 												Engine.attr("layout-dir", "row"),
 												Engine.attr("layout-align", "center"),
-												Engine.attr("layout-pad", "0 12"),
+												Engine.attr("layout-pad", "0,12"),
 												Engine.attr("layout-h", row_h.to_str()),
 												Engine.attr("layout-w", "100%"),
 												Engine.attr("fill", "@grid.header.bg"),
 												Engine.attr("border-color", "@grid.line"),
-												Engine.attr("border-width", "0 0 1 0"),
+												Engine.attr("border-width", "0,0,1,0"),
 												Engine.attr("a11y-role", "group"),
 												Engine.attr_s("a11y-name", g_label),
 											],
@@ -537,7 +537,7 @@ FluentCollections := [].{
 												Engine.attr("hover-fill", "@grid.row.hover"),
 												Engine.attr("cursor", "pointer"),
 												Engine.attr("border-color", "@grid.line"),
-												Engine.attr("border-width", "0 0 1 0"),
+												Engine.attr("border-width", "0,0,1,0"),
 												Engine.attr("a11y-role", if (is_table) "row" else "list-item"),
 												Engine.attr_s("a11y-name", r_name),
 												Engine.attr_s("a11y-selected", r_selected.map(bool_word)),
@@ -831,7 +831,7 @@ FluentCollections := [].{
 								),
 								Engine.attr("layout-dir", "row"),
 								Engine.attr("layout-align", "center"),
-								Engine.attr("layout-pad", "0 8 0 4"),
+								Engine.attr("layout-pad", "0,8,0,4"),
 								Engine.attr("layout-gap", "4"),
 								Engine.attr("layout-h", row_h.to_str()),
 								Engine.attr("layout-w", "100%"),
@@ -1087,7 +1087,7 @@ FluentCollections := [].{
 								Engine.attr("hover-fill", "@grid.row.hover"),
 								Engine.attr("cursor", "pointer"),
 								Engine.attr("border-color", "@grid.line"),
-								Engine.attr("border-width", "0 0 1 0"),
+								Engine.attr("border-width", "0,0,1,0"),
 								Engine.attr("a11y-role", "row"),
 								Engine.attr_s("a11y-name", r_name),
 								Engine.attr_s("a11y-level", entry_sig.map(|e| (e.row.depth + 1).to_str())),
@@ -1610,7 +1610,7 @@ build_column_header_bar = |columns, tracks, sort_l, on_sort, enabled_l| {
 				Engine.attr("spec-col-key", col_key),
 				Engine.attr("layout-dir", "row"),
 				Engine.attr("layout-align", "center"),
-				Engine.attr("layout-pad", "0 12"),
+				Engine.attr("layout-pad", "0,8"),
 				Engine.attr("layout-gap", "4"),
 				Engine.attr("layout-h", "100%"),
 				Engine.attr("layout-min-w", "0"),
@@ -1660,7 +1660,7 @@ build_column_header_bar = |columns, tracks, sort_l, on_sort, enabled_l| {
 			Engine.attr("layout-sticky", "top"),
 			Engine.attr("fill", "@grid.header.bg"),
 			Engine.attr("border-color", "@grid.line"),
-			Engine.attr("border-width", "0 0 1 0"),
+			Engine.attr("border-width", "0,0,1,0"),
 			Engine.attr("a11y-role", "header"),
 		],
 		$cells,
@@ -1741,7 +1741,7 @@ build_list_row_cells = |columns, item_sig, selected_sig, is_table| {
 				[
 					Engine.attr("layout-dir", "row"),
 					Engine.attr("layout-align", "center"),
-					Engine.attr("layout-pad", if (c_idx == 0) "0 12 0 4" else "0 12"),
+					Engine.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,8"),
 					Engine.attr("layout-gap", "6"),
 					Engine.attr("layout-h", "100%"),
 					Engine.attr("layout-min-w", "0"),
@@ -1820,7 +1820,7 @@ build_tree_grid_cells = |columns, entry_sig, selected_sig, toggle_click| {
 				[
 					Engine.attr("layout-dir", "row"),
 					Engine.attr("layout-align", "center"),
-					Engine.attr("layout-pad", if (c_idx == 0) "0 12 0 4" else "0 12"),
+					Engine.attr("layout-pad", if (c_idx == 0) "0,8,0,4" else "0,8"),
 					Engine.attr("layout-gap", "4"),
 					Engine.attr("layout-h", "100%"),
 					Engine.attr("layout-min-w", "0"),
@@ -1889,7 +1889,7 @@ render_styled_cell = |cell_sig, align, numerals| {
 				"prim-box",
 				[
 					Engine.attr_s("fill", cell_sig.map(|c| presentation_fill_token(c.tone, c.presentation))),
-					Engine.attr_s("layout-pad", cell_sig.map(|c| if (c.presentation == Plain) "0" else "2 8")),
+					Engine.attr_s("layout-pad", cell_sig.map(|c| if (c.presentation == Plain) "0" else "2,8")),
 					Engine.attr_s("radius", cell_sig.map(|c| if (c.presentation == Plain) "0" else "10")),
 					Engine.attr("layout-min-w", "0"),
 				],
@@ -1916,10 +1916,10 @@ tone_token : FluentCollections.SemanticTone -> Str
 tone_token = |tone| match tone {
 	Primary => "@text.primary"
 	Secondary => "@text.secondary"
-	Accent => "@accent.text"
-	Positive => "@system.success"
-	Warning => "@system.caution"
-	Critical => "@system.critical"
+	Accent => "@text.accent"
+	Positive => "@text.success"
+	Warning => "@text.warning"
+	Critical => "@text.critical"
 }
 
 presentation_fill_token : FluentCollections.SemanticTone, FluentCollections.CellPresentation -> Str
@@ -1927,9 +1927,9 @@ presentation_fill_token = |tone, pres| match pres {
 	Plain => "#00000000"
 	Pill =>
 		match tone {
-			Positive => "@system.success-bg"
-			Warning => "@system.caution-bg"
-			Critical => "@system.critical-bg"
+			Positive => "@badge.success.fill"
+			Warning => "@badge.warning.fill"
+			Critical => "@badge.critical.fill"
 			Accent | Primary | Secondary => "@subtle.secondary"
 		}
 	Heat1 => "#0078D414"

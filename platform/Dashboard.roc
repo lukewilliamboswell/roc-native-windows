@@ -5444,8 +5444,8 @@ size_spec_dim = |spec| match spec {
 
 trend_arrow : Dashboard.TrendDirection -> Str
 trend_arrow = |dir| match dir {
-	Up => "\u(2197)"
-	Down => "\u(2198)"
+	Up => "\u(2191)"
+	Down => "\u(2193)"
 	Flat => "\u(2192)"
 }
 
