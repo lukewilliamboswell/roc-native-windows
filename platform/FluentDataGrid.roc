@@ -1266,30 +1266,38 @@ FluentDataGrid := [].{
 			)
 
 		rows_elem = match props.source {
-			TableSource(src) => {
-				win_sig = match src.window_override {
-					VirtualWindow => ctrl_sig.map(|ctrl| ctrl.window())
-					FixedWindow(sig) => sig
+			TableSource(src) =>
+				match src.window_override {
+					VirtualWindow =>
+						Engine.table_view_counted(
+							src.table,
+							{ query: src.query, plan: src.plan, window: ctrl_sig.map(|ctrl| ctrl.window()) },
+							"virtual-count",
+							row_builder(src.row_key, src.row_name, Ignore),
+						)
+					FixedWindow(sig) =>
+						Engine.table_view(
+							src.table,
+							{ query: src.query, plan: src.plan, window: sig },
+							row_builder(src.row_key, src.row_name, Ignore),
+						)
 				}
-				Engine.table_view_counted(
-					src.table,
-					{ query: src.query, plan: src.plan, window: win_sig },
-					"virtual-count",
-					row_builder(src.row_key, src.row_name, Ignore),
-				)
-			}
-			OrderedSource(src) => {
-				win_sig = match src.window_override {
-					VirtualWindow => ctrl_sig.map(|ctrl| ctrl.window())
-					FixedWindow(sig) => sig
+			OrderedSource(src) =>
+				match src.window_override {
+					VirtualWindow =>
+						Engine.ordered_view_where_counted(
+							src.table,
+							{ query: src.query, keep: src.keep, window: ctrl_sig.map(|ctrl| ctrl.window()) },
+							"virtual-count",
+							row_builder(src.row_key, src.row_name, src.on_row_reorder),
+						)
+					FixedWindow(sig) =>
+						Engine.ordered_view_where(
+							src.table,
+							{ query: src.query, keep: src.keep, window: sig },
+							row_builder(src.row_key, src.row_name, src.on_row_reorder),
+						)
 				}
-				Engine.ordered_view_where_counted(
-					src.table,
-					{ query: src.query, keep: src.keep, window: win_sig },
-					"virtual-count",
-					row_builder(src.row_key, src.row_name, src.on_row_reorder),
-				)
-			}
 		}
 
 		scroll_height_layout = match props.height {
@@ -1303,8 +1311,8 @@ FluentDataGrid := [].{
 		}
 
 		window_start_sig = match props.source {
-			TableSource({ window_override: FixedWindow(sig), .. }) => sig.map(|w| w.start)
-			OrderedSource({ window_override: FixedWindow(sig), .. }) => sig.map(|w| w.start)
+			TableSource({ window_override: FixedWindow(_), .. }) => Engine.const(0.U64)
+			OrderedSource({ window_override: FixedWindow(_), .. }) => Engine.const(0.U64)
 			_ => ctrl_sig.map(|ctrl| ctrl.window_start())
 		}
 
@@ -2108,25 +2116,26 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 		},
 	)
 
-	# Value & feedback signals (populated for TextCell, empty for CustomCell).
-	(value_sig, tone_sig, pres_sig, feedback_sig) = match col.cell {
+	# Value & feedback signals (populated for TextCell, omitted for CustomCell / defaults
+	# so each row template stays well below roc-signals' 255 dynamic hole limit).
+	(is_text_cell, has_tone, has_pres, has_feedback, value_sig, tone_sig, pres_sig, feedback_sig) = match col.cell {
 		TextCell(tc) => {
 			v_sig = (tc.value)(key, row)
-			t_sig = match tc.tone {
-				DefaultTone => Engine.const(Primary)
-				Tone(fn) => fn(key, row)
+			(dyn_tone, t_sig) = match tc.tone {
+				DefaultTone => (Bool.False, Engine.const(Primary))
+				Tone(fn) => (Bool.True, fn(key, row))
 			}
-			p_sig = match tc.presentation {
-				DefaultPresentation => Engine.const(Plain)
-				Presentation(fn) => fn(key, row)
+			(dyn_pres, p_sig) = match tc.presentation {
+				DefaultPresentation => (Bool.False, Engine.const(Plain))
+				Presentation(fn) => (Bool.True, fn(key, row))
 			}
-			f_sig = match tc.feedback {
-				NoFeedback => Engine.const(Clear)
-				Feedback(fn) => fn(key, row)
+			(dyn_fb, f_sig) = match tc.feedback {
+				NoFeedback => (Bool.False, Engine.const(Clear))
+				Feedback(fn) => (Bool.True, fn(key, row))
 			}
-			(v_sig, t_sig, p_sig, f_sig)
+			(Bool.True, dyn_tone, dyn_pres, dyn_fb, v_sig, t_sig, p_sig, f_sig)
 		}
-		CustomCell(_) => (Engine.const(""), Engine.const(Primary), Engine.const(Plain), Engine.const(Clear))
+		CustomCell(_) => (Bool.False, Bool.False, Bool.False, Bool.False, Engine.const(""), Engine.const(Primary), Engine.const(Plain), Engine.const(Clear))
 	}
 
 	feedback_text_sig = feedback_sig.map(feedback_message)
@@ -2260,7 +2269,7 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 	# Display vs inline editor content inside cell.
 	display_elem = || match col.cell {
 		CustomCell(render) => render(key, row)
-		TextCell(_) => render_text_cell(value_sig, tone_sig, pres_sig, col.align, col.numerals)
+		TextCell(_) => render_text_cell(value_sig, has_tone, tone_sig, has_pres, pres_sig, col.align, col.numerals)
 	}
 
 	editor_elem = || match col.editor {
@@ -2308,43 +2317,48 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 		}
 
 	sticky_a = sticky_attrs_for_column(ctrl_sig, col_meta, col_idx, has_multi_checkbox)
-	border_color_sig = { active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
-		|{ active, invalid }|
-			if invalid {
-				"@system.critical"
-			} else if active {
-				"@grid.cell.focus"
-			} else {
-				"@grid.line"
-			},
-	)
-	border_width_sig = { active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
-		|{ active, invalid }|
-			if active or invalid {
-				"2"
-			} else {
-				match props.grid_lines {
-					Vertical | Both => "0 1 0 0"
-					NoGridLines | Horizontal => "0"
-				}
-			},
-	)
-	cell_fill_sig = { active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
-		|{ active, invalid }|
-			if invalid {
-				"@system.critical-bg"
-			} else if active {
-				"@grid.cell.selected"
-			} else {
-				"#00000000"
-			},
-	)
+	rest_border_w = match props.grid_lines {
+		Vertical | Both => "0 1 0 0"
+		NoGridLines | Horizontal => "0"
+	}
+	(border_color_sig, border_width_sig, cell_fill_sig) =
+		if has_feedback {
+			(
+				{ active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
+					|{ active, invalid }|
+						if invalid {
+							"@system.critical"
+						} else if active {
+							"@grid.cell.focus"
+						} else {
+							"@grid.line"
+						},
+				),
+				{ active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
+					|{ active, invalid }| if (active or invalid) "2" else rest_border_w,
+				),
+				{ active: is_active_sig, invalid: is_invalid_sig }.Engine.Signal.map(
+					|{ active, invalid }|
+						if invalid {
+							"@system.critical-bg"
+						} else if active {
+							"@grid.cell.selected"
+						} else {
+							"#00000000"
+						},
+				),
+			)
+		} else {
+			(
+				is_active_sig.map(|active| if (active) "@grid.cell.focus" else "@grid.line"),
+				is_active_sig.map(|active| if (active) "2" else rest_border_w),
+				is_active_sig.map(|active| if (active) "@grid.cell.selected" else "#00000000"),
+			)
+		}
 
 	var $cell_attrs = [
 		Engine.attr("spec-kind", "grid-cell"),
 		Engine.attr("spec-col-key", col.key),
-		Engine.attr_s("spec-cell-text", value_sig),
-		Engine.attr_s("spec-cell-feedback", feedback_text_sig),
 		Engine.attr_s("spec-cell-active", is_active_sig.map(|on| if (on) "true" else "false")),
 		Engine.attr("spec-cell-editable", if (editable) "true" else "false"),
 		Engine.attr("layout-dir", "row"),
@@ -2359,20 +2373,31 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 		Engine.attr_s("border-width", border_width_sig),
 		Engine.attr("a11y-role", "cell"),
 		Engine.attr("a11y-col-index", a11y_col_idx.to_str()),
-		Engine.attr_s("a11y-value", value_sig),
 		Engine.attr_s("a11y-stable-key", row_key_sig.map(|rk| "vcell:${grid_id}:${rk}:${a11y_col_idx.to_str()}")),
 		Engine.attr("a11y-actions", if (editable) "focus,select,click,set-value" else "focus,select,click"),
-		Engine.attr_presence("a11y-invalid", is_invalid_sig.map(|bad| if (bad) Present("true") else Absent)),
-		Engine.attr_presence("a11y-description", feedback_text_sig.map(|msg| if (msg.is_empty()) Absent else Present(msg))),
-		Engine.attr_presence("a11y-announce", feedback_text_sig.map(|msg| if (msg.is_empty()) Absent else Present(msg))),
 		Engine.on_click(cell_click_handler),
-		Engine.on("double-click", cell_dblclick_handler),
 		Engine.on("key-down", cell_key_handler),
-	].concat(cell_a11y_attrs)
-	if !editable {
+	]
+	if is_text_cell {
+		$cell_attrs = $cell_attrs.concat([
+			Engine.attr_s("spec-cell-text", value_sig),
+			Engine.attr_s("a11y-value", value_sig),
+		])
+	}
+	if has_feedback {
+		$cell_attrs = $cell_attrs.concat([
+			Engine.attr_s("spec-cell-feedback", feedback_text_sig),
+			Engine.attr_presence("a11y-invalid", is_invalid_sig.map(|bad| if (bad) Present("true") else Absent)),
+			Engine.attr_presence("a11y-description", feedback_text_sig.map(|msg| if (msg.is_empty()) Absent else Present(msg))),
+			Engine.attr_presence("a11y-announce", feedback_text_sig.map(|msg| if (msg.is_empty()) Absent else Present(msg))),
+		])
+	}
+	if editable {
+		$cell_attrs = $cell_attrs.append(Engine.on("double-click", cell_dblclick_handler))
+	} else {
 		$cell_attrs = $cell_attrs.append(Engine.attr("a11y-readonly", "true"))
 	}
-	$cell_attrs = $cell_attrs.concat(sticky_a)
+	$cell_attrs = $cell_attrs.concat(cell_a11y_attrs).concat(sticky_a)
 
 	Engine.element("prim-box", $cell_attrs, [cell_content])
 }
@@ -2447,17 +2472,49 @@ render_inline_choice_editor = |heading, options, current_sig, key, row, controll
 	)
 }
 
-render_text_cell : Signal(ctx, Str), Signal(ctx, FluentDataGrid.SemanticTone), Signal(ctx, FluentDataGrid.CellPresentation), [Start, Center, End], [Proportional, Tabular] -> Elem(ctx)
-render_text_cell = |value_sig, tone_sig, pres_sig, align, numerals| {
-	fg_sig = tone_sig.map(tone_token)
-	pill_bg_sig = { tone: tone_sig, pres: pres_sig }.Engine.Signal.map(|{ tone, pres }| presentation_fill_token(tone, pres))
-	pad_sig = pres_sig.map(|p| if (p == Plain) "0" else "2 8")
-	rad_sig = pres_sig.map(|p| if (p == Plain) "0" else "10")
+render_text_cell : Signal(ctx, Str), Bool, Signal(ctx, FluentDataGrid.SemanticTone), Bool, Signal(ctx, FluentDataGrid.CellPresentation), [Start, Center, End], [Proportional, Tabular] -> Elem(ctx)
+render_text_cell = |value_sig, has_tone, tone_sig, has_pres, pres_sig, align, numerals| {
 	justify = match align {
 		Start => "start"
 		Center => "center"
 		End => "end"
 	}
+	color_attr =
+		if has_tone {
+			Engine.attr_s("color", tone_sig.map(tone_token))
+		} else {
+			Engine.attr("color", "@text.primary")
+		}
+	text_elem = Engine.element(
+		"prim-text",
+		[
+			Engine.attr("text-style", "body"),
+			color_attr,
+			Engine.attr("text-align", align_word(align)),
+			Engine.attr("text-numerals", numerals_word(numerals)),
+			Engine.attr("text-wrap", "ellipsis"),
+			Engine.attr("layout-min-w", "0"),
+		],
+		[Engine.text_s(value_sig)],
+	)
+	inner =
+		if has_pres {
+			pill_bg_sig = { tone: tone_sig, pres: pres_sig }.Engine.Signal.map(|{ tone, pres }| presentation_fill_token(tone, pres))
+			pad_sig = pres_sig.map(|p| if (p == Plain) "0" else "2 8")
+			rad_sig = pres_sig.map(|p| if (p == Plain) "0" else "10")
+			Engine.element(
+				"prim-box",
+				[
+					Engine.attr_s("fill", pill_bg_sig),
+					Engine.attr_s("layout-pad", pad_sig),
+					Engine.attr_s("radius", rad_sig),
+					Engine.attr("layout-min-w", "0"),
+				],
+				[text_elem],
+			)
+		} else {
+			text_elem
+		}
 	Engine.element(
 		"prim-box",
 		[
@@ -2467,31 +2524,7 @@ render_text_cell = |value_sig, tone_sig, pres_sig, align, numerals| {
 			Engine.attr("layout-grow", "1"),
 			Engine.attr("layout-min-w", "0"),
 		],
-		[
-			Engine.element(
-				"prim-box",
-				[
-					Engine.attr_s("fill", pill_bg_sig),
-					Engine.attr_s("layout-pad", pad_sig),
-					Engine.attr_s("radius", rad_sig),
-					Engine.attr("layout-min-w", "0"),
-				],
-				[
-					Engine.element(
-						"prim-text",
-						[
-							Engine.attr("text-style", "body"),
-							Engine.attr_s("color", fg_sig),
-							Engine.attr("text-align", align_word(align)),
-							Engine.attr("text-numerals", numerals_word(numerals)),
-							Engine.attr("text-wrap", "ellipsis"),
-							Engine.attr("layout-min-w", "0"),
-						],
-						[Engine.text_s(value_sig)],
-					),
-				],
-			),
-		],
+		[inner],
 	)
 }
 

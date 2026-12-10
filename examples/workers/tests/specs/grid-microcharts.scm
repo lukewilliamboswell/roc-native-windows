@@ -6,5 +6,5 @@
     (commit-cell (data-grid "Stock counts"))
     (click (button "Analytics & Multi-select"))
     (expect-visible (test-id "enterprise-stock-grid"))
-    (expect-visible (text "Surplus"))
-    (expect-visible (text "Matched"))))
+    (expect-text (test-id "stock-status-1") "Surplus")
+    (expect-text (test-id "stock-status-2") "Matched")))

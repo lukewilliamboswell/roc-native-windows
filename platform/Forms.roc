@@ -220,7 +220,10 @@ Forms := [].{
 						fb_msg,
 						{
 							style: { text_style: "caption", align: Start, wrap: Wrap },
-							extra_attrs: [Engine.attr_s("color", props.feedback.map(|fb| FluentControls.feedback_color_token(fb)))],
+							extra_attrs: [
+								Engine.attr("spec-kind", "text"),
+								Engine.attr_s("color", props.feedback.map(|fb| FluentControls.feedback_color_token(fb))),
+							],
 						},
 					),
 				],

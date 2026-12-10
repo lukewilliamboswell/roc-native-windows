@@ -2414,7 +2414,10 @@ Dashboard := [].{
 						[
 							Primitive.static_text(
 								item_sig.map(|i| i.title),
-								{ style: Primitive.TextPaint.{ text_style: "body-strong", text_tone: "primary", wrap: Wrap } },
+								{
+									style: Primitive.TextPaint.{ text_style: "body-strong", text_tone: "primary", wrap: Wrap },
+									extra_attrs: [Engine.attr("spec-kind", "text")],
+								},
 							),
 							Engine.when(
 								has_msg,
@@ -2669,6 +2672,7 @@ Dashboard := [].{
 							align: Center,
 							wrap: Wrap,
 						},
+						extra_attrs: [Engine.attr("spec-kind", "text")],
 					},
 				),
 				Engine.when(
@@ -2683,6 +2687,7 @@ Dashboard := [].{
 								align: Center,
 								wrap: Wrap,
 							},
+							extra_attrs: [Engine.attr("spec-kind", "text")],
 						},
 					),
 					|| Ui.empty(),

@@ -775,10 +775,16 @@ enterprise_stock_grid = |query| {
 								width: Fixed(88),
 								summary: Summary(net_variance),
 								cell: CustomCell(
-									|_, row|
-										Ui.badge(
-											row.signal().map(Stock.status_label),
-											{ tone: row.signal().map(Stock.variance_tone) },
+									|key, row|
+										Engine.element(
+											"prim-box",
+											[Engine.test_id_s(key.map(|k| "stock-status-${k.to_str()}"))],
+											[
+												Ui.badge(
+													row.signal().map(Stock.status_label),
+													{ tone: row.signal().map(Stock.variance_tone) },
+												),
+											],
 										),
 								),
 							},
