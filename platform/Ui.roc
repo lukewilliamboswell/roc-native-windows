@@ -347,14 +347,33 @@ Ui := [].{
 		},
 	)
 
+	## Leading or trailing adornment inside a single-line text field.
+	TextAdornment(ctx) : FluentControls.TextAdornment(ctx)
+
+	## How a password field reveals its characters.
+	PasswordRevealMode : FluentControls.PasswordRevealMode
+
+	## Maximum Unicode scalar character limit for a text field.
+	MaxLength : Primitive.MaxLength
+
 	## A text field sends the current value after each edit.
 	TextFieldProps(ctx) := {
 		on_input : Handler(ctx),
 		placeholder : Str ?? "",
 		label : Signal(ctx, Str),
+		label_visibility : LabelVisibility ?? Visible,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		read_only : Bool ?? Bool.False,
 		input_mode : [PlainText, Password] ?? PlainText,
+		password_reveal : PasswordRevealMode ?? Never,
+		leading : TextAdornment(ctx) ?? NoAdornment,
+		trailing : TextAdornment(ctx) ?? NoAdornment,
+		clearable : Bool ?? Bool.True,
+		max_length : MaxLength ?? Unlimited,
+		show_counter : Bool ?? Bool.False,
+		text_align : Primitive.TextAlign ?? Start,
+		numerals : Primitive.Numerals ?? Proportional,
+		required : Bool ?? Bool.False,
 		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 		tooltip : Signal(ctx, Str) ?? Engine.const(""),
 		width : SizeSpec ?? Fill,
@@ -363,6 +382,7 @@ Ui := [].{
 		on_focus : [Ignore, Handle(HandlerOf(ctx, {}))] ?? Ignore,
 		on_focus_change : [Ignore, Handle(HandlerOf(ctx, Bool))] ?? Ignore,
 		on_submit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
+		on_commit : [Ignore, Handle(HandlerOf(ctx, Str))] ?? Ignore,
 	}
 
 	## A single-line editable text field.
@@ -373,9 +393,19 @@ Ui := [].{
 			on_input: props.on_input,
 			placeholder: props.placeholder,
 			label: props.label,
+			label_visibility: props.label_visibility,
 			enabled: props.enabled,
 			read_only: props.read_only,
 			input_mode: props.input_mode,
+			password_reveal: props.password_reveal,
+			leading: props.leading,
+			trailing: props.trailing,
+			clearable: props.clearable,
+			max_length: props.max_length,
+			show_counter: props.show_counter,
+			text_align: props.text_align,
+			numerals: props.numerals,
+			required: props.required,
 			feedback: props.feedback.map(fluent_feedback),
 			tooltip: props.tooltip,
 			width: props.width,
@@ -384,6 +414,7 @@ Ui := [].{
 			on_focus: props.on_focus,
 			on_focus_change: props.on_focus_change,
 			on_submit: props.on_submit,
+			on_commit: props.on_commit,
 		},
 	)
 
@@ -1254,30 +1285,52 @@ Ui := [].{
 		},
 	)
 
-	## Inclusive integer bounds for a dual-handle `Ui.range_slider`.
-	RangeValue := { low : I32, high : I32 }.{
+	## Tick mark placement along a slider or range slider track.
+	TickPlacement : FluentControls.TickPlacement
+
+	## Inclusive 64-bit integer bounds for a dual-handle `Ui.range_slider`.
+	RangeValue := { low : I64, high : I64 }.{
 		is_eq : RangeValue, RangeValue -> Bool
 		is_eq = |a, b| a.low == b.low and a.high == b.high
 	}
 
+	## Inclusive 64-bit floating-point bounds for `Ui.range_slider_f64`.
+	RangeF64 : FluentControls.RangeF64
+
 	RangeSliderProps(ctx) := {
 		reference : Str ?? "",
 		label : Signal(ctx, Str) ?? Engine.const(""),
-		range : { min : I32, max : I32 } ?? { min: 0, max: 100 },
-		step : I32 ?? 1,
+		range : { min : I64, max : I64 } ?? { min: 0, max: 100 },
+		step : I64 ?? 1,
+		large_step : [AutoTenPercent, LargeStep(I64)] ?? AutoTenPercent,
 		bins : Signal(ctx, List(U32)) ?? Engine.const([]),
+		ticks : TickPlacement ?? NoTicks,
+		tick_frequency : I64 ?? 0,
+		show_value_tooltip : Bool ?? Bool.False,
+		format_value : (I64 -> Str) ?? |v| v.to_str(),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		on_change : HandlerOf(ctx, RangeValue),
+		on_change_committed : [Ignore, Handle(HandlerOf(ctx, RangeValue))] ?? Ignore,
 	}
 
-	## A Fluent 2 dual-handle range slider with an optional inline distribution histogram preview.
+	## A Fluent 2 dual-handle `I64` range slider with optional histogram preview,
+	## commit-on-release, Escape drag cancel, value tooltips, and tick marks.
 	range_slider : Signal(ctx, RangeValue), RangeSliderProps(ctx) -> Elem(ctx)
 	range_slider = |value, props| {
-		raw_value = value.map(|v| { low: v.low, high: v.high })
+		raw_value = value.map(|v| FluentControls.RangeI64.{ low: v.low, high: v.high })
 		on_change = props.on_change.from_payload_by(
 			Engine.const({}),
 			|_, next| Ui.RangeValue.{ low: next.low, high: next.high },
 		)
+		on_change_committed = match props.on_change_committed {
+			Ignore => Ignore
+			Handle(h) => Handle(
+				h.from_payload_by(
+					Engine.const({}),
+					|_, next| Ui.RangeValue.{ low: next.low, high: next.high },
+				),
+			)
+		}
 		FluentControls.hosted_range_slider(
 			raw_value,
 			{
@@ -1285,12 +1338,58 @@ Ui := [].{
 				label: props.label,
 				range: props.range,
 				step: props.step,
+				large_step: props.large_step,
 				bins: props.bins,
+				ticks: props.ticks,
+				tick_frequency: props.tick_frequency,
+				show_value_tooltip: props.show_value_tooltip,
+				format_value: props.format_value,
 				enabled: props.enabled,
 				on_change,
+				on_change_committed,
 			},
 		)
 	}
+
+	RangeSliderF64Props(ctx) := {
+		reference : Str ?? "",
+		label : Signal(ctx, Str) ?? Engine.const(""),
+		range : { min : F64, max : F64 } ?? { min: 0.0, max: 100.0 },
+		step : F64 ?? 1.0,
+		precision : U8 ?? 2,
+		large_step : [AutoTenPercent, LargeStep(F64)] ?? AutoTenPercent,
+		bins : Signal(ctx, List(U32)) ?? Engine.const([]),
+		ticks : TickPlacement ?? NoTicks,
+		tick_frequency : F64 ?? 0.0,
+		show_value_tooltip : Bool ?? Bool.False,
+		format_value : (F64 -> Str) ?? |v| FluentControls.format_fixed_f64(v, 2),
+		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
+		on_change : HandlerOf(ctx, RangeF64),
+		on_change_committed : [Ignore, Handle(HandlerOf(ctx, RangeF64))] ?? Ignore,
+	}
+
+	## A Fluent 2 dual-handle `F64` range slider with step quantization,
+	## commit-on-release, Escape drag cancel, value tooltips, and tick marks.
+	range_slider_f64 : Signal(ctx, RangeF64), RangeSliderF64Props(ctx) -> Elem(ctx)
+	range_slider_f64 = |value, props| FluentControls.hosted_range_slider_f64(
+		value,
+		{
+			reference: props.reference,
+			label: props.label,
+			range: props.range,
+			step: props.step,
+			precision: props.precision,
+			large_step: props.large_step,
+			bins: props.bins,
+			ticks: props.ticks,
+			tick_frequency: props.tick_frequency,
+			show_value_tooltip: props.show_value_tooltip,
+			format_value: props.format_value,
+			enabled: props.enabled,
+			on_change: props.on_change,
+			on_change_committed: props.on_change_committed,
+		},
+	)
 
 	## A stable native option key and its display label.
 	Choice := { key : Str, label : Str }
@@ -1427,6 +1526,12 @@ Ui := [].{
 	## An optional inclusive bound on selectable dates (`NoLimit` keeps the supported range end).
 	DateLimit : [NoLimit, Limit(CivilDate)]
 
+	## Day of the week in the Gregorian calendar.
+	Weekday : FluentPickers.Weekday
+
+	## Display and editing precision of a time picker (`Minutes` or `Seconds`).
+	TimePrecision : FluentPickers.TimePrecision
+
 	DatePickerProps(ctx) := {
 		label : Signal(ctx, Str),
 		on_change : HandlerOf(ctx, DateSelection),
@@ -1434,6 +1539,11 @@ Ui := [].{
 		min : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
 		max : Signal(ctx, DateLimit) ?? Engine.const(NoLimit),
 		today : Signal(ctx, DateSelection) ?? Engine.const(NoDate),
+		is_date_disabled : (CivilDate -> Bool) ?? |_| Bool.False,
+		first_day_of_week : Weekday ?? Sunday,
+		show_today : Bool ?? Bool.True,
+		show_clear : Bool ?? Bool.True,
+		feedback : Signal(ctx, Feedback) ?? Engine.const(Clear),
 		placeholder : Str ?? "YYYY-MM-DD",
 		reference : Str ?? "",
 	}
@@ -1447,36 +1557,59 @@ Ui := [].{
 	## An empty field clears it. Escape discards the draft. Choose date
 	## opens a keyboard-navigable calendar for the same value.
 	date_field : Signal(ctx, DateSelection), DatePickerProps(ctx) -> Elem(ctx)
-	date_field = |value, props| FluentPickers.hosted_date_picker(
-		value.map(fluent_date_selection),
-		{
-			label: props.label,
-			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_date_selection(next)),
-			enabled: props.enabled,
-			min: props.min.map(fluent_date_limit),
-			max: props.max.map(fluent_date_limit),
-			today: props.today.map(fluent_date_selection),
-			placeholder: props.placeholder,
-			reference: props.reference,
-		},
-	)
+	date_field = |value, props| {
+		is_disabled_ui = props.is_date_disabled
+		FluentPickers.hosted_date_picker(
+			value.map(fluent_date_selection),
+			{
+				label: props.label,
+				on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_date_selection(next)),
+				enabled: props.enabled,
+				min: props.min.map(fluent_date_limit),
+				max: props.max.map(fluent_date_limit),
+				today: props.today.map(fluent_date_selection),
+				is_date_disabled: |d| is_disabled_ui(Ui.CivilDate.{ year: d.year, month: d.month, day: d.day }),
+				first_day_of_week: props.first_day_of_week,
+				show_today: props.show_today,
+				show_clear: props.show_clear,
+				feedback: props.feedback.map(fluent_feedback),
+				placeholder: props.placeholder,
+				reference: props.reference,
+			},
+		)
+	}
 
-	## A local clock reading with minute precision.
-	CivilTime := { hour : U8, minute : U8 }.{
-		from_parts : { hour : U8, minute : U8 } -> Try(CivilTime, [InvalidClockTime])
+	## Input parts for constructing a [CivilTime] (`second` defaults to `0`).
+	CivilTimeParts := { hour : U8, minute : U8, second : U8 ?? 0 }
+
+	## A local clock reading with optional second precision (`second` defaults to `0`).
+	CivilTime := { hour : U8, minute : U8, second : U8 ?? 0 }.{
+		from_parts : CivilTimeParts -> Try(CivilTime, [InvalidClockTime])
 		from_parts = |fields|
-			if fields.hour < 24 and fields.minute < 60 {
-				Ok(CivilTime.{ hour: fields.hour, minute: fields.minute })
+			if fields.hour < 24 and fields.minute < 60 and fields.second < 60 {
+				Ok(CivilTime.{ hour: fields.hour, minute: fields.minute, second: fields.second })
 			} else {
 				Err(InvalidClockTime)
 			}
 
-		parts : CivilTime -> { hour : U8, minute : U8 }
-		parts = |time| { hour: time.hour, minute: time.minute }
+		parts : CivilTime -> { hour : U8, minute : U8, second : U8 }
+		parts = |time| { hour: time.hour, minute: time.minute, second: time.second }
 
-		## 24-hour time text with minutes for interchange and app-defined summaries.
+		## 24-hour time text (`HH:MM` when `second == 0`, else `HH:MM:SS`).
 		to_iso : CivilTime -> Str
-		to_iso = |time| "${two_digits(time.hour)}:${two_digits(time.minute)}"
+		to_iso = |time|
+			if time.second == 0 {
+				"${two_digits(time.hour)}:${two_digits(time.minute)}"
+			} else {
+				"${two_digits(time.hour)}:${two_digits(time.minute)}:${two_digits(time.second)}"
+			}
+
+		## Explicit 24-hour ISO text at `Minutes` (`HH:MM`) or `Seconds` (`HH:MM:SS`) precision.
+		to_iso_with : CivilTime, TimePrecision -> Str
+		to_iso_with = |time, precision| match precision {
+			Minutes => "${two_digits(time.hour)}:${two_digits(time.minute)}"
+			Seconds => "${two_digits(time.hour)}:${two_digits(time.minute)}:${two_digits(time.second)}"
+		}
 
 		is_eq : CivilTime, CivilTime -> Bool
 		is_eq = |a, b| a.parts() == b.parts()
@@ -1490,6 +1623,8 @@ Ui := [].{
 		on_change : HandlerOf(ctx, TimeSelection),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		minute_increment : U8 ?? 1,
+		second_increment : U8 ?? 1,
+		precision : TimePrecision ?? Minutes,
 		use_24_hour : Bool ?? Bool.True,
 		placeholder : Str ?? "HH:MM",
 		reference : Str ?? "",
@@ -1511,6 +1646,8 @@ Ui := [].{
 			on_change: props.on_change.from_payload_by(Engine.const({}), |_, next| ui_time_selection(next)),
 			enabled: props.enabled,
 			minute_increment: props.minute_increment,
+			second_increment: props.second_increment,
+			precision: props.precision,
 			use_24_hour: props.use_24_hour,
 			placeholder: props.placeholder,
 			reference: props.reference,
@@ -1779,8 +1916,11 @@ Ui := [].{
 	## An edit intent carries the entire draft from the native text editor.
 	CellEdit := { draft : Str }
 
-	## Empty feedback clears a previous rejection.
-	Feedback := [Clear, Invalid(Str)]
+	## Four semantic validation feedback tones plus the neutral cleared state.
+	## Shared directly across `Ui` controls (`text_field`, `text_area`,
+	## `combo_box`, `grid_cell`, `date_field`) and `Forms` (`Forms.field`,
+	## `Forms.Check`).
+	Feedback : FluentControls.Feedback
 
 	GridCellProps(ctx) := {
 		column : Str,
@@ -2737,21 +2877,25 @@ ui_date_selection = |selection| match selection {
 fluent_time_selection : Ui.TimeSelection -> FluentPickers.TimeSelection
 fluent_time_selection = |selection| match selection {
 	NoTime => NoTime
-	Time(time) =>
-		match FluentPickers.CivilTime.from_parts(time.parts()) {
+	Time(time) => {
+		p = time.parts()
+		match FluentPickers.CivilTime.from_parts({ hour: p.hour, minute: p.minute, second: p.second }) {
 			Ok(converted) => Time(converted)
 			Err(_) => NoTime
 		}
+	}
 }
 
 ui_time_selection : FluentPickers.TimeSelection -> Ui.TimeSelection
 ui_time_selection = |selection| match selection {
 	NoTime => NoTime
-	Time(time) =>
-		match Ui.CivilTime.from_parts(time.parts()) {
+	Time(time) => {
+		p = time.parts()
+		match Ui.CivilTime.from_parts({ hour: p.hour, minute: p.minute, second: p.second }) {
 			Ok(converted) => Time(converted)
 			Err(_) => NoTime
 		}
+	}
 }
 
 expect Ui.CivilDate.from_parts({ year: 1752, month: 12, day: 31 }) == Err(YearOutOfRange)
@@ -2783,7 +2927,7 @@ input_mode_word = |mode| match mode {
 feedback_text : Ui.Feedback -> Str
 feedback_text = |feedback| match feedback {
 	Clear => ""
-	Invalid(message) => message
+	Info(message) | Warning(message) | Invalid(message) | Success(message) => message
 }
 
 ## Text field input modes map to the wire words expected by the Windows host.
@@ -2792,8 +2936,12 @@ expect input_mode_word(PlainText) == "plain"
 ## Password mode encodes as "password" so the host enables ES_PASSWORD masking.
 expect input_mode_word(Password) == "password"
 
-## Clear feedback encodes as an empty string and Invalid preserves its error message.
-expect feedback_text(Clear) == "" and feedback_text(Invalid("Required")) == "Required"
+## Clear feedback encodes as an empty string and all four semantic tones preserve their message.
+expect feedback_text(Clear) == ""
+	and feedback_text(Info("Tip")) == "Tip"
+	and feedback_text(Warning("Check")) == "Check"
+	and feedback_text(Invalid("Required")) == "Required"
+	and feedback_text(Success("Saved")) == "Saved"
 
 grid_paste_from_payload : Str -> Try(Ui.GridPaste, Ui.GridPasteError)
 grid_paste_from_payload = |payload| match payload.split_on("\u(0000)") {
@@ -2832,10 +2980,7 @@ grid_paste_from_payload = |payload| match payload.split_on("\u(0000)") {
 }
 
 fluent_feedback : Ui.Feedback -> FluentControls.Feedback
-fluent_feedback = |feedback| match feedback {
-	Clear => Clear
-	Invalid(message) => Invalid(message)
-}
+fluent_feedback = |feedback| feedback
 
 fluent_progress : Ui.Progress -> FluentControls.Progress
 fluent_progress = |state| match state {
@@ -3515,8 +3660,8 @@ decode_range_value : Str -> Try(Ui.RangeValue, [InvalidRangePayload])
 decode_range_value = |payload|
 	match payload.split_on(",") {
 		[low_text, high_text] => {
-			low = I32.from_str(low_text) ? |_| InvalidRangePayload
-			high = I32.from_str(high_text) ? |_| InvalidRangePayload
+			low = I64.from_str(low_text) ? |_| InvalidRangePayload
+			high = I64.from_str(high_text) ? |_| InvalidRangePayload
 			Ok(Ui.RangeValue.{ low, high })
 		}
 		_ => Err(InvalidRangePayload)
@@ -4243,4 +4388,89 @@ expect {
 		Ui.decode_window_placement("1,2,100") == Err(InvalidPlacementPayload),
 	]
 		== List.repeat(True, 9)
+}
+
+## Upgraded `Ui.CivilTime` seconds, `Ui.date_field`, `Ui.time_field`, `Ui.text_field` adornments/counter,
+## and `I64`/`F64` `Ui.range_slider` / `Ui.range_slider_f64` mount cleanly.
+expect {
+	t_sec = Ui.CivilTime.from_parts({ hour: 14, minute: 30, second: 45 })
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				{
+					text: "hello",
+					d: NoDate,
+					t: NoTime,
+					ri: { low: 10.I64, high: 90.I64 },
+					rf: { low: 0.25.F64, high: 0.75.F64 },
+				},
+				|local| Ui.vstack(
+					{ spacing: 8 },
+					[
+						Ui.text_field(
+							local.signal().map(|s| s.text),
+							{
+								label: Engine.const("Code"),
+								leading: TextAffix("#"),
+								max_length: MaxChars(20),
+								show_counter: Bool.True,
+								feedback: Engine.const(Success("Valid")),
+								on_input: local.set_value(|s, text| { ..s, text }),
+							},
+						),
+						Ui.date_field(
+							local.signal().map(|s| s.d),
+							{
+								label: Engine.const("Invoice date"),
+								first_day_of_week: Monday,
+								show_today: Bool.True,
+								show_clear: Bool.True,
+								feedback: Engine.const(Warning("Past due")),
+								on_change: local.set_value(|s, d| { ..s, d }),
+							},
+						),
+						Ui.time_field(
+							local.signal().map(|s| s.t),
+							{
+								label: Engine.const("Dispatch"),
+								precision: Seconds,
+								second_increment: 15,
+								use_24_hour: Bool.True,
+								on_change: local.set_value(|s, t| { ..s, t }),
+							},
+						),
+						Ui.range_slider(
+							local.signal().map(|s| s.ri),
+							{
+								label: Engine.const("Quantity"),
+								range: { min: 0, max: 100 },
+								step: 5,
+								ticks: BottomRight,
+								tick_frequency: 25,
+								show_value_tooltip: Bool.True,
+								on_change: local.set_value(|s, ri| { ..s, ri }),
+								on_change_committed: Handle(local.set_value(|s, ri| { ..s, ri })),
+							},
+						),
+						Ui.range_slider_f64(
+							local.signal().map(|s| s.rf),
+							{
+								label: Engine.const("Ratio"),
+								range: { min: 0.0, max: 1.0 },
+								step: 0.05,
+								precision: 2,
+								ticks: TopLeft,
+								tick_frequency: 0.25,
+								show_value_tooltip: Bool.True,
+								on_change: local.set_value(|s, rf| { ..s, rf }),
+								on_change_committed: Handle(local.set_value(|s, rf| { ..s, rf })),
+							},
+						),
+					],
+				),
+			),
+		),
+	)
+	t_sec.map_ok(|tm| tm.to_iso()) == Ok("14:30:45")
+		and bytes > 0
 }

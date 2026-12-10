@@ -158,7 +158,7 @@ schedule_key = |task| {
 	time_key = match task.due_time {
 		NoTime => 1440
 		Time(due) => {
-			{ hour, minute } = due.parts()
+			{ hour, minute, .. } = due.parts()
 			hour.to_u64() * 60 + minute.to_u64()
 		}
 	}

@@ -56,20 +56,20 @@ Regions := [].{
 	}
 
 	## Rainfall range bounds (mm) for the interactive filter slider.
-	rainfall_min : I32
+	rainfall_min : I64
 	rainfall_min = 400
 
-	rainfall_max : I32
+	rainfall_max : I64
 	rainfall_max = 1300
 
-	rainfall_step : I32
+	rainfall_step : I64
 	rainfall_step = 50
 
 	## Whether a region's annual rainfall lies within the inclusive filter bounds.
-	in_range : Region, I32, I32 -> Bool
+	in_range : Region, I64, I64 -> Bool
 	in_range = |region, low, high| {
 		mm = region.rainfall.to_i64()
-		mm >= low.to_i64() and mm <= high.to_i64()
+		mm >= low and mm <= high
 	}
 
 	## Nine 100 mm histogram bins across `rainfall_min..rainfall_max` for the
