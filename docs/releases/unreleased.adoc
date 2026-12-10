@@ -16,6 +16,33 @@ See link:0.3.0.adoc[the 0.3.0 release notes] for changes in that version.
 * Restructured `Advanced` into five nested sub-namespaces (`Advanced.Primitives`, `Advanced.Tokens`, `Advanced.Overlay`, `Advanced.Layout`, and `Advanced.Wire`), removing the empty top-level `Layout` and `Wire` sidebar entries from `roc docs`.
 * Added `When to use` / `Where to start` module headers across all exposed modules, common-first declaration ordering in `Ui`, `docs/search-config.tsv` for `roc docs`, a 3-tier module map in `docs/index.adoc`, and an automated `roc docs` hygiene check in `scripts/build.roc`.
 
+=== Virtual scroll, CSS Grid tracks, sticky positioning, and in-scene drag-and-drop
+
+* Upgraded `prim-scroll` to `f64` scroll geometry with zero-spacer virtual viewports (`virtual-count` up to `2^53 - 1`, hysteresis `viewport-window` events with zero Roc turns inside the overscan buffer, `Advanced.Primitives.virtual_scroll`, opaque `VirtualViewport`), built-in Fluent 2 scrollbars (`Overlay`, `Gutter`, `Hidden`), and programmatic `scroll_to_index` / `scroll_to_offset` / `scroll_by_delta` (`ServiceCommand` kind `122`).
+* Replaced `layout-grid-columns` with full CSS Grid track templates (`layout-grid-tracks` and `layout-grid-row-tracks` with `px`, `%`, `fr`, `auto`, `min-content`, `max-content`, `minmax(...)`, and `repeat(...)`, plus column/row line start and span placement) and `Advanced.Primitives.{grid_container, grid_item}`.
+* Added 4-tier sticky positioning (`layout-sticky`, `Advanced.Primitives.sticky_box`) with synchronized paint and reverse-rank hit-testing plus `@grid.sticky.shadow` edge cues.
+* Added in-scene drag-and-drop (`drag-source`, `drop-zone`, `Advanced.Primitives.{draggable, drop_zone}`) with channel filtering, discrete `drag-over` deduplication, edge auto-scroll, floating drag ghosts, and NUL-delimited `drag-start`/`drag-over`/`drop`/`drag-end` events, plus Quint models (`models/scene_collections.qnt`, `models/scene_dnd.qnt`) and `(scroll-to-index ...)`, `(expect-window ...)`, and `(drag-drop ...)` spec verbs.
+
+=== Canvas analytics, spatial primitives, PNG export, and clipboard images
+
+* Upgraded `Canvas.Viewport` in place to anisotropic `{ tx, ty, scale_x, scale_y }` with `pan_axis`/`zoom_axis` locks, per-layer `layer-clip` with clipped pixel-cache pan shifts, rotated/weighted/tabular `Labels` with OBB SAT collision and inverse-rotated picking, and `Ui.anchored_tooltip` / `Ui.anchored_flyout`.
+* Unified canvas selection gestures with modifier-gated `Shift+drag` rectangle brush (`on_brush`) and `Alt+drag` freehand polygon lasso (`on_lasso`, up to 2,048 vertices) with zero Roc turns during drag preview, plus `Canvas.hud`, `Canvas.Geometry.viewport_for_bounds`, and a zero-turn 1–2–5 metric/imperial/dual `canvas-scale-bar`.
+* Extended binary column buffers to slots `15..=17` for per-mark `stroke_width`, `dash_palette`/`dash_index`, and multi-glyph `Symbols` `symbol_index`, and added `LayerKind.Images` for hardware-cached raster underlays (up to 128 quads).
+* Added off-screen WIC PNG export (`Canvas.export_png`, service kind `123`) and clipboard `CF_DIBV5` + `"PNG"` image copy (`Canvas.copy_button`, `Clipboard.copy_canvas`, `Clipboard.copy_png_bytes`, service kind `64`).
+* Added build-time `RGEO` v1 header validation (up to 32 MiB) and `roc windows.roc -- rgeo-info <path>` in `cli/windows.roc`, alongside spatial spec verbs (`shift-drag`, `alt-lasso`, `click-mark`, `expect-mark-count`, `expect-a11y-label`).
+
+=== Enterprise text input extensions
+
+* Extended `prim-text-edit` (`Primitive` and `Advanced.Primitives`) with `text-align`, `text-tabular` (OpenType `tnum=1`), Unicode scalar `max-length` (preserving active IME preedit), controlled `selection-range` / `selection-change` sync (deferred during IME composition), and `wheel-policy="capture-when-focused"` (`wheel` event) with extended Quint invariants in `models/scene_input.qnt`.
+
+=== Opt-in Windows desktop integration (`Tray`, `Notifications`, `Print`, `SingleInstance`, and window placement)
+
+* Added four zero-overhead opt-in grants (`Grants.tray`, `Grants.notifications({ app_id })`, `Grants.print`, and `Grants.single_instance({ app_id })`) backed by the new pure `host-desktop` crate and dead-strippable Win32 modules (verified by `scripts/build.roc` PE import checks on `starter.exe`).
+* Added `Tray` (`Shell_NotifyIconW` v4 with deterministic UUIDv5 GUIDs, `TaskbarCreated` Explorer-restart replay, DPI-crisp icons, `OverlayBridge` tray context menus, `Tray.quit` / `Tray.force_quit`) and wired `Engine.guard_leave` (wire opcode `25`), `Ui.WindowProps.visibility`, `on_minimize`, and debounced `on_placement_change` (`Ui.WindowPlacement`, `Ui.decode_window_placement`).
+* Added `Notifications` (WinRT `ToastNotificationManager` with unpackaged AUMID registration, structured toast XML escaping, activation/dismissal events, and MSI packager `aumid` support in `windows.json`).
+* Added `Print` (`Print.scene`, `Print.pages`) via modal `PrintDlgExW` and off-UI-thread banded `512px`-strip CPU rendering onto opaque white paper.
+* Added `SingleInstance` (`SingleInstance.activations`), `Boot.url` (`url_schemes` allowlist), and `Boot.launch_files` (Declaration/Boot Section `16`, minting capability-scoped read-only `Engine.File` handles with same-user SID verification on second-instance forwarding).
+
 === Tokens, density, responsive media queries, and overlays
 
 * Unified `Ui.RowDensity` into `Ui.Density` (`Compact`, `Standard`, `Comfortable`) and added `Ui.AppearanceProps.density` plus subtree `density` inheritance with 20 `@size.*`, `@space.*`, and `@text.*` metric tokens re-resolved in `SceneHost` with zero Roc turns on density changes.
