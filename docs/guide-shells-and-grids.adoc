@@ -1,0 +1,278 @@
+[#shells-and-grids]
+= Build adaptive shells and large data grids
+
+Multi-pane Windows apps need navigation that adapts to window width, overlays that stay out of the way, and grids that stay responsive at 100,000+ rows. Import `pf.Dashboard` for application chrome and executive widgets, `pf.Ui` for virtualized collections and document tabs, and `pf.Advanced` when you need custom CSS Grid tracks, sticky headers, or in-scene drag-and-drop.
+
+[#adaptive-shell]
+== Assemble an adaptive application shell
+
+`Dashboard.navigation_view` builds a Fluent 2 navigation shell around your main content pane. Pass a `selected` key signal, an `on_select` handler, a list of `Dashboard.NavEntry` values (`Item`, `Group`, `Header`, or `Separator`), and your active page element. With `mode: Auto` (the default), the pane follows your viewport `breakpoint` signal:
+
+* `Wide` and `Expanded` show a full side pane (`pane_width`, default 240 DIP, clamped to 180–400 DIP) with optional `pane_title`, `header`, `footer_items`, and `footer_slot`.
+* `Medium` collapses the side pane to a 48 DIP icon rail with hover tooltips and flyouts for `Group` children.
+* `Compact` replaces the rail with a 44 DIP top bar whose menu button opens a left-anchored overlay drawer.
+
+Pair `navigation_view` with the rest of the shell chrome and dashboard widgets in `pf.Dashboard` and `pf.Ui`:
+
+[cols="2,4",options="header"]
+|===
+| Control | Role and key defaults
+| `Dashboard.breadcrumb_bar` | Hierarchical path bar. Collapses intermediate segments past `max_visible` (default 4) into a `...` menu while keeping the root when `keep_root` is `Bool.True`.
+| `Dashboard.command_bar` | Toolbar supporting `Command`, `Toggle`, `Split`, and `Separator` items. Moves items past `max_primary` (default 8) into a `...` overflow menu alongside `secondary` menu items while keeping `trailing` pinned right.
+| `Dashboard.command_palette` | Modal command launcher (`Dashboard.PaletteCommand`) with ASCII subsequence scoring (`Dashboard.fuzzy_score`), `recent_keys` ranking, and automatic `Ctrl+K` registration (`register_shortcut: Bool.True`).
+| `Dashboard.drawer` | Slide-over (`Overlay`) or flex (`Inline`) side panel docked to `Start` or `End`. Width presets are `Narrow` (320 DIP), `Standard` (420 DIP), `Wide` (560 DIP), or `Custom(w)` (clamped to 260–900 DIP).
+| `Ui.tabs` (`style: Document`) | Closable document tab strip. Configure per-tab `closable`, `on_close`, `dirty`, `icon`, and `badge` via `Ui.tab_with`; add `+` creation with `on_add` and an all-tabs menu with `overflow_picker: Bool.True`.
+| `Dashboard.status_bar` | Bottom status bar docked on `Ui.window({ status_bar: StatusBar(...) })`. Accepts a primary `text` signal plus clickable `leading` and `trailing` `StatusPart` panes with semantic `dot`, inline `progress`, and `badge`.
+| `Dashboard.kpi_card`, `stat_strip`, `gauge` | Executive metrics with tabular numerals. `kpi_card` separates trend `direction` (`Up`, `Down`, `Flat`) from `sentiment` (`Positive`, `Negative`, `Neutral`), so `-12% Latency` renders green with a down arrow. `gauge` draws a `Ring` or 240-degree `SemiCircle` arc with `GaugeThreshold` tone bands.
+| `Dashboard.skeleton`, `empty_state` | `skeleton` renders geometry-preserving loading plates (`TextLine`, `TextBlock`, `Rect`, `Circle`, `KpiCardPlaceholder`, `TableRowsPlaceholder`) that honor Windows Reduced Motion. `empty_state` centers an icon, copy, and recovery buttons when a filter or dataset is empty.
+|===
+
+For non-blocking status feedback, hold a `Dashboard.ToastQueue` in a store cell, mount `Dashboard.toast_stack` inside `Ui.window`'s `toast_layer`, and mount `Dashboard.auto_dismiss_toasts` inside the window body. `toast_stack` uses a click-through backdrop (`NotPickable`) while keeping each toast card interactive, announces new toasts via `a11y-announce`, and pauses a toast's countdown while the pointer hovers over it (resuming with a 1,200 ms grace floor so cards do not vanish under the cursor). `ToastQueue.empty({})` defaults to `max_visible: 3` and `max_queued: 20`. Under `duration: Auto`, `Info` and `Success` expire after 4,000 ms, `Warning` after 6,000 ms, and `Critical` stays `Sticky` until dismissed. `auto_dismiss_toasts` schedules one `Engine.timer` only while a non-paused timed toast is visible.
+
+[source,roc]
+----
+Ui.window(
+	{
+		title: Engine.const(Title("Operations Console")),
+		status_bar: StatusBar(
+			Dashboard.status_bar({
+				text: cells.status.signal(),
+				trailing: [
+					{
+						text: cells.env_label.signal(),
+						width: 140,
+						dot: Engine.const(Dot(Positive)),
+						on_press: OnPress(Engine.handle(|_| [cells.drawer_open.update(|o| !o)])),
+					},
+				],
+			}),
+		),
+		toast_layer: ToastLayer(
+			Dashboard.toast_stack({
+				queue: cells.toasts.signal(),
+				on_queue_change: Engine.handle(|q| [cells.toasts.set(q)]),
+				on_action: Engine.handle(handle_toast_action),
+				anchor: BottomEnd,
+			}),
+		),
+	},
+	Ui.vstack(
+		{ spacing: 0, align: Stretch },
+		[
+			Dashboard.watch_breakpoint({
+				initial: initial_bp,
+				on_change: |bp| [cells.breakpoint.set(bp)],
+			}),
+			Dashboard.auto_dismiss_toasts(cells.toasts.signal(), |q| [cells.toasts.set(q)]),
+			Dashboard.navigation_view(
+				{
+					selected: cells.route.signal(),
+					on_select: Engine.handle(|r| [cells.route.set(r)]),
+					breakpoint: cells.breakpoint.signal(),
+					pane_title: Engine.const("Console"),
+				},
+				nav_entries,
+				active_page(),
+			),
+			Dashboard.command_palette({
+				open: cells.palette_open.signal(),
+				on_open_change: Engine.handle(|open| [cells.palette_open.set(open)]),
+				commands: Engine.const(palette_commands),
+				on_execute: Engine.handle(run_command),
+			}),
+		],
+	),
+)
+----
+
+[#breakpoints-and-density]
+== Respond to viewport width and density
+
+Responsive shells work best when the first frame already matches the opening window width and resize drags do not trigger Roc turns on every pixel. Declare `Dashboard.breakpoint_queries` in `Engine.program_store`, seed your store cell with `Dashboard.initial_breakpoint(boot)`, and mount `Dashboard.watch_breakpoint` once near the root.
+
+`Dashboard.watch_breakpoint` subscribes to `Engine.media_changes` for the three WinUI 3 width thresholds (`640px`, `1008px`, and `1440px`) and calls `on_change` only when the derived `Dashboard.Breakpoint` changes:
+
+* `Compact`: `< 640` DIP
+* `Medium`: `640..1007` DIP
+* `Expanded`: `1008..1439` DIP
+* `Wide`: `>= 1440` DIP
+
+Between threshold crossings, resizing the window costs zero Roc turns.
+
+Density scales control heights, padding, and row heights across three presets: `Compact` (28 DIP rows), `Standard` (32 DIP rows), and `Comfortable` (40 DIP rows). Set window-wide density through `Ui.AppearanceProps.density` on `Ui.window`, or override a single subtree with `Dashboard.density_scope` to keep a compact inspector beside a standard form without changing the rest of the window.
+
+[source,roc]
+----
+main = Engine.program_store(
+	{ media: Dashboard.breakpoint_queries },
+	|boot| store.with_initial(cells.breakpoint, Dashboard.initial_breakpoint(boot)),
+	|boot| view(Dashboard.initial_breakpoint(boot)),
+)
+
+# Override density for one dense side pane inside a Standard-density window:
+inspector = Dashboard.density_scope(
+	Compact,
+	Ui.panel({ surface: Inset, border: Subtle }, inspector_fields()),
+)
+----
+
+[#grid-sticky-dnd]
+== Build CSS Grid layouts, sticky chrome, and drag-and-drop
+
+For equal-width card rows, `Ui.grid({ columns: AutoFill({ min_width: 280 }), column_gap: 12, row_gap: 12 }, cards)` is enough. When you need mixed fixed and fractional tracks, explicit spans, sticky headers, or in-scene reordering, drop down to `pf.Advanced` (`Advanced.Primitives`).
+
+=== CSS Grid tracks and sticky pinning
+
+`Advanced.Primitives.grid_container` emits a CSS Grid box driven by a signal of `List(GridTrack)`. Track functions include `Px`, `Pct`, `Fr`, `Auto`, `MinContent`, `MaxContent`, `MinMax(min, max)`, `RepeatFixed(n, track)`, `RepeatAutoFill(track)`, and `RepeatAutoFit(track)`. Place children with `Advanced.Primitives.grid_item`, using 1-based `Line(n)` starts and `col_span` / `row_span`.
+
+To pin headers, footers, or frozen columns inside any enclosing `prim-scroll` viewport, wrap them in `Advanced.Primitives.sticky_box` or pass `sticky` (`StickyTop`, `StickyBottom`, `StickyLeft`, `StickyRight`, or corner edges such as `StickyTopLeft`) plus `inset` to `grid_container` / `grid_item`. `Ui.data_grid` uses this exact mechanism so sticky headers, summary footers, and pinned columns scroll in lockstep with body rows inside a single viewport.
+
+=== In-scene drag-and-drop
+
+Attach `Advanced.Primitives.drag_source_attrs` (or wrap with `draggable`) to items that can be dragged, and attach `drop_zone_attrs` (or `drop_zone`) to targets. Dragging starts after `threshold_dip` (default 4.0 DIP), constrains the floating ghost with `axis` (`BothAxes`, `HorizontalOnly`, `VerticalOnly`) and `ghost` (`CloneNode`, `CompactPill(Str)`, `NoGhost`), and matches sources to targets by `channel` and `accepts`.
+
+Drop zones emit `on_drag_over` only when the hovered target or discrete `DropPlacement` (`Before`, `After`, `Inside`) changes, and emit `on_drop` with a `DropEvent` (`source_key`, `target_key`, `channel`, `placement`) on release:
+
+[source,roc]
+----
+Engine.element(
+	"prim-box",
+	[Engine.attr("layout-w", "100%")].concat(
+		Advanced.Primitives.drag_source_attrs({
+			key: item.map(|i| i.key),
+			channel: "queue-row",
+			axis: VerticalOnly,
+			ghost: CompactPill("Move row"),
+		}),
+	),
+	[
+		Engine.element(
+			"prim-box",
+			[Engine.attr("layout-w", "100%")].concat(
+				Advanced.Primitives.drop_zone_attrs({
+					key: item.map(|i| i.key),
+					accepts: ["queue-row"],
+					modes: BeforeAfter,
+					axis: VerticalSplit,
+					on_drop: Engine.handle(
+						|res| match res {
+							Ok(ev) => [cells.queue.update(|xs| reorder(xs, ev.source_key, ev.target_key, ev.placement))]
+							Err(_) => []
+						},
+					),
+				}),
+			),
+			[row_card(item)],
+		),
+	],
+)
+----
+
+[#large-collections]
+== Scale to large virtualized collections
+
+`Ui.data_grid` handles 100,000 to 1,000,000 rows without materializing off-screen elements. Under the hood, it combines `Advanced.Primitives.virtual_scroll` with `Engine.table_view_counted` (for keyed `TableSource`) or `Engine.ordered_view_where_counted` (for user-ordered `OrderedSource`).
+
+The counted view writes the total filtered row count directly onto the scroll host's `virtual-count` attribute so the scrollbar thumb reflects the full dataset. Only the visible window plus `overscan` rows above and below (default 6 rows each way, hysteresis trigger margin `overscan // 2`) mount in the scene tree. Sub-row mouse-wheel and scrollbar dragging runs inside the host with zero Roc turns; Roc receives a `viewport-window` event only when scrolling crosses the overscan margin.
+
+Keep one `Ui.GridController` in an `Engine.cell` (remember the 64-cell store limit noted in xref:ui.adoc#controls[the control reference]). The controller owns the active `Engine.Window`, multi-column `MultiSort` (clicking a sortable header cycles `Asc -> Desc -> Unsorted`; `Shift+Click` adds secondary sort columns), column resize overrides, drag-reordered column order, `ColumnPin` (`Unpinned`, `PinLeft`, `PinRight`), per-column header filter popovers, cell/row selection, and inline editor state.
+
+Each `GridColumnDef` picks a `CellRenderer` and an optional `ColumnEditor`:
+
+* `TextCell` renders fast flat text with optional reactive `tone` (`SemanticTone`), `presentation` (`Plain`, `Pill`, or `Heat1`..`Heat6`), and 4-tone `feedback`.
+* `CustomCell` mounts any `Elem(Engine.ViewRow(ctx, k))` inside a cell (such as `Ui.badge`, `Ui.progress_bar`, `Charts.sparkline`, or `Charts.bullet_chart`) while keeping incremental per-row updates.
+* `editor` defaults to `ReadOnly` and supports `TextEditor`, `NumberEditor`, `ChoiceEditor`, `DateEditor`, `ToggleEditor`, and `CustomEditor`. Double-clicking a cell or pressing `F2` / `Enter` opens the editor inline.
+* `summary: Summary(sig)` mounts a sticky bottom totals bar aligned to the column tracks.
+* `selection` chooses `NoSelection`, `SingleRow`, `MultiRow` (O(1) checkbox state stored in an `Engine.Table(k, {})` cell), or `CellRange` (Shift+Arrow rectangular selection and atomic rectangular TSV paste via `on_paste`).
+
+[source,roc]
+----
+Ui.data_grid({
+	label: Engine.const("Inventory"),
+	controller: cells.grid,
+	resizable_columns: Bool.True,
+	reorderable_columns: Bool.True,
+	density: Compact,
+	visible_rows: 12,
+	source: TableSource({
+		table: cells.items,
+		query: query_sig,
+		plan: inventory_plan,
+		row_key: U64.to_str,
+	}),
+	columns: [
+		{
+			key: "name",
+			heading: "Product",
+			width: Fixed(160),
+			pin: PinLeft,
+			sortable: Bool.True,
+			summary: Summary(Engine.const("Totals")),
+			cell: TextCell({ value: |_, row| row.signal().map(|it| it.name) }),
+		},
+		{
+			key: "counted",
+			heading: "Counted",
+			width: Fixed(96),
+			align: End,
+			numerals: Tabular,
+			sortable: Bool.True,
+			summary: Summary(total_counted_sig),
+			cell: TextCell({
+				value: |_, row| row.signal().map(|it| it.counted.to_str()),
+				tone: Tone(|_, row| row.signal().map(variance_tone)),
+				presentation: Presentation(|_, row| row.signal().map(variance_presentation)),
+				feedback: Feedback(|_, row| row.signal().map(|it| it.feedback)),
+			}),
+			editor: TextEditor({
+				on_commit: |_, row| row.set_value(|it, draft| apply_recount(it, draft)),
+			}),
+		},
+		{
+			key: "trend",
+			heading: "Trend",
+			width: Fixed(96),
+			cell: CustomCell(
+				|_, row| Charts.sparkline({
+					values: row.signal().map(|it| it.history),
+					width: Fixed(84),
+					height: 22,
+					description: Described({ label: row.signal().map(|it| "${it.name} trend") }),
+				}),
+			),
+		},
+	],
+	selection: MultiRow({
+		selected: cells.picked,
+		on_toggle: Engine.handle(|k| [cells.picked.update(|t| if (t.contains(k)) t.remove(k) else t.put(k, {}))]),
+		on_toggle_all: Handle(toggle_all_handler),
+	}),
+})
+----
+
+To export the grid's current column order to CSV, call `Ui.export_grid_csv(controller, columns, rows, csv_props)`, which delegates escaping and formula neutralization to `Format.csv_table`.
+
+=== Choosing among virtualized collections
+
+`Ui.data_grid` is the right choice for editable, pinnable, or multi-sorted tables backed by `Engine.Table` or `Engine.OrderedTable`. When your data is already a flat `Signal(ctx, List(...))`, pick one of the lighter virtualized collections:
+
+[cols="2,2,4",options="header"]
+|===
+| Control | Input signal | Best fit
+| `Ui.data_grid` | `TableSource` or `OrderedSource` | 100k–1M row tables, pinned columns, column resize/reorder, custom cells, inline editing, `CellRange` paste, `MultiRow` checkboxes.
+| `Ui.list_view` | `Signal(ctx, List(Ui.ListItem))` | Report lists with sticky sortable headers, section dividers (`Ui.list_group`), row icons (`Ui.list_row`), pill/heat cells (`Ui.list_cell`), and single or multi-select.
+| `Ui.tree_view` | `Signal(ctx, List(Ui.TreeItem))` | Single-column hierarchies built with `Ui.tree_nodes` or `Ui.tree_literal`, controlled `on_expand`, 16 DIP per-level indentation, and arrow-key traversal.
+| `Ui.tree_grid` | `Signal(ctx, List(Ui.TreeGridNode))` | Multi-column expandable hierarchies (file explorers, BOM trees, nested budgets) with sticky sortable column headers.
+|===
+
+All four controls emit full Windows UI Automation semantics out of the box: `table`, `row`, `cell`, `column-header`, `tree`, and `tree-grid` roles; `a11y-col-index` and `a11y-sort` on headers; `a11y-level`, `a11y-pos-in-set`, and `a11y-set-size` on tree rows; stable row/cell keys (`vrow:` / `vcell:`) that survive window shifts; and optional `find_row` on `Ui.data_grid` sources for off-screen UIA `FindItemByProperty` lookups. See xref:accessibility.adoc#virtualized-collections[Virtualized collections accessibility] for probe details.
+
+[#shells-and-grids-examples]
+== Showcase examples and API docs
+
+* `examples/fluent` — full adaptive shell combining `Dashboard.navigation_view`, `breadcrumb_bar`, `command_bar`, `command_palette`, `drawer`, `status_bar`, `toast_stack`, `kpi_card`, `gauge`, `skeleton`, `empty_state`, `Ui.tabs` (`Document`), `Ui.list_view`, `Ui.data_grid`, `Ui.tree_view`, `Ui.tree_grid`, and in-scene drag-reorder.
+* `examples/workers` — `TableSource` `Ui.data_grid` in both `CellRange` (TSV paste + inline recounting) and `MultiRow` (O(1) checkboxes + `CustomCell` sparklines/bullet charts + sticky totals) modes, plus worker CSV export via `Ui.export_grid_csv`.
+* `examples/appearance` — `Dashboard.watch_breakpoint`, window-wide `Ui.AppearanceProps.density`, and side-by-side `Dashboard.density_scope` overrides (`Compact`, `Standard`, `Comfortable`).
+* `examples/bench` — `virtual-grid-100k` (`VirtualGrid100k`) and `sticky-grid-scroll` (`StickyGridScroll`) scenarios exercising `Ui.data_grid` with pinned columns, `CustomCell` controls, and sticky totals at 100,000+ rows.
+
+Run `roc docs platform/main.roc` and inspect `pf.Dashboard`, `pf.Ui`, `pf.Engine`, and `pf.Advanced` for complete prop records and helper signatures.
