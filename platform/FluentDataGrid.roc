@@ -2345,57 +2345,57 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 		}
 
 	# Display vs inline editor content inside cell.
-	display_elem = || match col.cell {
-		CustomCell(render) => render(key, row)
-		TextCell(_) => render_text_cell(value_sig, has_tone, tone_sig, has_pres, pres_sig, col.align, col.numerals)
-	}
-
-	editor_elem = || match col.editor {
-		ReadOnly => display_elem()
-		TextEditor({ placeholder, .. }) => render_inline_text_editor(col.heading, placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
-		NumberEditor(_) => render_inline_text_editor(col.heading, "", draft_sig, props.controller, commit_str_handler(draft_sig))
-		DateEditor({ placeholder, .. }) => render_inline_text_editor(col.heading, placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
-		ChoiceEditor({ options, on_commit }) => render_inline_choice_editor(col.heading, options, value_sig, key, row, props.controller, on_commit)
-		ToggleEditor({ checked, on_toggle }) => {
-			chk_sig = checked(key, row)
-			Engine.element(
-				"prim-box",
-				[
-					Engine.attr("spec-kind", "grid-editor"),
-					Engine.attr("layout-dir", "row"),
-					Engine.attr("layout-align", "center"),
-					Engine.attr("layout-gap", "6"),
-					Engine.attr("cursor", "pointer"),
-					Engine.attr("a11y-role", "checkbox"),
-					Engine.attr("a11y-name", col.heading),
-					Engine.attr_s("a11y-checked", chk_sig.map(|on| if (on) "true" else "false")),
-					Engine.on_click(
-						on_toggle(key, row)
-							.from_payload_by(chk_sig, |on, _| !on)
-							.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())])),
-					),
-				],
-				[
-					Engine.element(
-						"prim-text",
-						[
-							Engine.attr("font-family", "Segoe Fluent Icons"),
-							Engine.attr("font-size", "14"),
-							Engine.attr_s("color", chk_sig.map(|on| if (on) "@accent.default" else "@text.secondary")),
-						],
-						[Engine.text_s(chk_sig.map(|on| if (on) "\u(E73A)" else "\u(E739)"))],
-					),
-				],
-			)
-		}
-		CustomEditor(render) => render(key, row, Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
-	}
-
+	# Avoid local 0-arg polymorphic `= || ...` bindings here: Roc 0.1.0's Boxy
+	# backend emits a use-before-init decref on the hidden type-dict argument
+	# of let-bound 0-arg polymorphic closures.
 	cell_content =
 		if editable {
-			Engine.when(is_editing_sig, editor_elem, display_elem)
+			Engine.when(
+				is_editing_sig,
+				|| match col.editor {
+					ReadOnly => render_cell_display(col, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig)
+					TextEditor({ placeholder, .. }) => render_inline_text_editor(col.heading, placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
+					NumberEditor(_) => render_inline_text_editor(col.heading, "", draft_sig, props.controller, commit_str_handler(draft_sig))
+					DateEditor({ placeholder, .. }) => render_inline_text_editor(col.heading, placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
+					ChoiceEditor({ options, on_commit }) => render_inline_choice_editor(col.heading, options, value_sig, key, row, props.controller, on_commit)
+					ToggleEditor({ checked, on_toggle }) => {
+						chk_sig = checked(key, row)
+						Engine.element(
+							"prim-box",
+							[
+								Engine.attr("spec-kind", "grid-editor"),
+								Engine.attr("layout-dir", "row"),
+								Engine.attr("layout-align", "center"),
+								Engine.attr("layout-gap", "6"),
+								Engine.attr("cursor", "pointer"),
+								Engine.attr("a11y-role", "checkbox"),
+								Engine.attr("a11y-name", col.heading),
+								Engine.attr_s("a11y-checked", chk_sig.map(|on| if (on) "true" else "false")),
+								Engine.on_click(
+									on_toggle(key, row)
+										.from_payload_by(chk_sig, |on, _| !on)
+										.also(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())])),
+								),
+							],
+							[
+								Engine.element(
+									"prim-text",
+									[
+										Engine.attr("font-family", "Segoe Fluent Icons"),
+										Engine.attr("font-size", "14"),
+										Engine.attr_s("color", chk_sig.map(|on| if (on) "@accent.default" else "@text.secondary")),
+									],
+									[Engine.text_s(chk_sig.map(|on| if (on) "\u(E73A)" else "\u(E739)"))],
+								),
+							],
+						)
+					}
+					CustomEditor(render) => render(key, row, Engine.handle(|_| [props.controller.update(|ctrl| ctrl.close_edit())]))
+				},
+				|| render_cell_display(col, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig),
+			)
 		} else {
-			display_elem()
+			render_cell_display(col, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig)
 		}
 
 	sticky_a = sticky_attrs_for_column(ctrl_sig, col_meta, col_idx, has_multi_checkbox)
@@ -2576,6 +2576,12 @@ render_inline_choice_editor = |heading, options, current_sig, key, row, controll
 		],
 		buttons,
 	)
+}
+
+render_cell_display : FluentDataGrid.GridColumnDef(ctx, k, v), Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), Signal(Engine.ViewRow(ctx, k), Str), Bool, Signal(Engine.ViewRow(ctx, k), FluentDataGrid.SemanticTone), Bool, Signal(Engine.ViewRow(ctx, k), FluentDataGrid.CellPresentation) -> Elem(Engine.ViewRow(ctx, k))
+render_cell_display = |col, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig| match col.cell {
+	CustomCell(render) => render(key, row)
+	TextCell(_) => render_text_cell(value_sig, has_tone, tone_sig, has_pres, pres_sig, col.align, col.numerals)
 }
 
 render_text_cell : Signal(ctx, Str), Bool, Signal(ctx, FluentDataGrid.SemanticTone), Bool, Signal(ctx, FluentDataGrid.CellPresentation), [Start, Center, End], [Proportional, Tabular] -> Elem(ctx)

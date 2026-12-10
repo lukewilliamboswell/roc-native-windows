@@ -447,112 +447,6 @@ FormsDateRange := [].{
 				)
 			}
 
-			build_flyout_body = || {
-				calendars_row = match props.calendar_layout {
-					SingleMonth => Primitive.static_box(
-						{ layout: { dir: Row, align: Start } },
-						[
-							range_month_pane_view({
-								left_view: state.map(|s| s.left_view),
-								month_offset: 0,
-								first_wd,
-								bounds,
-								active_preview,
-								today: today_l,
-								is_disabled,
-								on_day_click,
-								on_day_hover,
-							}),
-						],
-					)
-					DualMonth | AutoResponsive => Primitive.static_box(
-						{ layout: { dir: Row, align: Start, gap: 8.0 } },
-						[
-							range_month_pane_view({
-								left_view: state.map(|s| s.left_view),
-								month_offset: 0,
-								first_wd,
-								bounds,
-								active_preview,
-								today: today_l,
-								is_disabled,
-								on_day_click,
-								on_day_hover,
-							}),
-							range_month_pane_view({
-								left_view: state.map(|s| s.left_view),
-								month_offset: 1,
-								first_wd,
-								bounds,
-								active_preview,
-								today: today_l,
-								is_disabled,
-								on_day_click,
-								on_day_hover,
-							}),
-						],
-					)
-				}
-
-				summary_text = active_preview.map(
-					|p| match p {
-						NoRange => "Select start and end dates"
-						Range(r) => "Selected: ${r.to_iso()} (${r.days().to_str()} days)"
-					},
-				)
-
-				preset_rail = if props.presets.is_empty() {
-					empty_box({})
-				} else {
-					Primitive.static_box(
-						{
-							layout: { dir: Column, gap: 2.0, w: Px(148.0), pad: Primitive.edges_all(8.0), shrink: 0.0 },
-							a11y: { role: Role(ListBox), name: "Date presets" },
-						},
-						fresh_map_elems(props.presets, preset_btn),
-					)
-				}
-
-				Primitive.static_box(
-					{ layout: { dir: Column } },
-					[
-						Primitive.static_box(
-							{ layout: { dir: Row, align: Start } },
-							[
-								preset_rail,
-								Primitive.static_box(
-									{ layout: { dir: Column } },
-									[
-										Primitive.static_box(
-											{ layout: { dir: Row, justify: Between, align: Center, pad: Primitive.Edges.{ top: 6.0, right: 8.0, left: 8.0 } } },
-											[
-												FluentControls.hosted_button(Engine.const("Prev"), { on_press: on_prev, emphasis: Subtle }),
-												FluentControls.hosted_button(Engine.const("Next"), { on_press: on_next, emphasis: Subtle }),
-											],
-										),
-										calendars_row,
-									],
-								),
-							],
-						),
-						Primitive.static_box({ layout: { h: Px(1.0), w: Pct(100.0) }, paint: { fill_token: "@menu.separator" } }, []),
-						Primitive.static_box(
-							{ layout: { dir: Row, justify: Between, align: Center, gap: 12.0, pad: Primitive.edges_xy(10.0, 8.0) } },
-							[
-								Primitive.static_text(summary_text, { style: { text_style: "caption", text_tone: "secondary", wrap: NoWrap } }),
-								Primitive.static_box(
-									{ layout: { dir: Row, gap: 6.0 } },
-									[
-										if (props.show_clear) FluentControls.hosted_button(Engine.const("Clear"), { on_press: on_clear, emphasis: Subtle }) else empty_box({}),
-										FluentControls.hosted_button(Engine.const("Apply"), { on_press: on_apply, emphasis: Accent }),
-									],
-								),
-							],
-						),
-					],
-				)
-			}
-
 			is_invalid = feedback_l.map(|fb| FluentControls.is_feedback_invalid(fb))
 			has_fb = feedback_l.map(|fb| FluentControls.has_feedback(fb))
 			fb_msg = feedback_l.map(|fb| FluentControls.feedback_message(fb))
@@ -636,6 +530,8 @@ FormsDateRange := [].{
 							),
 						],
 					),
+					# Inline the flyout-body lambda instead of a local `= ||` binding: Roc 0.1.0's Boxy
+					# backend emits a use-before-init decref on let-bound 0-arg polymorphic closures.
 					FluentOverlays.hosted_flyout(
 						{
 							open: open_sig,
@@ -643,7 +539,115 @@ FormsDateRange := [].{
 							label: Engine.const("Date range calendar"),
 							placement: BottomStart,
 						},
-						Engine.when(open_sig, build_flyout_body, || empty_box({})),
+						Engine.when(
+							open_sig,
+							|| {
+								calendars_row = match props.calendar_layout {
+									SingleMonth => Primitive.static_box(
+										{ layout: { dir: Row, align: Start } },
+										[
+											range_month_pane_view({
+												left_view: state.map(|s| s.left_view),
+												month_offset: 0,
+												first_wd,
+												bounds,
+												active_preview,
+												today: today_l,
+												is_disabled,
+												on_day_click,
+												on_day_hover,
+											}),
+										],
+									)
+									DualMonth | AutoResponsive => Primitive.static_box(
+										{ layout: { dir: Row, align: Start, gap: 8.0 } },
+										[
+											range_month_pane_view({
+												left_view: state.map(|s| s.left_view),
+												month_offset: 0,
+												first_wd,
+												bounds,
+												active_preview,
+												today: today_l,
+												is_disabled,
+												on_day_click,
+												on_day_hover,
+											}),
+											range_month_pane_view({
+												left_view: state.map(|s| s.left_view),
+												month_offset: 1,
+												first_wd,
+												bounds,
+												active_preview,
+												today: today_l,
+												is_disabled,
+												on_day_click,
+												on_day_hover,
+											}),
+										],
+									)
+								}
+
+								summary_text = active_preview.map(
+									|p| match p {
+										NoRange => "Select start and end dates"
+										Range(r) => "Selected: ${r.to_iso()} (${r.days().to_str()} days)"
+									},
+								)
+
+								preset_rail = if props.presets.is_empty() {
+									empty_box({})
+								} else {
+									Primitive.static_box(
+										{
+											layout: { dir: Column, gap: 2.0, w: Px(148.0), pad: Primitive.edges_all(8.0), shrink: 0.0 },
+											a11y: { role: Role(ListBox), name: "Date presets" },
+										},
+										fresh_map_elems(props.presets, preset_btn),
+									)
+								}
+
+								Primitive.static_box(
+									{ layout: { dir: Column } },
+									[
+										Primitive.static_box(
+											{ layout: { dir: Row, align: Start } },
+											[
+												preset_rail,
+												Primitive.static_box(
+													{ layout: { dir: Column } },
+													[
+														Primitive.static_box(
+															{ layout: { dir: Row, justify: Between, align: Center, pad: Primitive.Edges.{ top: 6.0, right: 8.0, left: 8.0 } } },
+															[
+																FluentControls.hosted_button(Engine.const("Prev"), { on_press: on_prev, emphasis: Subtle }),
+																FluentControls.hosted_button(Engine.const("Next"), { on_press: on_next, emphasis: Subtle }),
+															],
+														),
+														calendars_row,
+													],
+												),
+											],
+										),
+										Primitive.static_box({ layout: { h: Px(1.0), w: Pct(100.0) }, paint: { fill_token: "@menu.separator" } }, []),
+										Primitive.static_box(
+											{ layout: { dir: Row, justify: Between, align: Center, gap: 12.0, pad: Primitive.edges_xy(10.0, 8.0) } },
+											[
+												Primitive.static_text(summary_text, { style: { text_style: "caption", text_tone: "secondary", wrap: NoWrap } }),
+												Primitive.static_box(
+													{ layout: { dir: Row, gap: 6.0 } },
+													[
+														if (props.show_clear) FluentControls.hosted_button(Engine.const("Clear"), { on_press: on_clear, emphasis: Subtle }) else empty_box({}),
+														FluentControls.hosted_button(Engine.const("Apply"), { on_press: on_apply, emphasis: Accent }),
+													],
+												),
+											],
+										),
+									],
+								)
+							},
+							|| empty_box({}),
+						),
 					),
 					Engine.when(
 						has_fb,
@@ -849,49 +853,6 @@ FormsDateRange := [].{
 					],
 				)
 			}
-			build_flyout_body = || Primitive.static_box(
-				{ layout: { dir: Column } },
-				[
-					Primitive.static_box(
-						{ layout: { dir: Row, align: Start, gap: 8.0, pad: Primitive.edges_all(8.0) } },
-						[
-							Primitive.static_box(
-								{ layout: { dir: Column, gap: 4.0 } },
-								[
-									Primitive.static_box(
-										{ layout: { dir: Row, justify: Between, align: Center } },
-										[
-											FluentControls.hosted_button(Engine.const("Prev"), { on_press: on_prev, emphasis: Subtle }),
-											Primitive.static_text(pane_title, { style: { text_style: "body-strong", text_tone: "primary", wrap: NoWrap } }),
-											FluentControls.hosted_button(Engine.const("Next"), { on_press: on_next, emphasis: Subtle }),
-										],
-									),
-								].concat(cal_rows),
-							),
-							Primitive.static_box({ layout: { w: Px(1.0), h: Pct(100.0) }, paint: { fill_token: "@menu.separator" } }, []),
-							Primitive.static_box(
-								{ layout: { dir: Row, align: Center, gap: 4.0, pad: Primitive.edges_all(6.0) } },
-								fresh_map_elems(time_cols, time_col_elem),
-							),
-						],
-					),
-					Primitive.static_box({ layout: { h: Px(1.0), w: Pct(100.0) }, paint: { fill_token: "@menu.separator" } }, []),
-					Primitive.static_box(
-						{ layout: { dir: Row, justify: Between, align: Center, gap: 8.0, pad: Primitive.edges_xy(10.0, 8.0) } },
-						[
-							FluentControls.hosted_button(Engine.const("Now"), { on_press: on_now, emphasis: Subtle }),
-							Primitive.static_box(
-								{ layout: { dir: Row, gap: 6.0 } },
-								[
-									if (props.show_clear) FluentControls.hosted_button(Engine.const("Clear"), { on_press: on_clear, emphasis: Subtle }) else empty_box({}),
-									FluentControls.hosted_button(Engine.const("Apply"), { on_press: on_apply, emphasis: Accent }),
-								],
-							),
-						],
-					),
-				],
-			)
-
 			is_invalid = feedback_l.map(|fb| FluentControls.is_feedback_invalid(fb))
 			has_fb = feedback_l.map(|fb| FluentControls.has_feedback(fb))
 			fb_msg = feedback_l.map(|fb| FluentControls.feedback_message(fb))
@@ -975,6 +936,8 @@ FormsDateRange := [].{
 							),
 						],
 					),
+					# Inline the flyout-body lambda instead of a local `= ||` binding: Roc 0.1.0's Boxy
+					# backend emits a use-before-init decref on let-bound 0-arg polymorphic closures.
 					FluentOverlays.hosted_flyout(
 						{
 							open: open_sig,
@@ -982,7 +945,52 @@ FormsDateRange := [].{
 							label: Engine.const("Date and time picker"),
 							placement: BottomStart,
 						},
-						Engine.when(open_sig, build_flyout_body, || empty_box({})),
+						Engine.when(
+							open_sig,
+							|| Primitive.static_box(
+								{ layout: { dir: Column } },
+								[
+									Primitive.static_box(
+										{ layout: { dir: Row, align: Start, gap: 8.0, pad: Primitive.edges_all(8.0) } },
+										[
+											Primitive.static_box(
+												{ layout: { dir: Column, gap: 4.0 } },
+												[
+													Primitive.static_box(
+														{ layout: { dir: Row, justify: Between, align: Center } },
+														[
+															FluentControls.hosted_button(Engine.const("Prev"), { on_press: on_prev, emphasis: Subtle }),
+															Primitive.static_text(pane_title, { style: { text_style: "body-strong", text_tone: "primary", wrap: NoWrap } }),
+															FluentControls.hosted_button(Engine.const("Next"), { on_press: on_next, emphasis: Subtle }),
+														],
+													),
+												].concat(cal_rows),
+											),
+											Primitive.static_box({ layout: { w: Px(1.0), h: Pct(100.0) }, paint: { fill_token: "@menu.separator" } }, []),
+											Primitive.static_box(
+												{ layout: { dir: Row, align: Center, gap: 4.0, pad: Primitive.edges_all(6.0) } },
+												fresh_map_elems(time_cols, time_col_elem),
+											),
+										],
+									),
+									Primitive.static_box({ layout: { h: Px(1.0), w: Pct(100.0) }, paint: { fill_token: "@menu.separator" } }, []),
+									Primitive.static_box(
+										{ layout: { dir: Row, justify: Between, align: Center, gap: 8.0, pad: Primitive.edges_xy(10.0, 8.0) } },
+										[
+											FluentControls.hosted_button(Engine.const("Now"), { on_press: on_now, emphasis: Subtle }),
+											Primitive.static_box(
+												{ layout: { dir: Row, gap: 6.0 } },
+												[
+													if (props.show_clear) FluentControls.hosted_button(Engine.const("Clear"), { on_press: on_clear, emphasis: Subtle }) else empty_box({}),
+													FluentControls.hosted_button(Engine.const("Apply"), { on_press: on_apply, emphasis: Accent }),
+												],
+											),
+										],
+									),
+								],
+							),
+							|| empty_box({}),
+						),
 					),
 					Engine.when(
 						has_fb,
