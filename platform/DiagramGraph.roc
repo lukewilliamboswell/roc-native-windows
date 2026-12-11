@@ -78,6 +78,47 @@ DiagramGraph := [].{
 		Ok($out)
 	}
 
+	## Report one actual closed dependency path, in edge order. The members
+	## returned by loops can include several distinct cycles. A depth-first walk
+	## keeps only the active ancestors when constructing the path.
+	cycle : Input -> Try([Acyclic, Cycle(List(Str))], Error)
+	cycle = |graph| {
+		indexed = index_graph(graph)?
+		forward = adjacency(indexed.graph, Forwards)
+		var $done = Set.empty()
+		var $active = Dict.empty()
+		var $path = []
+		for root in (0.U64).until(graph.nodes.len()) {
+			if !$done.contains(root) {
+				var $work = [Enter(root)]
+				while !$work.is_empty() {
+					item = $work.last() ? |_| TooLarge
+					$work = $work.drop_last(1)
+					match item {
+						Exit(i) => {
+							$done = $done.insert(i)
+							$active = $active.remove(i)
+							$path = $path.drop_last(1)
+						}
+						Enter(i) => {
+							if !$done.contains(i) {
+								node = graph.nodes.get(i) ? |_| TooLarge
+								match $active.get(i) {
+									Ok(start) => return Ok(Cycle($path.drop_first(start).append(node.key)))
+									Err(_) => {}
+								}
+								$active = $active.insert(i, $path.len())
+								$path = $path.append(node.key)
+								$work = (forward.get(i) ?? []).fold_rev($work.append(Exit(i)), |next, stack| stack.append(Enter(next)))
+							}
+						}
+					}
+				}
+			}
+		}
+		Ok(Acyclic)
+	}
+
 	## Find mutually reachable groups with two iterative DFS passes.
 	## Include singleton self-loops. Keep the original edge directions.
 	loops : Input -> Try(List(List(Str)), Error)
@@ -186,6 +227,15 @@ DiagramGraph := [].{
 		tree = DiagramLayout.tree(props)?
 		members = props.nodes.fold(Set.empty(), |keys, node| keys.insert(node.key))
 		var $keys = members
+		for person in props.nodes {
+			if person.parent != Root {
+				key = "reports-to/${person.key}"
+				if $keys.contains(key) {
+					return Err(DuplicateKey(key))
+				}
+				$keys = $keys.insert(key)
+			}
+		}
 		var $cards = []
 		var $edges = []
 		var $visible = Set.empty()
@@ -201,10 +251,6 @@ DiagramGraph := [].{
 			$cards = $cards.append(Vertex.{ key: node.key, label, detail: node.detail, owner, metrics: Measured({ width: rect.w - 36, height: rect.h - 20 }), position: Pinned({ x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5 }) })
 			if !owner.is_empty() {
 				key = "reports-to/${node.key}"
-				if $keys.contains(key) {
-					return Err(DuplicateKey(key))
-				}
-				$keys = $keys.insert(key)
 				$edges = $edges.append(Edge.{ key, source: node.key, target: owner })
 			}
 		}
@@ -278,7 +324,10 @@ DiagramGraph := [].{
 		var $back = []
 		var $e = 0.U64
 		for link in indexed.graph.edges {
-			if link.from >= link.to or indexed.secondary.contains($e) {
+			kind = graph.edges.get($e).map_ok(|edge| edge.kind) ?? Flow
+			if (kind == Secondary) {
+				# Dotted relationships do not constrain work order.
+			} else if link.from >= link.to or kind == Feedback {
 				$back = $back.append($e)
 			} else {
 				gap = row_gap(indexed.graph, { first: link.from, second: link.to })
@@ -676,17 +725,18 @@ assemble = |indexed, raw| {
 			Polyline(points) => points.map(local)
 			Curves(_) => return Err(InvalidPort(edge.key))
 		}
-		var $blocked = Bool.False
+		var $blocked = pts.len() < 2
 		var $step = 1.U64
 		while $step < pts.len() {
 			a = pts.get($step - 1) ? |_| InvalidPort(edge.key)
 			b = pts.get($step) ? |_| InvalidPort(edge.key)
-			segment = { x: a.x.min(b.x), y: a.y.min(b.y), w: (b.x - a.x).abs(), h: (b.y - a.y).abs() }
+			# Reserve half the active stroke and a minimum separation.
+			segment = { x: a.x.min(b.x) - 2, y: a.y.min(b.y) - 2, w: (b.x - a.x).abs() + 4, h: (b.y - a.y).abs() + 4 }
 			if $cards.any(|other| other.vertex.key != edge.source and other.vertex.key != edge.target and overlap({ a: segment, b: other.rect })) {
 				$blocked = Bool.True
 			}
 			if !indexed.labels.is_empty() {
-				$obstacles = $obstacles.append({ x: segment.x - 2, y: segment.y - 2, w: segment.w + 4, h: segment.h + 4 })
+				$obstacles = $obstacles.append(segment)
 			}
 			$step = $step + 1
 		}
@@ -694,7 +744,7 @@ assemble = |indexed, raw| {
 			$warnings = $warnings.append(Reroute(edge.key))
 		}
 
-		$routes = $routes.append({ edge, points: if ($blocked) [] else pts, feedback: edge.kind == Feedback or raw.backwards.contains(idx) })
+		$routes = $routes.append({ edge, points: if ($blocked) [] else pts, feedback: edge.kind == Feedback or (edge.kind == Flow and (edge.source == edge.target or raw.backwards.contains(idx))) })
 	}
 	# Reserve captions only after all routes are known. Test above and below
 	# the line, then on either side. Keep unplaceable text in the table.
@@ -860,6 +910,100 @@ expect {
 	graph = { nodes: [DiagramGraph.Vertex.{ key: "a", label: "Store", owner: "site", position: Pinned({ x: 125, y: 25 }) }], edges: [] }
 	match DiagramGraph.architecture(graph, { groups: [{ key: "site", label: "Site" }], direction: TopDown }) {
 		Ok(result) => result.cards.all(|card| card.rect.x + card.rect.w * 0.5 + result.origin.x == 125 and card.rect.y + card.rect.h * 0.5 + result.origin.y == 25)
+		Err(_) => Bool.False
+	}
+}
+
+## Return a walk of connected tasks, rather than an unordered component.
+expect {
+	linked = { ..chain, edges: chain.edges.append({ key: "return", source: "c", target: "a" }) }
+	DiagramGraph.cycle(linked) == Ok(Cycle(["b", "c", "b"]))
+		and DiagramGraph.cycle({ ..chain, edges: chain.edges.take_first(2) }) == Ok(Acyclic)
+		and DiagramGraph.cycle({ ..chain, edges: [{ key: "retry", source: "b", target: "b" }] }) == Ok(Cycle(["b", "b"]))
+}
+
+## A self transition must return to its source and remain visible.
+expect {
+	input : DiagramGraph.Input
+	input = { nodes: [{ key: "held", label: "Held", role: State }], edges: [{ key: "retry", source: "held", target: "held", kind: Feedback, label: "Recheck" }] }
+	match DiagramGraph.directed(input, LeftToRight) {
+		Ok(graph) => graph.links.all(|link| link.points.len() >= 4 and link.feedback)
+		Err(_) => Bool.False
+	}
+}
+
+## Hidden primary links still reserve their keys. A folded employee
+## cannot introduce a conflict when the branch is next expanded.
+expect {
+	props = DiagramLayout.TreeProps.{
+		root: "boss",
+		collapsed: ["boss"],
+		nodes: [
+			{ key: "boss", label: "HQ" },
+			{ key: "sales", label: "Sales", parent: Parent("boss") },
+		],
+	}
+	DiagramGraph.reporting(props, [{ key: "reports-to/sales", employee: "sales", manager: "boss", label: "Dotted" }]) == Err(DuplicateKey("reports-to/sales"))
+}
+
+## Nested container cycles must be diagnosed before layout.
+expect {
+	input : DiagramGraph.Input
+	input = { nodes: [{ key: "agent", label: "A", owner: "ops" }], edges: [] }
+	DiagramGraph.architecture(input, { groups: [{ key: "ops", label: "Ops", parent: Parent("division") }, { key: "division", label: "Division", parent: Parent("ops") }], direction: TopDown }) == Err(Cycle(["ops", "division", "ops"]))
+}
+
+## Keep the distinction between dotted links and genuine feedback in lanes.
+expect {
+	graph : DiagramGraph.Input
+	graph = { nodes: [{ key: "a", label: "A", owner: "HQ" }, { key: "b", label: "B", owner: "HQ" }], edges: [{ key: "observer", source: "a", target: "b", kind: Secondary }] }
+	match DiagramGraph.swimlanes(graph) {
+		Ok(layout) => layout.links.all(|edge| !edge.feedback)
+		Err(_) => Bool.False
+	}
+}
+
+## The order of sibling containers need not match the node order. Each
+## measured card must remain inside the innermost named owner.
+expect {
+	graph : DiagramGraph.Input
+	graph = {
+		nodes: [
+			{ key: "store", label: "Store", owner: "outside" },
+			{ key: "ship", label: "Dispatch", owner: "truck" },
+			{ key: "stock", label: "Count", owner: "shelf" },
+		],
+		edges: [{ key: "order", source: "store", target: "stock" }, { key: "pack", source: "stock", target: "ship" }, { key: "retry", source: "ship", target: "stock", kind: Feedback }],
+	}
+	groups = [
+		DiagramGraph.Container.{ key: "shelf", parent: Parent("warehouse"), label: "Stock" },
+		{ key: "inside", label: "Fulfilment" },
+		{ key: "warehouse", label: "Warehouse", parent: Parent("inside") },
+		{ key: "truck", label: "Dispatch", parent: Parent("inside") },
+		{ key: "outside", label: "Sales" },
+	]
+	match DiagramGraph.architecture(graph, { groups, direction: LeftToRight }) {
+		Ok(layout) => layout.groups.len() == 5 and layout.links.any(|link| link.edge.key == "retry" and link.feedback)
+			and layout.cards.all(
+				|card| match layout.groups.find_first(|group| group.key == card.vertex.owner) {
+					Err(_) => Bool.False
+					Ok(owner) => card.rect.x >= owner.rect.x and card.rect.y >= owner.rect.y
+						and card.rect.x + card.rect.w <= owner.rect.x + owner.rect.w and card.rect.y + card.rect.h <= owner.rect.y + owner.rect.h
+				},
+			)
+		Err(_) => Bool.False
+	}
+}
+
+## An obstacle between fixed ports must never be crossed silently.
+expect {
+	graph : DiagramGraph.Input
+	graph = { nodes: [{ key: "a", label: "Intake", position: Pinned({ x: 0, y: 50 }) }, { key: "b", label: "Stock", position: Pinned({ x: 200, y: 50 }) }, { key: "c", label: "Send", position: Pinned({ x: 400, y: 50 }) }], edges: [{ key: "notify", source: "a", target: "c", output: Fixed({ side: Right, offset: 0.5 }), input: On(Left), label: "Notify" }] }
+	match DiagramGraph.manual(graph) {
+		Ok(layout) => match layout.links {
+			[link] => (link.points.len() >= 4 or (link.points.is_empty() and layout.warnings.contains(Reroute("notify")))) and (link.caption != InTable or layout.warnings.contains(LabelInTable("notify")))
+			_ => Bool.False
+		}
 		Err(_) => Bool.False
 	}
 }

@@ -97,10 +97,10 @@ DiagramSchedule := [].{
 				$issues = $issues.append(Viz.Issue.{ key: link.key, code: "early-start", message: "The successor starts before its prerequisite completes." })
 			}
 		}
-		cycles = DiagramGraph.loops({ nodes: props.tasks.map(|t| DiagramGraph.Vertex.{ key: t.key, label: t.label }), edges: $relations })?
-		match cycles.first() {
-			Ok(keys) => return Err(DependencyLoop(keys))
-			Err(_) => {}
+		dependency_order = DiagramGraph.cycle({ nodes: props.tasks.map(|t| DiagramGraph.Vertex.{ key: t.key, label: t.label }), edges: $relations })?
+		match dependency_order {
+			Cycle(keys) => return Err(DependencyLoop(keys))
+			Acyclic => {}
 		}
 		position = |ms| coordinate({ ms, calendar: props.calendar, days })
 		origin = position($min)
@@ -286,4 +286,13 @@ expect {
 		Ok(plan) => plan.issues.any(|issue| issue.key == "cutoff" and issue.code == "early-start")
 		Err(_) => Bool.False
 	}
+}
+
+## A cycle is an actionable sequence with its start repeated at the end.
+expect {
+	tasks = [DiagramSchedule.Task.{ key: "intake", label: "Intake", start_ms: 0, end_ms: 20 }, { key: "approval", label: "Approval", start_ms: 20, end_ms: 40 }]
+	links = [{ key: "request", source: "intake", target: "approval" }, { key: "return", source: "approval", target: "intake" }]
+	DiagramSchedule.roadmap({ title: "Approval", tasks, dependencies: links }) == Err(DependencyLoop(["intake", "approval", "intake"]))
+		and DiagramSchedule.roadmap({ title: "Approval", tasks, dependencies: [{ key: "intake", source: "intake", target: "approval" }] }) == Err(DuplicateKey("intake"))
+		and DiagramSchedule.roadmap({ title: "Bad progress", tasks: [{ key: "bad", label: "Bad", start_ms: 0, end_ms: 1, progress: Fraction(F32.nan) }] }) == Err(OutOfRange("bad"))
 }
