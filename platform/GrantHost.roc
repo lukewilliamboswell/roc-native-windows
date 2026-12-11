@@ -59,6 +59,7 @@ GrantHost := [].{
 	## and the port as a 32-bit number; 2 `AnyHostOn`, then the port; 3
 	## `AnyEndpoint`).
 	tcp! : List(U8) => U8
+	telemetry! : () => U8
 	tray! : () => U8
 	workers! : () => U8
 }

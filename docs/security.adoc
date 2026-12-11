@@ -97,6 +97,10 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 | Opt-in clipboard watching and reading (`Clipboard.watch_changes`, `Clipboard.read_text` capped at 1 MiB UTF-8, `Clipboard.read_image` capped at 32 MiB). Sensitive entries tagged with Windows clipboard privacy formats (such as password managers) are suppressed by the host.
 | Every watch/read request returns `NotGranted`; clipboard format listener and image-reader code are stripped.
 
+| `Grants.telemetry`
+| System load, memory, disk and network rates, GPU memory, and up to 2,048 process names, IDs and usage counters. Any dependency can see which programs are running. Windows restricts access to protected processes.
+| All `Telemetry` requests return `NotGranted`. The linker omits the sampler.
+
 | `Grants.cmd`
 | Running external programs from worker tasks (`Cmd`). Unbounded: no allowlist; any dependency in a worker task can run any program as the current user.
 | Every `Cmd` call returns `NotGranted` (`253`); process-spawning imports are stripped.

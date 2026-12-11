@@ -62,12 +62,14 @@ pub enum Feature {
     Print = 46,
     /// Single-instance per-session coordination and activation forwarding.
     SingleInstance = 47,
+    /// Read resource counters and the names of other running programs.
+    Telemetry = 54,
     /// Opt-in clipboard watching and reading (`Clipboard.watch_changes`, `read_text`, `read_image`).
     ClipboardRead = 55,
 }
 
 impl Feature {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
@@ -81,6 +83,7 @@ impl Feature {
         Self::Notifications,
         Self::Print,
         Self::SingleInstance,
+        Self::Telemetry,
         Self::ClipboardRead,
     ];
 
@@ -100,6 +103,7 @@ impl Feature {
             Self::Notifications => "notifications",
             Self::Print => "print",
             Self::SingleInstance => "single_instance",
+            Self::Telemetry => "telemetry",
             Self::ClipboardRead => "clipboard_read",
         }
     }
@@ -579,7 +583,7 @@ mod tests {
     #[test]
     fn feature_numbers_and_names_are_stable() {
         let numbers: Vec<u8> = Feature::ALL.iter().map(|feature| *feature as u8).collect();
-        assert_eq!(numbers, [1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 55]);
+        assert_eq!(numbers, [1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 54, 55]);
         assert_eq!(Feature::Cmd.to_string(), "Grants.cmd");
         assert_eq!(Feature::ImageCodecs.to_string(), "Grants.image_codecs");
         assert_eq!(Feature::Tray.to_string(), "Grants.tray");
@@ -589,6 +593,7 @@ mod tests {
             Feature::SingleInstance.to_string(),
             "Grants.single_instance"
         );
+        assert_eq!(Feature::Telemetry.to_string(), "Grants.telemetry");
         assert_eq!(Feature::ClipboardRead.to_string(), "Grants.clipboard_read");
     }
 

@@ -1966,6 +1966,10 @@ unsafe extern "C" {
     ///     unsafe { arg0.decref(roc_host); }
     pub fn roc_windows_register_tcp(arg0: RocListWith<u8, false>) -> u8;
 
+    /// Hosted symbol for GrantHost.telemetry!
+    /// Roc signature: {} => U8
+    pub fn roc_windows_register_telemetry() -> u8;
+
     /// Hosted symbol for GrantHost.tray!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_tray() -> u8;
