@@ -13,7 +13,14 @@ import Review
 grants = Grants.use([Grants.files])
 
 main : Engine.Program(_)
-main = Engine.program_store({}, |_| store, |_| view())
+main = Engine.program_store(
+	{ media: Dashboard.breakpoint_queries },
+	|boot| store.with_initial(cells.breakpoint, Dashboard.initial_breakpoint(boot)),
+	|boot| view(Dashboard.initial_breakpoint(boot)),
+)
+
+initial_breakpoint : Dashboard.Breakpoint
+initial_breakpoint = Expanded
 
 initial : Viz.Pick
 initial = Entity("freight")
@@ -29,6 +36,7 @@ Destination : [Idle, Write(Document)]
 store = Engine.store(
 	OperatingReview,
 	{
+		breakpoint: Engine.cell(initial_breakpoint),
 		scenario: Engine.cell(Ledger.Scenario.{}),
 		selection: Engine.cell(initial),
 		calculation: Engine.cell(Bool.True),
@@ -311,14 +319,34 @@ graphics = |state| {
 	)
 }
 
-view : () -> Elem(Engine.StoreRoot(_))
-view = || {
+## Replace the canvas and four-column table with one line per metric.
+compact : Signal(Engine.StoreRoot(_), Ledger.Review) -> Elem(Engine.StoreRoot(_))
+compact = |state| {
+	rows = [0, 1, 2, 3].map(
+		|i| {
+			row = state.map(|s| s.rows.get(i) ?? crash "ledger: missing built-in row")
+			Ui.vstack(
+				{ align: Stretch, spacing: 3 },
+				[
+					Ui.button(row.map(|r| r.label), { on_press: Engine.handle_by(row, |r, _| [cells.selection.set(Entity(r.key))]) }),
+					Ui.text(row.map(|r| "Plan ${Ledger.money(r.plan)}  ·  Forecast ${Ledger.display(r.forecast)}")),
+					Ui.text_with(row.map(|r| "Signed impact ${Ledger.display(Ledger.impact(r))}"), { tone: SecondaryText }),
+				],
+			)
+		},
+	)
+	card(Ui.vstack({ align: Stretch, spacing: 10 }, [Ui.text_with("Driver ledger", { style: Subtitle }), Ui.text("Select a driver to see the source. Widen the window to compare charts.")].concat(rows)))
+}
+
+view : Dashboard.Breakpoint -> Elem(Engine.StoreRoot(_))
+view = |breakpoint| {
 	state = cells.scenario.signal().map(Ledger.review)
 	info = { state, pick: cells.selection.signal() }.Signal.map(|s| Review.evidence(s.state, Viz.key(s.pick)))
 	issue = state.map(Review.message)
 	content = Ui.vstack(
 		{ padding: 20, spacing: 12, align: Stretch },
 		[
+			Dashboard.watch_breakpoint({ initial: breakpoint, on_change: |bp| [cells.breakpoint.set(bp)] }),
 			save(),
 			Ui.hstack(
 				{ align: Center, spacing: 12, stack_below: 730 },
@@ -343,7 +371,7 @@ view = || {
 				|| Ui.info_bar({ severity: Engine.const(Warning), title: "Reconciliation", message: issue }),
 				|| Ui.text_with("Even recovering the full freight overrun leaves a $0.5m gap to plan.", { tone: SecondaryText }),
 			),
-			graphics(state),
+			Engine.when(cells.breakpoint.signal().map(|bp| bp == Compact), || compact(state), || graphics(state)),
 			Ui.expander(
 				{ title: Engine.const("Source and calculation"), expanded: cells.calculation.signal(), on_toggle: Engine.handle(|v| [cells.calculation.set(v)]) },
 				Ui.vstack(
@@ -367,6 +395,8 @@ view = || {
 	)
 	Ui.window(
 		{
+			title: Engine.const(Title("Operating Review")),
+			appearance: Engine.const({ scheme: FollowSystem, backdrop: Mica }),
 			startup: { position: Centered, size: Size({ width: 1160, height: 850 }) },
 			status_bar: StatusBar(Dashboard.status_bar({ text: cells.status.signal(), trailing: [{ text: "Q2", width: 60 }] })),
 		},
