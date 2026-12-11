@@ -168,6 +168,8 @@ jobs:
         run: |
           tests/serve-bundle.ps1 -Directory dist/platform
           blueprint run test-native-verify -- --target x64mingw
+      - name: Verify the frozen report in all five saved formats
+        run: python examples/operating-review/tests/check_exports.py
       - name: Probe Windows UI Automation (Tier 1 Headless)
         if: ${{ !cancelled() && !inputs.accessibility }}
         shell: pwsh
