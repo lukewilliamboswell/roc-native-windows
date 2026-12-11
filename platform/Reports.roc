@@ -1,12 +1,13 @@
 import Evidence
 import Format
+import ReportOffice
 
 ## Freeze a visible table and the assumptions used to calculate it.
 ##
 ## **When to use:** Export the exact rows and order under review, even if the
 ## app refreshes while a user chooses where to save the file.
 ## **Where to start:** Call `Reports.freeze` with visible rows, then
-## `Reports.csv` for spreadsheet-safe CSV or `Reports.table` for the Office adapter.
+## `Reports.csv`, `Reports.workbook` or `Reports.document` for CSV, Excel or Word.
 ## These functions return data. Use Files to write it.
 Reports := [].{
 
@@ -172,6 +173,18 @@ Reports := [].{
 		Ok(Snapshot.({ props: { ..props, sources: [] }, sources: $public }))
 	}
 
+	## Office rejects invalid tables, unsupported chart inputs and precision loss.
+	ExportError : ReportOffice.Error
+
+	## Create an editable Excel workbook with context and source sheets.
+	## Numbers with over 15 significant digits return `NumericPrecision`.
+	workbook : Snapshot -> Try(List(U8), ExportError)
+	workbook = |snapshot| ReportOffice.sheets(Reports.table(snapshot))
+
+	## Write a Word brief with editable tables for the review and its sources.
+	document : Snapshot -> Try(List(U8), ExportError)
+	document = |snapshot| ReportOffice.document(Reports.table(snapshot))
+
 	## CSV includes only the table, with keys in the first column. Formula-like
 	## text receives a leading apostrophe. Negative amounts remain numeric.
 	csv : Snapshot -> Str
@@ -194,17 +207,7 @@ Reports := [].{
 	## A structural view for opt-in packages. Amounts retain decimal spelling.
 	## The first two columns are the key and label. Context and source rows
 	## include their own headings. Private provenance never crosses this boundary.
-	Table : {
-		title : Str,
-		revision : U64,
-		palette : List(U32),
-		page : { width : U32, height : U32 },
-		headings : List(Str),
-		units : List(Str),
-		rows : List(List([Label(Str), Amount(Str), Unavailable(Str)])),
-		context : List(List(Str)),
-		sources : List(List(Str)),
-	}
+	Table : ReportOffice.Table
 
 	## Project one snapshot without loading an Office writer.
 	table : Snapshot -> Table
