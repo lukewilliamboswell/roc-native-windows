@@ -15,7 +15,7 @@
 ##   validation, `number_box`, searchable choice, `date_range_picker`,
 ##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
 ##   thematic maps).
-## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Tcp`,
+## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Sqlite`, `Tcp`,
 ##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, `Telemetry`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
 ##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
@@ -24,7 +24,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, SingleInstance, System, Tcp, Telemetry, Tray, Ui, Worker]
+	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, SingleInstance, Sqlite, System, Tcp, Telemetry, Tray, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -51,6 +51,9 @@ platform ""
 		"roc_job_clock_monotonic": JobInputHost.monotonic!,
 		"roc_job_clock_now": JobInputHost.now!,
 		"roc_job_random_bytes": JobInputHost.random!,
+		"roc_sqlite_box": SqliteHost.boxed!,
+		"roc_sqlite_open": SqliteHost.open!,
+		"roc_sqlite_run": SqliteHost.run!,
 		"roc_stream_emit": StreamHost.emit!,
 		"roc_task_append": Hosted.append!,
 		"roc_task_append_file": Hosted.append_file!,
@@ -77,6 +80,7 @@ platform ""
 		"roc_windows_register_notifications": GrantHost.notifications!,
 		"roc_windows_register_print": GrantHost.print!,
 		"roc_windows_register_single_instance": GrantHost.single_instance!,
+		"roc_windows_register_sqlite": GrantHost.sqlite!,
 		"roc_windows_register_taskbar": GrantHost.taskbar!,
 		"roc_windows_register_tcp": GrantHost.tcp!,
 		"roc_windows_register_telemetry": GrantHost.telemetry!,
@@ -119,6 +123,8 @@ import ProgramCore
 import SingleInstance
 import StreamHost
 import System
+import Sqlite
+import SqliteHost
 import Tcp
 import TcpHost
 import Telemetry

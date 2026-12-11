@@ -1,3 +1,5 @@
+import engine.WireCodec
+import HandleWire
 import engine.EngineHost
 import Effects
 import Engine
@@ -58,10 +60,25 @@ FilesInternal := [].{
 		to_hash : _
 	}
 
+	folder_token : Folder -> U64
+	folder_token = |folder| FileInternal.file_ref(folder.file).token
+
 	## A chosen directory. The display name omits the location.
 	Folder :: { file : Engine.File }.{
 		name : Folder -> Str
 		name = |folder| folder.file.name()
+
+		## Carry the underlying directory handle to a worker.
+		encoder_for : encoding -> (Folder, state -> Try(state, err))
+			where [encoding.encode_handle : encoding, { attachment : HandleWire.Attachment, metadata : List(WireCodec.Field) }, state -> Try(state, err)]
+		encoder_for = |encoding| |folder, state| FileInternal.File.encoder_for(encoding)(folder.file, state)
+
+		parser_for : encoding -> (state -> Try({ value : Folder, rest : state }, err))
+			where [encoding.parse_handle : encoding, { fields : List(WireCodec.FieldKind), state : state } -> Try({ value : { attachment : HandleWire.Attachment, metadata : List(WireCodec.Field) }, rest : state }, err), encoding.invalid_value : encoding, state -> err]
+		parser_for = |encoding| |state| {
+			{ value: directory, rest } = FileInternal.File.parser_for(encoding)(state)?
+			Ok({ value: { file: directory }, rest })
+		}
 
 		## Equal folders share the same host handle and display name.
 		is_eq : Folder, Folder -> Bool

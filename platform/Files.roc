@@ -40,6 +40,10 @@ Files := [].{
 	open_file_at : Str -> Engine.Ask(Engine.File, PathOpenError)
 	open_file_at = FilesInternal.open_file_at
 
+	## Open a packaged asset by its assets.json alias. Requires Grants.files.
+	open_asset : Str -> Engine.Ask(Engine.File, PathOpenError)
+	open_asset = |alias| FilesInternal.open_file_at("asset-ref:${alias}")
+
 	## Request the native filesystem path of a held file.
 	## Returns `Err(NotGranted)` without `Grants.files`, and `Err(Unavailable)`
 	## for temporary worker files and decoded rasters.

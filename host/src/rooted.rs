@@ -104,6 +104,18 @@ impl Directory {
         self.open_relative(name, false, FILE_GENERIC_READ, SHARE_ALL, FILE_OPEN)
     }
 
+    /// SQLite reopens the database by name. Hold the original file without
+    /// delete sharing so that name cannot be replaced during the connection.
+    pub(crate) fn pin_database(&self, name: &OsStr, create: bool) -> io::Result<File> {
+        self.open_relative(
+            name,
+            false,
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            if create { FILE_OPEN_IF } else { FILE_OPEN },
+        )
+    }
+
     pub(crate) fn open_for_export(&self, name: &OsStr) -> io::Result<File> {
         self.open_relative(name, false, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_OPEN)
     }

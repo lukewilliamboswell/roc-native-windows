@@ -380,6 +380,8 @@ pub(crate) struct JobRun {
     /// every one still live.
     ledger: Ledger,
     pub(crate) output: Vec<u8>,
+    /// An effect response can outlive its stack frame while the memory gate parks the job.
+    pub(super) pending_answer: Vec<u8>,
     pub(super) output_files: Vec<Answered>,
     /// Half-written temporary file during chunked `roc_task_finish` (§4.4, R5).
     /// Dropped automatically if the job is abandoned or evicted mid-write.
@@ -416,6 +418,7 @@ impl JobRun {
                 2 * MAX_JOB_FILES as usize,
             ),
             output: Vec::new(),
+            pending_answer: Vec::new(),
             output_files: Vec::new(),
             pending_temp: None,
             ordinal: 0,
@@ -840,7 +843,7 @@ fn mint_inputs(files: &[Entry]) -> std::result::Result<RocList, u8> {
     mint_inputs_fallible(&carried)
 }
 
-fn entry(token: u64) -> Option<Entry> {
+pub(super) fn entry(token: u64) -> Option<Entry> {
     with_job_run(|run| match run.handles.get(&token) {
         Some(Resource::File(file)) => Some(file.clone()),
         _ => None,

@@ -18,6 +18,7 @@ for its subsystem.
 | Workers and waits | `roc_wait_` | The wait primitive and `System.sleep!`.
 | Host-owned handles | `roc_handle_` | Typed heap operations and the test-only probe resource.
 | TCP, TLS, and job inputs | `roc_tcp_`, `roc_tls_`, `roc_job_clock_`, `roc_job_random_` | Connections, TLS, and job-side clocks and random bytes.
+| SQLite | `roc_sqlite_` | Open, transfer and use worker databases.
 | External programs (`Cmd`) | `roc_cmd_` | Process launch, pipes, and waits.
 | Streaming tasks | `roc_stream_` | Streaming task delivery.
 | Spec simulation | `roc_spec_` | Reserved for spec forms that need a hosted call.
@@ -43,9 +44,10 @@ the sealed grant table.
 | Spec simulation | Reserved | 36–39
 | Build-time values | Reserved | 40–43
 | Desktop capabilities (`0.4.0`) | `tray` 44, `notifications` 45, `print` 46, `single_instance` 47 | 44–47
+| SQLite | `sqlite` 52 | 52
 | Resource usage | `telemetry` 54 | 54
 | Clipboard watch & read | `clipboard_read` 55 | 55
-| Unassigned | | 48–53, 56–255
+| Unassigned | | 48–51, 53, 56–255
 |===
 
 == Handle kind numbers
@@ -64,7 +66,8 @@ so it is a byte.
 | Streaming tasks | 56–63 | Stream cursors, if any.
 | Spec simulation | 64–71 | Simulated resources that need a kind of their own.
 | Build-time values | 72–79 | Reserved.
-| Unassigned | 80–255 |
+| SQLite | 84 | Movable database connections.
+| Unassigned | 80–83, 85–255 |
 |===
 
 == Result and fault code bytes
@@ -98,7 +101,8 @@ Each subsystem answers from its own range, plus the shared codes above.
 | Streaming tasks | 144–159 | Stream delivery.
 | Spec simulation | 160–175 | Simulation-only failures (`host_spec_io::codes`), such as 160 `NO_FIXTURE`, 161 `FIXTURE_EXHAUSTED`, 162 `MISMATCH`, 163 `INPUTS_EXHAUSTED`.
 | Build-time values | 176–191 | Reserved.
-| Unassigned | 192–239 |
+| SQLite | 216–219 | Invalid name, invalid file, connection cap, Windows or SQLite diagnostic.
+| Unassigned | 192–215, 220–239 |
 |===
 
 === Registration results

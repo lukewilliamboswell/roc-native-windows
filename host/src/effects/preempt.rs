@@ -2049,6 +2049,37 @@ impl JobBody for Box<dyn JobBody> {
     }
 }
 
+/// A synchronous native call can register a nonblocking interrupt while
+/// outside Roc. The owner clears it before closing the native handle.
+#[derive(Default)]
+struct JobStop {
+    requested: AtomicBool,
+    interrupt: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+/// Install an interrupt for one non-parking host operation. It must not
+/// enter the scheduler, block on the operation, or call back into Roc.
+pub(super) fn interruptible<R>(
+    interrupt: impl Fn() + Send + 'static,
+    operation: impl FnOnce() -> R,
+) -> R {
+    let ptr = ACTIVE_JOB.get();
+    if ptr.is_null() {
+        return operation();
+    }
+    // SAFETY: Only this fiber accesses the active run. The stop signal is shared.
+    let flag = unsafe { Arc::clone(&(*ptr).stop_flag) };
+    struct Guard(Arc<JobStop>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            *self.0.interrupt.lock().unwrap() = None;
+        }
+    }
+    *flag.interrupt.lock().unwrap() = Some(Box::new(interrupt));
+    let _guard = Guard(flag);
+    operation()
+}
+
 /// Per-attempt possessions owned by the scheduler (discarded wholesale on
 /// abandon or evict, potentially by a non-owner claimant thread outside the lock!).
 struct RunPart {
@@ -2058,7 +2089,7 @@ struct RunPart {
     gate: Arc<dyn GateHook>,
     state: Box<dyn Any + Send>,
     body: Option<Box<dyn JobBody>>,
-    stop_flag: Arc<AtomicBool>,
+    stop_flag: Arc<JobStop>,
     pre_reserved_credit: usize,
     host_bytes: usize,
     host_peak: usize,
@@ -2245,7 +2276,7 @@ pub(crate) fn should_stop() -> bool {
     }
     // SAFETY: `ptr` is the active job's `RunPart` on this thread.
     let run = unsafe { &*ptr };
-    run.stop_flag.load(Ordering::Acquire) || run.pending_fate.is_some()
+    run.stop_flag.requested.load(Ordering::Acquire) || run.pending_fate.is_some()
 }
 
 /// Record a pending stop/OOM fate so the outermost `host_call` tail abandons
@@ -2910,7 +2941,7 @@ fn host_call_on_slot<const CHECK_PURGE: bool, R>(
             if let Some(cause) = run.pending_fate.take() {
                 abandon_active_job(cause);
             }
-            if run.stop_flag.load(Ordering::Acquire) {
+            if run.stop_flag.requested.load(Ordering::Acquire) {
                 run.host_stops = run.host_stops.saturating_add(1);
                 ctrl.want.store(true, Ordering::SeqCst);
             }
@@ -3020,7 +3051,7 @@ struct JobSlot {
     /// The attempt's wait latch, so a stop can fire it without the run part.
     latch: Arc<Latch>,
     run: Option<Box<RunPart>>,
-    stop_flag: Arc<AtomicBool>,
+    stop_flag: Arc<JobStop>,
     stats: JobFinishStats,
     done: Arc<(Mutex<Option<JobFinishStats>>, Condvar)>,
     on_complete: Option<CompleteCallback>,
@@ -3206,7 +3237,7 @@ impl WorkerPool {
         S: Send + 'static,
         B: JobBody + 'static,
     {
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(JobStop::default());
         let done = Arc::new((Mutex::new(None), Condvar::new()));
         let mut inner = self.shared.lock();
         let job_id = inner.next_job_id;
@@ -3620,7 +3651,7 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
         match job.phase {
             JobPhase::Finished | JobPhase::Abandoned | JobPhase::Evicted => return false,
             JobPhase::Queued => {
-                job.stop_flag.store(true, Ordering::Release);
+                job.stop_flag.requested.store(true, Ordering::Release);
                 job.stop_cause = Some(cause);
                 job.phase = if cause == StopCause::Evicted {
                     JobPhase::Evicted
@@ -3652,7 +3683,10 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                 }
             }
             JobPhase::Running => {
-                job.stop_flag.store(true, Ordering::Release);
+                job.stop_flag.requested.store(true, Ordering::Release);
+                if let Some(interrupt) = job.stop_flag.interrupt.lock().unwrap().as_ref() {
+                    interrupt();
+                }
                 if job.stop_cause.is_none() {
                     job.stop_cause = Some(cause);
                 }
@@ -3672,7 +3706,7 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                 let _ = job.latch.fire_stop();
                 if job.claimed {
                     // Already claimed by another thread; record stop cause so it finishes stopped.
-                    job.stop_flag.store(true, Ordering::Release);
+                    job.stop_flag.requested.store(true, Ordering::Release);
                     if job.stop_cause.is_none() {
                         job.stop_cause = Some(cause);
                     }
@@ -3680,7 +3714,7 @@ fn stop_job_shared(shared: &Arc<PoolShared>, job_id: u64, cause: StopCause) -> b
                 }
                 // CLAIM IT IMMEDIATELY (§4.7): take RunPart under lock, release outside lock!
                 job.claimed = true;
-                job.stop_flag.store(true, Ordering::Release);
+                job.stop_flag.requested.store(true, Ordering::Release);
                 job.stop_cause = Some(cause);
                 job.fiber_dead = true;
                 let owner_slot = job.owner_slot;

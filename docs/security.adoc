@@ -79,7 +79,7 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 
 | `Grants.files`
 | Native file/folder pickers (`Files.pick_files`, `Files.pick_folder`, `Ui.file_button`, `Ui.folder_button`), Save As (`Files.save_file`, `Ui.save_button`), drag-and-drop, `Files` folder/file operations, bookmarks, path opens, and Explorer `boot.launch_files`.
-| `Files` service requests (`pick_files`, `pick_folder`, `save_file`, `open_folder_at`, `open_file_at`, `open_bookmark`, `file_path`, and all `Folder` ops) return `NotGranted` (`253`, distinct from OS `Unavailable` and missing-gesture `NotAllowed`); drops and launch files are refused.
+| `Files` service requests (`pick_files`, `pick_folder`, `save_file`, `open_asset`, `open_folder_at`, `open_file_at`, `open_bookmark`, `file_path`, and all `Folder` ops) return `NotGranted` (`253`, distinct from OS `Unavailable` and missing-gesture `NotAllowed`); drops and launch files are refused.
 
 | `Grants.workers`
 | Background Roc tasks, streaming tasks, and cached preparations (`Worker`) registered via `with_workers`.
@@ -104,6 +104,10 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 | `Grants.cmd`
 | Running external programs from worker tasks (`Cmd`). Unbounded: no allowlist; any dependency in a worker task can run any program as the current user.
 | Every `Cmd` call returns `NotGranted` (`253`); process-spawning imports are stripped.
+
+| `Grants.sqlite`
+| Worker tasks can create databases in memory or under the app's database directory. Opening another database takes a whole `Engine.File` (read only) or a `Files.Folder` and a leaf name.
+| Opens return `NotGranted` before SQLite loads or the host touches a file.
 
 | `Grants.tcp`
 | `{ endpoints }`: Worker-task TCP and TLS connections (`Tcp`) to the listed `Exact`, `AnyHostOn`, or `AnyEndpoint` targets (at most 64).
@@ -132,6 +136,13 @@ New platform capabilities follow the same rule: each distinct authority gets its
 === Layer 2: User-confirmed and unforgeable object capabilities
 
 Startup grants establish which subsystems an app may use. Within those subsystems, the host narrows authority through opaque handles backed by OS objects and through user-confirmed native dialogs.
+
+SQLite databases (`Sqlite.Db`)::
+A worker can hand its database to another task. Once sent, the old handle answers `Closed`. Only one job uses a connection at a time. The host opens the database through Windows' `winsqlite3.dll`, so the SQLite version depends on the installed Windows updates. A worker can hold 32 connections and an app can hold 256.
++
+`Sqlite.open_app_db!` appends `.db` to a validated leaf name in `%LOCALAPPDATA%\roc-native-windows\<exe>\db`. Executables with the same stem share this directory. `Sqlite.open_in_folder!` takes the exact leaf name. The host rejects traversal, device names and reparse points, checks file identity and holds the database open without delete sharing. SQLite still opens journal and WAL sidecars by path. Use a trusted local directory where other processes cannot replace these files while SQLite is running.
++
+The host enables foreign keys and uses WAL for writable disk databases. File opens use SQLite's read-only flag and `query_only`. The SQL authorizer blocks `ATTACH`, `DETACH`, `VACUUM INTO`, extension loading, changes to database settings and transaction control through SQL. Pass values as parameters. Use `transaction!` to roll back a group of writes on error. Cancellation interrupts the running statement, but cannot undo a commit that already finished.
 
 Opaque file and folder handles (`Engine.File`, `Files.Folder`)::
 App code cannot manufacture a file or folder handle from a string. Users mint handles through native pickers (`Ui.file_button`, `Ui.folder_button`, `Files.pick_files`, `Files.pick_folder`), drag-and-drop, Explorer "Open With" launches (`boot.launch_files`), or persisted folder bookmarks (`Folder.bookmark` and `Files.open_bookmark`, backed by host-generated `bm-<hex>` tokens in local storage). Operations on a `Files.Folder` (`files`, `children`, `subdirectory`, `file`, `create_dir`, `write_bytes`, `write_file`, `copy_file`, `rename_file`, `delete_file`) walk each relative segment through the held parent directory handle via `NtCreateFile`, rejecting `..` traversal, NTFS alternate data streams, reserved device names, and reparse points. Desktop workflows that must open a known location directly under `Grants.files` can call `Files.open_folder_at` or `Files.open_file_at`, which still validate local drive or UNC paths and reject traversal, raw device prefixes (`\\.\`, `\\?\`, `\??\`), and reparse points before minting a handle.
@@ -175,6 +186,12 @@ Separating these contexts protects two invariants: UI turns never block on socke
 | Allowed
 
 | Waiting effects (`System.sleep!`, `Cmd`)
+| Denied
+| Denied
+| Denied
+| Allowed
+
+| SQLite (`Sqlite`)
 | Denied
 | Denied
 | Denied
