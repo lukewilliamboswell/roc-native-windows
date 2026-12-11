@@ -41,7 +41,7 @@ jobs:
         with:
           cache: 'true'
           cache-workload: windows-platform
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
           version: 0.1.0
           cache: 'false'
@@ -72,7 +72,7 @@ jobs:
         with:
           cache: 'true'
           cache-workload: windows-platform
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
           version: 0.1.0
           cache: 'false'
@@ -97,7 +97,7 @@ jobs:
         with:
           cache: 'true'
           cache-workload: windows-platform
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
           version: 0.1.0
           cache: 'false'
@@ -211,7 +211,7 @@ jobs:
             chmod +x "$RUNNER_TEMP/bin/unzip"
             cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           fi
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
           version: 0.1.0
           cache: 'false'
@@ -297,7 +297,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
           version: 0.1.0
           cache: 'false'
@@ -437,7 +437,7 @@ jobs:
             chmod +x "$RUNNER_TEMP/bin/unzip"
             cygpath -w "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           fi
-      - uses: roc-lang/setup-roc@dd81390553b0a1236aedb61cdd4c0ed7cf7eaec4
+      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
           version: 0.1.0
           cache: 'false'
