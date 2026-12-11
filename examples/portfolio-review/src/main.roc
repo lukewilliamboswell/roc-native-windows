@@ -2,6 +2,7 @@ app [grants, main] { logic: "../logic/main.roc", pf: platform "../../../platform
 
 import logic.Portfolio
 import Review
+import pf.Charts
 import pf.Engine exposing [Elem]
 import pf.Files
 import pf.Grants
@@ -75,7 +76,17 @@ view = || {
 							{
 								emphasis: Accent,
 								enabled: plan.map2(cells.export.signal(), |p, pending| !p.rows.is_empty() and pending.is_empty()),
-								on_press: Engine.handle_by(plan, |p, _| [cells.export.set(Viz.svg(p)), cells.status.set("Choosing save location…")]),
+								on_press: Engine.handle_by(
+									model,
+									|m, _| {
+										svg = if m.report == "variance" {
+											Charts.Core.emit_svg(Charts.bar_scene({ ..Review.spending, revision: m.revision }), { output_scale: 2 })
+										} else {
+											Viz.svg(Review.plan(m))
+										}
+										[cells.export.set(svg), cells.status.set("Choosing save location…")]
+									},
+								),
 							},
 						),
 					],
@@ -159,13 +170,37 @@ view = || {
 														{ align: Stretch, spacing: 8 },
 														[
 															Ui.text_with(plan.map(|p| p.title), { style: Heading }),
-															Viz.view({
-																plan,
-																height: Fixed(308),
-																test_id: "exhibit",
-																reference: "review",
-																selection: Controlled({ value: selected, on_change: Engine.handle(|pick| [cells.pick.set(pick)]) }),
-															}),
+															Engine.when(
+																model.map(|m| m.report == "variance"),
+																|| Charts.bar_chart({
+																	categories: Engine.const(Review.spending.categories),
+																	category_keys: Engine.const(Review.spending.category_keys),
+																	highlight: Highlight(selected),
+																	series: Engine.const(Review.spending.series),
+																	orientation: Review.spending.orientation,
+																	height: Fixed(308),
+																	description: Described({ label: Engine.const(Review.spending.title) }),
+																	behavior: {
+																		test_id: "funding",
+																		revision: model.map(|m| m.revision),
+																		on_select_mark: Handle(
+																			Engine.handle(
+																				|result| match result {
+																					Ok(pick) => [cells.pick.set(pick)]
+																					Err(_) => []
+																				},
+																			),
+																		),
+																	},
+																}),
+																|| Viz.view({
+																	plan,
+																	height: Fixed(308),
+																	test_id: "exhibit",
+																	reference: "review",
+																	selection: Controlled({ value: selected, on_change: Engine.handle(|pick| [cells.pick.set(pick)]) }),
+																}),
+															),
 															Ui.text_with(plan.map(|p| p.description), { tone: SecondaryText, style: Caption }),
 														],
 													),

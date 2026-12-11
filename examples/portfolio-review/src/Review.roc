@@ -1,4 +1,5 @@
 import logic.Portfolio
+import pf.Charts
 import pf.Diagrams
 import pf.Format
 import pf.Plots
@@ -22,6 +23,7 @@ Review := [].{
 		"budget" => [
 			{ key: "mix", label: "Spend by workstream" },
 			{ key: "indicators", label: "Funding indicators" },
+			{ key: "variance", label: "Funding variance" },
 			{ key: "tree", label: "Allocation by project" },
 			{ key: "shares", label: "Workstream shares" },
 			{ key: "balance", label: "Locker break-even" },
@@ -68,12 +70,31 @@ Review := [].{
 		}
 	}
 
+	## Deviations from the allocation of $1m for collection and $500k each for delivery and rail.
+	spending : Charts.BarSceneProps
+	spending = {
+		title: "Funding variance",
+		description: "First bid (top) and revised request (bottom) minus allocation, in $k. Negative values leave funds available.",
+		orientation: HorizontalBars,
+		width: 680,
+		height: 320,
+		categories: ["Collection lockers and kiosks", "Last mile", "Line haul"],
+		category_keys: ["sites", "parcels", "rail"],
+		series: [
+			{ key: "bid", label: "First bid", values: [70, -10, -25] },
+			{ key: "ask", label: "Revised", values: [40, -20, 10] },
+		],
+	}
+
 	## Regenerate geometry only when the report, filter or weights change.
 	plan : { category : Str, report : Str, settings : Portfolio.Settings, revision : U64 } -> Viz.Plan
 	plan = |model| {
 		topic = Review.reports(model.category).find_first(|choice| choice.key == model.report) ?? crash "report and section must match"
 		frame : Plots.Frame
 		frame = { title: topic.label, revision: model.revision, width: 680, height: 320 }
+		if model.report == "variance" {
+			return Charts.bar_plan({ ..Review.spending, revision: model.revision }) ?? crash "invalid workstream budgets"
+		}
 		if model.category == "committee" {
 			return committee(frame, model)
 		}
