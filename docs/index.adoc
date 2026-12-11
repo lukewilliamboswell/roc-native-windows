@@ -13,6 +13,7 @@ your first app, then use xref:ui.adoc#controls[the control reference] alongside
 the topic guides for xref:guide-shells-and-grids.adoc#shells-and-grids[shells and grids],
 xref:guide-forms-and-formatting.adoc#forms-and-formatting[forms and formatting],
 xref:guide-graphics-charts-maps.adoc#graphics-charts-maps[graphics, charts, and maps],
+xref:visual-reviews.adoc#visual-reviews[visual reviews and reports],
 and xref:guide-desktop-integration.adoc#desktop-integration[desktop integration].
 Read xref:security.adoc#security[capability-oriented security and grants] for
 how startup grants, object capabilities, linker dead-stripping, and trust
@@ -69,12 +70,6 @@ include::guide-shells-and-grids.adoc[leveloffset=+1]
 include::guide-forms-and-formatting.adoc[leveloffset=+1]
 
 include::guide-graphics-charts-maps.adoc[leveloffset=+1]
-
-include::visual-reviews.adoc[leveloffset=+1]
-
-include::chart-activation.adoc[leveloffset=+1]
-
-include::visualization-cost.adoc[leveloffset=+1]
 
 include::guide-desktop-integration.adoc[leveloffset=+1]
 

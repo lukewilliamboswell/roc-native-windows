@@ -5,8 +5,19 @@
 
 For basic `Canvas.view` setup and shader surfaces, see xref:ui.adoc#vector-graphics[Vector graphics canvases]. This guide covers interactive layers, statistical charts, geographic maps, and export.
 
-See xref:visual-reviews.adoc#visual-reviews[Choose a chart or diagram for a decision]
-for paired comparisons, forecasts, process maps, linked selections and reports.
+== Build a linked review
+
+Start with `Charts.dumbbell` for paired values, `Plots.trend` for a forecast
+or `Diagrams.tree` for the drivers of a result. Give each observation a stable
+key. Use the plan returned on success for `Viz.view`, the ordered table and
+`Viz.svg`. Keep the selected key when the user sorts. Freeze the visible
+rows with `Reports.freeze` before opening a save dialog.
+
+The online guide includes three worked references.
+
+* xref:visual-reviews.adoc#visual-reviews[Choose a chart or diagram for a decision] covers the catalogue, accessible views, source evidence and file formats.
+* xref:chart-activation.adoc#chart-activation[Link a chart to a selected row] covers identity, stale events and the migration from positional selection.
+* xref:visualization-cost.adoc#visualization-cost[What visualization adds to a Windows executable] compares x64 and ARM64 builds.
 
 [#canvas-layers-and-geometry]
 == Retained 2D canvases with `Canvas`
