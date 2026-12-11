@@ -1,4 +1,5 @@
 import DiagramLayout
+import DiagramGraph
 import Viz
 
 ## Diagrams turn business keys and relationships into a shared vector plan.
@@ -10,6 +11,9 @@ Diagrams := [].{
 
 	## Pure placement, graph analysis and logical focus navigation.
 	Layout : DiagramLayout
+
+	## Position and route graph edges by business key.
+	Graph : DiagramGraph
 
 	## Invalid keys, relationships or constraints. A cycle includes its first
 	## key again at the end so the offending link is explicit.
@@ -237,6 +241,124 @@ Diagrams := [].{
 		)
 	}
 
+	## Draw a dependency graph, activity flow, state machine or organisation
+	## with secondary reporting links. Cards may supply pins or order hints.
+	## Explicit port offsets run from zero to one along the requested side.
+	DirectedProps := {
+		title : Str,
+		nodes : List(DiagramGraph.Vertex),
+		edges : List(DiagramGraph.Edge),
+		direction : DiagramLayout.Direction ?? LeftToRight,
+		highlight : List(Str) ?? [],
+		revision : U64 ?? 0,
+	}
+
+	## Place a directed graph, route its relationships and render one plan.
+	directed : DirectedProps -> Try(Viz.Plan, Error)
+	directed = |props| {
+		result = DiagramGraph.directed({ nodes: props.nodes, edges: props.edges }, props.direction)?
+		Ok(drawing(result, { title: props.title, highlight: props.highlight, revision: props.revision }))
+	}
+
+	DrawingProps := { title : Str, highlight : List(Str) ?? [], revision : U64 ?? 0 }
+
+	## Call separately to highlight an impact trace without relaying out
+	## the graph. A route with no clear path moves to the ordered table.
+	drawing : DiagramGraph.Drawing, DrawingProps -> Viz.Plan
+	drawing = |placed, props| {
+		marked = props.highlight.fold(Set.empty(), |s, key| s.insert(key))
+		var $marks = []
+		var $rows = []
+		for region in placed.groups {
+			r = region.rect
+			x = r.x.to_f32_wrap()
+			y = r.y.to_f32_wrap()
+			right = (r.x + r.w).to_f32_wrap()
+			bottom = (r.y + r.h).to_f32_wrap()
+			$marks = $marks.append(Viz.Mark.{ shape: Polygon([{ x, y }, { x: right, y }, { x: right, y: bottom }, { x, y: bottom }]), token: "@viz.1*0.05" })
+				.append(Viz.Mark.{ shape: Line([{ x, y }, { x: right, y }, { x: right, y: bottom }, { x, y: bottom }, { x, y }]), token: "@viz.axis", stroke: 1.0 })
+				.append(Viz.Mark.{ shape: Text({ x: x + 10.0, y: y + 13.0, text: region.label, anchor: Left }), token: "@viz.label" })
+		}
+		for station in placed.cards {
+			vertex = station.vertex
+			role = match vertex.role {
+				Step => "Step"
+				Decision => "Decision"
+				Merge => "Merge"
+				State => "State"
+				Start => "Start"
+				End => "End"
+			}
+			label = match vertex.role {
+				Decision => "◇ ${vertex.label}"
+				Merge => "⊕ ${vertex.label}"
+				State => "○ ${vertex.label}"
+				Start => "● ${vertex.label}"
+				End => "◎ ${vertex.label}"
+				Step => vertex.label
+			}
+			selected = marked.contains(vertex.key)
+			display = if selected {
+				"› ${label}"
+			} else {
+				label
+			}
+			description = Str.join_with([role, vertex.label, vertex.detail, vertex.owner].drop_if(Str.is_empty), ", ")
+			$marks = card_marks($marks, { key: vertex.key, label: display, description, detail: vertex.detail, rect: station.rect, token: if (selected) "@viz.2*0.35" else "@viz.1*0.15" })
+			$rows = $rows.append(Viz.Row.{ key: vertex.key, label: vertex.label, cells: [role, vertex.owner, vertex.detail] })
+		}
+		for link in placed.links {
+			edge = link.edge
+			marked_link = marked.contains(edge.key) or (marked.contains(edge.source) and marked.contains(edge.target))
+			token = if link.feedback {
+				"@viz.negative"
+			} else if marked_link {
+				"@viz.2"
+			} else {
+				"@viz.axis"
+			}
+			dash = if link.feedback {
+				[5.F32, 3.F32]
+			} else if edge.kind == Secondary {
+				[2.F32, 3.F32]
+			} else {
+				[]
+			}
+			relation = if link.feedback {
+				"Feedback"
+			} else if edge.kind == Secondary {
+				"Secondary"
+			} else {
+				"Flow"
+			}
+			description = Str.join_with([relation, edge.source, "→", edge.target, edge.label].drop_if(Str.is_empty), " ")
+			if link.points.len() > 1 {
+				route = path_mark(link.points, { token, stroke: if (marked_link) 3.0 else 1.6, dash })
+				$marks = $marks.append({ ..route, key: edge.key, label: description })
+				$marks = arrow($marks, { points: link.points, token })
+			}
+			match link.caption {
+				At(anchor) => {
+					x = anchor.x.to_f32_wrap()
+					y = anchor.y.to_f32_wrap()
+					width = edge.label.to_utf8().len().to_f32() * 7.5 + 10.0
+					$marks = $marks.append(Viz.Mark.{ shape: Box({ x: x - width * 0.5, y: y - 9.0, w: width, h: 18.0 }), token: "@viz.paper", key: edge.key, label: description })
+						.append(Viz.Mark.{ shape: Text({ x, y, text: edge.label, size: 11.0 }), token: "@viz.label" })
+				}
+				_ => {}
+			}
+			$rows = $rows.append(Viz.Row.{ key: edge.key, label: "${edge.source} → ${edge.target}", cells: [relation, "", edge.label] })
+		}
+		issues = placed.warnings.map(
+			|warning| match warning {
+				Reroute(key) => Viz.Issue.{ key, code: "path-in-table", message: "A card blocks the route. Read the link in the table." }
+				LabelInTable(key) => Viz.Issue.{ key, code: "label-in-table", message: "The link label moved to the table." }
+				IterationLimit => Viz.Issue.{ code: "iteration-limit", message: "The layout reached its iteration budget." }
+			},
+		)
+		Viz.Plan.{ title: props.title, width: placed.width.to_f32_wrap(), height: placed.height.to_f32_wrap(), revision: props.revision, description: "${placed.cards.len().to_str()} steps and ${placed.links.len().to_str()} links. Dashed arrows show return paths or secondary relationships.", rows: $rows, columns: ["Role", "Owner", "Detail"], marks: $marks, issues }
+	}
+
 }
 
 PathStyle := { token : Str, stroke : F32 ?? 1.5, dash : List(F32) ?? [] }
@@ -309,4 +431,48 @@ expect {
 			Ok(plan) => plan.rows.len() == 2 and plan.issues.any(|issue| issue.code == "overlap")
 			Err(_) => Bool.False
 		}
+}
+
+arrow : List(Viz.Mark), { points : List(DiagramLayout.Point), token : Str } -> List(Viz.Mark)
+arrow = |marks, { points, token }| {
+	match points.last() {
+		Err(_) => marks
+		Ok(tip) => {
+			var $end = points.len()
+			while $end > 1 {
+				$end = $end - 1
+				prev = points.get($end - 1) ?? tip
+				dx = tip.x - prev.x
+				dy = tip.y - prev.y
+				len = (dx * dx + dy * dy).sqrt()
+				if len > 0.001 {
+					x = dx / len * 7.0
+					y = dy / len * 7.0
+					return marks.append(
+						path_mark(
+							[
+								{ x: tip.x - x + y * 0.5, y: tip.y - y - x * 0.5 },
+								tip,
+								{ x: tip.x - x - y * 0.5, y: tip.y - y + x * 0.5 },
+							],
+							{ token, stroke: 2.0 },
+						),
+					)
+				}
+			}
+			marks
+		}
+	}
+}
+
+## Feedback links carry an explicit table role and a dashed line.
+expect {
+	match Diagrams.directed({
+		title: "Handoff",
+		nodes: [{ key: "a", label: "Intake" }, { key: "b", label: "Pick" }],
+		edges: [{ key: "ab", source: "a", target: "b" }, { key: "ba", source: "b", target: "a", kind: Feedback }],
+	}) {
+		Ok(plan) => plan.rows.len() == 4 and plan.marks.any(|mark| mark.key == "ba" and !mark.dash.is_empty())
+		Err(_) => Bool.False
+	}
 }

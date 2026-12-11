@@ -43,12 +43,31 @@ DiagramLayout := [].{
 		TooLarge,
 		InvalidAxis(Str),
 		OutOfRange(Str),
+		InvalidPort(Str),
+		Unsatisfiable(List(Str)),
+		Collision(Str),
 	]
 
 	Card : { key : Str, label : Str, detail : Str, rect : Rect }
 	Branch : { node : Node, rect : Rect, depth : U64, disclosure : [Leaf, Open, Closed] }
 	Connector : { key : Str, source : Str, target : Str, points : List(Point) }
 	Tree : { width : F64, height : F64, branches : List(Branch), connectors : List(Connector) }
+
+	## Measure a card before layout.
+	measure : { key : Str, label : Str, detail : Str, metrics : DiagramLayout.Metrics } -> Try(DiagramLayout.Size, [BadMetrics(Str)])
+	measure = |card| {
+		metrics = match card.metrics {
+			Auto => {
+				width = (card.label.to_utf8().len().max(card.detail.to_utf8().len())).to_f64() * 9.0
+				{ width, height: if (card.detail.is_empty()) 20.0 else 38.0 }
+			}
+			Measured(size) => size
+		}
+		if !metrics.width.is_finite() or !metrics.height.is_finite() or metrics.width < 0 or metrics.height <= 0 or metrics.width > 8192 or metrics.height > 8192 {
+			return Err(BadMetrics(card.key))
+		}
+		Ok({ width: (metrics.width + 36.0).max(92.0), height: metrics.height + 20.0 })
+	}
 
 	## Validate the whole hierarchy before folding it. A hidden parent cycle
 	## still returns a closed walk. A parent field rules out two primary
@@ -69,7 +88,7 @@ DiagramLayout := [].{
 				return Err(DuplicateKey(node.key))
 			}
 			$by_key = $by_key.insert(node.key, node)
-			$sizes = $sizes.insert(node.key, measured_card({ key: node.key, label: node.label, detail: node.detail, metrics: node.metrics })?)
+			$sizes = $sizes.insert(node.key, measure({ key: node.key, label: node.label, detail: node.detail, metrics: node.metrics })?)
 			match node.parent {
 				Root => if node.key != props.root {
 					return Err(BadRoot(node.key))
@@ -251,21 +270,6 @@ DiagramLayout := [].{
 inset = 12.F64
 
 corridor = 44.F64
-
-measured_card : { key : Str, label : Str, detail : Str, metrics : DiagramLayout.Metrics } -> Try(DiagramLayout.Size, [BadMetrics(Str)])
-measured_card = |card| {
-	metrics = match card.metrics {
-		Auto => {
-			width = (card.label.to_utf8().len().max(card.detail.to_utf8().len())).to_f64() * 9.0
-			{ width, height: if (card.detail.is_empty()) 20.0 else 38.0 }
-		}
-		Measured(size) => size
-	}
-	if !metrics.width.is_finite() or !metrics.height.is_finite() or metrics.width < 0 or metrics.height <= 0 or metrics.width > 8192 or metrics.height > 8192 {
-		return Err(BadMetrics(card.key))
-	}
-	Ok({ width: (metrics.width + 36.0).max(92.0), height: metrics.height + 20.0 })
-}
 
 elbows : { direction : DiagramLayout.Direction, parent : DiagramLayout.Rect, child : DiagramLayout.Rect, extent : F64 } -> List(DiagramLayout.Point)
 elbows = |{ direction, parent, child, extent }| match direction {
