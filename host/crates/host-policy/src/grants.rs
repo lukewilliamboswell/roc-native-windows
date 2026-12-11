@@ -67,6 +67,8 @@ pub enum Feature {
     SingleInstance = 47,
     /// Shared output and media playback.
     Audio = 48,
+    /// Local Media Foundation playback.
+    Video = 49,
     Serial = 50,
     Hid = 51,
     /// SQLite for worker tasks.
@@ -80,7 +82,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
@@ -95,6 +97,7 @@ impl Feature {
         Self::Print,
         Self::SingleInstance,
         Self::Audio,
+        Self::Video,
         Self::Serial,
         Self::Hid,
         Self::Sqlite,
@@ -120,6 +123,7 @@ impl Feature {
             Self::Print => "print",
             Self::SingleInstance => "single_instance",
             Self::Audio => "audio",
+            Self::Video => "video",
             Self::Serial => "serial",
             Self::Hid => "hid",
             Self::Sqlite => "sqlite",
@@ -632,7 +636,7 @@ mod tests {
         assert_eq!(
             numbers,
             [
-                1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 48, 50, 51, 52, 53, 54, 55
+                1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55
             ]
         );
         assert_eq!(Feature::Cmd.to_string(), "Grants.cmd");

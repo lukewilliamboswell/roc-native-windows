@@ -16,7 +16,7 @@
 ##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
 ##   thematic maps).
 ## - **Tier 3 (Opt-in OS & Workers):** `Audio`, `Files`, `Clipboard`, `Cmd`, `Hid`, `Serial`, `Pty`, `Sqlite`, `Tcp`,
-##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, `Telemetry`, and `Worker`.
+##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, `Telemetry`, `Video`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
 ##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
 platform ""
@@ -24,7 +24,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Print, Pty, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Worker]
+	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Print, Pty, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Video, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -103,6 +103,7 @@ platform ""
 		"roc_windows_register_tcp": GrantHost.tcp!,
 		"roc_windows_register_telemetry": GrantHost.telemetry!,
 		"roc_windows_register_tray": GrantHost.tray!,
+		"roc_windows_register_video": GrantHost.video!,
 		"roc_windows_register_workers": GrantHost.workers!,
 	}
 	targets: {
@@ -156,6 +157,7 @@ import TcpHost
 import Telemetry
 import Tray
 import Ui
+import Video
 import WaitHost
 import Worker
 import WorkerRuntime

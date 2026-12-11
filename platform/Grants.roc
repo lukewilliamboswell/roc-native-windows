@@ -25,6 +25,11 @@ Grants := [].{
 	use : List(Grant) -> Config
 	use = |grants| GrantHost.config(grants)
 
+	## Play packaged and picked local video. `FileSource` also requires
+	## `Grants.files`. The grant gives no network or arbitrary path access.
+	video : Grant
+	video = GrantHost.grant(GrantHost.video!)
+
 	## Enable Direct3D shader views. The host creates the device on first use.
 	direct3d : Grant
 	direct3d = GrantHost.grant(GrantHost.direct3d!)

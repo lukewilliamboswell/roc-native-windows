@@ -172,6 +172,7 @@ struct App {
     held_input: HeldInputQueue,
     quit_posted: bool,
     effects: Effects,
+    videos: crate::video::Bridge,
     rasters: RasterBridge,
     /// Binary `prim-layer` buffers (service kind 121).
     buffers: BufferBridge,
@@ -269,6 +270,7 @@ impl App {
             held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects,
+            videos: crate::video::Bridge::default(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
             pending_scroll_commands: Vec::new(),
@@ -632,14 +634,16 @@ impl App {
             self.surface.display_preferences(&self.tree, settings)?;
             self.queue_system_facts();
         }
+        let mut video_events = self.videos.poll();
         self.surface.poll();
         let stats: Vec<_> = self
             .surface
             .surfaces_mut()
             .flat_map(|surface| surface.shader_stats())
             .collect();
-        if !stats.is_empty() {
-            self.deliver_scene_events(stats)?;
+        video_events.extend(stats);
+        if !video_events.is_empty() {
+            self.deliver_scene_events(video_events)?;
         }
         if self.exited() || self.pump_state != PumpState::Idle {
             return Ok(());
@@ -732,6 +736,7 @@ impl App {
             || !self.held_input.is_empty()
             || !self.close_requests.is_empty()
             || !self.effects.idle()
+            || self.videos.busy()
             || !self.rasters.ready()
             || !self.buffers.ready()
             || !crate::shader::ready()
@@ -958,6 +963,7 @@ impl App {
                             let key = body.string()?;
                             self.effects.storage(4, key, None)?;
                         }
+                        360 => self.videos.bind(&handles, &mut body, self.driven)?,
                         120 => self.rasters.defer(Attachment::read(&handles, &mut body)?),
                         121 => {
                             let command = BufferCommand::read(&handles, &mut body)?;
@@ -1088,6 +1094,14 @@ impl App {
         }
         self.private.extend(bindings);
         self.private.extend(buffer_bindings);
+        self.private.extend(self.videos.sync(&self.tree));
+        for (&key, view) in &self.videos.views {
+            if let Some(owner) = self.surface.for_key(&self.tree, key)
+                && let Some(surface) = self.surface.at(owner)
+            {
+                surface.register_video(key, view);
+            }
+        }
         self.publish_buffers(buffers, &changes.changed)?;
         self.queue_system_facts();
         self.sync_media_snapshot();
@@ -1480,6 +1494,7 @@ impl App {
             && self.pending_events.is_empty()
             && self.private.is_empty()
             && self.effects.work_settled()
+            && !self.videos.busy()
             && self.rasters.ready()
             && self.buffers.ready()
             && crate::shader::ready()
@@ -3988,6 +4003,7 @@ mod turn_tests {
             held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects: Effects::new(send.clone(), Declarations::default()).unwrap(),
+            videos: crate::video::Bridge::default(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
             pending_scroll_commands: Vec::new(),
@@ -5221,6 +5237,7 @@ mod turn_tests {
             held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects: Effects::new(send, Declarations::default()).unwrap(),
+            videos: crate::video::Bridge::default(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
             pending_scroll_commands: Vec::new(),
@@ -7051,6 +7068,7 @@ mod turn_tests {
             held_input: HeldInputQueue::default(),
             quit_posted: false,
             effects: Effects::new(send, Declarations::default()).unwrap(),
+            videos: crate::video::Bridge::default(),
             rasters: RasterBridge::default(),
             buffers: BufferBridge::default(),
             pending_scroll_commands: Vec::new(),

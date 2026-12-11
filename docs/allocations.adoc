@@ -47,12 +47,13 @@ the sealed grant table.
 | Build-time values | Reserved | 40–43
 | Desktop capabilities (`0.4.0`) | `tray` 44, `notifications` 45, `print` 46, `single_instance` 47 | 44–47
 | Audio playback | `audio` 48 | 48
+| Local video playback | `video` 49 | 49
 | Device access | `serial` 50, `hid` 51 | 50–51
 | SQLite | `sqlite` 52 | 52
 | Interactive consoles | `pty` 53 | 53
 | Resource usage | `telemetry` 54 | 54
 | Clipboard watch & read | `clipboard_read` 55 | 55
-| Unassigned | | 49, 56–255
+| Unassigned | | 56–255
 |===
 
 == Handle kind numbers
@@ -204,7 +205,8 @@ The `U16` kind of a service request. Kinds 1–23, 40–65 (including 62
 | Telemetry | 300–302 | 300 (sample system), 301 (watch system), 302 (list processes).
 | Device access | 320–329 | Serial (320) and HID (321) watches.
 | Audio | 340–343 | 340 (open), 341 (watch), 342 (list devices), 343 (control).
-| Unassigned | 24–39, 66–119, 213–215, 220–223, 225–231, 234–261, 265–299, 303–319, 330–339, 344 and above |
+| Video | 360 | Bind a local source to a mounted video view. Status uses a scene event.
+| Unassigned | 24–39, 66–119, 213–215, 220–223, 225–231, 234–261, 265–299, 303–319, 330–339, 344–359, 361 and above |
 |===
 
 == Boot and declaration sections

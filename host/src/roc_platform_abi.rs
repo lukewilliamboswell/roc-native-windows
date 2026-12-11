@@ -2281,6 +2281,10 @@ unsafe extern "C" {
     /// Roc signature: {} => U8
     pub fn roc_windows_register_tray() -> u8;
 
+    /// Hosted symbol for GrantHost.video!
+    /// Roc signature: {} => U8
+    pub fn roc_windows_register_video() -> u8;
+
     /// Hosted symbol for GrantHost.workers!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_workers() -> u8;

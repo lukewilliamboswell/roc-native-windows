@@ -46,6 +46,7 @@ term	api	Serial	Serial/	com port serial baud usb uart device
 term	api	Hid	Hid/	usb device report vid pid controller
 term	api	Tcp	Tcp/	socket tls network connection client
 term	api	Worker	Worker/	background thread async task stream offload
+term	api	Video	Video/	video playback movie mp4 h264 media foundation seek step frame
 term	api	Audio	Audio/	music player audio output devices volume mute scrub seek playback
 term	api	Audio.open	Audio/#Audio.open	wave mp3 wav flac m4a aac ogg wma media foundation file asset
 term	api	Audio.open_pcm!	Audio/#Audio.open_pcm!	wasapi pcm synthesis stream samples tone

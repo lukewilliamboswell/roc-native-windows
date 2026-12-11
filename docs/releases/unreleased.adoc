@@ -63,3 +63,8 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   Media Foundation. You can seek, select an output device and subscribe
   to playback updates. Workers can stream generated samples to WASAPI
   through `Audio.open_pcm!`. Specs use a silent output device.
+
+* `Video.view` plays a local clip with `Grants.video`. Bind playback,
+  seek, speed, fit, mute and volume to signals. Media Foundation decodes
+  the clip and DirectComposition presents it in the window. The installed
+  Windows codecs determine which files play.

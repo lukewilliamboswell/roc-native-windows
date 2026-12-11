@@ -110,6 +110,10 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 | Any dependency can start an interactive program as the current user from a worker task. Treat untrusted terminal input as code when the program is a shell.
 | `Pty.spawn!` returns `NotGranted` (`253`).
 
+| `Grants.video`
+| Decode and present local video with Media Foundation. Audio in the clip can play. Reading a file handle also requires `Grants.files`.
+| The video view reports `NotGranted`.
+
 | `Grants.audio`
 | Enumerate output devices, play packaged assets or granted file bytes, and send PCM from tasks. Dependencies can make sound. No microphone access.
 | Opening tracks or PCM streams and listing devices return `NotGranted`. Registration is the only link to the WASAPI and Media Foundation backend.

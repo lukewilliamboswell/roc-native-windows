@@ -417,6 +417,7 @@ isolation, and threat model.
 | `Grants.taskbar` | Progress on the Windows taskbar button.
 | `Grants.tcp({ endpoints })` | TCP and TLS connections from worker tasks (`Tcp`) to the endpoints listed.
 | `Grants.tray` | Windows notification area (system tray) icon and context menu (`Tray`). See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.video` | Showing a local video in `Video.view`. A packaged clip needs only this grant. Selected files also require `Grants.files`.
 | `Grants.workers` | Background Roc workers (`Worker`) declared through `with_workers`.
 |===
 

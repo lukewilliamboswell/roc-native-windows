@@ -496,6 +496,17 @@ impl Surface {
         bake.set_size(client.right, client.bottom);
     }
 
+    pub(crate) fn register_video(
+        &self,
+        key: Key,
+        view: &std::rc::Rc<std::cell::RefCell<crate::video::View>>,
+    ) {
+        if let Some(host) = &self.scene_host {
+            host.borrow_mut()
+                .register_video(host_scene::NodeId(key as u64), view);
+        }
+    }
+
     pub(crate) fn shader_stats(&self) -> impl Iterator<Item = crate::scene::SceneWireEvent> + '_ {
         self.scene_shaders.iter().filter_map(|(&node, entry)| {
             let (fps, duration) = entry.bake.live()?.stats.lock().unwrap().take()?;
@@ -559,6 +570,7 @@ impl Surface {
                     updated = true;
                 }
             }
+            host.poll_video_frames();
             host.sync_live_shaders();
             if updated {
                 let _ = host.present_with_inset_if_dirty();
