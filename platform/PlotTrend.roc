@@ -35,6 +35,7 @@ PlotTrend := [].{
 		var $xs = []
 		var $ys = []
 		var $keys = []
+		var $has_forecast = Bool.False
 		for panel in props.panels {
 			if panel.periods.is_empty() {
 				return Err(InvalidCount(panel.key))
@@ -63,6 +64,7 @@ PlotTrend := [].{
 					}
 					Forecast(point) => {
 						$projecting = Bool.True
+						$has_forecast = Bool.True
 						if !point.estimate.is_finite() {
 							return Err(NonFinite(period.key))
 						}
@@ -110,7 +112,15 @@ PlotTrend := [].{
 		}
 		kind = if (props.bands == Confidence) "confidence" else "prediction"
 		headers = props.levels.map(|level| "${Frame.percent(frame, level)} ${kind}")
-		description = "${props.unit} · Solid actuals and dashed forecasts ${Str.join_with(headers, ", ")}"
+		description = if $has_forecast {
+			if headers.is_empty() {
+				"${props.unit} · Solid actuals and dashed forecasts"
+			} else {
+				"${props.unit} · Solid actuals and dashed forecasts · ${Str.join_with(headers, ", ")}"
+			}
+		} else {
+			"${props.unit} · Observed values"
+		}
 		var $rows = []
 		var $marks = Frame.x_labels(frame, { scale: x, y: frame.height - 10 })
 		var $panel_index = 0.U64

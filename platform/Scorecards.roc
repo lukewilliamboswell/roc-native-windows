@@ -159,16 +159,21 @@ Scorecards := [].{
 				}
 				_ => { amount: "—", status: "No comparison", token: "@viz.axis" }
 			}
-			label = "${k.label} · ${current} ${k.unit} · ${change.status} · ${change.amount}"
+			label = "${k.label} · ${current} ${k.unit} · Target ${benchmark} · ${change.status} · ${change.amount}"
+			gap = if (h >= 112) 25.0.F32 else 19.0.F32
+			center = if (h >= 112) y + h * 0.5 - 12 else y + h * 0.5
 			$marks = $marks.append(Viz.Mark.{ shape: Box({ x: x + 4, y: y + 4, w: w - 8, h: h - 8 }), token: "@viz.axis*0.08", key: k.key, label })
 				.append(Viz.Mark.{ shape: Box({ x: x + 4, y: y + 4, w: 4, h: h - 8 }), token: change.token })
-				.append(Frame.text(Viz.fit_label(k.label, w - 22, 12), { x: x + 14, y: y + h * 0.5 - 21, align: Start }))
-				.append(Viz.Mark.{ shape: Text({ text: Viz.fit_label("${current} ${k.unit}", w - 22, 17), size: 17, x: x + 14, y: y + h * 0.5, anchor: Left }), token: "@viz.title" })
-				.append(Frame.text(Viz.fit_label("${change.status} · ${change.amount}", w - 22, 12), { x: x + 14, y: y + h * 0.5 + 21, align: Start }))
+				.append(Frame.text(Viz.fit_label(k.label, w - 22, 12), { x: x + 14, y: center - gap, align: Start }))
+				.append(Viz.Mark.{ shape: Text({ text: Viz.fit_label("${current} ${k.unit}", w - 22, 17), size: 17, x: x + 14, y: center, anchor: Left }), token: "@viz.title" })
+				.append(Frame.text(Viz.fit_label("${change.status} · ${change.amount}", w - 22, 12), { x: x + 14, y: center + gap, align: Start }))
+			if h >= 112 {
+				$marks = $marks.append(Frame.text(Viz.fit_label("Target ${benchmark}", w - 22, 12), { x: x + 14, y: center + gap * 2, align: Start }))
+			}
 			$table = $table.append(Viz.Row.{ key: k.key, label: k.label, cells: [current, benchmark, change.amount, k.unit, change.status] })
 			$i = $i + 1
 		}
-		Ok(Frame.finish(frame, { description: "Absolute change from benchmark in each indicator’s units.", marks: $marks, rows: $table, columns: ["Current", "Target", "Change", "Units", "Status"] }))
+		Ok(Frame.finish(frame, { description: "Current minus target in each indicator’s units.", marks: $marks, rows: $table, columns: ["Current", "Target", "Change", "Units", "Status"] }))
 	}
 
 	Panel : { series : PlotTrend.Series, unit : Str, calendar : Str }
