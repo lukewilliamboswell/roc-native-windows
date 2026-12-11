@@ -28,4 +28,4 @@ roc ../../cli/windows.roc -- test --target x64mingw
 roc test tests/star/correctness.roc
 ```
 
-The native scenarios exercise the pointer, sliders, filters, table, all report choices, SVG saving and window resize. A pure expectation checks that every default report keeps a backing table, fits its labels and exports SVG. The roc-star campaign generates committee weights and thresholds and checks score ordering, boundary membership and coverage against a separate integer calculation.
+The native scenarios exercise the pointer, sliders, filters, table, all report choices, SVG saving and window resize. A pure expectation checks that every default report keeps a backing table, fits its labels and exports SVG. The roc-star campaign generates committee weights and thresholds and checks score ordering, boundary membership and coverage against a separate integer calculation. It shuffles repeated and colliding business keys and checks that every mark ID still names the same entity. It also tests projection near large offsets, across extreme domains and on reversed axes.
