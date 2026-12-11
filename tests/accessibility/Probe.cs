@@ -914,7 +914,7 @@ public static class RocWindowsAccessibility
 
         // Tier 1: validation feedback + NotificationEvent (including repeated identical submit).
         var comRoot = ComElementFromWindow(uia, root);
-        using (var notifications = new NotificationCollector(uia, comRoot))
+        using (var notifications = new NotificationCollector(uia, comRoot, UiaNotificationKind.ActionAborted))
         {
             if (interactive) FocusControl(date);
             else SetSceneFocus(uia, comRoot, date);
@@ -930,8 +930,7 @@ public static class RocWindowsAccessibility
             Require(notifications.WaitForCount(1, 4000),
                     "Invalid date submission did not raise a UIA NotificationEvent.");
             var first = notifications.GetAt(0);
-            Require(first.Kind == UiaNotificationKind.ActionAborted &&
-                    first.Processing == UiaNotificationProcessing.ImportantMostRecent,
+            Require(first.Processing == UiaNotificationProcessing.ImportantMostRecent,
                     String.Format("Unexpected NotificationEvent metadata: Kind={0}, Processing={1}, Text='{2}'.",
                         first.Kind, first.Processing, first.DisplayString));
 
@@ -2136,12 +2135,18 @@ public static class RocWindowsAccessibility
         private readonly object gate = new object();
         private readonly List<NotificationRecord> records = new List<NotificationRecord>();
         private readonly ManualResetEventSlim updated = new ManualResetEventSlim(false);
+        private readonly UiaNotificationKind? onlyKind;
         private bool disposed;
 
-        public NotificationCollector(IUIAutomation5 uia, IUIAutomationElement scopeElement)
+        // With onlyKind, the collector keeps only notifications of that kind,
+        // so other announcements in the window, such as a live region that
+        // AccessKit reports as Kind=Other, cannot shift the indexes a check reads.
+        public NotificationCollector(IUIAutomation5 uia, IUIAutomationElement scopeElement,
+                                     UiaNotificationKind? onlyKind = null)
         {
             this.uia = uia;
             this.scopeElement = scopeElement;
+            this.onlyKind = onlyKind;
             this.uia.AddNotificationEventHandler(scopeElement, TreeScopeSubtree, IntPtr.Zero, this);
         }
 
@@ -2155,6 +2160,7 @@ public static class RocWindowsAccessibility
             lock (gate)
             {
                 if (disposed) return;
+                if (onlyKind.HasValue && notificationKind != onlyKind.Value) return;
                 records.Add(new NotificationRecord
                 {
                     Kind = notificationKind,
