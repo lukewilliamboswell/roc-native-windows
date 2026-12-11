@@ -52,3 +52,8 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
 * A window can designate one `Ui.copy_button` for Ctrl+Shift+C with
   `shortcut: CtrlShiftC`. The shortcut leaves text editors alone and
   follows the same clipboard and disabled-state checks as clicking.
+
+* Workers can list and open COM ports with `Grants.serial` and exchange
+  reports with HID collections under `Grants.hid`. Both grants limit
+  discovery, connection notifications and I/O to the devices you specify.
+  Specs can replay device traffic and disconnections without hardware.

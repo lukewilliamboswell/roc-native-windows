@@ -997,6 +997,11 @@ DirectComposition visual. The app only handles the events it subscribes to.
 Ui.shader_view({
     description: Described({ label: "Ripple preview" }),
     shader: Ui.asset("ripple"),
+    parameters: Engine.const([
+        { name: "speed", value: 1.0 },
+        { name: "hue", value: 0.5 },
+        { name: "gloss", value: 0.4 },
+    ]),
     width: Fill,
     height: 300,
     clock: Animated({ playback, max_fps: Cap(60) }),

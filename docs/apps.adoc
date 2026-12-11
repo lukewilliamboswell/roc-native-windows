@@ -398,10 +398,12 @@ isolation, and threat model.
 [cols="1,3",options="header"]
 |===
 | Grant | Use it for
-| `Grants.clipboard` | Copy buttons and `Clipboard` commands that write plain text.
+| `Grants.clipboard` | Copy buttons and gesture-authorized image writes. Use `Ui.copy_button` to copy text.
+| `Grants.clipboard_read` | Reading text and images and watching for clipboard changes.
 | `Grants.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.
 | `Grants.direct3d` | Shader views and their image textures. Includes image codecs.
 | `Grants.files` | Native file and folder pickers, drops, file operations, and folder listings (`Files`).
+| `Grants.hid({ filters })` | Listing, watching and exchanging reports with matching HID collections. Each filter needs a vendor ID.
 | `Grants.http({ origins })` | Native HTTP requests (`Engine.http`) to exactly the origins listed.
 | `Grants.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
 | `Grants.notifications({ app_id })` | Native Windows 11 toast notifications (`Notifications`) under the declared AppUserModelID (`app_id`, 2 to 4 dot-separated ASCII segments such as `"Acme.Notebook"`). See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
@@ -409,6 +411,7 @@ isolation, and threat model.
 | `Grants.sqlite` | Using SQLite in worker tasks. Open a private or in-memory database, or pass a file or folder handle to the job.
 | `Grants.telemetry` | Sampling resource counters and listing running programs. Process names are visible to dependencies.
 | `Grants.print` | User-confirmed native Windows printing (`Print`) via `PrintDlgExW`. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.serial({ ports })` | Listing, watching and using named COM ports or all COM ports. Opening a port may reset the attached device.
 | `Grants.single_instance({ app_id })` | Single running instance per user session for `app_id` (`SingleInstance`), forwarding subsequent custom-scheme URLs and Explorer-opened files to the primary instance. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
 | `Grants.taskbar` | Progress on the Windows taskbar button.
 | `Grants.tcp({ endpoints })` | TCP and TLS connections from worker tasks (`Tcp`) to the endpoints listed.

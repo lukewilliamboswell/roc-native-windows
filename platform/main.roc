@@ -15,7 +15,7 @@
 ##   validation, `number_box`, searchable choice, `date_range_picker`,
 ##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
 ##   thematic maps).
-## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Pty`, `Sqlite`, `Tcp`,
+## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Hid`, `Serial`, `Pty`, `Sqlite`, `Tcp`,
 ##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, `Telemetry`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
 ##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
@@ -24,7 +24,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, Pty, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Worker]
+	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Print, Pty, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -48,6 +48,8 @@ platform ""
 		"roc_cmd_spawn": CmdHost.spawn!,
 		"roc_cmd_wait": CmdHost.wait!,
 		"roc_cmd_write": CmdHost.write!,
+		"roc_device_box": DeviceHost.boxed!,
+		"roc_hid_run": DeviceHost.hid!,
 		"roc_job_clock_monotonic": JobInputHost.monotonic!,
 		"roc_job_clock_now": JobInputHost.now!,
 		"roc_job_random_bytes": JobInputHost.random!,
@@ -59,6 +61,7 @@ platform ""
 		"roc_pty_wait": PtyHost.wait!,
 		"roc_pty_write": PtyHost.write!,
 		"roc_pty_writer": PtyHost.writer!,
+		"roc_serial_run": DeviceHost.serial!,
 		"roc_sqlite_box": SqliteHost.boxed!,
 		"roc_sqlite_open": SqliteHost.open!,
 		"roc_sqlite_run": SqliteHost.run!,
@@ -83,11 +86,13 @@ platform ""
 		"roc_windows_register_cmd": GrantHost.cmd!,
 		"roc_windows_register_direct3d": GrantHost.direct3d!,
 		"roc_windows_register_files": GrantHost.files!,
+		"roc_windows_register_hid": GrantHost.hid!,
 		"roc_windows_register_http": GrantHost.http!,
 		"roc_windows_register_image_codecs": GrantHost.image_codecs!,
 		"roc_windows_register_notifications": GrantHost.notifications!,
 		"roc_windows_register_print": GrantHost.print!,
 		"roc_windows_register_pty": GrantHost.pty!,
+		"roc_windows_register_serial": GrantHost.serial!,
 		"roc_windows_register_single_instance": GrantHost.single_instance!,
 		"roc_windows_register_sqlite": GrantHost.sqlite!,
 		"roc_windows_register_taskbar": GrantHost.taskbar!,
@@ -110,6 +115,7 @@ import Clipboard
 import Cmd
 import CmdHost
 import Dashboard
+import DeviceHost
 import Effects
 import Engine
 import Files
@@ -124,6 +130,7 @@ import Forms
 import GeoMap
 import GrantHost
 import Grants
+import Hid
 import Hosted
 import JobInputHost
 import Notifications
@@ -131,6 +138,7 @@ import Print
 import ProgramCore
 import Pty
 import PtyHost
+import Serial
 import SingleInstance
 import StreamHost
 import System

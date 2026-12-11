@@ -45,11 +45,12 @@ the sealed grant table.
 | Spec simulation | Reserved | 36–39
 | Build-time values | Reserved | 40–43
 | Desktop capabilities (`0.4.0`) | `tray` 44, `notifications` 45, `print` 46, `single_instance` 47 | 44–47
+| Device access | `serial` 50, `hid` 51 | 50–51
 | SQLite | `sqlite` 52 | 52
 | Interactive consoles | `pty` 53 | 53
 | Resource usage | `telemetry` 54 | 54
 | Clipboard watch & read | `clipboard_read` 55 | 55
-| Unassigned | | 48–51, 56–255
+| Unassigned | | 48–49, 56–255
 |===
 
 == Handle kind numbers
@@ -68,9 +69,10 @@ so it is a byte.
 | Streaming tasks | 56–63 | Stream cursors, if any.
 | Spec simulation | 64–71 | Simulated resources that need a kind of their own.
 | Build-time values | 72–79 | Reserved.
+| Device access | 82–83 | Movable COM ports (82) and HID collections (83).
 | SQLite | 84 | Movable database connections.
 | Interactive consoles (`Pty`) | 85 | Sessions and split controls.
-| Unassigned | 80–83, 86–255 |
+| Unassigned | 80–81, 86–255 |
 |===
 
 == Result and fault code bytes
@@ -105,7 +107,8 @@ Each subsystem answers from its own range, plus the shared codes above.
 | Spec simulation | 160–175 | Simulation-only failures (`host_spec_io::codes`), such as 160 `NO_FIXTURE`, 161 `FIXTURE_EXHAUSTED`, 162 `MISMATCH`, 163 `INPUTS_EXHAUSTED`.
 | Build-time values | 176–191 | Reserved.
 | SQLite | 216–219 | Invalid name, invalid file, connection cap, Windows or SQLite diagnostic.
-| Unassigned | 192–215, 220–239 |
+| Device access | 220–226 | Invalid settings, disconnected, timed out, busy, too large, unavailable, wrong report size.
+| Unassigned | 192–215, 227–239 |
 |===
 
 === Registration results
@@ -163,7 +166,8 @@ up to 87 are used by core services (including 87 for `locale_info`).
 | Save file (`0.4.0`) | 264–265 | 264 (`files_save_file` saved/cancelled), 265 (`files_save_file` typed error).
 | Clipboard watch & read | 268–271 | 268 (`clipboard_change_summary`), 269 (`clipboard_read_text_answer`), 270 (`clipboard_read_image_answer`), 271 (`clipboard_read_error`).
 | Telemetry | 300–302 | 300 (system sample), 301 (error), 302 (process list).
-| Unassigned | 245–247, 250–255, 257–259, 266–267, 272–299, 303 and above |
+| Device access | 320–329 | Change (320) or failure (321) for either watch.
+| Unassigned | 245–247, 250–255, 257–259, 266–267, 272–299, 303–319, 330 and above |
 |===
 
 == Service kinds
@@ -193,7 +197,8 @@ The `U16` kind of a service request. Kinds 1–23, 40–65 (including 62
 | Tray (`0.4.0`) | 232–233 | System tray commands (`quit`, `force_quit`).
 | Clipboard watch & read | 262–264 | 262 (`clipboard_watch_changes`), 263 (`clipboard_read_text`), 264 (`clipboard_read_image`).
 | Telemetry | 300–302 | 300 (sample system), 301 (watch system), 302 (list processes).
-| Unassigned | 24–39, 66–119, 213–215, 220–223, 225–231, 234–261, 265–299, 303 and above |
+| Device access | 320–329 | Serial (320) and HID (321) watches.
+| Unassigned | 24–39, 66–119, 213–215, 220–223, 225–231, 234–261, 265–299, 303–319, 330 and above |
 |===
 
 == Boot and declaration sections

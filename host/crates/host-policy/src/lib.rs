@@ -7,6 +7,7 @@
 //! Roc is its shell, in the host crate.
 
 pub mod context;
+pub mod devices;
 pub mod grants;
 pub mod http;
 pub mod notifications;

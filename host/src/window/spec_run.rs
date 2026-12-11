@@ -1055,6 +1055,10 @@ impl App {
                 self.effects.spec_mut()?.clipboard_busy = true;
                 Ok(())
             }
+            ("device-change", [kind, path, action]) => {
+                self.effects.simulate_device(kind, path, action)?;
+                self.poll()
+            }
             ("set-clipboard-text", [text]) => {
                 self.effects.spec_set_clipboard_text(text)?;
                 self.poll()

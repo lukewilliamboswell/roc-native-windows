@@ -110,6 +110,14 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 | Any dependency can start an interactive program as the current user from a worker task. Treat untrusted terminal input as code when the program is a shell.
 | `Pty.spawn!` returns `NotGranted` (`253`).
 
+| `Grants.serial`
+| Worker tasks can open and configure the named COM ports, or every port with `AnyPort`. Subscriptions disclose when those ports come and go.
+| Discovery, opening and notifications return `NotGranted`.
+
+| `Grants.hid`
+| Worker tasks can exchange reports with matching HID collections. Subscriptions disclose their paths.
+| Discovery, opening and notifications return `NotGranted`.
+
 | `Grants.sqlite`
 | Worker tasks can create databases in memory or under the app's database directory. Opening another database takes a whole `Engine.File` (read only) or a `Files.Folder` and a leaf name.
 | Opens return `NotGranted` before SQLite loads or the host touches a file.
@@ -141,6 +149,13 @@ New platform capabilities follow the same rule: each distinct authority gets its
 === Layer 2: User-confirmed and unforgeable object capabilities
 
 Startup grants establish which subsystems an app may use. Within those subsystems, the host narrows authority through opaque handles backed by OS objects and through user-confirmed native dialogs.
+
+Serial ports and HID collections::
+Use `Grants.serial({ ports: Named(["COM7"]) })` for a specific port. The host accepts 1–64 distinct uppercase names from `COM1` to `COM65535`. `AnyPort` still checks this syntax. A port number can point to a different peripheral after reconnection.
++
+`Grants.hid` accepts 1–64 distinct filters. Each names a vendor ID, a product or `AnyProduct`, and a usage page or `AnyPage`. All three must match the same filter. The host resolves paths through filtered SetupAPI enumeration, then checks the opened collection again. HID attributes are device claims. They do not authenticate a peripheral. Windows can also deny access to protected keyboards and mice.
++
+All dependencies share the grants. A write or control report can reconfigure hardware. Opening a serial port or changing its control lines can reset a board. Request narrowly scoped access and have users select the target. A worker can hold 32 movable handles of each kind and an app can hold 256. An I/O payload is limited to 1 MiB. A disconnect retires the session. Close or drop a live handle before unplugging.
 
 SQLite databases (`Sqlite.Db`)::
 A worker can hand its database to another task. Once sent, the old handle answers `Closed`. Only one job uses a connection at a time. The host opens the database through Windows' `winsqlite3.dll`, so the SQLite version depends on the installed Windows updates. A worker can hold 32 connections and an app can hold 256.
@@ -194,6 +209,12 @@ Separating these contexts protects two invariants: UI turns never block on socke
 | Allowed
 
 | Waiting effects (`System.sleep!`, `Cmd`, `Pty`)
+| Denied
+| Denied
+| Denied
+| Allowed
+
+| Serial and HID discovery, open, I/O and close
 | Denied
 | Denied
 | Denied

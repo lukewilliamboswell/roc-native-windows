@@ -62,6 +62,26 @@ Grants := [].{
 	telemetry : Grant
 	telemetry = GrantHost.grant(GrantHost.telemetry!)
 
+	## Permit discovery and I/O on 1–64 named serial ports, or every COM
+	## port. A name is an uppercase `COM` followed by 1 through 65535.
+	serial : { ports : [AnyPort, Named(List(Str))] } -> Grant
+	serial = |{ ports }| {
+		grant = serial_grant(ports)
+		GrantHost.grant(|| GrantHost.serial!(grant))
+	}
+
+	## Match all three fields together. Only matching HID collections
+	## appear in enumeration and device notifications or open for I/O.
+	HidFilter : { vendor_id : U16, product_id : [AnyProduct, Product(U16)], usage_page : [AnyPage, Page(U16)] }
+
+	## Permit discovery and report I/O for collections matching any of
+	## 1–64 filters. Use a specific product and usage page where possible.
+	hid : { filters : List(HidFilter) } -> Grant
+	hid = |{ filters }| {
+		grant = hid_grant(filters)
+		GrantHost.grant(|| GrantHost.hid!(grant))
+	}
+
 	## Enable native clipboard write actions (`Ui.copy_button`, `Canvas.copy_button`,
 	## `Clipboard.copy_canvas`, `Clipboard.copy_png_bytes`). Without this grant,
 	## clipboard write requests return `NotGranted`.
@@ -166,3 +186,31 @@ app_id_grant = |app_id| ServiceWire.put_str([], app_id)
 
 expect tcp_grant([Exact("a", 389), AnyHostOn(636), AnyEndpoint]) == [3, 0, 0, 0, 1, 1, 0, 0, 0, 97, 133, 1, 0, 0, 2, 124, 2, 0, 0, 3]
 expect app_id_grant("Acme.App") == [8, 0, 0, 0, 'A', 'c', 'm', 'e', '.', 'A', 'p', 'p']
+
+serial_grant : [AnyPort, Named(List(Str))] -> List(U8)
+serial_grant = |scope| match scope {
+	AnyPort => [1]
+	Named(ports) => ports.fold(ServiceWire.put_u32([0], ports.len().to_u32_wrap()), ServiceWire.put_str)
+}
+
+hid_grant : List(Grants.HidFilter) -> List(U8)
+hid_grant = |filters| filters.fold(
+	ServiceWire.put_u32([], filters.len().to_u32_wrap()),
+	|bytes, filter| {
+		vendor = ServiceWire.put_u32(bytes, filter.vendor_id.to_u32())
+		product = match filter.product_id {
+			AnyProduct => vendor.append(0)
+			Product(id) => ServiceWire.put_u32(vendor.append(1), id.to_u32())
+		}
+		match filter.usage_page {
+			AnyPage => product.append(0)
+			Page(id) => ServiceWire.put_u32(product.append(1), id.to_u32())
+		}
+	},
+)
+
+## Serial scope distinguishes the wildcard from length-prefixed COM names.
+expect [serial_grant(AnyPort), serial_grant(Named(["COM3"]))] == [[1], [0, 1, 0, 0, 0, 4, 0, 0, 0, 'C', 'O', 'M', '3']]
+
+## A HID filter preserves vendor, optional product and optional usage page.
+expect hid_grant([{ vendor_id: 1, product_id: Product(2), usage_page: Page(3) }]) == [1, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0, 0, 0, 1, 3, 0, 0, 0]
