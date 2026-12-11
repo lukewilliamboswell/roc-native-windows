@@ -19,9 +19,9 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "shaders"]
 
-star_examples = ["starter"]
+star_examples = ["starter", "shaders"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the

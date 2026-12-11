@@ -14,6 +14,7 @@ import IconInternal
 import Primitive
 import RasterInternal
 import ServiceWire
+import SystemFacts
 import Tray
 
 ## Native Fluent 2 Windows controls, layout containers, dialogs, and packaged assets.
@@ -100,6 +101,7 @@ Ui := [].{
 		max_size : Signal(ctx, WindowBounds) ?? Engine.const(Unbounded),
 		visibility : Signal(ctx, WindowVisibility) ?? Engine.const(Visible),
 		on_minimize : [UseDefaultMinimize, Handle(HandlerOf(ctx, {}))] ?? UseDefaultMinimize,
+		on_system_facts : [Ignore, Handle(HandlerOf(ctx, SystemFacts))] ?? Ignore,
 		on_placement_change : [IgnorePlacement, Handle(HandlerOf(ctx, WindowPlacement))] ?? IgnorePlacement,
 		tray : [NoTray, Tray(Tray.Props(ctx))] ?? NoTray,
 	}
@@ -306,7 +308,16 @@ Ui := [].{
 			IgnorePlacement => with_minimize
 			Handle(handler) => with_minimize.append(placement_listener(handler))
 		}
-		Engine.element("ui-window", listeners, [body].concat(tray_chrome))
+		with_facts = match props.on_system_facts {
+			Ignore => listeners
+			Handle(handler) => listeners.append(
+				Engine.on(
+					"roc-system-facts",
+					handler.from_payload_by(Engine.const({}), |_, payload| SystemFacts.decode(payload) ?? crash "Invalid window system facts"),
+				),
+			)
+		}
+		Engine.element("ui-window", with_facts, [body].concat(tray_chrome))
 	}
 
 	## Reference an asset declared in the app's assets.json catalog.
@@ -2380,7 +2391,20 @@ Ui := [].{
 
 	ShaderParameter := { name : Str, value : F32 }
 
+	## A running shader advances while visible. A cap limits presentations per
+	## second to 1–240. DisplaySync follows the display refresh rate.
+	ShaderAnimation(ctx) := {
+		playback : Signal(ctx, [Running, Paused]),
+		max_fps : [DisplaySync, Cap(U32)] ?? DisplaySync,
+	}
+
+	## Average frame rate and interval over the last half second of playback.
+	ShaderStats : { frames_per_sec : F32, frame_duration_ms : F32 }
+
 	ShaderViewProps(ctx) := {
+		clock : [Static, Animated(ShaderAnimation(ctx))] ?? Static,
+		pointer_uniforms : [Disabled, Enabled] ?? Disabled,
+		on_stats : [Ignore, Handle(HandlerOf(ctx, ShaderStats))] ?? Ignore,
 		description : GraphicDescription(ctx),
 		shader : Str,
 		width : Width,
@@ -2392,8 +2416,11 @@ Ui := [].{
 		input : SurfaceInput(ctx) ?? ReadOnly,
 	}
 
-	## Draw a precompiled `ps_5_0` pixel shader (`Ui.asset(...)`) into a native
-	## child view. Requires `Grants.direct3d`.
+	## Draw a precompiled `ps_5_0` pixel shader with `Grants.direct3d`.
+	## Static views bake once per change. Animated views can read `time` and
+	## `dt` in seconds and `frame` in b0. Enable pointer uniforms to read
+	## `mouse_x` and `mouse_y` in 0–1 surface coordinates and `mouse_down`
+	## as 0 or 1. Explicit parameters take precedence over built-ins.
 	shader_view : ShaderViewProps(ctx) -> Elem(ctx)
 	shader_view = |props| FluentLayout.hosted_shader_view({
 		description: fluent_graphic_description(props.description),
@@ -2407,10 +2434,47 @@ Ui := [].{
 		second_texture: props.second_texture.map(shader_texture),
 		parameters: props.parameters.map(fluent_shader_parameters),
 		sampling: props.sampling,
-		extra_attrs: surface_input(props.input),
+		extra_attrs: surface_input(props.input).concat(shader_attrs(props)),
 		attachments: [shader_raster("0", props.texture), shader_raster("1", props.second_texture)],
 	})
 }
+
+shader_attrs : Ui.ShaderViewProps(ctx) -> List(Engine.Attr(ctx))
+shader_attrs = |props| match props.clock {
+	Static => []
+	Animated(animation) => {
+		stats = match props.on_stats {
+			Ignore => []
+			Handle(handler) => [
+				Engine.attr("shader-stats", "enabled"),
+				Engine.on("shader-stats", handler.from_payload_by(Engine.const({}), |_, payload| decode_shader_stats(payload))),
+			]
+		}
+		[
+			Engine.attr_s("shader-clock", animation.playback.map(|state| if (state == Running) "running" else "paused")),
+			Engine.attr(
+				"shader-fps",
+				match animation.max_fps {
+					DisplaySync => "display"
+					Cap(fps) => fps.to_str()
+				},
+			),
+			Engine.attr("shader-pointer", if (props.pointer_uniforms == Enabled) "enabled" else "disabled"),
+		].concat(stats)
+	}
+}
+
+decode_shader_stats : Str -> Ui.ShaderStats
+decode_shader_stats = |payload| match payload.split_on(",") {
+	[rate, interval] => match (F32.from_str(rate), F32.from_str(interval)) {
+		(Ok(frames_per_sec), Ok(frame_duration_ms)) => { frames_per_sec, frame_duration_ms }
+		_ => crash "Invalid shader frame measurements"
+	}
+	_ => crash "Expected a shader frame rate and interval"
+}
+
+## The frame interval uses milliseconds.
+expect decode_shader_stats("50,20") == { frames_per_sec: 50.0, frame_duration_ms: 20.0 }
 
 ## Apply input declarations to a custom surface's element.
 surface_input : Ui.SurfaceInput(ctx) -> List(Engine.Attr(ctx))

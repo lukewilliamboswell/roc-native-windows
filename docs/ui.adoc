@@ -976,12 +976,47 @@ on each axis. The `s0` sampler clamps at the edges and defaults to
 normalized sRGB-encoded channels and premultiplied alpha. Return color
 in the same format for compositing.
 
-Declare named scalar floats in one constant buffer at `b0`. Supply all
-reflected values as `{ name, value: F32 }` records through the reactive
-`parameters` prop. The host checks names, finite values and supported
+Declare named scalar floats in one constant buffer at `b0`. The host
+fills `width` and `height` in pixels, `aspect`, `scale` (DPI divided by
+96) and `dark` (0 or 1) when declared. Supply other values as
+`{ name, value: F32 }` records through the reactive `parameters` prop.
+An explicit parameter overrides a built-in of the same name. The host checks names, finite values and supported
 bindings. A parameter change reuses the live texture. Windows uses a
 hardware device where available and can fall back to WARP, then to the
 unprocessed first texture or a visible diagnostic.
+
+=== Animate a shader
+
+Use `clock: Static` (the default) for artwork that changes only when you
+resize the view or change an input. For continuous motion, pass a playback
+signal and grant `Grants.direct3d`. The shader thread presents frames to a
+DirectComposition visual. The app only handles the events it subscribes to.
+
+[source,roc]
+----
+Ui.shader_view({
+    description: Described({ label: "Ripple preview" }),
+    shader: Ui.asset("ripple"),
+    width: Fill,
+    height: 300,
+    clock: Animated({ playback, max_fps: Cap(60) }),
+    pointer_uniforms: Enabled,
+})
+----
+
+`playback` carries `Running` or `Paused`. The default `DisplaySync` follows
+the display. `Cap(n)` limits rendering to 1–240 frames per second. The
+clock stops while paused, minimized, hidden or fully clipped. An animated
+shader can declare `time` (elapsed seconds), `dt` (seconds since the previous
+frame), and `frame` (a counter starting at zero). With pointer uniforms
+enabled, `mouse_x` and `mouse_y` range from 0 to 1 from the upper left and
+`mouse_down` reports the left button as 0 or 1. They read zero when disabled.
+
+Use `on_stats: Handle(handler)` to receive `frames_per_sec` and
+`frame_duration_ms` averaged over about half a second. Use
+`Ui.window`'s `on_system_facts` to pause decorative motion when Windows
+sets `reduced_motion`. Run `blueprint run example -- shaders` to try both
+in the Ambient Mesh tab.
 
 [#custom-surface-input]
 == Surface input and sliders

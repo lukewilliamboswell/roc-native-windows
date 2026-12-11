@@ -152,6 +152,7 @@ impl SceneHost {
         self.layout_scene_with_splits(w as f32 / scale, eff_h as f32 / scale, scale);
         self.compositor
             .present(self.hwnd, &mut self.scene, w, h, scale)?;
+        self.sync_live_shaders();
         self.collect_scene_events();
         if !self.pending_wire_events.is_empty() {
             notify_root(self.hwnd);

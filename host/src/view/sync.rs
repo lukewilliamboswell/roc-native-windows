@@ -557,7 +557,9 @@ impl Surface {
                     scale,
                 )
             } else {
-                ShaderInputs::read(&self.assets, tree, key, |child| self.raster(child))
+                ShaderInputs::read(&self.assets, tree, key, dark, scale, |child| {
+                    self.raster(child)
+                })
             };
             let size = self.scene_host.as_ref().and_then(|h| {
                 h.borrow_mut()

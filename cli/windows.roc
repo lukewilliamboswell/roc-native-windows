@@ -1555,6 +1555,8 @@ spec_step = |expr| {
 			spec_number(value, "random request number", 1, 4294967295).map_ok(|number| [number, reason])
 		("expect-random-cancelled", [value]) =>
 			spec_number(value, "random request number", 1, 4294967295).map_ok(|number| [number])
+		("step-shader-clock", [value]) =>
+			spec_number(value, "shader step in milliseconds", 0, 4294967295).map_ok(|number| [number])
 		("advance-time", [value]) =>
 			spec_number(value, "milliseconds to advance", 0, 9223372036854775807).map_ok(|number| [number])
 		("expect-pending-effects", [value]) =>

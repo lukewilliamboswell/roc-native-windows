@@ -1,6 +1,8 @@
-## Pure types and wire codec for reactive host system facts (color scheme,
-## Windows High Contrast palette, system accent, DPI scale, reduced motion,
-## and UI font family).
+## Windows display and accessibility preferences for one window.
+##
+## **When to use:** Adapt an app's colors, typography or motion to the user's settings.
+## **Where to start:** Set `on_system_facts` on `Ui.window`. The handler receives
+## the initial settings and changes such as a move to a different DPI.
 SystemFacts := {
 	scheme : [Light, Dark],
 	high_contrast : [Off, HighContrast(ContrastPalette)],

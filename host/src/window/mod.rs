@@ -633,6 +633,14 @@ impl App {
             self.queue_system_facts();
         }
         self.surface.poll();
+        let stats: Vec<_> = self
+            .surface
+            .surfaces_mut()
+            .flat_map(|surface| surface.shader_stats())
+            .collect();
+        if !stats.is_empty() {
+            self.deliver_scene_events(stats)?;
+        }
         if self.exited() || self.pump_state != PumpState::Idle {
             return Ok(());
         }
@@ -3003,6 +3011,12 @@ pub(crate) unsafe extern "system" fn window_proc(
                         return 1;
                     }
                 }
+            }
+            WM_TIMER if wparam == crate::scene::VISIBILITY_TIMER => {
+                if let Ok(mut host) = scene_host.try_borrow_mut() {
+                    host.sync_live_shaders();
+                }
+                return 0;
             }
             WM_TIMER if wparam == crate::scene::SCENE_ANIM_TIMER => {
                 if let Ok(mut host) = scene_host.try_borrow_mut() {

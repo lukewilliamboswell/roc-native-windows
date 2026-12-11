@@ -5,7 +5,11 @@ pub(crate) mod bytecode;
 #[cfg(windows)]
 mod d3d;
 #[cfg(windows)]
+mod motion;
+#[cfg(windows)]
 mod native;
+#[cfg(windows)]
+pub(crate) use motion::Live;
 #[cfg(windows)]
 mod worker;
 
