@@ -2,6 +2,7 @@ import PlotFrame
 import Viz
 import PlotMap
 import PlotRisk
+import PlotLifecycle
 
 ## Quantitative plans for Viz.view, table inspection and vector export.
 ## Pass each constructor a frame and keyed observations. All dimensions use DIPs.
@@ -58,4 +59,44 @@ Plots := [].{
 	## Plot ordered trading sessions with open and close ticks on each candle.
 	candles : CandleProps -> Try(Viz.Plan, Error)
 	candles = PlotRisk.candles
+
+	## Options used by funnel.
+	FunnelProps : PlotLifecycle.FunnelProps
+
+	## Options used by retention.
+	RetentionProps : PlotLifecycle.RetentionProps
+
+	## Options used by survey.
+	SurveyProps : PlotLifecycle.SurveyProps
+
+	## Options used by pareto.
+	ParetoProps : PlotLifecycle.ParetoProps
+
+	## A keyed stage, or a category in a Pareto plot.
+	Stage : PlotLifecycle.Stage
+
+	## A cohort has its own denominator.
+	Cohort : PlotLifecycle.Cohort
+
+	## Observed count, missing value, withheld result or future period.
+	Retained : PlotLifecycle.Retained
+
+	## Counts in this question belong to disjoint response groups.
+	SurveyQuestion : PlotLifecycle.SurveyQuestion
+
+	## Compare nested stage counts with the starting population and previous stage.
+	funnel : FunnelProps -> Try(Viz.Plan, Error)
+	funnel = PlotLifecycle.funnel
+
+	## Show return rates by cohort, including censored future periods and suppressed observations.
+	retention : RetentionProps -> Try(Viz.Plan, Error)
+	retention = PlotLifecycle.retention
+
+	## Diverging bars centered on neutral answers. The denominator excludes nonresponses.
+	survey : SurveyProps -> Try(Viz.Plan, Error)
+	survey = PlotLifecycle.survey
+
+	## Rank causes by count and track their cumulative share.
+	pareto : ParetoProps -> Try(Viz.Plan, Error)
+	pareto = PlotLifecycle.pareto
 }
