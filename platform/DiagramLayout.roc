@@ -44,6 +44,7 @@ DiagramLayout := [].{
 		InvalidAxis(Str),
 		OutOfRange(Str),
 		InvalidPort(Str),
+		MissingOwner(Str),
 		Unsatisfiable(List(Str)),
 		Collision(Str),
 	]
