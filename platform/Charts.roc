@@ -1730,50 +1730,18 @@ Charts := [].{
 		if !(props.width.is_finite() and props.height.is_finite() and props.width > 104 and props.height > 52) {
 			return Err(InvalidSize)
 		}
-		PlotFrame.unique(keys)?
-		if keys.len() != props.categories.len() {
-			return Err(InvalidCount("categories"))
-		}
-		PlotFrame.unique(props.series.map(|s| s.key))?
+		frame = bar_frame(props.width, props.height, props.orientation, Bool.False, Bool.False)
+		plot = frame.plot
+		computed = compute_bar_chart(props.categories, keys, props.series, props.visibility, frame, props.orientation, props.layout)?
 		visible = props.series.keep_if(|s| props.visibility.is_visible(s.key))
-		for s in visible {
-			if s.values.len() != keys.len() {
-				return Err(InvalidCount(s.key))
-			}
-		}
 		var $rows = []
 		if !visible.is_empty() {
 			for i in 0.U64..<keys.len() {
 				key = keys.get(i) ?? crash "validated category"
-				var $cells = []
-				var $pos = 0.0.F64
-				var $neg = 0.0.F64
-				for s in visible {
-					value = s.values.get(i) ?? crash "validated series length"
-					if !value.is_finite() {
-						return Err(NonFinite(s.key))
-					}
-					if props.layout == NormalizedBars and value < 0 {
-						return Err(InvalidRange(s.key))
-					}
-					if props.layout != GroupedBars {
-						$pos = $pos + value.max(0)
-						$neg = $neg + value.min(0)
-						if !($pos - $neg).is_finite() {
-							return Err(NonFinite(key))
-						}
-					}
-					$cells = $cells.append(value.to_str())
-				}
-				if props.layout == NormalizedBars and $pos == 0 {
-					return Err(InvalidBase(key))
-				}
-				$rows = $rows.append(Viz.Row.{ key, label: props.categories.get(i) ?? "", cells: $cells })
+				cells = visible.map(|s| (s.values.get(i) ?? crash "validated series length").to_str())
+				$rows = $rows.append(Viz.Row.{ key, label: props.categories.get(i) ?? "", cells })
 			}
 		}
-		frame = bar_frame(props.width, props.height, props.orientation, Bool.False, Bool.False)
-		plot = frame.plot
-		computed = compute_bar_chart(props.categories, props.series, props.visibility, frame, props.orientation, props.layout)
 		var $marks = []
 		for tick in computed.x_ticks {
 			if props.orientation == HorizontalBars {
@@ -1794,9 +1762,6 @@ Charts := [].{
 				y = computed.y.get($i) ?? crash "validated y"
 				w = computed.w.get($i) ?? crash "validated width"
 				h = computed.h.get($i) ?? crash "validated height"
-				if !(x.is_finite() and y.is_finite() and w.is_finite() and h.is_finite()) {
-					return Err(InvalidRange(row.key))
-				}
 				token = match computed.fills.get($i) {
 					Ok(Token(name)) => name
 					_ => "@viz.1"
@@ -2342,8 +2307,8 @@ build_area_chart_view = |frame_sig, on_size, series_sig, visibility, description
 build_bar_chart_view :
 	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Str)), [NoHighlight, Highlight(Signal(ctx, Viz.Pick))], Signal(ctx, List(Charts.BarSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.BarOrientation, Charts.BarLayout, F32, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight, series_sig, visibility, description, width, height, orientation, layout, corner_radius, show_value_labels, x_title, y_title, behavior, extra_specs| {
-	state = { cats: categories, list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
-		|{ cats, list, vis, frame }| compute_bar_chart(cats, list, vis, frame, orientation, layout),
+	state = { cats: categories, keys: category_keys, list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
+		|{ cats, keys, list, vis, frame }| compute_bar_chart(cats, if (keys.is_empty()) cats else keys, list, vis, frame, orientation, layout) ?? empty_bar_chart,
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
 		frame_sig,
@@ -2358,7 +2323,7 @@ build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight
 	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
 	picks = match (highlight, behavior.on_select_mark) {
 		(NoHighlight, NoHandler) => Engine.const([])
-		_ => { categories, category_keys, list: series_sig, vis: visibility }.Engine.Signal.map(|v| bar_picks(v.categories, v.category_keys, v.list, v.vis))
+		_ => { has_data: state.map(|s| !s.x.is_empty()), categories, category_keys, list: series_sig, vis: visibility }.Engine.Signal.map(|v| if (v.has_data) bar_picks(v.categories, v.category_keys, v.list, v.vis) else [])
 	}
 	var $data_layers = [
 		Primitive.LayerProps.{
@@ -3367,11 +3332,26 @@ BarChartComputed : {
 	lbl_text : List(Str),
 }
 
-compute_bar_chart : List(Str), List(Charts.BarSeries), ChartCore.SeriesVisibility, ChartCore.PlotFrame, Charts.BarOrientation, Charts.BarLayout -> BarChartComputed
-compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
-	visible = all_series.keep_if(|s| vis.is_visible(s.key))
-	if categories.is_empty() or visible.is_empty() {
-		return { x_ticks: [], y_ticks: [], x: [], y: [], w: [], h: [], fills: [], a11y_labels: [], lbl_x: [], lbl_y: [], lbl_text: [] }
+empty_bar_chart : BarChartComputed
+empty_bar_chart = { x_ticks: [], y_ticks: [], x: [], y: [], w: [], h: [], fills: [], a11y_labels: [], lbl_x: [], lbl_y: [], lbl_text: [] }
+
+compute_bar_chart : List(Str), List(Str), List(Charts.BarSeries), ChartCore.SeriesVisibility, ChartCore.PlotFrame, Charts.BarOrientation, Charts.BarLayout -> Try(BarChartComputed, PlotFrame.Error)
+compute_bar_chart = |categories, keys, all_series, vis, frame, orientation, layout| {
+	PlotFrame.unique(keys)?
+	if keys.len() != categories.len() {
+		return Err(InvalidCount("categories"))
+	}
+	PlotFrame.unique(all_series.map(|s| s.key))?
+	# Resolve the palette before applying visibility. Removing one series
+	# must not assign its colour to the next series.
+	visible = all_series.map_with_index(|s, i| if (s.token.is_empty()) { ..s, token: ChartCore.series_channel(i).token } else s).keep_if(|s| vis.is_visible(s.key))
+	if visible.is_empty() {
+		return Ok(empty_bar_chart)
+	}
+	for s in visible {
+		if s.values.len() != keys.len() {
+			return Err(InvalidCount(s.key))
+		}
 	}
 	plot = frame.plot
 	n_cats = categories.len()
@@ -3384,7 +3364,13 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 		var $pos_sum = 0.0
 		var $neg_sum = 0.0
 		for s in visible {
-			v = s.values.get(c_i) ?? 0.0
+			v = s.values.get(c_i) ?? crash "validated series length"
+			if !v.is_finite() {
+				return Err(NonFinite(s.key))
+			}
+			if layout == NormalizedBars and v < 0 {
+				return Err(InvalidRange(s.key))
+			}
 			if layout == GroupedBars {
 				$val_min = $val_min.min(v)
 				$val_max = $val_max.max(v)
@@ -3395,6 +3381,13 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 			}
 		}
 		if layout != GroupedBars {
+			key = keys.get(c_i) ?? crash "validated category"
+			if !($pos_sum - $neg_sum).is_finite() {
+				return Err(NonFinite(key))
+			}
+			if layout == NormalizedBars and $pos_sum == 0 {
+				return Err(InvalidBase(key))
+			}
 			$val_min = $val_min.min($neg_sum)
 			$val_max = $val_max.max($pos_sum)
 			$cat_totals = $cat_totals.append(if ($pos_sum > 0) $pos_sum else 1.0)
@@ -3406,6 +3399,9 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 		} else {
 			($val_min, if ($val_max <= $val_min) $val_min + 1.0 else $val_max)
 		}
+	if !(dmax - dmin).is_finite() {
+		return Err(InvalidRange("domain"))
+	}
 	(cat_range, val_range) = match orientation {
 		VerticalBars => ((plot.x.to_f64(), (plot.x + plot.w).to_f64()), ((plot.y + plot.h).to_f64(), plot.y.to_f64()))
 		HorizontalBars => ((plot.y.to_f64(), (plot.y + plot.h).to_f64()), (plot.x.to_f64(), (plot.x + plot.w).to_f64()))
@@ -3430,9 +3426,7 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 		var $neg_acc = 0.0
 		var $s_i = 0.U64
 		for s in visible {
-			raw_v = s.values.get(c_i) ?? 0.0
-			ch = ChartCore.series_channel($s_i)
-			tok = if (s.token.is_empty()) ch.token else s.token
+			raw_v = s.values.get(c_i) ?? crash "validated series length"
 			(v0, v1) = match layout {
 				GroupedBars => (0.0, raw_v)
 				StackedBars =>
@@ -3474,12 +3468,15 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 					(left_x, sub_start.to_f32_wrap(), w_b, sub_bw.to_f32_wrap(), left_x + w_b + 4.0, (sub_start + sub_bw * 0.5).to_f32_wrap())
 				}
 			}
+			if !(rx.is_finite() and ry.is_finite() and rw.is_finite() and rh.is_finite()) {
+				return Err(InvalidRange(s.key))
+			}
 			val_txt = Format.compact(raw_v, { max_decimals: 1 })
 			$xs = $xs.append(rx)
 			$ys = $ys.append(ry)
 			$ws = $ws.append(rw)
 			$hs = $hs.append(rh)
-			$fills = $fills.append(Token(tok))
+			$fills = $fills.append(Token(s.token))
 
 			$a11y = $a11y.append("${cat_name}, ${s.label}: ${val_txt}")
 			$lx = $lx.append(tx)
@@ -3497,7 +3494,7 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 		VerticalBars => (cat_ticks, val_ticks)
 		HorizontalBars => (val_ticks, cat_ticks)
 	}
-	{ x_ticks, y_ticks, x: $xs, y: $ys, w: $ws, h: $hs, fills: $fills, a11y_labels: $a11y, lbl_x: $lx, lbl_y: $ly, lbl_text: $lt }
+	Ok({ x_ticks, y_ticks, x: $xs, y: $ys, w: $ws, h: $hs, fills: $fills, a11y_labels: $a11y, lbl_x: $lx, lbl_y: $ly, lbl_text: $lt })
 }
 
 # --- Histogram computation ---
@@ -3546,7 +3543,8 @@ compute_histogram_chart = |values, bin_props, metric, frame| {
 		$ys = $ys.append(top_y)
 		$ws = $ws.append((x1 - x0 - 1.0).max(1.0))
 		$hs = $hs.append((base_y - top_y).max(0.0))
-		$a11y = $a11y.append("[${Format.number(b.x0, {})}, ${Format.number(b.x1, {})}): ${b.count.to_str()}")
+		close = if ($a11y.len() + 1 == bins.len()) "]" else ")"
+		$a11y = $a11y.append("[${Format.number(b.x0, {})}, ${Format.number(b.x1, {})}${close} · ${b.count.to_str()}")
 	}
 	finite = values.keep_if(|v| v.is_finite())
 	mean = if (finite.is_empty()) 0.0 else finite.fold(0.0, |acc, v| acc + v) / finite.len().to_f64()
@@ -4892,4 +4890,20 @@ expect {
 	Charts.bar_plan({ ..p, category_keys: ["a"] }) == Err(InvalidCount("categories"))
 		and Charts.bar_plan({ ..p, category_keys: ["a", "a"] }) == Err(DuplicateKey("a"))
 		and Charts.bar_plan({ ..p, layout: NormalizedBars }) == Err(InvalidBase("Two"))
+}
+
+## Visible series retain the same colour when another series is hidden.
+expect {
+	p = Charts.BarSceneProps.{ title: "Budget", categories: ["Operating costs"], series: [{ key: "a", label: "First bid", values: [-2] }, { key: "b", label: "Revised", values: [-1] }] }
+	full = Charts.bar_plan(p) ?? crash "valid budget"
+	filtered = Charts.bar_plan({ ..p, visibility: { hidden: Set.from_list(["a"]) } }) ?? crash "valid filter"
+	full.marks.find_first(|m| m.series == "b").map_ok(|m| m.token) == filtered.marks.find_first(|m| m.series == "b").map_ok(|m| m.token)
+}
+
+## An invalid data refresh cannot leave a fabricated zero or a stale pick.
+expect {
+	frame = bar_frame(500, 250, HorizontalBars, Bool.False, Bool.False)
+	series = [Charts.BarSeries.{ key: "s", label: "Sales", values: [0] }]
+	prepare = |cats| compute_bar_chart(cats, cats, series, ChartCore.SeriesVisibility.all_visible, frame, HorizontalBars, NormalizedBars)
+	prepare(["x", "y"]) == Err(InvalidCount("s")) and prepare(["x"]) == Err(InvalidBase("x"))
 }

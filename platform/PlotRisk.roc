@@ -162,7 +162,7 @@ PlotRisk := [].{
 			# The right tick is the close, including in High Contrast.
 			$marks = $marks.append(Frame.rule({ x1: $x - width * 0.75, y1: open, x2: $x, y2: open })).append(Frame.rule({ x1: $x, y1: close, x2: $x + width * 0.75, y2: close }))
 			if step > 60 {
-				$marks = $marks.append(Frame.text(p.label, { x: $x, y: frame.height - 15, align: Mid }))
+				$marks = $marks.append(Frame.text(Viz.fit_label(p.label, step - 4, 12), { x: $x, y: frame.height - 15, align: Mid }))
 			}
 			$rows = $rows.append(Viz.Row.{ key: p.key, label: p.label, cells: values })
 			$x = $x + step

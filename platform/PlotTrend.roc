@@ -185,7 +185,8 @@ PlotTrend := [].{
 						if info.future and $run.is_empty() {
 							match $last {
 								End(prior) => {
-									$run = $run.append({ ..prior, intervals: props.levels.map(|_| { low: prior.value, high: prior.value }) })
+									# Share the line's endpoint with the actual run without installing a second pick.
+									$run = $run.append({ ..prior, key: "", intervals: props.levels.map(|_| { low: prior.value, high: prior.value }) })
 								}
 								NoEnd => {}
 							}
@@ -280,10 +281,18 @@ draw_run = |source, plot| {
 	}
 	if run.len() > 1 {
 		path = run.map(|p| Viz.Point.{ x: p.x, y: Frame.project(plot.y, p.value) })
-		$marks = $marks.append(Viz.Mark.{ shape: Line(path), token: plot.token, dash: if (plot.forecast) [6, 4] else [], stroke: 2 })
+		line = Viz.Mark.{ shape: Line(path), token: plot.token, dash: if (plot.forecast) [6, 4] else [], stroke: 2 }
+		if dense {
+			first = source.first() ?? crash "nonempty run"
+			last = source.last() ?? crash "nonempty run"
+			phase = if (plot.forecast) "Forecast" else "Actual"
+			$marks = $marks.append({ ..line, key: plot.panel, query: Str.inspect((phase, first.key, last.key)), label: "${phase} · ${first.label} to ${last.label}" })
+		} else {
+			$marks = $marks.append(line)
+		}
 	}
 	if !dense or run.len() == 1 {
-		for p in run {
+		for p in run.keep_if(|p| !p.key.is_empty()) {
 			$marks = $marks.append(Viz.Mark.{ key: p.key, label: p.label, series: plot.panel, token: plot.token, shape: Dot({ x: p.x, y: Frame.project(plot.y, p.value), r: 3 }) })
 		}
 	}
@@ -347,7 +356,16 @@ expect {
 		],
 	}
 	match PlotTrend.trend(p) {
-		Ok(plan) => plan.rows.len() == 3 and plan.marks.any(|m| m.dash == [6, 4]) and plan.columns.last() == Ok("90.0% confidence")
+		Ok(plan) => plan.rows.len() == 3 and plan.marks.keep_if(|m| m.key == "a").len() == 1 and plan.marks.any(|m| m.dash == [6, 4]) and plan.columns.last() == Ok("90.0% confidence")
 		Err(_) => Bool.False
 	}
+}
+
+## A dense segment remains selectable as a bounded group even when dots are omitted.
+expect {
+	a : Vertex
+	a = { x: 10.0, key: "q1", label: "Q1", value: 4, intervals: [] }
+	axis = { low: 0.0.F64, high: 10.0.F64, start: 10.0.F32, end: 12.0.F32 }
+	run = draw_run([a, { ..a, x: 11, key: "q2" }, { ..a, x: 12, key: "q3", label: "Q3" }], { x: axis, y: axis, panel: "earnings", token: "@viz.1", forecast: Bool.False })
+	run.len() == 1 and run.any(|m| m.key == "earnings" and m.query.contains("q1") and m.query.contains("q3"))
 }
