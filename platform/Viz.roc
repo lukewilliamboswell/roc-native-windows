@@ -273,14 +273,15 @@ Viz := [].{
 
 # The retained and vector adapters use the same stacking order.
 paint_order : List(Str)
-paint_order = ["polygons", "lines", "boxes", "overlay-lines", "dots", "center", "left", "right", "top", "bottom", "tl", "tr", "bl", "br"]
+paint_order = ["guide-polygons", "polygons", "guide-lines", "lines", "guide-boxes", "boxes", "guide-overlay-lines", "overlay-lines", "guide-dots", "dots", "center", "left", "right", "top", "bottom", "tl", "tr", "bl", "br"]
 
 layer_key : Viz.Mark -> Str
 layer_key = |m| match m.shape {
-	Polygon(_) => "polygons"
-	Line(_) => if (m.foreground) "overlay-lines" else "lines"
-	Box(_) => "boxes"
-	Dot(_) => "dots"
+	Polygon(_) => if (m.key.is_empty()) "guide-polygons" else "polygons"
+	Line(_) if m.foreground => if (m.key.is_empty()) "guide-overlay-lines" else "overlay-lines"
+	Line(_) => if (m.key.is_empty()) "guide-lines" else "lines"
+	Box(_) => if (m.key.is_empty()) "guide-boxes" else "boxes"
+	Dot(_) => if (m.key.is_empty()) "guide-dots" else "dots"
 	Text(t) => match t.anchor {
 		Center => "center"
 		Left => "left"
@@ -368,16 +369,20 @@ hash_key = |s| s.to_utf8().fold(5381.U32, |h, b| (h.to_u64() * 33 + b.to_u64()).
 
 index_plan : Viz.Plan -> Index
 index_plan = |plan| {
-	var $seen = Set.empty()
+	var $next = Dict.empty()
 	var $picks = Dict.empty()
 	var $entries = List.with_capacity(plan.marks.len())
 	for m in plan.marks {
-		var $id = if (m.key.is_empty()) $entries.len().to_u32_wrap() else hash_key(Str.inspect((plan.revision, m.key, m.series, m.part, m.query)))
-		while $seen.contains($id) {
-			$id = ($id.to_u64() + 1 + $entries.len()).to_u32_wrap()
-		}
-		$seen = $seen.insert($id)
+		var $id = $entries.len().to_u32_wrap()
 		if !m.key.is_empty() {
+			# Keep a cursor per hash bucket. Repeated marks of one business
+			# entity allocate consecutive probes instead of rescanning its IDs.
+			base = hash_key(Str.inspect((plan.revision, m.key, m.series, m.part, m.query)))
+			$id = $next.get(base) ?? base
+			while $picks.contains($id) {
+				$id = ($id.to_u64() + 2654435761).to_u32_wrap()
+			}
+			$next = $next.insert(base, ($id.to_u64() + 2654435761).to_u32_wrap())
 			pick = if !m.query.is_empty() {
 				Group({ key: m.key, query: m.query, revision: plan.revision })
 			} else if m.part.is_empty() and m.series.is_empty() {
@@ -590,16 +595,38 @@ label_anchor = |kind| match kind {
 	_ => Center
 }
 
+layer_title : Str -> Str
+layer_title = |key| match key {
+	"lines" | "overlay-lines" => "Connections"
+	"polygons" => "Regions"
+	"boxes" => "Items"
+	_ => "Points"
+}
+
+accessible_label : Viz.Mark -> Str
+accessible_label = |mark| {
+	name = if (mark.label.is_empty()) mark.key else mark.label
+	qualifiers = [mark.series, mark.part].keep_if(|s| !s.is_empty())
+	if (qualifiers.is_empty()) name else Str.join_with([name].concat(qualifiers), ", ")
+}
+
+# Guides retain their geometry and paint order in both adapters. Keep them
+# out of pointer hit testing and the keyboard and accessibility trees.
 layer : Str, Signal(ctx, List(Entry)), Signal(ctx, Str) -> Canvas.Layer(ctx)
-layer = |key, entries, selected| {
+layer = |layer_name, entries, selected| {
+	key = match layer_name.split_first("guide-") {
+		Ok({ after, .. }) => after
+		Err(_) => layer_name
+	}
+	guide = key != layer_name
 	glyphs = entries.map(|es| es.map(glyph))
 	x = glyphs.map(|gs| gs.map(|g| g.x))
 	y = glyphs.map(|gs| gs.map(|g| g.y))
 	sizes = glyphs.map(|gs| gs.map(|g| g.w))
 	colors = entries.map(|es| es.map(|e| Token(e.mark.token)))
-	labels = entries.map(|es| es.map(|e| if (e.mark.label.is_empty()) e.mark.key else e.mark.label))
+	labels = entries.map(|es| es.map(|e| accessible_label(e.mark)))
 	ids = Ids(entries.map(|es| es.map(|e| e.id)))
-	a11y = Labelled({ name: key, role_description: "Data", labels })
+	a11y = if (guide) Unlabelled else Labelled({ name: layer_title(key), role_description: "Data item", labels })
 	widths = { entries, selected }.Signal.map(
 		|s| s.entries.map(
 			|e| {
@@ -616,13 +643,13 @@ layer = |key, entries, selected| {
 	)
 	match key {
 		"lines" | "overlay-lines" => Canvas.Layer.{
-			key,
+			key: layer_name,
 			ids,
 			a11y,
 			kind: Shapes(entries.map(paths)),
 			stroke: PerMark(colors),
 			stroke_width: PerMark(widths),
-			pick: PickStroke,
+			pick: if (guide) NotPickable else PickStroke,
 			join: Round,
 			dash_palette: [[], [5.0, 3.0], [2.0, 2.0]],
 			dash_index: PerMark(entries.map(|es| es.map(|e| if (e.mark.dash.is_empty()) 0 else if ((e.mark.dash.first() ?? 5.0) < 4.0) 2 else 1))),
@@ -633,7 +660,7 @@ layer = |key, entries, selected| {
 				"dots" => Symbols({ symbol: Engine.const(InlineGeometry(Geometry.unit_circle)), x, y, size: PerMark(sizes), size_space: World })
 				_ => Shapes(entries.map(paths))
 			}
-			Canvas.Layer.{ key, kind, ids, a11y, fill: PerMark(colors), stroke: Same(Engine.const(Token("@viz.title"))), stroke_width: PerMark(widths), pick: PickFill }
+			Canvas.Layer.{ key: layer_name, kind, ids, a11y, fill: PerMark(colors), stroke: Same(Engine.const(Token("@viz.title"))), stroke_width: PerMark(widths), pick: if (guide) NotPickable else PickFill }
 		}
 		_ => Canvas.Layer.{
 			key,
@@ -641,6 +668,18 @@ layer = |key, entries, selected| {
 			fill: PerMark(colors),
 		}
 	}
+}
+
+## Guides neither consume business IDs nor become keyboard targets.
+expect {
+	guide = Viz.Mark.{ shape: Line([{ x: 0, y: 0 }, { x: 10, y: 10 }]) }
+	line = { ..guide, key: "q1", label: "Q1 revenue", series: "Forecast", part: "gap" }
+	plan = Viz.Plan.{ width: 80, height: 80, title: "Sales", marks: [guide, line, line, line] }
+	idx = index_plan(plan)
+	layer_key(guide) == "guide-lines" and layer_key(line) == "lines"
+		and accessible_label(line) == "Q1 revenue, Forecast, gap"
+		and idx.picks.len() == 3
+		and idx.entries.drop_first(1).all(|e| idx.picks.contains(e.id))
 }
 
 ## Reordering never redirects a pick, and an old generation is ignored.
