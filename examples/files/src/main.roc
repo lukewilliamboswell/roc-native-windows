@@ -369,7 +369,7 @@ main_inspector = || {
 										{
 											label: Engine.const("Picked files"),
 											columns: [
-												{ key: "name", heading: "Name", width: Fill },
+												{ key: "name", heading: "Name", width: Fixed(120) },
 												{ key: "type", heading: "Type", width: Fixed(76) },
 												{ key: "size", heading: "Size", width: Fixed(88), align: End, numerals: Tabular },
 												{ key: "status", heading: "Status", width: Fixed(92) },
@@ -547,12 +547,12 @@ main_inspector = || {
 						},
 					),
 					Ui.button(
-						"Print Preview",
+						"Print...",
 						{
 							enabled: selection.map(|sel| sel != None),
 							on_press: Engine.handle(|_| [cells.print_seq.update(|n| n + 1)]),
 							icon: Engine.const(IconGlyph(Codepoint(0xE749))),
-							tooltip: Engine.const("Print the active file inspection panel via PrintDlgExW"),
+							tooltip: Engine.const("Print the active file inspection panel"),
 						},
 					),
 				],

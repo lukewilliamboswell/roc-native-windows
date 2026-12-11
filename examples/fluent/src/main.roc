@@ -262,6 +262,30 @@ announce_assertive = |text|
 		},
 	)
 
+shortcut_light : Engine.Chord
+shortcut_light = Engine.Chord.plain("l").with_alt()
+
+shortcut_dark : Engine.Chord
+shortcut_dark = Engine.Chord.plain("d").with_alt()
+
+shortcut_inspector : Engine.Chord
+shortcut_inspector = Engine.Chord.plain("i").with_ctrl()
+
+shortcut_iris : Engine.Chord
+shortcut_iris = Engine.Chord.plain("1").with_ctrl()
+
+shortcut_forest : Engine.Chord
+shortcut_forest = Engine.Chord.plain("2").with_ctrl()
+
+shell_keymap : Engine.Keymap
+shell_keymap = Engine.Keymap.prevent([
+	shortcut_light,
+	shortcut_dark,
+	shortcut_inspector,
+	shortcut_iris,
+	shortcut_forest,
+])
+
 apply_palette_command : Str -> List(Engine.Write(_))
 apply_palette_command = |key| match key {
 	"cat:tokens" => [cells.category.set("tokens"), announce_polite("Navigated to Tokens & Themes")]
@@ -396,6 +420,38 @@ view = |initial_bp| {
 				Engine.attr("layout-w", "100%"),
 				Engine.attr("layout-h", "100%"),
 				Engine.attr("layout-min-h", "0"),
+				Engine.on_document_key(
+					{ keymap: Engine.const(shell_keymap) },
+					Engine.handle_by(
+						appearance,
+						|cur, ev|
+							if ev.heard == shortcut_light {
+								apply_palette_command("mode:light")
+							} else if ev.heard == shortcut_dark {
+								apply_palette_command("mode:dark")
+							} else if ev.heard == shortcut_inspector {
+								apply_palette_command("action:inspector")
+							} else if ev.heard == shortcut_iris {
+								[
+									cells.prev_theme.set(cur.theme),
+									cells.appearance.update(|a| { ..a, theme: "iris" }),
+									cells.overlay_status.set("Shortcut: Applied Iris theme."),
+									push_undoable_theme_toast("Iris"),
+									announce_polite("Applied Iris theme"),
+								]
+							} else if ev.heard == shortcut_forest {
+								[
+									cells.prev_theme.set(cur.theme),
+									cells.appearance.update(|a| { ..a, theme: "forest" }),
+									cells.overlay_status.set("Shortcut: Applied Forest theme."),
+									push_undoable_theme_toast("Forest"),
+									announce_polite("Applied Forest theme"),
+								]
+							} else {
+								[]
+							},
+					),
+				),
 			],
 			[
 				Dashboard.watch_breakpoint({
@@ -1398,7 +1454,7 @@ basic_input_page = || {
 						"Locale-aware integer/currency NumberBox with expression evaluation and paired F64 range slider.",
 						[
 							Ui.grid(
-								design.section_grid,
+								design.field_grid,
 								[
 									Forms.number_box(
 										qty_sig,
@@ -2468,45 +2524,7 @@ layout_page = || {
 									),
 								),
 							),
-							Ui.tabs(
-								{
-									label: "Document workspace",
-									selected: doc_sel,
-									on_select: Engine.handle(|k| [cells.doc_selected.set(k)]),
-									style: Document,
-									overflow_picker: Bool.True,
-									on_add: OnAdd(
-										Engine.handle_by(
-											cells.doc_counter.signal(),
-											|n, _| {
-												key = "doc-${n.to_str()}"
-												[
-													cells.doc_counter.set(n + 1),
-													cells.doc_tabs.update(|ts| ts.append({ key, title: "Scratch-${n.to_str()}.roc", dirty: Bool.True, summary: "Newly created Fluent document tab #${n.to_str()}." })),
-													cells.doc_selected.set(key),
-												]
-											},
-										),
-									),
-								},
-								[
-									Ui.tab_with("doc-tokens", "Tokens.roc", { icon: Engine.const(IconGlyph(File)), dirty: Engine.const(Bool.True), closable: Bool.True, on_close: OnClose(Engine.handle(|_| [cells.doc_selected.set("doc-shell")])) }),
-									Ui.tab_with("doc-shell", "Shell.roc", { icon: Engine.const(IconGlyph(Settings)), closable: Bool.True, on_close: OnClose(Engine.handle(|_| [cells.doc_selected.set("doc-tokens")])) }),
-									Ui.tab_with("doc-charts", "Charts.roc", { icon: Engine.const(IconGlyph(Star)), closable: Bool.True, on_close: OnClose(Engine.handle(|_| [cells.doc_selected.set("doc-tokens")])) }),
-								],
-								Ui.panel(
-									design.inset_box,
-									Ui.text_with(
-										{ sel: doc_sel, tabs: doc_tabs }.Signal.map(
-											|s| match s.tabs.find_first(|t| t.key == s.sel) {
-												Ok(tab) => "${tab.title}: ${tab.summary}"
-												Err(_) => "Document tab active (${s.tabs.len().to_str()} open)."
-											},
-										),
-										design.caption,
-									),
-								),
-							),
+							doc_workspace_tabs(doc_tabs, doc_sel),
 						],
 					),
 					card(
@@ -3011,7 +3029,7 @@ graphics_page = || {
 								motion: Animate({ duration_ms: 250, ease: EaseOut }),
 								on_viewport: Handle(Engine.handle(|change| [cells.canvas_view.update(|cur| commit_viewport(change, cur))])),
 								zoom: Zoom({ min: 0.75, max: 6.0 }),
-								pan: Pan(ClampToWorld),
+								pan: Pan(Unbounded),
 								wheel: CtrlWheelZooms,
 								inertia: Bool.False,
 								on_mark: Handle(on_mark),
@@ -3304,7 +3322,286 @@ graphics_page = || {
 	)
 }
 
+doc_tab_glyph : Str -> Ui.Glyph
+doc_tab_glyph = |key| match key {
+	"doc-shell" => Settings
+	"doc-charts" => Star
+	_ => File
+}
+
+close_doc_tab : List(GalleryData.DocTab), Str, Str -> (List(GalleryData.DocTab), Str)
+close_doc_tab = |tabs, selected, target| {
+	var $kept = List.with_capacity(tabs.len())
+	var $removed_idx = tabs.len()
+	var $i = 0.U64
+	for tab in tabs {
+		if tab.key == target {
+			$removed_idx = $i
+		} else {
+			$kept = $kept.append(tab)
+		}
+		$i = $i + 1
+	}
+	next_selected =
+		if selected != target {
+			selected
+		} else if $kept.is_empty() {
+			""
+		} else {
+			fallback_idx = $removed_idx.min($kept.len() - 1)
+			match $kept.get(fallback_idx) {
+				Ok(tab) => tab.key
+				Err(_) => ""
+			}
+		}
+	($kept, next_selected)
+}
+
+doc_workspace_tabs : Signal(Engine.StoreRoot(_), List(GalleryData.DocTab)), Signal(Engine.StoreRoot(_), Str) -> Elem(Engine.StoreRoot(_))
+doc_workspace_tabs = |doc_tabs, doc_sel| {
+	has_tabs = doc_tabs.map(|ts| !ts.is_empty())
+	add_tab_writes = |n, _| {
+		key = "doc-${n.to_str()}"
+		[
+			cells.doc_counter.set(n + 1),
+			cells.doc_tabs.update(
+				|ts| ts.append({
+					key,
+					title: "Scratch-${n.to_str()}.roc",
+					dirty: Bool.True,
+					summary: "Newly created Fluent document tab #${n.to_str()}.",
+				}),
+			),
+			cells.doc_selected.set(key),
+		]
+	}
+	add_tab_click = Engine.handle_by(cells.doc_counter.signal(), add_tab_writes)
+	add_tab_a11y = Engine.handle_by(cells.doc_counter.signal(), add_tab_writes)
+	tab_strip = Engine.element(
+		"prim-box",
+		[
+			Engine.attr("layout-dir", "row"),
+			Engine.attr("layout-wrap", "wrap"),
+			Engine.attr("layout-align", "center"),
+			Engine.attr("layout-gap", "2"),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("border-color", "@stroke.divider"),
+			Engine.attr("border-width", "0,0,1,0"),
+			Engine.attr("a11y-role", "tablist"),
+			Engine.attr("a11y-name", "Document workspace"),
+		],
+		[
+			Engine.each(
+				doc_tabs.map(|ts| Engine.Rows.distinct(ts, |t| t.key)),
+				|row| {
+					tab = row.item()
+					key_sig = tab.map(|t| t.key)
+					title_sig = tab.map(|t| t.title)
+					dirty_sig = tab.map(|t| t.dirty)
+					is_sel = { k: key_sig, sel: doc_sel.lift_row() }.Signal.map(|s| s.k == s.sel)
+					fg_rest = is_sel.map(|sel| if (sel) "@tab.selected.text" else "@tab.text")
+					select_tab_click = Engine.handle_by(key_sig, |k, _| [cells.doc_selected.set(k)])
+					select_tab_a11y = Engine.handle_by(key_sig, |k, _| [cells.doc_selected.set(k)])
+					close_ctx = { key: key_sig, tabs: doc_tabs.lift_row(), sel: doc_sel.lift_row() }.Signal
+					close_tab_writes = |s, _| {
+						(next_tabs, next_sel) = close_doc_tab(s.tabs, s.sel, s.key)
+						[cells.doc_tabs.set(next_tabs), cells.doc_selected.set(next_sel)]
+					}
+					close_tab_click = Engine.handle_by(close_ctx, close_tab_writes)
+					close_tab_a11y = Engine.handle_by(close_ctx, close_tab_writes)
+					Engine.element(
+						"prim-box",
+						[
+							Engine.attr("layout-dir", "row"),
+							Engine.attr("layout-align", "center"),
+							Engine.attr("layout-min-h", "@size.tab-h"),
+							Engine.attr("layout-pad", "2,4,2,8"),
+							Engine.attr("layout-gap", "4"),
+							Engine.attr("radius", "6"),
+							Engine.attr("border-width", "1,1,0,1"),
+							Engine.attr_s("fill", is_sel.map(|sel| if (sel) "@card.default" else "@subtle.transparent")),
+							Engine.attr_s("hover-fill", is_sel.map(|sel| if (sel) "@card.default" else "@tab.hover.fill")),
+							Engine.attr_s("border-color", is_sel.map(|sel| if (sel) "@stroke.card.default" else "@subtle.transparent")),
+						],
+						[
+							Engine.element(
+								"prim-box",
+								[
+									Engine.attr("layout-dir", "row"),
+									Engine.attr("layout-align", "center"),
+									Engine.attr("layout-gap", "6"),
+									Engine.attr("cursor", "pointer"),
+									Engine.attr("focusable", "true"),
+									Engine.attr("a11y-role", "tab"),
+									Engine.attr_s("a11y-name", title_sig),
+									Engine.attr_s("a11y-selected", is_sel.map(|sel| if (sel) "true" else "false")),
+									Engine.attr("a11y-actions", "click,focus"),
+									Engine.on_click(select_tab_click),
+									Engine.on("a11y-click", select_tab_a11y),
+								],
+								[
+									Ui.icon({ glyph: key_sig.map(doc_tab_glyph), size: 14, tone: is_sel.map(|sel| if (sel) Primary else Secondary) }),
+									Engine.element(
+										"prim-text",
+										[
+											Engine.attr("text-style", "caption"),
+											Engine.attr_s("color", fg_rest),
+										],
+										[Engine.text_s(title_sig)],
+									),
+									Engine.when(
+										dirty_sig,
+										|| Engine.element(
+											"prim-box",
+											[
+												Engine.attr("layout-w", "6"),
+												Engine.attr("layout-h", "6"),
+												Engine.attr("radius", "3"),
+												Engine.attr("fill", "@accent.default"),
+											],
+											[],
+										),
+										|| Ui.empty(),
+									),
+								],
+							),
+							Engine.element(
+								"prim-box",
+								[
+									Engine.attr("layout-dir", "row"),
+									Engine.attr("layout-align", "center"),
+									Engine.attr("layout-justify", "center"),
+									Engine.attr("layout-w", "22"),
+									Engine.attr("layout-h", "22"),
+									Engine.attr("radius", "4"),
+									Engine.attr("fill", "@subtle.transparent"),
+									Engine.attr("hover-fill", "@subtle.secondary"),
+									Engine.attr("pressed-fill", "@subtle.tertiary"),
+									Engine.attr("cursor", "pointer"),
+									Engine.attr("focusable", "true"),
+									Engine.attr("capture-pointer", "true"),
+									Engine.attr("a11y-role", "button"),
+									Engine.attr_s("a11y-name", title_sig.map(|t| "Close ${t}")),
+									Engine.attr_s("tooltip", title_sig.map(|t| "Close ${t}")),
+									Engine.attr("a11y-actions", "click,focus"),
+									Engine.on_click(close_tab_click),
+									Engine.on("a11y-click", close_tab_a11y),
+								],
+								[
+									Engine.element(
+										"prim-text",
+										[
+											Engine.attr("font-family", "Segoe Fluent Icons"),
+											Engine.attr("font-size", "10"),
+											Engine.attr("color", "@text.secondary"),
+											Engine.attr("hover-color", "@text.primary"),
+										],
+										[Engine.text("\u(E711)")],
+									),
+								],
+							),
+						],
+					)
+				},
+			),
+			Engine.element(
+				"prim-box",
+				[
+					Engine.attr("layout-dir", "row"),
+					Engine.attr("layout-align", "center"),
+					Engine.attr("layout-justify", "center"),
+					Engine.attr("layout-w", "28"),
+					Engine.attr("layout-h", "28"),
+					Engine.attr("layout-margin", "0,0,0,4"),
+					Engine.attr("radius", "4"),
+					Engine.attr("fill", "@subtle.transparent"),
+					Engine.attr("hover-fill", "@subtle.secondary"),
+					Engine.attr("pressed-fill", "@subtle.tertiary"),
+					Engine.attr("cursor", "pointer"),
+					Engine.attr("focusable", "true"),
+					Engine.attr("capture-pointer", "true"),
+					Engine.attr("a11y-role", "button"),
+					Engine.attr("a11y-name", "New tab"),
+					Engine.attr("tooltip", "New tab"),
+					Engine.attr("a11y-actions", "click,focus"),
+					Engine.on_click(add_tab_click),
+					Engine.on("a11y-click", add_tab_a11y),
+				],
+				[
+					Engine.element(
+						"prim-text",
+						[
+							Engine.attr("font-family", "Segoe Fluent Icons"),
+							Engine.attr("font-size", "12"),
+							Engine.attr("color", "@text.secondary"),
+							Engine.attr("hover-color", "@text.primary"),
+						],
+						[Engine.text("\u(E710)")],
+					),
+				],
+			),
+		],
+	)
+	tab_body = Engine.element(
+		"prim-box",
+		[
+			Engine.attr("layout-dir", "column"),
+			Engine.attr("layout-align", "stretch"),
+			Engine.attr("layout-w", "100%"),
+			Engine.attr("a11y-role", "tabpanel"),
+		],
+		[
+			Ui.panel(
+				design.inset_box,
+				Engine.when(
+					has_tabs,
+					|| Ui.text_with(
+						{ sel: doc_sel, tabs: doc_tabs }.Signal.map(
+							|s| match s.tabs.find_first(|t| t.key == s.sel) {
+								Ok(tab) => "${tab.title}: ${tab.summary}"
+								Err(_) => "Select a document tab (${s.tabs.len().to_str()} open)."
+							},
+						),
+						design.caption,
+					),
+					|| Ui.hstack(
+						design.row_between,
+						[
+							Ui.text_with("All document tabs closed.", design.caption),
+							Ui.button(
+								"Restore tabs",
+								{
+									emphasis: Subtle,
+									icon: Engine.const(IconGlyph(Refresh)),
+									on_press: Engine.handle(|_| [cells.doc_tabs.set(GalleryData.initial_doc_tabs), cells.doc_selected.set("doc-tokens")]),
+								},
+							),
+						],
+					),
+				),
+			),
+		],
+	)
+	Ui.vstack(
+		design.tight,
+		[
+			Ui.text_with("Document workspace", design.label_strong),
+			tab_strip,
+			tab_body,
+		],
+	)
+}
+
 # --- Main module expects ---
+
+expect {
+	(after_shell, sel_after_shell) = close_doc_tab(GalleryData.initial_doc_tabs, "doc-shell", "doc-shell")
+	(after_all, sel_after_all) = close_doc_tab([{ key: "only", title: "Only.roc", dirty: Bool.False, summary: "" }], "only", "only")
+	after_shell.len() == 2
+		and sel_after_shell == "doc-charts"
+		and after_all.is_empty()
+		and sel_after_all == ""
+}
 
 expect initial_appearance.backdrop == "mica"
 expect initial_appearance.theme == "default"

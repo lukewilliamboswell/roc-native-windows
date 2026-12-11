@@ -794,8 +794,8 @@ density_scope_tile = |density, heading, caption, checked|
 				[
 					Ui.text_with(Engine.const(heading), design.section),
 					Ui.text_with(Engine.const(caption), design.hint),
-					Ui.hstack(
-						design.row,
+					Ui.wrap(
+						design.wrap_row,
 						[
 							Ui.button(
 								Engine.const("${heading} button"),

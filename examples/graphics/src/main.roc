@@ -196,7 +196,17 @@ view = || {
 					design.header,
 					[
 						Ui.text_with("Graphics", design.title),
-						Ui.text_with("Vector canvases, Charts, and GeoMap drawn from Roc data. Drag to pan, Shift+drag to brush, Alt+drag to lasso, and Ctrl+wheel to zoom.", design.subtitle),
+						Ui.text_with(
+							page.map(
+								|active| match active {
+									"graph" => "Retained stage graph drawn from Roc data. Drag to pan, click a stage to select, and hover to inspect."
+									"regions" => "Thematic GeoMap with linked table. Drag to pan, wheel to zoom, Shift+drag to box-select, and Alt+drag to lasso."
+									"analytics" => "Analytical Charts rendered from Roc data. Click legend entries to toggle series visibility, or export SVG."
+									_ => "12,000 samples decimated to viewport width. Drag to pan, Shift+drag to brush-zoom, Ctrl+wheel to zoom, and hover to inspect."
+								},
+							),
+							design.subtitle,
+						),
 					],
 				),
 				Ui.tabs(
@@ -251,6 +261,27 @@ commit_viewport = |change, current| match change {
 
 # --- Time series ---
 
+series_max_zoom : F32
+series_max_zoom = 40.0
+
+## Clamp a brush-computed Time series viewport to the canvas zoom and world bounds.
+clamp_series_viewport : Canvas.Viewport -> Canvas.Viewport
+clamp_series_viewport = |vp| {
+	w = Series.chart_width
+	raw_sx = vp.scale_x.max(1.0)
+	scale_x = raw_sx.min(series_max_zoom)
+	tx_adjusted =
+		if raw_sx > series_max_zoom {
+			cx = (w * 0.5 - vp.tx) / raw_sx
+			w * 0.5 - cx * scale_x
+		} else {
+			vp.tx
+		}
+	min_tx = w * (1.0 - scale_x)
+	tx = tx_adjusted.max(min_tx).min(0.0)
+	Canvas.Viewport.{ tx, ty: 0.0, scale_x, scale_y: 1.0 }
+}
+
 series_page : () -> Elem(Engine.StoreRoot(_))
 series_page = || {
 	viewport = cells.series_view.signal()
@@ -258,8 +289,8 @@ series_page = || {
 	brush = cells.series_brush.signal()
 	line = viewport.map(
 		|v| {
-			range = Series.visible_range(v.tx, v.scale_x)
-			Series.decimate(Series.samples, range.first, range.last, Series.buckets)
+			range = Series.overscan_range(v.tx, v.scale_x)
+			Series.decimate(Series.samples, range.first, range.last, range.buckets)
 		},
 	)
 	ticks = viewport.map(|v| Series.ticks(v.tx, v.scale_x))
@@ -299,7 +330,7 @@ series_page = || {
 				next_brush = Charts.Core.step_brush(NoBrush, b)
 				match next_brush {
 					Brushed(range) => {
-						zoomed = Charts.Core.viewport_for_brush(range, Canvas.world_rect(0.0, 0.0, w, h), X)
+						zoomed = clamp_series_viewport(Charts.Core.viewport_for_brush(range, Canvas.world_rect(0.0, 0.0, w, h), X))
 						[cells.series_brush.set(Brushed(range)), cells.series_view.set(zoomed)]
 					}
 					other => [cells.series_brush.set(other)]
@@ -345,8 +376,22 @@ series_page = || {
 			]
 		},
 	)
+	y_grid_xs = Series.y_ticks.fold([], |acc, _| acc.append(0.0).append(w))
+	y_grid_ys = Series.y_ticks.fold([], |acc, t| acc.append(t.y).append(t.y))
+	y_grid_runs = Series.y_ticks.map(|_| 2.U32)
 	series_base_layers : List(Canvas.Layer(_))
 	series_base_layers = [
+		{
+			key: "y-gridlines",
+			kind: Lines({
+				x: Engine.const(y_grid_xs),
+				y: Engine.const(y_grid_ys),
+				runs: Engine.const(y_grid_runs),
+			}),
+			stroke: Same(Engine.const(Token("@viz.gridline"))),
+			stroke_width: Same(Engine.const(1.0)),
+			space: ScreenSpace,
+		},
 		{
 			key: "normal-band",
 			kind: Rects({ x: Engine.const([0.0]), y: Same(Engine.const(120.0)), w: Same(Engine.const(w)), h: Same(Engine.const(50.0)) }),
@@ -411,6 +456,20 @@ series_page = || {
 			fill: Same(Engine.const(Token("@viz.axis"))),
 			space: ScreenSpace,
 		},
+		{
+			key: "y-ticks",
+			kind: Labels({
+				x: Engine.const(Series.y_ticks.map(|_| 6.0)),
+				y: Engine.const(Series.y_ticks.map(|t| t.y)),
+				text: Engine.const(Series.y_ticks.map(|t| Format.integer(t.value, {}))),
+				font_size: Same(Engine.const(10.0)),
+				numerals: Tabular,
+				anchor: Top,
+				offset_y: 2.0,
+			}),
+			fill: Same(Engine.const(Token("@viz.label"))),
+			space: ScreenSpace,
+		},
 	]
 	series_canvas = Canvas.view(
 		{
@@ -426,7 +485,7 @@ series_page = || {
 				viewport,
 				motion: animated_motion,
 				on_viewport: Handle(Engine.handle(|change| [cells.series_view.update(|current| commit_viewport(change, current))])),
-				zoom: Zoom({ min: 1.0, max: 40.0 }),
+				zoom: Zoom({ min: 1.0, max: series_max_zoom }),
 				zoom_axis: X,
 				pan: Pan(ClampToWorld),
 				pan_axis: X,
@@ -1081,185 +1140,165 @@ analytics_page = || {
 			]
 		},
 	)
-	Ui.scroll_view(
-		{ axis: Vertical, height: Fixed(580) },
-		Ui.vstack(
-			{ spacing: 12, align: Stretch },
-			[
-				Charts.chart_card(
-					{
-						title: Engine.const("Quarterly telemetry"),
-						subtitle: cells.analytics_svg_status.signal(),
-						canvas_reference: "analytics-line",
-						on_export_svg: Handle(on_export_line_svg),
-						legend: Legend(
-							Ui.hstack(
-								{ spacing: 12, align: Center, justify: SpaceBetween },
-								[
-									Charts.legend({
-										items: Engine.const(Analytics.line_legend_items),
-										visibility: vis,
-										on_toggle,
-									}),
-									Engine.element(
-										"prim-text",
-										[
-											Engine.test_id("analytics-svg-state"),
-											Engine.attr("color", "@text.tertiary"),
-											Engine.attr("text-style", "caption"),
-										],
-										[Engine.text_s(cells.analytics_svg_state.signal())],
-									),
-								],
-							),
-						),
-						data_table: DataTable({
-							label: Engine.const("Telemetry table"),
-							columns: [
-								{ key: "month", heading: "Month", values: Engine.const(Analytics.months), width: Fixed(90) },
-								{ key: "requests", heading: "Requests", values: Engine.const(Analytics.line_table_requests), width: Fixed(110), align: End, numerals: Tabular },
-								{ key: "hit_rate", heading: "Cache hit rate", values: Engine.const(Analytics.line_table_hit_rate), width: Fixed(120), align: End, numerals: Tabular },
+	Ui.vstack(
+		{ spacing: 12, align: Stretch },
+		[
+			Charts.chart_card(
+				{
+					title: Engine.const("Quarterly telemetry"),
+					subtitle: cells.analytics_svg_status.signal(),
+					canvas_reference: "analytics-line",
+					on_export_svg: Handle(on_export_line_svg),
+					legend: Legend(
+						Ui.hstack(
+							{ spacing: 12, align: Center, justify: SpaceBetween },
+							[
+								Charts.legend({
+									items: Engine.const(Analytics.line_legend_items),
+									visibility: vis,
+									on_toggle,
+								}),
+								Engine.element(
+									"prim-text",
+									[
+										Engine.test_id("analytics-svg-state"),
+										Engine.attr("color", "@text.tertiary"),
+										Engine.attr("text-style", "caption"),
+									],
+									[Engine.text_s(cells.analytics_svg_state.signal())],
+								),
 							],
-							selected: cells.analytics_selected.signal(),
-							on_select: Engine.handle(|sel| [cells.analytics_selected.set(sel)]),
-							visible_rows: 6,
-							density: Compact,
-						}),
-					},
-					Charts.line_chart({
-						series: Engine.const(Analytics.line_series),
-						description: Described({ label: Engine.const("Quarterly telemetry line chart") }),
-						width: Fixed(860),
-						height: Fixed(220),
-						x_title: "Month",
-						y_title: "Rate",
-						curve: MonotoneX,
-						visibility: vis,
-						behavior: {
-							reference: "analytics-line",
-							test_id: "analytics-line",
-						},
-					}),
-				),
-				Ui.hstack(
-					{ spacing: 12, align: Stretch },
-					[
-						Ui.flex(
-							1,
-							Ui.panel(
-								design.card,
-								Ui.vstack(
-									{ spacing: 6, align: Stretch },
-									[
-										Ui.text_with("Stacked capacity", design.section_heading),
-										Charts.area_chart({
-											series: Engine.const(Analytics.area_series),
-											description: Described({ label: Engine.const("Stacked capacity area chart") }),
-											width: Fixed(420),
-											height: Fixed(200),
-											stack: StackedArea,
-											curve: MonotoneX,
-											y_title: "Units",
-											behavior: { test_id: "analytics-area" },
-										}),
-									],
-								),
-							),
 						),
-						Ui.flex(
-							1,
-							Ui.panel(
-								design.card,
-								Ui.vstack(
-									{ spacing: 6, align: Stretch },
-									[
-										Ui.text_with("Regional throughput", design.section_heading),
-										Charts.bar_chart({
-											categories: Engine.const(Analytics.bar_categories),
-											series: Engine.const(Analytics.bar_series),
-											description: Described({ label: Engine.const("Regional throughput bar chart") }),
-											width: Fixed(420),
-											height: Fixed(200),
-											show_value_labels: Bool.True,
-											y_title: "Ops/s",
-											behavior: { test_id: "analytics-bar" },
-										}),
-									],
-								),
-							),
-						),
-					],
-				),
-				Ui.hstack(
-					{ spacing: 12, align: Stretch },
-					[
-						Ui.flex(
-							1,
-							Ui.panel(
-								design.card,
-								Ui.vstack(
-									{ spacing: 6, align: Stretch },
-									[
-										Ui.text_with("Latency histogram", design.section_heading),
-										Charts.histogram({
-											values: Engine.const(Analytics.histogram_values),
-											description: Described({ label: Engine.const("Latency distribution histogram") }),
-											width: Fixed(420),
-											height: Fixed(200),
-											show_mean_line: Bool.True,
-											x_title: "ms",
-											y_title: "Count",
-											behavior: { test_id: "analytics-histogram" },
-										}),
-									],
-								),
-							),
-						),
-						Ui.flex(
-							1,
-							Ui.panel(
-								design.card,
-								Ui.vstack(
-									{ spacing: 6, align: Stretch },
-									[
-										Ui.text_with("Throughput vs latency", design.section_heading),
-										Charts.scatter_plot({
-											series: Engine.const(Analytics.scatter_series),
-											description: Described({ label: Engine.const("Throughput versus latency scatter plot") }),
-											width: Fixed(420),
-											height: Fixed(200),
-											show_trendline: Bool.True,
-											x_title: "Throughput",
-											y_title: "p95 ms",
-											behavior: { test_id: "analytics-scatter" },
-										}),
-									],
-								),
-							),
-						),
-					],
-				),
-				Ui.panel(
-					design.card,
-					Ui.vstack(
-						{ spacing: 6, align: Stretch },
-						[
-							Ui.text_with("Weekday load matrix", design.section_heading),
-							Charts.heatmap_matrix({
-								x_labels: Engine.const(Analytics.heatmap_x_labels),
-								y_labels: Engine.const(Analytics.heatmap_y_labels),
-								cells: Engine.const(Analytics.heatmap_cells),
-								description: Described({ label: Engine.const("Weekday hourly load heatmap matrix") }),
-								height: Fixed(220),
-								ramp: SequentialRamp,
-								show_cell_values: Bool.True,
-								behavior: { test_id: "analytics-heatmap" },
-							}),
-						],
 					),
+					data_table: DataTable({
+						label: Engine.const("Telemetry table"),
+						columns: [
+							{ key: "month", heading: "Month", values: Engine.const(Analytics.months), width: Fixed(90) },
+							{ key: "requests", heading: "Requests", values: Engine.const(Analytics.line_table_requests), width: Fixed(110), align: End, numerals: Tabular },
+							{ key: "hit_rate", heading: "Cache hit rate", values: Engine.const(Analytics.line_table_hit_rate), width: Fixed(120), align: End, numerals: Tabular },
+						],
+						selected: cells.analytics_selected.signal(),
+						on_select: Engine.handle(|sel| [cells.analytics_selected.set(sel)]),
+						visible_rows: 6,
+						density: Compact,
+					}),
+				},
+				Charts.line_chart({
+					series: Engine.const(Analytics.line_series),
+					description: Described({ label: Engine.const("Quarterly telemetry line chart") }),
+					width: Fixed(860),
+					height: Fixed(220),
+					x_title: "Month",
+					y_title: "Rate",
+					curve: MonotoneX,
+					visibility: vis,
+					behavior: {
+						reference: "analytics-line",
+						test_id: "analytics-line",
+					},
+				}),
+			),
+			Ui.grid(
+				{ columns: AutoFill({ min_width: 448 }), column_gap: 12, row_gap: 12 },
+				[
+					Ui.panel(
+						design.card,
+						Ui.vstack(
+							{ spacing: 6, align: Stretch },
+							[
+								Ui.text_with("Stacked capacity", design.section_heading),
+								Charts.area_chart({
+									series: Engine.const(Analytics.area_series),
+									description: Described({ label: Engine.const("Stacked capacity area chart") }),
+									width: Fixed(420),
+									height: Fixed(200),
+									stack: StackedArea,
+									curve: MonotoneX,
+									y_title: "Units",
+									behavior: { test_id: "analytics-area" },
+								}),
+							],
+						),
+					),
+					Ui.panel(
+						design.card,
+						Ui.vstack(
+							{ spacing: 6, align: Stretch },
+							[
+								Ui.text_with("Regional throughput", design.section_heading),
+								Charts.bar_chart({
+									categories: Engine.const(Analytics.bar_categories),
+									series: Engine.const(Analytics.bar_series),
+									description: Described({ label: Engine.const("Regional throughput bar chart") }),
+									width: Fixed(420),
+									height: Fixed(200),
+									show_value_labels: Bool.True,
+									y_title: "Ops/s",
+									behavior: { test_id: "analytics-bar" },
+								}),
+							],
+						),
+					),
+					Ui.panel(
+						design.card,
+						Ui.vstack(
+							{ spacing: 6, align: Stretch },
+							[
+								Ui.text_with("Latency histogram", design.section_heading),
+								Charts.histogram({
+									values: Engine.const(Analytics.histogram_values),
+									description: Described({ label: Engine.const("Latency distribution histogram") }),
+									width: Fixed(420),
+									height: Fixed(200),
+									show_mean_line: Bool.True,
+									x_title: "ms",
+									y_title: "Count",
+									behavior: { test_id: "analytics-histogram" },
+								}),
+							],
+						),
+					),
+					Ui.panel(
+						design.card,
+						Ui.vstack(
+							{ spacing: 6, align: Stretch },
+							[
+								Ui.text_with("Throughput vs latency", design.section_heading),
+								Charts.scatter_plot({
+									series: Engine.const(Analytics.scatter_series),
+									description: Described({ label: Engine.const("Throughput versus latency scatter plot") }),
+									width: Fixed(420),
+									height: Fixed(200),
+									show_trendline: Bool.True,
+									x_title: "Throughput",
+									y_title: "p95 ms",
+									behavior: { test_id: "analytics-scatter" },
+								}),
+							],
+						),
+					),
+				],
+			),
+			Ui.panel(
+				design.card,
+				Ui.vstack(
+					{ spacing: 6, align: Stretch },
+					[
+						Ui.text_with("Weekday load matrix", design.section_heading),
+						Charts.heatmap_matrix({
+							x_labels: Engine.const(Analytics.heatmap_x_labels),
+							y_labels: Engine.const(Analytics.heatmap_y_labels),
+							cells: Engine.const(Analytics.heatmap_cells),
+							description: Described({ label: Engine.const("Weekday hourly load heatmap matrix") }),
+							height: Fixed(220),
+							ramp: SequentialRamp,
+							show_cell_values: Bool.True,
+							behavior: { test_id: "analytics-heatmap" },
+						}),
+					],
 				),
-			],
-		),
+			),
+		],
 	)
 }
 
@@ -1280,3 +1319,11 @@ region_for = |key| {
 expect region_summary("103") == "Selected region: Calder, 905 mm" and region_summary("x") == "Selected region: none"
 
 expect commit_viewport(Err(WrongFieldCount(2)), Canvas.viewport_rest) == Canvas.viewport_rest
+
+expect {
+	over = Canvas.Viewport.{ tx: -35_640.0, ty: 0.0, scale_x: 100.0, scale_y: 1.0 }
+	clamped = clamp_series_viewport(over)
+	clamped.scale_x == series_max_zoom
+		and clamped.tx <= 0.0
+		and clamped.tx >= Series.chart_width * (1.0 - series_max_zoom)
+}

@@ -216,39 +216,54 @@ view = |boot| {
 			),
 			Ui.panel(
 				design.entry_panel,
-				Ui.hstack(
-					design.entry,
+				Ui.vstack(
+					design.entry_group,
 					[
-						Ui.flex(
-							1,
-							Forms.field(
-								{
-									label: Engine.const("Title"),
-									label_placement: AccessibleOnly,
-									density: Compact,
-									feedback: draft_feedback,
-								},
-								Ui.text_field(
-									draft,
-									{
-										label: "Title",
-										placeholder: "Add something to read",
-										tooltip: "Enter a book or article title",
-										on_input: Engine.handle(|text| [cells.draft.set(text)]),
-									},
-								),
-							),
+						Engine.element(
+							"prim-text",
+							[
+								Engine.attr("a11y-id", "field-title-label"),
+								Engine.attr("text-style", "body"),
+								Engine.attr("color", "@text.primary"),
+							],
+							[Engine.text("Title")],
 						),
-						Ui.button(
-							"Add",
+						Forms.field(
 							{
-								emphasis: Accent,
-								enter_action: WindowDefault,
-								icon: Engine.const(IconGlyph(Add)),
-								tooltip: "Add this title to your reading list",
-								enabled: draft.map(|text| !text.trim().is_empty()),
-								on_press: Engine.handle_by(draft, |title, _| [change(Add(title)), cells.selected.set(Selected(title.trim())), cells.draft.set("")]),
+								label: Engine.const("Title"),
+								label_placement: AccessibleOnly,
+								density: Compact,
+								feedback: draft_feedback,
 							},
+							Ui.hstack(
+								design.entry,
+								[
+									Ui.flex(
+										1,
+										Ui.text_field(
+											draft,
+											{
+												label: "Title",
+												label_visibility: AccessibleOnly,
+												placeholder: "Add something to read",
+												tooltip: "Enter a book or article title",
+												on_input: Engine.handle(|text| [cells.draft.set(text)]),
+											},
+										),
+									),
+									Ui.button(
+										"Add",
+										{
+											emphasis: Accent,
+											enter_action: WindowDefault,
+											icon: Engine.const(IconGlyph(Add)),
+											tooltip: "Add this title to your reading list",
+											enabled: draft.map(|text| !text.trim().is_empty()),
+											on_press: Engine.handle_by(draft, |title, _| [change(Add(title)), cells.selected.set(Selected(title.trim())), cells.draft.set("")]),
+										},
+									),
+								],
+							),
 						),
 					],
 				),

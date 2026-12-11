@@ -21,7 +21,8 @@ ReadingStyle := {
 	},
 	page : Ui.StackProps ?? { spacing: 12, padding: 16, align: Stretch },
 	heading : Ui.StackProps ?? { spacing: 12, align: Center },
-	entry : Ui.StackProps ?? { spacing: 12, stack_below: 300, align: End },
+	entry_group : Ui.StackProps ?? { spacing: 4, align: Stretch },
+	entry : Ui.StackProps ?? { spacing: 12, stack_below: 300, align: Center },
 	page_title : Ui.TextProps ?? {
 		style: Title,
 		tone: AccentText,
