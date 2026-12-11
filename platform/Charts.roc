@@ -1,6 +1,8 @@
 import engine.EngineHost
 import Canvas
 import ChartCore
+import Comparisons
+import Viz
 import Engine exposing [Elem, HandlerOf, Signal]
 import FluentOverlays
 import Format
@@ -25,6 +27,37 @@ Charts := [].{
 	## Analytical math, scales, ticks, binning, decimation, geometry builders,
 	## reactive crosshair/brush state machines, and pure `VectorScene` / SVG export.
 	Core : ChartCore
+
+	## Why a comparison was refused. Mismatches point to the first inconsistent balance.
+	ComparisonError : Comparisons.Error
+	Pair : Comparisons.Pair
+	PairProps : Comparisons.PairProps
+	BridgeStep : Comparisons.Step
+	BridgeProps : Comparisons.BridgeProps
+
+	## Prepare a keyed paired-dot comparison for Viz.view or Viz.svg.
+	dumbbell : PairProps -> Try(Viz.Plan, ComparisonError)
+	dumbbell = Comparisons.dumbbell
+
+	## Compare endpoints on parallel axes.
+	slope : PairProps -> Try(Viz.Plan, ComparisonError)
+	slope = Comparisons.slope
+
+	## End a zero-based stem at the second observation.
+	lollipop : PairProps -> Try(Viz.Plan, ComparisonError)
+	lollipop = Comparisons.lollipop
+
+	## Plot signed changes around zero.
+	variance : PairProps -> Try(Viz.Plan, ComparisonError)
+	variance = Comparisons.variance
+
+	## Rank the second observation from highest to lowest.
+	ranking : PairProps -> Try(Viz.Plan, ComparisonError)
+	ranking = Comparisons.ranking
+
+	## Draw a financial bridge in minor units. All declared balances must reconcile.
+	bridge : BridgeProps -> Try(Viz.Plan, ComparisonError)
+	bridge = Comparisons.bridge
 
 	# --- Shared Behavior & Composition Types ---
 
