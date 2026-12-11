@@ -2032,12 +2032,17 @@ mount_chart_canvas = |frame, width, height, description, behavior, data_layers, 
 		data_layers,
 		screen_layers,
 		extra_layers.map(compile_extra_layer),
-		picks,
+		|| picks,
 	)
 
-mount_chart_canvas_s : Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(ExtraLayerSpec(ctx)), Signal(ctx, List(ChartPicks.Layer)) -> Elem(ctx)
+mount_chart_canvas_s : Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(ExtraLayerSpec(ctx)), (() -> Signal(ctx, List(ChartPicks.Layer))) -> Elem(ctx)
 mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs, picks| {
-	index = picks.map2(behavior.revision, ChartPicks.build)
+	# Signal.map evaluates static inputs immediately. Skip both the semantic
+	# projection and the ID index when no handler is installed.
+	index = match behavior.on_select_mark {
+		NoHandler => Engine.const(Dict.empty())
+		Handle(_) => picks().map2(behavior.revision, ChartPicks.build)
+	}
 	installed = match behavior.on_select_mark {
 		NoHandler => data_layers
 		Handle(_) => data_layers.map(
@@ -2288,7 +2293,7 @@ build_line_chart_view = |frame_sig, on_size, series_sig, visibility, description
 			pick: PickBounds,
 		},
 	)
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, state.map(|s| [{ layer: "line-series", picks: s.series_keys.map(|key| Entity(key)) }, { layer: "line-markers", picks: s.dot_picks }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, || state.map(|s| [{ layer: "line-series", picks: s.series_keys.map(|key| Entity(key)) }, { layer: "line-markers", picks: s.dot_picks }]))
 }
 
 build_area_chart_view :
@@ -2331,7 +2336,7 @@ build_area_chart_view = |frame_sig, on_size, series_sig, visibility, description
 			clip: Clip(clip_sig),
 		},
 	]
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs, state.map(|s| [{ layer: "area-fills", picks: s.keys.map(|key| Entity(key)) }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs, || state.map(|s| [{ layer: "area-fills", picks: s.keys.map(|key| Entity(key)) }]))
 }
 
 build_bar_chart_view :
@@ -2351,7 +2356,10 @@ build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight
 		state.map(|s| s.y_ticks),
 	)
 	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
-	picks = { categories, category_keys, list: series_sig, vis: visibility }.Engine.Signal.map(|v| bar_picks(v.categories, v.category_keys, v.list, v.vis))
+	picks = match (highlight, behavior.on_select_mark) {
+		(NoHighlight, NoHandler) => Engine.const([])
+		_ => { categories, category_keys, list: series_sig, vis: visibility }.Engine.Signal.map(|v| bar_picks(v.categories, v.category_keys, v.list, v.vis))
+	}
 	var $data_layers = [
 		Primitive.LayerProps.{
 			key: "bar-rects",
@@ -2412,7 +2420,7 @@ build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, picks.map(|entries| [{ layer: "bar-rects", picks: entries }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, || picks.map(|entries| [{ layer: "bar-rects", picks: entries }]))
 }
 
 build_histogram_view :
@@ -2479,7 +2487,7 @@ build_histogram_view = |frame_sig, on_size, values_sig, description, width, heig
 		$data_layers,
 		x_axes.concat(y_axes),
 		extra_specs,
-		state.map2(
+		|| state.map2(
 			behavior.revision,
 			|s, rev| [
 				{
@@ -2557,7 +2565,7 @@ build_donut_chart_view = |frame_sig, on_size, slices_sig, description, width, he
 			},
 		]
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs, state.map(|s| [{ layer: "donut-slices", picks: s.keys.map(|key| Entity(key)) }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs, || state.map(|s| [{ layer: "donut-slices", picks: s.keys.map(|key| Entity(key)) }]))
 }
 
 build_heatmap_view :
@@ -2616,7 +2624,7 @@ build_heatmap_view = |frame_sig, on_size, x_labels, y_labels, cells, description
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, x_labels.map2(y_labels, |xs, ys| [{ layer: "heatmap-cells", picks: ys.fold([], |acc, y| acc.concat(xs.map(|x| Part({ key: y, series: x, part: "cell" })))) }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, || x_labels.map2(y_labels, |xs, ys| [{ layer: "heatmap-cells", picks: ys.fold([], |acc, y| acc.concat(xs.map(|x| Part({ key: y, series: x, part: "cell" })))) }]))
 }
 
 build_waterfall_view :
@@ -2691,7 +2699,7 @@ build_waterfall_view = |frame_sig, on_size, steps_sig, description, width, heigh
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, steps_sig.map(|steps| [{ layer: "waterfall-bars", picks: steps.map(|step| Entity(if (step.key.is_empty()) step.label else step.key)) }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, || steps_sig.map(|steps| [{ layer: "waterfall-bars", picks: steps.map(|step| Entity(if (step.key.is_empty()) step.label else step.key)) }]))
 }
 
 build_box_plot_view :
@@ -2771,7 +2779,7 @@ build_box_plot_view = |frame_sig, on_size, groups_sig, description, width, heigh
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, state.map(|s| [{ layer: "box-iqr", picks: s.keys.map(|key| Entity(key)) }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, || state.map(|s| [{ layer: "box-iqr", picks: s.keys.map(|key| Entity(key)) }]))
 }
 
 build_gantt_view :
@@ -2854,7 +2862,7 @@ build_gantt_view = |frame_sig, on_size, tasks_sig, dependencies, description, wi
 			clip: Clip(clip_sig),
 		},
 	]
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs, tasks_sig.map(|tasks| [{ layer: "gantt-tasks", picks: tasks.keep_if(|task| !task.milestone).map(|task| Entity(task.id.to_str())) }, { layer: "gantt-milestones", picks: tasks.keep_if(|task| task.milestone).map(|task| Entity(task.id.to_str())) }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs, || tasks_sig.map(|tasks| [{ layer: "gantt-tasks", picks: tasks.keep_if(|task| !task.milestone).map(|task| Entity(task.id.to_str())) }, { layer: "gantt-milestones", picks: tasks.keep_if(|task| task.milestone).map(|task| Entity(task.id.to_str())) }]))
 }
 
 # --- Sparkline / Micro-chart computations ---
@@ -3710,7 +3718,7 @@ build_scatter_or_bubble_view = |frame_sig, on_size, series_sig, description, wid
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, series_sig.map2(visibility, |list, vis| [{ layer: if (is_bubble) "bubble-points" else "scatter-points", picks: scatter_picks(list, vis) }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, || series_sig.map2(visibility, |list, vis| [{ layer: if (is_bubble) "bubble-points" else "scatter-points", picks: scatter_picks(list, vis) }]))
 }
 
 compute_scatter : List(Charts.ScatterSeries), ChartCore.SeriesVisibility, ChartCore.PlotFrame, (F32, F32), Bool -> ScatterComputed
@@ -4840,6 +4848,12 @@ expect {
 	vis = ChartCore.SeriesVisibility.{ hidden: Set.from_list(["actual"]) }
 	points = [Charts.ScatterSeries.{ key: "plan", label: "Plan", points: [{ x: 0, y: 0.0.F64 / 0.0 }, { x: 3, y: 4 }], point_keys: ["absent", "present"] }]
 	bar_picks(["Freight"], ["freight"], bars, vis) == [Part({ key: "freight", series: "plan", part: "bar" })] and scatter_picks(points, vis) == [Part({ key: "present", series: "plan", part: "point" })]
+}
+
+## A display-only chart must not construct a semantic index for constant input.
+expect {
+	wire = charts_mount_wire_bytes(|| mount_chart_canvas_s(Engine.const(ChartCore.PlotFrame.compute({ width: 480, height: 240 })), NoHandler, Fixed(480), Fixed(240), Decorative, {}, [], [], [], || crash "unsubscribed chart built a pick table"))
+	!wire.is_empty() and !Str.from_utf8_lossy(wire).contains("mark-click")
 }
 
 ## The activation handler enables one native ID column and subscribes only to clicks.
