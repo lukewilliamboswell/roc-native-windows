@@ -4,7 +4,10 @@ import HandleWire
 import PtyHost
 import ServiceWire
 
-## Run an interactive console program from a worker task. Add `Grants.workers`
+## **When to use:** Run an interactive shell or another console program
+## that expects a terminal and handles resize events.
+##
+## **Where to start:** Call `Pty.spawn!` in a worker task. Add `Grants.workers`
 ## and `Grants.pty` only when you trust every dependency to run arbitrary
 ## programs as the current user.
 ##

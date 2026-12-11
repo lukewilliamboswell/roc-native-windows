@@ -8,8 +8,11 @@ import HandleWire
 import ServiceWire
 import SqliteHost
 
-## Use the SQLite version supplied by Windows from a worker task.
-## Add Grants.sqlite and Grants.workers to the app. Send a database
+## **When to use:** Run parameterized SQL or inspect a database with
+## the SQLite version supplied by Windows.
+##
+## **Where to start:** Add `Grants.sqlite` and `Grants.workers`, then
+## call `Sqlite.open_memory!` in a worker task. Send a database
 ## handle to one job at a time. Its last owner closes it on drop.
 Sqlite := [].{
 
