@@ -137,6 +137,22 @@ Viz := [].{
 		Group(g) => g.key
 	}
 
+	## Compare the current selection with the complete and filtered datasets.
+	## Keep hidden rows selected. A removed row or an expired aggregate clears
+	## once, so no command is needed on subsequent refreshes.
+	SelectionState : [Empty, Visible, Filtered, Removed, Expired]
+	reconcile : Pick, { revision : U64, known : Set(Str), visible : Set(Str) } -> { state : SelectionState, value : Pick }
+	reconcile = |pick, data| {
+		k = Viz.key(pick)
+		match pick {
+			Cleared => { state: Empty, value: Cleared }
+			Group(g) if g.revision != data.revision => { state: Expired, value: Cleared }
+			_ if !data.known.contains(k) => { state: Removed, value: Cleared }
+			_ if !data.visible.contains(k) => { state: Filtered, value: pick }
+			_ => { state: Visible, value: pick }
+		}
+	}
+
 	## Width estimate in DIPs for headless layout. Supply measured widths to
 	## layout_with when exact font metrics are available.
 	measure : Str, F32 -> F32
@@ -238,6 +254,87 @@ Viz := [].{
 			}
 		}
 		{ ..plan, issues: $issues }
+	}
+
+	## Missing widths use estimates. Required keys and unkeyed labels take
+	## priority, followed by focus. Only rows with an accessible alternative
+	## may lose their optional label. Reflow a fresh plan for each page size.
+	Reflow := {
+		required : Set(Str) ?? Set.empty(),
+		focus : Pick ?? Cleared,
+		widths : List(F32) ?? [],
+	}
+	reflow : Plan, Reflow -> Plan
+	reflow = |plan, options| {
+		var $widths = Dict.empty()
+		var $i = 0.U64
+		for req in Viz.requests(plan) {
+			w = match options.widths.get($i) {
+				Ok(v) if v.is_finite() and v >= 0 => v
+				_ => Viz.measure(req.text, req.size)
+			}
+			$widths = $widths.insert((req.text, req.size.to_bits()), w)
+			$i = $i + 1
+		}
+		chosen = Viz.key(options.focus)
+		rows = Set.from_list(plan.rows.map(|r| r.key))
+		var $taken = []
+		var $issues = plan.issues
+		var $labels = []
+		var $marks = plan.marks.keep_if(
+			|m| match m.shape {
+				Text(_) => Bool.False
+				_ => Bool.True
+			},
+		)
+		for pass in [Required, Focused, Ordinary] {
+			for mark in plan.marks {
+				match mark.shape {
+					Text(t) => {
+						priority = if mark.key.is_empty() or options.required.contains(mark.key) or !rows.contains(mark.key) {
+							Required
+						} else if mark.key == chosen {
+							Focused
+						} else {
+							Ordinary
+						}
+						if priority == pass {
+							w = $widths.get((t.text, t.size.to_bits())) ?? 0.0
+							h = t.size * 1.25
+							bounds = label_rect(t, w, h)
+							# Try the original point, then either side of the anchor.
+							options_xy = [t, { ..t, y: t.y - h - 4 }, { ..t, y: t.y + h + 4 }, { ..t, x: t.x + w / 2 + 6, anchor: Center }, { ..t, x: t.x - w / 2 - 6, anchor: Center }]
+							slot = options_xy.find_first(
+								|candidate| {
+									rect = label_rect(candidate, w, h)
+									rect.x >= 0 and rect.y >= 0 and rect.x + w <= plan.width and rect.y + h <= plan.height and !$taken.any(|b| overlaps(b, rect))
+								},
+							)
+							match slot {
+								Ok(placed) => {
+									area = label_rect(placed, w, h)
+									$taken = $taken.append(area)
+									if placed != t {
+										$marks = $marks.append(Mark.{ shape: Line([{ x: t.x, y: t.y }, { x: t.x.max(area.x).min(area.x + w), y: t.y.max(area.y).min(area.y + h) }]), token: mark.token, stroke: 1 })
+									}
+									$labels = $labels.append({ ..mark, shape: Text(placed) })
+								}
+								Err(_) if priority == Required => {
+									$taken = $taken.append(bounds)
+									$labels = $labels.append(mark)
+									$issues = $issues.append(Issue.{ severity: Error, key: mark.key, code: "required-label", message: "Increase the page size or reserve a column for the required label." })
+								}
+								Err(_) => {
+									$issues = $issues.append(Issue.{ key: mark.key, code: "label-in-table", message: "Read the full value in the accompanying table." })
+								}
+							}
+						}
+					}
+					_ => {}
+				}
+			}
+		}
+		{ ..plan, marks: $marks.concat($labels), issues: $issues }
 	}
 
 	## Project a plan to a retained canvas. A controlled selection can be shared
@@ -728,4 +825,21 @@ expect {
 	options = Viz.Note.{ key: "a", part: "end", placement: After }
 	result = Viz.annotate(p, [{ ..options, style: Brace }, { ..options, style: Event }, { ..options, style: Benchmark }, { ..options, style: Band }, { ..options, style: Numbered(1), text: "Peak" }, { ..options, part: "start", text: "invalid" }])
 	result.issues.map(|issue| issue.code) == ["stale-annotation"] and result.marks.len() == 6 and Viz.svg(result).contains("1. Peak")
+}
+
+## Filtering is reversible, but a removed row and a stale group clear once.
+expect {
+	input = { revision: 2.U64, known: Set.from_list(["a"]), visible: Set.empty() }
+	pick = Part({ key: "a", series: "Forecast", part: "end" })
+	g = Group({ key: "a", query: "above", revision: 1 })
+	removed = Viz.reconcile(Entity("b"), input)
+	Viz.reconcile(pick, input) == { state: Filtered, value: pick } and removed.state == Removed and Viz.reconcile(removed.value, input).state == Empty and Viz.reconcile(g, input).state == Expired
+}
+
+## A mandatory translated total wins over an optional label in a tight layout.
+expect {
+	m = Viz.Mark.{ key: "note", shape: Text({ x: 30, y: 10, text: "فرع" }) }
+	p = Viz.Plan.{ width: 60, height: 20, title: "Overview", marks: [m, { ..m, key: "total", shape: Text({ x: 30, y: 10, text: "合計" }) }], rows: [{ key: "note", label: "فرع", cells: [] }] }
+	fit = Viz.reflow(p, { widths: [52, 50] })
+	fit.marks.map(|v| v.key) == ["total"] and fit.rows == p.rows and fit.issues.map(|i| i.code) == ["label-in-table"] and Viz.reflow(p, { widths: [52, 80] }).issues.any(|i| i.severity == Error)
 }
