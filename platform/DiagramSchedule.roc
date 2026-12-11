@@ -15,6 +15,7 @@ DiagramSchedule := [].{
 		start_ms : I64,
 		end_ms : I64,
 		kind : [Task, Milestone] ?? Task,
+		progress : [Unknown, Fraction(F32)] ?? Unknown,
 	}.{
 		is_eq : _
 	}
@@ -122,6 +123,7 @@ DiagramSchedule := [].{
 			Viz.Mark.{ shape: Text({ x: right, y: 14, text: Format.time_tick($max, unit, {}), anchor: Right }), token: "@viz.label" },
 			Viz.Mark.{ shape: Line([{ x: left, y: 28 }, { x: right, y: 28 }]), token: "@viz.axis" },
 		]
+		with_progress = props.tasks.any(|task| task.progress != Unknown)
 		var $rows = []
 		var $positions = []
 		var $sizes = []
@@ -156,7 +158,20 @@ DiagramSchedule := [].{
 			if !owner.is_empty() {
 				$marks = $marks.append(Viz.Mark.{ shape: Text({ x: 8, y: y + 9.0, text: owner, anchor: Left, size: 11.0 }), token: "@viz.label" })
 			}
-			$rows = $rows.append(Viz.Row.{ key: task.key, label: task.label, cells: [task.owner, task.start_ms.to_str(), task.end_ms.to_str(), (position(task.end_ms) - position(task.start_ms)).to_str()] })
+			progress = match task.progress {
+				Unknown => ""
+				Fraction(value) => {
+					if !value.is_finite() or value < 0 or value > 1 or milestone {
+						return Err(OutOfRange(task.key))
+					}
+					if value > 0 {
+						$marks = $marks.append(Viz.Mark.{ key: task.key, label: "${task.label} · ${(value * 100).to_str()}%", shape: Box({ x: middle - w * 0.5, y: y + 3.0, w: w * value, h: 5.0 }), token: "@viz.label" })
+					}
+					value.to_str()
+				}
+			}
+			cells = [task.owner, task.start_ms.to_str(), task.end_ms.to_str(), (position(task.end_ms) - position(task.start_ms)).to_str()]
+			$rows = $rows.append(Viz.Row.{ key: task.key, label: task.label, cells: if (with_progress) cells.append(progress) else cells })
 			$positions = $positions.append({ x: middle.to_f64(), y: y.to_f64() })
 			$sizes = $sizes.append({ width: w.to_f64(), height: 16.0 })
 		}
@@ -189,12 +204,13 @@ DiagramSchedule := [].{
 				} else {
 					$issues = $issues.append(Viz.Issue.{ key: link.key, code: "path-in-table", message: "This dependency is listed in the table." })
 				}
-				$rows = $rows.append(Viz.Row.{ key: link.key, label: "${link.source} → ${link.target}", cells: ["Dependency", "", "", ""] })
+				$rows = $rows.append(Viz.Row.{ key: link.key, label: "${link.source} → ${link.target}", cells: if (with_progress) ["Dependency", "", "", "", ""] else ["Dependency", "", "", ""] })
 				$link = $link + 1
 			}
 		}
+		columns = ["Owner", "Start UTC ms", "End UTC ms", "Duration ms"]
 		Ok(
-			Viz.Plan.{ title: props.title, description: "Dependencies and milestones, ${subtitle}.", width: props.width, height, revision: props.revision, marks: $marks, rows: $rows, issues: $issues, columns: ["Owner", "Start UTC ms", "End UTC ms", "Duration ms"] },
+			Viz.Plan.{ title: props.title, description: "Dependencies and milestones, ${subtitle}.", width: props.width, height, revision: props.revision, marks: $marks, rows: $rows, issues: $issues, columns: if (with_progress) columns.append("Progress fraction") else columns },
 		)
 	}
 }
