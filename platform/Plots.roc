@@ -6,6 +6,7 @@ import PlotLifecycle
 import PlotMarket
 import PlotDistribution
 import PlotTrend
+import PlotFlow
 
 ## Quantitative plans for Viz.view, table inspection and vector export.
 ## Pass each constructor a frame and keyed observations. All dimensions use DIPs.
@@ -191,4 +192,28 @@ Plots := [].{
 	## Show actuals, interval fans, control limits, reference windows and events. Multiple panels share domains.
 	trend : TrendProps -> Try(Viz.Plan, Error)
 	trend = PlotTrend.trend
+
+	## Options used by sankey and alluvial.
+	FlowProps : PlotFlow.FlowProps
+
+	## Options used by flow_map.
+	FlowMapProps : PlotFlow.FlowMapProps
+
+	## An endpoint or transfer at an ordinal stage, numbered from zero.
+	Junction : PlotFlow.Junction
+
+	## A directed edge with a positive amount in the chosen base unit.
+	Transfer : PlotFlow.Transfer
+
+	## Draw adjacent-stage flows. Use gain, loss or residual nodes to account for differences.
+	sankey : FlowProps -> Try(Viz.Plan, Error)
+	sankey = PlotFlow.sankey
+
+	## Compare adjacent categorical strata with the same total population.
+	alluvial : FlowProps -> Try(Viz.Plan, Error)
+	alluvial = PlotFlow.alluvial
+
+	## Plot a directed supply or transfer network at projected coordinates.
+	flow_map : FlowMapProps -> Try(Viz.Plan, Error)
+	flow_map = PlotFlow.flow_map
 }
