@@ -2147,7 +2147,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		list_view: {
 			bg: card_default,
 			border: stroke_divider_default,
-			header_bg: transparent_white,
+			header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else SystemFacts.rgb(0xF9, 0xF9, 0xF9),
 			header_text: text_secondary,
 			header_sortable_bg: transparent_white,
 			header_sortable_text: text_secondary,
@@ -2168,7 +2168,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 			selected_text: text_primary,
 			secondary_text: text_secondary,
 			disabled_text: text_disabled,
-			group_header_bg: transparent_white,
+			group_header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else SystemFacts.rgb(0xF9, 0xF9, 0xF9),
 			group_header_text: text_primary,
 			divider: stroke_divider_default,
 			sort_glyph: text_primary,
@@ -2205,7 +2205,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		data_grid: {
 			bg: transparent_white,
 			border: stroke_divider_default,
-			header_bg: transparent_white,
+			header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else SystemFacts.rgb(0xF9, 0xF9, 0xF9),
 			header_text: text_secondary,
 			header_hover: subtle_secondary,
 			header_hover_text: text_secondary,
@@ -2321,7 +2321,7 @@ derive_standard = |dark, accent, reduced_motion, typography| {
 		grid_scene: {
 			bg: card_default,
 			border: stroke_divider_default,
-			header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else transparent_white,
+			header_bg: if (dark) SystemFacts.rgb(0x2D, 0x2D, 0x2D) else SystemFacts.rgb(0xF9, 0xF9, 0xF9),
 			header_text: text_secondary,
 			header_hover: subtle_secondary,
 			header_pressed: subtle_tertiary,
@@ -3180,10 +3180,16 @@ expect {
 
 	grid_ok =
 		fmt(l.grid_scene.bg) == "#FFFFFFB3"
-			and fmt(l.grid_scene.header_bg) == "#FFFFFF00"
+			and fmt(l.grid_scene.header_bg) == "#F9F9F9FF"
+			and fmt(l.list_view.header_bg) == "#F9F9F9FF"
+			and fmt(l.list_view.group_header_bg) == "#F9F9F9FF"
+			and fmt(l.data_grid.header_bg) == "#F9F9F9FF"
 			and fmt(l.grid_scene.cell_selected) == "#005FB81F"
 			and fmt(l.grid_scene.sticky_shadow) == "#00000018"
 			and fmt(d.grid_scene.header_bg) == "#2D2D2DFF"
+			and fmt(d.list_view.header_bg) == "#2D2D2DFF"
+			and fmt(d.list_view.group_header_bg) == "#2D2D2DFF"
+			and fmt(d.data_grid.header_bg) == "#2D2D2DFF"
 			and fmt(d.grid_scene.cell_selected) == "#60CDFF2E"
 			and fmt(d.grid_scene.sticky_shadow) == "#00000040"
 			and fmt(l.dnd.target_fill) == "#005FB81A"
