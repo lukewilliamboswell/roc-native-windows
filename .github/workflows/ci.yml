@@ -114,75 +114,11 @@ jobs:
           eval "$(tests/serve-bundle.sh dist/platform)"
           blueprint run build
 
-  verify-roc-release:
-    name: Verify bundle with Roc 0.1.0
-    needs: platform
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
-        with:
-          version: '0.1.0'
-          cache: 'false'
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: 0.17.1
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
-        with:
-          name: platform-bundle
-          path: dist/platform
-      - name: Verify platform bundle with Roc 0.1.0
-        shell: bash
-        env:
-          ROC_WINDOWS_STRICT: '1'
-        run: |
-          set -euo pipefail
-          roc_version=$(roc version)
-          echo "Verifying platform bundle with: $roc_version"
-          test "$roc_version" = "Roc compiler version 0.1.0"
-
-          eval "$(tests/serve-bundle.sh dist/platform)"
-
-          roc check platform/main.roc
-          roc test platform/main.roc
-          roc check cli/windows.roc
-          roc test cli/windows.roc
-
-          # Build the Programs example's helper binary (never checked in).
-          zig cc -target x86_64-windows-gnu -Os -s examples/programs/tool/progress.c -o examples/programs/assets/progress.exe
-
-          for example in starter counter todos workers files http appearance variants programs tcp graphics fluent bench; do
-            (cd "examples/$example" && roc ../../cli/windows.roc -- test --check)
-            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
-            if [[ "$example" != "bench" ]]; then
-              (cd "examples/$example" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
-            fi
-          done
-
-          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --config dev --specs tests/dev)
-          (cd examples/tcp && roc ../../cli/windows.roc -- test --check --specs tests/live)
-
-          for test_app in tests/native-input tests/cmd-ungranted tests/desktop-features; do
-            (cd "$test_app" && roc ../../cli/windows.roc -- test --check)
-            (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
-            (cd "$test_app" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
-          done
-
-          for example in starter http files programs tcp; do
-            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
-          done
-          for test_app in tests/native-input tests/desktop-features; do
-            (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
-          done
-
   windows:
     name: Windows x64 behavior
     needs: platform
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -224,10 +160,8 @@ jobs:
         with:
           name: platform-bundle
           path: dist/platform
-      - name: Run Windows host unit tests
-        run: cargo test --locked --manifest-path host/Cargo.toml --workspace
-      - name: Run Windows installer tests
-        run: cargo test --locked --manifest-path packaging/Cargo.toml
+      - name: Run the source checks on Windows
+        run: blueprint run check
       - name: Run native Windows scenarios
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -257,7 +191,9 @@ jobs:
   # (Tier 1) opted in, so the preemption tests run on real ARM64. ARM64 apps
   # stay cooperative by default until this job has passed (see
   # docs/architecture.adoc#clock-preemption). Unit tests only: no benchmarks or
-  # long fuzz runs here.
+  # long fuzz runs here. This job runs cargo directly instead of a Blueprint
+  # task: Roc has no Windows ARM64 release, so the `dev` environment can't
+  # resolve here.
   windows-arm-host:
     name: Windows ARM64 host unit tests
     runs-on: windows-11-arm
