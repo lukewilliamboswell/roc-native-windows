@@ -1,4 +1,4 @@
-import FormsNumber
+import FixedPoint
 
 ## Record where a measure came from and calculate dependent amounts in fixed point.
 ##
@@ -8,7 +8,7 @@ import FormsNumber
 Evidence := [].{
 
 	## Shares the fixed-point representation used by the Forms module.
-	Decimal : FormsNumber.Decimal
+	Decimal : FixedPoint.Decimal
 
 	## Reference to an app-owned source. The platform never fetches it.
 	Source := {
@@ -160,7 +160,7 @@ compute = |measure, known| {
 			if inputs.is_empty() {
 				return Err(EmptySum(key))
 			}
-			var $sum = FormsNumber.Decimal.from_i64(0, 0)
+			var $sum = FixedPoint.Decimal.from_i64(0, 0)
 			for input in inputs {
 				part = get(input)
 				if part.measure.unit != measure.unit {

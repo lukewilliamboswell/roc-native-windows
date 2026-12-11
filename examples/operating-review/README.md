@@ -17,4 +17,4 @@ With **Missing invoice**, the app shows the approved freight amount, flags F04 a
 
 ## Verify
 
-From this directory, run `roc ../../cli/windows.roc -- test --target x64mingw`. Three native scenarios cover selection, keyboard activation, reconciliation, reset and saving each format. The roc-star target in `tests/star/correctness.roc` varies the inputs, checks that sorting preserves identity and verifies the signed contributions against the closing balance.
+From this directory, run `roc ../../cli/windows.roc -- test --target x64mingw`. Three native scenarios cover selection, keyboard activation, reconciliation, reset and saving each format. The roc-star target in `tests/star/correctness.roc` varies the ledger inputs. It calls the same `Comparisons` and `Evidence` implementations as the app through `platform/FinanceTests.roc`. It checks stable ties, withheld values, invalid subtotals, exact scale alignment, estimate propagation, dependency cycles and half-even rounding against integer calculations.
