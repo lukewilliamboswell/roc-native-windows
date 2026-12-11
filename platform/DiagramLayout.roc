@@ -1,3 +1,5 @@
+import layout.Tree as Tidy
+
 ## Pure geometry for hierarchy, dependency and process diagrams. Coordinates
 ## are device-independent pixels, measured from the top left. Logical keys
 ## survive every change of order, position and expansion.
@@ -117,9 +119,7 @@ DiagramLayout := [].{
 		# iteratively so a long reporting chain cannot consume the stack.
 		var $stack = [{ key: props.root, depth: 0.U64 }]
 		var $outline = []
-		var $breadths = Dict.empty()
 		var $levels = Dict.empty()
-		var $last_depth = 0.U64
 		while !$stack.is_empty() {
 			frame = $stack.last() ? |_| BadRoot(props.root)
 			$stack = $stack.drop_last(1)
@@ -135,7 +135,6 @@ DiagramLayout := [].{
 				Open
 			}
 			vertical = props.direction == TopDown
-			$breadths = $breadths.insert(frame.key, if (vertical) size.width else size.height)
 			rank_size = if vertical {
 				size.height
 			} else {
@@ -143,7 +142,6 @@ DiagramLayout := [].{
 			}
 			$levels = $levels.insert(depth, ($levels.get(depth) ?? 0.0).max(rank_size))
 			$outline = $outline.append({ node, depth, disclosure })
-			$last_depth = $last_depth.max(depth)
 			if disclosure == Open {
 				var $remaining = children.len()
 				while $remaining > 0 {
@@ -153,70 +151,59 @@ DiagramLayout := [].{
 				}
 			}
 		}
-		# Each subtree owns a disjoint strip. Its width is the larger of the
-		# parent's own width and the space needed by all of its children.
-		var $groups = Dict.empty()
+		# Reverse preorder builds child specs before their parents. Tidy
+		# returns centres in the same order as the accessible outline.
+		var $specs = Dict.empty()
 		var $end = $outline.len()
 		while $end > 0 {
 			$end = $end - 1
 			row = $outline.get($end) ? |_| BadRoot(props.root)
 			key = row.node.key
+			size = $sizes.get(key) ? |_| MissingNode(key)
+			var $active = []
 			if row.disclosure == Open {
-				children = $children.get(key) ?? []
-				var $span = 0.F64
-				for child in children {
-					if $span > 0 {
-						$span = $span + sibling_gap
-					}
-					$span = $span + ($breadths.get(child) ?? 0.0)
+				for child in ($children.get(key) ?? []) {
+					spec = $specs.get(child) ? |_| MissingNode(child)
+					$active = $active.append(spec)
+					$specs = $specs.remove(child)
 				}
-				$groups = $groups.insert(key, $span)
-				$breadths = $breadths.insert(key, ($breadths.get(key) ?? 0.0).max($span))
 			}
+			$specs = $specs.insert(key, Tidy.Spec.{ width: size.width, height: size.height, children: $active })
 		}
-		var $starts = Dict.empty()
-		var $length = inset
-		var $level = 0.U64
-		while $level <= $last_depth {
-			$starts = $starts.insert($level, $length)
-			$length = $length + ($levels.get($level) ?? 0.0) + corridor
-			$level = $level + 1
+		root = $specs.get(props.root) ? |_| BadRoot(props.root)
+		settings = { ..Tidy.default_settings, direction: if (props.direction == TopDown) Down else Right, level_gap: corridor, sibling_gap: 16.0 }
+		result = match Tidy.layout(root, settings) {
+			Ok(value) => value
+			Err(_) => return Err(BadMetrics(props.root))
 		}
-		var $strips = Dict.empty().insert(props.root, inset)
+		bounds = result.layout.bounds
 		var $rectangles = Dict.empty()
 		var $branches = List.with_capacity($outline.len())
 		var $connectors = []
 		for row in $outline {
 			node = row.node
-			start = $starts.get(row.depth) ?? inset
 			size = $sizes.get(node.key) ? |_| MissingNode(node.key)
-			center = ($strips.get(node.key) ?? inset) + ($breadths.get(node.key) ?? 0.0) * 0.5
-			rect = when_positioned({ direction: props.direction, start, center, size })
+			pos = result.layout.positions.get($branches.len()) ? |_| MissingNode(node.key)
+			rect = {
+				x: inset + pos.x - bounds.x - size.width * 0.5,
+				y: inset + pos.y - bounds.y - size.height * 0.5,
+				w: size.width,
+				h: size.height,
+			}
 			$branches = $branches.append({ node, depth: row.depth, disclosure: row.disclosure, rect })
 			$rectangles = $rectangles.insert(node.key, rect)
 			match node.parent {
 				Root => {}
 				Parent(owner) => {
 					parent = $rectangles.get(owner) ? |_| MissingNode(owner)
-					points = elbows({ direction: props.direction, parent, child: rect })
+					extent = $levels.get(row.depth) ? |_| MissingNode(node.key)
+					points = elbows({ direction: props.direction, parent, child: rect, extent })
 					$connectors = $connectors.append({ key: node.key, source: owner, target: node.key, points })
 				}
 			}
-			if row.disclosure == Open {
-				var $next = center - ($groups.get(node.key) ?? 0.0) * 0.5
-				for child in ($children.get(node.key) ?? []) {
-					$strips = $strips.insert(child, $next)
-					$next = $next + ($breadths.get(child) ?? 0.0) + sibling_gap
-				}
-			}
 		}
-		depth_extent = $length - corridor + inset
-		cross_extent = ($breadths.get(props.root) ?? 0.0) + 2.0 * inset
-		{ width, height } = if props.direction == TopDown {
-			{ width: cross_extent, height: depth_extent }
-		} else {
-			{ width: depth_extent, height: cross_extent }
-		}
+		width = bounds.width + inset * 2.0
+		height = bounds.height + inset * 2.0
 		Ok({ width, height, branches: $branches, connectors: $connectors })
 	}
 
@@ -263,8 +250,6 @@ DiagramLayout := [].{
 
 inset = 12.F64
 
-sibling_gap = 16.F64
-
 corridor = 44.F64
 
 measured_card : { key : Str, label : Str, detail : Str, metrics : DiagramLayout.Metrics } -> Try(DiagramLayout.Size, [BadMetrics(Str)])
@@ -282,27 +267,18 @@ measured_card = |card| {
 	Ok({ width: (metrics.width + 36.0).max(92.0), height: metrics.height + 20.0 })
 }
 
-when_positioned : { direction : DiagramLayout.Direction, start : F64, center : F64, size : DiagramLayout.Size } -> DiagramLayout.Rect
-when_positioned = |{ direction, start, center, size }| {
-	{ width, height } = size
-	match direction {
-		LeftToRight => { x: start, y: center - height * 0.5, w: width, h: height }
-		TopDown => { x: center - width * 0.5, y: start, w: width, h: height }
-	}
-}
-
-elbows : { direction : DiagramLayout.Direction, parent : DiagramLayout.Rect, child : DiagramLayout.Rect } -> List(DiagramLayout.Point)
-elbows = |{ direction, parent, child }| match direction {
+elbows : { direction : DiagramLayout.Direction, parent : DiagramLayout.Rect, child : DiagramLayout.Rect, extent : F64 } -> List(DiagramLayout.Point)
+elbows = |{ direction, parent, child, extent }| match direction {
 	LeftToRight => {
 		y = parent.y + parent.h * 0.5
 		next = child.y + child.h * 0.5
-		spine = child.x - corridor * 0.5
+		spine = child.x - (corridor + extent - child.w) * 0.5
 		[{ x: parent.x + parent.w, y }, { x: spine, y }, { x: spine, y: next }, { x: child.x, y: next }]
 	}
 	TopDown => {
 		x = parent.x + parent.w * 0.5
 		next = child.x + child.w * 0.5
-		spine = child.y - corridor * 0.5
+		spine = child.y - (corridor + extent - child.h) * 0.5
 		[{ x, y: parent.y + parent.h }, { x, y: spine }, { x: next, y: spine }, { x: next, y: child.y }]
 	}
 }
