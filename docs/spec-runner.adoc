@@ -49,7 +49,7 @@ thread. Scenario windows ignore queued desktop keyboard and mouse messages,
 including while shown for recording. Use a normal app build for manual
 keyboard traversal and physical mouse capture checks.
 
-Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `text`,
+Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `search-box`, `text`,
 `file-button`, `folder-button`, `file-drop-target`, `image`, `combo-box`, `list-box`, `radio-group`, `list-view`,
 `date-field`, `time-field`, `data-grid`, `tabs`, `toolbar`, `toolbar-button`,
 `progress-bar`, `progress-ring`, `tree-view`, `slider`, `range-slider`, and `shader-view`.
