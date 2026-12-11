@@ -8,6 +8,8 @@ document	guides	Fluent 2 controls & Canvas	../ui.html	ui.adoc
 document	guides	Shells, dashboards & grids	../guide-shells-and-grids.html	guide-shells-and-grids.adoc
 document	guides	Forms, validation & formatting	../guide-forms-and-formatting.html	guide-forms-and-formatting.adoc
 document	guides	Graphics, charts & maps	../guide-graphics-charts-maps.html	guide-graphics-charts-maps.adoc
+document	guides	Link a chart to a selected row	../chart-activation.html	chart-activation.adoc
+document	guides	Visualization size and build times	../visualization-cost.html	visualization-cost.adoc
 document	guides	Desktop integration (Tray, Notifications, Print, SingleInstance)	../guide-desktop-integration.html	guide-desktop-integration.adoc
 document	guides	Capability-oriented security & grants	../security.html	security.adoc
 document	guides	Advanced authoring seam	../advanced.html	advanced.adoc

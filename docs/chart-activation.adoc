@@ -1,5 +1,5 @@
 [#chart-activation]
-== Link a chart to a selected row
+= Link a chart to a selected row
 
 Use the same business key for a table row and the marks that describe it.
 In the Portfolio Review example, open *Investment* and choose *Funding variance*.
@@ -7,7 +7,7 @@ The first bid for Last mile is $10,000 below its allocation.
 The revised bid leaves $20,000 available.
 Activate the lower bar to inspect that bid, then select a row in *Underlying figures* to highlight both bids for that workstream.
 
-=== Migrate a mark handler
+== Migrate a mark handler
 
 `Charts.ChartBehavior.on_select_mark` now receives `Try(Viz.Pick, Charts.ActivationError)` on activation.
 Replace uses of `series` and `index` from the old callback with `Viz.key(pick)` and, where needed, the series in `Part`.
@@ -64,7 +64,7 @@ An absent layer or mark, including a mark removed since the click, returns `Unkn
 An empty business key returns `MissingKey` and a group with an obsolete revision returns `StaleQuery`.
 Keep the handler unset for a display-only chart to avoid installing the activation index.
 
-=== Export the current comparison
+== Export the current comparison
 
 `Charts.bar_plan` validates the keys and values and returns a selectable `Viz.Plan`.
 Its rows contain the original values even when the geometry uses `NormalizedBars`.
