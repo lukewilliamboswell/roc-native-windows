@@ -58,6 +58,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// What a spec scripted for its connections, processes and job inputs.
 #[derive(Debug, Default)]
 pub(crate) struct SpecIo {
+    #[cfg(windows)]
     pub(crate) devices: crate::effects::devices::fixture::Fixtures,
     pub(crate) live_tcp: bool,
     pub(crate) live_cmd: bool,
@@ -474,6 +475,7 @@ impl SpecIo {
                     .map_err(|_| format!("{program} already has a fixture"))?;
                 self.scripted_cmd = true;
             }
+            #[cfg(windows)]
             ("setup-device-fixture", [path]) => self.devices.add(&read(path)?)?,
             ("setup-job-inputs", [path]) => {
                 if self.recording.is_some() {
