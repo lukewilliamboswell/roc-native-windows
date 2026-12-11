@@ -1,4 +1,5 @@
 import DiagramLayout
+import DiagramStrategy
 import DiagramSchedule
 import DiagramGraph
 import Viz
@@ -548,6 +549,29 @@ Diagrams := [].{
 	## compression. An early start produces a warning on its dependency.
 	roadmap : DiagramSchedule.Props -> Try(Viz.Plan, Error)
 	roadmap = DiagramSchedule.roadmap
+
+	## Qualitative data for comparisons, ecosystems and exact set intersections.
+	Strategy : DiagramStrategy
+
+	## Show transitions between two named states, one row per change.
+	changes : DiagramStrategy.Changes -> Try(Viz.Plan, Error)
+	changes = DiagramStrategy.changes
+
+	## Compare text columns. An incomplete row reports its business key.
+	matrix : DiagramStrategy.Matrix -> Try(Viz.Plan, Error)
+	matrix = DiagramStrategy.matrix
+
+	## Compare capability coverage by team or product.
+	capabilities : DiagramStrategy.Capabilities -> Try(Viz.Plan, Error)
+	capabilities = DiagramStrategy.capabilities
+
+	## Group names into ordered ecosystem columns.
+	ecosystem : DiagramStrategy.Ecosystem -> Try(Viz.Plan, Error)
+	ecosystem = DiagramStrategy.ecosystem
+
+	## Two or three sets with exact membership counts and schematic circles.
+	overlaps : DiagramStrategy.Ecosystem -> Try(Viz.Plan, Error)
+	overlaps = DiagramStrategy.overlaps
 
 }
 
