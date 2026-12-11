@@ -127,6 +127,16 @@ PlotFrame := [].{
 		[PlotFrame.text(PlotFrame.number(frame, scale.low), { x: 4, y: scale.start, align: Start }), PlotFrame.text(PlotFrame.number(frame, scale.high), { x: 4, y: scale.end, align: Start })]
 	}
 
+	reversed : List(a) -> List(a)
+	reversed = |items| {
+		var $result = List.with_capacity(items.len())
+		var $i = items.len()
+		while $i > 0 {
+			$i = $i - 1
+			$result = $result.append(items.get($i) ?? crash "reversed: index is within input")
+		}
+		$result
+	}
 	finish : Frame, { description : Str, marks : List(Viz.Mark), columns : List(Str), rows : List(Viz.Row) } -> Viz.Plan
 	finish = |frame, plan| Viz.Plan.{
 		title: frame.title,
