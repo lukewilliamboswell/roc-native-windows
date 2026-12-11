@@ -87,6 +87,17 @@ roc_dependencies = [
 	{ name: "roc-star", owner: "lukewilliamboswell", release: "0.9.0", revision: "6c8dfc29cd2226cb73d8969b855a4c4944d41c3a", license: "MIT" },
 	{ name: "rocsat", owner: "lukewilliamboswell", release: "0.0.2", revision: "136a723eb3336bc0ebecad4a1667c73bb8d17ea2", license: "Apache-2.0" },
 	{ name: "roc-fuzz", owner: "lukewilliamboswell", release: "0.7.0", revision: "df47430d5bb06f6155019569d251fcea59d625d7", license: "UPL-1.0" },
+	{ name: "roc-crc32", owner: "lukewilliamboswell", release: "2.0.2-rc.1", revision: "857099653e2ba9064cf08dc541cea437a5c4f29c", license: "Apache-2.0" },
+	{ name: "roc-deflate", owner: "lukewilliamboswell", release: "0.6.0-rc3", revision: "fdf1f74988b4f5490409c63e36258f86f263d4f6", license: "Apache-2.0" },
+	{ name: "roc-docx", owner: "lukewilliamboswell", release: "0.4.0", revision: "3f46a60926447a74706512f4fdd2ece81148f97f", license: "UPL-1.0" },
+	{ name: "roc-graph-layout", owner: "lukewilliamboswell", release: "0.4.0", revision: "3bc37fd6b9209090c5c5d28f4b816e5835e12f40", license: "UPL-1.0" },
+	{ name: "roc-parser", owner: "lukewilliamboswell", release: "6.0.0-rc.3.1", revision: "eb2cd2d0d96f79bd8f5de1b2c1e17e9a96dd9472", license: "UPL-1.0" },
+	{ name: "roc-parser", owner: "lukewilliamboswell", release: "8.0.0-rc.1", revision: "df1aaf5d2810bfa2e83ffcf92da46d56b928bad5", license: "UPL-1.0" },
+	{ name: "roc-xlsx", owner: "lukewilliamboswell", release: "0.3.0-rc1", revision: "e4b7bf70f1c90f3cc249ccd615187cc55fcc1563", license: "Apache-2.0" },
+	{ name: "roc-zip", owner: "lukewilliamboswell", release: "0.3.0-rc3", revision: "5228cb32205d06926f0a688517b97a42fbe0cbd2", license: "Apache-2.0" },
+	{ name: "roc-zip", owner: "lukewilliamboswell", release: "0.3.0-rc7", revision: "76c6740e8fc7f6a917ef556c63e03727d7ddec67", license: "Apache-2.0" },
+	{ name: "roc-xml", owner: "niclas-ahden", release: "2.0.5", revision: "20298ce13caae92ed96926e3a6897618563705ea", license: "Apache-2.0" },
+	{ name: "unicode", owner: "roc-lang", release: "4.3.3", revision: "6a230bf2a9a8d327e2160e000e84651363a923ce", license: "UPL-1.0" },
 ]
 
 # The files whose package URLs the Roc dependencies above must match.
@@ -1083,7 +1094,10 @@ roc_components! = |notices| {
 		{ name, owner, release, revision, license } = dependency
 		url = roc_package_url(configured, dependency) ? |_| "review the source revision and license for ${owner}/${name} in roc_dependencies"
 		$notices = $notices.insert("roc/${name}-${release}/LICENSE", download!("https://raw.githubusercontent.com/${owner}/${name}/${revision}/LICENSE")?)
-		$deps = $deps.insert(name, { ..component(name, release), url, license, comment: "Reviewed source revision ${revision}. The Roc URL embeds the archive content hash." })
+		# The CLI and Office reports depend on different versions of ZIP.
+		# Preserve the CLI pin and retain every version for the notice inventory.
+		package_key = if ($deps.contains(name)) "${name}@${release}" else name
+		$deps = $deps.insert(package_key, { ..component(name, release), url, license, comment: "Reviewed source revision ${revision}. The Roc URL embeds the archive content hash." })
 	}
 	compiler = configured_compiler(configured) ? |_| "no compiler: \"...\" in ${Str.join_with(roc_configuration, ", ")}"
 	(revision, release_url) = if compiler.starts_with("nightly-") {
@@ -1445,8 +1459,15 @@ platform_sources! = |root| {
 	roc = roc_components!(Dict.single("roc/roc-glue/LICENSE", glue))?
 	toolchain = toolchain_notices!(roc.notices)?
 	signals = roc_package(roc, "roc-signals")
-	var $components = [signals, toolchain.rust, toolchain.zig, roc.compiler, hosted_windows]
-	var $links = [link(Subject, "DEPENDS_ON", Component(signals), "Resolved when compiling an app"), link(Component(roc.compiler), "BUILD_DEPENDENCY_OF", Subject, "Bundles the platform")]
+	layout = roc_package(roc, "roc-graph-layout")
+	var $components = [signals, layout, toolchain.rust, toolchain.zig, roc.compiler, hosted_windows]
+	var $links = [link(Subject, "DEPENDS_ON", Component(layout), "Pure Roc diagram layout"), link(Subject, "DEPENDS_ON", Component(signals), "Resolved when compiling an app"), link(Component(roc.compiler), "BUILD_DEPENDENCY_OF", Subject, "Bundles the platform")]
+	for dep in roc_dependencies.keep_if(|d| ["roc-docx", "roc-xlsx", "roc-xml", "roc-parser", "unicode", "roc-zip", "roc-crc32", "roc-deflate"].contains(d.name) and d.release != "0.3.0-rc4") {
+		first = roc_package(roc, dep.name)
+		resolved = if (first.version == dep.release) first else roc_package(roc, "${dep.name}@${dep.release}")
+		$components = $components.append(resolved)
+		$links = $links.append(link(Subject, "DEPENDS_ON", Component(resolved), "Roc report generation"))
+	}
 	var $notices = toolchain.notices
 	for target in host_targets {
 		graph = rust_graph!(root, "host/Cargo.toml", target, $notices)?
