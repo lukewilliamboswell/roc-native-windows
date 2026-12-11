@@ -1,0 +1,164 @@
+= roc-native-windows 0.4.0
+
+This release moves the platform to Roc `0.1.0` and `roc-signals 0.10.0`, replaces `Win` and `Features` with direct `pf.*` module imports and explicit capability `Grants`, adds Fluent 2 UI modules (`Format`, `Charts`, `Dashboard`, `Forms`, and `GeoMap`) alongside virtualized scene-composited grids and collections, and adds opt-in Windows desktop capabilities including tray icons, Action Center notifications, native WinRT print preview, single-instance handoff, Save As dialogs, clipboard watching, and window size bounds.
+
+== Roc compiler
+
+Tested with Roc `{roc-version}` — pin this versioned Roc release when building apps.
+Use `roc version` to check your installation.
+{roc-release-url}[Download Roc {roc-version}].
+
+The platform bundle and release tooling were built with Roc `{roc-build-version}`,
+and the examples, Reading List starter, and installers were verified with Roc `{roc-version}`.
+
+== Use this release
+
+The Reading List starter uses this header in `src/main.roc`. Update the `pf`
+declaration in an existing app to use the same platform bundle.
+
+[source,roc]
+----
+app [main, grants] {
+    logic: "../logic/main.roc",
+    pf: platform "{platform-url}",
+}
+----
+
+The platform uses
+https://github.com/lukewilliamboswell/roc-signals/releases/tag/0.10.0[Roc Signals 0.10.0]
+and wire protocol 26. If your app declares its own Roc Signals dependency,
+update it to 0.10.0 when updating the platform.
+
+== Getting started
+
+With the tested compiler available as `roc`, run this in PowerShell on Windows x64.
+
+[source,powershell]
+----
+$tool = '{cli-url}'
+roc $tool -- init reading-list
+Set-Location reading-list
+roc windows.roc -- package --target x64mingw
+roc windows.roc -- dev --target x64mingw
+----
+
+Packaging downloads the matching MSI packager and writes
+`dist/reading-list-x64mingw.msi`. Use `--target arm64mingw` for Windows ARM64.
+
+== Breaking changes and migration
+
+=== Direct `pf.*` imports and `Grants`
+
+* Retired `Win` (`platform/Win.roc`). Import platform modules directly from `pf` (`import pf.Engine`, `import pf.Grants`, `import pf.Ui`, `import pf.Canvas`, `import pf.Files`, `import pf.Clipboard`, `import pf.Cmd`, `import pf.System`, `import pf.Tcp`, `import pf.Worker`), and replace `Win.asset` with `Ui.asset`.
+* Renamed `Features` to `Grants` (`platform/Grants.roc`), renamed the app export from `native : Features.Config` to `grants : Grants.Config`, renamed `Features.Registration` to `Grants.Grant`, and added `Grants.none` as the zero-authority default alongside `Grants.use([...])`.
+* Extracted retained 2D vector graphics out of `Ui` into `Canvas` (`Canvas.view`, `Canvas.data_table`, `Canvas.world_rect`, `Canvas.viewport_rest`, `Canvas.data_viz`, and `Canvas.Geometry`), removing the top-level `Geometry` module and duplicate `Ui.geometry_*` wrappers.
+* Removed duplicate `Files.folder_button` (use `Ui.folder_button`) and `Ui.FileFilter` (use `Files.FileFilter`), and hid internal helpers (`with_raster_binding`, `surface_input`, `encode_a11y_announce`) from `Ui` while moving `announce_attr` to `Advanced.Primitives.announce_attr`.
+* Organized `Advanced` into five nested namespaces (`Advanced.Primitives`, `Advanced.Tokens`, `Advanced.Overlay`, `Advanced.Layout`, and `Advanced.Wire`), removing the empty top-level `Layout` and `Wire` entries from `roc docs`.
+
+To migrate an app header from 0.3.0:
+
+[source,roc]
+----
+app [main, native] { pf: platform "..." }
+import pf.Win exposing [Features, Ui]
+
+native = Features.use([Features.files])
+----
+
+update it to direct module imports and `grants`:
+
+[source,roc]
+----
+app [main, grants] { pf: platform "..." }
+import pf.Grants
+import pf.Ui
+
+grants = Grants.use([Grants.files])
+----
+
+=== Uniform `NotGranted` missing-grant error
+
+* Renamed `NotPermitted` to `NotGranted` (wire code `253`) across platform-owned capability modules (`Files`, `Clipboard`, `Cmd`, `Tcp`, `Worker`, `Notifications`, `Print`, and `SingleInstance`).
+* Separated missing startup grants (`NotGranted`) from missing user gestures (`NotAllowed`), worker contract failures (`Lost(Contract)`), and OS or runtime failures (`Unavailable`). `Engine.http` continues to report `Network(Str)` because its failure union is defined in `roc-signals`.
+
+=== Retirement of `Grants.grid` and Win32 status bars
+
+* Deleted `Grants.grid` (`Feature::Grid`) and retired the legacy host grid implementation (`host/src/scene/collections.rs`). Remove `Features.grid` / `Grants.grid` from your app's `grants` list; `Ui.data_grid`, `Ui.list_view`, `Ui.tree_view`, and `Ui.tree_grid` now run on the retained scene compositor with no extra grant.
+* Replaced the Win32 `STATUSCLASSNAMEW` status bar (`Ui.StatusPart` and `Ui.StatusBarProps`) with single-surface `Dashboard.status_bar` and passive `toast_layer` slots on `Ui.window`.
+* Migrated `Ui.dialog` onto `FluentOverlays.hosted_dialog` and deleted the legacy `"ui-dialog"` Win32 popup shell.
+
+=== Roc Signals 0.10.0 (Protocol 26)
+
+* Upgraded `Engine` to `roc-signals 0.10.0`: keyed `Engine.Rows` for `Engine.each`, total-order `Engine.QueryPlan` (removing `Engine.sort_by`), non-zero `Engine.Milliseconds` for timers and intervals, `WorkFault.Internal` (fault class 8), 256-cell exact read signatures, and Protocol 26 non-final HTTP progress envelopes.
+
+== Capability-oriented security and grants
+
+* Every app starts with `Grants.none`, declares its OS and network permissions in one `grants` export, and seals that grant table in a write-once `OnceLock` before any window mounts.
+* Optimized builds (`--profile size` and `--profile speed`) dead-strip ungranted Windows subsystems from the executable, verified in CI against PE import tables and symbol strings (`check_linked_features!` in `scripts/build.roc`).
+* Added a dedicated capability-security chapter to the manual (`docs/security.adoc`) documenting startup sealing, linker dead-stripping, handle and user-gesture boundaries, execution-context isolation (`WrongContext`, byte `254`), `Grants.http` vs. `Grants.tcp`, and the threat model.
+
+== Fluent 2 UI modules (`Format`, `Charts`, `Dashboard`, `Forms`, and `GeoMap`)
+
+* Added `Format` (`platform/Format.roc`) for synchronous, locale-aware formatting driven by `System.LocaleInfo`: numbers, integers, compact SI and short notation, currency, percentages, signed deltas, bytes, durations, relative times, UTC civil calendar math, and RFC 4180 CSV/TSV serialization.
+* Added `Charts` (`platform/Charts.roc`) with nested `Charts.Core`: 11 validated `Scale` kinds, Wilkinson/log/time/band ticks, `histogram_bins`, `decimate_lttb` and `decimate_min_max`, `PlotFrame`, geometry builders, `CrosshairState`, `BrushSelection`, `SeriesVisibility`, pure `VectorScene` IR with XML-escaped `emit_svg`, 5 micro-charts (`sparkline`, `spark_bar`, `bullet_chart`, `mini_histogram`, `win_loss_bars`), 12 core charts (`line_chart`, `area_chart`, `bar_chart`, `histogram`, `scatter_plot`, `bubble_chart`, `donut_chart`, `pie_chart`, `heatmap_matrix`, `waterfall_chart`, `box_plot`, `gantt_timeline`), `legend`, `chart_card`, and `custom_plot`.
+* Added `Dashboard` (`platform/Dashboard.roc`) for adaptive application chrome: `Breakpoint` and `watch_breakpoint`, `density_scope`, `navigation_view`, `breadcrumb_bar`, `command_bar`, `split_button`, `toggle_button`, `menu_bar`, `command_palette` (with fuzzy scoring and live result-count announcements), `drawer`, passive click-through `toast_stack` and opaque `ToastQueue`, `skeleton`, `empty_state`, `kpi_card`, `stat_strip`, `metric_tile`, `gauge`, `segmented_control`, `chip` and `chip_group`, `pagination_bar`, `property_grid`, `avatar`, `persona`, `presence_badge`, `rich_tooltip`, `teaching_tip`, and single-surface `Dashboard.status_bar`.
+* Added `Forms` (`platform/Forms.roc`) with record-builder `Check` validation (`dirty_guard`, `focus_first_invalid`, `unsaved_changes_dialog`), fixed-point `Decimal` (`I128`) `number_box` with arithmetic evaluation and focused wheel stepping, `auto_suggest_box`, `searchable_combo_box`, `tag_picker`, `date_range_picker` (with 8 presets), `date_time_picker`, caret-preserving `masked_text_field`, opaque `UndoStack` (`undo_accelerators`), and `wizard` / `stepper`.
+* Upgraded `Ui.Feedback` to 4 semantic tones (`Clear`, `Info`, `Warning`, `Invalid`, `Success`), upgraded `Ui.range_slider` and `Ui.range_slider_f64` to full-precision `I64`/`F64` with `on_change_committed` and tick marks, added adornments, password reveal, clear button, and character counter to `Ui.text_field`, added `Document` mode (`closable`, `dirty`, `on_add`, `overflow_picker`, middle-click close, `Ctrl+F4`) to `Ui.tabs`, and upgraded `Ui.date_picker` and `Ui.time_picker` with month/year/decade `CalendarZoom`, `Today`/`Clear`, blackout dates, `first_day_of_week`, and `CivilTime` seconds.
+* Added `GeoMap` (`platform/GeoMap.roc`) and `Canvas.with_table` (`F6` focus cycling between spatial canvases and accessible data tables): `GeoMap.map` with 8 declarative `MapLayer` variants (`RasterUnderlay`, `BaseOutline`, `Choropleth`, `ProportionalSymbols`, `FlowLines`, `Coverage`, `SelectionHighlight`, `Labels`) plus `CustomLayer`, WCAG 2.2 SC 1.4.11 and Machado CVD CIEDE2000 `audit_palette`, High Contrast outline stroke fallbacks, and classification/flow-arc helpers.
+
+== Virtualized collections, CSS Grid tracks, sticky positioning, and drag-and-drop
+
+* Rebuilt `Ui.data_grid`, `Ui.list_view`, and `Ui.tree_view` onto `Advanced.Primitives.virtual_scroll`, `layout-grid-tracks`, `layout-sticky`, and in-scene drag-and-drop, and added multi-column virtualized `Ui.tree_grid`.
+* Added opaque `Ui.GridController`, `CustomCell` renderers, typed inline `ColumnEditor`s with 4-tone `Ui.Feedback` validation, column resize grippers and drag-and-drop reorder, `PinLeft`/`PinRight` sticky columns, multi-sort, header filter popovers, sticky summary footers, `MultiRow` checkbox selection, and `Ui.export_grid_csv` routed through `Format.csv_table`.
+* Rebuilt `Canvas.data_table` onto virtualized `Ui.list_view`, removing the 250-row cap for 100k+ row spatial tables, with multi-select, search, sorting, per-row `SemanticTone` and `CellPresentation`, `on_row_hover`, `pinned_footer_ids`, and `Enter`-to-zoom `on_activate`.
+* Upgraded `prim-scroll` to `f64` scroll geometry (`virtual-count` up to `2^53 - 1`, hysteresis `viewport-window` events with zero Roc turns inside the overscan buffer, built-in Fluent 2 `Overlay`/`Gutter`/`Hidden` scrollbars, and programmatic `scroll_to_index`, `scroll_to_offset`, and `scroll_by_delta`).
+* Replaced `layout-grid-columns` with CSS Grid track templates (`layout-grid-tracks` and `layout-grid-row-tracks` supporting `px`, `%`, `fr`, `auto`, `min-content`, `max-content`, `minmax(...)`, and `repeat(...)`, plus line start and span placement) and added 4-tier `layout-sticky` positioning with `@grid.sticky.shadow` edge cues.
+* Added in-scene drag-and-drop (`drag-source`, `drop-zone`, `Advanced.Primitives.{draggable, drop_zone}`) with channel filtering, discrete `drag-over` deduplication, edge auto-scroll, and floating drag ghosts, checked by Quint models (`models/scene_collections.qnt`, `models/scene_dnd.qnt`) and spec verbs (`scroll-to-index`, `expect-window`, `drag-drop`).
+
+== Canvas analytics, spatial primitives, PNG export, and clipboard images
+
+* Upgraded `Canvas.Viewport` to anisotropic `{ tx, ty, scale_x, scale_y }` with `pan_axis` and `zoom_axis` locks, per-layer `layer-clip` with clipped pixel-cache pan shifts, rotated/weighted/tabular `Labels` with OBB SAT collision and inverse-rotated picking, and `Ui.anchored_tooltip` / `Ui.anchored_flyout`.
+* Added modifier-gated `Shift+drag` rectangle brush (`on_brush`) and `Alt+drag` freehand polygon lasso (`on_lasso`, up to 2,048 vertices) with host-rendered drag previews, plus `Canvas.hud`, `Canvas.Geometry.viewport_for_bounds`, and a host-rendered 1–2–5 metric/imperial/dual `canvas-scale-bar`.
+* Extended binary column buffers to slots `15..=17` for per-mark `stroke_width`, `dash_palette`/`dash_index`, and multi-glyph `Symbols` `symbol_index`, and added `LayerKind.Images` for cached raster underlays (up to 128 quads).
+* Added off-screen WIC PNG export (`Canvas.export_png`) and clipboard `CF_DIBV5` + `"PNG"` image copy (`Canvas.copy_button`, `Clipboard.copy_canvas`, `Clipboard.copy_png_bytes`).
+* Added build-time `RGEO` v1 header validation (up to 32 MiB) and `roc windows.roc -- rgeo-info <path>` in `cli/windows.roc`, alongside spatial spec verbs (`shift-drag`, `alt-lasso`, `click-mark`, `expect-mark-count`, `expect-a11y-label`).
+
+== Opt-in Windows desktop capabilities
+
+* Added the `#![forbid(unsafe_code)]` `host-desktop` crate and five opt-in grants: `Grants.tray`, `Grants.notifications({ app_id })`, `Grants.print`, `Grants.single_instance({ app_id })`, and `Grants.clipboard_read`.
+* Added `Tray` (`Shell_NotifyIconW` v4 with deterministic UUIDv5 GUIDs, `TaskbarCreated` Explorer-restart replay, DPI-scaled icons, `OverlayBridge` tray context menus, `Tray.quit`, and `Tray.force_quit`) alongside `Engine.guard_leave`, `Ui.WindowProps.visibility`, `on_minimize`, and debounced `on_placement_change` (`Ui.WindowPlacement`, `Ui.decode_window_placement`).
+* Added `Notifications` (WinRT `ToastNotificationManager` with unpackaged AUMID registration, structured toast XML escaping, activation/dismissal events, and MSI packager `aumid` support in `windows.json`).
+* Added `Print` (`Print.scene`, `Print.pages`) with `Print.DialogMode`: `NativePreview` (default) uses WinRT `IPrintManagerInterop` and Direct2D `ID2D1PrintControl` for Windows 11 native print preview and falls back automatically to `PrintDlgExW` (`DirectDialog`) when WinRT print UI is unavailable; `--test` routes both modes through `SpecPrinter` and off-UI-thread banded `512px`-strip CPU rendering onto opaque white paper.
+* Added `SingleInstance` (`SingleInstance.activations`), `Boot.url` (`url_schemes` allowlist), and `Boot.launch_files` (minting read-only `Engine.File` handles with same-user SID verification on second-instance handoff).
+* Added `Files.save_file` (COM `IFileSaveDialog` with file-type filters, default extension, TOCTOU-safe destination handle binding, 64 MiB cap for inline `Bytes`/`Text`, streaming `File` writes, and one-hop user-gesture propagation from `Canvas.export_png`), with `(save-file-at "path")` and `(cancel-save-file)` spec forms.
+* Added `Clipboard.watch_changes`, `Clipboard.read_text` (1 MiB UTF-8 cap), and `Clipboard.read_image` (32 MiB cap) behind `Grants.clipboard_read`, suppressing sensitive entries tagged with Windows clipboard privacy formats (such as password managers), with `(set-clipboard-text ...)` and `(set-clipboard-image ...)` spec forms.
+* Added `Ui.WindowBounds` (`min_size` and `max_size` via `Ui.BoundDim` and `Ui.WindowBoundAxes`) enforced in `WM_GETMINMAXINFO` with `GetDpiForWindow` and `AdjustWindowRectExForDpi` while preserving maximized window tracking.
+
+== Tokens, density, responsive media queries, overlays, and text input
+
+* Unified `Ui.RowDensity` into `Ui.Density` (`Compact`, `Standard`, `Comfortable`) with `Ui.AppearanceProps.density`, subtree `density` inheritance, and 20 `@size.*`, `@space.*`, and `@text.*` metric tokens resolved directly in `SceneHost`.
+* Expanded `SceneTokens` and `Advanced.Tokens` with `@grid.*`, `@dnd.*`, `@scroll.*`, `@viz.*`, and `@map.*` semantic tokens across Light, Dark, and High Contrast, plus `@token*alpha`, semicolon-delimited token lists, and gradient-stop `@token` resolution.
+* Wired live CSS MQ3/MQ4 media queries (`min`/`max-width`/`height`, range comparisons, `prefers-color-scheme`, `prefers-reduced-motion`, `forced-colors`) and edge-triggered `Engine.media_changes` subscriptions, plus `(resize-window W H)` in the spec runner.
+* Upgraded overlays (`Advanced.Overlay` and `FluentOverlays`) with 12 `Placement` anchors, coordinate anchoring (`hosted_anchored_tooltip`, `hosted_anchored_flyout`), `overlay-gap-dip`, `DialogSize`, opt-in `dismiss_on_outside` on dialogs, modal `Tab`/`Shift+Tab` focus trapping, and `F6`/`Shift+F6` landmark cycling.
+* Extended `prim-text-edit` with `text-align`, `text-tabular` (OpenType `tnum=1`), Unicode scalar `max-length` (preserving active IME preedit), controlled `selection-range`/`selection-change` sync, and `wheel-policy="capture-when-focused"`, checked by `models/scene_input.qnt`.
+* Extended `System.LocaleInfo` with `percent_symbol` and `first_day_of_week`.
+
+== Windows UI Automation and AccessKit parity
+
+* Extended `host-scene` and `host-a11y` with `RowGroup`, `MenuBar`, `Navigation`, `TabPanel`, `Alert`, `SpinButton`, `Header`, `TreeGrid`, and `RowHeader` roles, `row-span`/`col-span`, `pos_in_set`/`set_size`, `landmark`, `required`, `active_descendant`, `controls`, `multiselectable`, `a11y-stable-key`, and live announcements (`Ui.announce`, `Announcement` `Assertive`, and automatic announcements on `InfoBar` and field/picker validation).
+* Added `host/src/scene/uia_ext.rs` and a `ProviderHook` seam in the patched `accesskit_windows 0.35.3` crate for `UIA_LabeledByPropertyId`, `UIA_DescribedByPropertyId`, `Header`/`HeaderItem` sort direction, `IGridProvider`/`ITableProvider`, `ISelectionProvider`, `ExpandCollapse`, `IWindowProvider` (`IsModal`), `UIA_ControllerForPropertyId`, `UiaRaiseNotificationEvent` with `LiveRegionChanged` fallback, `IItemContainerProvider`/`IVirtualizedItemProvider` for 100k-row virtual collections, and multi-window/overlay focus continuity.
+* Updated `tests/accessibility/run.ps1` to run Headless UIA probes on a private desktop by default (never showing windows or touching user input; `-Mode Auto` removed, `-Mode Full` opt-in), covering 11 targets including a 100k-row `virtual-grid` fixture with motion forced both on and off (`ROC_HOST_ANIMATIONS`).
+
+== Examples, manual, tooling, and fixes
+
+* Consolidated `examples/` to 9 apps (`starter`, `counter`, `appearance`, `files`, `http`, `tcp`, `graphics`, `fluent`, and the new `clipboard-history` example demonstrating `Grants.clipboard_read`, `Grants.clipboard`, and `Grants.tray`). Moved `bench` to `bench/app` and moved `todos`, `workers`, `variants`, and `programs` into `tests/` fixtures. Upgraded `examples/starter` with offline `tests/star/{correctness,perf}.roc` suites and refreshed multi-resolution Fluent 2 app icons.
+* Added `When to use` / `Where to start` module headers across all exposed platform modules, `docs/search-config.tsv` for `roc docs`, a 3-tier module map in `docs/index.adoc`, new guides for shells/grids, forms/formatting, graphics/charts/maps, and desktop integration, and automated `roc docs` link checks in `scripts/build.roc`.
+* Upgraded Blueprint to `0.15.0`, moved tooling, CI, and release builds from Roc nightlies to the Roc `0.1.0` release, vendored `host/glue/RustGlue.roc`, replaced Python release scripts with `scripts/release_evidence.roc`, `scripts/release_notes.roc`, and `scripts/serve.roc`, and added `blueprint run example -- <name> [--dev] [--skip-host] [--target ...] [--config ...]`.
+* Enforced `-D warnings` on `cargo rustc --release` staticlib builds and removed unused dead-code warnings in `host/src/effects/arena.rs`.
+* Fixed 32 platform and example issues found during interactive testing:
+  ** Backdrop transitions no longer flash white when switching between `Solid`, `Mica`, `MicaAlt`, and `Acrylic`, and dark-mode Mica/Acrylic surfaces keep translucent theme fills.
+  ** Shrinking a window no longer leaves transient white margins along the right and bottom edges.
+  ** Toolbar `Tab` traversal no longer drops focus between toolbar buttons and menu buttons; `Enter` now activates checkboxes, toggles, radio/checkbox list items, menus, and dialogs, and arrow keys move keyboard focus borders consistently in checkbox/radio lists, dropdowns, and editable `DataGrid` cells.
+  ** Opening an owned dropdown popup no longer greys out the owner window's titlebar (`WM_NCACTIVATE`), and flyouts constrain to the monitor work area rather than clipping inside small owner windows.
+  ** Fixed hover and clipping bugs in charts, heatmaps (`Weekday load matrix`), `GeoMap` tiles/tooltips/HUD buttons, sortable `ListView` sticky headers, paged navigation active-page hover contrast, `Document` tab close flicker, default-state vector canvas pan/drag, and `TreeView` caret rendering.
+  ** Fixed hosted indeterminate progress indicators under reduced motion so they announce steady `<label> (busy)` text.

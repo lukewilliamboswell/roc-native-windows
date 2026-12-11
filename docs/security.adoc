@@ -57,7 +57,7 @@ Runtime authority in `roc-native-windows` rests on three layers enforced in the 
 
 A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/variants-fixture`) still has access to core Fluent 2 controls, all pure-Roc UI modules (`Canvas`, `Charts`, `Dashboard`, `Format`, `Forms`, `GeoMap`), read-only packaged assets (`Ui.asset`), app-scoped local storage, `System` clocks, regional settings, and CSPRNG, window placement persistence, cold-launch `url_schemes`, and declared `ProgramProps.env_vars`. Everything that touches external resources, background workers, or Windows shell integrations requires an explicit grant.
 
-[cols="2,4,3",options="header"]
+[cols="3,4,3",options="header"]
 |===
 | Grant | Scope and limits | Without this grant
 
@@ -69,8 +69,8 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 | Direct3D 11 shader views and image textures. Also registers WIC image codecs.
 | Shader views do not initialize Direct3D; `d3d11.dll` is omitted from static imports.
 
-| `Grants.http({ origins })`
-| WinHTTP requests (`Engine.http`) to the exact `http`/`https` origins listed (at most 64).
+| `Grants.http`
+| `{ origins }`: WinHTTP requests (`Engine.http`) to the exact `http`/`https` origins listed (at most 64).
 | Requests fail with upstream `roc-signals` HTTP `Network(Str)` before any socket or spec fixture runs (unlike platform-owned modules, `Engine.http` uses the `engine` package's `HttpFailure` type); `winhttp.dll` is omitted.
 
 | `Grants.image_codecs`
@@ -101,25 +101,25 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 | Running external programs from worker tasks (`Cmd`). Unbounded: no allowlist; any dependency in a worker task can run any program as the current user.
 | Every `Cmd` call returns `NotGranted` (`253`); process-spawning imports are stripped.
 
-| `Grants.tcp({ endpoints })`
-| Worker-task TCP and TLS connections (`Tcp`) to the listed `Exact`, `AnyHostOn`, or `AnyEndpoint` targets (at most 64).
+| `Grants.tcp`
+| `{ endpoints }`: Worker-task TCP and TLS connections (`Tcp`) to the listed `Exact`, `AnyHostOn`, or `AnyEndpoint` targets (at most 64).
 | Every connect returns `NotGranted` (`253`) before DNS or sockets; Winsock, SChannel, and CryptoAPI are stripped.
 
 | `Grants.tray`
 | Windows notification area icon, click events, and Fluent tray context menu (`Tray`).
 | Tray declarations are ignored; `Shell_NotifyIconW` is stripped.
 
-| `Grants.notifications({ app_id })`
-| Windows 11 Action Center toasts (`Notifications`) under a validated AUMID (`app_id`: 3–128 ASCII bytes, 2–4 dot-separated segments).
+| `Grants.notifications`
+| `{ app_id }`: Windows 11 Action Center toasts (`Notifications`) under a validated AUMID (`app_id`: 3–128 ASCII bytes, 2–4 dot-separated segments).
 | Every `Notifications` call returns `NotGranted`; WinRT toast APIs are stripped.
 
 | `Grants.print`
 | User-confirmed native Windows printing (`Print.scene`, `Print.pages`) via WinRT `IPrintManagerInterop` native preview (`NativePreview`) or `PrintDlgExW` (`DirectDialog`).
 | Every `Print` call returns `NotGranted`; `comdlg32.dll`, `PrintDlgExW`, and `StartDocW` are stripped.
 
-| `Grants.single_instance({ app_id })`
-| Single running instance per Windows user session for a validated `app_id`, forwarding subsequent launches to `SingleInstance.activations`.
-| `SingleInstance.activations` returns `NotGranted`; `CreateMutexExW` and `AllowSetForegroundWindow` are stripped.
+| `Grants.single_instance`
+| `{ app_id }`: Single running instance per Windows user session for a validated `app_id`, forwarding subsequent launches to `SingleInstance.activations`.
+| Activation watches return `NotGranted`; `CreateMutexExW` and foreground-handoff APIs are stripped.
 |===
 
 New platform capabilities follow the same rule: each distinct authority gets its own narrow grant instead of widening an existing one (for example, `Grants.clipboard` covers writing to the clipboard only, while `Grants.clipboard_read` is a separate opt-in grant for watching and reading what the user copied from other apps, as demonstrated in `examples/clipboard-history`). Keep `grants` written as literals in committed source; see xref:apps.adoc#grants-and-variants[Keep grants in the source] for switching between dev and release lists using compile-time variants.
@@ -150,40 +150,40 @@ Separating these contexts protects two invariants: UI turns never block on socke
 
 [cols="3,1,1,1,1",options="header"]
 |===
-| Effect class | Startup | Page turn | Preparation | Worker task
+| Effect class | Startup | Page turn | Prep | Worker
 
 | Feature registration (`Grants`)
 | Allowed
-| `WrongContext`
-| `WrongContext`
-| `WrongContext`
+| Denied
+| Denied
+| Denied
 
-| Job file effects (`file.contents!`, `Files.build!`)
-| `WrongContext`
-| `WrongContext`
+| Job file effects (`contents!`, `Files.build!`)
+| Denied
+| Denied
 | Allowed
 | Allowed
 
-| Job clocks and entropy (`System.now_ms!`, `System.monotonic_ms!`, `System.random_bytes!`)
-| `WrongContext`
-| `WrongContext`
-| `WrongContext`
+| Clocks and entropy (`System` jobs)
+| Denied
+| Denied
+| Denied
 | Allowed
 
 | Waiting effects (`System.sleep!`, `Cmd`)
-| `WrongContext`
-| `WrongContext`
-| `WrongContext`
+| Denied
+| Denied
+| Denied
 | Allowed
 
 | TCP and TLS (`Tcp`)
-| `WrongContext`
-| `WrongContext`
-| `WrongContext`
+| Denied
+| Denied
+| Denied
 | Allowed
 |===
 
-Every hosted call checks its caller context first, before checking grants, resolving DNS, touching sockets, or consulting spec fixtures. Two platform-wide fault codes keep error handling uniform across modules:
+Every denied cell above fails with `WrongContext` (`254`). Every hosted call checks its caller context first, before checking grants, resolving DNS, touching sockets, or consulting spec fixtures. Two platform-wide fault codes keep error handling uniform across modules:
 
 * `WrongContext` (byte `254`): the call ran in a disallowed context. Nothing happened.
 * `NotGranted` (byte `253`): the feature was not granted in `grants` or the target is outside the sealed allowlist. Nothing happened. Every platform-owned capability module (`Files`, `Clipboard`, `Cmd`, `Tcp`, `Worker`, `Notifications`, `Print`, `SingleInstance`) uses `NotGranted` uniformly for missing grants, keeping `NotAllowed` strictly for missing user-gesture authority and `Unavailable` for OS/runtime failures. (`Engine.http` is the single exception because its `HttpFailure` error union is defined upstream in `roc-signals`, so denied origins answer `Network(Str)`.)
@@ -197,7 +197,7 @@ Both network grants cap their allowlist at 64 entries and reject malformed entri
 
 [cols="2,3,3",options="header"]
 |===
-| Property | `Grants.http({ origins })` | `Grants.tcp({ endpoints })`
+| Property | `Grants.http` | `Grants.tcp`
 
 | Call site
 | UI page effect (`Engine.http`)
