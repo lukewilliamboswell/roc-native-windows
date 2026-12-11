@@ -25,7 +25,7 @@ This creates the reading-list starter and writes `dist/my-app-x64mingw.msi`. Bui
 
 ## Examples
 
-Select a recording to open its example folder. [Run the examples on Windows](docs/contributing.adoc#verify-native-windows).
+Select a preview to open its example folder. [Run the examples on Windows](docs/contributing.adoc#verify-native-windows).
 
 <table>
   <tr>
@@ -60,6 +60,23 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       <a href="examples/appearance/"><img src="docs/images/appearance.gif" width="100%" alt="Appearance switches between light and dark mode and the example themes"></a><br>
       <a href="examples/appearance/"><strong>Appearance</strong></a><br>
       Switch mode and theme and watch the window restyle.
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="examples/operating-review/"><img src="docs/images/operating-review.png" width="100%" alt="Trace a freight overrun from the forecast to operating profit."></a><br>
+      <a href="examples/operating-review/"><strong>Operating Review</strong></a><br>
+      Trace a freight overrun from the forecast to operating profit.
+    </td>
+    <td width="33%" valign="top">
+      <a href="examples/portfolio-review/"><img src="docs/images/portfolio-review.png" width="100%" alt="Follow 3,100 parcels through two depots and inspect a selected route."></a><br>
+      <a href="examples/portfolio-review/"><strong>Portfolio Review</strong></a><br>
+      Follow 3,100 parcels through two depots and inspect a selected route.
+    </td>
+    <td width="33%" valign="top">
+      <a href="examples/service-operations/"><img src="docs/images/service-operations.png" width="100%" alt="Trace a stock recount and the hand-off to dispatch."></a><br>
+      <a href="examples/service-operations/"><strong>Service Operations</strong></a><br>
+      Trace a stock recount and the hand-off to dispatch.
     </td>
   </tr>
 </table>
