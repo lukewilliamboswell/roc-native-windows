@@ -1375,6 +1375,76 @@ pub struct JobInputHostRandomArgs {
     pub arg0: u64,
 }
 
+/// Arguments for PtyHost.kill!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PtyHostKillArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for PtyHost.read!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PtyHostReadArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for PtyHost.resize!
+/// Roc signature: U64, U16, U16 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PtyHostResizeArgs {
+    pub arg0: u64,
+    pub arg1: u16,
+    pub arg2: u16,
+}
+
+/// Arguments for PtyHost.spawn!
+/// Roc signature: U64, List(U8), U16, U16 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PtyHostSpawnArgs {
+    pub arg0: u64,
+    pub arg1: RocListWith<u8, false>,
+    pub arg2: u16,
+    pub arg3: u16,
+}
+
+/// Arguments for PtyHost.wait!
+/// Roc signature: U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PtyHostWaitArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for PtyHost.write!
+/// Roc signature: U64, List(U8) => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PtyHostWriteArgs {
+    pub arg0: u64,
+    pub arg1: RocListWith<u8, false>,
+}
+
+/// Arguments for PtyHost.writer!
+/// Roc signature: U64, U64 => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PtyHostWriterArgs {
+    pub arg0: u64,
+    pub arg1: u64,
+}
+
 /// Arguments for StreamHost.emit!
 /// Roc signature: List(U8) => List(U8)
 /// Refcounted fields are owned by the hosted function.
@@ -1579,7 +1649,7 @@ impl AnonStruct7a0276c81cf30b48 {
     /// `self` must own one live Roc reference for each refcounted field.
     pub unsafe fn decref(self, roc_host: &RocHost) {
         let value = self;
-        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type24), roc_host); }
+        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type29), roc_host); }
         unsafe { value.out.decref(roc_host); }
     }
 
@@ -1659,7 +1729,7 @@ impl AnonStructF29a1b847614096c {
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type32(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type37(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
@@ -1670,11 +1740,11 @@ pub unsafe fn decref_list_of_box_of_type32(value: RocList<*mut u64>, roc_host: &
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type37(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type42(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
-extern "C" fn decref_box_payload_type24(data_ptr: *mut c_void, roc_host: *mut RocHost) {
+extern "C" fn decref_box_payload_type29(data_ptr: *mut c_void, roc_host: *mut RocHost) {
     if data_ptr.is_null() || roc_host.is_null() {
         return;
     }
@@ -1810,6 +1880,52 @@ unsafe extern "C" {
     /// Roc signature: U64 => List(U8)
     /// The result is owned by Roc: return exactly one owned reference.
     pub fn roc_job_random_bytes(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for PtyHost.kill!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_pty_kill(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for PtyHost.mint!
+    /// Roc signature: {} => Box(U64)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_pty_mint() -> *mut u64;
+
+    /// Hosted symbol for PtyHost.read!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_pty_read(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for PtyHost.resize!
+    /// Roc signature: U64, U16, U16 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_pty_resize(arg0: u64, arg1: u16, arg2: u16) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for PtyHost.spawn!
+    /// Roc signature: U64, List(U8), U16, U16 => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg1.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_pty_spawn(arg0: u64, arg1: RocListWith<u8, false>, arg2: u16, arg3: u16) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for PtyHost.wait!
+    /// Roc signature: U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_pty_wait(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for PtyHost.write!
+    /// Roc signature: U64, List(U8) => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg1.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_pty_write(arg0: u64, arg1: RocListWith<u8, false>) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for PtyHost.writer!
+    /// Roc signature: U64, U64 => List(U8)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_pty_writer(arg0: u64, arg1: u64) -> RocListWith<u8, false>;
 
     /// Hosted symbol for StreamHost.emit!
     /// Roc signature: List(U8) => List(U8)
@@ -1947,6 +2063,10 @@ unsafe extern "C" {
     /// Hosted symbol for GrantHost.print!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_print() -> u8;
+
+    /// Hosted symbol for GrantHost.pty!
+    /// Roc signature: {} => U8
+    pub fn roc_windows_register_pty() -> u8;
 
     /// Hosted symbol for GrantHost.single_instance!
     /// Roc signature: List(U8) => U8

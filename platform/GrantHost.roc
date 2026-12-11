@@ -49,6 +49,7 @@ GrantHost := [].{
 	## Takes the granted AppUserModelID: `ServiceWire.put_str([], app_id)`.
 	notifications! : List(U8) => U8
 	print! : () => U8
+	pty! : () => U8
 
 	## Takes the granted application identity: `ServiceWire.put_str([], app_id)`.
 	single_instance! : List(U8) => U8

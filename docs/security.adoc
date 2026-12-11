@@ -38,7 +38,8 @@ CI verifies dead-stripping directly on the PE import tables and symbol strings o
 
 * Without `Grants.http`, the binary has no static `winhttp.dll` import.
 * Without `Grants.tcp`, the binary has no static `ws2_32.dll`, `secur32.dll`, or `crypt32.dll` imports.
-* Without `Grants.cmd`, the binary contains no `CreateProcessW`, `CreateJobObjectW`, or `CreateNamedPipeW` references.
+* Without `Grants.pty`, the linker strips `CreatePseudoConsole`, `ResizePseudoConsole` and `ClosePseudoConsole`.
+* Without either `Grants.cmd` or `Grants.pty`, the binary contains no `CreateProcessW`, `CreateJobObjectW`, or `CreateNamedPipeW` references.
 * Without `Grants.direct3d`, the binary has no static `d3d11.dll` import (the scene compositor loads DirectComposition dynamically at runtime and falls back to GDI when unavailable).
 * Without `Grants.print`, `Grants.tray`, `Grants.notifications`, `Grants.single_instance`, or `Grants.clipboard_read`, the binary strips `comdlg32.dll` / `PrintDlgExW` / `StartDocW`, `Shell_NotifyIconW`, `SetCurrentProcessExplicitAppUserModelID` / `ToastNotificationManager`, `CreateMutexExW` / `AllowSetForegroundWindow`, and clipboard listener/reader code respectively.
 
@@ -99,7 +100,11 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 
 | `Grants.cmd`
 | Running external programs from worker tasks (`Cmd`). Unbounded: no allowlist; any dependency in a worker task can run any program as the current user.
-| Every `Cmd` call returns `NotGranted` (`253`); process-spawning imports are stripped.
+| `Cmd` launches return `NotGranted` (`253`).
+
+| `Grants.pty`
+| Any dependency can start an interactive program as the current user from a worker task. Treat untrusted terminal input as code when the program is a shell.
+| `Pty.spawn!` returns `NotGranted` (`253`).
 
 | `Grants.tcp`
 | `{ endpoints }`: Worker-task TCP and TLS connections (`Tcp`) to the listed `Exact`, `AnyHostOn`, or `AnyEndpoint` targets (at most 64).
@@ -134,6 +139,9 @@ App code cannot manufacture a file or folder handle from a string. Users mint ha
 
 TOCTOU-safe Save As destinations::
 When the user confirms a Save As dialog (`Ui.save_button` or `Files.save_file`), the host binds a `Destination` inside the Shell dialog's `OnFileOk` callback before the dialog closes (`host/src/effects/pickers.rs`). If the chosen file already exists, the host opens a handle to it, checks that it has a single hard link, and prompts for overwrite confirmation while holding that handle so the target cannot be swapped underneath. If the file is new, the host holds the open parent directory handle, checks before writing that the parent directory's file identity has not changed, and creates the target exclusively (`FILE_CREATE`), refusing to overwrite a file that appeared in the gap. Inline `Files.save_file` payloads (`Bytes` / `Text`) are bounded to 64 MiB while `File` payloads stream off the UI thread.
+
+Interactive sessions (`Pty.Session`, `Pty.Control`)::
+Both handles move between jobs. Calling `session.writer!()` once transfers input and resize to a control so one job can type while another reads. Dropping the session ends the shell and its descendants even when the control survives. An app can hold 128 session and control handles in total, with at most 64 per job.
 
 Movable exclusive handles (`Tcp.Connection`, `Cmd.Process`)::
 A live connection or child process lives in the host's typed handle heap (`host-handles`), while Roc holds an opaque token. Sending a `Tcp.Connection` or `Cmd.Process` between the UI page and a worker task moves ownership: the receiver gets a fresh handle slot and the sender's copy becomes dead (`Closed`). Two holders never use the same socket or pipe concurrently. Dropping the last reference, stopping the job, or closing the app closes the connection (sending TLS `close_notify` first) or terminates the child process tree through its nested Windows job object. Sending an `Engine.File` copies shared read access instead, and exclusive handles cannot be sent to a `Worker.preparation` whose cached state outlives one request.
@@ -170,7 +178,7 @@ Separating these contexts protects two invariants: UI turns never block on socke
 | Denied
 | Allowed
 
-| Waiting effects (`System.sleep!`, `Cmd`)
+| Waiting effects (`System.sleep!`, `Cmd`, `Pty`)
 | Denied
 | Denied
 | Denied
@@ -259,7 +267,7 @@ Fixed host caps bound origins and endpoints (64), open files (4,096 process-wide
 === What grants do not protect against
 
 Shared authority inside a granted app::
-Grants are app-wide, not per-package. Once an app grants `Grants.cmd`, any dependency running in a worker task can start any program with the current user's Windows rights. Once an app grants `Grants.files`, any code in the app can call `Files.open_file_at` or `Files.open_folder_at`, or operate on a `Files.Folder` the user picked. Once an app grants `Grants.http` for an origin, any dependency can send requests to that origin.
+Grants are app-wide, not per-package. Once an app grants `Grants.cmd` or `Grants.pty`, any dependency running in a worker task can start any program with the current user's Windows rights. Once an app grants `Grants.files`, any code in the app can call `Files.open_file_at` or `Files.open_folder_at`, or operate on a `Files.Folder` the user picked. Once an app grants `Grants.http` for an origin, any dependency can send requests to that origin.
 
 OS process sandboxing::
 `roc-native-windows` is not a Windows AppContainer, restricted token, or virtualization sandbox. Ordinary Windows account privileges, NTFS ACLs, firewall rules, and endpoint security policies still govern the process. Deployments that require OS-enforced isolation must run the executable inside an AppContainer or restricted user environment.
@@ -283,4 +291,4 @@ Pass individual object capabilities to helpers and workers::
 Design helper modules and worker tasks to accept a single `Engine.File`, `Files.Folder`, or `Tcp.Connection` as an argument so they do not open paths or dial hosts on their own. A worker task handed one `Engine.File` can read only that file, and a task handed a `Tcp.Connection` can talk only to the already-verified peer.
 
 Audit `grants` and `ProgramProps` in code review::
-Treat edits to `grants` in `src/main.roc`, `ProgramProps` (`env_vars`, `url_schemes`, `launch_files`), and new package dependencies as security-sensitive changes. When a PR adds `Grants.cmd` or a wildcard TCP endpoint, verify that no narrower capability or user-confirmed picker covers the workflow, and review the app's dependencies as code that can invoke those grants.
+Treat edits to `grants` in `src/main.roc`, `ProgramProps` (`env_vars`, `url_schemes`, `launch_files`), and new package dependencies as security-sensitive changes. When a PR adds `Grants.cmd`, `Grants.pty` or a wildcard TCP endpoint, verify that no narrower capability or user-confirmed picker covers the workflow, and review the app's dependencies as code that can invoke those grants.

@@ -78,6 +78,12 @@ Grants := [].{
 	cmd : Grant
 	cmd = GrantHost.grant(GrantHost.cmd!)
 
+	## Run interactive programs in a Windows pseudoconsole from worker tasks.
+	## Every package the app uses can run arbitrary programs as the current
+	## user. Grant this only to apps whose dependencies you trust.
+	pty : Grant
+	pty = GrantHost.grant(GrantHost.pty!)
+
 	## Let worker tasks open TCP connections (`Tcp`) to the `endpoints`
 	## listed, and no others. Use the narrowest form that fits:
 	##
