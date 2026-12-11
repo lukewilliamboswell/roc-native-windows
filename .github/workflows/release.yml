@@ -9,6 +9,7 @@ on:
       - scripts/release.roc
       - scripts/release_evidence.roc
       - scripts/release_notes.roc
+      - scripts/serve.roc
       - tests/accessibility/installer.ps1
       - tests/accessibility/standalone.ps1
   workflow_dispatch:
@@ -236,7 +237,11 @@ jobs:
           $port = $stamped.Matches[0].Groups[1].Value
           $url = "http://127.0.0.1:$port/$($tools[0].Name)"
           $log = Join-Path $env:RUNNER_TEMP 'preview-server.log'
-          $server = Start-Process -FilePath python -ArgumentList @('-I', '-m', 'http.server', $port, '--bind', '127.0.0.1', '--directory', $release) `
+          # Build the loopback server first, so the wait below covers only its start.
+          $serve = Join-Path $env:RUNNER_TEMP 'serve.exe'
+          roc build scripts/serve.roc "--output=$serve"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not build scripts/serve.roc.' }
+          $server = Start-Process -FilePath $serve -ArgumentList @($release, '--port', $port) `
             -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
           try {
             $ready = $false
