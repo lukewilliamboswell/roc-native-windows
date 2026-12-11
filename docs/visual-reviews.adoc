@@ -169,7 +169,9 @@ A required label that cannot fit stays in the plan with an error.
 Increase the size or reserve a text column before saving.
 Keep dense line and scatter charts in their column representation.
 
-Use `Viz.svg(plan)` for light output or `Viz.scene(plan, palette)` with `Charts.Core.emit_svg` for an explicit palette and scale.
+Use `Viz.svg(plan)` for light output or `Viz.scene_for(plan, facts)` for a complete light, dark or High Contrast palette, including geographic features.
+Pass the returned scene to `Charts.Core.emit_svg` with `{ output_scale: 2 }` for twice the resolution.
+Use `Viz.scene(plan, palette)` to set custom chart colors on a light map.
 SVG includes the supplied rows and business keys as metadata.
 Pass only public values.
 Replan for different page proportions.

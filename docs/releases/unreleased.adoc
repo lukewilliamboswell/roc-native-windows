@@ -20,8 +20,9 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   `Plots.small_multiples` for aligned panels.
 * SVG can include ordered rows and keys. Filter sensitive data before building
   the plan. `Viz.reflow` prioritizes required labels and offers a table
-  fallback. Native scenario tests can exercise F6 and Shift+F6.
-
+  fallback. Use `System.measure_labels!` in a worker to measure a batch
+  with the Windows UI fonts. `Viz.scene_for` uses the requested theme
+  for maps and charts. Native scenario tests can exercise F6 and Shift+F6.
 
 * Use `Viz.view` to display a plan on a retained Canvas, share a selection
   by business key and export the same geometry with `Viz.svg`. Supply label
@@ -36,8 +37,8 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
 
 * `Evidence.evaluate` checks keyed calculations and tracks estimates.
   Freeze a report with `Reports.freeze` before exporting CSV, PDF, Excel or
-  Word. Excel reports can include editable charts or connected shapes. The platform includes the Roc spreadsheet, document and ZIP
-  adapters. Your app only needs to import `pf.Reports`. Source references
+  Word. Excel reports can include editable charts or connected shapes.
+  The platform includes the Roc spreadsheet, document and ZIP adapters. Your app only needs to import `pf.Reports`. Source references
   are redacted by default.
 
 * The Reading List starter now uses https://github.com/lukewilliamboswell/roc-star[roc-star]

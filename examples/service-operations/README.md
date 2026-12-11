@@ -1,6 +1,6 @@
 # Service Operations
 
-Press F6 or Shift+F6 to move between the workflow diagram and the ordered details.
+The layout worker measures card titles and details in one `System.measure_labels!` call before routing connectors. Press F6 or Shift+F6 to move between the workflow diagram and the ordered details.
 
 From the repository root, run `blueprint run example -- service-operations`.
 Order #7184 is due by 10:00 UTC. A stock recount adds two hours and pushes

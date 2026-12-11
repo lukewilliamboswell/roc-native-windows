@@ -3,6 +3,7 @@ import Ui
 import Canvas
 import ChartCore
 import FluentTokens
+import SystemFacts
 import Geometry
 import MarkIds
 
@@ -348,28 +349,39 @@ Viz := [].{
 	svg : Plan -> Str
 	svg = |plan| ChartCore.emit_svg(Viz.scene(plan, FluentTokens.default_light.data_viz), {})
 
-	## Resolve tokens for a chosen output palette. Preparation and the live
-	## renderer do not build a VectorScene.
+	## Use the app's light, dark or high-contrast colors for marks and map features.
+	## Frame coordinates stay in DIPs. Set output_scale explicitly when writing SVG.
+	scene_for : Plan, SystemFacts -> ChartCore.VectorScene
+	scene_for = |plan, facts| {
+		theme = FluentTokens.derive(facts)
+		render(plan, theme.data_viz, theme.map)
+	}
+
+	## Use custom chart colors with the default map theme. Use scene_for
+	## when geographic features also need to follow system colors.
 	scene : Plan, Canvas.DataVizTokens -> ChartCore.VectorScene
-	scene = |plan, palette| {
-		var $items = []
-		for kind in paint_order {
-			for m in plan.marks {
-				if layer_key(m) == kind {
-					$items = $items.append(vector_item(m, palette))
-				}
+	scene = |plan, palette| render(plan, palette, FluentTokens.default_light.map)
+}
+
+render : Viz.Plan, Canvas.DataVizTokens, FluentTokens.MapTokens -> ChartCore.VectorScene
+render = |plan, palette, geo| {
+	var $items = []
+	for kind in paint_order {
+		for m in plan.marks {
+			if layer_key(m) == kind {
+				$items = $items.append(vector_item(m, palette, geo))
 			}
 		}
-		ChartCore.VectorScene.{
-			width: plan.width,
-			height: plan.height,
-			title: plan.title,
-			description: plan.description,
-			columns: plan.columns,
-			metadata: plan.rows.map(|r| { key: r.key, label: r.label, cells: r.cells }),
-			background: SolidBg(palette.paper),
-			items: $items,
-		}
+	}
+	ChartCore.VectorScene.{
+		width: plan.width,
+		height: plan.height,
+		title: plan.title,
+		description: plan.description,
+		columns: plan.columns,
+		metadata: plan.rows.map(|r| { key: r.key, label: r.label, cells: r.cells }),
+		background: SolidBg(palette.paper),
+		items: $items,
 	}
 }
 
@@ -397,27 +409,27 @@ layer_key = |m| match m.shape {
 	}
 }
 
-color : Str, Canvas.DataVizTokens -> Canvas.Rgba
-color = |token, palette| {
+color : Str, Canvas.DataVizTokens, FluentTokens.MapTokens -> Canvas.Rgba
+color = |token, palette, geo| {
 	(name, alpha) = match token.split_first("*") {
 		Ok({ before, after }) => (before, (F32.from_str(after) ?? 1.0).max(0).min(1))
 		Err(_) => (token, 1.0)
 	}
-	c = base_color(name, palette)
+	c = base_color(name, palette, geo)
 	{ ..c, a: (c.a.to_f32() * alpha).round_to_i64_try().map_ok(|v| v.to_u8_wrap()) ?? c.a }
 }
 
-base_color : Str, Canvas.DataVizTokens -> Canvas.Rgba
-base_color = |token, palette| match token {
-	"@map.land" => FluentTokens.default_light.map.land
-	"@map.water" => FluentTokens.default_light.map.water
-	"@map.land.stroke" => FluentTokens.default_light.map.land_stroke
-	"@map.separator" => FluentTokens.default_light.map.separator
-	"@map.selection" => FluentTokens.default_light.map.selection
-	"@map.label" => FluentTokens.default_light.map.label
-	"@map.label.halo" => FluentTokens.default_light.map.label_halo
-	"@map.scalebar.bg" => FluentTokens.default_light.map.scalebar_bg
-	"@map.scalebar.ink" => FluentTokens.default_light.map.scalebar_ink
+base_color : Str, Canvas.DataVizTokens, FluentTokens.MapTokens -> Canvas.Rgba
+base_color = |token, palette, geo| match token {
+	"@map.land" => geo.land
+	"@map.water" => geo.water
+	"@map.land.stroke" => geo.land_stroke
+	"@map.separator" => geo.separator
+	"@map.selection" => geo.selection
+	"@map.label" => geo.label
+	"@map.label.halo" => geo.label_halo
+	"@map.scalebar.bg" => geo.scalebar_bg
+	"@map.scalebar.ink" => geo.scalebar_ink
 	"@viz.paper" => palette.paper
 	"@viz.gridline" => palette.gridline
 	"@viz.axis" => palette.axis
@@ -446,9 +458,9 @@ base_color = |token, palette| match token {
 polygon : List(Viz.Point) -> List(Geometry.PathEl)
 polygon = |points| points.map_with_index(|p, i| if (i == 0) MoveTo(p.x, p.y) else LineTo(p.x, p.y)).append(Close)
 
-vector_item : Viz.Mark, Canvas.DataVizTokens -> ChartCore.VectorItem
-vector_item = |m, palette| {
-	ink = color(m.token, palette)
+vector_item : Viz.Mark, Canvas.DataVizTokens, FluentTokens.MapTokens -> ChartCore.VectorItem
+vector_item = |m, palette, geo| {
+	ink = color(m.token, palette, geo)
 	paint = ChartCore.VectorPaint.{ fill: SolidFill(ink) }
 	match m.shape {
 		Box(b) => VRect({ x: b.x, y: b.y, w: b.w, h: b.h, paint })
@@ -862,4 +874,20 @@ expect {
 	second = index_plan({ ..plan, marks: [b, a] })
 	id = first.entries.first().map_ok(|entry| entry.id) ?? 0
 	hash_key(a.key) == hash_key(b.key) and resolve_hit(second.picks, "dots", id) == Ok(Entity("Aa")) and resolve_hit(first.picks, "boxes", id) == Err(UnknownMark)
+}
+
+## Forced colors change the map palette. A twofold output scale keeps all logical coordinates.
+expect {
+	ink = SystemFacts.rgb(20, 30, 40)
+	paper = SystemFacts.rgb(249, 250, 251)
+	hc = SystemFacts.ContrastPalette.{ window: paper, window_text: ink, highlight: ink, highlight_text: paper, button: paper, button_text: ink, hotlight: ink, gray_text: ink }
+	facts = { ..SystemFacts.default_light, high_contrast: HighContrast(hc), dpi_scale: 2 }
+	plan = Viz.Plan.{ title: "District", width: 240, height: 160, marks: [{ shape: Box({ x: 24, y: 10, w: 40, h: 20 }), token: "@map.land" }] }
+	light = Viz.scene_for(plan, SystemFacts.default_light)
+	dark = Viz.scene_for(plan, SystemFacts.default_dark)
+	high = Viz.scene_for(plan, facts)
+	one = ChartCore.emit_svg(high, {})
+	two = ChartCore.emit_svg(high, { output_scale: 2 })
+	ChartCore.emit_svg(light, {}) != ChartCore.emit_svg(dark, {}) and one != Viz.svg(plan)
+		and two.contains("width=\"480\" height=\"320\" viewBox=\"0 0 240 160\"") and two.contains("x=\"24\" y=\"10\"")
 }
