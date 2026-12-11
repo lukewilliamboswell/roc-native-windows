@@ -1,4 +1,6 @@
 import DiagramLayout
+import DiagramStrategy
+import DiagramSchedule
 import DiagramGraph
 import Viz
 
@@ -70,7 +72,7 @@ Diagrams := [].{
 				"${relation} ${node.label}"
 			}
 			text = if branch.disclosure == Closed {
-				"▸ ${label}"
+				"+ ${label}"
 			} else {
 				label
 			}
@@ -289,22 +291,26 @@ Diagrams := [].{
 				Start => "Start"
 				End => "End"
 			}
-			label = match vertex.role {
-				Decision => "◇ ${vertex.label}"
-				Merge => "⊕ ${vertex.label}"
-				State => "○ ${vertex.label}"
-				Start => "● ${vertex.label}"
-				End => "◎ ${vertex.label}"
-				Step => vertex.label
-			}
+			label = vertex.label
 			selected = marked.contains(vertex.key)
 			display = if selected {
-				"› ${label}"
+				"> ${label}"
 			} else {
 				label
 			}
 			description = Str.join_with([role, vertex.label, vertex.detail, vertex.owner].drop_if(Str.is_empty), ", ")
 			$marks = card_marks($marks, { key: vertex.key, label: display, description, detail: vertex.detail, rect: station.rect, token: if (selected) "@viz.2*0.35" else "@viz.1*0.15" })
+			if vertex.role != Step {
+				r = station.rect
+				x = (r.x + 10.0).to_f32_wrap()
+				y = (r.y + 10.0).to_f32_wrap()
+				glyph = match vertex.role {
+					Decision => Polygon([{ x: x - 5.0, y }, { x, y: y - 5.0 }, { x: x + 5.0, y }, { x, y: y + 5.0 }])
+					Merge => Box(Viz.Rect.{ x: x - 4.0, y: y - 4.0, w: 8.0, h: 8.0 })
+					_ => Dot({ x, y, r: 4.0 })
+				}
+				$marks = $marks.append(Viz.Mark.{ shape: glyph, token: "@viz.label" })
+			}
 			$rows = $rows.append(Viz.Row.{ key: vertex.key, label: vertex.label, cells: [role, vertex.owner, vertex.detail] })
 		}
 		for link in placed.links {
@@ -358,6 +364,214 @@ Diagrams := [].{
 		)
 		Viz.Plan.{ title: props.title, width: placed.width.to_f32_wrap(), height: placed.height.to_f32_wrap(), revision: props.revision, description: "${placed.cards.len().to_str()} steps and ${placed.links.len().to_str()} links. Dashed arrows show return paths or secondary relationships.", rows: $rows, columns: ["Role", "Owner", "Detail"], marks: $marks, issues }
 	}
+
+	## Map each step to the lane named by its owner. Return links travel
+	## against source order. Use the rows to offer a matching owner list.
+	SwimlaneProps := {
+		title : Str,
+		nodes : List(DiagramGraph.Vertex),
+		edges : List(DiagramGraph.Edge),
+		highlight : List(Str) ?? [],
+		revision : U64 ?? 0,
+	}
+
+	swimlanes : SwimlaneProps -> Try(Viz.Plan, Error)
+	swimlanes = |props| {
+		result = DiagramGraph.swimlanes({ nodes: props.nodes, edges: props.edges })?
+		Ok(drawing(result, { title: props.title, highlight: props.highlight, revision: props.revision }))
+	}
+
+	## A container key names a team or subsystem. Cards reference their
+	## innermost group by owner. Leave it blank to place a card at the root.
+	ArchitectureProps := {
+		title : Str,
+		nodes : List(DiagramGraph.Vertex),
+		edges : List(DiagramGraph.Edge),
+		groups : List(DiagramGraph.Container),
+		direction : DiagramLayout.Direction ?? LeftToRight,
+		highlight : List(Str) ?? [],
+		revision : U64 ?? 0,
+	}
+
+	architecture : ArchitectureProps -> Try(Viz.Plan, Error)
+	architecture = |props| {
+		result = DiagramGraph.architecture({ nodes: props.nodes, edges: props.edges }, { groups: props.groups, direction: props.direction })?
+		Ok(drawing(result, { title: props.title, highlight: props.highlight, revision: props.revision }))
+	}
+
+	## Use a fixed seed for reproducible force placement. A collapsed
+	## owner replaces its members with one card and counts each node once.
+	NetworkProps := {
+		title : Str,
+		nodes : List(DiagramGraph.Vertex),
+		edges : List(DiagramGraph.Edge),
+		collapsed : List(Str) ?? [],
+		seed : U32 ?? 0,
+		iterations : U64 ?? 64,
+		highlight : List(Str) ?? [],
+		revision : U64 ?? 0,
+	}
+
+	network : NetworkProps -> Try(Viz.Plan, Error)
+	network = |props| {
+		input = { nodes: props.nodes, edges: props.edges }
+		graph = if props.collapsed.is_empty() {
+			input
+		} else {
+			DiagramGraph.collapse(input, props.collapsed)?
+		}
+		result = DiagramGraph.network(graph, { seed: props.seed, iterations: props.iterations })?
+		Ok(drawing(result, { title: props.title, highlight: props.highlight, revision: props.revision }))
+	}
+
+	## Project an existing layout into a second view with no text or
+	## edge labels. The viewport rectangle uses plan coordinates. Link
+	## the selection to the main view to jump by the original card key.
+	minimap : DiagramGraph.Drawing, { title : Str, visible : Viz.Rect } -> Viz.Plan
+	minimap = |placed, props| {
+		var $marks = []
+		for link in placed.links {
+			if link.points.len() > 1 {
+				$marks = $marks.append(path_mark(link.points, { token: "@viz.axis", stroke: 1.0 }))
+			}
+		}
+		for card in placed.cards {
+			rect = card.rect
+			$marks = $marks.append(
+				Viz.Mark.{
+					key: card.vertex.key,
+					label: card.vertex.label,
+					shape: Box({ x: rect.x.to_f32_wrap(), y: rect.y.to_f32_wrap(), w: rect.w.to_f32_wrap(), h: rect.h.to_f32_wrap() }),
+				},
+			)
+		}
+		{ x, y, w, h } = props.visible
+		border = Viz.Mark.{ shape: Line([{ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h }, { x, y }]), token: "@viz.negative", stroke: 2.0 }
+		Viz.Plan.{ title: props.title, width: placed.width.to_f32_wrap(), height: placed.height.to_f32_wrap(), marks: $marks.append(border), columns: ["Owner"], rows: placed.cards.map(|c| Viz.Row.{ key: c.vertex.key, label: c.vertex.label, cells: [c.vertex.owner] }) }
+	}
+
+	## A sequence is already in chronological order. Set a time string to
+	## show local timestamps or leave it blank for ordinal event numbers.
+	Participant : { key : Str, label : Str }
+	Message := { key : Str, source : Str, target : Str, label : Str, time : Str ?? "", style : [Call, Reply] ?? Call }
+	SequenceProps := { title : Str, participants : List(Participant), messages : List(Message), revision : U64 ?? 0 }
+
+	## Lifelines follow participant order. Arrows preserve message direction
+	## and calls back to the same participant have their own return loop.
+	sequence : SequenceProps -> Try(Viz.Plan, Error)
+	sequence = |props| {
+		if props.participants.is_empty() or props.participants.len() > 512 or props.messages.len() > 8192 {
+			return Err(TooLarge)
+		}
+		var $width = 122.F32
+		var $rail = 40.F32
+		for actor in props.participants {
+			$width = $width.max(Viz.measure(actor.label, 13.0) + 36.0)
+		}
+		for msg in props.messages {
+			$width = $width.max(Viz.measure(msg.label, 12.0) + 40.0)
+			$rail = $rail.max(Viz.measure(msg.time, 11.0) + 24.0)
+		}
+		if $width > 8192 or $rail > 8192 {
+			return Err(BadMetrics(props.title))
+		}
+		height = props.messages.len().to_f32() * 58.0 + 76.0
+		var $marks = []
+		var $keys = Set.empty()
+		var $locations = Dict.empty()
+		var $x = $rail + $width * 0.5
+		for actor in props.participants {
+			if actor.key.is_empty() {
+				return Err(EmptyKey)
+			}
+			if $keys.contains(actor.key) {
+				return Err(DuplicateKey(actor.key))
+			}
+			$keys = $keys.insert(actor.key)
+			$locations = $locations.insert(actor.key, $x)
+			x = $x
+			$marks = $marks.append(Viz.Mark.{ shape: Line([{ x, y: 40.0 }, { x, y: height - 10.0 }]), token: "@viz.axis", dash: [4.0, 4.0] })
+				.append(Viz.Mark.{ shape: Box({ x: x - $width * 0.5 + 4.0, y: 6.0, w: $width - 8.0, h: 34.0 }), key: actor.key, label: actor.label, token: "@viz.1*0.16" })
+				.append(Viz.Mark.{ shape: Text({ x, y: 23.0, text: actor.label, size: 13.0 }), token: "@viz.label" })
+			$x = $x + $width
+		}
+		var $rows = []
+		for msg in props.messages {
+			if msg.key.is_empty() {
+				return Err(EmptyKey)
+			}
+			if $keys.contains(msg.key) {
+				return Err(DuplicateKey(msg.key))
+			}
+			$keys = $keys.insert(msg.key)
+			left = $locations.get(msg.source) ? |_| MissingNode(msg.source)
+			right = $locations.get(msg.target) ? |_| MissingNode(msg.target)
+			y = $rows.len().to_f32() * 58.0 + 79.0
+			stamp = if msg.time.is_empty() {
+				($rows.len() + 1).to_str()
+			} else {
+				msg.time
+			}
+			x = left.to_f64()
+			end = right.to_f64()
+			h = y.to_f64()
+			points = if left == right {
+				[{ x, y: h }, { x: x + 34, y: h }, { x: x + 34, y: h + 20 }, { x, y: h + 20 }]
+			} else {
+				[{ x, y: h }, { x: end, y: h }]
+			}
+			token = if msg.style == Call {
+				"@viz.1"
+			} else {
+				"@viz.2"
+			}
+			style = if msg.style == Call {
+				"Call"
+			} else {
+				"Reply"
+			}
+			path = path_mark(points, { token, dash: if (msg.style == Call) [] else [5.0, 3.0] })
+			$marks = $marks.append({ ..path, key: msg.key, label: "${stamp} ${msg.source} → ${msg.target} ${msg.label}" })
+				.append(Viz.Mark.{ shape: Text({ x: 8.0, y: y - 4.0, anchor: Left, text: stamp, size: 11.0 }), token: "@viz.label" })
+				.append(Viz.Mark.{ shape: Text({ x: (left + right) * 0.5, y: y - 12.0, text: msg.label }), token: "@viz.label" })
+			$marks = arrow($marks, { points, token })
+			$rows = $rows.append(Viz.Row.{ key: msg.key, label: msg.label, cells: [stamp, msg.source, msg.target, style] })
+		}
+		Ok(
+			Viz.Plan.{ title: props.title, width: $x - $width * 0.5 + 10.0, height, revision: props.revision, marks: $marks, description: "Ordered hand-offs. Replies use dashed arrows.", columns: ["When", "From", "To", "Message"], rows: $rows },
+		)
+	}
+
+	## Workday arithmetic and typed milestone or task inputs.
+	Schedule : DiagramSchedule
+
+	## Plot tasks and milestones in UTC, with optional weekend and holiday
+	## compression. An early start produces a warning on its dependency.
+	roadmap : DiagramSchedule.Props -> Try(Viz.Plan, Error)
+	roadmap = DiagramSchedule.roadmap
+
+	## Qualitative data for comparisons, ecosystems and exact set intersections.
+	Strategy : DiagramStrategy
+
+	## Show transitions between two named states, one row per change.
+	changes : DiagramStrategy.Changes -> Try(Viz.Plan, Error)
+	changes = DiagramStrategy.changes
+
+	## Compare text columns. An incomplete row reports its business key.
+	matrix : DiagramStrategy.Matrix -> Try(Viz.Plan, Error)
+	matrix = DiagramStrategy.matrix
+
+	## Compare capability coverage by team or product.
+	capabilities : DiagramStrategy.Capabilities -> Try(Viz.Plan, Error)
+	capabilities = DiagramStrategy.capabilities
+
+	## Group names into ordered ecosystem columns.
+	ecosystem : DiagramStrategy.Ecosystem -> Try(Viz.Plan, Error)
+	ecosystem = DiagramStrategy.ecosystem
+
+	## Two or three sets with exact membership counts and schematic circles.
+	overlaps : DiagramStrategy.Ecosystem -> Try(Viz.Plan, Error)
+	overlaps = DiagramStrategy.overlaps
 
 }
 
@@ -473,6 +687,19 @@ expect {
 		edges: [{ key: "ab", source: "a", target: "b" }, { key: "ba", source: "b", target: "a", kind: Feedback }],
 	}) {
 		Ok(plan) => plan.rows.len() == 4 and plan.marks.any(|mark| mark.key == "ba" and !mark.dash.is_empty())
+		Err(_) => Bool.False
+	}
+}
+
+## A self-call consumes exactly one row and leaves other lifelines in place.
+expect {
+	match Diagrams.sequence({ title: "Retry", participants: [{ key: "a", label: "A" }], messages: [{ key: "retry", source: "a", target: "a", label: "Retry" }] }) {
+		Ok(plan) => plan.rows.len() == 1 and plan.marks.any(
+			|mark| match mark.shape {
+				Line(points) => mark.key == "retry" and points.len() == 4
+				_ => Bool.False
+			},
+		)
 		Err(_) => Bool.False
 	}
 }

@@ -1,5 +1,7 @@
 import DiagramLayout
 import layout.Layered
+import layout.Constrained
+import layout.ForceLayout
 import layout.Route
 import layout.Geom
 
@@ -152,6 +154,267 @@ DiagramGraph := [].{
 			)
 		}
 	}
+
+	## The first occurrence of each owner determines lane order. Place
+	## hand-offs left to right. Declare a retry or other backward edge as
+	## Feedback, or point it to an earlier step in source order.
+	swimlanes : Input -> Try(Drawing, Error)
+	swimlanes = |graph| {
+		if graph.nodes.len() > 256 {
+			return Err(TooLarge)
+		}
+		indexed = index_graph(graph)?
+		var $height = 0.F64
+		var $label_width = 0.F64
+		for size in indexed.graph.nodes {
+			$height = $height.max(size.height)
+		}
+		band = $height + 64.0
+		var $owners = []
+		var $lane_ids = Dict.empty()
+		var $prior = Dict.empty()
+		var $rules = []
+		var $i = 0.U64
+		for node in graph.nodes {
+			owner = node.owner
+			if owner.is_empty() {
+				return Err(MissingOwner(node.key))
+			}
+			if $lane_ids.get(owner).is_err() {
+				$lane_ids = $lane_ids.insert(owner, $owners.len())
+				$owners = $owners.append(owner)
+				$label_width = $label_width.max(owner.to_utf8().len().to_f64() * 9.0 + 20.0)
+			}
+			lane = $lane_ids.get(owner) ? |_| MissingOwner(node.key)
+			y = lane.to_f64() * band + band * 0.5 + 8.0
+			$rules = $rules.append(Inside({ axis: Y, nodes: [$i], low: y, high: y }))
+			match $prior.get(owner) {
+				Ok(first) => {
+					gap = row_gap(indexed.graph, { first, second: $i })
+					$rules = $rules.append(Separate({ axis: X, first, second: $i, gap }))
+				}
+				Err(_) => {}
+			}
+			$prior = $prior.insert(owner, $i)
+			$i = $i + 1
+		}
+		var $back = []
+		var $e = 0.U64
+		for link in indexed.graph.edges {
+			if link.from >= link.to or indexed.secondary.contains($e) {
+				$back = $back.append($e)
+			} else {
+				gap = row_gap(indexed.graph, { first: link.from, second: link.to })
+				$rules = $rules.append(Separate({ axis: X, first: link.from, second: link.to, gap }))
+			}
+			$e = $e + 1
+		}
+		settings = { ..Constrained.default_settings, pins: indexed.pins, max_iterations: 32 }
+		input = { graph: indexed.graph, constraints: $rules }
+		result = match Constrained.layout(input, settings, Constrained.default_run) {
+			Err(_) => return Err(Unsatisfiable(indexed.constraints))
+			Ok(out) => out
+		}
+		if !result.unsatisfied.is_empty() {
+			return Err(Unsatisfiable(indexed.constraints))
+		}
+		routes = route(indexed, result.layout.positions)?
+		bounds = routes.layout.bounds
+		top = bounds.y.min(0.0)
+		bottom = (bounds.y + bounds.height).max(band * $owners.len().to_f64())
+		width = (bounds.width + 24.0).max($label_width)
+		groups = $owners.map_with_index(
+			|owner, lane| {
+				key: owner,
+				label: owner,
+				rect: { x: bounds.x - 12.0, y: lane.to_f64() * band, w: width, h: band - 3.0 },
+			},
+		)
+		layout = { ..routes.layout, bounds: { x: bounds.x - 12.0, y: top, width, height: bottom - top } }
+		assemble(indexed, { layout, labels: routes.label_anchors, backwards: $back, groups, warnings: [] })
+	}
+
+	NetworkProps := { seed : U32 ?? 0, iterations : U64 ?? 64 }
+
+	## Seeded placement with a bounded iteration budget. For large models,
+	## first collapse groups and run this calculation in a cancellable job.
+	network : Input, NetworkProps -> Try(Drawing, Error)
+	network = |graph, props| {
+		if graph.nodes.len() > 2048 or graph.edges.len() > 8192 or props.iterations > 512 {
+			return Err(TooLarge)
+		}
+		indexed = index_graph(graph)?
+		settings = { ..ForceLayout.force_defaults, pins: indexed.pins, max_iterations: props.iterations, node_gap: 44.0 }
+		run = { seed: props.seed, hints: complete_hints(indexed) }
+		result = match ForceLayout.layout_force(indexed.graph, settings, run) {
+			Err(_) => return Err(Unsatisfiable(indexed.constraints))
+			Ok(value) => value
+		}
+		routes = route(indexed, result.layout.positions)?
+		warnings = if result.convergence.converged {
+			[]
+		} else {
+			[IterationLimit]
+		}
+		assemble(indexed, { layout: routes.layout, labels: routes.label_anchors, backwards: [], groups: [], warnings })
+	}
+
+	## Contract selected owner groups. External edges retain identity and
+	## direction. Member-to-member traffic stays in the expanded graph.
+	collapse : Input, List(Str) -> Try(Input, Error)
+	collapse = |graph, owners| {
+		indexed = index_graph(graph)?
+		if owners.contains("") {
+			return Err(EmptyKey)
+		}
+		var $by_key = Dict.empty()
+		var $nodes = []
+		var $emitted = Set.empty()
+		for node in graph.nodes {
+			if owners.contains(node.owner) {
+				if indexed.ids.get(node.owner).is_ok() {
+					return Err(DuplicateKey(node.owner))
+				}
+				$by_key = $by_key.insert(node.key, node.owner)
+				if !$emitted.contains(node.owner) {
+					$emitted = $emitted.insert(node.owner)
+					total = graph.nodes.count_if(|v| v.owner == node.owner)
+					$nodes = $nodes.append(Vertex.{ key: node.owner, label: node.owner, detail: "${total.to_str()} members" })
+				}
+			} else {
+				$nodes = $nodes.append(node)
+			}
+		}
+		var $edges = []
+		for link in graph.edges {
+			if $emitted.contains(link.key) {
+				return Err(DuplicateKey(link.key))
+			}
+			source = $by_key.get(link.source) ?? link.source
+			target = $by_key.get(link.target) ?? link.target
+			if source != target or !$emitted.contains(source) {
+				$edges = $edges.append({ ..link, source, target })
+			}
+		}
+		Ok({ nodes: $nodes, edges: $edges })
+	}
+
+	Container := { key : Str, label : Str, parent : DiagramLayout.Parent ?? Root }
+
+	## Coordinate a layered drawing across nested group boundaries. Owner
+	## names refer to container keys. Grouped placement allocates automatic
+	## ports, so reject incompatible pins and manual attachments up front.
+	architecture : Input, { groups : List(Container), direction : DiagramLayout.Direction } -> Try(Drawing, Error)
+	architecture = |graph, props| {
+		indexed = index_graph(graph)?
+		if !indexed.constraints.is_empty() {
+			return Err(Unsatisfiable(indexed.constraints))
+		}
+		var $groups = Dict.empty()
+		var $children = Dict.empty()
+		for group in props.groups {
+			if group.key.is_empty() {
+				return Err(EmptyKey)
+			}
+			if $groups.get(group.key).is_ok() or indexed.ids.get(group.key).is_ok() or graph.edges.any(|edge| edge.key == group.key) {
+				return Err(DuplicateKey(group.key))
+			}
+			$groups = $groups.insert(group.key, group)
+			owner = match group.parent {
+				Root => ""
+				Parent(key) if key.is_empty() => return Err(MissingOwner(group.key))
+				Parent(key) => key
+			}
+			$children = $children.insert(owner, ($children.get(owner) ?? []).append(group.key))
+		}
+		for group in props.groups {
+			match group.parent {
+				Parent(key) if $groups.get(key).is_err() => return Err(MissingOwner(group.key))
+				_ => {}
+			}
+		}
+		var $owners = Dict.empty()
+		for vertex in graph.nodes {
+			owner = vertex.owner
+			if !owner.is_empty() and $groups.get(owner).is_err() {
+				return Err(MissingOwner(vertex.key))
+			}
+			index = indexed.ids.get(vertex.key) ? |_| MissingNode(vertex.key)
+			$owners = $owners.insert(owner, ($owners.get(owner) ?? []).append(index))
+		}
+		var $stack = [""]
+		var $order = []
+		while !$stack.is_empty() {
+			key = $stack.last() ? |_| TooLarge
+			$stack = $stack.drop_last(1)
+			$order = $order.append(key)
+			$stack = ($children.get(key) ?? []).fold_rev($stack, |child, acc| acc.append(child))
+		}
+		if $order.len() != props.groups.len() + 1 {
+			outside = props.groups.find_first(|group| !$order.contains(group.key)) ? |_| TooLarge
+			var $path = []
+			var $current = outside.key
+			var $seen = Dict.empty()
+			while !$current.is_empty() {
+				match $seen.get($current) {
+					Ok(i) => return Err(Cycle($path.drop_first(i).append($current)))
+					Err(_) => {}
+				}
+				$seen = $seen.insert($current, $path.len())
+				$path = $path.append($current)
+				group = $groups.get($current) ? |_| MissingOwner($current)
+				$current = match group.parent {
+					Root => ""
+					Parent(parent) => parent
+				}
+			}
+			return Err(MissingOwner(outside.key))
+		}
+		var $built = Dict.empty()
+		var $i = $order.len()
+		while $i > 0 {
+			$i = $i - 1
+			key = $order.get($i) ? |_| TooLarge
+			var $members = ($owners.get(key) ?? []).map(|index| Node(index))
+			for child in ($children.get(key) ?? []) {
+				nested = $built.get(child) ? |_| MissingOwner(child)
+				$members = $members.append(Nested(nested))
+				$built = $built.remove(child)
+			}
+			if $members.is_empty() {
+				return Err(MissingOwner(key))
+			}
+			caption = $groups.get(key).map_ok(|g| g.label) ?? ""
+			block = Layered.group({
+				..Layered.default_group_options,
+				children: $members,
+				padding: { top: 32.0, right: 14.0, bottom: 14.0, left: 14.0 },
+				min_width: caption.to_utf8().len().to_f64() * 9.0 + 24.0,
+			})
+			$built = $built.insert(key, block)
+		}
+		root = $built.get("") ? |_| TooLarge
+		input = {
+			..Layered.default_grouped_input,
+			root,
+			nodes: indexed.graph.nodes,
+			edges: indexed.graph.edges.map(|edge| { from: Node(edge.from), to: Node(edge.to) }),
+			edge_labels: indexed.labels.map(|label| { edge: label.edge, width: label.width, height: label.height }),
+		}
+		settings = { ..Layered.default_grouped_settings, direction: if (props.direction == TopDown) Down else Right }
+		result = match Layered.layout_grouped(input, settings, Layered.default_grouped_run) {
+			Ok(value) => value
+			Err(_) => return Err(Unsatisfiable($order.drop_first(1)))
+		}
+		var $regions = []
+		for key in $order.drop_first(1) {
+			group = $groups.get(key) ? |_| MissingOwner(key)
+			box = result.groups.get($regions.len() + 1) ? |_| MissingOwner(key)
+			$regions = $regions.append({ key, label: group.label, rect: { x: box.x, y: box.y, w: box.width, h: box.height } })
+		}
+		assemble(indexed, { layout: result.layout, labels: result.label_anchors, backwards: result.backward_edges, groups: $regions, warnings: [] })
+	}
+
 }
 
 Compact : { nodes : List(DiagramLayout.Size), edges : List({ from : U64, to : U64 }) }
@@ -312,9 +575,9 @@ assemble = |indexed, raw| {
 	var $label_index = 0.U64
 	for edge in indexed.model.edges {
 		idx = $links.len()
-		route = raw.layout.routes.get(idx) ? |_| InvalidPort(edge.key)
+		wire = raw.layout.routes.get(idx) ? |_| InvalidPort(edge.key)
 		# All layout calls request rectilinear routes.
-		pts = match route {
+		pts = match wire {
 			Line(a, b) => [local(a), local(b)]
 			Polyline(points) => points.map(local)
 			Curves(_) => return Err(InvalidPort(edge.key))
@@ -391,4 +654,68 @@ expect {
 expect {
 	DiagramGraph.directed({ nodes: [{ key: "bad", label: "Pin", position: Pinned({ x: F64.nan, y: 20 }) }], edges: [] }, TopDown) == Err(OutOfRange("bad"))
 		and DiagramGraph.directed({ ..chain, edges: [{ key: "port", source: "a", target: "b", output: Fixed({ side: Bottom, offset: -0.1 }) }] }, TopDown) == Err(InvalidPort("port"))
+}
+
+row_gap : Compact, { first : U64, second : U64 } -> F64
+row_gap = |graph, { first, second }| {
+	width = |i| graph.nodes.get(i).map_ok(|size| size.width) ?? 0.0
+	(width(first) + width(second)) * 0.5 + 72.0
+}
+
+complete_hints : Indexed -> List(DiagramLayout.Point)
+complete_hints = |indexed| if indexed.graph.nodes.len() == indexed.hints.len() {
+	indexed.hints.map(|point| { x: point.x, y: point.y })
+} else {
+	[]
+}
+
+route : Indexed, List(DiagramLayout.Point) -> Try(Route.Result, DiagramGraph.Error)
+route = |indexed, positions| {
+	input = { ..Route.default_input, graph: indexed.graph, positions, attachments: indexed.attachments, edge_labels: indexed.labels }
+	match Route.layout(input, { ..Route.default_settings, max_sweeps: 2 }) {
+		Ok(result) => Ok(result)
+		Err(_) => Err(Unsatisfiable(indexed.constraints))
+	}
+}
+
+## Owners share a lane and the retry points left.
+expect {
+	nodes = chain.nodes.map(|node| { ..node, owner: if (node.key == "a") "A" else "B" })
+	match DiagramGraph.swimlanes({ ..chain, nodes }) {
+		Err(_) => Bool.False
+		Ok(result) => match result.cards {
+			[a, b, c] => result.groups.len() == 2 and a.rect.y < b.rect.y and b.rect.y == c.rect.y and c.rect.x > b.rect.x and result.links.all(|edge| edge.points.len() >= 2)
+			_ => Bool.False
+		}
+	}
+}
+
+## A fully collapsed owner keeps incoming edges and hides internal retries.
+expect {
+	nodes = chain.nodes.map(|node| { ..node, owner: if (node.key == "a") "A" else "B" })
+	match DiagramGraph.collapse({ ..chain, nodes }, ["B"]) {
+		Ok(result) => result.nodes.map(|node| node.key) == ["a", "B"] and result.edges.map(|link| link.target) == ["B"]
+		Err(_) => Bool.False
+	}
+}
+
+## Fixed seeds yield stable network placements.
+expect {
+	network = { ..chain, edges: chain.edges.take_first(2) }
+	placed = DiagramGraph.network(network, { seed: 8, iterations: 12 })
+	placed.is_ok() and placed == DiagramGraph.network(network, { seed: 8, iterations: 12 })
+}
+
+## Nested group bounds include their children's measured cards.
+expect {
+	nodes = chain.nodes.map(|node| { ..node, owner: if (node.key == "a") "hub" else "stock" })
+	graph = { nodes, edges: [DiagramGraph.Edge.{ key: "load", source: "a", target: "b" }, DiagramGraph.Edge.{ key: "check", source: "b", target: "c" }] }
+	match DiagramGraph.architecture(graph, { direction: LeftToRight, groups: [{ key: "hub", label: "Hub" }, { key: "stock", label: "Stock", parent: Parent("hub") }] }) {
+		Err(_) => Bool.False
+		Ok(result) => match result.groups {
+			[outer, inner] => outer.rect.x <= inner.rect.x and outer.rect.x + outer.rect.w >= inner.rect.x + inner.rect.w
+				and result.cards.all(|card| card.rect.y >= outer.rect.y and card.rect.y + card.rect.h <= outer.rect.y + outer.rect.h)
+			_ => Bool.False
+		}
+	}
 }
