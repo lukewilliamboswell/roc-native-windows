@@ -50,8 +50,12 @@ Canvas := [].{
 	## a screen-space layer always paints above every world-space one. The
 	## focused mark gets the Fluent focus ring.
 	view : CanvasProps(ctx), List(Layer(ctx)) -> Elem(ctx)
-	view = |props, layers| {
-		specs = layers.map(Primitive.layer_spec)
+	view = |props, layers| Canvas.view_specs(props, layers.map(Primitive.layer_spec))
+
+	## Mount pre-compiled [Primitive.LayerSpec] entries inside a canvas (useful
+	## when lifting caller-supplied layers across a local `Engine.state` scope).
+	view_specs : CanvasProps(ctx), List(Primitive.LayerSpec(ctx)) -> Elem(ctx)
+	view_specs = |props, specs| {
 		layout = Engine.const(canvas_layout(props.width, props.height))
 		role = match props.interaction {
 			ReadOnly => Image
@@ -250,18 +254,57 @@ Canvas := [].{
 	hud = |canvas_elem, slots| {
 		pad = Px(slots.inset_dip)
 		var $layers = [canvas_elem]
-		if !slots.top_left.is_empty() {
+		has_tl = !slots.top_left.is_empty()
+		has_tr = !slots.top_right.is_empty()
+		if has_tl and has_tr {
+			left_group = Primitive.static_box(
+				{
+					layout: { dir: Row, gap: 6.0, align: Start },
+					input: { pick: Pick(NotPickable) },
+				},
+				slots.top_left,
+			)
+			right_group = Primitive.static_box(
+				{
+					layout: { dir: Row, gap: 6.0, align: Start },
+					input: { pick: Pick(NotPickable) },
+				},
+				slots.top_right,
+			)
 			$layers = $layers.append(
 				Primitive.static_box(
-					{ layout: { pos: Absolute, inset: { top: pad, left: pad }, dir: Row, gap: 6.0 } },
+					{
+						layout: {
+							pos: Absolute,
+							inset: { top: pad, left: pad, right: pad },
+							dir: Row,
+							wrap: Bool.True,
+							justify: Between,
+							align: Start,
+							gap: 6.0,
+						},
+						input: { pick: Pick(NotPickable) },
+					},
+					[left_group, right_group],
+				),
+			)
+		} else if has_tl {
+			$layers = $layers.append(
+				Primitive.static_box(
+					{
+						layout: { pos: Absolute, inset: { top: pad, left: pad }, dir: Row, gap: 6.0 },
+						input: { pick: Pick(NotPickable) },
+					},
 					slots.top_left,
 				),
 			)
-		}
-		if !slots.top_right.is_empty() {
+		} else if has_tr {
 			$layers = $layers.append(
 				Primitive.static_box(
-					{ layout: { pos: Absolute, inset: { top: pad, right: pad }, dir: Row, gap: 6.0 } },
+					{
+						layout: { pos: Absolute, inset: { top: pad, right: pad }, dir: Row, gap: 6.0 },
+						input: { pick: Pick(NotPickable) },
+					},
 					slots.top_right,
 				),
 			)
@@ -1413,4 +1456,23 @@ expect {
 	all_big.len() == 500
 		and sorted_asc.map(row_key) == ["2", "1", "99"]
 		and filtered.map(row_key) == ["2", "99"]
+}
+
+## Issue #25: `Canvas.hud` combines `top_left` and `top_right` into one wrapping `Between` row with `pick="none"` so narrow canvases wrap instead of overlapping.
+expect {
+	hud_bytes = canvas_mount_wire_bytes(
+		|| Canvas.hud(
+			Primitive.static_box({}, []),
+			{
+				top_left: [Primitive.static_text_literal("Left", {})],
+				top_right: [Primitive.static_text_literal("Right", {})],
+			},
+		),
+	)
+	canvas_wire_contains(hud_bytes, "layout-wrap")
+		and canvas_wire_contains(hud_bytes, "between")
+		and canvas_wire_contains(hud_bytes, "pick")
+		and canvas_wire_contains(hud_bytes, "none")
+		and canvas_wire_contains(hud_bytes, "Left")
+		and canvas_wire_contains(hud_bytes, "Right")
 }

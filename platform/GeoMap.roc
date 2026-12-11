@@ -2055,7 +2055,15 @@ build_top_left_hud = |jumps, on_jump, selection_count, on_clear_selection| {
 		},
 		|| Ui.empty(),
 	)
-	$items.append(selection_chip)
+	[
+		Primitive.static_box(
+			{
+				layout: { dir: Column, align: Start, gap: 6.0 },
+				input: { pick: Pick(NotPickable) },
+			},
+			$items.append(selection_chip),
+		),
+	]
 }
 
 build_zoom_controls : Signal(ctx, Canvas.Viewport), { min : F32, max : F32 }, HandlerOf(ctx, Try(Canvas.ViewportChange, Canvas.ViewportDecodeError)) -> Elem(ctx)
@@ -2743,4 +2751,41 @@ expect {
 	compiled.len() == 5
 		and geomap_wire_contains(minimal_bytes, "@map.water")
 		and !geomap_wire_contains(minimal_bytes, "canvas-with-table")
+}
+
+## Issue #25: `GeoMap.map` stacks `selection_chip` below `jumps` in a `Column` inside `top_left` and wraps `top_left` + `top_right` zoom controls cleanly without overlap.
+expect {
+	regions = Geometry.unit_square
+	hud_bytes = geomap_mount_wire_bytes(
+		|| Engine.state(
+			Canvas.viewport_rest,
+			|vp| GeoMap.map({
+				description: Described({ label: Engine.const("Narrow map") }),
+				world: Engine.const(Canvas.world_rect(0.0, 0.0, 10.0, 10.0)),
+				viewport: vp.signal(),
+				on_viewport: vp.set_value(
+					|old, res| match res {
+						Ok(c) => c.viewport
+						Err(_) => old
+					},
+				),
+				jumps: [
+					GeoMap.JumpPreset.{ id: "all", label: "All", bounds: Canvas.world_rect(0.0, 0.0, 10.0, 10.0) },
+					GeoMap.JumpPreset.{ id: "north", label: "North", bounds: Canvas.world_rect(0.0, 0.0, 5.0, 5.0) },
+				],
+				selection_count: Engine.const(2),
+				on_clear_selection: Handle(vp.set_value(|old, _| old)),
+				show_zoom_controls: Bool.True,
+				layers: [
+					BaseOutline({ key: "land", geometry: Engine.const(InlineGeometry(regions)) }),
+				],
+			}),
+		),
+	)
+	geomap_wire_contains(hud_bytes, "2 selected")
+		and geomap_wire_contains(hud_bytes, "Clear")
+		and geomap_wire_contains(hud_bytes, "Reset")
+		and geomap_wire_contains(hud_bytes, "layout-wrap")
+		and geomap_wire_contains(hud_bytes, "between")
+		and geomap_wire_contains(hud_bytes, "column")
 }

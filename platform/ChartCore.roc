@@ -742,20 +742,29 @@ ChartCore := [].{
 		## Build screen-space gridlines, axis baseline and ticks, tabular tick
 		## labels, and optional axis title layers styled with `@viz.*` tokens so
 		## theme changes update on the host without a Roc turn.
+		## Build screen-space axis layers (`grid`, `rule`, `labels`, and optional
+		## `title`) for a static [PlotFrame].
 		axis_layers : PlotFrame, AxisSpec, Signal(ctx, List(Tick)) -> List(Canvas.Layer(ctx))
-		axis_layers = |frame, spec, ticks_sig| {
+		axis_layers = |frame, spec, ticks_sig|
+			PlotFrame.axis_layers_s(Engine.const(frame), spec, ticks_sig)
+
+		## Build screen-space axis layers (`grid`, `rule`, `labels`, and optional
+		## `title`) for a reactive [PlotFrame] signal (used by responsive `Fill` charts).
+		axis_layers_s : Signal(ctx, PlotFrame), AxisSpec, Signal(ctx, List(Tick)) -> List(Canvas.Layer(ctx))
+		axis_layers_s = |frame_sig, spec, ticks_sig| {
 			key_prefix = match spec.placement {
 				BottomAxis => "axis-bottom"
 				TopAxis => "axis-top"
 				LeftAxis => "axis-left"
 				RightAxis => "axis-right"
 			}
-			plot = frame.plot
 			var $layers = []
 
 			# Gridlines
 			if spec.show_gridlines {
-				grid_geom = ticks_sig.map(|ts| build_gridline_columns(plot, spec.placement, ts))
+				grid_geom = { f: frame_sig, ts: ticks_sig }.Engine.Signal.map(
+					|{ f, ts }| build_gridline_columns(f.plot, spec.placement, ts),
+				)
 				$layers = $layers.append(
 					Primitive.LayerProps.{
 						key: "${key_prefix}-grid",
@@ -773,7 +782,9 @@ ChartCore := [].{
 
 			# Domain line + tick marks
 			if spec.show_domain_line or spec.show_tick_marks {
-				axis_geom = ticks_sig.map(|ts| build_axis_rule_columns(plot, spec.placement, spec.show_domain_line, spec.show_tick_marks, ts))
+				axis_geom = { f: frame_sig, ts: ticks_sig }.Engine.Signal.map(
+					|{ f, ts }| build_axis_rule_columns(f.plot, spec.placement, spec.show_domain_line, spec.show_tick_marks, ts),
+				)
 				$layers = $layers.append(
 					Primitive.LayerProps.{
 						key: "${key_prefix}-rule",
@@ -790,7 +801,9 @@ ChartCore := [].{
 			}
 
 			# Tick labels
-			label_cols = ticks_sig.map(|ts| build_axis_label_columns(plot, spec.placement, spec.format_value, ts))
+			label_cols = { f: frame_sig, ts: ticks_sig }.Engine.Signal.map(
+				|{ f, ts }| build_axis_label_columns(f.plot, spec.placement, spec.format_value, ts),
+			)
 			anchor = match spec.placement {
 				BottomAxis => if (spec.label_rotation_deg.abs() > 5.0) TopRight else Top
 				TopAxis => Bottom
@@ -819,18 +832,25 @@ ChartCore := [].{
 
 			# Optional axis title
 			if !spec.title.is_empty() {
-				(tx, ty, trot) = match spec.placement {
-					BottomAxis => (plot.x + plot.w / 2.0, frame.height - 6.0, 0.0.F32)
-					TopAxis => (plot.x + plot.w / 2.0, 10.0, 0.0.F32)
-					LeftAxis => (12.0, plot.y + plot.h / 2.0, -1.5707963.F32)
-					RightAxis => (frame.width - 12.0, plot.y + plot.h / 2.0, 1.5707963.F32)
+				trot = match spec.placement {
+					BottomAxis | TopAxis => 0.0.F32
+					LeftAxis => -1.5707963.F32
+					RightAxis => 1.5707963.F32
 				}
+				title_pos = frame_sig.map(
+					|f| match spec.placement {
+						BottomAxis => (f.plot.x + f.plot.w / 2.0, f.height - 6.0)
+						TopAxis => (f.plot.x + f.plot.w / 2.0, 10.0)
+						LeftAxis => (12.0, f.plot.y + f.plot.h / 2.0)
+						RightAxis => (f.width - 12.0, f.plot.y + f.plot.h / 2.0)
+					},
+				)
 				$layers = $layers.append(
 					Primitive.LayerProps.{
 						key: "${key_prefix}-title",
 						kind: Labels({
-							x: Engine.const([tx]),
-							y: Engine.const([ty]),
+							x: title_pos.map(|p| [p.0]),
+							y: title_pos.map(|p| [p.1]),
 							text: Engine.const([spec.title]),
 							font_size: Same(Engine.const(11.5)),
 							font_weight: 600,
@@ -1241,12 +1261,16 @@ ChartCore := [].{
 	## Screen-space crosshair hairline and snapped series-point highlight rings.
 	## Paints uncached above world layers so cached world layers stay valid.
 	crosshair_layers : PlotFrame, Signal(ctx, CrosshairState), Signal(ctx, List({ y_dip : F32, token : Str })) -> List(Canvas.Layer(ctx))
-	crosshair_layers = |frame, state_sig, markers_sig| {
-		plot = frame.plot
-		line_cols = state_sig.map(
-			|st| match st {
+	crosshair_layers = |frame, state_sig, markers_sig|
+		ChartCore.crosshair_layers_s(Engine.const(frame), state_sig, markers_sig)
+
+	## Reactive screen-space crosshair line and marker layers tracking a `PlotFrame` signal.
+	crosshair_layers_s : Signal(ctx, PlotFrame), Signal(ctx, CrosshairState), Signal(ctx, List({ y_dip : F32, token : Str })) -> List(Canvas.Layer(ctx))
+	crosshair_layers_s = |frame_sig, state_sig, markers_sig| {
+		line_cols = { f: frame_sig, st: state_sig }.Engine.Signal.map(
+			|{ f, st }| match st {
 				NoCrosshair => { x: [], y: [], runs: [] }
-				ActiveCrosshair(pt) => { x: [pt.x_dip, pt.x_dip], y: [plot.y, plot.y + plot.h], runs: [2.U32] }
+				ActiveCrosshair(pt) => { x: [pt.x_dip, pt.x_dip], y: [f.plot.y, f.plot.y + f.plot.h], runs: [2.U32] }
 			},
 		)
 		ring_cols = { state: state_sig, markers: markers_sig }.Engine.Signal.map(
@@ -1335,14 +1359,25 @@ ChartCore := [].{
 	## Convert a committed [BrushRange] inside `home` world bounds into a target
 	## [Canvas.Viewport] honoring `lock` (`Both`, `X`, or `Y`) for brush-to-zoom.
 	## Zoom clamps to `1.0..=256.0`; non-positive `home` bounds return
-	## `Canvas.viewport_rest`.
+	## `Canvas.viewport_rest`. Use [viewport_for_brush_clamped] when the canvas
+	## enforces a tighter zoom range (e.g., `max_zoom: 16.0`).
 	viewport_for_brush : BrushRange, Geometry.WorldRect, Canvas.AxisLock -> Canvas.Viewport
-	viewport_for_brush = |range, home, lock| {
+	viewport_for_brush = |range, home, lock|
+		ChartCore.viewport_for_brush_clamped(range, home, lock, { min_zoom: 1.0, max_zoom: 256.0 })
+
+	## Convert a committed [BrushRange] inside `home` world bounds into a target
+	## [Canvas.Viewport] honoring `lock` (`Both`, `X`, or `Y`) and explicit
+	## `{ min_zoom, max_zoom }` bounds. Non-positive `home` bounds return
+	## `Canvas.viewport_rest`.
+	viewport_for_brush_clamped : BrushRange, Geometry.WorldRect, Canvas.AxisLock, { min_zoom : F64, max_zoom : F64 } -> Canvas.Viewport
+	viewport_for_brush_clamped = |range, home, lock, bounds| {
 		hw = home.w.to_f64()
 		hh = home.h.to_f64()
 		if hw <= 0.0 or hh <= 0.0 {
 			return Canvas.viewport_rest
 		}
+		lo = if (bounds.min_zoom.is_finite() and bounds.min_zoom > 0.0) bounds.min_zoom else 1.0
+		hi = if (bounds.max_zoom.is_finite() and bounds.max_zoom >= lo) bounds.max_zoom else lo
 		bw = (range.x1 - range.x0).abs()
 		bh = (range.y1 - range.y0).abs()
 		home_cx = home.x.to_f64() + hw * 0.5
@@ -1351,7 +1386,7 @@ ChartCore := [].{
 			if lock == Y or bw <= 1.0e-9 {
 				(1.0, 0.0)
 			} else {
-				s = (hw / bw).max(1.0).min(256.0)
+				s = (hw / bw).max(lo).min(hi)
 				cx = (range.x0 + range.x1) * 0.5
 				(s, home_cx - cx * s)
 			}
@@ -1359,7 +1394,7 @@ ChartCore := [].{
 			if lock == X or bh <= 1.0e-9 {
 				(1.0, 0.0)
 			} else {
-				s = (hh / bh).max(1.0).min(256.0)
+				s = (hh / bh).max(lo).min(hi)
 				cy = (range.y0 + range.y1) * 0.5
 				(s, home_cy - cy * s)
 			}
@@ -1368,6 +1403,45 @@ ChartCore := [].{
 			ty: ty.to_f32_wrap(),
 			scale_x: sx.to_f32_wrap(),
 			scale_y: sy.to_f32_wrap(),
+		}
+	}
+
+	## Clamp an existing [Canvas.Viewport]'s `scale_x` and `scale_y` to
+	## `{ min_zoom, max_zoom }` while preserving the focal world center of `home`.
+	clamp_viewport_zoom : Canvas.Viewport, Geometry.WorldRect, { min_zoom : F64, max_zoom : F64 } -> Canvas.Viewport
+	clamp_viewport_zoom = |vp, home, bounds| {
+		hw = home.w.to_f64()
+		hh = home.h.to_f64()
+		if hw <= 0.0 or hh <= 0.0 {
+			return Canvas.viewport_rest
+		}
+		lo = if (bounds.min_zoom.is_finite() and bounds.min_zoom > 0.0) bounds.min_zoom else 1.0
+		hi = if (bounds.max_zoom.is_finite() and bounds.max_zoom >= lo) bounds.max_zoom else lo
+		home_cx = home.x.to_f64() + hw * 0.5
+		home_cy = home.y.to_f64() + hh * 0.5
+		old_sx = vp.scale_x.to_f64()
+		old_sy = vp.scale_y.to_f64()
+		new_sx = (if (old_sx.is_finite() and old_sx > 0.0) old_sx else 1.0).max(lo).min(hi)
+		new_sy = (if (old_sy.is_finite() and old_sy > 0.0) old_sy else 1.0).max(lo).min(hi)
+		new_tx =
+			if old_sx > 0.0 and (new_sx - old_sx).abs() > 1.0e-9 {
+				cx = (home_cx - vp.tx.to_f64()) / old_sx
+				home_cx - cx * new_sx
+			} else {
+				vp.tx.to_f64()
+			}
+		new_ty =
+			if old_sy > 0.0 and (new_sy - old_sy).abs() > 1.0e-9 {
+				cy = (home_cy - vp.ty.to_f64()) / old_sy
+				home_cy - cy * new_sy
+			} else {
+				vp.ty.to_f64()
+			}
+		Geometry.Viewport.{
+			tx: new_tx.to_f32_wrap(),
+			ty: new_ty.to_f32_wrap(),
+			scale_x: new_sx.to_f32_wrap(),
+			scale_y: new_sy.to_f32_wrap(),
 		}
 	}
 
@@ -2811,6 +2885,24 @@ expect {
 		and vis2.is_visible("rev")
 		and !vis2.is_visible("cost")
 		and vis3.is_visible("cost")
+}
+
+## Issue #22: `viewport_for_brush_clamped` and `clamp_viewport_zoom` honor canvas `max_zoom` / `min_zoom` bounds and preserve the brush center.
+expect {
+	home = Geometry.WorldRect.{ x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+	narrow_brush = ChartCore.BrushRange.{ axis: BrushX, x0: 20.0, x1: 22.0, y0: 0.0, y1: 100.0 }
+	unclamped = ChartCore.viewport_for_brush(narrow_brush, home, X)
+	clamped = ChartCore.viewport_for_brush_clamped(narrow_brush, home, X, { min_zoom: 1.0, max_zoom: 16.0 })
+	reclamped = ChartCore.clamp_viewport_zoom(unclamped, home, { min_zoom: 1.0, max_zoom: 16.0 })
+	both_brush = ChartCore.BrushRange.{ axis: BrushXY, x0: 49.0, x1: 51.0, y0: 10.0, y1: 12.0 }
+	clamped_xy = ChartCore.viewport_for_brush_clamped(both_brush, home, Both, { min_zoom: 2.0, max_zoom: 8.0 })
+	(unclamped.scale_x - 50.0).abs() < 0.001
+		and (clamped.scale_x - 16.0).abs() < 0.001
+		and (clamped.scale_y - 1.0).abs() < 0.001
+		and (clamped.tx - reclamped.tx).abs() < 0.01
+		and (clamped.scale_x - reclamped.scale_x).abs() < 0.001
+		and (clamped_xy.scale_x - 8.0).abs() < 0.001
+		and (clamped_xy.scale_y - 8.0).abs() < 0.001
 }
 
 ## VectorScene SVG emitter escapes XML characters, emits ARIA metadata, gradients, and clip paths deterministically.
