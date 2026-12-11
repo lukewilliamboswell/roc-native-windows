@@ -663,8 +663,9 @@ Canvas := [].{
 		## Receives freehand polygon lasso begin/update/end/cancel events.
 		on_lasso : [NoHandler, Handle(HandlerOf(ctx, Try(LassoEvent, LassoDecodeError)))] ?? NoHandler,
 
-		## Receives enter, leave, press, click, context and focus events on marks.
-		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
+		## Use `Activate` for mouse and keyboard activation alone or `Handle` for
+		## enter, leave, press, click, context and focus events on marks.
+		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError))), Activate(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
 
 		## Receives canvas-level pointer move events in normalized (`0..1`) and DIP coordinates.
 		on_pointer_move : [NoHandler, Handle(HandlerOf(ctx, Try(PointerEvent, PointerDecodeError)))] ?? NoHandler,
