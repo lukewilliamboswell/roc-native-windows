@@ -333,6 +333,7 @@ view = |initial_bp| {
 			appearance: appearance.map(GalleryData.appearance_for),
 			title: Engine.const(Title("Fluent 2 Gallery")),
 			startup: { size: Size({ width: 1120, height: 740 }) },
+			min_size: Engine.const(Constrained({ width: Dip(480), height: Dip(480) })),
 			on_placement_change: Handle(Engine.handle(|p| [cells.placement.set(p)])),
 			tray: Tray({
 				key: "fluent-tray",

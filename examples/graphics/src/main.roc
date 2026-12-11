@@ -132,6 +132,7 @@ view = || {
 			appearance: Engine.const(design.appearance),
 			title: Engine.const(Title("Graphics")),
 			startup: { size: Size({ width: 1000, height: 760 }) },
+			min_size: Engine.const(Constrained({ width: Dip(720), height: Dip(520) })),
 			status_bar: StatusBar(
 				Dashboard.status_bar({
 					text: status_summary,

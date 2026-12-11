@@ -184,6 +184,7 @@ view = || Ui.windows(
 			Ui.window(
 				{
 					appearance: Engine.const(design.appearance),
+					min_size: Engine.const(Constrained({ width: Dip(320), height: Dip(420) })),
 					title: entry.map(
 						|window| match window.file {
 							None => Title("Files")

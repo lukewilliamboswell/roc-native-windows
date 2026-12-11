@@ -463,7 +463,13 @@ impl Windows {
             let handle = surface.handle;
             if self.mounted.get(&surface.id) != Some(&handle) {
                 if !surface.is_dialog {
-                    size_window(handle, self.size)?;
+                    let (w, h) = with_app(|app| {
+                        Ok(app
+                            .surface
+                            .bounds(surface.id)
+                            .clamp_dip(self.size.0 as u32, self.size.1 as u32))
+                    })?;
+                    size_window(handle, (w as i32, h as i32))?;
                 }
                 if self.visible {
                     // Showing a window can synchronously send its window
@@ -1270,7 +1276,11 @@ impl App {
             .into_iter()
             .find(|s| !s.is_dialog)
             .ok_or("resize-window requires an open top-level window")?;
-        size_window(surface.handle, (width_dip as i32, height_dip as i32))?;
+        let (clamped_w, clamped_h) = self
+            .surface
+            .bounds(surface.id)
+            .clamp_dip(width_dip, height_dip);
+        size_window(surface.handle, (clamped_w as i32, clamped_h as i32))?;
         if let Some(target) = self.surface.at_mut(surface.id) {
             target.resize(&self.tree)?;
         }
@@ -1279,8 +1289,8 @@ impl App {
         if let Some(placement) = self.surface.spec_update_placement(
             surface.id,
             |mut p| {
-                p.width = width_dip;
-                p.height = height_dip;
+                p.width = clamped_w;
+                p.height = clamped_h;
                 p
             },
             now_ms,

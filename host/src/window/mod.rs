@@ -3161,6 +3161,42 @@ pub(crate) unsafe extern "system" fn window_proc(
                 }
             }
         }
+        if message == WM_GETMINMAXINFO
+            && lparam != 0
+            && let Some(bounds) = crate::surfaces::get_window_bounds(hwnd)
+            && !bounds.is_unbounded()
+        {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if style & WS_POPUP == 0 {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let (nc_w, nc_h) = crate::surfaces::window_frame_overhead(style, extended, dpi);
+                let mmi = &mut *(lparam as *mut MINMAXINFO);
+                let resolved = crate::surfaces::resolve_min_max_track(
+                    bounds,
+                    dpi,
+                    nc_w,
+                    nc_h,
+                    mmi.ptMinTrackSize.x,
+                    mmi.ptMinTrackSize.y,
+                    mmi.ptMaxTrackSize.x,
+                    mmi.ptMaxTrackSize.y,
+                );
+                mmi.ptMinTrackSize.x = resolved.min_x;
+                mmi.ptMinTrackSize.y = resolved.min_y;
+                if bounds.max.width.is_some()
+                    || (mmi.ptMaxTrackSize.x > 0 && mmi.ptMaxTrackSize.x < resolved.min_x)
+                {
+                    mmi.ptMaxTrackSize.x = resolved.max_x;
+                }
+                if bounds.max.height.is_some()
+                    || (mmi.ptMaxTrackSize.y > 0 && mmi.ptMaxTrackSize.y < resolved.min_y)
+                {
+                    mmi.ptMaxTrackSize.y = resolved.max_y;
+                }
+                return 0;
+            }
+        }
         if message == WM_ERASEBKGND {
             crate::work::touch(crate::work::Op::Erase, hwnd as usize);
             if crate::theme::erase(hwnd, wparam as HDC) {
@@ -3473,6 +3509,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             WM_NCDESTROY => {
                 crate::scene::compositor::set_interactive_sizing(hwnd, false);
                 NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+                crate::surfaces::clear_window_bounds(hwnd);
                 crate::theme::clear_props(hwnd);
                 let unexpected = APP.with(|state| {
                     state
@@ -7552,5 +7589,102 @@ mod turn_tests {
         assert_eq!(resolve_nc_activate(owner.0, 1), None);
         assert!(!APP_INACTIVE.with(Cell::get));
         let _ = stack.dismiss_all(crate::scene::overlay::DismissReason::Programmatic);
+    }
+
+    #[test]
+    fn wm_getminmaxinfo_enforces_dpi_scaled_window_bounds_and_preserves_maximize() {
+        use crate::surfaces::{
+            WindowBounds, WindowSizeBounds, clear_window_bounds, dip_to_px_ceil, set_window_bounds,
+            window_frame_overhead,
+        };
+
+        register_test_class();
+        let window = create_window("minmax-bounds-check").unwrap();
+        let hwnd = window.0;
+        // SAFETY: Querying DPI and styles on our thread's live HWND.
+        let (dpi, nc_w, nc_h) = unsafe {
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let (nc_w, nc_h) = window_frame_overhead(style, ex, dpi);
+            (dpi, nc_w, nc_h)
+        };
+
+        // 1. Min width + max height (single-axis constraints) leave unconstrained axes & ptMaxSize untouched.
+        set_window_bounds(
+            hwnd,
+            WindowSizeBounds::reconcile(
+                WindowBounds {
+                    width: Some(640),
+                    height: None,
+                },
+                WindowBounds {
+                    width: None,
+                    height: Some(520),
+                },
+            ),
+        );
+        let mut mmi = MINMAXINFO {
+            ptReserved: POINT { x: 0, y: 0 },
+            ptMaxSize: POINT { x: 1920, y: 1080 },
+            ptMaxPosition: POINT { x: -8, y: -8 },
+            ptMinTrackSize: POINT { x: 136, y: 39 },
+            ptMaxTrackSize: POINT { x: 3840, y: 2160 },
+        };
+        // SAFETY: Dispatching WM_GETMINMAXINFO with a valid writable MINMAXINFO.
+        let res = unsafe {
+            window_proc(
+                hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut mmi as *mut MINMAXINFO) as LPARAM,
+            )
+        };
+        assert_eq!(res, 0);
+        assert_eq!(mmi.ptMinTrackSize.x, dip_to_px_ceil(640, dpi) + nc_w);
+        assert_eq!(mmi.ptMinTrackSize.y, 39);
+        assert_eq!(mmi.ptMaxTrackSize.x, 3840);
+        assert_eq!(mmi.ptMaxTrackSize.y, dip_to_px_ceil(520, dpi) + nc_h);
+        assert_eq!(mmi.ptMaxSize.x, 1920);
+        assert_eq!(mmi.ptMaxSize.y, 1080);
+
+        // 2. Inverted min > max reconciles max up to min.
+        set_window_bounds(
+            hwnd,
+            WindowSizeBounds::reconcile(
+                WindowBounds {
+                    width: Some(700),
+                    height: Some(500),
+                },
+                WindowBounds {
+                    width: Some(400),
+                    height: Some(300),
+                },
+            ),
+        );
+        let mut inverted = MINMAXINFO {
+            ptReserved: POINT { x: 0, y: 0 },
+            ptMaxSize: POINT { x: 1920, y: 1080 },
+            ptMaxPosition: POINT { x: -8, y: -8 },
+            ptMinTrackSize: POINT { x: 136, y: 39 },
+            ptMaxTrackSize: POINT { x: 3840, y: 2160 },
+        };
+        // SAFETY: Dispatching WM_GETMINMAXINFO with a valid writable MINMAXINFO.
+        unsafe {
+            window_proc(
+                hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut inverted as *mut MINMAXINFO) as LPARAM,
+            );
+        }
+        assert_eq!(inverted.ptMinTrackSize.x, dip_to_px_ceil(700, dpi) + nc_w);
+        assert_eq!(inverted.ptMaxTrackSize.x, dip_to_px_ceil(700, dpi) + nc_w);
+        assert_eq!(inverted.ptMinTrackSize.y, dip_to_px_ceil(500, dpi) + nc_h);
+        assert_eq!(inverted.ptMaxTrackSize.y, dip_to_px_ceil(500, dpi) + nc_h);
+
+        // 3. Clearing bounds restores default passthrough behavior.
+        clear_window_bounds(hwnd);
+        assert_eq!(crate::surfaces::get_window_bounds(hwnd), None);
     }
 }

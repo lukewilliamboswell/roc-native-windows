@@ -42,7 +42,11 @@ view = |count| {
 	value = count.signal()
 	badge = value.map(count_badge)
 	Ui.window(
-		{ appearance: Engine.const(design.appearance) },
+		{
+			appearance: Engine.const(design.appearance),
+			min_size: Engine.const(Constrained({ width: Dip(320), height: Dip(240) })),
+			max_size: Engine.const(Constrained({ width: Dip(640), height: Dip(480) })),
+		},
 		Ui.vstack(
 			design.page,
 			[
