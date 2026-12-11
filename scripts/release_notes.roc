@@ -135,12 +135,20 @@ parse_args = |args| {
 known_option = |name| ["--directory", "--version", "--assets", "--base-url", "--renderer", "--output", "--roc-version", "--roc-build-version"].contains(name)
 
 run! : Options => Try({}, Str)
+
+## Text as read on any checkout: a Windows checkout may have CRLF line
+## endings, which the notes' checks must not see.
+lf_newlines : Str -> Str
+lf_newlines = |text| text.replace_each("\r\n", "\n")
+
+expect lf_newlines("= roc-native-windows 0.3.0\r\n\r\nBody\r\n") == "= roc-native-windows 0.3.0\n\nBody\n"
+
 run! = |options| {
 	names = list_names!(options.directory)?
 	version = select_version(names.keep_if(|(_, kind)| kind != Missing).map(|(name, _)| name), options.directory, options.version)?
 	path = "${options.directory}/${version}.adoc"
 	source = match Path.read_utf8!(Path.utf8(path)) {
-		Ok(text) if Path.is_file!(Path.utf8(path)) ?? Bool.False => text
+		Ok(text) if Path.is_file!(Path.utf8(path)) ?? Bool.False => lf_newlines(text)
 		_ => return Err("Missing release notes: ${path}")
 	}
 	_ = read_notes(source, path, version)?
@@ -178,7 +186,7 @@ render! = |workspace, resolved, version, options| {
 		Exited(code) => return Err("Command '${Str.inspect([options.renderer].concat(arguments))}' returned non-zero exit status ${code.to_str()}.")
 		Signaled(signal) => return Err("Command '${Str.inspect([options.renderer].concat(arguments))}' died with signal ${signal.to_str()}.")
 	}
-	markdown = Path.read_utf8!(workspace.join("prepared").join("pages").join("notes.md")) ? |error| Str.inspect(error)
+	markdown = Path.read_utf8!(workspace.join("prepared").join("pages").join("notes.md")).map_ok(lf_newlines) ? |error| Str.inspect(error)
 	body = github_body(markdown, version)?
 	Path.write_utf8!(Path.utf8(options.output), body) ? |error| Str.inspect(error)
 	Ok({})

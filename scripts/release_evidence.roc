@@ -502,7 +502,7 @@ read_bytes! : Str => Try(List(U8), Str)
 read_bytes! = |path| Path.read_bytes!(Path.utf8(path)).map_err(|error| "Could not read ${path}: ${Str.inspect(error)}")
 
 read_text! : Str => Try(Str, Str)
-read_text! = |path| Path.read_utf8!(Path.utf8(path)).map_err(|error| "Could not read ${path}: ${Str.inspect(error)}")
+read_text! = |path| Path.read_utf8!(Path.utf8(path)).map_ok(|text| text.replace_each("\r\n", "\n")).map_err(|error| "Could not read ${path}: ${Str.inspect(error)}")
 
 is_file! : Str => Bool
 is_file! = |path| Path.is_file!(Path.utf8(path)) ?? Bool.False
