@@ -7,6 +7,7 @@
     (click (button "Interrupt"))
     (await-work)
     (expect-disabled (button "End session") false)
+    (screenshot "sessions")
     (click (button "End session"))
     (await-work)
     (expect-disabled (button "End session") true)

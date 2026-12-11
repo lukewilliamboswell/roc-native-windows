@@ -103,6 +103,19 @@ project generated from that preview on Windows x64 with a fresh Roc cache.
 Run xref:accessibility.adoc#verify-uia[the accessibility probe and desktop
 walkthroughs] before recording accessibility verification for a release.
 
+=== Review the example windows
+
+Run `blueprint run test-native-verify -- --target x64mingw` on Windows after
+building the hosts. The runner compares each incremental update with a
+fresh mount and prints the artifact directories under each app's
+`build/specs/`. Use the PNGs to check layout and labels. The console,
+system measurements, peripherals and media clock use fixtures. Video
+screenshots show the simulated frame. The shader scenario renders the
+compiled shader at a specific time.
+
+For checks that need a speaker, a peripheral, a live console or a particular
+GPU, follow the walkthrough in the corresponding example's README.
+
 === Check pure app logic with roc-star
 
 Keep pure decisions in an app's `logic/` package. Import it in both

@@ -8,6 +8,7 @@
     (await-work)
     (expect-shader-pixel (shader-view "Shader preview") 276 160 "#b8aa1f" 5)
     (expect-visible (text "2 fps · 500 ms"))
+    (screenshot "cursor-field")
     (click (button "Pause"))
     (step-shader-clock 1000)
     (await-work)

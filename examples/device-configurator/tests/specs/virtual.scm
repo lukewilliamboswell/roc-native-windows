@@ -19,6 +19,7 @@
     (click (button "Send"))
     (await-work)
     (expect-visible (text "RX · 00 FF 41 · ..A"))
+    (screenshot "echo")
     (select-row (list-view "Traffic") "1")
     (expect-visible (text "TX · 50 49 4E 47 · PING"))
     (click (button "Clear"))
