@@ -1,22 +1,10 @@
-app [suite] {
+app [target] {
 	logic: "../../logic/main.roc",
-	star: platform "./harness/main.roc",
+	star: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.9.0/H3eSzfPVYWLuu72sYBELu47Au5orUA34FBPBfeW88qaX.tar.zst",
 }
 
 import logic.ReadingList
-import star.Star
-
-## State-machine correctness suite exported for `tests/star/`.
-suite : Star.Suite
-suite = {
-	name: "reading-list-correctness",
-	kind: Correctness,
-	cases: [
-		{ name: "state-machine-oracle", iterations: 250 },
-		{ name: "whitespace-and-duplicates", iterations: 64 },
-		{ name: "toggle-and-remove-roundtrip", iterations: 64 },
-	],
-}
+import star.Fuzz
 
 ## Independent reference model tracking ordered unique titles and read states.
 Oracle : { order : List(Str), read_map : Dict(Str, Bool) }
@@ -79,32 +67,6 @@ title_pool = [
 	"  Short  ",
 ]
 
-## Generate a deterministic ReadingList action that exercises both existing
-## entries and boundary titles from `title_pool`.
-choose_action : Star.Rng, Pair -> (Star.Rng, ReadingList.Action)
-choose_action = |rng, pair| {
-	(rng1, kind) = Star.next_bound(rng, 5)
-	(rng2, pool_idx) = Star.next_bound(rng1, title_pool.len())
-	pool_title = title_pool.get(pool_idx) ?? "Roc Guide"
-	if kind <= 1 {
-		(rng2, Add(pool_title))
-	} else if kind <= 3 {
-		if pair.actual.is_empty() {
-			(rng2, Toggle(pool_title))
-		} else {
-			(rng3, row_idx) = Star.next_bound(rng2, pair.actual.len())
-			chosen = (pair.actual.get(row_idx).map_ok(|item| item.title)) ?? pool_title
-			(rng3, Toggle(chosen))
-		}
-	} else if pair.actual.is_empty() {
-		(rng2, Remove(pool_title))
-	} else {
-		(rng3, row_idx) = Star.next_bound(rng2, pair.actual.len())
-		chosen = (pair.actual.get(row_idx).map_ok(|item| item.title)) ?? pool_title
-		(rng3, Remove(chosen))
-	}
-}
-
 ## Advance both ReadingList and the reference oracle with the same action.
 step_pair : Pair, ReadingList.Action -> Pair
 step_pair = |pair, action| {
@@ -148,23 +110,48 @@ check_invariants = |{ actual, oracle }| {
 	Ok({})
 }
 
-## Run a seeded state-machine trace of `steps` transitions against the oracle.
-run_trace : U64, U64 -> Star.TraceResult
-run_trace = |seed, steps|
-	Star.run_state_machine({
-		seed,
-		steps,
-		initial: initial_pair,
-		choose_action,
-		step: step_pair,
-		check: check_invariants,
-	})
+# One byte per action lets the fuzzer shrink a failing trace by dropping steps.
+check_trace : List(U8) -> Try({}, Str)
+check_trace = |steps| {
+	var $pair = initial_pair
+	for step in steps {
+		index = step.to_u64()
+		title = title_pool.get((index // 3) % title_pool.len()) ?? ""
+		action = match index % 3 {
+			0 => Add(title)
+			1 => Toggle(title.trim())
+			_ => Remove(title.trim())
+		}
+		$pair = step_pair($pair, action)
+		check_invariants($pair)?
+	}
+	Ok({})
+}
 
-## Seeded 250-step state-machine traces preserve all ReadingList invariants.
-expect run_trace(1, 250) == Passed({ steps: 250 })
+target = Fuzz.target_with({
+	name: "reading-list",
+	generator: Fuzz.list(Fuzz.u8, 256),
+	test: |steps| match check_trace(steps) {
+		Ok({}) => Fuzz.keep
+		Err(reason) => crash reason
+	},
+	show: |steps| Str.inspect(steps),
+	examples: [
+		Fuzz.example({ name: "trim and deduplicate", revision: "1", make: || [0, 3, 6, 9, 10] }),
+		Fuzz.example({ name: "read remove and re-add", revision: "1", make: || [18, 19, 20, 18] }),
+	],
+})
 
-## Independent seeds exercise different interleavings of Add, Toggle, and Remove.
-expect run_trace(42, 250) == Passed({ steps: 250 }) and run_trace(9001, 250) == Passed({ steps: 250 })
+## Every action preserves the reference model across repeated passes through all titles.
+expect {
+	var $steps = []
+	var $index = 0.U64
+	while $index < 250 {
+		$steps = $steps.append((($index * 17) % 36).to_u8_wrap())
+		$index = $index + 1
+	}
+	check_trace($steps) == Ok({})
+}
 
 ## Adding trimmed duplicates, toggling twice, and removing every entry reaches empty.
 expect {

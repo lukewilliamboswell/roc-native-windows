@@ -1,23 +1,11 @@
-app [suite] {
+app [target] {
 	logic: "../../logic/main.roc",
-	star: platform "./harness/main.roc",
+	star: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.9.0/H3eSzfPVYWLuu72sYBELu47Au5orUA34FBPBfeW88qaX.tar.zst",
 }
 
 import logic.ReadingList
+import star.Bench
 import star.Star
-
-## Performance benchmark suite exported for `tests/star/`.
-suite : Star.Suite
-suite = {
-	name: "reading-list-perf",
-	kind: Perf,
-	cases: [
-		{ name: "bulk-add-120", iterations: 10 },
-		{ name: "duplicate-reject-120", iterations: 10 },
-		{ name: "toggle-sweep-120", iterations: 10 },
-		{ name: "remove-drain-120", iterations: 10 },
-	],
-}
 
 ## Build a deterministic ReadingList containing `count` distinct unread titles.
 build_list : U64 -> ReadingList.Model
@@ -31,80 +19,38 @@ build_list = |count| {
 	$model
 }
 
-## Benchmark workload: insert `count` distinct titles and return remaining count.
-bench_bulk_add : U64, U64 -> Star.BenchmarkRun
-bench_bulk_add = |count, iterations|
-	Star.run_benchmark({
-		name: "bulk-add-${count.to_str()}",
-		iterations,
-		run: |_| ReadingList.remaining(build_list(count)),
-	})
-
-## Benchmark workload: attempt to insert `count` duplicate titles into a populated list.
-bench_duplicate_reject : U64, U64 -> Star.BenchmarkRun
-bench_duplicate_reject = |count, iterations| {
-	seeded = build_list(count)
-	Star.run_benchmark({
-		name: "duplicate-reject-${count.to_str()}",
-		iterations,
-		run: |_| {
-			var $model = seeded
-			var $i = 0.U64
-			while $i < count {
-				$model = ReadingList.update($model, Add("  Title ${$i.to_str()}  "))
-				$i = $i + 1
-			}
-			$model.len()
-		},
-	})
+sweep : ReadingList.Model, (Str -> ReadingList.Action) -> ReadingList.Model
+sweep = |items, action| {
+	var $current = items
+	for item in items {
+		$current = ReadingList.update($current, action(item.title))
+	}
+	$current
 }
 
-## Benchmark workload: mark every entry read, then count remaining entries.
-bench_toggle_sweep : U64, U64 -> Star.BenchmarkRun
-bench_toggle_sweep = |count, iterations| {
-	seeded = build_list(count)
-	Star.run_benchmark({
-		name: "toggle-sweep-${count.to_str()}",
-		iterations,
-		run: |_| {
-			var $model = seeded
-			var $i = 0.U64
-			while $i < count {
-				$model = ReadingList.update($model, Toggle("Title ${$i.to_str()}"))
-				$i = $i + 1
-			}
-			$model.len() - ReadingList.remaining($model)
-		},
-	})
+cases = [30, 60, 120, 240, 480]
+
+target = Star.suite([
+	Bench.workload({ name: "add titles", cases, setup: |count| count, run: build_list }),
+	Bench.workload({ name: "reject duplicates", cases, setup: build_list, run: |items| sweep(items, |title| Add("  ${title}  ")) }),
+	Bench.workload({ name: "toggle every title", cases, setup: build_list, run: |items| sweep(items, |title| Toggle(title)) }),
+	Bench.workload({ name: "remove every title", cases, setup: build_list, run: |items| sweep(items, |title| Remove(title)) }),
+])
+
+## Every title starts unread.
+expect ReadingList.remaining(build_list(120)) == 120
+
+## Duplicates leave every row in place.
+expect {
+	items = build_list(120)
+	sweep(items, |title| Add("  ${title}  ")) == items
 }
 
-## Benchmark workload: remove every entry from a populated list down to empty.
-bench_remove_drain : U64, U64 -> Star.BenchmarkRun
-bench_remove_drain = |count, iterations| {
-	seeded = build_list(count)
-	Star.run_benchmark({
-		name: "remove-drain-${count.to_str()}",
-		iterations,
-		run: |_| {
-			var $model = seeded
-			var $i = 0.U64
-			while $i < count {
-				$model = ReadingList.update($model, Remove("Title ${$i.to_str()}"))
-				$i = $i + 1
-			}
-			$model.len()
-		},
-	})
+## Toggling each title marks the entire list read.
+expect ReadingList.remaining(sweep(build_list(120), |title| Toggle(title))) == 0
+
+## Removing each title empties the list.
+expect {
+	result = sweep(build_list(120), |title| Remove(title))
+	result.is_empty()
 }
-
-## Bulk-add benchmark inserts every distinct title across all iterations.
-expect bench_bulk_add(120, 4).checksum == 480
-
-## Duplicate-rejection benchmark preserves exact list length without growing.
-expect bench_duplicate_reject(120, 4).checksum == 480
-
-## Toggle-sweep benchmark marks every entry read on each iteration.
-expect bench_toggle_sweep(120, 4).checksum == 480
-
-## Remove-drain benchmark empties the list completely on every iteration.
-expect bench_remove_drain(120, 4).checksum == 0

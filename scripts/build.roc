@@ -21,6 +21,8 @@ zig_probe_cache = "build/link-inputs/zig-cache"
 
 examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history"]
 
+star_examples = ["starter"]
+
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
 # local `bench` task.
@@ -475,10 +477,22 @@ check! = |roc| {
 			app_tool!(roc, "examples/${example}", ["fuzz", "--check"])?
 		}
 	}
-	for star_suite in ["examples/starter/tests/star/correctness.roc", "examples/starter/tests/star/perf.roc"] {
-		step!(roc, ["check", star_suite])?
-		step!(roc, ["test", star_suite])?
+	for example in star_examples {
+		source = "examples/${example}/tests/star/correctness.roc"
+		step!(roc, ["check", source])?
+		step!(roc, ["test", source])?
+		if can_fuzz {
+			dir = "build/star/${example}"
+			mkdir!(dir)?
+			step!(roc, ["build", "--fuzz", source, "--output=${dir}/campaign"])?
+			run!(
+				command("./campaign", ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
+				"${example} roc-star campaign",
+			)?
+		}
 	}
+	step!(roc, ["check", "examples/starter/tests/star/perf.roc"])?
+	step!(roc, ["test", "examples/starter/tests/star/perf.roc"])?
 	app_tool!(roc, bench_app, ["test", "--check"])?
 	for test_app in test_apps {
 		app_tool!(roc, test_app, ["test", "--check"])?
