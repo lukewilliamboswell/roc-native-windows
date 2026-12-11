@@ -28,7 +28,7 @@ config = [
 				"https://github.com/roc-lang/path/releases/download/4.0.0/7YfABZPwJAXtLBY2vm8FqMyGAtNxncCJ65HdNKHFGNnE.tar.zst",
 				"https://github.com/lukewilliamboswell/roc-crc32/releases/download/2.0.2-rc.1/EFcyXxjshChkmNPCBd1wcYGsW8v5sZ6EZ9hY8ag9favs.tar.zst",
 				"https://github.com/lukewilliamboswell/roc-deflate/releases/download/0.6.0-rc3/5EGF6o6JVBYMvrNpEDkkKz44v5RScvMTJDYLF34YNDPa.tar.zst",
-				"https://github.com/lukewilliamboswell/roc-docx/releases/download/0.4.0/F6vLa2TJk3XUSC3Yr649NZjUVBzsBBrFTXXkBHr6CHRt.tar.zst",
+				"https://github.com/lukewilliamboswell/roc-docx/releases/download/0.4.1-rc1/EY14QFEsHsY9G8spny8TttQxXeymi9Gs9NdrEbNLKUbG.tar.zst",
 				"https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.4.0/layout-21Hp5xxSFLU3WN25NxREEzxZ8JHqEBTt9j3VNRJkLCL4.tar.zst",
 				"https://github.com/lukewilliamboswell/roc-parser/releases/download/6.0.0-rc.3.1/BBUDV8ak5oBCYRjWbQ3zNDBjXFVZydTdMPswovVkMUsT.tar.zst",
 				"https://github.com/lukewilliamboswell/roc-parser/releases/download/8.0.0-rc.1/43M3rLZzsD8BhQtPdpupYkyu7HomLBz4Y7DcxVwTKPA8.tar.zst",

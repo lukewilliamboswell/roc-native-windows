@@ -95,7 +95,7 @@ visual_dependencies : List(RocDependency)
 visual_dependencies = [
 	{ name: "roc-crc32", owner: "lukewilliamboswell", release: "2.0.2-rc.1", revision: "857099653e2ba9064cf08dc541cea437a5c4f29c", license: "Apache-2.0" },
 	{ name: "roc-deflate", owner: "lukewilliamboswell", release: "0.6.0-rc3", revision: "fdf1f74988b4f5490409c63e36258f86f263d4f6", license: "Apache-2.0" },
-	{ name: "roc-docx", owner: "lukewilliamboswell", release: "0.4.0", revision: "3f46a60926447a74706512f4fdd2ece81148f97f", license: "UPL-1.0" },
+	{ name: "roc-docx", owner: "lukewilliamboswell", release: "0.4.1-rc1", revision: "7d8840d134a42f7dc93e9b31ec57ef4a2aa9cf40", license: "UPL-1.0" },
 	{ name: "roc-graph-layout", owner: "lukewilliamboswell", release: "0.4.0", revision: "3bc37fd6b9209090c5c5d28f4b816e5835e12f40", license: "UPL-1.0" },
 	{ name: "roc-parser", owner: "lukewilliamboswell", release: "6.0.0-rc.3.1", revision: "eb2cd2d0d96f79bd8f5de1b2c1e17e9a96dd9472", license: "UPL-1.0" },
 	{ name: "roc-parser", owner: "lukewilliamboswell", release: "8.0.0-rc.1", revision: "df1aaf5d2810bfa2e83ffcf92da46d56b928bad5", license: "UPL-1.0" },

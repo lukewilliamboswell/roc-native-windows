@@ -28,7 +28,7 @@ platform ""
 	packages {
 		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
 		layout: "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.4.0/layout-21Hp5xxSFLU3WN25NxREEzxZ8JHqEBTt9j3VNRJkLCL4.tar.zst",
-		docx: "vendor/docx/main.roc",
+		docx: "https://github.com/lukewilliamboswell/roc-docx/releases/download/0.4.1-rc1/EY14QFEsHsY9G8spny8TttQxXeymi9Gs9NdrEbNLKUbG.tar.zst",
 		xlsx: "https://github.com/lukewilliamboswell/roc-xlsx/releases/download/0.3.0-rc1/31nr4zR78QD9NhbfKTi1SV57eRWfBhBN7jKFMCz3kXJg.tar.zst",
 		pdf: "https://github.com/lukewilliamboswell/roc-pdf/releases/download/0.7.0/92FuzV6jfMirJt255b2HbswRf1xgAX7XFQQ6DdYosc5J.tar.zst",
 		zip: "https://github.com/lukewilliamboswell/roc-zip/releases/download/0.3.0-rc7/YM2MXrYcdhYeAX8CsvveD4hTZ3D2AC2adkp6PCHhTdN.tar.zst",
