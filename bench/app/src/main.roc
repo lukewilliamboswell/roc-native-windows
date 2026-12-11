@@ -9,6 +9,7 @@ import pf.Format
 import pf.GeoMap
 import pf.Grants
 import pf.Ui
+import pf.Viz
 
 ## One app per benchmark scenario. Boot storage picks the scenario and its
 ## size, and every scenario shares the commands that change its rows.
@@ -326,6 +327,7 @@ scenario = |config| match config.scenario {
 	ChartCrosshairSweep => crosshair_sweep_bench()
 	ChartBrushDrag => brush_drag_bench_canvas(config.size)
 	ChartThemeFlip => theme_flip_dashboard()
+	ChartSelection => selection_bench(config.size)
 	ChartExportPng2x => export_png_bench(config.size)
 
 	# --- Spatial GeoMap Scenarios ---
@@ -446,6 +448,33 @@ virtual_summary_grid = |size, with_summary| {
 }
 
 # --- Analytical Chart Helpers ---
+
+## The plan and positions stay fixed. Only the controlled key changes.
+selection_bench = |size| {
+	pts = Bench.scatter_points(size)
+	marks = pts.x.map_with_index(|x, i| Viz.Mark.{ key: i.to_str(), label: "Point ${i.to_str()}", shape: Dot({ x, y: pts.y.get(i) ?? 0, r: 4 }) })
+	plan = Viz.Plan.{ width: 1280, height: 720, title: "Linked points", marks }
+	Engine.state(
+		Entity("0"),
+		|selected| {
+			value = selected.signal()
+			Ui.vstack(
+				design.rows,
+				[
+					Ui.hstack(
+						design.commands,
+						[
+							Ui.button("Select first", { on_press: selected.set_value(|_, _| Entity("0")) }),
+							Ui.button("Select second", { on_press: selected.set_value(|_, _| Entity("1")) }),
+							Ui.text(value.map(|v| "Selected ${Viz.key(v)}")),
+						],
+					),
+					Viz.view({ plan: Engine.const(plan), width: Fixed(640), height: Fixed(360), selection: Controlled({ value, on_change: selected.set_value(|_, v| v) }), test_id: "bench-canvas" }),
+				],
+			)
+		},
+	)
+}
 
 scatter_bench_canvas = |size| {
 	pts = Bench.scatter_points(size)

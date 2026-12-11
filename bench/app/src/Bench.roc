@@ -44,6 +44,7 @@ Bench := [].{
 		ChartCrosshairSweep,
 		ChartBrushDrag,
 		ChartThemeFlip,
+		ChartSelection,
 		ChartExportPng2x,
 		MapChoroplethPan,
 		MapZoomScaleBar,
@@ -97,6 +98,7 @@ Bench := [].{
 		("chart-crosshair-sweep", ChartCrosshairSweep),
 		("chart-brush-drag", ChartBrushDrag),
 		("chart-theme-flip", ChartThemeFlip),
+		("chart-selection", ChartSelection),
 		("chart-export-png-2x", ChartExportPng2x),
 		("map-3300-choropleth-pan", MapChoroplethPan),
 		("map-zoom-scale-bar", MapZoomScaleBar),
@@ -130,6 +132,7 @@ Bench := [].{
 		| ChartCrosshairSweep
 		| ChartBrushDrag
 		| ChartThemeFlip
+		| ChartSelection
 		| ChartExportPng2x
 		| MapChoroplethPan
 		| MapZoomScaleBar
