@@ -1413,6 +1413,15 @@ pub struct DeviceHostHidArgs {
     pub arg1: RocListWith<u8, false>,
 }
 
+/// Arguments for JobInputHost.label_widths!
+/// Roc signature: List(U8) => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JobInputHostLabelWidthsArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
 /// Arguments for JobInputHost.random!
 /// Roc signature: U64 => List(U8)
 /// Refcounted fields are owned by the hosted function.
@@ -2011,6 +2020,14 @@ unsafe extern "C" {
     /// Roc signature: {} => List(U8)
     /// The result is owned by Roc: return exactly one owned reference.
     pub fn roc_job_clock_now() -> RocListWith<u8, false>;
+
+    /// Hosted symbol for JobInputHost.label_widths!
+    /// Roc signature: List(U8) => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_job_label_widths(arg0: RocListWith<u8, false>) -> RocListWith<u8, false>;
 
     /// Hosted symbol for JobInputHost.random!
     /// Roc signature: U64 => List(U8)

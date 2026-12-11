@@ -1,3 +1,4 @@
+## Worker label batches use a separate one-byte status and F32 widths.
 ## The hosted functions behind a worker task's clocks and random bytes
 ## (`System.random_bytes!`, `System.now_ms!`, `System.monotonic_ms!`). Only
 ## `System.roc` imports this module, and only those three functions call
@@ -18,6 +19,9 @@
 ##   state must be a function of its input, and the page asks through
 ##   `System.secure_random` and `System.monotonic` instead.
 JobInputHost := [].{
+
+	## Request F32 size and length-prefixed text, reply with widths in DIPs.
+	label_widths! : List(U8) => List(U8)
 
 	## `count` bytes from Windows CNG, after the code byte 0.
 	random! : U64 => List(U8)

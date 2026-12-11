@@ -16,6 +16,7 @@ pub(crate) mod heap;
 mod http;
 mod images;
 mod job_input;
+mod label_widths;
 mod media_stream;
 mod pickers;
 mod pool;

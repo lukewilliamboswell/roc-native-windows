@@ -992,6 +992,27 @@ impl Scene {
         self.damage.mark_full();
     }
 
+    /// Measure one single-line Canvas label in DIPs. Reuse the scene's
+    /// shaping contexts across the entire batch, including fallback fonts.
+    pub fn label_width(&mut self, family: &str, text: &str, size: f32) -> f32 {
+        let props = TextProps {
+            font_family: family.to_owned(),
+            font_size: size,
+            tabular: true,
+            ..TextProps::default()
+        };
+        let layout = build_parley_text_layout(
+            &mut self.font_cx,
+            &mut self.layout_cx,
+            text,
+            &props,
+            Color::BLACK,
+            None,
+            1.0,
+        );
+        layout.full_width().max(layout.width())
+    }
+
     /// Access the scene's `FontContext` mutably (for font registration or `host-a11y`).
     pub fn font_context_mut(&mut self) -> &mut FontContext {
         self.font_rev += 1;

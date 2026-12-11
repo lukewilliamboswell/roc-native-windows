@@ -62,6 +62,7 @@ platform ""
 		"roc_hid_run": DeviceHost.hid!,
 		"roc_job_clock_monotonic": JobInputHost.monotonic!,
 		"roc_job_clock_now": JobInputHost.now!,
+		"roc_job_label_widths": JobInputHost.label_widths!,
 		"roc_job_random_bytes": JobInputHost.random!,
 		"roc_pty_kill": PtyHost.kill!,
 		"roc_pty_mint": PtyHost.mint!,
