@@ -38,6 +38,8 @@ term	api	Advanced.Wire	Advanced/#Advanced.Wire	serialization codec cbor worker s
 term	api	Files	Files/	file picker folder bookmark read write filesystem
 term	api	Clipboard	Clipboard/	copy paste text clipboard
 term	api	Cmd	Cmd/	subprocess process exec command line spawn stdout stderr
+term	api	Serial	Serial/	com port serial baud usb uart device
+term	api	Hid	Hid/	usb device report vid pid controller
 term	api	Tcp	Tcp/	socket tls network connection client
 term	api	Worker	Worker/	background thread async task stream offload
 term	api	Telemetry	Telemetry/	monitor processes cpu memory disk network gpu

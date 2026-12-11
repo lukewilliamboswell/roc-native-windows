@@ -5,6 +5,7 @@ mod bookmarks;
 mod cmd;
 #[cfg(test)]
 mod crawl_bench;
+pub(crate) mod devices;
 mod files;
 mod folder_write;
 mod folders;
@@ -960,6 +961,7 @@ pub(crate) struct Effects {
     display_name: String,
     /// The delivery queues of open streaming requests (kind 184).
     streams: streams::Streams,
+    device_watches: devices::Watches,
     telemetry: telemetry::Pump,
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
@@ -1015,6 +1017,7 @@ impl Effects {
             clipboard_listener_active: false,
             display_name: String::new(),
             streams: streams::Streams::default(),
+            device_watches: devices::Watches::default(),
             telemetry: telemetry::Pump::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
@@ -1146,6 +1149,7 @@ impl Effects {
         self.work_done()
             && self.flights.is_empty()
             && self.timers.is_empty()
+            && !self.device_watches.busy()
             && (self.spec.is_some() || self.telemetry.is_empty())
             && !self.has_unsent_capacity_update()
     }
@@ -1273,6 +1277,9 @@ impl Effects {
     pub(crate) fn poll(&mut self) -> Vec<ModalDialog> {
         let now = Instant::now();
         let mut answers = Vec::new();
+        if self.device_watches.busy() {
+            self.device_watches.poll(&mut answers);
+        }
         if !self.telemetry.is_empty() {
             let simulated = self.spec.as_ref().map(|spec| spec.simulated.mono);
             let clock = simulated.unwrap_or_else(|| self.started.elapsed().as_millis() as u64);
@@ -1779,6 +1786,7 @@ impl Effects {
         } else {
             false
         };
+        let device_watch = self.device_watches.cancel(id);
         let sampled = self.telemetry.cancel(id);
         let timer = self.timers.remove(&id);
         let cap_sub = self.capacity_subs.remove(&id).is_some();
@@ -1797,6 +1805,7 @@ impl Effects {
             .is_some_and(|workers| workers.cancel(id));
         if observe::admits(Detail::Standard)
             && (simulated
+                || device_watch
                 || sampled
                 || timer.is_some()
                 || cap_sub
@@ -2626,6 +2635,19 @@ impl Effects {
                 self.single_instance_subs.insert(id);
                 if self.request == Some((id, crate::single_instance::KIND_ACTIVATIONS)) {
                     self.request = None;
+                }
+            }
+            devices::SERIAL_WATCH | devices::HID_WATCH => {
+                if !reader.done() || !handles.is_empty() {
+                    return Err("unexpected device watch operands".into());
+                }
+                if let Err(code) = self.device_watches.subscribe(
+                    id,
+                    kind,
+                    self.clipboard_hwnd,
+                    self.spec.is_some(),
+                ) {
+                    self.answer(id, devices::failed(code));
                 }
             }
             telemetry::SYSTEM | telemetry::WATCH | telemetry::PROCESSES => {

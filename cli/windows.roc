@@ -1126,6 +1126,10 @@ spec_setup = |expr| {
 			fixture = spec_fixture_path(path, path_pos)?
 			Ok(("setup-process-fixture", [kind, name, fixture]))
 		}
+		Form([Word("device-fixture", _), Quoted(path, path_pos)], _) => {
+			fixture = spec_fixture_path(path, path_pos)?
+			Ok(("setup-device-fixture", [fixture]))
+		}
 		Form([Word("job-inputs", _), Quoted(path, path_pos)], _) => {
 			fixture = spec_fixture_path(path, path_pos)?
 			Ok(("setup-job-inputs", [fixture]))
@@ -1529,6 +1533,7 @@ spec_step = |expr| {
 			Ok($out)
 		}
 		("dismiss", [locator]) => spec_native_surface(locator, "dialog")
+		("device-change", [Word(kind, _), Quoted(path, _), Word(action, _)]) if ["hid", "serial"].contains(kind) and ["arrived", "removed"].contains(action) => Ok([kind, path, action])
 		("set-clipboard-text", [Quoted(value, _)]) => Ok([value])
 		("set-clipboard-image", [Quoted(path, pos)]) =>
 			spec_texts([Quoted(path, pos)], "Expected an image fixture path in quotes")

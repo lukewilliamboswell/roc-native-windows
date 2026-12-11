@@ -404,6 +404,46 @@ a `demo` and under a bare `(live-effects)`.
     (expect-visible (text "Bound as admin"))))
 ----
 
+`device-fixture` loads one simulated COM port or HID collection per file.
+Specs never access real devices. Discovery, notifications and open use the
+app's grants. For example, a spec can add this setup entry and removal step.
+
+[source,scheme]
+----
+(setup (device-fixture "tests/fixtures/adapter.device"))
+(steps
+  (await-work)
+  (device-change serial "COM7" removed)
+  (await-work))
+----
+
+The first line names the endpoint. Use `serial COM7` or
+`hid console 1209 0001 FF00 0001` (path, vendor ID, product ID, usage page,
+usage, with all four IDs in hexadecimal). Each subsequent line describes
+one operation in order, including across reopenings. Blank lines and lines
+starting with `#` are ignored.
+
+[source,text]
+----
+serial COM7
+lines 0102
+write 4849
+flush
+read 4849
+timeout
+disconnect
+----
+
+Payloads are pairs of hex digits. `lines` encodes DTR then RTS (00 unchanged,
+01 asserted, 02 cleared). `write` checks the exact bytes. `read` returns
+the data and keeps any unread serial tail. An empty transcript times out
+on read. HID transcripts also support `get 01020304` and `set 01020304`
+for feature reports. Include the report ID as the first byte.
+`timeout` and `disconnect` fail the next I/O call. Use `device-change`
+with `serial` or `hid`, the exact name or path, and `removed` or `arrived`
+to simulate unplugging or reconnecting. Existing sessions stay disconnected
+after reconnect.
+
 `tcp-fixture` serves an endpoint, by the host and port the app connects
 to. The host is compared in the same form as the app's grant: case and a
 trailing dot do not matter, and `[::1]` is `::1`. `process-fixture` serves a program, by the name the app passes to

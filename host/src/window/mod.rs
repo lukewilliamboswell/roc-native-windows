@@ -3266,6 +3266,7 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_ENTERSIZEMOVE
             | WM_EXITSIZEMOVE
             | WM_CANCELMODE
+            | WM_DEVICECHANGE
             | WM_CLIPBOARDUPDATE => {
                 let paths = (message == WM_DROPFILES)
                     .then(|| crate::effects::take_drop(wparam as HDROP))
@@ -3283,6 +3284,15 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 WM_TIMER if wparam == PUMP => app.poll()?,
                                 WAKE_PUMP => app.wake(),
                                 CLOSE_EVENTS => app.drain_closes()?,
+                                WM_DEVICECHANGE
+                                    if matches!(
+                                        wparam as u32,
+                                        DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE
+                                    ) =>
+                                {
+                                    app.effects.on_device_change();
+                                    app.poll()?;
+                                }
                                 WM_CLIPBOARDUPDATE => {
                                     app.effects.on_clipboard_update();
                                     app.poll()?;
