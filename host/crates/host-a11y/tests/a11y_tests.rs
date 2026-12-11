@@ -700,12 +700,20 @@ fn reduced_motion_exposes_indeterminate_progress_as_busy_text() {
     assert_eq!(build(true, None), (Role::Label, busy.clone(), busy));
     assert_eq!(
         build(false, None),
-        (Role::ProgressIndicator, Some("Request progress".to_owned()), None)
+        (
+            Role::ProgressIndicator,
+            Some("Request progress".to_owned()),
+            None
+        )
     );
     // Determinate progress keeps its range under reduced motion.
     assert_eq!(
         build(true, Some("1")),
-        (Role::ProgressIndicator, Some("Request progress".to_owned()), None)
+        (
+            Role::ProgressIndicator,
+            Some("Request progress".to_owned()),
+            None
+        )
     );
 }
 

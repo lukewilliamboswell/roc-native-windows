@@ -457,14 +457,17 @@ impl A11yTree {
         // exposed as steady "<label> (busy)" text instead, as the platform's
         // `progress_a11y` documents for progress bars and rings.
         // A label's UIA Name comes from its value, so the text is set as both.
-        let busy_text = (role == Role::ProgressIndicator
-            && a11y.value_now.is_none()
-            && scene.reduced_motion())
-        .then(|| match a11y.name.as_deref() {
-            Some(name) if !name.is_empty() => format!("{name} (busy)"),
-            None | Some(_) => "(busy)".to_owned(),
-        });
-        let role = if busy_text.is_some() { Role::Label } else { role };
+        let busy_text =
+            (role == Role::ProgressIndicator && a11y.value_now.is_none() && scene.reduced_motion())
+                .then(|| match a11y.name.as_deref() {
+                    Some(name) if !name.is_empty() => format!("{name} (busy)"),
+                    None | Some(_) => "(busy)".to_owned(),
+                });
+        let role = if busy_text.is_some() {
+            Role::Label
+        } else {
+            role
+        };
         let mut ak_node = Node::new(role);
 
         // AccessKit bounds live in the space of the nearest transformed
