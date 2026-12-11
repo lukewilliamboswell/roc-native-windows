@@ -100,8 +100,10 @@ mod tests {
         let result = measure(&req).unwrap();
         assert_eq!(result[0], 0);
         let widths: Vec<_> = result[1..]
-            .chunks_exact(4)
-            .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| f32::from_le_bytes(*w))
             .collect();
         assert_eq!(widths.len(), 6);
         assert!(widths.iter().all(|&w| w.is_finite() && w > 0.0));
