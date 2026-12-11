@@ -34,9 +34,11 @@ examples with the Roc dev backend.
 Run `blueprint run check` before opening or updating a pull request. It
 checks formatting, runs Clippy with warnings denied and the Cargo tests
 with your native Rust toolchain, and checks every app and its expects with
-Roc warnings treated as errors. It builds no hosts or app executables, so
-it finishes in a few minutes. Install the linker for your toolchain if
-Cargo needs it.
+Roc warnings treated as errors. It also checks the newest release notes
+and resolves every source component a release records, with its license
+notices, so it reads crates.io and GitHub. It builds no hosts or app
+executables, so it finishes in a few minutes. Install the linker for your
+toolchain if Cargo needs it.
 Run `blueprint run bundle` from a checkout with spaces in its path as part
 of the first native contributor verification.
 
@@ -1341,6 +1343,17 @@ The CLI and platform bundle use underscores in the version so Roc can
 read URLs containing a dotted release tag. The standalone launcher and
 the two license files use the dotted version. The scaffold writes the
 fetched launcher as `windows.roc`.
+
+The release workflow then adds the license notices, an SPDX document for
+each file and `SHA256SUMS` to the staged directory. To do the same locally, run these from the repository root with Rust and
+Zig 0.17.1 installed. `--sources-only` checks the same source components
+without staged files.
+
+[source,sh]
+----
+roc scripts/release_evidence.roc -- dist/release 0.1.1 "$RELEASE_BASE_URL"
+roc scripts/release_evidence.roc -- --sources-only
+----
 
 Stage and serve the files to test a local HTTP URL. A preview copies the
 pinned packagers beside the platform and links to those copies. Without
