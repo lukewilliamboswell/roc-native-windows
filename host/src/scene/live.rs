@@ -1,6 +1,7 @@
 use super::*;
 use crate::shader::Live;
 use std::sync::Arc;
+use windows_core::Interface;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, IsIconic, IsWindowVisible,
 };
@@ -82,6 +83,37 @@ impl SceneHost {
         self.shader_views.insert(id, Arc::downgrade(live));
     }
 
+    pub(crate) fn register_video(
+        &mut self,
+        id: NodeId,
+        view: &std::rc::Rc<std::cell::RefCell<crate::video::View>>,
+    ) {
+        self.video_views.insert(id, std::rc::Rc::downgrade(view));
+    }
+
+    pub(crate) fn poll_video_frames(&mut self) {
+        let mut changed = false;
+        for (id, pixels) in self
+            .video_views
+            .iter()
+            .filter_map(|(&id, weak)| {
+                Some((
+                    id,
+                    weak.upgrade()?
+                        .try_borrow_mut()
+                        .ok()?
+                        .placeholder_pixels()?,
+                ))
+            })
+            .collect::<Vec<_>>()
+        {
+            changed |= self.set_node_image_premul_rgba(id, 160, 90, pixels);
+        }
+        if changed {
+            let _ = self.present_with_inset_if_dirty();
+        }
+    }
+
     fn layer_bounds(&self, id: NodeId) -> Option<[i32; 6]> {
         let rect = self.node_client_rect(id)?;
         let (w, h) = self.client_size_px();
@@ -110,7 +142,7 @@ impl SceneHost {
     }
 
     pub(crate) fn sync_live_shaders(&mut self) {
-        if self.shader_views.is_empty() {
+        if self.shader_views.is_empty() && self.video_views.is_empty() {
             self.watch_visibility(false);
             let _ = self.compositor.sync_children(&[]);
             return;
@@ -134,14 +166,34 @@ impl SceneHost {
             );
             if let Some(bounds) = bounds
                 && let Some(chain) = live.chain.lock().unwrap().clone()
+                && let Ok(content) = chain.cast()
             {
-                layers.push((id, chain, bounds));
+                layers.push((id, content, bounds));
+            }
+        }
+        self.video_views.retain(|_, weak| weak.strong_count() > 0);
+        for (&id, weak) in &self.video_views {
+            let Some(view) = weak.upgrade() else { continue };
+            let Some(bounds) = self.layer_bounds(id) else {
+                continue;
+            };
+            let Some(rect) = self.node_client_rect(id) else {
+                continue;
+            };
+            let size = (
+                (rect.right - rect.left) as u32,
+                (rect.bottom - rect.top) as u32,
+            );
+            if let Ok(mut player) = view.try_borrow_mut()
+                && let Some(content) = player.layer(size)
+            {
+                layers.push((id, content, bounds));
             }
         }
         self.watch_visibility(playing && visible);
         self.shader_views.retain(|_, weak| weak.strong_count() > 0);
         if let Err(error) = self.compositor.sync_children(&layers) {
-            eprintln!("composing shader views: {error}");
+            eprintln!("composing live views: {error}");
         }
     }
 

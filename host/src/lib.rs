@@ -91,6 +91,8 @@ mod tray;
 #[cfg(windows)]
 mod typeface;
 #[cfg(windows)]
+mod video;
+#[cfg(windows)]
 mod view;
 #[cfg(windows)]
 mod win32;

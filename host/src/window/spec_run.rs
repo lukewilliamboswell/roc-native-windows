@@ -1134,6 +1134,7 @@ impl App {
                     spec.simulated.advance(delta)?;
                     if let Ok(delta_u64) = u64::try_from(delta) {
                         spec.notifications.advance_time_ms(delta_u64);
+                        self.videos.advance(delta_u64);
                     }
                     spec.simulated.mono
                 };

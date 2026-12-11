@@ -3881,6 +3881,54 @@ impl FileSlice {
     }
 }
 
+/// A video decoder requests bounded blocks, so the file itself can exceed
+/// the limit for a single in-memory read. Keep the original open file.
+impl FileSlice {
+    #[cfg(test)]
+    pub(crate) fn demo() -> Self {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../examples/video-player/assets/clips/demo.mp4");
+        let entry = files::Entry::open_picked(&path).unwrap();
+        Self {
+            start: 0,
+            len: entry.size,
+            entry,
+        }
+    }
+
+    pub(crate) fn video(token: u64, start: u64, len: u64) -> Option<Self> {
+        let entry = files::resolve(token).ok()?;
+        if entry.folder.is_some() || entry.image.is_some() || start.checked_add(len)? > entry.size {
+            return None;
+        }
+        Some(Self { entry, start, len })
+    }
+
+    pub(crate) fn asset(name: &str) -> Option<Self> {
+        let entry = files::Entry::open_asset(name).ok()?;
+        Some(Self {
+            start: 0,
+            len: entry.size,
+            entry,
+        })
+    }
+
+    pub(crate) fn extension(&self) -> &str {
+        self.entry
+            .path()
+            .and_then(|p| p.extension())
+            .and_then(|s| s.to_str())
+            .filter(|ext| ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("mp4")
+    }
+
+    pub(crate) fn read_block(&self, offset: u64, size: u32) -> std::io::Result<Vec<u8>> {
+        let amount = u64::from(size).min(self.len.saturating_sub(offset));
+        self.entry
+            .read_range(self.start + offset.min(self.len), amount)
+    }
+}
+
 /// The range `start..start + len` of file handle `token`. A folder, a
 /// decoded raster or a range outside the file is refused.
 pub(crate) fn resolve_file_slice(token: u64, start: u64, len: u64) -> Result<FileSlice> {

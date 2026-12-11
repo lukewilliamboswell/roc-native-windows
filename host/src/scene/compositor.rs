@@ -179,6 +179,11 @@ fn acquire_shared_dcomp() -> Option<SharedDCompDevice> {
     })
 }
 
+pub(crate) fn video_devices() -> Option<(ID3D11Device, IDCompositionDevice)> {
+    let shared = acquire_shared_dcomp()?;
+    Some((shared.device, shared.dcomp))
+}
+
 pub(crate) fn reset_shared_dcomp() {
     SHARED_DCOMP.with(|slot| {
         *slot.borrow_mut() = None;
@@ -256,7 +261,7 @@ struct DirectCompSurface {
 
 struct Child {
     visual: IDCompositionVisual,
-    chain: IDXGISwapChain1,
+    chain: windows_core::IUnknown,
     bounds: [i32; 6],
 }
 
@@ -520,7 +525,7 @@ pub(crate) struct Compositor {
 impl Compositor {
     pub(super) fn sync_children(
         &mut self,
-        layers: &[(host_scene::NodeId, IDXGISwapChain1, [i32; 6])],
+        layers: &[(host_scene::NodeId, windows_core::IUnknown, [i32; 6])],
     ) -> windows_core::Result<()> {
         let Some(surface) = self.dcomp.as_mut() else {
             return Ok(());

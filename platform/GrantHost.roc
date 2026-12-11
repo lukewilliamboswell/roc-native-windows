@@ -63,5 +63,6 @@ GrantHost := [].{
 	tcp! : List(U8) => U8
 	telemetry! : () => U8
 	tray! : () => U8
+	video! : () => U8
 	workers! : () => U8
 }

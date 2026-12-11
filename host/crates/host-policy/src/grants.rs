@@ -62,6 +62,8 @@ pub enum Feature {
     Print = 46,
     /// Single-instance per-session coordination and activation forwarding.
     SingleInstance = 47,
+    /// Local Media Foundation playback.
+    Video = 49,
     /// SQLite for worker tasks.
     Sqlite = 52,
     /// Interactive shells with the same execution authority as Cmd.
@@ -73,7 +75,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
@@ -87,6 +89,7 @@ impl Feature {
         Self::Notifications,
         Self::Print,
         Self::SingleInstance,
+        Self::Video,
         Self::Sqlite,
         Self::Pty,
         Self::Telemetry,
@@ -109,6 +112,7 @@ impl Feature {
             Self::Notifications => "notifications",
             Self::Print => "print",
             Self::SingleInstance => "single_instance",
+            Self::Video => "video",
             Self::Sqlite => "sqlite",
             Self::Pty => "pty",
             Self::Telemetry => "telemetry",
