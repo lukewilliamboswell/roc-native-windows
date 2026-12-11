@@ -135,7 +135,7 @@ Run `blueprint run example -- service-operations` to inspect a late order.
 [cols="2,3,5",options="header"]
 |===
 | Question | Functions in `Diagrams` | What to preserve
-| Who owns the next step? | `swimlanes`, `sequence` | Group work by team or inspect hand-offs in time order. Keep step labels and distinguish decisions from transfers.
+| Who owns the next step? | `swimlanes`, `sequence` | Group work by team or inspect hand-offs in time order. Keep step labels and distinguish decisions from transfers. Use `Diagrams.transitions` to replay changes of state and inspect invalid steps.
 | What depends on this service? | `directed`, `architecture`, `Graph.manual` | Use directed edges and explicit feedback links. Give constraints stable keys. Fall back to the ordered list when routing fails.
 | When is delivery at risk? | `from_gantt`, `roadmap`, `dependency_graph` | Reuse task identifiers and links. Preserve milestone dates and check calendar assumptions.
 | Where should we invest? | `quadrants`, `changes`, `matrix`, `capabilities` | Name judgement axes, state the threshold rule and keep both states visible when comparing a change.
@@ -154,9 +154,11 @@ Run `blueprint run example -- service-operations` to inspect a late order.
 === Fit labels and choose an output size
 
 `Viz.requests` collects distinct text and size pairs in order.
-The Windows Canvas shapes a batch of labels when a retained layer changes.
-Those native layout results stay in the renderer.
-Pure planning uses estimated widths unless the caller passes measured widths in request order to `Viz.layout_with` or `Viz.reflow`.
+Inside a worker call `System.measure_labels!(Viz.requests(plan))` to measure up to 4,096 single-line labels at once.
+This uses the same Windows UI font shaping and tabular digits as Canvas.
+Pass the returned widths in request order to `Viz.layout_with` or `Viz.reflow`.
+Service Operations measures node names and details before routing connectors.
+Headless layout without supplied widths uses estimates.
 Use measurements for the same typeface, text scale and locale as the intended output.
 Refresh them when the font, scale, locale or DPI changes.
 

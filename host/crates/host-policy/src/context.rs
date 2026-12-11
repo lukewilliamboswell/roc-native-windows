@@ -53,7 +53,7 @@ pub enum Effect {
     Registration,
     /// The job file effects, `roc_task_*`: a preparation or a task.
     JobFile,
-    /// A job's clocks and random bytes, `roc_job_clock_*` and
+    /// A job's label widths, clocks and random bytes, `roc_job_label_widths`, `roc_job_clock_*` and
     /// `roc_job_random_*` (N5): a task only. A preparation's state must be a
     /// function of its input, which a clock or random bytes would break.
     JobInput,

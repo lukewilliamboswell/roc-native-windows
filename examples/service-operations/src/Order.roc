@@ -34,9 +34,8 @@ Order := [].{
 	}
 
 	## The job owns layout. Switching page or scenario cancels stale work.
-	place : Settings -> Try(Drawing, Diagrams.Error)
-	place = |settings| {
-		input = workflow(settings.retry)
+	place : Settings, Input -> Try(Drawing, Diagrams.Error)
+	place = |settings, input| {
 		match settings.page {
 			"owners" => Diagrams.Graph.swimlanes(input)
 			"services" => Diagrams.Graph.architecture(

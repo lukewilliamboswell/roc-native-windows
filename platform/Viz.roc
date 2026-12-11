@@ -185,11 +185,9 @@ Viz := [].{
 		Str.concat(Str.from_utf8(bytes.take_first($i)) ?? "", "…")
 	}
 
-	Metric := { text : Str, size : F32 }.{
-		is_eq : _
-	}
+	Metric : { text : Str, size : F32 }
 
-	## One request per distinct label and size. Every plan uses Segoe UI.
+	## One request per distinct label and size. Pass this batch to System.measure_labels! in a worker.
 	requests : Plan -> List(Metric)
 	requests = |plan| {
 		var $keys = Set.empty()
@@ -199,7 +197,7 @@ Viz := [].{
 				Text(t) => {
 					k = (t.text, t.size.to_bits())
 					if !$keys.contains(k) {
-						$metrics = $metrics.append(Metric.{ text: t.text, size: t.size })
+						$metrics = $metrics.append({ text: t.text, size: t.size })
 						$keys = $keys.insert(k)
 					}
 				}

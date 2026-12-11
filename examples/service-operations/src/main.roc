@@ -9,6 +9,7 @@ import pf.Viz
 import pf.Ui
 import pf.Worker
 import pf.Format
+import pf.System
 import Order
 
 main : Engine.Program(_)
@@ -24,7 +25,18 @@ place : Worker.Task(Order.Settings, Order.Drawing, Diagrams.Error)
 place = Worker.task({
 	name: "roc-native-windows.example/service-operations/layout",
 	timeout: Ms(15000),
-	run!: |settings| Order.place(settings),
+	run!: |settings| {
+		graph = Order.workflow(settings.retry)
+		requests = graph.nodes.fold([], |acc, node| acc.append({ text: node.label, size: 13.0.F32 }).append({ text: node.detail, size: 11.0.F32 }))
+		widths = System.measure_labels!(requests) ? |_| BadMetrics("workflow")
+		nodes = graph.nodes.map_with_index(
+			|node, i| {
+				width = (widths.get(i * 2) ?? 0.0).max(widths.get(i * 2 + 1) ?? 0.0)
+				{ ..node, metrics: Measured({ width: width.to_f64() + 8.0, height: 38.0 }) }
+			},
+		)
+		Order.place(settings, { ..graph, nodes })
+	},
 })
 
 initial : Viz.Pick
