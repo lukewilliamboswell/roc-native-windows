@@ -908,7 +908,7 @@ build! = |roc| {
 	}
 	# The dev backend links every host feature. Audit optional imports in
 	# optimized apps, including a fixture that calls both launch APIs without grants.
-	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "music-player", "shaders", "database-browser", "device-configurator", "video-player"] {
+	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "music-player", "shaders", "database-browser", "device-configurator", "video-player", "operating-review", "portfolio-review", "service-operations"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
