@@ -399,6 +399,32 @@ retired a request. Cancelled requests cannot receive fixture bytes.
 The native caps on timestamps and entropy also apply under simulation.
 
 [#simulate-connections-and-processes]
+== Step through video playback
+
+A `Video.view` spec uses a ten-second 1280 × 720 test clip. Supply a real
+packaged asset or a picked file. The runner checks the grant and opens the
+source, then draws a checkerboard with a moving position marker. It skips
+decoding and plays no audio.
+
+Use `(await-work)` after a seek to deliver the new status. Use
+`(advance-time MS)` to advance playing clips by the elapsed time multiplied
+by their playback rate. A paused clip stays at its current position.
+Each frame step moves it by 33 ms. Playback stops at the end of the clip.
+
+[source,scheme]
+----
+(advance-time 500)
+(expect-visible (text "00:00.5 / 00:10.0"))
+(click (button "Pause"))
+(set-slider (slider "Position") 675)
+(await-work)
+(expect-visible (text "00:06.7 / 00:10.0"))
+----
+
+See `examples/video-player/tests/specs/playback.scm`. Run the example
+outside the spec runner to check the installed codecs, hardware composition,
+color, aspect ratio and audio sync.
+
 == Simulate connections and processes
 
 A spec opens no real socket and starts no real process. A worker job's

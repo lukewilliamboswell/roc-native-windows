@@ -19,9 +19,9 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player"]
 
-star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator"]
+star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
@@ -34,10 +34,11 @@ bench_app = "bench/app"
 variant_specs = [("examples/tcp", "tests/dev", "dev")]
 
 # Apps that exist only for their specs: checked, built and run with the
-# examples, never shipped. `cmd-ungranted` uses `Cmd` without the grant.
+# examples, never shipped. The ungranted apps exercise authority checks.
 test_apps = [
 	"tests/native-input",
 	"tests/cmd-ungranted",
+	"tests/video-ungranted",
 	"tests/desktop-features",
 	"tests/variants-fixture",
 	"tests/cmd-app",
@@ -903,18 +904,14 @@ build! = |roc| {
 	}
 	# The dev backend links every host feature. Audit optional imports in
 	# optimized apps, including a fixture that calls both launch APIs without grants.
-	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "music-player", "shaders", "database-browser", "device-configurator"] {
+	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "music-player", "shaders", "database-browser", "device-configurator", "video-player"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
-	app_tool!(roc, "tests/cmd-ungranted", ["build", "--target", "x64mingw", "--profile", "size"])?
-	check_linked_features!("tests/cmd-ungranted/build/x64mingw/cmd-ungranted.exe", "cmd-ungranted")?
-	app_tool!(roc, "tests/cmd-app", ["build", "--target", "x64mingw", "--profile", "size"])?
-	check_linked_features!("tests/cmd-app/build/x64mingw/cmd-app.exe", "cmd-app")?
-	app_tool!(roc, "tests/native-input", ["build", "--target", "x64mingw", "--profile", "size"])?
-	check_linked_features!("tests/native-input/build/x64mingw/native-input.exe", "native-input")?
-	app_tool!(roc, "tests/desktop-features", ["build", "--target", "x64mingw", "--profile", "size"])?
-	check_linked_features!("tests/desktop-features/build/x64mingw/desktop-features.exe", "desktop-features")?
+	for fixture in ["cmd-ungranted", "video-ungranted", "cmd-app", "native-input", "desktop-features"] {
+		app_tool!(roc, "tests/${fixture}", ["build", "--target", "x64mingw", "--profile", "size"])?
+		check_linked_features!("tests/${fixture}/build/x64mingw/${fixture}.exe", fixture)?
+	}
 	Ok({})
 }
 

@@ -74,6 +74,7 @@ Run `blueprint run example -- NAME` in the checkout to try these apps.
 | [terminal-workspace](examples/terminal-workspace/) | Run interactive shells in tabs, resize the console and interrupt a running command. |
 | [music-player](examples/music-player/) | Play a bundled track or a local album, then change the sound of a generated tone. |
 | [device-configurator](examples/device-configurator/) | Try a virtual echo device, inspect reports and compare ASCII with hex. |
+| [video-player](examples/video-player/) | Seek or step through a timecoded clip, switch aspect fit and open a local video. |
 | [clipboard-history](examples/clipboard-history/) | Search copied items and keep the app in the notification area. |
 | [counter](examples/counter/) | Connect buttons and keyboard input to one piece of state. |
 | [tcp](examples/tcp/) | Inspect a streamed response over TLS. |

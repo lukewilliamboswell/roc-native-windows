@@ -73,3 +73,5 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   seek, speed, fit, mute and volume to signals. Media Foundation decodes
   the clip and DirectComposition presents it in the window. The installed
   Windows codecs determine which files play.
+  Run `blueprint run example -- video-player` for a ten-second sync test
+  with a tone and flash on each second. The clip starts with sound.
