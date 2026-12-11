@@ -75,7 +75,7 @@ PlotMarket := [].{
 				$marks = $marks.append(Viz.Mark.{ key: item.key, label, token, shape: Box({ x: left, y: zero.min(top), w: right - left, h: (top - zero).abs() }) })
 			}
 			if right - left > 46 {
-				$marks = $marks.append(Frame.text(item.label, { x: (left + right) * 0.5, y: if (top <= zero) top - 13 else top + 13, align: Mid }))
+				$marks = $marks.append(Frame.text(Viz.fit_label(item.label, right - left - 6, 12), { x: (left + right) * 0.5, y: if (top <= zero) top - 13 else top + 13, align: Mid }))
 			}
 			$rows = $rows.append(Viz.Row.{ key: item.key, label: item.label, cells: [quantity, cost, Frame.number(frame, item.unit_cost * item.volume), Frame.number(frame, $volume)] })
 		}
@@ -83,7 +83,7 @@ PlotMarket := [].{
 		match props.price {
 			Price(price) => {
 				at = Frame.project(y, price)
-				$marks = $marks.append(Viz.Mark.{ shape: Line([Viz.Point.{ x: x.start, y: at }, Viz.Point.{ x: x.end, y: at }]), token: "@viz.label", dash: [5, 3], stroke: 2 })
+				$marks = $marks.append(Viz.Mark.{ shape: Line([Viz.Point.{ x: x.start, y: at }, Viz.Point.{ x: x.end, y: at }]), token: "@viz.label", foreground: Bool.True, dash: [5, 3], stroke: 2 })
 			}
 			NoPrice => {}
 		}
@@ -195,7 +195,7 @@ mix = |props, mode| {
 			if r.w > 0 and r.h > 0 {
 				$marks = $marks.append(Viz.Mark.{ key: part.key, series: segment.key, label, shape: Box(r), token: "${token}*0.55" })
 				if r.w > 60 and r.h > 42 {
-					$marks = $marks.append(Frame.text(part.label, { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 - 8, align: Mid })).append(Frame.text(share, { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 + 9, align: Mid }))
+					$marks = $marks.append(Frame.text(Viz.fit_label(part.label, r.w - 4, 12), { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 - 8, align: Mid })).append(Frame.text(share, { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 + 9, align: Mid }))
 				}
 			} else {
 				$issues = $issues.append(Viz.Issue.{ key: part.key, code: "precision", message: "Area is below the available resolution. Read the value in the table." })
@@ -205,7 +205,7 @@ mix = |props, mode| {
 			$rows = $rows.append(Viz.Row.{ key: part.key, label: part.label, cells: [segment.label, Frame.number(frame, part.volume), Frame.percent(frame, part.volume / segment.volume), Frame.percent(frame, part.volume / $total)] })
 		}
 		if rect.w > 42 and rect.h > 18 {
-			$marks = $marks.append(Frame.text(segment.label, { x: rect.x + rect.w * 0.5, y: rect.y + if (band > 0) band * 0.5 else 10, align: Mid }))
+			$marks = $marks.append(Frame.text(Viz.fit_label(segment.label, rect.w - 4, 12), { x: rect.x + rect.w * 0.5, y: rect.y + if (band > 0) band * 0.5 else 10, align: Mid }))
 		}
 		$i = $i + 1
 	}

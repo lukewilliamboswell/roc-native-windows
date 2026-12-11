@@ -104,7 +104,7 @@ PlotTrend := [].{
 			}
 		}
 		x = { low: time.low, high: time.high, start: 62.0.F32, end: frame.width - 20 }
-		slot = (frame.height - 46) / props.panels.len().to_f32()
+		slot = (frame.height - 62) / props.panels.len().to_f32()
 		if slot < 65 {
 			return Err(InvalidSize)
 		}
@@ -115,18 +115,18 @@ PlotTrend := [].{
 		var $marks = Frame.x_labels(frame, { scale: x, y: frame.height - 10 })
 		var $panel_index = 0.U64
 		for panel in props.panels {
-			high = $panel_index.to_f32() * slot + 46
-			low = high + slot - 24
+			high = $panel_index.to_f32() * slot + 62
+			low = high + slot - 40
 			y = { low: values.low, high: values.high, start: low, end: high }
 			$marks = $marks.concat(Frame.y_labels(frame, y))
-				.append(Frame.text("${panel.label} · ${props.unit}", { x: 5, y: high - 12, align: Start }))
+				.append(Frame.text("${panel.label} · ${props.unit}", { x: 5, y: high - 20, align: Start }))
 			for window in props.windows {
 				start = Frame.project(x, window.start)
 				stop = Frame.project(x, window.end)
 				if stop > start {
 					$marks = $marks.append(Viz.Mark.{ shape: Polygon([Viz.Point.{ x: start, y: high }, Viz.Point.{ x: stop, y: high }, Viz.Point.{ x: stop, y: low }, Viz.Point.{ x: start, y: low }]), token: "@viz.axis*0.10" })
 					if $panel_index == 0 {
-						$marks = $marks.append(Frame.text(Viz.fit_label(window.label, stop - start, 12), { x: (start + stop) * 0.5, y: 22, align: Mid }))
+						$marks = $marks.append(Frame.text(Viz.fit_label(window.label, stop - start, 12), { x: (start + stop) * 0.5, y: 24, align: Mid }))
 					}
 				}
 			}
@@ -139,8 +139,8 @@ PlotTrend := [].{
 			}
 			match props.limits {
 				Control(range) => {
-					for for_limit in [range.low, range.high] {
-						at = Frame.project(y, for_limit)
+					for limit in [range.low, range.high] {
+						at = Frame.project(y, limit)
 						$marks = $marks.append(Viz.Mark.{ shape: Line([Viz.Point.{ x: x.start, y: at }, Viz.Point.{ x: x.end, y: at }]), dash: [2, 4], token: "@viz.negative" })
 					}
 				}

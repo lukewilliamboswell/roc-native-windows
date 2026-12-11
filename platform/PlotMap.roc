@@ -1,7 +1,7 @@
 import PlotFrame as Frame
 import Viz
 
-## Thematic views of app - supplied region outlines. Coordinates increase downwards.
+## Thematic views of app-supplied region outlines. Coordinates increase downwards.
 PlotMap := [].{
 	Region : {
 		key : Str,
@@ -135,7 +135,7 @@ PlotMap := [].{
 					for point in ordered {
 						x = rect.x + rect.w + 6.0
 						$marks = $marks.append(Viz.Mark.{ shape: Line([point.midpoint, Viz.Point.{ x: x - 5, y: $y }, Viz.Point.{ x, y: $y }]), stroke: 1.0, token: "@viz.axis" })
-						$marks = $marks.append(Frame.text(point.label, { x: x + 3, y: $y, align: Start }))
+						$marks = $marks.append(Frame.text(Viz.fit_label(point.label, rail - 6, 12), { x: x + 3, y: $y, align: Start }))
 						$y = $y + spacing
 					}
 				}

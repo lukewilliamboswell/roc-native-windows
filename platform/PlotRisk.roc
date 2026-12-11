@@ -64,7 +64,7 @@ PlotRisk := [].{
 			high = Frame.number(frame, row.high)
 			estimate = Frame.number(frame, row.estimate)
 			label = "${row.label} · ${estimate} [${low}, ${high}] · n = ${row.n.to_str()}"
-			$marks = $marks.append(Frame.text(row.label, { x: 6, y: $y, align: Start }))
+			$marks = $marks.append(Frame.text(Viz.fit_label(row.label, axis.start - 16, 12), { x: 6, y: $y, align: Start }))
 				.append(Frame.rule({ x1: lo, y1: $y, x2: hi, y2: $y }))
 				.append(Viz.Mark.{ shape: Dot({ x: center, y: $y, r: radius }), key: row.key, label })
 			$rows = $rows.append(Viz.Row.{ key: row.key, label: row.label, cells: [estimate, low, high, row.n.to_str()] })
@@ -196,7 +196,7 @@ compare_cases = |props, order| {
 	for row in sorted {
 		result_low = Frame.number(frame, row.low_case)
 		result_high = Frame.number(frame, row.high_case)
-		$marks = $marks.append(Frame.text(row.label, { x: 6, y: $y, align: Start }))
+		$marks = $marks.append(Frame.text(Viz.fit_label(row.label, axis.start - 16, 12), { x: 6, y: $y, align: Start }))
 		for endpoint in [{ amount: row.low_case, part: "Low", token: "@viz.1", top: $y - h - 1 }, { amount: row.high_case, part: "High", token: "@viz.2", top: $y + 1 }] {
 			x = Frame.project(axis, endpoint.amount)
 			label = "${row.label} · ${endpoint.part} · ${Frame.number(frame, endpoint.amount)}"
