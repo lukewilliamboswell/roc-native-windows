@@ -704,7 +704,7 @@ with the query pack:
 
 [source,powershell]
 ----
-sqlite3 -readonly -header -column examples/workers/build/specs/effects-1a2b/observatory.db ".read observatory/queries/spec_steps.sql"
+sqlite3 -readonly -header -column tests/workers-fixture/build/specs/effects-1a2b/observatory.db ".read observatory/queries/spec_steps.sql"
 ----
 
 [cols="1,3",options="header"]

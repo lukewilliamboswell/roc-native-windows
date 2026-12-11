@@ -301,4 +301,4 @@ A spec can exercise cold launch, warm single-instance forwarding, tray minimizat
     (expect-visible (text "Print report cancelled."))))
 ----
 
-To see complete working setups and their specs, inspect `examples/todos` (tray, notifications, deep links, single instance, and placement), `examples/files` (launch files, single-instance file forwarding, and `Print.scene`), `examples/workers` (`Notifications.send` and multi-page `Print.pages`), `examples/fluent` (tray menu and placement), `examples/http` (zero-grant deep links and placement), and `examples/starter` (placement persistence).
+To see complete working setups and their specs, inspect `tests/todos-fixture` (tray, notifications, deep links, single instance, and placement), `examples/files` (launch files, single-instance file forwarding, and `Print.scene`), `tests/workers-fixture` (`Notifications.send` and multi-page `Print.pages`), `examples/fluent` (tray menu and placement), `examples/http` (zero-grant deep links and placement), and `examples/starter` (placement persistence).

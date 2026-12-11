@@ -6,11 +6,11 @@
     (expect-visible (text "Multi-Column TreeGrid"))
     (expect-visible (text "In-Scene Drag-Reorder & Anchored Flyout"))
 
-    ; Pure-Roc virtualized ListView sorting
+    ; Virtualized ListView sorting
     (press-column (list-view "Control catalog") "name")
     (expect-sort (list-view "Control catalog") "name" ascending)
 
-    ; Pure-Roc virtualized DataGrid with PinLeft + CustomCell + inline editing
+    ; Virtualized DataGrid with PinLeft + CustomCell + inline editing
     (begin-cell (data-grid "Component quality metrics") 2 "score")
     (fill-cell (data-grid "Component quality metrics") "95")
     (commit-cell (data-grid "Component quality metrics"))

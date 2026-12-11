@@ -34,14 +34,14 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       Add a title and mark it read.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/counter/"><img src="docs/images/counter.gif" width="100%" alt="Counter increments, decrements, and resets its value"></a><br>
-      <a href="examples/counter/"><strong>Counter</strong></a><br>
-      Change and reset a local value.
+      <a href="examples/fluent/"><img src="docs/images/fluent.gif" width="100%" alt="Fluent 2 Gallery showcases all controls, themes, and light and dark modes"></a><br>
+      <a href="examples/fluent/"><strong>Fluent 2 Gallery</strong></a><br>
+      WinUI 3-style reference of every control, token, and curated theme.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/todos/"><img src="docs/images/todos.gif" width="100%" alt="Todos adds two tasks and marks one complete"></a><br>
-      <a href="examples/todos/"><strong>Todos</strong></a><br>
-      Add and complete tasks.
+      <a href="examples/graphics/"><img src="docs/images/graphics.gif" width="100%" alt="Graphics pans a 12,000-sample time series, selects a node graph stage, and filters a region map"></a><br>
+      <a href="examples/graphics/"><strong>Graphics</strong></a><br>
+      Retained vector canvases: time series, node graph, and region map.
     </td>
   </tr>
   <tr>
@@ -56,31 +56,14 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
       Fetch a response and inspect its status and body.
     </td>
     <td width="33%" valign="top">
-      <a href="examples/workers/"><img src="docs/images/workers.gif" width="100%" alt="Workers edits a stock count and shows the reconciliation result"></a><br>
-      <a href="examples/workers/"><strong>Workers</strong></a><br>
-      Reconcile stock counts in a background worker.
-    </td>
-  </tr>
-  <tr>
-    <td width="33%" valign="top">
       <a href="examples/appearance/"><img src="docs/images/appearance.gif" width="100%" alt="Appearance switches between light and dark mode and the example themes"></a><br>
       <a href="examples/appearance/"><strong>Appearance</strong></a><br>
       Switch mode and theme and watch the window restyle.
     </td>
-    <td width="33%" valign="top">
-      <a href="examples/graphics/"><img src="docs/images/graphics.gif" width="100%" alt="Graphics pans a 12,000-sample time series, selects a node graph stage, and filters a region map"></a><br>
-      <a href="examples/graphics/"><strong>Graphics</strong></a><br>
-      Retained vector canvases: time series, node graph, and region map.
-    </td>
-    <td width="33%" valign="top">
-      <a href="examples/fluent/"><img src="docs/images/fluent.gif" width="100%" alt="Fluent 2 Gallery showcases all controls, themes, and light and dark modes"></a><br>
-      <a href="examples/fluent/"><strong>Fluent 2 Gallery</strong></a><br>
-      WinUI 3-style reference of every control, token, and curated theme.
-    </td>
   </tr>
 </table>
 
-More examples in [`examples/`](examples/): [**Variants**](examples/variants/), [**Programs**](examples/programs/), and [**TCP**](examples/tcp/).
+More examples in [`examples/`](examples/): [**Counter**](examples/counter/) and [**TCP**](examples/tcp/).
 
 ## Architecture
 

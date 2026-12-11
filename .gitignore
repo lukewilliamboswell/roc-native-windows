@@ -8,11 +8,16 @@
 /examples/*/build/
 /examples/*/dist/
 /examples/*/.roc-fuzz/
+/bench/app/build/
 /tests/accessibility/progress/build/
 /tests/accessibility/virtual-grid/build/
 /tests/native-input/build/
 /tests/cmd-ungranted/build/
 /tests/desktop-features/build/
+/tests/variants-fixture/build/
+/tests/cmd-app/build/
+/tests/workers-fixture/build/
+/tests/todos-fixture/build/
 .zig-cache/
 .claude/
 /host/proptest-regressions/

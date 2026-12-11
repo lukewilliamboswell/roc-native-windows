@@ -231,6 +231,6 @@ GeoMap.map({
 == Examples and reference docs
 
 * `examples/graphics` walks through all three layers in one app: a 12,000-sample decimated time series with axis-locked zoom, brush-zoom, crosshair tooltip, and PNG/SVG/Print export; an interactive node graph; a `GeoMap.map` with choropleth, flows, proportional symbols, `Shift+drag` rect, `Alt+drag` lasso, scale bar, and split table twin; and an Analytics tab with 6 `Charts` widgets inside `Charts.chart_card`.
-* `examples/bench` contains scale specs exercising 100,000-row table twins (`map-100k-table-twin-sync.scm`), 50,000-symbol atlases (`map-50k-symbols-atlas.scm`), 3,300-polygon choropleth panning (`map-3300-choropleth-pan.scm`), 100,000-point X-axis line zoom (`chart-100k-line-zoom-x.scm`), and 2x PNG export (`chart-export-png-2x.scm`).
+* `bench/app` contains scale specs exercising 100,000-row table twins (`map-100k-table-twin-sync.scm`), 50,000-symbol atlases (`map-50k-symbols-atlas.scm`), 3,300-polygon choropleth panning (`map-3300-choropleth-pan.scm`), 100,000-point X-axis line zoom (`chart-100k-line-zoom-x.scm`), and 2x PNG export (`chart-export-png-2x.scm`).
 * Run `roc docs platform/main.roc` for full type signatures in `Canvas`, `Charts`, `GeoMap`, and `Format`.
 * See xref:accessibility.adoc#labels-and-graphics[Labels and graphics] for UIA rules on canvas marks and xref:spec-runner.adoc#write-a-spec[Write a behaviour spec] for `ctrl-wheel`, `pinch`, `drag`, and `expect-canvas-pixel` test steps.

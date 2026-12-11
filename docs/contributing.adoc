@@ -810,7 +810,7 @@ runs once at sizes up to 100,000 list rows and takes much longer.
 `--repeat N` sets the repeats, `--no-examples` skips the examples and
 `--examples-only` skips the sweep.
 
-`examples/bench` is one app with a scenario per dimension. Its boot
+`bench/app` is one app with a scenario per dimension. Its boot
 storage picks the scenario and the size, and shared buttons change one
 row, a tenth of the rows or every row, reorder, filter, unmount and
 remount, switch the appearance and advance a shader. Each
@@ -857,7 +857,7 @@ allow 2 handles plus 1% for a caret or a tooltip. Add a pair to
 `round_trips` when a scenario gains a step that undoes another.
 
 To add a scenario, add a case to `Bench.Scenario` and its view in
-`examples/bench/src/main.roc`, and add `tests/specs/NAME.scm` with
+`bench/app/src/main.roc`, and add `tests/specs/NAME.scm` with
 `(setup (local-storage "bench-scenario" "NAME") (local-storage "bench-size" "N"))`.
 Add its quick and large sizes to `sizes_for` in `scripts/bench.roc`, and
 add a step to `constant_steps` if its change has a fixed size. Keep a
@@ -980,7 +980,7 @@ to inspect individual findings.
   finished with `appverif -delete settings -for workers-verifier.exe`.
 * For image metadata and hashes, extract
   https://learn.microsoft.com/sysinternals/downloads/sigcheck[Sigcheck].
-  From the repository root, run `sigcheck64 -a -h -r examples/workers/build/x64mingw/workers.exe`
+  From the repository root, run `sigcheck64 -a -h -r tests/workers-fixture/build/x64mingw/workers-fixture.exe`
   with the tool on `PATH`, or use its extracted path. Use `sigcheck64a` on
   Windows on Arm. Compare the SHA-256 with the executable being debugged.
 * For file, registry, and DLL activity, extract
@@ -1079,7 +1079,7 @@ your range in `docs/allocations.adoc`.
   examples import neither `secur32` nor `crypt32`, and `examples/tcp`
   imports both.
   Cmd: `platform/CmdHost.roc`, `roc_cmd_*`; those examples contain no
-  `CreateProcessW`, and `examples/programs` does.
+  `CreateProcessW`, and `tests/cmd-app` does.
 . *Roc decoding at the door.* The API module turns each answer into a
   typed result in one place, with an `expect` for every code, and
   crashes on an answer the contract does not allow. Document the
@@ -1095,7 +1095,7 @@ your range in `docs/allocations.adoc`.
   `examples/tcp/tests/specs` and `tests/native-input`.
   Cmd: `host_spec_io::process`, reached from
   `host/src/effects/cmd/simulated.rs`, with `process-fixture` specs in
-  `examples/programs/tests/specs`, `tests/native-input` and
+  `tests/cmd-app/tests/specs`, `tests/native-input` and
   `tests/cmd-ungranted`.
 . *Security discussion.* Add the feature's section to
   xref:architecture.adoc#feature-security[Security of each feature], as
@@ -1103,7 +1103,7 @@ your range in `docs/allocations.adoc`.
 . *Docs.* The app's guide in `docs/apps.adoc`, the spec forms in
   `docs/spec-runner.adoc`, the model in `models/README.md`, the change
   in `docs/releases/unreleased.adoc`, and an example under `examples/`
-  with specs on fixtures. TCP: `examples/tcp`. Cmd: `examples/programs`.
+  with specs on fixtures. TCP: `examples/tcp`. Cmd: `tests/cmd-app`.
 
 [#review-host-authority]
 == Review each feature's security model

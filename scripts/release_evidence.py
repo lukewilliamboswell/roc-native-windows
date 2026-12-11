@@ -164,7 +164,7 @@ def rust_graph(manifest, target, notices):
 
 def roc_components(notices):
     configured_urls = "\n".join((ROOT / path).read_text(encoding="utf-8") for path in (
-        "Blueprint.roc", "platform/main.roc", "cli/windows.roc", "examples/starter/tests/fuzz/main.roc",
+        "Blueprint.roc", "platform/main.roc", "cli/windows.roc", "examples/files/tests/fuzz/main.roc",
     ))
     components = {}
     for name, (owner, release, revision, license_) in ROC_DEPENDENCIES.items():

@@ -15,8 +15,8 @@ main = Engine.program_store(
 	|boot| view(Dashboard.initial_breakpoint(boot)),
 )
 
-## Zero host grants: pure Roc compile-time variants, `Format`, and `Dashboard`
-## responsive density & breakpoint showcase.
+## Zero host grants: compile-time build variants, `Format`, and `Dashboard`
+## responsive density and breakpoint fixture.
 grants = Grants.none
 
 initial_breakpoint_value : Dashboard.Breakpoint
@@ -86,7 +86,7 @@ format_readouts = |locale_key| {
 }
 
 ## Everything in the top card comes from `Build.config`, fixed when the app
-## was built. Below it, pure-Roc `Format` and `Dashboard` demonstrate zero-grant
+## was built. Below it, `Format` and `Dashboard` exercise zero-grant
 ## locale formatting, live density scaling, and responsive viewport breakpoints.
 view : Dashboard.Breakpoint -> Elem(Engine.StoreRoot(_))
 view = |initial_bp| {
@@ -148,7 +148,7 @@ view = |initial_bp| {
 								Ui.hstack(
 									design.row_between,
 									[
-										Ui.text_with(Engine.const("Pure-Roc Format & Responsive Density"), design.section),
+										Ui.text_with(Engine.const("Locale Formatting & Responsive Density"), design.section),
 										Ui.text_with(
 											{ bp: breakpoint, d: density_key }.Engine.Signal.map(
 												|s| "Breakpoint: ${breakpoint_label(s.bp)} · Density: ${density_label(s.d)}",

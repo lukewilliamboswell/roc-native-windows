@@ -128,7 +128,7 @@ GalleryData := [].{
 			label: "Slate",
 			accent_hex: "#4C5A67",
 			hue_turn: 0.58,
-			summary: "Restrained architectural steel-slate accent with crisp monochrome surfaces.",
+			summary: "Steel-slate accent paired with neutral monochrome surfaces.",
 			accent: CustomAccent(rgb(76, 90, 103)),
 			light: { window: rgb(242, 244, 247), surface: rgb(250, 251, 252), text: rgb(26, 32, 38) },
 			dark: { window: rgb(27, 32, 38), surface: rgb(37, 44, 52), text: rgb(236, 240, 244) },
@@ -555,7 +555,7 @@ GalleryData := [].{
 		{ key: "fluent2", label: "Fluent 2", subtitle: "WinUI 3 design tokens", group: "Design" },
 		{ key: "uia", label: "UI Automation", subtitle: "Screen-reader parity", group: "Quality" },
 		{ key: "dcomp", label: "DirectComposition", subtitle: "Single-surface 60 FPS", group: "Rendering" },
-		{ key: "zero-grant", label: "Zero-Grant", subtitle: "Pure Roc module", group: "Security" },
+		{ key: "zero-grant", label: "Zero-Grant", subtitle: "Zero host capabilities", group: "Security" },
 		{ key: "high-contrast", label: "High Contrast", subtitle: "WCAG AA tokens", group: "Quality" },
 	]
 
@@ -714,7 +714,7 @@ GalleryData := [].{
 
 	donut_slices : List(Charts.PieSlice)
 	donut_slices = [
-		{ key: "pure-roc", label: "Pure Roc UI", value: 68.0 },
+		{ key: "roc-ui", label: "Roc UI Layer", value: 68.0 },
 		{ key: "scene", label: "Direct2D Scene", value: 22.0 },
 		{ key: "os", label: "Opt-in OS Grants", value: 10.0 },
 	]

@@ -8,17 +8,21 @@ import pf.Forms
 import pf.Grants
 import pf.Ui
 
+## Entry program for Reading List, loading persisted window placement at startup.
 main : Engine.Program(_)
 main = Engine.program_store({ storage_keys: ["window-placement"] }, |_| store, |boot| view(boot))
 
-## Starter stays on the minimal D11 baseline: zero optional desktop/network grants.
+## Capabilities granted to Reading List: image decoding only, with no desktop or network grants.
 grants = Grants.use([Grants.image_codecs])
 
+## Most recent reversible item action offered by the undo toast.
 UndoOp : [NoUndo, UndoToggle(Str), UndoRemove(ReadingList.Item)]
 
+## Initial undo state before any item is toggled or removed.
 initial_undo : UndoOp
 initial_undo = NoUndo
 
+## Reactive application store holding reading-list state, filter, selection, and toasts.
 store = Engine.store(
 	ReadingRoom,
 	{
@@ -33,8 +37,10 @@ store = Engine.store(
 	}.Engine.Cells,
 )
 
+## Typed handles to each cell in `store`.
 cells = store.cells()
 
+## Serialize a `Ui.WindowPlacement` into the CSV format accepted by `Ui.decode_window_placement`.
 encode_placement : Ui.WindowPlacement -> Str
 encode_placement = |p| {
 	mode = match p.mode {
@@ -46,6 +52,7 @@ encode_placement = |p| {
 	"${p.x.to_str()},${p.y.to_str()},${p.width.to_str()},${p.height.to_str()},${mode},${p.dpi.to_str()}"
 }
 
+## Restore window startup geometry from local storage when a valid placement was saved.
 startup_from_boot : Engine.Boot -> Ui.WindowStartup
 startup_from_boot = |boot|
 	match Engine.boot_storage(boot, "window-placement") {
@@ -60,6 +67,7 @@ startup_from_boot = |boot|
 		Err(_) => {}
 	}
 
+## Root Reading List window tree driven by `store` signals and startup `boot` state.
 view : Engine.Boot -> Elem(Engine.StoreRoot(_))
 view = |boot| {
 	design = ReadingStyle.{}
@@ -429,9 +437,11 @@ view = |boot| {
 	)
 }
 
+## Apply a `ReadingList.Action` to the `items` cell.
 change : ReadingList.Action -> Engine.Write(_)
 change = |action| cells.items.update(|items| ReadingList.update(items, action))
 
+## Lexicographic UTF-8 byte comparison used when sorting titles by column header.
 compare_title : List(U8), List(U8) -> [Before, Same, After]
 compare_title = |left, right| match (left, right) {
 	([], []) => Same
@@ -441,6 +451,11 @@ compare_title = |left, right| match (left, right) {
 		if (a < b) Before else if (a > b) After else compare_title(tail_left, tail_right)
 }
 
+## `encode_placement` formats coordinates, dimensions, mode, and DPI in wire order.
 expect encode_placement({ x: 100, y: 80, width: 640, height: 520, mode: Normal, dpi: 96 }) == "100,80,640,520,normal,96"
+
+## Encoded window placement round-trips losslessly through `Ui.decode_window_placement`.
 expect Ui.decode_window_placement(encode_placement({ x: 100, y: 80, width: 640, height: 520, mode: Normal, dpi: 96 })) == Ok({ x: 100, y: 80, width: 640, height: 520, mode: Normal, dpi: 96 })
+
+## The Reading List program mounts a non-empty UI tree at startup.
 expect Engine.mounts(main) > 0

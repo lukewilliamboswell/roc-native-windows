@@ -16,7 +16,7 @@ import cli.Stdout
 import cli.System
 
 # Sweep the host's work counters as apps grow. Each scenario spec in
-# examples/bench/tests/specs is a template: the harness rewrites its
+# bench/app/tests/specs is a template: the harness rewrites its
 # `bench-size` setup, adds a passing `expect-work` probe after each step and
 # runs it once with ROC_HOST_OBSERVE, which makes the host record every
 # probe's step in the observatory's spec_steps table: the measured step's
@@ -25,7 +25,15 @@ import cli.System
 
 usage = "Usage: scripts/bench.roc -- [--large] [--repeat N] [--sizes N,N,...] [--only SCENARIO] [--no-examples | --examples-only] [--update-baseline] [--target x64mingw|arm64mingw]"
 
-examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance"]
+examples = [
+	("starter", "examples/starter"),
+	("counter", "examples/counter"),
+	("todos", "tests/todos-fixture"),
+	("workers", "tests/workers-fixture"),
+	("files", "examples/files"),
+	("http", "examples/http"),
+	("appearance", "examples/appearance"),
+]
 
 baseline_path = "bench/baseline.json"
 
@@ -582,9 +590,9 @@ Point : { size : U64, steps : List(Measure), highs : List(Measure) }
 Sweep : { scenario : Str, points : List(Point) }
 
 sweep! = |roc, options| {
-	say!("+ stage examples/bench")
-	exe = stage!(roc, "examples/bench", options.target)?
-	plans = read_plans!("examples/bench/build/spec-executables/${options.target}/plans")?
+	say!("+ stage bench/app")
+	exe = stage!(roc, "bench/app", options.target)?
+	plans = read_plans!("bench/app/build/spec-executables/${options.target}/plans")?
 	selected = plans.keep_if(|plan| options.only.is_empty() or scenario_name(plan) == options.only)
 	if (selected.is_empty()) return Err(NoMatchingScenario(options.only))
 	var $sweeps = []
@@ -598,7 +606,7 @@ sweep! = |roc, options| {
 			if !$stopped {
 				var $runs = []
 				for _ in (0.U64).until(options.repeats) {
-					$runs = $runs.append(measure_plan!(exe, "examples/bench", with_size(plan, size), steps, |_| Bool.True)?)
+					$runs = $runs.append(measure_plan!(exe, "bench/app", with_size(plan, size), steps, |_| Bool.True)?)
 				}
 				measures = combine($runs, U64.min)
 				failure = measures.find_first(|m| m.work.is_err())
@@ -909,8 +917,7 @@ Sample : { example : Str, spec : Str, mode : Str, steps : List(Measure) }
 ## the specs' own `expect-work` budgets give way to the probes.
 sample_examples! = |roc, options| {
 	var $samples = []
-	for example in examples {
-		dir = "examples/${example}"
+	for (example, dir) in examples {
 		say!("+ stage ${dir}")
 		exe = stage!(roc, dir, options.target)?
 		staged = "${dir}/build/spec-executables/${options.target}"

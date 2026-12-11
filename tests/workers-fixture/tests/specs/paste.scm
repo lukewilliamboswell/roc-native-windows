@@ -21,7 +21,7 @@
     (paste-grid (data-grid "Stock counts") "9")
     (expect-visible (text "The pasted cells must match the selected rectangle."))
     (focus-cell (data-grid "Stock counts") 2 "counted")
-    ; Moving the active cell updates the pure-Roc grid's active-cell highlight
+    ; Moving the active cell updates the grid's active-cell highlight
     ; in a single surface sync without re-laying out or repositioning windows.
     (expect-work
       (sync-visit = 0)

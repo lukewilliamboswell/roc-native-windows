@@ -317,8 +317,8 @@ scenario = |config| match config.scenario {
 	CanvasHoverSweep => tile_canvas(config.size, Interactive({ on_mark: Handle(Engine.handle(|_| [])) }), Engine.const(Bench.tile_colors(config.size, 0)))
 
 	# --- Virtualized DataGrid Scenarios ---
-	VirtualGrid100k => virtual_enterprise_grid(config.size, Bool.False)
-	StickyGridScroll => virtual_enterprise_grid(config.size, Bool.True)
+	VirtualGrid100k => virtual_summary_grid(config.size, Bool.False)
+	StickyGridScroll => virtual_summary_grid(config.size, Bool.True)
 
 	# --- Analytical Chart Scenarios ---
 	Chart100kScatter => scatter_bench_canvas(config.size)
@@ -340,7 +340,7 @@ scenario = |config| match config.scenario {
 
 # --- Virtual Grid Helpers ---
 
-virtual_enterprise_grid = |size, with_summary| {
+virtual_summary_grid = |size, with_summary| {
 	summary_total = if (with_summary) Summary(Engine.const("Rows: ${Format.integer(size.to_i64_wrap(), {})}")) else NoSummary
 	Ui.data_grid({
 		label: Engine.const("Virtual cells"),

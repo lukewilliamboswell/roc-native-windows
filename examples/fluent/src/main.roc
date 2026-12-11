@@ -153,7 +153,7 @@ store = Engine.store(
 		# Text & Pickers + Forms suite
 		display_name: Engine.cell("Fluent 2 Gallery"),
 		passphrase: Engine.cell("fluent"),
-		notes_draft: Engine.cell("Fluent 2 brings rounded geometry, layered Mica surfaces,\nand crisp Segoe Fluent Icons across every control."),
+		notes_draft: Engine.cell("Fluent 2 brings rounded geometry, layered Mica surfaces,\nand Segoe Fluent Icons across every control."),
 		quick_search: Engine.cell(""),
 		quick_submitted: Engine.cell("Press Enter to run a command."),
 		release_date: Engine.cell(initial_date),
@@ -192,6 +192,7 @@ store = Engine.store(
 		doc_selected: Engine.cell("doc-tokens"),
 		doc_counter: Engine.cell(4.U32),
 		toolbar_status: Engine.cell("Ready — choose a toolbar action."),
+		toolbar_refreshes: Engine.cell(0.U32),
 		expander_open: Engine.cell(Bool.True),
 		dropped_summary: Engine.cell("Drop any files here to test Explorer drag-and-drop routing."),
 		dash_timeframe: Engine.cell("24h"),
@@ -2043,7 +2044,7 @@ collections_page = || {
 					),
 					card(
 						"Sortable ListView",
-						"Pure-Roc virtualized ListView; click any column header to sort.",
+						"Virtualized ListView; click any column header to sort.",
 						[
 							Ui.list_view(
 								{
@@ -2087,7 +2088,7 @@ collections_page = || {
 			),
 			card(
 				"Editable DataGrid",
-				"Pure-Roc virtualized DataGrid with PinLeft Component column, multi-sort, CustomCell coverage bars, inline Score editing, and sticky totals.",
+				"Virtualized DataGrid with PinLeft Component column, multi-sort, CustomCell coverage bars, inline Score editing, and sticky totals.",
 				[
 					Ui.data_grid({
 						label: "Component quality metrics",
@@ -2183,7 +2184,7 @@ collections_page = || {
 				[
 					card(
 						"Multi-Column TreeGrid",
-						"Pure-Roc virtualized Ui.tree_grid with sticky columns and expandable branches.",
+						"Virtualized Ui.tree_grid with sticky columns and expandable branches.",
 						[
 							Ui.tree_grid(
 								{
@@ -2382,7 +2383,7 @@ layout_page = || {
 								label: Engine.const("Fluent 2 Controls"),
 								value: Engine.const("42 ready"),
 								delta: Engine.const(Delta({ text: "+14 in 0.4.0", direction: Up, sentiment: Positive })),
-								comparison: Engine.const("Pure Roc + DComp"),
+								comparison: Engine.const("Roc UI + DComp"),
 							}),
 							Dashboard.kpi_card({
 								label: Engine.const("Frame Budget"),
@@ -2534,10 +2535,73 @@ layout_page = || {
 							Ui.toolbar(
 								{ label: "Document commands" },
 								[
-									Ui.toolbar_button("New", { key: "new", icon: Engine.const(IconGlyph(Add)), tooltip: Engine.const("Create a new token set"), on_press: Engine.handle(|_| [cells.toolbar_status.set("Toolbar: New token set created.")]) }),
-									Ui.toolbar_button("Save", { key: "save", icon: Engine.const(IconGlyph(Save)), tooltip: Engine.const("Save layout changes"), on_press: Engine.handle(|_| [cells.toolbar_status.set("Toolbar: Saved layout changes.")]) }),
+									Ui.toolbar_button(
+										"New",
+										{
+											key: "new",
+											icon: Engine.const(IconGlyph(Add)),
+											tooltip: Engine.const("Create a new document tab"),
+											on_press: Engine.handle_by(
+												cells.doc_counter.signal(),
+												|n, _| {
+													key = "doc-${n.to_str()}"
+													title = "Scratch-${n.to_str()}.roc"
+													[
+														cells.doc_counter.set(n + 1),
+														cells.doc_tabs.update(
+															|ts| ts.append({
+																key,
+																title,
+																dirty: Bool.True,
+																summary: "Newly created Fluent document tab #${n.to_str()}.",
+															}),
+														),
+														cells.doc_selected.set(key),
+														cells.toolbar_status.set("Created ${title}."),
+													]
+												},
+											),
+										},
+									),
+									Ui.toolbar_button(
+										"Save",
+										{
+											key: "save",
+											icon: Engine.const(IconGlyph(Save)),
+											tooltip: Engine.const("Save active document tab and clear unsaved indicator"),
+											on_press: Engine.handle_by(
+												{ tabs: doc_tabs, sel: doc_sel }.Signal,
+												|s, _| {
+													(next_tabs, saved) = save_doc_tab(s.tabs, s.sel)
+													status = match saved {
+														Ok(title) => "Saved ${title}."
+														Err(NoActiveTab) => "No active document tab to save."
+													}
+													[cells.doc_tabs.set(next_tabs), cells.toolbar_status.set(status)]
+												},
+											),
+										},
+									),
 									Ui.toolbar_separator(),
-									Ui.toolbar_button("Refresh", { key: "refresh", icon: Engine.const(IconGlyph(Refresh)), tooltip: Engine.const("Reload preview"), on_press: Engine.handle(|_| [cells.toolbar_status.set("Toolbar: Preview refreshed.")]) }),
+									Ui.toolbar_button(
+										"Refresh",
+										{
+											key: "refresh",
+											icon: Engine.const(IconGlyph(Refresh)),
+											tooltip: Engine.const("Refresh preview counter and clear transient status"),
+											on_press: Engine.handle_by(
+												cells.toolbar_refreshes.signal(),
+												|count, _| {
+													next = count + 1
+													[
+														cells.toolbar_refreshes.set(next),
+														cells.copy_feedback.set(""),
+														cells.toolbar_status.set("Refreshed preview (#${next.to_str()})."),
+													]
+												},
+											),
+										},
+									),
 								],
 							),
 							Ui.status_text(cells.toolbar_status.signal(), { text: design.caption }),
@@ -3254,7 +3318,7 @@ graphics_page = || {
 			),
 			card(
 				"Core Analytical Charts",
-				"Pure-Roc Charts.{line_chart, bar_chart, donut_chart} adapting across Light, Dark, and all 6 Fluent themes.",
+				"Charts.{line_chart, bar_chart, donut_chart} adapting across Light, Dark, and all 6 Fluent themes.",
 				[
 					Charts.legend({
 						items: Engine.const([
@@ -3308,7 +3372,7 @@ graphics_page = || {
 										Charts.donut_chart({
 											slices: Engine.const(GalleryData.donut_slices),
 											description: Described({ label: Engine.const("Platform architecture mix") }),
-											center_kpi: CenterKpi({ value: Engine.const("68%"), caption: Engine.const("Pure Roc") }),
+											center_kpi: CenterKpi({ value: Engine.const("68%"), caption: Engine.const("Roc UI") }),
 											height: Fixed(180),
 										}),
 									],
@@ -3355,6 +3419,24 @@ close_doc_tab = |tabs, selected, target| {
 			}
 		}
 	($kept, next_selected)
+}
+
+## Clear the dirty flag on the active document tab and return its title.
+save_doc_tab : List(GalleryData.DocTab), Str -> (List(GalleryData.DocTab), Try(Str, [NoActiveTab]))
+save_doc_tab = |tabs, selected| {
+	initial_saved : Try(Str, [NoActiveTab])
+	initial_saved = Err(NoActiveTab)
+	var $saved = initial_saved
+	var $updated = List.with_capacity(tabs.len())
+	for tab in tabs {
+		if tab.key == selected {
+			$saved = Ok(tab.title)
+			$updated = $updated.append({ ..tab, dirty: Bool.False })
+		} else {
+			$updated = $updated.append(tab)
+		}
+	}
+	($updated, $saved)
 }
 
 doc_workspace_tabs : Signal(Engine.StoreRoot(_), List(GalleryData.DocTab)), Signal(Engine.StoreRoot(_), Str) -> Elem(Engine.StoreRoot(_))
@@ -3614,4 +3696,13 @@ expect Forms.format_number_selection(initial_number_price, Currency({}), Forms.L
 expect initial_range_parsed.start.to_iso() == "2026-12-01"
 expect initial_range_parsed.end.to_iso() == "2026-12-15"
 expect initial_range_parsed.days() == 15
+expect {
+	(after_save, saved_title) = save_doc_tab(GalleryData.initial_doc_tabs, "doc-tokens")
+	first_dirty = after_save.first().map_ok(|t| t.dirty) ?? Bool.True
+	(_, missing_save) = save_doc_tab([], "doc-tokens")
+	saved_title == Ok("Tokens.roc")
+		and !first_dirty
+		and missing_save == Err(NoActiveTab)
+}
+
 expect GalleryData.format_demo_readouts("de-DE").compact_val == "1,5M"

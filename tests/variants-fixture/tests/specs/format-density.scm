@@ -1,4 +1,4 @@
-(test "pure-Roc Format locale presets, density switcher, and responsive breakpoints work with Grants.none"
+(test "Format locale presets, density switcher, and responsive breakpoints work with Grants.none"
   (setup (window-size 1040 620))
   (steps
     (expect-visible (text "Release build"))

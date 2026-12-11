@@ -1,5 +1,5 @@
 /*
- * progress.exe: the console tool the Programs example ships in its assets.
+ * progress.exe: the console tool the Cmd fixture ships in its assets.
  *
  *     progress.exe [STEPS] [DELAY_MS]
  *
@@ -9,7 +9,7 @@
  * Exits 0 after the last step, or 2 for arguments it cannot read.
  *
  * The build makes assets/progress.exe from this file with the pinned Zig
- * (it is never checked in). By hand, from examples/programs:
+ * (it is never checked in). By hand, from tests/cmd-app:
  *
  *     zig cc -target x86_64-windows-gnu -Os -s tool/progress.c -o assets/progress.exe
  */

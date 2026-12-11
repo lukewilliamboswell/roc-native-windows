@@ -114,8 +114,8 @@ store = Engine.store(
 		counts: Engine.table(inventory),
 		picked: Engine.table(initial_picked),
 		grid: Engine.cell(Ui.GridController.init({ target: "stock-grid" })),
-		enterprise_grid: Engine.cell(Ui.GridController.init({ target: "stock-enterprise-grid" })),
-		enterprise_mode: Engine.cell(Bool.False),
+		analytics_grid: Engine.cell(Ui.GridController.init({ target: "stock-analytics-grid" })),
+		analytics_mode: Engine.cell(Bool.False),
 		filters_open: Engine.cell(Bool.False),
 		reverse: Engine.cell(Bool.False),
 		mismatches: Engine.cell(Bool.False),
@@ -268,9 +268,9 @@ summary_band_rgba = [
 view : () -> Elem(Engine.StoreRoot(_))
 view = || {
 	design = StockStyle.{}
-	enterprise_mode = cells.enterprise_mode.signal()
-	active_sort = { mode: enterprise_mode, std: cells.grid.signal(), ent: cells.enterprise_grid.signal() }.Signal.map(
-		|{ mode, std, ent }| if (mode) ent.sort_spec() else std.sort_spec(),
+	analytics_mode = cells.analytics_mode.signal()
+	active_sort = { mode: analytics_mode, std: cells.grid.signal(), analytics: cells.analytics_grid.signal() }.Signal.map(
+		|{ mode, std, analytics }| if (mode) analytics.sort_spec() else std.sort_spec(),
 	)
 	query = {
 		reverse: cells.reverse.signal(),
@@ -359,11 +359,11 @@ view = || {
 											},
 										),
 										Ui.button(
-											enterprise_mode.map(|on| if (on) "Standard grid" else "Analytics & Multi-select"),
+											analytics_mode.map(|on| if (on) "Standard grid" else "Analytics & Multi-select"),
 											{
 												emphasis: Subtle,
 												tooltip: Engine.const("Toggle inline sparkline/bullet microcharts, status pills, sticky totals, and MultiRow checkboxes"),
-												on_press: Engine.handle(|_| [cells.enterprise_mode.update(|on| !on)]),
+												on_press: Engine.handle(|_| [cells.analytics_mode.update(|on| !on)]),
 											},
 										),
 										Ui.button(
@@ -382,8 +382,8 @@ view = || {
 									|| Ui.empty(),
 								),
 								Engine.when(
-									enterprise_mode,
-									|| enterprise_stock_grid(query),
+									analytics_mode,
+									|| analytics_stock_grid(query),
 									|| standard_stock_grid(query, window, paste_context),
 								),
 							],
@@ -445,7 +445,7 @@ view = || {
 											"Print Report",
 											{
 												icon: Engine.const(IconGlyph(Codepoint(0xE749))),
-												tooltip: Engine.const("Print the Stock Counts table and summary band via PrintDlgExW"),
+												tooltip: Engine.const("Print the stock counts table and summary band"),
 												on_press: Engine.handle(|_| [cells.print_seq.update(|n| n + 1)]),
 											},
 										),
@@ -575,10 +575,10 @@ view = || {
 				}
 			},
 	)
-	bar_view = { query, page, mode: enterprise_mode }.Signal.map(
+	bar_view = { query, page, mode: analytics_mode }.Signal.map(
 		|state|
 			if state.mode {
-				"Enterprise view"
+				"Analytics view"
 			} else if state.query.mismatches {
 				"Mismatches only"
 			} else if state.page {
@@ -670,7 +670,7 @@ standard_stock_grid = |query, window, paste_context|
 		}),
 	})
 
-enterprise_stock_grid = |query| {
+analytics_stock_grid = |query| {
 	all_table = cells.counts.signal()
 	picked_count = cells.picked.signal().map(|t| t.len())
 	total_expected = all_table.map(|t| Format.integer(t.fold(0.I64, |acc, _, item| acc + item.expected.to_i64_wrap()), {}))
@@ -722,11 +722,11 @@ enterprise_stock_grid = |query| {
 			),
 			Engine.element(
 				"prim-box",
-				[Engine.test_id("enterprise-stock-grid"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%")],
+				[Engine.test_id("analytics-stock-grid"), Engine.attr("layout-dir", "column"), Engine.attr("layout-w", "100%")],
 				[
 					Ui.data_grid({
 						label: "Stock counts",
-						controller: cells.enterprise_grid,
+						controller: cells.analytics_grid,
 						resizable_columns: Bool.True,
 						reorderable_columns: Bool.True,
 						source: TableSource({

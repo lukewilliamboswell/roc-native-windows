@@ -1,6 +1,7 @@
 import pf.Ui
 
-## The "Library" theme: warm paper, ink text, an oxblood accent and a serif title.
+## Library theme and layout defaults for Reading List: warm paper grounds,
+## ink text, oxblood accent, and the packaged Crimson Text title font.
 ReadingStyle := {
 	appearance : Ui.AppearanceProps ?? {
 		accent: CustomAccent({ red: 122, green: 31, blue: 43 }),

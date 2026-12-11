@@ -157,30 +157,36 @@ jobs:
           roc check cli/windows.roc
           roc test cli/windows.roc
 
-          # Build the Programs example's helper binary (never checked in).
-          zig cc -target x86_64-windows-gnu -Os -s examples/programs/tool/progress.c -o examples/programs/assets/progress.exe
+          # Build the Cmd fixture's helper binary (never checked in).
+          zig cc -target x86_64-windows-gnu -Os -s tests/cmd-app/tool/progress.c -o tests/cmd-app/assets/progress.exe
 
-          for example in starter counter todos workers files http appearance variants programs tcp graphics fluent bench; do
+          for example in starter counter files http appearance tcp graphics fluent; do
             (cd "examples/$example" && roc ../../cli/windows.roc -- test --check)
             (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
-            if [[ "$example" != "bench" ]]; then
-              (cd "examples/$example" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
-            fi
+            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
           done
+
+          (cd bench/app && roc ../../cli/windows.roc -- test --check)
+          (cd bench/app && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
 
           (cd examples/tcp && roc ../../cli/windows.roc -- test --check --config dev --specs tests/dev)
           (cd examples/tcp && roc ../../cli/windows.roc -- test --check --specs tests/live)
 
-          for test_app in tests/native-input tests/cmd-ungranted tests/desktop-features; do
+          roc check examples/starter/tests/star/correctness.roc
+          roc test examples/starter/tests/star/correctness.roc
+          roc check examples/starter/tests/star/perf.roc
+          roc test examples/starter/tests/star/perf.roc
+
+          for test_app in tests/native-input tests/cmd-ungranted tests/desktop-features tests/variants-fixture tests/cmd-app tests/workers-fixture tests/todos-fixture; do
             (cd "$test_app" && roc ../../cli/windows.roc -- test --check)
             (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
             (cd "$test_app" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
           done
 
-          for example in starter http files programs tcp; do
+          for example in starter http files tcp; do
             (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
           done
-          for test_app in tests/native-input tests/desktop-features; do
+          for test_app in tests/native-input tests/cmd-app tests/desktop-features; do
             (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
           done
 
