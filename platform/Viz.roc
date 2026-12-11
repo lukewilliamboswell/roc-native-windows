@@ -269,6 +269,8 @@ Viz := [].{
 			height: plan.height,
 			title: plan.title,
 			description: plan.description,
+			columns: plan.columns,
+			metadata: plan.rows.map(|r| { key: r.key, label: r.label, cells: r.cells }),
 			background: SolidBg(palette.paper),
 			items: $items,
 		}
