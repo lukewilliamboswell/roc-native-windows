@@ -154,38 +154,20 @@ jobs:
           roc check cli/windows.roc
           roc test cli/windows.roc
 
-          # Build the Cmd fixture's helper binary (never checked in).
-          zig cc -target x86_64-windows-gnu -Os -s tests/cmd-app/tool/progress.c -o tests/cmd-app/assets/progress.exe
+          # The bundle URL makes the build use both staged hosts. Share the
+          # optimized import checks and fixture list with local builds.
+          roc scripts/build.roc -- build
+          roc scripts/build.roc -- test-star
 
           for app in examples/*/windows.json; do
-            example="$(basename "$(dirname "$app")")"
-            (cd "examples/$example" && roc ../../cli/windows.roc -- test --check)
-            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
-            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
+            (cd "${app%/*}" && roc ../../cli/windows.roc -- test --check)
           done
-
           (cd bench/app && roc ../../cli/windows.roc -- test --check)
-          (cd bench/app && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
-
           (cd examples/tcp && roc ../../cli/windows.roc -- test --check --config dev --specs tests/dev)
           (cd examples/tcp && roc ../../cli/windows.roc -- test --check --specs tests/live)
 
-          roc check examples/starter/tests/star/correctness.roc
-          roc test examples/starter/tests/star/correctness.roc
-          roc check examples/starter/tests/star/perf.roc
-          roc test examples/starter/tests/star/perf.roc
-
-          for test_app in tests/native-input tests/cmd-ungranted tests/desktop-features tests/variants-fixture tests/cmd-app tests/workers-fixture tests/todos-fixture; do
-            (cd "$test_app" && roc ../../cli/windows.roc -- test --check)
-            (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
-            (cd "$test_app" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)
-          done
-
-          for example in starter http files tcp; do
-            (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
-          done
-          for test_app in tests/native-input tests/cmd-app tests/desktop-features; do
-            (cd "$test_app" && roc ../../cli/windows.roc -- build --target x64mingw --profile size)
+          for test_app in tests/*/src/main.roc; do
+            (cd "${test_app%/src/main.roc}" && roc ../../cli/windows.roc -- test --check)
           done
 
   smoke:
