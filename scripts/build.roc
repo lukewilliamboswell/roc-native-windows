@@ -399,12 +399,16 @@ check! = |roc| {
 	for test_app in test_apps {
 		step!(roc, ["fmt", "--check", "${test_app}/src"])?
 	}
-	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/models.roc", "scripts/release.roc", "scripts/release_notes.roc", "scripts/serve.roc", "scripts/bench.roc"] {
+	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/models.roc", "scripts/release.roc", "scripts/release_evidence.roc", "scripts/release_notes.roc", "scripts/serve.roc", "scripts/bench.roc"] {
 		step!("roc-stable", ["test", file])?
 	}
 	# The newest reviewed notes in docs/releases, as the release workflow
 	# selects and checks them when no version is requested.
 	step!("roc-stable", ["scripts/release_notes.roc"])?
+	# Every source component a release records: the Cargo graphs (vendored
+	# crates included), the Roc packages and their notices. This reads
+	# crates.io and GitHub, and fails where staging a release would.
+	step!("roc-stable", ["scripts/release_evidence.roc", "--", "--sources-only"])?
 	check_glue!(roc)?
 	check_pure_crates!()?
 	check_repo_hygiene!()?

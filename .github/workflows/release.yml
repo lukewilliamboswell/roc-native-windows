@@ -7,7 +7,7 @@ on:
       - docs/releases/**
       - packaging/**
       - scripts/release.roc
-      - scripts/release_evidence.py
+      - scripts/release_evidence.roc
       - scripts/release_notes.roc
       - tests/accessibility/installer.ps1
       - tests/accessibility/standalone.ps1
@@ -50,9 +50,6 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        with:
-          python-version: '3.13'
       - name: Validate the authored notes
         id: notes-source
         env:
@@ -90,7 +87,7 @@ jobs:
             cmp "$asset" "dist/release-preview/${asset##*/}"
           done
       - name: Collect license notices, SBOMs, and asset checksums
-        run: python3 scripts/release_evidence.py dist/release "$RELEASE_VERSION" "$RELEASE_BASE_URL"
+        run: roc scripts/release_evidence.roc -- dist/release "$RELEASE_VERSION" "$RELEASE_BASE_URL"
       - name: Render the GitHub release notes
         env:
           ROC_DOCS: ${{ steps.renderer.outputs.binary }}
