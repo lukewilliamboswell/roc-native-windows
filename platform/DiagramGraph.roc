@@ -28,6 +28,8 @@ DiagramGraph := [].{
 		source : Str,
 		target : Str,
 		label : Str ?? "",
+		output_label : Str ?? "",
+		input_label : Str ?? "",
 		output : Port ?? Automatic,
 		input : Port ?? Automatic,
 		kind : [Flow, Feedback, Secondary] ?? Flow,
@@ -37,7 +39,7 @@ DiagramGraph := [].{
 		parser_for : _
 	}
 	Input : { nodes : List(Vertex), edges : List(Edge) }
-	Connection : { edge : Edge, points : List(DiagramLayout.Point), caption : [Unlabelled, At(DiagramLayout.Point), InTable], feedback : Bool }
+	Connection : { edge : Edge, port_labels : List({ text : Str, at : DiagramLayout.Point }), points : List(DiagramLayout.Point), caption : [Unlabelled, At(DiagramLayout.Point), InTable], feedback : Bool }
 	Station : { vertex : Vertex, rect : DiagramLayout.Rect }
 	Region : { key : Str, label : Str, rect : DiagramLayout.Rect }
 	Warning : [Reroute(Str), LabelInTable(Str), IterationLimit]
@@ -276,6 +278,47 @@ DiagramGraph := [].{
 			}
 		}
 		manual({ nodes: $cards, edges: $edges })
+	}
+
+	Wait : { key : Str, ms : U64 }
+	OwnerStep : { vertex : Vertex, wait : [Missing, Observed(U64)], longest : Bool }
+	OwnerGroup : { owner : Str, steps : List(OwnerStep) }
+
+	## Build the step list even when the lane constraints cannot be satisfied.
+	## First occurrence determines team and within-team order. Missing waits
+	## remain distinct from zero. Mark all ties for the longest positive wait.
+	owner_steps : Input, List(Wait) -> Try(List(OwnerGroup), Error)
+	owner_steps = |graph, waits| {
+		indexed = index_graph(graph)?
+		var $observed = Dict.empty()
+		var $largest = 0.U64
+		for observation in waits {
+			if indexed.ids.get(observation.key).is_err() {
+				return Err(MissingNode(observation.key))
+			}
+			if $observed.get(observation.key).is_ok() {
+				return Err(DuplicateKey(observation.key))
+			}
+			$observed = $observed.insert(observation.key, observation.ms)
+			$largest = $largest.max(observation.ms)
+		}
+		var $owners = []
+		var $groups = Dict.empty()
+		for vertex in graph.nodes {
+			if vertex.owner.is_empty() {
+				return Err(MissingOwner(vertex.key))
+			}
+			if $groups.get(vertex.owner).is_err() {
+				$owners = $owners.append(vertex.owner)
+			}
+			sample = $observed.get(vertex.key)
+			wait = sample.map_ok(|ms| Observed(ms)) ?? Missing
+			longest = $largest > 0 and sample == Ok($largest)
+			entry = { vertex, wait, longest }
+			$groups = $groups.insert(vertex.owner, ($groups.get(vertex.owner) ?? []).append(entry))
+		}
+		groups = $groups
+		Ok($owners.map(|owner| { owner, steps: groups.get(owner) ?? [] }))
 	}
 
 	## The first occurrence of each owner determines lane order. Place
@@ -525,7 +568,13 @@ DiagramGraph := [].{
 			root,
 			nodes: indexed.graph.nodes,
 			edges: indexed.graph.edges.map(|edge| { from: Node(edge.from), to: Node(edge.to) }),
-			edge_labels: indexed.labels.map(|label| { edge: label.edge, width: label.width, height: label.height }),
+			edge_labels: indexed.labels.keep_if(|label| label.placement == Center).map(|label| { edge: label.edge, width: label.width, height: label.height }),
+			end_labels: indexed.labels.keep_oks(
+				|label| match label.placement {
+					Near(endpoint) => Ok({ edge: label.edge, endpoint, width: label.width, height: label.height })
+					Center => Err(Skip)
+				},
+			),
 		}
 		settings = { ..Layered.default_grouped_settings, direction: if (props.direction == TopDown) Down else Right }
 		result = match Layered.layout_grouped(input, settings, Layered.default_grouped_run) {
@@ -538,7 +587,26 @@ DiagramGraph := [].{
 			box = result.groups.get($regions.len() + 1) ? |_| MissingOwner(key)
 			$regions = $regions.append({ key, label: group.label, rect: { x: box.x, y: box.y, w: box.width, h: box.height } })
 		}
-		drawing = assemble(indexed, { layout: result.layout, labels: result.label_anchors, backwards: result.backward_edges, groups: $regions, warnings: [] })?
+		# The grouped solver returns centre and port captions in separate
+		# arrays. Restore declaration order before checking for collisions.
+		var $centres = 0.U64
+		var $ends = 0.U64
+		var $anchors = []
+		for label in indexed.labels {
+			match label.placement {
+				Center => {
+					anchor = result.label_anchors.get($centres) ? |_| TooLarge
+					$anchors = $anchors.append(anchor)
+					$centres = $centres + 1
+				}
+				Near(_) => {
+					end = result.end_label_placements.get($ends) ? |_| TooLarge
+					$anchors = $anchors.append(end.point)
+					$ends = $ends + 1
+				}
+			}
+		}
+		drawing = assemble(indexed, { layout: result.layout, labels: $anchors, backwards: result.backward_edges, groups: $regions, warnings: [] })?
 		# Move the nested layout as a unit. Several anchors can agree, but a
 		# conflicting pin must never push a card outside its containing team.
 		var $offset = None
@@ -581,6 +649,14 @@ valid_port : DiagramGraph.Port -> Bool
 valid_port = |port| match port {
 	Fixed({ offset, side: _ }) => offset.is_finite() and offset >= 0 and offset <= 1
 	_ => Bool.True
+}
+
+labels_for : DiagramGraph.Edge -> List({ text : Str, placement : [Center, Near([From, To])] })
+labels_for = |edge| {
+	if edge.label.is_empty() and edge.output_label.is_empty() and edge.input_label.is_empty() {
+		return []
+	}
+	[{ text: edge.label, placement: Center }, { text: edge.output_label, placement: Near(From) }, { text: edge.input_label, placement: Near(To) }].drop_if(|c| c.text.is_empty())
 }
 
 index_graph : DiagramGraph.Input -> Try(Indexed, DiagramGraph.Error)
@@ -640,12 +716,12 @@ index_graph = |model| {
 		from = $ids.get(link.source) ? |_| MissingNode(link.source)
 		to = $ids.get(link.target) ? |_| MissingNode(link.target)
 		edge = $edges.len()
-		if !link.label.is_empty() {
-			width = link.label.to_utf8().len().to_f64() * 7.5 + 10.0
+		for caption in labels_for(link) {
+			width = caption.text.to_utf8().len().to_f64() * 7.5 + 10.0
 			if width > 8192 {
 				return Err(BadMetrics(link.key))
 			}
-			$labels = $labels.append({ edge, width, height: 18.0, placement: Center })
+			$labels = $labels.append({ edge, width, height: 18.0, placement: caption.placement })
 		}
 		if !valid_port(link.input) or !valid_port(link.output) {
 			return Err(InvalidPort(link.key))
@@ -752,9 +828,10 @@ assemble = |indexed, raw| {
 	var $links = []
 	for route_row in $routes {
 		edge = route_row.edge
-		caption = if edge.label.is_empty() {
-			Unlabelled
-		} else {
+		var $caption = Unlabelled
+		var $port_labels = []
+		var $missing = Bool.False
+		for segment in labels_for(edge) {
 			anchor = local(raw.labels.get($label_index) ? |_| InvalidPort(edge.key))
 			label = indexed.labels.get($label_index) ? |_| InvalidPort(edge.key)
 			$label_index = $label_index + 1
@@ -773,11 +850,22 @@ assemble = |indexed, raw| {
 				}
 			}
 			if $placed == InTable {
-				$warnings = $warnings.append(LabelInTable(edge.key))
+				$missing = Bool.True
 			}
-			$placed
+			match (segment.placement, $placed) {
+				(Center, location) => {
+					$caption = location
+				}
+				(Near(_), At(point)) => {
+					$port_labels = $port_labels.append({ text: segment.text, at: point })
+				}
+				_ => {}
+			}
 		}
-		$links = $links.append({ edge, points: route_row.points, feedback: route_row.feedback, caption })
+		if $missing {
+			$warnings = $warnings.append(LabelInTable(edge.key))
+		}
+		$links = $links.append({ edge, points: route_row.points, feedback: route_row.feedback, caption: $caption, port_labels: $port_labels })
 	}
 	groups = raw.groups.map(
 		|group| {
@@ -1005,5 +1093,41 @@ expect {
 			_ => Bool.False
 		}
 		Err(_) => Bool.False
+	}
+}
+
+## A conflicting pin still leaves a readable team list. An unobserved
+## step and a zero wait have different meanings.
+expect {
+	graph : DiagramGraph.Input
+	graph = {
+		nodes: [
+			{ key: "check", label: "Check", owner: "Ops", position: Pinned({ x: 0, y: 0 }) },
+			{ key: "call", label: "Call", owner: "Sales", position: Pinned({ x: 0, y: 0 }) },
+			{ key: "send", label: "Send", owner: "Ops" },
+		],
+		edges: [],
+	}
+	waits = [{ key: "check", ms: 0.U64 }, { key: "send", ms: 15.U64 }]
+	DiagramGraph.swimlanes(graph).is_err()
+		and DiagramGraph.owner_steps(graph, [{ key: "unknown", ms: 1 }]) == Err(MissingNode("unknown"))
+		and DiagramGraph.owner_steps(graph, waits.concat(waits)) == Err(DuplicateKey("check"))
+		and match DiagramGraph.owner_steps(graph, waits) {
+			Ok([ops, sales]) => ops.steps.map(|step| (step.vertex.key, step.wait, step.longest)) == [("check", Observed(0), Bool.False), ("send", Observed(15), Bool.True)]
+				and sales.steps.map(|step| step.wait) == [Missing]
+			_ => Bool.False
+		}
+}
+
+## Keep centre, source and target captions associated with the correct link.
+## A label without enough room still has a table entry and a diagnostic.
+expect {
+	link = DiagramGraph.Edge.{ key: "move", source: "a", target: "b", label: "Reserve", output_label: "Accepted", input_label: "Pending" }
+	graph = { nodes: [DiagramGraph.Vertex.{ key: "a", label: "A", owner: "sales", position: Pinned({ x: 0, y: 50 }) }, DiagramGraph.Vertex.{ key: "b", label: "B", owner: "ops", position: Pinned({ x: 500, y: 50 }) }], edges: [link] }
+	layered = { ..graph, nodes: graph.nodes.map(|n| { ..n, position: Automatic }) }
+	match (DiagramGraph.manual(graph), DiagramGraph.architecture(layered, { groups: [{ key: "sales", label: "Sales" }, { key: "ops", label: "Ops" }], direction: LeftToRight })) {
+		(Ok(manual), Ok(grouped)) => manual.links.all(|edge| edge.port_labels.map(|label| label.text) == ["Accepted", "Pending"])
+			and grouped.links.all(|edge| edge.port_labels.len() == 2 or grouped.warnings.contains(LabelInTable(edge.edge.key)))
+		_ => Bool.False
 	}
 }
