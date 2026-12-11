@@ -21,7 +21,7 @@ Capabilities that touch Windows shell state, system dialogs, or cross-process IP
 | Window placement restore | None | `Ui.window` (`on_placement_change`, `startup`) | `storage_keys` in `ProgramProps`
 |===
 
-`Grants.notifications` and `Grants.single_instance` both validate `app_id` at startup. An `app_id` must be 3 to 128 ASCII bytes with 2 to 4 dot-separated segments, each starting with an ASCII letter and containing only `[A-Za-z0-9_-]` (for example `"Acme.Notebook"`). Malformed IDs stop startup immediately with a diagnostic naming the entry. See xref:apps.adoc#native-features[Native features] for how grants compose across build variants.
+`Grants.notifications` and `Grants.single_instance` both validate `app_id` at startup. An `app_id` must be 3 to 128 ASCII bytes with 2 to 4 dot-separated segments, each starting with an ASCII letter and containing only `[A-Za-z0-9_-]` (for example `"Acme.Notebook"`). Malformed IDs stop startup immediately with a diagnostic naming the entry. See xref:security.adoc#security[Capability-oriented security and grants] for the full grant model, linker dead-stripping, and trust boundaries, and xref:apps.adoc#grants-and-variants[Keep grants in the source] for composing grants across build variants.
 
 [#system-tray]
 == System tray icon and menu

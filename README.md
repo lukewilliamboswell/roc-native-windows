@@ -17,6 +17,7 @@ roc windows.roc -- package --target x64mingw
 This creates the reading-list starter and writes `dist/my-app-x64mingw.msi`. Build on macOS, Linux, or Windows. Install and run the app on Windows. Use `init --simple my-app` for a single-file counter.
 
 - [Build, test, and package an app](docs/apps.adoc)
+- [Capability-oriented security and grants](docs/security.adoc)
 - [Fluent 2 controls and Canvas reference](docs/ui.adoc)
 - Topic guides: [Shells and grids](docs/guide-shells-and-grids.adoc) · [Forms and formatting](docs/guide-forms-and-formatting.adoc) · [Graphics, charts, and maps](docs/guide-graphics-charts-maps.adoc) · [Desktop integration](docs/guide-desktop-integration.adoc)
 - [Run the examples on Windows and contribute](docs/contributing.adoc)
