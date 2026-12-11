@@ -59,6 +59,8 @@ mod raster_bridge;
 mod regional;
 #[cfg(windows)]
 #[allow(clippy::all)]
+// Roc 0.1.0's glue generator predates Rust 2024 `unsafe` blocks inside `unsafe fn`.
+#[allow(unsafe_op_in_unsafe_fn)]
 mod roc_platform_abi;
 #[cfg(windows)]
 mod rooted;
