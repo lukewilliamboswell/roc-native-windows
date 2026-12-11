@@ -6,7 +6,7 @@ param(
     # drives the real input desktop with SendInput and foreground changes,
     # so it only runs when asked for.
     [ValidateSet("Headless", "Full")] [string] $Mode = "Headless",
-    [ValidateSet("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress", "fluent", "graphics", "virtual-grid")] [string[]] $Example,
+    [ValidateSet("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress", "fluent", "graphics", "service-operations", "virtual-grid")] [string[]] $Example,
     [string] $Starter,
     [switch] $FreshStarter,
     [string] $BuiltApps,
@@ -273,7 +273,7 @@ if (-not $Target) {
     $Target = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "arm64mingw" } else { "x64mingw" }
 }
 if (-not $Example) {
-    $Example = @("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress", "fluent", "graphics", "virtual-grid")
+    $Example = @("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress", "fluent", "graphics", "service-operations", "virtual-grid")
 }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 if ($BuiltApps) {

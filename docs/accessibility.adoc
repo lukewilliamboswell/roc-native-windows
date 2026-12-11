@@ -224,8 +224,7 @@ powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Full -Example 
 [#probe-coverage]
 === Example and fixture coverage
 
-The default suite verifies all 10 platform examples plus the
-100,000-row virtualized grid fixture (`tests/accessibility/virtual-grid`):
+The default suite covers these examples and fixtures.
 
 [cols="1,2,2",options="header"]
 |===
@@ -240,6 +239,7 @@ The default suite verifies all 10 platform examples plus the
 | `progress` | `Transfer progress` `ProgressBar` (`RangeValue.IsReadOnly == true`, 25% value). | Read-only indicator (covered by Tier 1).
 | `fluent` | `Expander`, `DataGrid`, `TreeView`, `MenuButton` (`MenuOpened`/`MenuClosed`, `ControllerFor`), modal `ContentDialog` (`WindowOpened`/`Close`), `InfoBar`/`Toast` (`NotificationEvent`), `SearchBox` (`LabeledBy`), sliders. | Keyboard `MenuButton` open/arrow/Escape focus restore and modal `ContentDialog` Tab trap + Escape focus restore.
 | `graphics` | Retained canvas (`GraphicsDocument`/`Image`), labelled layers, virtual `GraphicsSymbol` marks (`PositionInSet`/`SizeOfSet`), bounded high-density series exposure. | Tab into canvas and arrow-key mark traversal updating `FocusedElement`.
+| `service-operations` | Invoke Order intake in the diagram and check the selected row. Select Stock check from the table and read the updated status. | Same checks with the input desktop available.
 | `virtual-grid` | 100,000 logical rows across 4 columns (`Row`, `Code`, `Group`, `Value`), bounded `FindAll` (`< 250 ms`, `<= 80` rows), `ScrollPattern`, `ItemContainer.FindItemByProperty(Name, "Row 75000")` (`< 50 ms`, off-screen `VirtualizedItem`), `Realize()` + `Grid.GetItem(75000, 1)` preserving `RuntimeId`. | `SetFocus` on realized row `75,000` cell and Down arrow tracking smoothly to row `75,001`.
 |===
 

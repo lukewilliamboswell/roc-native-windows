@@ -608,6 +608,7 @@ accessibility_apps = [
 	("progress", "tests/accessibility/progress"),
 	("fluent", "examples/fluent"),
 	("graphics", "examples/graphics"),
+	("service-operations", "examples/service-operations"),
 	("virtual-grid", "tests/accessibility/virtual-grid"),
 ]
 

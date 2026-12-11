@@ -530,6 +530,7 @@ public static class RocWindowsAccessibility
                 case "appearance": Appearance(window, uia, interactive); break;
                 case "fluent": Fluent(window, uia, interactive); break;
                 case "graphics": Graphics(window, uia, interactive); break;
+                case "service-operations": ServiceOperations(window); break;
                 case "virtual-grid": VirtualGrid(window, uia, interactive); break;
                 default: throw new ArgumentOutOfRangeException("example", "Unknown accessibility probe target: " + example);
             }
@@ -1737,6 +1738,28 @@ public static class RocWindowsAccessibility
                        (focused.Current.Name == "Code, Row 75002" || focused.Current.Name == "VG-75001" || focused.Current.Name == "Row 75001") ? focused : null;
             }, ForegroundWindowDetails);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Service Operations
+    // -------------------------------------------------------------------------
+    private static void ServiceOperations(AutomationElement root)
+    {
+        var workflow = Find(root, "Team hand-offs", ControlType.Document);
+        Require(workflow.Current.IsKeyboardFocusable, "The order workflow must be keyboard focusable.");
+        var details = Find(root, "Details", ControlType.Table, ControlType.DataGrid, ControlType.List);
+        const string stock = "Stock check · Decision · Warehouse · 08:18 · held";
+        Find(root, stock, ControlType.StatusBar);
+        var intake = Find(workflow, "Step, Order intake, 08:15 · received, Store", ControlType.Image);
+        Invoke(intake);
+        Find(root, "Order intake · Step · Store · 08:15 · received", ControlType.StatusBar);
+        var row = Find(details, "Order intake", ControlType.ListItem, ControlType.DataItem);
+        var selection = Pattern<SelectionItemPattern>(row, SelectionItemPattern.Pattern);
+        WaitFor("Diagram selection reaches the table", () => selection.Current.IsSelected ? row : null);
+
+        var decision = Find(details, "Stock check", ControlType.ListItem, ControlType.DataItem);
+        Pattern<SelectionItemPattern>(decision, SelectionItemPattern.Pattern).Select();
+        Find(root, stock, ControlType.StatusBar);
     }
 
     // -------------------------------------------------------------------------
