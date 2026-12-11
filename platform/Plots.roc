@@ -3,6 +3,7 @@ import Viz
 import PlotMap
 import PlotRisk
 import PlotLifecycle
+import PlotMarket
 
 ## Quantitative plans for Viz.view, table inspection and vector export.
 ## Pass each constructor a frame and keyed observations. All dimensions use DIPs.
@@ -99,4 +100,35 @@ Plots := [].{
 	## Rank causes by count and track their cumulative share.
 	pareto : ParetoProps -> Try(Viz.Plan, Error)
 	pareto = PlotLifecycle.pareto
+
+	## Options used by marimekko and treemap and nested_shares.
+	MixProps : PlotMarket.MixProps
+
+	## Options used by cost_curve.
+	CostCurveProps : PlotMarket.CostCurveProps
+
+	## Parts have stable keys and nonnegative volumes.
+	Share : PlotMarket.Share
+
+	## Each segment has an independent volume. The parts must reconcile to that volume.
+	Segment : PlotMarket.Segment
+
+	## The area under a cost block equals its total cost.
+	Cost : PlotMarket.Cost
+
+	## Encode segment volume as width and part volume as area.
+	marimekko : MixProps -> Try(Viz.Plan, Error)
+	marimekko = PlotMarket.marimekko
+
+	## Partition the chart into nested rectangular territories in input order.
+	treemap : MixProps -> Try(Viz.Plan, Error)
+	treemap = PlotMarket.treemap
+
+	## Compare the width of each parent with its constituent parts.
+	nested_shares : MixProps -> Try(Viz.Plan, Error)
+	nested_shares = PlotMarket.nested_shares
+
+	## Order by signed unit cost. Use volume on the x axis, including an optional price line.
+	cost_curve : CostCurveProps -> Try(Viz.Plan, Error)
+	cost_curve = PlotMarket.cost_curve
 }
