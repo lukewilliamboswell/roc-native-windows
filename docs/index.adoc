@@ -70,6 +70,8 @@ include::guide-forms-and-formatting.adoc[leveloffset=+1]
 
 include::guide-graphics-charts-maps.adoc[leveloffset=+1]
 
+include::visual-reviews.adoc[leveloffset=+1]
+
 include::chart-activation.adoc[leveloffset=+1]
 
 include::visualization-cost.adoc[leveloffset=+1]

@@ -7,6 +7,22 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
 
 == Unreleased changes
 
+* Run the new Operating Review, Portfolio Review and Service Operations
+  examples with `blueprint run example -- operating-review`, `portfolio-review`
+  or `service-operations`. Follow freight through a forecast, change investment
+  priorities or trace a delayed order across teams.
+* Chart activation handlers now receive a `Try` with a `Viz.Pick` or a typed
+  error. Supply entity keys for durable selections and increment the revision
+  when the meaning of a mark changes. See link:../chart-activation.adoc[the migration guide].
+* `Charts.bar_plan` shares bar geometry with the interactive chart.
+  Compare endpoints with `Charts.dumbbell` and check every subtotal with
+  `Charts.bridge`. Use `Plots.scorecard` for mixed units and
+  `Plots.small_multiples` for aligned panels.
+* SVG can include ordered rows and keys. Filter sensitive data before building
+  the plan. `Viz.reflow` prioritizes required labels and offers a table
+  fallback. Native scenario tests can exercise F6 and Shift+F6.
+
+
 * Use `Viz.view` to display a plan on a retained Canvas, share a selection
   by business key and export the same geometry with `Viz.svg`. Supply label
   metrics with `Viz.layout_with` to check bounds and collisions. Canvas

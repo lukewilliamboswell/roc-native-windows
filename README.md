@@ -19,7 +19,7 @@ This creates the reading-list starter and writes `dist/my-app-x64mingw.msi`. Bui
 - [Build, test, and package an app](docs/apps.adoc)
 - [Capability-oriented security and grants](docs/security.adoc)
 - [Fluent 2 controls and Canvas reference](docs/ui.adoc)
-- Topic guides: [Shells and grids](docs/guide-shells-and-grids.adoc) · [Forms and formatting](docs/guide-forms-and-formatting.adoc) · [Graphics, charts, and maps](docs/guide-graphics-charts-maps.adoc) · [Desktop integration](docs/guide-desktop-integration.adoc)
+- Topic guides: [Shells and grids](docs/guide-shells-and-grids.adoc) · [Forms and formatting](docs/guide-forms-and-formatting.adoc) · [Graphics, charts, and maps](docs/guide-graphics-charts-maps.adoc) · [Visual reviews and reports](docs/visual-reviews.adoc) · [Desktop integration](docs/guide-desktop-integration.adoc)
 - [Run the examples on Windows and contribute](docs/contributing.adoc)
 - [Read the manual](https://lukewilliamboswell.github.io/roc-native-windows/) · [PDF](https://lukewilliamboswell.github.io/roc-native-windows/roc-native-windows.pdf)
 

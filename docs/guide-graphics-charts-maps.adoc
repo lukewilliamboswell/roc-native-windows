@@ -5,6 +5,9 @@
 
 For basic `Canvas.view` setup and shader surfaces, see xref:ui.adoc#vector-graphics[Vector graphics canvases]. This guide covers interactive layers, statistical charts, geographic maps, and export.
 
+See xref:visual-reviews.adoc#visual-reviews[Choose a chart or diagram for a decision]
+for paired comparisons, forecasts, process maps, linked selections and reports.
+
 [#canvas-layers-and-geometry]
 == Retained 2D canvases with `Canvas`
 
