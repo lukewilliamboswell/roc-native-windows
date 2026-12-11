@@ -4,6 +4,7 @@ import Canvas
 import ChartCore
 import FluentTokens
 import Geometry
+import MarkIds
 
 ## Shared geometry, diagnostics and linked interaction for charts and diagrams.
 ##
@@ -465,27 +466,31 @@ vector_item = |m, palette| {
 # installing the columns, never by searching for a matching label.
 Entry : { id : U32, mark : Viz.Mark }
 
-Index : { entries : List(Entry), picks : Dict(U32, Viz.Pick) }
+Hit : { layer : Str, pick : Viz.Pick }
+
+Index : { entries : List(Entry), picks : Dict(U32, Hit) }
 
 hash_key : Str -> U32
 hash_key = |s| s.to_utf8().fold(5381.U32, |h, b| (h.to_u64() * 33 + b.to_u64()).to_u32_wrap())
 
 index_plan : Viz.Plan -> Index
 index_plan = |plan| {
-	var $next = Dict.empty()
+	keyed = plan.marks.keep_if(|m| !m.key.is_empty())
+	identity = |m| (layer_key(m), m.key, m.series, m.part, m.query)
+	ids = MarkIds.assign(
+		keyed,
+		{
+			bucket: |m| hash_key(Str.inspect((plan.revision, identity(m)))),
+			same: |a, b| identity(a) == identity(b),
+			identity: |m| Str.inspect(identity(m)),
+		},
+	)
 	var $picks = Dict.empty()
 	var $entries = List.with_capacity(plan.marks.len())
 	for m in plan.marks {
 		var $id = $entries.len().to_u32_wrap()
 		if !m.key.is_empty() {
-			# Keep a cursor per hash bucket. Repeated marks of one business
-			# entity allocate consecutive probes instead of rescanning its IDs.
-			base = hash_key(Str.inspect((plan.revision, m.key, m.series, m.part, m.query)))
-			$id = $next.get(base) ?? base
-			while $picks.contains($id) {
-				$id = ($id.to_u64() + 2654435761).to_u32_wrap()
-			}
-			$next = $next.insert(base, ($id.to_u64() + 2654435761).to_u32_wrap())
+			$id = ids.get($picks.len()) ?? crash "one ID per keyed mark"
 			pick = if !m.query.is_empty() {
 				Group({ key: m.key, query: m.query, revision: plan.revision })
 			} else if m.part.is_empty() and m.series.is_empty() {
@@ -493,7 +498,7 @@ index_plan = |plan| {
 			} else {
 				Part({ key: m.key, series: m.series, part: m.part })
 			}
-			$picks = $picks.insert($id, pick)
+			$picks = $picks.insert($id, { layer: layer_key(m), pick })
 		}
 		$entries = $entries.append({ id: $id, mark: m })
 	}
@@ -622,6 +627,12 @@ draw_note = |note, bounds, width, height| {
 	{ marks: $marks, tight }
 }
 
+resolve_hit : Dict(U32, Hit), Str, U32 -> Try(Viz.Pick, [UnknownMark])
+resolve_hit = |picks, layer_name, id| {
+	hit = picks.get(id) ? |_| UnknownMark
+	if (hit.layer == layer_name) Ok(hit.pick) else Err(UnknownMark)
+}
+
 mount : Signal(ctx, Viz.Plan), Signal(ctx, Viz.Pick), HandlerOf(ctx, Viz.Pick), Ui.Width, Ui.SizeSpec, Str, Str -> Elem(ctx)
 mount = |plan, selected, change, width, height, reference, test_id| {
 	index = plan.map(index_plan)
@@ -630,7 +641,7 @@ mount = |plan, selected, change, width, height, reference, test_id| {
 	activate = change.from_payload_by(
 		current,
 		|s, event| match event {
-			Ok(ev) if ev.kind == Click => s.picks.get(ev.id) ?? s.selected
+			Ok(ev) if ev.kind == Click => resolve_hit(s.picks, ev.layer, ev.id) ?? s.selected
 			_ => s.selected
 		},
 	)
@@ -793,7 +804,7 @@ expect {
 	b = index_plan({ ..p, marks: [{ ..mark, key: "sales" }, mark] })
 	c = index_plan({ ..p, revision: 1 })
 	match a.entries.first() {
-		Ok(e) => b.picks.get(e.id) == Ok(Entity("freight")) and !c.picks.contains(e.id)
+		Ok(e) => resolve_hit(b.picks, "boxes", e.id) == Ok(Entity("freight")) and !c.picks.contains(e.id)
 		_ => Bool.False
 	}
 }
@@ -842,4 +853,15 @@ expect {
 	p = Viz.Plan.{ width: 60, height: 20, title: "Overview", marks: [m, { ..m, key: "total", shape: Text({ x: 30, y: 10, text: "合計" }) }], rows: [{ key: "note", label: "فرع", cells: [] }] }
 	fit = Viz.reflow(p, { widths: [52, 50] })
 	fit.marks.map(|v| v.key) == ["total"] and fit.rows == p.rows and fit.issues.map(|i| i.code) == ["label-in-table"] and Viz.reflow(p, { widths: [52, 80] }).issues.any(|i| i.severity == Error)
+}
+
+## Two business keys with identical hashes remain distinct after a reorder.
+expect {
+	a = Viz.Mark.{ key: "Aa", shape: Dot({ x: 5, y: 5, r: 3 }) }
+	b = { ..a, key: "B@" }
+	plan = Viz.Plan.{ width: 80, height: 80, title: "Identity", marks: [a, b] }
+	first = index_plan(plan)
+	second = index_plan({ ..plan, marks: [b, a] })
+	id = first.entries.first().map_ok(|entry| entry.id) ?? 0
+	hash_key(a.key) == hash_key(b.key) and resolve_hit(second.picks, "dots", id) == Ok(Entity("Aa")) and resolve_hit(first.picks, "boxes", id) == Err(UnknownMark)
 }

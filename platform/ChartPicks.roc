@@ -1,4 +1,5 @@
 import Canvas
+import MarkIds
 import Primitive
 import Viz
 
@@ -16,26 +17,28 @@ ChartPicks := [].{
 		var $out = Dict.empty()
 		salt = mix(5381, revision.to_str())
 		for layer in layers {
-			var $ids = List.with_capacity(layer.picks.len())
+			salted = mix(salt, layer.layer)
+			ids = MarkIds.assign(
+				layer.picks,
+				{
+					bucket: |target| {
+						hash = mix(salted, Viz.key(target))
+						match target {
+							Part(p) => mix(mix(hash, p.series), p.part)
+							Group(g) => mix(hash, g.query)
+							_ => hash
+						}
+					},
+					same: |a, b| a == b,
+					identity: |pick| Str.inspect(pick),
+				},
+			)
 			var $lookup = Dict.empty()
-			var $next = Dict.empty()
 			for target in layer.picks {
-				key = Viz.key(target)
-				hash = mix(salt, key)
-				base = match target {
-					Part(p) => mix(mix(hash, p.series), p.part)
-					Group(g) => mix(hash, g.query)
-					_ => hash
-				}
-				var $id = $next.get(base) ?? base
-				while $lookup.contains($id) {
-					$id = step($id)
-				}
-				$next = $next.insert(base, step($id))
-				$ids = $ids.append($id)
-				$lookup = $lookup.insert($id, target)
+				id = ids.get($lookup.len()) ?? crash "one ID per target"
+				$lookup = $lookup.insert(id, target)
 			}
-			$out = $out.insert(layer.layer, { ids: $ids, picks: $lookup, revision })
+			$out = $out.insert(layer.layer, { ids, picks: $lookup, revision })
 		}
 		$out
 	}
@@ -76,4 +79,12 @@ expect {
 		and ChartPicks.resolve(ChartPicks.build([layer(["b"])], 21), click) == Err(UnknownMark)
 		and ChartPicks.resolve(ChartPicks.build([layer(["a", "b"])], 22), click) == Err(UnknownMark)
 		and ChartPicks.resolve(original, Err(EmptyLayer)) == Err(InvalidEvent)
+}
+
+## Identities whose base hashes collide keep their own IDs under a reorder.
+expect {
+	ids = |names| ChartPicks.build([{ layer: "dots", picks: names.map(|s| Entity(s)) }], 0).get("dots").map_ok(|layer| layer.ids) ?? []
+	original = ids(["Aa", "B@"])
+	reordered = ids(["B@", "Aa"])
+	original.len() == 2 and original.first() == reordered.last() and original.last() == reordered.first() and original.first() != original.last()
 }
