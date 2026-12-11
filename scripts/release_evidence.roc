@@ -87,6 +87,12 @@ roc_dependencies = [
 	{ name: "roc-star", owner: "lukewilliamboswell", release: "0.9.0", revision: "6c8dfc29cd2226cb73d8969b855a4c4944d41c3a", license: "MIT" },
 	{ name: "rocsat", owner: "lukewilliamboswell", release: "0.0.2", revision: "136a723eb3336bc0ebecad4a1667c73bb8d17ea2", license: "Apache-2.0" },
 	{ name: "roc-fuzz", owner: "lukewilliamboswell", release: "0.7.0", revision: "df47430d5bb06f6155019569d251fcea59d625d7", license: "UPL-1.0" },
+].concat(visual_dependencies)
+
+# Keep the CLI's ZIP and compression versions out of the platform graph.
+# Include both parser and DEFLATE releases used by the report writers.
+visual_dependencies : List(RocDependency)
+visual_dependencies = [
 	{ name: "roc-crc32", owner: "lukewilliamboswell", release: "2.0.2-rc.1", revision: "857099653e2ba9064cf08dc541cea437a5c4f29c", license: "Apache-2.0" },
 	{ name: "roc-deflate", owner: "lukewilliamboswell", release: "0.6.0-rc3", revision: "fdf1f74988b4f5490409c63e36258f86f263d4f6", license: "Apache-2.0" },
 	{ name: "roc-docx", owner: "lukewilliamboswell", release: "0.4.0", revision: "3f46a60926447a74706512f4fdd2ece81148f97f", license: "UPL-1.0" },
@@ -1465,7 +1471,7 @@ platform_sources! = |root| {
 	layout = roc_package(roc, "roc-graph-layout")
 	var $components = [signals, layout, toolchain.rust, toolchain.zig, roc.compiler, hosted_windows]
 	var $links = [link(Subject, "DEPENDS_ON", Component(layout), "Pure Roc diagram layout"), link(Subject, "DEPENDS_ON", Component(signals), "Resolved when compiling an app"), link(Component(roc.compiler), "BUILD_DEPENDENCY_OF", Subject, "Bundles the platform")]
-	for dep in roc_dependencies.keep_if(|d| ["roc-docx", "roc-pdf", "roc-font", "roc-xlsx", "roc-xml", "roc-parser", "unicode", "roc-zip", "roc-crc32", "roc-deflate"].contains(d.name) and d.release != "0.3.0-rc4") {
+	for dep in visual_dependencies.keep_if(|d| d.name != "roc-graph-layout") {
 		first = roc_package(roc, dep.name)
 		resolved = if (first.version == dep.release) first else roc_package(roc, "${dep.name}@${dep.release}")
 		$components = $components.append(resolved)
