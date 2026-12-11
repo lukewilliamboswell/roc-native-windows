@@ -128,7 +128,7 @@ GalleryData := [].{
 			label: "Slate",
 			accent_hex: "#4C5A67",
 			hue_turn: 0.58,
-			summary: "Restrained architectural steel-slate accent with crisp monochrome surfaces.",
+			summary: "Steel-slate accent paired with neutral monochrome surfaces.",
 			accent: CustomAccent(rgb(76, 90, 103)),
 			light: { window: rgb(242, 244, 247), surface: rgb(250, 251, 252), text: rgb(26, 32, 38) },
 			dark: { window: rgb(27, 32, 38), surface: rgb(37, 44, 52), text: rgb(236, 240, 244) },
@@ -555,7 +555,7 @@ GalleryData := [].{
 		{ key: "fluent2", label: "Fluent 2", subtitle: "WinUI 3 design tokens", group: "Design" },
 		{ key: "uia", label: "UI Automation", subtitle: "Screen-reader parity", group: "Quality" },
 		{ key: "dcomp", label: "DirectComposition", subtitle: "Single-surface 60 FPS", group: "Rendering" },
-		{ key: "zero-grant", label: "Zero-Grant", subtitle: "Pure Roc module", group: "Security" },
+		{ key: "zero-grant", label: "Zero-Grant", subtitle: "Zero host capabilities", group: "Security" },
 		{ key: "high-contrast", label: "High Contrast", subtitle: "WCAG AA tokens", group: "Quality" },
 	]
 
@@ -714,7 +714,7 @@ GalleryData := [].{
 
 	donut_slices : List(Charts.PieSlice)
 	donut_slices = [
-		{ key: "pure-roc", label: "Pure Roc UI", value: 68.0 },
+		{ key: "roc-ui", label: "Roc UI Layer", value: 68.0 },
 		{ key: "scene", label: "Direct2D Scene", value: 22.0 },
 		{ key: "os", label: "Opt-in OS Grants", value: 10.0 },
 	]
@@ -739,7 +739,27 @@ GalleryData := [].{
 		y: 120.0,
 		value: "42 tokens",
 	}
+
+	## Serialize DataGrid metric rows to RFC 4180 CSV for disk export.
+	metrics_to_csv : List(MetricRow) -> Str
+	metrics_to_csv = |rows| {
+		var $lines = ["Component,Category,Score,Coverage,Health"]
+		for row in rows {
+			line = "${csv_cell(row.component)},${csv_cell(row.group)},${row.score.to_str()},${csv_cell(row.coverage)},${csv_cell(health_label(row.score))}"
+			$lines = $lines.append(line)
+		}
+		"${Str.join_with($lines, "\n")}\n"
+	}
 }
+
+csv_cell : Str -> Str
+csv_cell = |value|
+	if value.contains(",") or value.contains("\"") or value.contains("\n") or value.contains("\r") {
+		escaped = Str.join_with(value.split_on("\""), "\"\"")
+		"\"${escaped}\""
+	} else {
+		value
+	}
 
 rgb : U8, U8, U8 -> Ui.Rgb
 rgb = |red, green, blue| { red, green, blue }
@@ -865,3 +885,11 @@ expect GalleryData.format_demo_readouts("en-US").compact_val == "1.5M"
 expect GalleryData.format_demo_readouts("en-US").currency_val == "$84,250.75"
 expect GalleryData.format_demo_readouts("de-DE").currency_val == "84.250,75 €"
 expect GalleryData.palette_commands.len() == 20
+
+## CSV export formats DataGrid rows with header and RFC 4180 quoting.
+expect {
+	csv = GalleryData.metrics_to_csv([
+		{ id: 1, component: "Button, Primary", group: "Input", score: 95, coverage: "98%", coverage_pct: 98, feedback: Clear },
+	])
+	csv == "Component,Category,Score,Coverage,Health\n\"Button, Primary\",Input,95,98%,Excellent\n"
+}

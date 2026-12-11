@@ -40,6 +40,16 @@ use crate::wire::{Key as WireKey, Kind as WireKind, Reader, Tree as WireTree, se
 /// Service request kinds matching `platform/Print.roc`.
 pub(crate) const KIND_SCENE: u16 = 216;
 pub(crate) const KIND_PAGES: u16 = 217;
+pub(crate) const KIND_PREVIEW_SCENE: u16 = 218;
+pub(crate) const KIND_PREVIEW_PAGES: u16 = 219;
+
+/// Return `true` if `kind` is any `Print.scene` or `Print.pages` service kind.
+pub(crate) const fn is_print_service_kind(kind: u16) -> bool {
+    matches!(
+        kind,
+        KIND_SCENE | KIND_PAGES | KIND_PREVIEW_SCENE | KIND_PREVIEW_PAGES
+    )
+}
 
 /// Service answer tags matching `platform/Print.roc`.
 pub(crate) const TAG_OK: u16 = 248;
@@ -48,6 +58,12 @@ pub(crate) const TAG_ERR: u16 = 249;
 const MAX_PRINT_DIALOG_RANGES: usize = 16;
 const MAX_RASTER_DIM_PX: u32 = 16_384;
 const MAX_RASTER_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialogMode {
+    NativePreview,
+    DirectDialog,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThemeMode {
@@ -82,6 +98,7 @@ pub(crate) struct PrintRequest {
     pub(crate) options: PrintOptions,
     pub(crate) pages: Vec<PageSpec>,
     pub(crate) single_scene: bool,
+    pub(crate) dialog: DialogMode,
 }
 
 /// Pure `Send` snapshot of a mounted wire subtree prepared on the UI thread
@@ -113,12 +130,14 @@ pub(crate) enum PreparedPage {
     },
 }
 
-/// Complete prepared print job ready for modal `PrintDlgExW` + background spooling.
+/// Complete prepared print job ready for WinRT Print Preview or modal
+/// `PrintDlgExW` + background spooling.
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedPrintJob {
     pub(crate) options: PrintOptions,
     pub(crate) pages: Vec<PreparedPage>,
     pub(crate) single_scene: bool,
+    pub(crate) dialog: DialogMode,
 }
 
 /// RAII wrapper around a printer `HDC` returned by `PrintDlgExW`.
@@ -160,7 +179,11 @@ pub(crate) struct DialogChoice {
 
 /// Structured outcome of running the modal Print dialog.
 pub(crate) enum DialogOutcome {
+    /// Classic `PrintDlgExW` returned an owned printer DC for background GDI spooling.
     Print(DialogChoice),
+    /// Modern WinRT Print Preview completed both preview and `ID2D1PrintControl`
+    /// spooling and produced the final wire answer.
+    Completed(Vec<u8>),
     Cancelled,
     PrinterUnavailable,
     PageRangeInvalid,
@@ -211,7 +234,7 @@ pub(crate) fn err_u32_answer(code: u8, value: u32) -> Vec<u8> {
     service_answer(true, TAG_ERR, 0, &body)
 }
 
-pub(crate) fn not_permitted_answer() -> Vec<u8> {
+pub(crate) fn not_granted_answer() -> Vec<u8> {
     err_answer(1)
 }
 
@@ -313,7 +336,17 @@ fn decode_options(r: &mut Reader<'_>) -> Result<PrintOptions> {
     })
 }
 
-pub(crate) fn decode_scene_request(bytes: &[u8]) -> Result<PrintRequest> {
+pub(crate) fn decode_print_request(kind: u16, bytes: &[u8]) -> Result<PrintRequest> {
+    match kind {
+        KIND_SCENE => decode_scene_request_with_dialog(bytes, DialogMode::DirectDialog),
+        KIND_PAGES => decode_pages_request_with_dialog(bytes, DialogMode::DirectDialog),
+        KIND_PREVIEW_SCENE => decode_scene_request_with_dialog(bytes, DialogMode::NativePreview),
+        KIND_PREVIEW_PAGES => decode_pages_request_with_dialog(bytes, DialogMode::NativePreview),
+        _ => Err(format!("unsupported print effect kind {kind}")),
+    }
+}
+
+fn decode_scene_request_with_dialog(bytes: &[u8], dialog: DialogMode) -> Result<PrintRequest> {
     let mut r = Reader::new(bytes);
     let options = decode_options(&mut r)?;
     let target_ref = r.str()?;
@@ -324,10 +357,11 @@ pub(crate) fn decode_scene_request(bytes: &[u8]) -> Result<PrintRequest> {
         options,
         pages: vec![PageSpec::SceneRef(target_ref)],
         single_scene: true,
+        dialog,
     })
 }
 
-pub(crate) fn decode_pages_request(bytes: &[u8]) -> Result<PrintRequest> {
+fn decode_pages_request_with_dialog(bytes: &[u8], dialog: DialogMode) -> Result<PrintRequest> {
     let mut r = Reader::new(bytes);
     let options = decode_options(&mut r)?;
     let count = r.u32()?;
@@ -374,6 +408,7 @@ pub(crate) fn decode_pages_request(bytes: &[u8]) -> Result<PrintRequest> {
         options,
         pages,
         single_scene: false,
+        dialog,
     })
 }
 
@@ -423,6 +458,7 @@ pub(crate) fn prepare_print_job(
         options: request.options,
         pages: prepared,
         single_scene: request.single_scene,
+        dialog: request.dialog,
     })
 }
 
@@ -772,11 +808,16 @@ trait PipeExt: Sized {
 
 impl<T> PipeExt for T {}
 
-fn render_page_for_spec(
+/// Rasterize one prepared print page onto opaque white-paper BGRA8 pixels at
+/// `(layout.target_width_px, layout.target_height_px)`. Shared by deterministic
+/// `SpecPrinter` and WinRT Print Preview (`MakePage` / `MakeDocument`).
+pub(crate) fn render_prepared_page_white_bgra(
     page: &PreparedPage,
     options: &PrintOptions,
     metrics: &PrinterMetrics,
-) -> Result<(u32, u32, Vec<u8>)> {
+    orientation_override: Option<Orientation>,
+) -> Result<(PageLayout, Vec<u8>)> {
+    let orientation = orientation_override.unwrap_or(options.orientation);
     match page {
         PreparedPage::Scene(snapshot) => {
             let layout = compute_page_layout(
@@ -785,7 +826,7 @@ fn render_page_for_spec(
                     f64::from(snapshot.content_size_dip.0.max(1.0)),
                     f64::from(snapshot.content_size_dip.1.max(1.0)),
                 ),
-                options.orientation,
+                orientation,
                 options.margins,
                 options.scale,
                 options.quality,
@@ -799,7 +840,7 @@ fn render_page_for_spec(
                 &layout,
                 DEFAULT_BAND_HEIGHT_PX,
             )?;
-            Ok((layout.target_width_px, layout.target_height_px, bgra))
+            Ok((layout, bgra))
         }
         PreparedPage::RasterRgba {
             width,
@@ -809,7 +850,7 @@ fn render_page_for_spec(
             let layout = compute_page_layout(
                 metrics,
                 (f64::from(*width), f64::from(*height)),
-                options.orientation,
+                orientation,
                 options.margins,
                 options.scale,
                 options.quality,
@@ -833,16 +874,37 @@ fn render_page_for_spec(
                 px[2] = (u16::from(px[2]) + inv_a).min(255) as u8;
                 px[3] = 255;
             }
-            Ok((layout.target_width_px, layout.target_height_px, premul))
+            Ok((layout, premul))
         }
     }
 }
 
+fn render_page_for_spec(
+    page: &PreparedPage,
+    options: &PrintOptions,
+    metrics: &PrinterMetrics,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let (layout, bgra) = render_prepared_page_white_bgra(page, options, metrics, None)?;
+    Ok((layout.target_width_px, layout.target_height_px, bgra))
+}
+
 // -----------------------------------------------------------------------------
-// Live Win32 PrintDlgExW + GDI Spooler (dead-stripped unless `Grants.print`)
+// Live WinRT Print Preview + Win32 PrintDlgExW + GDI Spooler (D11-gated)
 // -----------------------------------------------------------------------------
 
 fn live_open_print_dialog(owner: HWND, job: &PreparedPrintJob) -> DialogOutcome {
+    if job.dialog == DialogMode::NativePreview {
+        match crate::print_winrt::run_native_print_preview(owner, job) {
+            crate::print_winrt::WinRtPreviewOutcome::Completed(answer) => {
+                return DialogOutcome::Completed(answer);
+            }
+            crate::print_winrt::WinRtPreviewOutcome::FallbackToDirectDialog => {}
+        }
+    }
+    live_open_print_dlg_ex(owner, job)
+}
+
+fn live_open_print_dlg_ex(owner: HWND, job: &PreparedPrintJob) -> DialogOutcome {
     let total_pages = (job.pages.len() as u32).max(1);
     let mut ranges = [PRINTPAGERANGE {
         nFromPage: 1,
@@ -1223,6 +1285,7 @@ mod tests {
             },
             pages: vec![PageSpec::SceneRef("chart".to_owned())],
             single_scene: true,
+            dialog: DialogMode::NativePreview,
         };
         let job = prepare_print_job(req, &tree, &SceneTokens::default_dark(), (100.0, 100.0))
             .expect("valid target");
@@ -1245,5 +1308,92 @@ mod tests {
         assert_eq!(&page.bgra[idx..idx + 4], &[0x00, 0x00, 0xFF, 0xFF]);
         // Top-left corner outside centered square is white paper `#FFFFFF`.
         assert_eq!(&page.bgra[0..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    fn encode_test_header(doc_name: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(doc_name.len() as u32).to_le_bytes());
+        buf.extend_from_slice(doc_name.as_bytes());
+        buf.push(1); // Landscape
+        buf.push(0); // FitToPage
+        buf.push(1); // Standard
+        for m in [36u32, 36, 36, 36] {
+            buf.extend_from_slice(&m.to_le_bytes());
+        }
+        buf.push(0); // LightPaper
+        buf
+    }
+
+    #[test]
+    fn wire_decoding_routes_direct_and_preview_kinds_identically() {
+        let mut scene_bytes = encode_test_header("Chart");
+        scene_bytes.extend_from_slice(&5u32.to_le_bytes());
+        scene_bytes.extend_from_slice(b"chart");
+
+        let direct_scene = decode_print_request(KIND_SCENE, &scene_bytes).expect("216");
+        let preview_scene = decode_print_request(KIND_PREVIEW_SCENE, &scene_bytes).expect("218");
+        assert_eq!(direct_scene.dialog, DialogMode::DirectDialog);
+        assert_eq!(preview_scene.dialog, DialogMode::NativePreview);
+        assert!(direct_scene.single_scene && preview_scene.single_scene);
+        assert_eq!(direct_scene.options.doc_name, "Chart");
+        assert_eq!(preview_scene.options.orientation, Orientation::Landscape);
+
+        let mut pages_bytes = encode_test_header("Report");
+        pages_bytes.extend_from_slice(&2u32.to_le_bytes());
+        pages_bytes.push(0); // SceneRef
+        pages_bytes.extend_from_slice(&2u32.to_le_bytes());
+        pages_bytes.extend_from_slice(b"p1");
+        pages_bytes.push(1); // RasterRgba
+        pages_bytes.extend_from_slice(&1u32.to_le_bytes());
+        pages_bytes.extend_from_slice(&1u32.to_le_bytes());
+        pages_bytes.extend_from_slice(&4u32.to_le_bytes());
+        pages_bytes.extend_from_slice(&[0x10, 0x20, 0x30, 0xFF]);
+
+        let direct_pages = decode_print_request(KIND_PAGES, &pages_bytes).expect("217");
+        let preview_pages = decode_print_request(KIND_PREVIEW_PAGES, &pages_bytes).expect("219");
+        assert_eq!(direct_pages.dialog, DialogMode::DirectDialog);
+        assert_eq!(preview_pages.dialog, DialogMode::NativePreview);
+        assert!(!direct_pages.single_scene && !preview_pages.single_scene);
+        assert_eq!(direct_pages.pages.len(), 2);
+        assert_eq!(preview_pages.pages.len(), 2);
+        assert!(is_print_service_kind(216));
+        assert!(is_print_service_kind(217));
+        assert!(is_print_service_kind(218));
+        assert!(is_print_service_kind(219));
+        assert!(!is_print_service_kind(220));
+    }
+
+    #[test]
+    fn spec_printer_handles_preview_multi_page_requests_deterministically() {
+        let tree = test_box_tree("p1", "120", "80", "#0040C0FF");
+        let mut pages_bytes = encode_test_header("Analytics Report");
+        pages_bytes.extend_from_slice(&2u32.to_le_bytes());
+        pages_bytes.push(0); // SceneRef("p1")
+        pages_bytes.extend_from_slice(&2u32.to_le_bytes());
+        pages_bytes.extend_from_slice(b"p1");
+        pages_bytes.push(1); // RasterRgba 2x2
+        pages_bytes.extend_from_slice(&2u32.to_le_bytes());
+        pages_bytes.extend_from_slice(&2u32.to_le_bytes());
+        pages_bytes.extend_from_slice(&16u32.to_le_bytes());
+        pages_bytes.extend_from_slice(&[0x20, 0x90, 0x40, 0xFF].repeat(4));
+
+        let req = decode_print_request(KIND_PREVIEW_PAGES, &pages_bytes).expect("219");
+        assert_eq!(req.dialog, DialogMode::NativePreview);
+        let job = prepare_print_job(req, &tree, &SceneTokens::default_light(), (120.0, 80.0))
+            .expect("prepared preview pages");
+        assert_eq!(job.dialog, DialogMode::NativePreview);
+
+        let mut printer = SpecPrinter::default();
+        printer.stub(StubPrintOutcome::Ok {
+            copies: 1,
+            page_range: Some("1-2".to_owned()),
+            dpi: 96,
+        });
+        let answer = printer.run(job);
+        assert_eq!(answer, ok_answer(2, 1));
+        let recorded = printer.last_job().expect("recorded multi-page job");
+        assert_eq!(recorded.doc_name, "Analytics Report");
+        assert_eq!(recorded.pages_printed, 2);
+        assert_eq!(recorded.pages.len(), 2);
     }
 }

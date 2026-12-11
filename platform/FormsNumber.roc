@@ -817,9 +817,13 @@ FormsNumber := [].{
 						on_dismiss: local.update(|s| { ..s, focused: Bool.False }),
 						label: Engine.const("Step value"),
 						placement: RightStart,
+						pad: Primitive.edges_all(4.0),
+						min_w: Px(36.0),
+						min_h: Px(40.0),
+						max_w: Px(44.0),
 					},
 					Primitive.static_box(
-						{ layout: { dir: Column, gap: 2.0, pad: Primitive.edges_all(4.0) } },
+						{ layout: { dir: Column, align: Center, gap: 2.0 } },
 						[
 							step_btn("\u(E70E)", "Increment", on_step_up),
 							step_btn("\u(E70D)", "Decrement", on_step_down),
@@ -924,7 +928,7 @@ FormsNumber := [].{
 					),
 					Primitive.static_box(
 						{
-							layout: { dir: Stack, w: Pct(100.0), min_w: Px(64.0), h: Px(32.0), min_h: Px(32.0) },
+							layout: { dir: Stack, w: Pct(100.0), min_w: Px(0.0), h: Px(32.0), min_h: Px(32.0) },
 							paint: {
 								fill_token: "@field.rest.fill",
 								hover_fill: "@field.hover.fill",
@@ -949,6 +953,7 @@ FormsNumber := [].{
 											pad: Primitive.Edges.{ top: 5.0, right: 8.0, bottom: 6.0, left: 10.0 },
 											grow: 1.0,
 											shrink: 1.0,
+											min_w: Px(0.0),
 											min_h: Px(30.0),
 										},
 										style: {
@@ -1763,4 +1768,39 @@ expect {
 		and wrapped == Ok(IntVal(0))
 		and rejected == Err(BelowMin)
 		and bytes > 0
+}
+
+## Narrow `number_box` with `Inline`, `Compact`, and `Hidden` spin buttons mounts cleanly.
+expect {
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				Number(IntVal(42)),
+				|local| Primitive.static_box(
+					{ layout: { dir: Row, gap: 8.0, w: Px(240.0) } },
+					[
+						FormsNumber.number_box(
+							local.signal(),
+							{
+								label: Engine.const("Inline narrow"),
+								spin_buttons: Inline,
+								width: Fixed(80),
+								on_change: local.set_value(|_, v| v),
+							},
+						),
+						FormsNumber.number_box(
+							local.signal(),
+							{
+								label: Engine.const("Compact stepper"),
+								spin_buttons: Compact,
+								width: Fixed(72),
+								on_change: local.set_value(|_, v| v),
+							},
+						),
+					],
+				),
+			),
+		),
+	)
+	bytes > 0
 }

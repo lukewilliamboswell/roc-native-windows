@@ -796,6 +796,7 @@ impl Region {
     /// # Safety
     /// `[start, start + len)` must be valid for reads for the duration of this
     /// call.
+    #[cfg(any(debug_assertions, test))]
     pub(crate) unsafe fn scan_range_for_pointers(
         &self,
         start: *const u8,

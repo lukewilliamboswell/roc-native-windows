@@ -9,8 +9,9 @@ document	guides	Shells, dashboards & grids	../guide-shells-and-grids.html	guide-
 document	guides	Forms, validation & formatting	../guide-forms-and-formatting.html	guide-forms-and-formatting.adoc
 document	guides	Graphics, charts & maps	../guide-graphics-charts-maps.html	guide-graphics-charts-maps.adoc
 document	guides	Desktop integration (Tray, Notifications, Print, SingleInstance)	../guide-desktop-integration.html	guide-desktop-integration.adoc
+document	guides	Capability-oriented security & grants	../security.html	security.adoc
 document	guides	Advanced authoring seam	../advanced.html	advanced.adoc
-document	guides	Architecture & grants	../architecture.html	architecture.adoc
+document	guides	Platform architecture	../architecture.html	architecture.adoc
 document	guides	Accessibility & UIA	../accessibility.html	accessibility.adoc
 document	guides	Spec runner & testing	../spec-runner.html	spec-runner.adoc
 document	guides	Contributing	../contributing.html	contributing.adoc

@@ -69,6 +69,24 @@ Series := [].{
 		{ first: sample_at(lo), last: sample_at(hi) }
 	}
 
+	## Visible sample range padded by ±50% on both sides (clamped to the series)
+	## with bucket budget scaled to preserve visible resolution during live panning.
+	overscan_range : F32, F32 -> { first : U64, last : U64, buckets : U64 }
+	overscan_range = |tx, scale| {
+		visible = Series.visible_range(tx, scale)
+		span = visible.last - visible.first + 1
+		pad = span // 2
+		first = if (visible.first > pad) visible.first - pad else 0
+		last = (visible.last + pad).min(Series.count - 1)
+		padded_span = last - first + 1
+		bucket_count = (Series.buckets * padded_span // span.max(1)).max(Series.buckets).min(Series.buckets * 2)
+		{ first, last, buckets: bucket_count }
+	}
+
+	## Reference Y-axis ticks and screen Y coordinates across the plot headroom.
+	y_ticks : List({ value : I64, y : F32 })
+	y_ticks = [30.I64, 60.I64, 90.I64, 120.I64].map(|value| { value, y: world_y(value.to_f32()) })
+
 	## Min-max decimation of the samples from `first` to `last` into at most
 	## two points per bucket, kept in sample order so peaks and troughs
 	## survive at any zoom. Short ranges keep every sample.
@@ -319,11 +337,18 @@ expect {
 }
 
 ## At rest every sample is visible; zoomed in about the middle, only the
-## middle is.
+## middle is. Overscan pads ±50% around the visible span and stays clamped.
 expect {
 	rest = Series.visible_range(0.0, 1.0)
 	zoomed = Series.visible_range(-360.0, 2.0)
-	rest == { first: 0, last: Series.count - 1 } and zoomed == { first: 3_000, last: 9_000 }
+	padded = Series.overscan_range(-360.0, 2.0)
+	rest == { first: 0, last: Series.count - 1 }
+		and zoomed == { first: 3_000, last: 9_000 }
+		and padded.first == 0
+		and padded.last == Series.count - 1
+		and padded.buckets >= Series.buckets
+		and padded.buckets <= Series.buckets * 2
+		and Series.y_ticks.len() == 4
 }
 
 ## Ticks land on round sample numbers inside the chart.

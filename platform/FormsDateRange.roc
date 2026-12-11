@@ -538,6 +538,7 @@ FormsDateRange := [].{
 							on_dismiss,
 							label: Engine.const("Date range calendar"),
 							placement: BottomStart,
+							max_w: Px(760.0),
 						},
 						Engine.when(
 							open_sig,
@@ -560,7 +561,14 @@ FormsDateRange := [].{
 										],
 									)
 									DualMonth | AutoResponsive => Primitive.static_box(
-										{ layout: { dir: Row, align: Start, gap: 8.0 } },
+										{
+											layout: {
+												dir: Row,
+												align: Start,
+												gap: 8.0,
+												stack_below: if (props.calendar_layout == AutoResponsive) 540.0 else 0.0,
+											},
+										},
 										[
 											range_month_pane_view({
 												left_view: state.map(|s| s.left_view),
@@ -944,6 +952,7 @@ FormsDateRange := [].{
 							on_dismiss,
 							label: Engine.const("Date and time picker"),
 							placement: BottomStart,
+							max_w: Px(560.0),
 						},
 						Engine.when(
 							open_sig,
@@ -1234,20 +1243,40 @@ expect {
 		and clamped_too_long == Err(SpanOutOfRange)
 }
 
-## `date_range_picker` mounts cleanly via `Engine.mounts`.
+## `date_range_picker` mounts cleanly across `AutoResponsive`, `DualMonth`, and `SingleMonth` layouts.
 expect {
 	d = |y, m, day| FluentPickers.CivilDate.{ year: y, month: m, day }
 	bytes = Engine.mounts(
 		Engine.program(
 			|| Engine.state(
 				NoRange,
-				|local| FormsDateRange.date_range_picker({
-					label: Engine.const("Report period"),
-					value: local.signal(),
-					today: Engine.const(d(2026, 12, 9)),
-					first_day_of_week: Monday,
-					on_change: local.set_value(|_, rng| rng),
-				}),
+				|local| Primitive.static_box(
+					{ layout: { dir: Column, gap: 8.0 } },
+					[
+						FormsDateRange.date_range_picker({
+							label: Engine.const("Report period"),
+							value: local.signal(),
+							today: Engine.const(d(2026, 12, 9)),
+							first_day_of_week: Monday,
+							calendar_layout: AutoResponsive,
+							on_change: local.set_value(|_, rng| rng),
+						}),
+						FormsDateRange.date_range_picker({
+							label: Engine.const("Dual period"),
+							value: local.signal(),
+							today: Engine.const(d(2026, 12, 9)),
+							calendar_layout: DualMonth,
+							on_change: local.set_value(|_, rng| rng),
+						}),
+						FormsDateRange.date_range_picker({
+							label: Engine.const("Single period"),
+							value: local.signal(),
+							today: Engine.const(d(2026, 12, 9)),
+							calendar_layout: SingleMonth,
+							on_change: local.set_value(|_, rng| rng),
+						}),
+					],
+				),
 			),
 		),
 	)

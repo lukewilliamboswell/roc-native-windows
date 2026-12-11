@@ -12,6 +12,7 @@ import FluentPickers
 import Format
 import IconInternal
 import Primitive
+import RasterInternal
 import ServiceWire
 import Tray
 
@@ -66,6 +67,24 @@ Ui := [].{
 		_ => Err(InvalidPlacementPayload)
 	}
 
+	## One axis of a `Ui.WindowBounds` constraint: either open (`Unconstrained`)
+	## or a client-area extent in device-independent pixels (clamped to `1..=16384`).
+	BoundDim : [Unconstrained, Dip(U32)]
+
+	## Per-axis dimensions for `WindowBounds.Constrained`; omitted axes default to `Unconstrained`.
+	WindowBoundAxes := {
+		width : BoundDim ?? Unconstrained,
+		height : BoundDim ?? Unconstrained,
+	}
+
+	## Client-area minimum or maximum size constraint for `Ui.window`.
+	## `Unbounded` leaves both axes open; `Constrained` constrains one or both axes.
+	## When `min_size` exceeds `max_size` on an axis, the host clamps `max_size` up to `min_size`.
+	WindowBounds : [
+		Unbounded,
+		Constrained(WindowBoundAxes),
+	]
+
 	## Top-level window properties for `Ui.window`. `taskbar_progress` requires
 	## `Grants.taskbar`; `tray` requires `Grants.tray`; `ShaderBackdrop` requires
 	## `Grants.direct3d`.
@@ -77,6 +96,8 @@ Ui := [].{
 		title : Signal(ctx, WindowTitle) ?? Engine.const(AppTitle),
 		close : [UseDefaultClose, Handle(HandlerOf(ctx, {}))] ?? UseDefaultClose,
 		startup : WindowStartup ?? {},
+		min_size : Signal(ctx, WindowBounds) ?? Engine.const(Unbounded),
+		max_size : Signal(ctx, WindowBounds) ?? Engine.const(Unbounded),
 		visibility : Signal(ctx, WindowVisibility) ?? Engine.const(Visible),
 		on_minimize : [UseDefaultMinimize, Handle(HandlerOf(ctx, {}))] ?? UseDefaultMinimize,
 		on_placement_change : [IgnorePlacement, Handle(HandlerOf(ctx, WindowPlacement))] ?? IgnorePlacement,
@@ -246,6 +267,8 @@ Ui := [].{
 			Engine.attr_s("taskbar-progress", props.taskbar_progress.map(progress_word)),
 			Engine.attr_s("window-title", props.title.map(window_title)),
 			Engine.attr_s("window-visibility", props.visibility.map(window_visibility_word)),
+			Engine.attr_s("min-size", props.min_size.map(window_bounds_word)),
+			Engine.attr_s("max-size", props.max_size.map(window_bounds_word)),
 			Engine.attr(
 				"startup-position",
 				match props.startup.position {
@@ -1056,8 +1079,9 @@ Ui := [].{
 	toolbar_separator : () -> ToolbarItem(ctx)
 	toolbar_separator = || ToolbarSeparator
 
-	## Outcome reported by `copy_button`. `TooLarge` means the text exceeded 64 KiB in UTF-16.
-	CopyResult : [Copied, Unavailable, InvalidText, TooLarge]
+	## Outcome reported by `copy_button`. `NotGranted` means `Grants.clipboard`
+	## was not registered; `TooLarge` means the text exceeded 64 KiB in UTF-16.
+	CopyResult : [Copied, NotGranted, Unavailable, InvalidText, TooLarge]
 
 	## Properties for `copy_button`.
 	CopyButtonProps(ctx) := {
@@ -1070,14 +1094,15 @@ Ui := [].{
 	}
 
 	## A native button that copies the currently committed plain text once.
-	## Requires `Grants.clipboard`. Reports `Unavailable` (busy or unpermitted),
-	## `InvalidText`, or `TooLarge` (over 64 KiB in UTF-16).
+	## Requires `Grants.clipboard`. Reports `NotGranted` without the grant,
+	## `Unavailable` when busy, `InvalidText`, or `TooLarge` (over 64 KiB in UTF-16).
 	copy_button : Signal(ctx, Str), CopyButtonProps(ctx) -> Elem(ctx)
 	copy_button = |title, props| {
 		on_result = props.on_result.from_payload_by(
 			Engine.const({}),
 			|_, report| match report {
 				"copied" => Copied
+				"not-granted" => NotGranted
 				"invalid" => InvalidText
 				"too-large" => TooLarge
 				_ => Unavailable
@@ -2280,10 +2305,7 @@ Ui := [].{
 	)
 
 	## Immutable image data in sRGB with straight (unpremultiplied) RGBA input.
-	Raster :: { data : [Raw({ width : U32, height : U32, rgba : List(U8) }), Decoded(Engine.File)] }.{
-		is_eq : Raster, Raster -> Bool
-		is_eq = |left, right| left.data == right.data
-	}
+	Raster : RasterInternal.Raster
 
 	## `raster` reports the first three cases. `decode_image` reports the rest:
 	## `Unavailable` when no decoder is available, `TimedOut` when decoding took
@@ -2332,7 +2354,7 @@ Ui := [].{
 		} else if props.rgba.len() != width * height * 4 {
 			Err(InvalidBytes)
 		} else {
-			Ok(Raster.{ data: Raw(props) })
+			Ok(RasterInternal.from_raw(props))
 		}
 	}
 
@@ -2484,25 +2506,27 @@ bind_raster_command = |binding, source| match source {
 		payload: ServiceWire.put_u64([], binding).append(0),
 		handles: [],
 	})
-	RasterImage(Ui.Raster.{ data: Raw({ width, height, rgba }) }) => EngineHost.service_command({
-		kind: bind_raster_kind,
-		payload: ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u64([], binding).append(1), width), height), rgba.len().to_u32_wrap()).concat(rgba),
-		handles: [],
-	})
-	RasterImage(Ui.Raster.{ data: Decoded(file) }) => {
-		{ start, len, .. } = FileInternal.file_ref(file)
-		EngineHost.service_command({
+	RasterImage(raster) => match RasterInternal.data(raster) {
+		Raw({ width, height, rgba }) => EngineHost.service_command({
 			kind: bind_raster_kind,
-			payload: ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([], binding).append(2), start), len),
-			handles: [FileInternal.blob_handle(file)],
+			payload: ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u64([], binding).append(1), width), height), rgba.len().to_u32_wrap()).concat(rgba),
+			handles: [],
 		})
+		Decoded(file) => {
+			{ start, len, .. } = FileInternal.file_ref(file)
+			EngineHost.service_command({
+				kind: bind_raster_kind,
+				payload: ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([], binding).append(2), start), len),
+				handles: [FileInternal.blob_handle(file)],
+			})
+		}
 	}
 }
 
 read_decoded_image : EngineHost.ServiceOutcome -> Try(Ui.Raster, Ui.RasterError)
 read_decoded_image = |outcome| match outcome {
 	Answered({ tag: 42, payload, handles: [handle] }) =>
-		Ok(Ui.Raster.{ data: Decoded(FileInternal.decode_single_snapshot(payload, handle) ?? crash "contract: malformed decoded image result") })
+		Ok(RasterInternal.from_decoded(FileInternal.decode_single_snapshot(payload, handle) ?? crash "contract: malformed decoded image result"))
 	Answered({ tag: 43, payload: [1], handles: [] }) => Err(Unreadable)
 	Answered({ tag: 43, payload: [2], handles: [] }) => Err(UnsupportedFormat)
 	Answered({ tag: 43, payload: [3], handles: [] }) => Err(TooLarge)
@@ -3398,6 +3422,31 @@ window_visibility_word = |vis| match vis {
 	Visible => "visible"
 	Hidden => "hidden"
 	Minimized => "minimized"
+}
+
+clamp_bound_dip : U32 -> U32
+clamp_bound_dip = |dip|
+	if dip < 1 {
+		1
+	} else if dip > 16384 {
+		16384
+	} else {
+		dip
+	}
+
+bound_dim_word : Ui.BoundDim -> Str
+bound_dim_word = |dim| match dim {
+	Unconstrained => "unconstrained"
+	Dip(dip) => clamp_bound_dip(dip).to_str()
+}
+
+window_bounds_word : Ui.WindowBounds -> Str
+window_bounds_word = |bounds| match bounds {
+	Unbounded => "unbounded"
+	Constrained({ width, height }) => match (width, height) {
+		(Unconstrained, Unconstrained) => "unbounded"
+		_ => "${bound_dim_word(width)},${bound_dim_word(height)}"
+	}
 }
 
 close_listener : HandlerOf(ctx, {}) -> Engine.Attr(ctx)
@@ -4485,4 +4534,45 @@ expect {
 	)
 	t_sec.map_ok(|tm| tm.to_iso()) == Ok("14:30:45")
 		and bytes > 0
+}
+
+## `window_bounds_word` encodes `Unbounded`, single-axis `Constrained`, two-axis `Constrained`,
+## and clamps `Dip` dimensions into `1..=16384`; `Ui.window` wires `min-size` and `max-size` attrs.
+expect {
+	min_bounds : Ui.WindowBounds
+	min_bounds = Constrained({ width: Dip(640), height: Dip(480) })
+	max_bounds : Ui.WindowBounds
+	max_bounds = Constrained({ width: Dip(960) })
+	height_only : Ui.WindowBounds
+	height_only = Constrained({ height: Dip(360) })
+	both_open : Ui.WindowBounds
+	both_open = Constrained({})
+	clamped_bounds : Ui.WindowBounds
+	clamped_bounds = Constrained({ width: Dip(0), height: Dip(99999) })
+
+	win_bytes = ui_mount_wire_bytes(
+		|| Ui.window(
+			{
+				min_size: Engine.const(min_bounds),
+				max_size: Engine.const(max_bounds),
+			},
+			Ui.text(Engine.const("Bounded")),
+		),
+	)
+	default_bytes = ui_mount_wire_bytes(|| Ui.window({}, Ui.text(Engine.const("Unbounded"))))
+
+	[
+		window_bounds_word(Unbounded) == "unbounded",
+		window_bounds_word(both_open) == "unbounded",
+		window_bounds_word(min_bounds) == "640,480",
+		window_bounds_word(max_bounds) == "960,unconstrained",
+		window_bounds_word(height_only) == "unconstrained,360",
+		window_bounds_word(clamped_bounds) == "1,16384",
+		ui_wire_contains(win_bytes, "min-size"),
+		ui_wire_contains(win_bytes, "640,480"),
+		ui_wire_contains(win_bytes, "max-size"),
+		ui_wire_contains(win_bytes, "960,unconstrained"),
+		ui_wire_contains(default_bytes, "unbounded"),
+	]
+		== List.repeat(True, 11)
 }

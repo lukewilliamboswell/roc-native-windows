@@ -452,13 +452,30 @@ fn hover_paints_over_the_cache_without_invalidating_it() {
     let mut r = SceneRenderer::new(160, 120);
     r.render_damage_bgra(&mut scene, 160, 120);
     scene.clear_damage();
-    // Bar 1 spans world x 4..6.25 = DIP 50..73.75, height 7.5 of 10 up.
+    // Bar 1 spans world x 4..6.25 = DIP 50..72.5, height 7.5 of 10 up (DIP y 35..110).
     scene.pointer_move(60.0, 100.0, PointerButton::None);
     let d = r.render_damage_bgra(&mut scene, 160, 120);
     assert_eq!((d.layer_cache_hits, d.layer_cache_misses), (1, 0));
     let (w, _, bgra) = r.bgra_frame().expect("retained");
-    // BGRA of the opaque magenta hover fill.
-    assert_eq!(rgba_at(bgra, w as usize, 62, 100), [0xFF, 0x00, 0xFF, 0xFF]);
+    // Unobstructed pixel on bar 1 shows the opaque magenta hover fill (BGRA).
+    assert_eq!(rgba_at(bgra, w as usize, 55, 60), [0xFF, 0x00, 0xFF, 0xFF]);
+
+    // Pixel (62, 100) lies under DOTS diamond #1 (center (65, 95), size 13 DIP):
+    // hovering BARS must preserve the overlying DOTS layer identically to uncached rendering.
+    let mut uncached = chart(&Chart {
+        cache: false,
+        layer_opacity: 1.0,
+        bar_alpha: 0xFF,
+        ..Chart::default()
+    });
+    let mut ref_r = SceneRenderer::new(160, 120);
+    uncached.pointer_move(60.0, 100.0, PointerButton::None);
+    ref_r.render_damage_bgra(&mut uncached, 160, 120);
+    let (rw, _, ref_bgra) = ref_r.bgra_frame().expect("retained");
+    let cached_overlap = rgba_at(bgra, w as usize, 62, 100);
+    let uncached_overlap = rgba_at(ref_bgra, rw as usize, 62, 100);
+    assert_eq!(cached_overlap, uncached_overlap);
+    assert_ne!(cached_overlap, [0xFF, 0x00, 0xFF, 0xFF]);
 }
 
 #[test]

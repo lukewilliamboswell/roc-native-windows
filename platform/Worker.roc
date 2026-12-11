@@ -118,7 +118,7 @@ Worker := [].{
 	## goes to the page's console). `Lost(ResourceLimit)` includes a request
 	## or a job that exceeded a file attachment limit. A crash in a job is `Lost`, never
 	## `Failed`: `Failed` is only what `run!` chose to answer.
-	Error(error) : [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
+	Error(error) : [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
 	## The error of a task that cannot fail: a type with no values.
 	## `Worker.Task(Str, U64, Worker.Never)` declares a task that always
@@ -354,7 +354,7 @@ Worker := [].{
 	## none: the task's own error (`Failed`) beside the platform's.
 	# Tracking upstream roc-signals support for per-job Waiting([Cpu, Memory]) /
 	# Running states in resources: https://github.com/lukewilliamboswell/roc-signals/issues/327
-	Status(output, error) : [Unasked, Working, Answered(output), Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
+	Status(output, error) : [Unasked, Working, Answered(output), Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
 	## A worker resource's value as a [Status], so a view matches one flat union
 	## instead of `Failed(Failed(problem))`. While a newer job is `Working`,
@@ -364,6 +364,7 @@ Worker := [].{
 		(Pending, _) => Working
 		(Idle, Answered(output)) => Answered(output)
 		(Idle, Failed(Failed(error))) => Failed(error)
+		(Idle, Failed(NotGranted)) => NotGranted
 		(Idle, Failed(Timeout)) => Timeout
 		(Idle, Failed(Refused)) => Refused
 		(Idle, Failed(TooDeep)) => TooDeep
@@ -412,7 +413,7 @@ Worker := [].{
 	## after the updates before it; or one of the platform's reasons, as for
 	## a task ([Error]). `TooDeep` and `NanKeys` also end a stream whose
 	## update could not be sent.
-	StreamError(error) : [NotStarted(error), Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
+	StreamError(error) : [NotStarted(error), Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)]
 
 	## A streaming task from `input` to updates of type `update`, failing
 	## with `error`. Make one with `stream`, register it once with
@@ -505,7 +506,7 @@ Worker := [].{
 	Streaming(update, error) : {
 		latest : Try(update, [NoUpdate]),
 		updates : U64,
-		state : [Unasked, Open, Ended, NotStarted(error), Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)],
+		state : [Unasked, Open, Ended, NotStarted(error), Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)],
 	}
 
 	## `stream_resource(task, input, body)` follows a stream as `input`
@@ -802,6 +803,7 @@ frame_of = |outcome, receive_update, receive| match outcome {
 			EndNanKeys => Err(NanKeys)
 			EndTooManyFiles => Err(TooManyFiles)
 		}
+	End(NotGranted) => Err(NotGranted)
 	End(Timeout) => Err(Timeout)
 	End(Refused) => Err(Refused)
 	End(TooDeep) => Err(TooDeep)
@@ -875,6 +877,7 @@ followed = |state, frame| match frame {
 	Ok(Ended) => { ..state, state: Ended }
 	Err(NotStarted(error)) => { ..state, state: NotStarted(error) }
 	Err(Failed(error)) => { ..state, state: Failed(error) }
+	Err(NotGranted) => { ..state, state: NotGranted }
 	Err(Timeout) => { ..state, state: Timeout }
 	Err(Refused) => { ..state, state: Refused }
 	Err(TooDeep) => { ..state, state: TooDeep }
@@ -914,10 +917,10 @@ received = |name, bytes, handles| {
 }
 
 ## A worker request's result as a task's: its answer, or why there is none.
-answered : Engine.Result, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
+answered : Engine.Result, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
 answered = |res, receive| answer_from(WorkerRuntime.outcome(res), receive)
 
-answer_from : WorkerRuntime.Outcome, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
+answer_from : WorkerRuntime.Outcome, (List(U8), List(WorkerRuntime.Handle) -> Answer(output, error)) -> Try(output, [Failed(error), NotGranted, Timeout, Refused, TooDeep, NanKeys, TooManyFiles, Lost(WorkerRuntime.WorkFault)])
 answer_from = |outcome, receive| match outcome {
 	Reply({ output, handles }) =>
 		match receive(output, WorkerRuntime.on_page(handles)) {
@@ -927,6 +930,7 @@ answer_from = |outcome, receive| match outcome {
 			NanKeys => Err(NanKeys)
 			TooManyFiles => Err(TooManyFiles)
 		}
+	NotGranted => Err(NotGranted)
 	TooDeep => Err(TooDeep)
 	NanKeys => Err(NanKeys)
 	Lost(fault) => Err(Lost(fault))
@@ -1081,6 +1085,7 @@ expect {
 	outcome = Reply({ output: WireCodec.encode(42.U64).append(0), handles: [] })
 	shown = match answer_from(outcome, receive) {
 		Ok(n) => n.to_str()
+		Err(NotGranted) => "not granted"
 		Err(Timeout) => "late"
 		Err(Refused) => "refused"
 		Err(TooDeep) => "too deep"

@@ -8,8 +8,12 @@ logic/ReadingList.roc
 logic/main.roc
 src/ReadingStyle.roc
 src/main.roc
-tests/fuzz/main.roc
 tests/specs/demo.scm
 tests/specs/reading-list.scm
 tests/specs/status-narrow.scm
+tests/specs/toast-empty-state.scm
+tests/star/correctness.roc
+tests/star/harness/Star.roc
+tests/star/harness/main.roc
+tests/star/perf.roc
 windows.json

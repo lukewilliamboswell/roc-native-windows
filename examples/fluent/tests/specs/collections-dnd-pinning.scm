@@ -6,15 +6,25 @@
     (expect-visible (text "Multi-Column TreeGrid"))
     (expect-visible (text "In-Scene Drag-Reorder & Anchored Flyout"))
 
-    ; Pure-Roc virtualized ListView sorting
+    ; Virtualized ListView sorting
     (press-column (list-view "Control catalog") "name")
     (expect-sort (list-view "Control catalog") "name" ascending)
 
-    ; Pure-Roc virtualized DataGrid with PinLeft + CustomCell + inline editing
+    ; Virtualized DataGrid with PinLeft + CustomCell + inline editing
     (begin-cell (data-grid "Component quality metrics") 2 "score")
     (fill-cell (data-grid "Component quality metrics") "95")
     (commit-cell (data-grid "Component quality metrics"))
     (expect-cell-text (data-grid "Component quality metrics") 2 "score" "95")
+
+    ; Export DataGrid rows as CSV via Files.save_file
+    (save-file-at "component-metrics.csv")
+    (click (button "Export CSV..."))
+    (await-work)
+    (expect-visible (text "Saved component-metrics.csv"))
+    (cancel-save-file)
+    (click (button "Export CSV..."))
+    (await-work)
+    (expect-visible (text "Export cancelled"))
 
     ; Scroll down so the drag-reorder card is inside the viewport, then test in-scene drag-and-drop
     (wheel (test-id "gallery-content") 10 50 0 600)

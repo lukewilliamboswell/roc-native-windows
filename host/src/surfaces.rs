@@ -37,6 +37,185 @@ struct Startup {
 /// The largest startup client side in DIP.
 const MAX_STARTUP_SIDE: u32 = 16_384;
 
+/// One side (minimum or maximum) of a top-level window's client-area DIP bounds.
+/// `None` leaves an axis unconstrained; `Some(dip)` holds a validated DIP in `1..=MAX_STARTUP_SIDE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowBounds {
+    pub(crate) width: Option<u32>,
+    pub(crate) height: Option<u32>,
+}
+
+impl WindowBounds {
+    fn read(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            None | Some("unbounded") => Ok(Self::default()),
+            Some(value) => {
+                let invalid = || "invalid window size bounds".to_owned();
+                let (width, height) = value.split_once(',').ok_or_else(invalid)?;
+                let axis = |text: &str| match text {
+                    "unconstrained" => Ok(None),
+                    _ => text
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|side| (1..=MAX_STARTUP_SIDE).contains(side))
+                        .map(Some)
+                        .ok_or_else(invalid),
+                };
+                Ok(Self {
+                    width: axis(width)?,
+                    height: axis(height)?,
+                })
+            }
+        }
+    }
+}
+
+/// Reconciled client-area minimum and maximum DIP bounds for a top-level window.
+/// When `min` exceeds `max` on an axis, `max` is clamped up to `min`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WindowSizeBounds {
+    pub(crate) min: WindowBounds,
+    pub(crate) max: WindowBounds,
+}
+
+impl WindowSizeBounds {
+    pub(crate) fn reconcile(min: WindowBounds, mut max: WindowBounds) -> Self {
+        if let (Some(min_w), Some(max_w)) = (min.width, max.width)
+            && max_w < min_w
+        {
+            max.width = Some(min_w);
+        }
+        if let (Some(min_h), Some(max_h)) = (min.height, max.height)
+            && max_h < min_h
+        {
+            max.height = Some(min_h);
+        }
+        Self { min, max }
+    }
+
+    fn read(min: Option<&str>, max: Option<&str>) -> Result<Self> {
+        Ok(Self::reconcile(
+            WindowBounds::read(min)?,
+            WindowBounds::read(max)?,
+        ))
+    }
+
+    pub(crate) fn is_unbounded(self) -> bool {
+        self.min == WindowBounds::default() && self.max == WindowBounds::default()
+    }
+
+    pub(crate) fn clamp_dip(self, width: u32, height: u32) -> (u32, u32) {
+        let bounds = Self::reconcile(self.min, self.max);
+        let w = width
+            .max(bounds.min.width.unwrap_or(1))
+            .min(bounds.max.width.unwrap_or(MAX_STARTUP_SIDE));
+        let h = height
+            .max(bounds.min.height.unwrap_or(1))
+            .min(bounds.max.height.unwrap_or(MAX_STARTUP_SIDE));
+        (w, h)
+    }
+}
+
+/// Convert a client DIP extent into physical pixels using ceiling rounding
+/// (`ceil(dip * dpi / 96.0)`), clamped to `1..=i32::MAX`.
+pub(crate) fn dip_to_px_ceil(dip: u32, dpi: u32) -> i32 {
+    let dpi = u64::from(dpi.max(96));
+    let px = (u64::from(dip) * dpi).div_ceil(96);
+    px.clamp(1, i32::MAX as u64) as i32
+}
+
+/// Resolved outer-frame tracking sizes for `WM_GETMINMAXINFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedMinMaxTrack {
+    pub(crate) min_x: i32,
+    pub(crate) min_y: i32,
+    pub(crate) max_x: i32,
+    pub(crate) max_y: i32,
+}
+
+/// Compute outer-frame `ptMinTrackSize` and `ptMaxTrackSize` for `WM_GETMINMAXINFO`.
+///
+/// - `nc_w` / `nc_h` are the non-client frame overhead in physical pixels from
+///   `AdjustWindowRectExForDpi` for the window's current style, ex-style, and DPI.
+/// - `min` never shrinks below Windows' default `default_min_*`.
+/// - `max` is only enforced on constrained axes, never shrinks below the resolved
+///   `min`, and leaves unconstrained axes at Windows' default `default_max_*`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_min_max_track(
+    bounds: WindowSizeBounds,
+    dpi: u32,
+    nc_w: i32,
+    nc_h: i32,
+    default_min_x: i32,
+    default_min_y: i32,
+    default_max_x: i32,
+    default_max_y: i32,
+) -> ResolvedMinMaxTrack {
+    let bounds = WindowSizeBounds::reconcile(bounds.min, bounds.max);
+    let nc_w = nc_w.max(0);
+    let nc_h = nc_h.max(0);
+
+    let min_x = match bounds.min.width {
+        Some(dip) => dip_to_px_ceil(dip, dpi)
+            .saturating_add(nc_w)
+            .max(default_min_x),
+        None => default_min_x,
+    };
+    let min_y = match bounds.min.height {
+        Some(dip) => dip_to_px_ceil(dip, dpi)
+            .saturating_add(nc_h)
+            .max(default_min_y),
+        None => default_min_y,
+    };
+    let max_x = match bounds.max.width {
+        Some(dip) => dip_to_px_ceil(dip, dpi).saturating_add(nc_w).max(min_x),
+        None if default_max_x > 0 => default_max_x.max(min_x),
+        None => default_max_x,
+    };
+    let max_y = match bounds.max.height {
+        Some(dip) => dip_to_px_ceil(dip, dpi).saturating_add(nc_h).max(min_y),
+        None if default_max_y > 0 => default_max_y.max(min_y),
+        None => default_max_y,
+    };
+
+    ResolvedMinMaxTrack {
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+    }
+}
+
+/// If a window's current physical client size `(cur_w, cur_h)` violates `bounds` at `dpi`,
+/// return `Some((target_w, target_h))` with the clamped physical client size.
+pub(crate) fn clamp_client_px(
+    cur_w: i32,
+    cur_h: i32,
+    bounds: WindowSizeBounds,
+    dpi: u32,
+) -> Option<(i32, i32)> {
+    let bounds = WindowSizeBounds::reconcile(bounds.min, bounds.max);
+    let mut target_w = cur_w.max(1);
+    if let Some(min_w) = bounds.min.width {
+        target_w = target_w.max(dip_to_px_ceil(min_w, dpi));
+    }
+    if let Some(max_w) = bounds.max.width {
+        target_w = target_w.min(dip_to_px_ceil(max_w, dpi));
+    }
+    let mut target_h = cur_h.max(1);
+    if let Some(min_h) = bounds.min.height {
+        target_h = target_h.max(dip_to_px_ceil(min_h, dpi));
+    }
+    if let Some(max_h) = bounds.max.height {
+        target_h = target_h.min(dip_to_px_ceil(max_h, dpi));
+    }
+    if (target_w, target_h) == (cur_w, cur_h) {
+        None
+    } else {
+        Some((target_w, target_h))
+    }
+}
+
 impl Startup {
     fn read(position: Option<&str>, state: Option<&str>, size: Option<&str>) -> Result<Self> {
         let size = match size {
@@ -107,6 +286,7 @@ struct Declaration {
     title: Title,
     request: Option<Key>,
     startup: Startup,
+    bounds: WindowSizeBounds,
     visibility: WindowVisibility,
     tray: Option<Key>,
 }
@@ -480,6 +660,10 @@ fn declare_window(
         wrapper.and_then(|key| tree.node(key).attr("startup-state")),
         wrapper.and_then(|key| tree.node(key).attr("startup-size")),
     )?;
+    let bounds = WindowSizeBounds::read(
+        wrapper.and_then(|key| tree.node(key).attr("min-size")),
+        wrapper.and_then(|key| tree.node(key).attr("max-size")),
+    )?;
     let visibility =
         WindowVisibility::read(wrapper.and_then(|key| tree.node(key).attr("window-visibility")))?;
     Ok(Declaration {
@@ -489,6 +673,7 @@ fn declare_window(
         title,
         request,
         startup,
+        bounds,
         visibility,
         tray,
     })
@@ -553,7 +738,7 @@ pub(crate) fn clamp_window_rect_to_work_area(
 mod native {
     use super::{
         Declaration, PlacementRect, PlanCache, Startup, StartupPosition, StartupState, Title,
-        WindowVisibility, clamp_window_rect_to_work_area,
+        WindowSizeBounds, WindowVisibility, clamp_client_px, clamp_window_rect_to_work_area,
     };
     use crate::Result;
     use crate::display_preferences::DisplayPreferences;
@@ -569,7 +754,8 @@ mod native {
         STANDARD_DPI, WindowMode, WindowPlacement, placement_from_workspace_rect,
         px_to_dip_clamped,
     };
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::ptr::null_mut;
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
@@ -582,12 +768,124 @@ mod native {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClientRect,
         GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
-        KillTimer, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-        SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
+        IsZoomed, KillTimer, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+        SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
         WINDOWPLACEMENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VSCROLL,
     };
     use windows_sys::core::w;
+
+    thread_local! {
+        /// Active client-DIP bounds per top-level HWND, read synchronously from
+        /// `WM_GETMINMAXINFO` without borrowing `APP`.
+        static WINDOW_BOUNDS: RefCell<HashMap<usize, WindowSizeBounds>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn set_window_bounds(hwnd: HWND, bounds: WindowSizeBounds) {
+        if hwnd.is_null() {
+            return;
+        }
+        WINDOW_BOUNDS.with(|map| {
+            let mut map = map.borrow_mut();
+            if bounds.is_unbounded() {
+                map.remove(&(hwnd as usize));
+            } else {
+                map.insert(hwnd as usize, bounds);
+            }
+        });
+    }
+
+    pub(crate) fn get_window_bounds(hwnd: HWND) -> Option<WindowSizeBounds> {
+        if hwnd.is_null() {
+            return None;
+        }
+        WINDOW_BOUNDS.with(|map| map.borrow().get(&(hwnd as usize)).copied())
+    }
+
+    pub(crate) fn clear_window_bounds(hwnd: HWND) {
+        if hwnd.is_null() {
+            return;
+        }
+        WINDOW_BOUNDS.with(|map| {
+            map.borrow_mut().remove(&(hwnd as usize));
+        });
+    }
+
+    /// Compute the non-client outer frame overhead `(nc_w, nc_h)` in physical pixels
+    /// for `style` / `extended` at `dpi`, excluding the standard vertical scrollbar.
+    pub(crate) fn window_frame_overhead(style: u32, extended: u32, dpi: u32) -> (i32, i32) {
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `frame` is a valid writable `RECT`.
+        if unsafe {
+            AdjustWindowRectExForDpi(
+                &mut frame,
+                style & !WS_VSCROLL,
+                0,
+                extended,
+                dpi.max(STANDARD_DPI),
+            )
+        } != 0
+        {
+            (
+                (frame.right - frame.left).max(0),
+                (frame.bottom - frame.top).max(0),
+            )
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Re-clamp a live, non-minimized, non-maximized, non-fullscreen window's client size
+    /// to `bounds` via a single `SetWindowPos` when its current client rect violates them.
+    pub(crate) fn reclamp_window_to_bounds(hwnd: HWND, bounds: WindowSizeBounds) -> Result<bool> {
+        if hwnd.is_null() || bounds.is_unbounded() {
+            return Ok(false);
+        }
+        // SAFETY: `hwnd` is a live top-level window on this UI thread.
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if style & WS_POPUP != 0 || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+                return Ok(false);
+            }
+            let mut client = RECT::default();
+            if GetClientRect(hwnd, &mut client) == 0 {
+                return Ok(false);
+            }
+            let cur_w = (client.right - client.left).max(0);
+            let cur_h = (client.bottom - client.top).max(0);
+            let dpi = GetDpiForWindow(hwnd).max(STANDARD_DPI);
+            let Some((target_w, target_h)) = clamp_client_px(cur_w, cur_h, bounds, dpi) else {
+                return Ok(false);
+            };
+            let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: target_w,
+                bottom: target_h,
+            };
+            if AdjustWindowRectExForDpi(&mut rect, style & !WS_VSCROLL, 0, extended, dpi) == 0 {
+                return Err("could not measure window frame for bounds re-clamp".into());
+            }
+            if !crate::native::set_window_pos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ) {
+                return Err("could not re-clamp window to bounds".into());
+            }
+            Ok(true)
+        }
+    }
 
     type GetDpiForMonitorFn = unsafe extern "system" fn(HMONITOR, u32, *mut u32, *mut u32) -> i32;
 
@@ -777,8 +1075,9 @@ mod native {
         }
     }
 
-    fn place_startup(hwnd: HWND, startup: Startup) -> Result<()> {
-        if let Some((width, height)) = startup.size
+    fn place_startup(hwnd: HWND, startup: Startup, bounds: WindowSizeBounds) -> Result<()> {
+        let clamped_size = startup.size.map(|(w, h)| bounds.clamp_dip(w, h));
+        if let Some((width, height)) = clamped_size
             && startup.state != StartupState::Fullscreen
         {
             // When restoring to an explicit virtual-screen coordinate on a mixed-DPI
@@ -798,10 +1097,13 @@ mod native {
                 }
             };
             size_client_for_dpi(hwnd, width, height, dpi)?;
+        } else if startup.state != StartupState::Fullscreen && !bounds.is_unbounded() {
+            let _ = reclamp_window_to_bounds(hwnd, bounds)?;
         }
         if startup.position == StartupPosition::System
             && startup.state != StartupState::Fullscreen
-            && startup.size.is_none()
+            && clamped_size.is_none()
+            && bounds.is_unbounded()
         {
             return Ok(());
         }
@@ -961,7 +1263,7 @@ mod native {
                 (bounds.left, bounds.top, bounds.right, bounds.bottom)
             };
             let initial = rect();
-            place_startup(hwnd, Startup::default()).unwrap();
+            place_startup(hwnd, Startup::default(), WindowSizeBounds::default()).unwrap();
             assert_eq!(rect(), initial);
 
             place_startup(
@@ -970,6 +1272,7 @@ mod native {
                     position: StartupPosition::Centered,
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let width = 360.min(work.right - work.left);
@@ -984,6 +1287,7 @@ mod native {
                     size: Some((300, 200)),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let mut client = RECT::default();
@@ -996,6 +1300,7 @@ mod native {
                     size: None,
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             crate::native::set_window_pos(
@@ -1014,6 +1319,7 @@ mod native {
                     position: StartupPosition::At(work.right - 1, work.bottom - 1),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             assert_eq!(
@@ -1047,6 +1353,7 @@ mod native {
                     position: StartupPosition::At(-100_000, -100_000),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let neg_rect = rect();
@@ -1065,6 +1372,7 @@ mod native {
                     position: StartupPosition::At(100_000, 100_000),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let pos_rect = rect();
@@ -1083,6 +1391,7 @@ mod native {
                     size: Some((16_000, 16_000)),
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             let big_rect = rect();
@@ -1095,12 +1404,64 @@ mod native {
                 "oversized startup rect {big_rect:?} must clamp inside work area {big_work:?}"
             );
 
+            // Startup size is clamped against active min/max bounds.
+            let startup_bounds = WindowSizeBounds::reconcile(
+                super::WindowBounds {
+                    width: Some(320),
+                    height: Some(240),
+                },
+                super::WindowBounds {
+                    width: Some(500),
+                    height: Some(400),
+                },
+            );
+            place_startup(
+                hwnd,
+                Startup {
+                    size: Some((200, 900)),
+                    ..Startup::default()
+                },
+                startup_bounds,
+            )
+            .unwrap();
+            let mut bounded_client = RECT::default();
+            GetClientRect(hwnd, &mut bounded_client);
+            let dpi_now = GetDpiForWindow(hwnd).max(96);
+            assert_eq!(
+                (bounded_client.right, bounded_client.bottom),
+                (crate::scale(dpi_now, 320), crate::scale(dpi_now, 400))
+            );
+
+            // Dynamic re-clamp brings an out-of-range normal window back inside bounds once.
+            let tightened = WindowSizeBounds::reconcile(
+                super::WindowBounds {
+                    width: Some(360),
+                    height: None,
+                },
+                super::WindowBounds {
+                    width: None,
+                    height: Some(300),
+                },
+            );
+            assert!(reclamp_window_to_bounds(hwnd, tightened).unwrap());
+            GetClientRect(hwnd, &mut bounded_client);
+            assert_eq!(
+                (bounded_client.right, bounded_client.bottom),
+                (
+                    super::dip_to_px_ceil(360, dpi_now),
+                    super::dip_to_px_ceil(300, dpi_now)
+                )
+            );
+            // Already inside bounds -> no-op.
+            assert!(!reclamp_window_to_bounds(hwnd, tightened).unwrap());
+
             place_startup(
                 hwnd,
                 Startup {
                     state: StartupState::Fullscreen,
                     ..Startup::default()
                 },
+                WindowSizeBounds::default(),
             )
             .unwrap();
             assert_eq!(rect(), (full.left, full.top, full.right, full.bottom));
@@ -1116,6 +1477,7 @@ mod native {
         pub(crate) fn destroy(&mut self) {
             if !self.0.is_null() {
                 let hwnd = std::mem::replace(&mut self.0, null_mut());
+                clear_window_bounds(hwnd);
                 crate::native::shown_by_app(hwnd, false);
                 // SAFETY: This owner belongs to the UI thread.
                 unsafe { DestroyWindow(hwnd) };
@@ -1297,8 +1659,9 @@ mod native {
                         create_window(&title)?
                     };
                     let hwnd = window.0;
+                    set_window_bounds(hwnd, wanted.bounds);
                     if !self.driven {
-                        place_startup(hwnd, wanted.startup)?;
+                        place_startup(hwnd, wanted.startup, wanted.bounds)?;
                     }
                     let surface = Surface::new(hwnd, self.preferences, self.font_registry.clone())?;
                     let icons = Some(WindowIcons::new(hwnd));
@@ -1331,9 +1694,18 @@ mod native {
                     window.title = title;
                 }
                 let redeclared = window.declaration != wanted;
+                let bounds_changed =
+                    !opened.contains(&id) && window.declaration.bounds != wanted.bounds;
                 let visibility_changed =
                     !opened.contains(&id) && window.applied_visibility != wanted.visibility;
                 window.declaration = wanted;
+                let mut reclamped = false;
+                if bounds_changed {
+                    let hwnd = window.window.0;
+                    let bounds = window.declaration.bounds;
+                    set_window_bounds(hwnd, bounds);
+                    reclamped = reclamp_window_to_bounds(hwnd, bounds)?;
+                }
                 if visibility_changed {
                     let hwnd = window.window.0;
                     let target_vis = window.declaration.visibility;
@@ -1417,6 +1789,10 @@ mod native {
                     }
                 };
                 window.synced = tree.revision();
+                if reclamped {
+                    // The synchronous WM_SIZE during SetWindowPos is suppressed while APP is borrowed.
+                    window.surface.resize(tree)?;
+                }
                 if let Some(taskbar) = &mut window.taskbar {
                     taskbar.update(window.surface.taskbar_progress());
                 }
@@ -1590,6 +1966,14 @@ mod native {
 
         pub(crate) fn is_dialog(&self, _id: Key) -> bool {
             false
+        }
+
+        pub(crate) fn bounds(&self, id: Key) -> WindowSizeBounds {
+            self.mounted
+                .get(&id)
+                .map_or(WindowSizeBounds::default(), |entry| {
+                    entry.declaration.bounds
+                })
         }
 
         pub(crate) fn is_fullscreen(&self, id: Key) -> bool {
@@ -1880,8 +2264,13 @@ mod native {
     }
 }
 
+#[cfg(all(windows, test))]
+pub(crate) use native::set_window_bounds;
 #[cfg(windows)]
-pub(crate) use native::{OwnedWindow, SpecSurface, SurfaceRegistry};
+pub(crate) use native::{
+    OwnedWindow, SpecSurface, SurfaceRegistry, clear_window_bounds, get_window_bounds,
+    window_frame_overhead,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2370,5 +2759,171 @@ mod tests {
                 bottom: 1040,
             }
         );
+    }
+
+    #[test]
+    fn window_bounds_attributes_validate_and_reconcile_inverted_axes() {
+        let mut tree = Tree::new();
+        element(&mut tree, 1, 0, "ui-window");
+        element(&mut tree, 2, 1, "ui-window-content");
+        let read = |tree: &Tree| WindowPlan::read(tree, None).unwrap().declarations[0].bounds;
+
+        assert_eq!(read(&tree), WindowSizeBounds::default());
+        assert!(read(&tree).is_unbounded());
+
+        attr(&mut tree, 1, "min-size", "640,unconstrained");
+        attr(&mut tree, 1, "max-size", "unconstrained,900");
+        assert_eq!(
+            read(&tree),
+            WindowSizeBounds {
+                min: WindowBounds {
+                    width: Some(640),
+                    height: None,
+                },
+                max: WindowBounds {
+                    width: None,
+                    height: Some(900),
+                },
+            }
+        );
+        assert_eq!(read(&tree).clamp_dip(400, 1200), (640, 900));
+        assert_eq!(read(&tree).clamp_dip(800, 500), (800, 500));
+
+        // When min_size > max_size on an axis, max is clamped up to min.
+        attr(&mut tree, 1, "min-size", "800,600");
+        attr(&mut tree, 1, "max-size", "500,700");
+        assert_eq!(
+            read(&tree),
+            WindowSizeBounds {
+                min: WindowBounds {
+                    width: Some(800),
+                    height: Some(600),
+                },
+                max: WindowBounds {
+                    width: Some(800),
+                    height: Some(700),
+                },
+            }
+        );
+        assert_eq!(read(&tree).clamp_dip(400, 500), (800, 600));
+        assert_eq!(read(&tree).clamp_dip(1200, 900), (800, 700));
+
+        // Reset to unbounded.
+        attr(&mut tree, 1, "min-size", "unbounded");
+        attr(&mut tree, 1, "max-size", "unbounded");
+        assert!(read(&tree).is_unbounded());
+
+        for invalid in [
+            "0,480",
+            "640,0",
+            "16385,480",
+            "640",
+            "-1,480",
+            "a,b",
+            "640,480,100",
+        ] {
+            attr(&mut tree, 1, "min-size", invalid);
+            assert!(WindowPlan::read(&tree, None).is_err(), "min-size={invalid}");
+            attr(&mut tree, 1, "min-size", "unbounded");
+
+            attr(&mut tree, 1, "max-size", invalid);
+            assert!(WindowPlan::read(&tree, None).is_err(), "max-size={invalid}");
+            attr(&mut tree, 1, "max-size", "unbounded");
+        }
+    }
+
+    #[test]
+    fn dip_to_px_ceil_scales_across_dpis_and_rounds_up() {
+        // 100% (96 DPI) and sub-96 fallback.
+        assert_eq!(dip_to_px_ceil(640, 96), 640);
+        assert_eq!(dip_to_px_ceil(640, 0), 640);
+        // 125% (120 DPI): 101 * 120 / 96 = 126.25 -> 127.
+        assert_eq!(dip_to_px_ceil(640, 120), 800);
+        assert_eq!(dip_to_px_ceil(101, 120), 127);
+        // 150% (144 DPI): 101 * 144 / 96 = 151.5 -> 152.
+        assert_eq!(dip_to_px_ceil(640, 144), 960);
+        assert_eq!(dip_to_px_ceil(101, 144), 152);
+        // 200% (192 DPI).
+        assert_eq!(dip_to_px_ceil(480, 192), 960);
+    }
+
+    #[test]
+    fn resolve_min_max_track_respects_defaults_single_axis_and_inversion() {
+        // Single-axis bounds at 150% DPI (144) with 16x39 non-client frame overhead.
+        let single_axis = WindowSizeBounds {
+            min: WindowBounds {
+                width: Some(640),
+                height: None,
+            },
+            max: WindowBounds {
+                width: None,
+                height: Some(500),
+            },
+        };
+        let resolved = resolve_min_max_track(single_axis, 144, 16, 39, 136, 39, 3840, 2160);
+        assert_eq!(
+            resolved,
+            ResolvedMinMaxTrack {
+                min_x: 960 + 16,
+                min_y: 39,   // unconstrained min height keeps Windows default
+                max_x: 3840, // unconstrained max width keeps Windows default
+                max_y: 750 + 39,
+            }
+        );
+
+        // Tiny min never shrinks below Windows default minimum track size.
+        let tiny_min = WindowSizeBounds {
+            min: WindowBounds {
+                width: Some(40),
+                height: Some(10),
+            },
+            max: WindowBounds {
+                width: Some(80),
+                height: Some(20),
+            },
+        };
+        let tiny = resolve_min_max_track(tiny_min, 96, 16, 39, 136, 60, 1920, 1080);
+        assert_eq!(tiny.min_x, 136);
+        assert_eq!(tiny.min_y, 60);
+        assert_eq!(tiny.max_x, 136); // max >= resolved min
+        assert_eq!(tiny.max_y, 60);
+
+        // Inverted min > max reconciles max up to min.
+        let inverted = WindowSizeBounds {
+            min: WindowBounds {
+                width: Some(800),
+                height: Some(600),
+            },
+            max: WindowBounds {
+                width: Some(500),
+                height: Some(400),
+            },
+        };
+        let reconciled = resolve_min_max_track(inverted, 120, 20, 48, 136, 39, 1920, 1080);
+        assert_eq!(reconciled.min_x, 1000 + 20);
+        assert_eq!(reconciled.min_y, 750 + 48);
+        assert_eq!(reconciled.max_x, 1000 + 20);
+        assert_eq!(reconciled.max_y, 750 + 48);
+    }
+
+    #[test]
+    fn clamp_client_px_only_reports_when_bounds_are_violated() {
+        let bounds = WindowSizeBounds::reconcile(
+            WindowBounds {
+                width: Some(480),
+                height: Some(360),
+            },
+            WindowBounds {
+                width: Some(800),
+                height: Some(600),
+            },
+        );
+        // Inside range at 100% DPI -> None.
+        assert_eq!(clamp_client_px(640, 480, bounds, 96), None);
+        // Too wide and too short -> clamped.
+        assert_eq!(clamp_client_px(1040, 200, bounds, 96), Some((800, 360)));
+        // At 150% DPI (144), 480..800 DIP => 720..1200 px, 360..600 DIP => 540..900 px.
+        assert_eq!(clamp_client_px(600, 1000, bounds, 144), Some((720, 900)));
+        assert_eq!(clamp_client_px(900, 700, bounds, 144), None);
     }
 }

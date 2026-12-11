@@ -5,7 +5,7 @@
 //! proof that the app registered `Grants.cmd`. Only the host crate's
 //! grant check implements it, and no fixture carries one, so a spec that
 //! scripts a program for an app without the grant still gets
-//! `NotPermitted` before the simulation is asked.
+//! `NotGranted` before the simulation is asked.
 //!
 //! **Programs** are matched as the app names them: `Cmd.new("git")` is
 //! [`Program::Named`] `"git"`, and `Cmd.asset("tool")` is
@@ -70,7 +70,7 @@ pub struct Launch<'a> {
 }
 
 /// Why a simulated launch failed: P's `RunError`, less what the shell
-/// decides itself (`NotPermitted`, the live-process cap), plus the
+/// decides itself (`NotGranted`, the live-process cap), plus the
 /// simulation's own failures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LaunchFailure {

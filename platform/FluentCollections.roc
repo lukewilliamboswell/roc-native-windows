@@ -1,3 +1,4 @@
+import engine.EngineHost
 import AdvancedPrimitives
 import Engine exposing [Attr, Elem, HandlerOf, Signal]
 import FluentControls
@@ -351,6 +352,7 @@ FluentCollections := [].{
 	list_view = |props, items| {
 		row_h = row_height_dip(props.density)
 		tracks = encode_column_tracks(props.columns)
+		total_min_w = columns_min_width_dip(props.columns, Bool.False)
 		is_multi = match props.selection {
 			MultiSelect(_) => Bool.True
 			SingleSelect(_) => Bool.False
@@ -391,7 +393,7 @@ FluentCollections := [].{
 					if props.columns.is_empty() {
 						[]
 					} else {
-						[build_column_header_bar(props.columns, tracks, sort_l, props.on_sort, enabled_l)]
+						[build_column_header_bar(props.columns, tracks, total_min_w, sort_l, props.on_sort, enabled_l)]
 					}
 
 				window_slice = { items: items_l, v: vp.signal() }.Engine.Signal.map(
@@ -415,6 +417,7 @@ FluentCollections := [].{
 							"prim-box",
 							[
 								Engine.attr("layout-w", "100%"),
+								Engine.attr("layout-min-w", total_min_w.to_str()),
 								Engine.attr("layout-h", row_h.to_str()),
 							],
 							[
@@ -438,6 +441,7 @@ FluentCollections := [].{
 												Engine.attr("layout-pad", "0,12"),
 												Engine.attr("layout-h", row_h.to_str()),
 												Engine.attr("layout-w", "100%"),
+												Engine.attr("layout-min-w", total_min_w.to_str()),
 												Engine.attr("fill", "@grid.header.bg"),
 												Engine.attr("border-color", "@grid.line"),
 												Engine.attr("border-width", "0,0,1,0"),
@@ -532,6 +536,7 @@ FluentCollections := [].{
 												Engine.attr("layout-grid-tracks", tracks),
 												Engine.attr("layout-h", row_h.to_str()),
 												Engine.attr("layout-w", "100%"),
+												Engine.attr("layout-min-w", total_min_w.to_str()),
 												Engine.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
 												Engine.attr("hover-fill", "@grid.row.hover"),
 												Engine.attr("cursor", "pointer"),
@@ -759,31 +764,45 @@ FluentCollections := [].{
 							],
 							[],
 						)
-						chevron_elem = Engine.element(
-							"prim-box",
-							[
-								Engine.attr("layout-w", "24"),
-								Engine.attr("layout-h", "24"),
-								Engine.attr("layout-align", "center"),
-								Engine.attr("layout-justify", "center"),
-								Engine.attr("layout-shrink", "0"),
-								Engine.attr("radius", "4"),
-								Engine.attr("hover-fill", "@subtle.secondary"),
-								Engine.attr_s("cursor", entry_sig.map(|e| if (e.row.has_children) "pointer" else "default")),
-								Engine.attr("a11y-hidden", "true"),
-								Engine.on_click(r_toggle_click),
-							],
-							[
-								Engine.element(
-									"prim-text",
-									[
-										Engine.attr("font-family", "Segoe Fluent Icons"),
-										Engine.attr("font-size", "10"),
-										Engine.attr("color", "@text.secondary"),
-									],
-									[Engine.text_s(entry_sig.map(|e| FluentCollections.tree_chevron_glyph(e.row)))],
-								),
-							],
+						chevron_elem = Engine.when(
+							entry_sig.map(|e| e.row.has_children),
+							|| Engine.element(
+								"prim-box",
+								[
+									Engine.attr("layout-w", "24"),
+									Engine.attr("layout-h", "24"),
+									Engine.attr("layout-align", "center"),
+									Engine.attr("layout-justify", "center"),
+									Engine.attr("layout-shrink", "0"),
+									Engine.attr("radius", "4"),
+									Engine.attr("hover-fill", "@subtle.secondary"),
+									Engine.attr("cursor", "pointer"),
+									Engine.attr("a11y-hidden", "true"),
+									Engine.on_click(r_toggle_click),
+								],
+								[
+									Engine.element(
+										"prim-text",
+										[
+											Engine.attr("font-family", "Segoe Fluent Icons"),
+											Engine.attr("font-size", "10"),
+											Engine.attr("color", "@text.secondary"),
+										],
+										[Engine.text_s(entry_sig.map(|e| FluentCollections.tree_chevron_glyph(e.row)))],
+									),
+								],
+							),
+							|| Engine.element(
+								"prim-box",
+								[
+									Engine.attr("layout-w", "24"),
+									Engine.attr("layout-h", "24"),
+									Engine.attr("layout-shrink", "0"),
+									Engine.attr("pick", "none"),
+									Engine.attr("a11y-hidden", "true"),
+								],
+								[],
+							),
 						)
 						icon_elem = render_optional_icon(entry_sig.map(|e| e.icon))
 						pill_elem = Engine.element(
@@ -974,7 +993,8 @@ FluentCollections := [].{
 	tree_grid : TreeGridProps(ctx), Signal(ctx, List(TreeGridNode)) -> Elem(ctx)
 	tree_grid = |props, nodes| {
 		row_h = row_height_dip(props.density)
-		tracks = encode_column_tracks(props.columns)
+		tracks = encode_column_tracks_with(props.columns, Bool.True)
+		total_min_w = columns_min_width_dip(props.columns, Bool.True)
 		flat_sig = nodes.map(flatten_tree_grid_nodes)
 		visible_rows_sig = flat_sig.map(|f| f.visible)
 		spec_expanded_keys_sig = flat_sig.map(|f| f.expanded_keys)
@@ -1004,7 +1024,7 @@ FluentCollections := [].{
 					if props.columns.is_empty() {
 						[]
 					} else {
-						[build_column_header_bar(props.columns, tracks, sort_l, props.on_sort, enabled_l)]
+						[build_column_header_bar(props.columns, tracks, total_min_w, sort_l, props.on_sort, enabled_l)]
 					}
 
 				window_slice = { rows: visible_rows_l, v: vp.signal() }.Engine.Signal.map(
@@ -1080,6 +1100,7 @@ FluentCollections := [].{
 								Engine.attr("layout-grid-tracks", tracks),
 								Engine.attr("layout-h", row_h.to_str()),
 								Engine.attr("layout-w", "100%"),
+								Engine.attr("layout-min-w", total_min_w.to_str()),
 								Engine.attr_s("fill", r_selected.map(|on| if (on) "@grid.row.selected" else "@grid.row.bg")),
 								Engine.attr("hover-fill", "@grid.row.hover"),
 								Engine.attr("cursor", "pointer"),
@@ -1546,29 +1567,60 @@ collection_scroll_layout = |height, visible_rows, row_h, extra_h| match height {
 	AutoRows => Primitive.Layout.{ h: Px(visible_rows.max(1).to_f32() * row_h + extra_h + 2.0), w: Pct(100.0) }
 }
 
-encode_column_tracks : List(FluentCollections.Column) -> Str
-encode_column_tracks = |columns| {
+tree_grid_first_col_min_dip : F32
+tree_grid_first_col_min_dip = 100.0
+
+column_min_width_dip : FluentCollections.Column, F32 -> F32
+column_min_width_dip = |col, floor_dip| {
+	min_w = col.min_width.max(20).to_f32().max(floor_dip)
+	match col.width {
+		Fixed(dip) => dip.to_f32().max(min_w)
+		Auto => min_w.max(80.0)
+		Fill => min_w
+		Weighted(_) => min_w
+	}
+}
+
+columns_min_width_dip : List(FluentCollections.Column), Bool -> F32
+columns_min_width_dip = |columns, is_tree_grid| {
+	var $sum = 0.0.F32
+	var $idx = 0.U64
+	for col in columns {
+		floor_dip = if (is_tree_grid and $idx == 0) tree_grid_first_col_min_dip else 20.0
+		$sum = $sum + column_min_width_dip(col, floor_dip)
+		$idx = $idx + 1
+	}
+	$sum
+}
+
+encode_column_tracks_with : List(FluentCollections.Column), Bool -> Str
+encode_column_tracks_with = |columns, is_tree_grid| {
 	if columns.is_empty() {
 		return "minmax(0,1fr)"
 	}
-	tracks = fresh_map(
-		columns,
-		|col| {
-			min_w = col.min_width.max(20).to_f32()
-			match col.width {
-				Fixed(dip) => Px(dip.to_f32().max(min_w))
-				Auto => MinMax(MinPx(min_w.max(80.0)), MaxFr(1.0))
-				Fill => MinMax(MinPx(min_w), MaxFr(1.0))
-				Weighted(w) => MinMax(MinPx(min_w), MaxFr(w.max(1).to_f32()))
-			}
-		},
-	)
-	Primitive.encode_grid_tracks(tracks)
+	var $tracks = List.with_capacity(columns.len())
+	var $idx = 0.U64
+	for col in columns {
+		floor_dip = if (is_tree_grid and $idx == 0) tree_grid_first_col_min_dip else 20.0
+		min_w = col.min_width.max(20).to_f32().max(floor_dip)
+		track = match col.width {
+			Fixed(dip) => Px(dip.to_f32().max(min_w))
+			Auto => MinMax(MinPx(min_w.max(80.0)), MaxFr(1.0))
+			Fill => MinMax(MinPx(min_w), MaxFr(1.0))
+			Weighted(w) => MinMax(MinPx(min_w), MaxFr(w.max(1).to_f32()))
+		}
+		$tracks = $tracks.append(track)
+		$idx = $idx + 1
+	}
+	Primitive.encode_grid_tracks($tracks)
 }
 
+encode_column_tracks : List(FluentCollections.Column) -> Str
+encode_column_tracks = |columns| encode_column_tracks_with(columns, Bool.False)
+
 build_column_header_bar :
-	List(FluentCollections.Column), Str, Signal(Engine.In(ctx, s), FluentCollections.ColumnSort), [Ignore, Handle(HandlerOf(ctx, Str))], Signal(Engine.In(ctx, s), Bool) -> Elem(Engine.In(ctx, s))
-build_column_header_bar = |columns, tracks, sort_l, on_sort, enabled_l| {
+	List(FluentCollections.Column), Str, F32, Signal(Engine.In(ctx, s), FluentCollections.ColumnSort), [Ignore, Handle(HandlerOf(ctx, Str))], Signal(Engine.In(ctx, s), Bool) -> Elem(Engine.In(ctx, s))
+build_column_header_bar = |columns, tracks, total_min_w, sort_l, on_sort, enabled_l| {
 	sortable = match on_sort {
 		Handle(_) => Bool.True
 		Ignore => Bool.False
@@ -1611,7 +1663,7 @@ build_column_header_bar = |columns, tracks, sort_l, on_sort, enabled_l| {
 				Engine.attr("layout-gap", "4"),
 				Engine.attr("layout-h", "100%"),
 				Engine.attr("layout-min-w", "0"),
-				Engine.attr("overflow", "clip"),
+				Engine.attr("clip", "true"),
 				Engine.attr("fill", "@grid.header.bg"),
 				Engine.attr("a11y-role", "column-header"),
 				Engine.attr("a11y-name", col.heading),
@@ -1654,6 +1706,7 @@ build_column_header_bar = |columns, tracks, sort_l, on_sort, enabled_l| {
 			Engine.attr("layout-grid-tracks", tracks),
 			Engine.attr("layout-h", header_height.to_str()),
 			Engine.attr("layout-w", "100%"),
+			Engine.attr("layout-min-w", total_min_w.to_str()),
 			Engine.attr("layout-sticky", "top"),
 			Engine.attr("fill", "@grid.header.bg"),
 			Engine.attr("border-color", "@grid.line"),
@@ -1742,7 +1795,7 @@ build_list_row_cells = |columns, item_sig, selected_sig, is_table| {
 					Engine.attr("layout-gap", "6"),
 					Engine.attr("layout-h", "100%"),
 					Engine.attr("layout-min-w", "0"),
-					Engine.attr("overflow", "clip"),
+					Engine.attr("clip", "true"),
 				].concat(a11y_attrs),
 				leading_elems.append(cell_text_elem),
 			),
@@ -1782,30 +1835,45 @@ build_tree_grid_cells = |columns, entry_sig, selected_sig, toggle_click| {
 					],
 					[],
 				)
-				chevron = Engine.element(
-					"prim-box",
-					[
-						Engine.attr("layout-w", "22"),
-						Engine.attr("layout-h", "22"),
-						Engine.attr("layout-align", "center"),
-						Engine.attr("layout-justify", "center"),
-						Engine.attr("layout-shrink", "0"),
-						Engine.attr("radius", "4"),
-						Engine.attr("hover-fill", "@subtle.secondary"),
-						Engine.attr("a11y-hidden", "true"),
-						Engine.on_click(toggle_click),
-					],
-					[
-						Engine.element(
-							"prim-text",
-							[
-								Engine.attr("font-family", "Segoe Fluent Icons"),
-								Engine.attr("font-size", "10"),
-								Engine.attr("color", "@text.secondary"),
-							],
-							[Engine.text_s(entry_sig.map(|e| FluentCollections.tree_chevron_glyph(e.row)))],
-						),
-					],
+				chevron = Engine.when(
+					entry_sig.map(|e| e.row.has_children),
+					|| Engine.element(
+						"prim-box",
+						[
+							Engine.attr("layout-w", "22"),
+							Engine.attr("layout-h", "22"),
+							Engine.attr("layout-align", "center"),
+							Engine.attr("layout-justify", "center"),
+							Engine.attr("layout-shrink", "0"),
+							Engine.attr("radius", "4"),
+							Engine.attr("hover-fill", "@subtle.secondary"),
+							Engine.attr("cursor", "pointer"),
+							Engine.attr("a11y-hidden", "true"),
+							Engine.on_click(toggle_click),
+						],
+						[
+							Engine.element(
+								"prim-text",
+								[
+									Engine.attr("font-family", "Segoe Fluent Icons"),
+									Engine.attr("font-size", "10"),
+									Engine.attr("color", "@text.secondary"),
+								],
+								[Engine.text_s(entry_sig.map(|e| FluentCollections.tree_chevron_glyph(e.row)))],
+							),
+						],
+					),
+					|| Engine.element(
+						"prim-box",
+						[
+							Engine.attr("layout-w", "22"),
+							Engine.attr("layout-h", "22"),
+							Engine.attr("layout-shrink", "0"),
+							Engine.attr("pick", "none"),
+							Engine.attr("a11y-hidden", "true"),
+						],
+						[],
+					),
 				)
 				[pill, indent, chevron, render_optional_icon(entry_sig.map(|e| e.icon))]
 			} else {
@@ -1821,7 +1889,7 @@ build_tree_grid_cells = |columns, entry_sig, selected_sig, toggle_click| {
 					Engine.attr("layout-gap", "4"),
 					Engine.attr("layout-h", "100%"),
 					Engine.attr("layout-min-w", "0"),
-					Engine.attr("overflow", "clip"),
+					Engine.attr("clip", "true"),
 					Engine.attr("a11y-role", "cell"),
 					Engine.attr("a11y-col-index", c_idx.to_str()),
 					Engine.attr_s("a11y-value-text", cell_sig.map(|c| c.text)),
@@ -2343,4 +2411,100 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+collections_mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
+collections_mount_wire_bytes = |view| {
+	(_, commands, _) = (EngineHost.driver(EngineHost.program_raw({ max_inflight: 0 }, |_| view())).init)([])
+	commands
+}
+
+## Issue #11 & #20: TreeGrid enforces >= 100 DIP floor on col 0, sums `total_min_w`, uses `clip="true"` (never dead `overflow="clip"`), and omits hover-fill/on_click on leaf chevrons (`pick="none"`).
+expect {
+	cols : List(FluentCollections.Column)
+	cols = [
+		{ key: "name", heading: "Name", width: Fill },
+		{ key: "kind", heading: "Kind", width: Fixed(82) },
+		{ key: "size", heading: "Size", width: Fixed(96) },
+	]
+	wide_col0 : List(FluentCollections.Column)
+	wide_col0 = [
+		{ key: "name", heading: "Name", width: Fill, min_width: 140 },
+		{ key: "size", heading: "Size", width: Fixed(96) },
+	]
+	tg_tracks = encode_column_tracks_with(cols, Bool.True)
+	lv_tracks = encode_column_tracks_with(cols, Bool.False)
+	tg_min_w = columns_min_width_dip(cols, Bool.True)
+	lv_min_w = columns_min_width_dip(cols, Bool.False)
+	wide_min_w = columns_min_width_dip(wide_col0, Bool.True)
+
+	leaf_only_tree = collections_mount_wire_bytes(
+		|| Engine.state(
+			Selected("leaf"),
+			|sel| FluentCollections.tree_view(
+				{
+					label: Engine.const("Leaves"),
+					selected: sel.signal(),
+					on_select: sel.set_value(|_, next| next),
+					on_toggle: sel.set_value(|cur, _| cur),
+				},
+				Engine.const([{ key: "leaf", label: "Only Leaf", parent: Root, expanded: Bool.False }]),
+			),
+		),
+	)
+	leaf_only_text = Str.from_utf8_lossy(leaf_only_tree)
+
+	branch_and_leaf_tg = collections_mount_wire_bytes(
+		|| Engine.state(
+			Selected("eng"),
+			|sel| FluentCollections.tree_grid(
+				{
+					label: Engine.const("Hierarchy"),
+					columns: cols,
+					selected: sel.signal(),
+					on_select: sel.set_value(|_, next| next),
+					on_toggle: sel.set_value(|cur, _| cur),
+				},
+				Engine.const([
+					{ key: "eng", parent: Root, expanded: Bool.True, cells: [{ text: "Engineering" }, { text: "Dept" }, { text: "42" }] },
+					{ key: "core", parent: ChildOf("eng"), expanded: Bool.False, cells: [{ text: "Core" }, { text: "Team" }, { text: "18" }] },
+				]),
+			),
+		),
+	)
+	tg_text = Str.from_utf8_lossy(branch_and_leaf_tg)
+
+	leaf_only_tg = collections_mount_wire_bytes(
+		|| Engine.state(
+			Selected("core"),
+			|sel| FluentCollections.tree_grid(
+				{
+					label: Engine.const("Leaf grid"),
+					columns: cols,
+					selected: sel.signal(),
+					on_select: sel.set_value(|_, next| next),
+					on_toggle: sel.set_value(|cur, _| cur),
+				},
+				Engine.const([
+					{ key: "core", parent: Root, expanded: Bool.False, cells: [{ text: "Core" }, { text: "Team" }, { text: "18" }] },
+				]),
+			),
+		),
+	)
+	leaf_only_tg_text = Str.from_utf8_lossy(leaf_only_tg)
+
+	tg_tracks.starts_with("minmax(100px,1fr)")
+		and lv_tracks.starts_with("minmax(20px,1fr)")
+		and tg_min_w == 278.0
+		and lv_min_w == 198.0
+		and wide_min_w == 236.0
+		and !leaf_only_text.contains("@subtle.secondary")
+		and leaf_only_text.contains("pick")
+		and leaf_only_text.contains("none")
+		and !leaf_only_tg_text.contains("@subtle.secondary")
+		and leaf_only_tg_text.contains("pick")
+		and tg_text.contains("@subtle.secondary")
+		and tg_text.contains("clip")
+		and !tg_text.contains("overflow")
+		and tg_text.contains("278")
 }

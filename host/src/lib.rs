@@ -51,6 +51,8 @@ mod observe;
 mod oracle;
 #[cfg(windows)]
 mod print;
+#[cfg(windows)]
+mod print_winrt;
 #[cfg(any(test, windows))]
 mod raster;
 #[cfg(windows)]

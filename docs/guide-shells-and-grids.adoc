@@ -271,8 +271,8 @@ All four controls emit full Windows UI Automation semantics out of the box: `tab
 == Showcase examples and API docs
 
 * `examples/fluent` — full adaptive shell combining `Dashboard.navigation_view`, `breadcrumb_bar`, `command_bar`, `command_palette`, `drawer`, `status_bar`, `toast_stack`, `kpi_card`, `gauge`, `skeleton`, `empty_state`, `Ui.tabs` (`Document`), `Ui.list_view`, `Ui.data_grid`, `Ui.tree_view`, `Ui.tree_grid`, and in-scene drag-reorder.
-* `examples/workers` — `TableSource` `Ui.data_grid` in both `CellRange` (TSV paste + inline recounting) and `MultiRow` (O(1) checkboxes + `CustomCell` sparklines/bullet charts + sticky totals) modes, plus worker CSV export via `Ui.export_grid_csv`.
+* `tests/workers-fixture` — `TableSource` `Ui.data_grid` in both `CellRange` (TSV paste + inline recounting) and `MultiRow` (O(1) checkboxes + `CustomCell` sparklines/bullet charts + sticky totals) modes, plus worker CSV export via `Ui.export_grid_csv`.
 * `examples/appearance` — `Dashboard.watch_breakpoint`, window-wide `Ui.AppearanceProps.density`, and side-by-side `Dashboard.density_scope` overrides (`Compact`, `Standard`, `Comfortable`).
-* `examples/bench` — `virtual-grid-100k` (`VirtualGrid100k`) and `sticky-grid-scroll` (`StickyGridScroll`) scenarios exercising `Ui.data_grid` with pinned columns, `CustomCell` controls, and sticky totals at 100,000+ rows.
+* `bench/app` — `virtual-grid-100k` (`VirtualGrid100k`) and `sticky-grid-scroll` (`StickyGridScroll`) scenarios exercising `Ui.data_grid` with pinned columns, `CustomCell` controls, and sticky totals at 100,000+ rows.
 
 Run `roc docs platform/main.roc` and inspect `pf.Dashboard`, `pf.Ui`, `pf.Engine`, and `pf.Advanced` for complete prop records and helper signatures.

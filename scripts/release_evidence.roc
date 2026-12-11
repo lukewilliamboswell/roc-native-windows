@@ -88,7 +88,7 @@ roc_dependencies = [
 ]
 
 # The files whose package URLs the Roc dependencies above must match.
-roc_configuration = ["Blueprint.roc", "platform/main.roc", "cli/windows.roc", "examples/starter/tests/fuzz/main.roc"]
+roc_configuration = ["Blueprint.roc", "platform/main.roc", "cli/windows.roc", "examples/files/tests/fuzz/main.roc"]
 
 main! = |raw_args| {
 	args = if (raw_args.first() == Ok(OsStr.from_str("--"))) raw_args.drop_first(1) else raw_args

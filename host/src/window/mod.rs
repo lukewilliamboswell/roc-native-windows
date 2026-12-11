@@ -17,14 +17,14 @@ use crate::win32::{
 };
 use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, SYSTEM_FACTS_EVENT, Tree, enabled_flag};
 use crate::{Event, Result};
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, channel};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HDC};
+use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
@@ -77,6 +77,28 @@ thread_local! {
     // property update. A nested window callback must not re-enter the app.
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// True while `WM_ACTIVATEAPP(0)` indicates the application is not foreground.
+    static APP_INACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Owner HWNDs whose non-client titlebar was kept visually active via
+    /// `WM_NCACTIVATE(1)` while an owned activating overlay popup is open.
+    static NC_KEPT_ACTIVE: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+/// Decide whether `WM_NCACTIVATE` on `hwnd` should override `wparam` to `1` so
+/// opening an owned activating dropdown/menu/flyout does not gray out the owner
+/// window's titlebar while the application remains foreground.
+fn resolve_nc_activate(hwnd: HWND, wparam: WPARAM) -> Option<WPARAM> {
+    if wparam != 0 {
+        APP_INACTIVE.with(|flag| flag.set(false));
+        NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+        return None;
+    }
+    if !APP_INACTIVE.with(Cell::get) && crate::scene::overlay::has_owned_activating_overlay(hwnd) {
+        NC_KEPT_ACTIVE.with(|set| set.borrow_mut().insert(hwnd as usize));
+        return Some(1);
+    }
+    NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+    None
 }
 
 fn decode_scene_scroll_command(body: &mut Reader<'_>) -> Result<crate::scene::SceneScrollCommand> {
@@ -169,8 +191,13 @@ struct App {
     /// A deferred turn changed the tree since the last native sync.
     unsynced: bool,
     /// Nesting depth of user-initiated gesture turns (click, key, pointer-up,
-    /// a11y action), used to authorize clipboard image copy requests (kind 64).
+    /// a11y action), used to authorize clipboard image copy (kind 64) and
+    /// `Files.save_file` (kind 65) requests.
     user_gesture_depth: u32,
+    /// One-shot compute/export effect IDs started inside a user gesture turn
+    /// (such as `Canvas.export_png` or worker jobs) whose completion turn
+    /// inherits transient user-gesture authority for chained saves.
+    gesture_effect_ids: HashSet<u32>,
     pump_armed: bool,
     idle_ticks: u8,
     /// Names disproportionate syncs in a running app; see `sentry_enabled`.
@@ -219,6 +246,7 @@ impl App {
         };
         let mut effects = Effects::new(send, declarations.clone())?;
         effects.set_display_name(title.clone());
+        effects.set_clipboard_hwnd(pump.0);
         let tray_identity = crate::grants::single_instance_app_id()
             .or_else(crate::grants::notifications_app_id)
             .or_else(|| {
@@ -257,6 +285,7 @@ impl App {
             display_settings,
             unsynced: false,
             user_gesture_depth: 0,
+            gesture_effect_ids: HashSet::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: sentry_enabled(driven).then(Sentry::default),
@@ -445,12 +474,19 @@ impl App {
         }
         let observe_turn_id = turn_scope.as_ref().map_or(0, recording::TurnScope::id);
         let turn_start_focus = self.dirty.focus_counter();
+        let inherited_gesture = matches!(
+            &queued.event,
+            Event::Turn { node, handler, .. }
+                if *node == EFFECT_NODE && self.gesture_effect_ids.remove(handler)
+        );
+        let user_gesture = queued.user_gesture || inherited_gesture;
         self.pump_state = PumpState::InFlight;
         self.in_flight = Some(InFlightMeta {
             turn_scope,
             dirty_clear: queued.dirty_clear,
             turn_start_focus,
             is_remote,
+            user_gesture,
         });
 
         #[cfg(test)]
@@ -512,6 +548,9 @@ impl App {
             }
         }
 
+        if meta.user_gesture {
+            self.user_gesture_depth += 1;
+        }
         let result = (|| -> Result<()> {
             let bytes = completion.output?;
             if let Some((key, seq)) = meta.dirty_clear {
@@ -521,6 +560,9 @@ impl App {
             self.dirty.clear_inflight_untracked();
             Ok(())
         })();
+        if meta.user_gesture {
+            self.user_gesture_depth = self.user_gesture_depth.saturating_sub(1);
+        }
 
         self.pump_state = PumpState::Idle;
         result
@@ -742,6 +784,7 @@ impl App {
             match opcode {
                 14 => {
                     let id = reader.u32()?;
+                    self.gesture_effect_ids.remove(&id);
                     self.effects.cancel(id);
                     self.dialogs.retain(|dialog| dialog.ask_id() != Some(id));
                 }
@@ -801,11 +844,29 @@ impl App {
                         {
                             self.queue_dialog(dialog)?;
                         }
+                    } else if kind == crate::effects::SAVE_FILE_KIND {
+                        let owner = self
+                            .surface
+                            .handle(self.surface.selected())
+                            .or_else(|| self.surface.legacy_handle())
+                            .unwrap_or(null_mut());
+                        if let Some(dialog) = self.effects.prepare_save_file(
+                            id,
+                            owner,
+                            self.user_gesture_depth > 0,
+                            &handles,
+                            &mut body,
+                        )? {
+                            self.queue_dialog(dialog)?;
+                        }
                     } else if kind == crate::effects::CANVAS_EXPORT_PNG_KIND {
+                        if self.user_gesture_depth > 0 {
+                            self.gesture_effect_ids.insert(id);
+                        }
                         self.handle_canvas_export_png(id, &handles, &mut body)?;
                     } else if kind == crate::effects::CANVAS_COPY_IMAGE_KIND {
                         self.handle_canvas_copy_image(id, &handles, &mut body)?;
-                    } else if matches!(kind, crate::print::KIND_SCENE | crate::print::KIND_PAGES) {
+                    } else if crate::print::is_print_service_kind(kind) {
                         let owner = self
                             .surface
                             .handle(self.surface.selected())
@@ -833,6 +894,9 @@ impl App {
                             self.queue_dialog(dialog)?;
                         }
                     } else {
+                        if self.user_gesture_depth > 0 && matches!(kind, 8 | 11 | 13) {
+                            self.gesture_effect_ids.insert(id);
+                        }
                         self.effects
                             .start(id, kind, progress_ms, &handles, &mut body)?;
                     }
@@ -1496,14 +1560,12 @@ impl App {
                     | "mark-click"
                     | "mark-press"
             );
-            if is_gesture {
-                self.user_gesture_depth += 1;
-            }
-            let result = self.deliver(turn);
-            if is_gesture {
-                self.user_gesture_depth = self.user_gesture_depth.saturating_sub(1);
-            }
-            result?;
+            let queued = if is_gesture {
+                QueuedEvent::gesture(turn)
+            } else {
+                QueuedEvent::plain(turn)
+            };
+            self.enqueue_and_step(queued)?;
             self.drain_private()?;
         }
         Ok(())
@@ -1585,6 +1647,10 @@ impl App {
                 let scale = f32::from_le_bytes(body.raw(4)?.try_into().unwrap());
                 let bg_rgba = body.u32()?;
                 let include_screen = body.u8()? != 0;
+                if !crate::effects::is_clipboard_installed() {
+                    self.effects.canvas_copy_image_err(id, 253);
+                    return Ok(());
+                }
                 if self.user_gesture_depth == 0 {
                     self.effects.canvas_copy_image_err(id, 1);
                     return Ok(());
@@ -1603,6 +1669,10 @@ impl App {
             1 => {
                 let len = body.u32()? as usize;
                 let png = body.raw(len)?.to_vec();
+                if !crate::effects::is_clipboard_installed() {
+                    self.effects.canvas_copy_image_err(id, 253);
+                    return Ok(());
+                }
                 if self.user_gesture_depth == 0 {
                     self.effects.canvas_copy_image_err(id, 1);
                     return Ok(());
@@ -1731,9 +1801,13 @@ impl App {
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(0);
         let include_screen = parts.next().is_none_or(|s| s.trim() != "0");
+        if !crate::effects::is_clipboard_installed() {
+            return "not-granted";
+        }
         match self.render_canvas_by_ref(ref_name, scale, bg_rgba, include_screen) {
             Ok(frame) => match self.effects.copy_image_frame(owner, &frame) {
                 Ok(()) => "copied",
+                Err(253) => "not-granted",
                 Err(1) => "not-allowed",
                 Err(3) => "too-large",
                 Err(4) => "invalid",
@@ -2149,10 +2223,18 @@ fn suppress_crash_ui() {
 
 pub(crate) fn create_window(title: &str) -> Result<OwnedWindow> {
     let title = wide(title);
+    let mut ex_style = WS_EX_CONTROLPARENT;
+    // DirectComposition windows use `WS_EX_NOREDIRECTIONBITMAP` so Win32 never
+    // allocates an opaque GDI redirection bitmap behind DWM Mica/MicaAlt/Acrylic
+    // or exposes a white L-strip during shrink-resizing. GDI fallback retains a
+    // normal redirection bitmap.
+    if crate::scene::compositor::dcomp_available() {
+        ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+    }
     // SAFETY: The class and caption are valid terminated strings on this UI thread.
     let handle = unsafe {
         CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            ex_style,
             WINDOW_CLASS,
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
@@ -2226,7 +2308,10 @@ fn register_window_class() -> Result<()> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+            // No background brush: DirectComposition (or the GDI fallback /
+            // `theme::erase`) paints the client area so Win32 never flashes
+            // an opaque white `COLOR_WINDOW` surface over DWM backdrops.
+            hbrBackground: null_mut(),
             lpszClassName: WINDOW_CLASS,
             ..WNDCLASSEXW::default()
         };
@@ -2893,6 +2978,20 @@ pub(crate) unsafe extern "system" fn window_proc(
                 }
             }
             WM_ERASEBKGND => {
+                // When a window lacks `WS_EX_NOREDIRECTIONBITMAP` (e.g. GDI
+                // fallback) and uses a DWM system backdrop (Mica/MicaAlt/Acrylic),
+                // clear its GDI redirection bitmap to 0x00000000 so DWM shows
+                // through instead of an opaque stale surface.
+                // SAFETY: `GetWindowLongPtrW` only reads the window's extended style.
+                let has_redirection = unsafe {
+                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP == 0
+                };
+                if has_redirection
+                    && crate::theme::ground::current(hwnd)
+                        .is_some_and(|(material, _)| material.system())
+                {
+                    let _ = crate::theme::erase(hwnd, wparam as HDC);
+                }
                 return 1;
             }
             WM_SETCURSOR => {
@@ -3036,6 +3135,79 @@ pub(crate) unsafe extern "system" fn window_proc(
         {
             return MA_NOACTIVATEANDEAT as LRESULT;
         }
+        if message == WM_ENTERSIZEMOVE {
+            crate::scene::compositor::set_interactive_sizing(hwnd, true);
+        }
+        if message == WM_EXITSIZEMOVE
+            && crate::scene::compositor::set_interactive_sizing(hwnd, false)
+            && let Some(scene_host) = crate::scene::lookup_host(hwnd)
+            && let Ok(mut host) = scene_host.try_borrow_mut()
+        {
+            let _ = host.present();
+        }
+        if message == WM_NCACTIVATE
+            && let Some(override_active) = resolve_nc_activate(hwnd, wparam)
+        {
+            return DefWindowProcW(hwnd, WM_NCACTIVATE, override_active, lparam);
+        }
+        if message == WM_ACTIVATEAPP {
+            let active = wparam != 0;
+            APP_INACTIVE.with(|flag| flag.set(!active));
+            if !active {
+                let was_kept = NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+                if was_kept {
+                    DefWindowProcW(hwnd, WM_NCACTIVATE, 0, 0);
+                }
+            } else if crate::scene::overlay::has_owned_activating_overlay(hwnd) {
+                NC_KEPT_ACTIVE.with(|set| set.borrow_mut().insert(hwnd as usize));
+                DefWindowProcW(hwnd, WM_NCACTIVATE, 1, 0);
+            }
+        }
+        if message == WM_ACTIVATE && (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+            let other = lparam as HWND;
+            if !crate::scene::overlay::is_owned_activating_overlay(hwnd, other) {
+                let was_kept = NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+                if was_kept {
+                    DefWindowProcW(hwnd, WM_NCACTIVATE, 0, 0);
+                }
+            }
+        }
+        if message == WM_GETMINMAXINFO
+            && lparam != 0
+            && let Some(bounds) = crate::surfaces::get_window_bounds(hwnd)
+            && !bounds.is_unbounded()
+        {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if style & WS_POPUP == 0 {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let extended = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let (nc_w, nc_h) = crate::surfaces::window_frame_overhead(style, extended, dpi);
+                let mmi = &mut *(lparam as *mut MINMAXINFO);
+                let resolved = crate::surfaces::resolve_min_max_track(
+                    bounds,
+                    dpi,
+                    nc_w,
+                    nc_h,
+                    mmi.ptMinTrackSize.x,
+                    mmi.ptMinTrackSize.y,
+                    mmi.ptMaxTrackSize.x,
+                    mmi.ptMaxTrackSize.y,
+                );
+                mmi.ptMinTrackSize.x = resolved.min_x;
+                mmi.ptMinTrackSize.y = resolved.min_y;
+                if bounds.max.width.is_some()
+                    || (mmi.ptMaxTrackSize.x > 0 && mmi.ptMaxTrackSize.x < resolved.min_x)
+                {
+                    mmi.ptMaxTrackSize.x = resolved.max_x;
+                }
+                if bounds.max.height.is_some()
+                    || (mmi.ptMaxTrackSize.y > 0 && mmi.ptMaxTrackSize.y < resolved.min_y)
+                {
+                    mmi.ptMaxTrackSize.y = resolved.max_y;
+                }
+                return 0;
+            }
+        }
         if message == WM_ERASEBKGND {
             crate::work::touch(crate::work::Op::Erase, hwnd as usize);
             if crate::theme::erase(hwnd, wparam as HDC) {
@@ -3093,7 +3265,8 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_EXITMENULOOP
             | WM_ENTERSIZEMOVE
             | WM_EXITSIZEMOVE
-            | WM_CANCELMODE => {
+            | WM_CANCELMODE
+            | WM_CLIPBOARDUPDATE => {
                 let paths = (message == WM_DROPFILES)
                     .then(|| crate::effects::take_drop(wparam as HDROP))
                     .flatten();
@@ -3110,6 +3283,10 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 WM_TIMER if wparam == PUMP => app.poll()?,
                                 WAKE_PUMP => app.wake(),
                                 CLOSE_EVENTS => app.drain_closes()?,
+                                WM_CLIPBOARDUPDATE => {
+                                    app.effects.on_clipboard_update();
+                                    app.poll()?;
+                                }
                                 _ => return Ok(false),
                             }
                             return Ok(true);
@@ -3346,6 +3523,9 @@ pub(crate) unsafe extern "system" fn window_proc(
                 }
             }
             WM_NCDESTROY => {
+                crate::scene::compositor::set_interactive_sizing(hwnd, false);
+                NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+                crate::surfaces::clear_window_bounds(hwnd);
                 crate::theme::clear_props(hwnd);
                 let unexpected = APP.with(|state| {
                     state
@@ -3799,6 +3979,7 @@ mod turn_tests {
             display_settings: DisplaySettings::new(),
             unsynced: false,
             user_gesture_depth: 0,
+            gesture_effect_ids: HashSet::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -5031,6 +5212,7 @@ mod turn_tests {
             display_settings: DisplaySettings::new(),
             unsynced: false,
             user_gesture_depth: 0,
+            gesture_effect_ids: HashSet::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -6841,6 +7023,7 @@ mod turn_tests {
             display_settings: DisplaySettings::new(),
             unsynced: false,
             user_gesture_depth: 0,
+            gesture_effect_ids: HashSet::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -7345,5 +7528,179 @@ mod turn_tests {
             received.borrow().is_empty(),
             "modal-blocked window must NOT deliver document keys"
         );
+    }
+
+    #[test]
+    fn top_level_window_uses_null_brush_and_noredirectionbitmap_when_dcomp_available() {
+        register_test_class();
+        let window = create_window("backdrop-style-check").unwrap();
+        // SAFETY: Querying class brush and extended style on our thread's HWND.
+        let (class_brush, ex_style) = unsafe {
+            (
+                GetClassLongPtrW(window.0, GCLP_HBRBACKGROUND),
+                GetWindowLongPtrW(window.0, GWL_EXSTYLE) as u32,
+            )
+        };
+        assert_eq!(
+            class_brush, 0,
+            "top-level window class must use null hbrBackground so Win32 never paints white"
+        );
+        if crate::scene::compositor::dcomp_available() {
+            assert_ne!(
+                ex_style & WS_EX_NOREDIRECTIONBITMAP,
+                0,
+                "DirectComposition top-level window must carry WS_EX_NOREDIRECTIONBITMAP"
+            );
+        } else {
+            assert_eq!(
+                ex_style & WS_EX_NOREDIRECTIONBITMAP,
+                0,
+                "GDI fallback window must keep its redirection bitmap"
+            );
+        }
+    }
+
+    #[test]
+    fn nc_activate_keeps_owner_titlebar_active_for_owned_popup_until_app_deactivates() {
+        use crate::scene::overlay::{
+            OverlayKind, OverlayPlacement, OverlayRect, OverlayRequest, OverlayStack,
+        };
+
+        register_test_class();
+        let owner = create_window("nc-activate-owner").unwrap();
+        APP_INACTIVE.with(|flag| flag.set(false));
+        NC_KEPT_ACTIVE.with(|set| set.borrow_mut().clear());
+
+        // Without any owned activating overlay, WM_NCACTIVATE(0) is not overridden.
+        assert_eq!(resolve_nc_activate(owner.0, 0), None);
+
+        // Open an activating flyout owned by `owner`.
+        let stack = OverlayStack::new(owner.0);
+        let mut req = OverlayRequest::new(
+            OverlayKind::Flyout,
+            "Dropdown",
+            OverlayRect::from_origin_size(140, 140, 100, 32),
+            OverlayPlacement::BottomStart,
+            (200.0, 120.0),
+        );
+        req.focusable = true;
+        let _id = stack.open(&req, |_| {}).expect("open activating flyout");
+
+        // While the owned popup is live and app is foreground, WM_NCACTIVATE(0)
+        // overrides to `1` so the owner titlebar stays visually active.
+        assert_eq!(resolve_nc_activate(owner.0, 0), Some(1));
+        assert!(NC_KEPT_ACTIVE.with(|set| set.borrow().contains(&(owner.0 as usize))));
+
+        // Switching to another app (`WM_ACTIVATEAPP(0)`) clears the active override
+        // and repaints the owner titlebar inactive.
+        // SAFETY: Dispatching `WM_ACTIVATEAPP(0)` to our thread's test HWND.
+        unsafe {
+            window_proc(owner.0, WM_ACTIVATEAPP, 0, 0);
+        }
+        assert!(APP_INACTIVE.with(Cell::get));
+        assert!(!NC_KEPT_ACTIVE.with(|set| set.borrow().contains(&(owner.0 as usize))));
+        assert_eq!(resolve_nc_activate(owner.0, 0), None);
+
+        // Restoring app activation clears `APP_INACTIVE`.
+        assert_eq!(resolve_nc_activate(owner.0, 1), None);
+        assert!(!APP_INACTIVE.with(Cell::get));
+        let _ = stack.dismiss_all(crate::scene::overlay::DismissReason::Programmatic);
+    }
+
+    #[test]
+    fn wm_getminmaxinfo_enforces_dpi_scaled_window_bounds_and_preserves_maximize() {
+        use crate::surfaces::{
+            WindowBounds, WindowSizeBounds, clear_window_bounds, dip_to_px_ceil, set_window_bounds,
+            window_frame_overhead,
+        };
+
+        register_test_class();
+        let window = create_window("minmax-bounds-check").unwrap();
+        let hwnd = window.0;
+        // SAFETY: Querying DPI and styles on our thread's live HWND.
+        let (dpi, nc_w, nc_h) = unsafe {
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let (nc_w, nc_h) = window_frame_overhead(style, ex, dpi);
+            (dpi, nc_w, nc_h)
+        };
+
+        // 1. Min width + max height (single-axis constraints) leave unconstrained axes & ptMaxSize untouched.
+        set_window_bounds(
+            hwnd,
+            WindowSizeBounds::reconcile(
+                WindowBounds {
+                    width: Some(640),
+                    height: None,
+                },
+                WindowBounds {
+                    width: None,
+                    height: Some(520),
+                },
+            ),
+        );
+        let mut mmi = MINMAXINFO {
+            ptReserved: POINT { x: 0, y: 0 },
+            ptMaxSize: POINT { x: 1920, y: 1080 },
+            ptMaxPosition: POINT { x: -8, y: -8 },
+            ptMinTrackSize: POINT { x: 136, y: 39 },
+            ptMaxTrackSize: POINT { x: 3840, y: 2160 },
+        };
+        // SAFETY: Dispatching WM_GETMINMAXINFO with a valid writable MINMAXINFO.
+        let res = unsafe {
+            window_proc(
+                hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut mmi as *mut MINMAXINFO) as LPARAM,
+            )
+        };
+        assert_eq!(res, 0);
+        assert_eq!(mmi.ptMinTrackSize.x, dip_to_px_ceil(640, dpi) + nc_w);
+        assert_eq!(mmi.ptMinTrackSize.y, 39);
+        assert_eq!(mmi.ptMaxTrackSize.x, 3840);
+        assert_eq!(mmi.ptMaxTrackSize.y, dip_to_px_ceil(520, dpi) + nc_h);
+        assert_eq!(mmi.ptMaxSize.x, 1920);
+        assert_eq!(mmi.ptMaxSize.y, 1080);
+
+        // 2. Inverted min > max reconciles max up to min.
+        set_window_bounds(
+            hwnd,
+            WindowSizeBounds::reconcile(
+                WindowBounds {
+                    width: Some(700),
+                    height: Some(500),
+                },
+                WindowBounds {
+                    width: Some(400),
+                    height: Some(300),
+                },
+            ),
+        );
+        let mut inverted = MINMAXINFO {
+            ptReserved: POINT { x: 0, y: 0 },
+            ptMaxSize: POINT { x: 1920, y: 1080 },
+            ptMaxPosition: POINT { x: -8, y: -8 },
+            ptMinTrackSize: POINT { x: 136, y: 39 },
+            ptMaxTrackSize: POINT { x: 3840, y: 2160 },
+        };
+        // SAFETY: Dispatching WM_GETMINMAXINFO with a valid writable MINMAXINFO.
+        unsafe {
+            window_proc(
+                hwnd,
+                WM_GETMINMAXINFO,
+                0,
+                (&mut inverted as *mut MINMAXINFO) as LPARAM,
+            );
+        }
+        assert_eq!(inverted.ptMinTrackSize.x, dip_to_px_ceil(700, dpi) + nc_w);
+        assert_eq!(inverted.ptMaxTrackSize.x, dip_to_px_ceil(700, dpi) + nc_w);
+        assert_eq!(inverted.ptMinTrackSize.y, dip_to_px_ceil(500, dpi) + nc_h);
+        assert_eq!(inverted.ptMaxTrackSize.y, dip_to_px_ceil(500, dpi) + nc_h);
+
+        // 3. Clearing bounds restores default passthrough behavior.
+        clear_window_bounds(hwnd);
+        assert_eq!(crate::surfaces::get_window_bounds(hwnd), None);
     }
 }

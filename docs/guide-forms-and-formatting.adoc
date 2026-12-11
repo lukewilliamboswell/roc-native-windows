@@ -234,9 +234,9 @@ number_locale = Forms.LocaleNumberSpec.from_locale_info(locale)
 [#forms-and-formatting-examples]
 == Showcase examples and API docs
 
-* `examples/todos` — `Forms.Check` record builder with cross-field `.and_then`, `Forms.focus_first_invalid`, `Forms.date_range_picker`, and `Forms.UndoStack` wired to `Forms.undo_accelerators`.
+* `tests/todos-fixture` — `Forms.Check` record builder with cross-field `.and_then`, `Forms.focus_first_invalid`, `Forms.date_range_picker`, and `Forms.UndoStack` wired to `Forms.undo_accelerators`.
 * `examples/fluent` — `Forms.field` with horizontal labels, `Forms.number_box`, `Forms.paired_range_slider_f64`, `Forms.masked_text_field`, `Forms.auto_suggest_box`, `Forms.searchable_combo_box`, `Forms.tag_picker`, `Forms.date_range_picker`, `Forms.wizard` + `Forms.stepper`, and multi-locale `Format` readouts (`en-US`, `de-DE`, `ja-JP`).
-* `examples/workers` — `Forms.auto_suggest_box`, `Forms.tag_picker`, `Forms.number_box` with `accepts_expression: Bool.True`, `Format.integer` / `Format.delta`, and worker CSV export via `Ui.export_grid_csv` (`Format.csv_table`).
+* `tests/workers-fixture` — `Forms.auto_suggest_box`, `Forms.tag_picker`, `Forms.number_box` with `accepts_expression: Bool.True`, `Format.integer` / `Format.delta`, and worker CSV export via `Ui.export_grid_csv` (`Format.csv_table`).
 * `examples/tcp` — `Forms.Check` host/port validation, `Forms.field`, `Forms.masked_text_field`, `Format.bytes`, and `Format.duration_ms`.
 * `examples/starter` — `Forms.field` with live duplicate-item `Forms.Feedback`.
 

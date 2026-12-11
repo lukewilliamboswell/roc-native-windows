@@ -587,8 +587,8 @@ mod tests {
         effects
             .start(4, STREAM_KIND, 0, &[], &mut Reader::new(&wire))
             .unwrap();
-        // No Roc worker entry is linked into the host tests.
-        assert_eq!(turns(&receive), [(4, service_answer(true, 11, 0, &[1]))]);
+        // `Grants.workers` was not registered in this test, so it answers NotGranted (253).
+        assert_eq!(turns(&receive), [(4, service_answer(true, 11, 0, &[253]))]);
         assert!(effects.streams.0.is_empty());
         wire[0] = 2;
         let bad = effects.start(5, STREAM_KIND, 0, &[], &mut Reader::new(&wire));

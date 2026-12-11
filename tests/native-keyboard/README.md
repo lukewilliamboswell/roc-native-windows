@@ -48,12 +48,12 @@ navigate across a leap-day boundary, verify a single Tab stop for the days,
 and check that selecting and cancelling both return focus to the opener.
 
 ```powershell
-Push-Location examples/todos
+Push-Location tests/todos-fixture
 try { roc ../../cli/windows.roc -- build --target x64mingw }
 finally { Pop-Location }
 if ($LASTEXITCODE -ne 0) { throw "Todos build failed with exit code $LASTEXITCODE" }
 zig cc -target x86_64-windows-gnu -O2 tests/native-keyboard/calendar.c -luser32 -o build/native-keyboard/calendar.exe
-$app = Start-Process examples/todos/build/x64mingw/todos.exe -PassThru
+$app = Start-Process tests/todos-fixture/build/x64mingw/todos-fixture.exe -PassThru
 try {
     & build/native-keyboard/calendar.exe
     if ($LASTEXITCODE -ne 0) { throw "Calendar probe failed with exit code $LASTEXITCODE" }

@@ -11,29 +11,34 @@ FilesInternal := [].{
 
 	FolderFailure : [Unavailable]
 
-	## Why a folder listing produced no page: Windows could not read the folder
-	## (`Unavailable`), the listing took longer than 10 seconds (`TimedOut`), or
-	## the request was not admitted or the host could not run it (`Refused`).
-	FolderListError : [Unavailable, TimedOut, Refused]
+	## Why a folder listing produced no page: `Grants.files` was not registered
+	## (`NotGranted`), Windows could not read the folder (`Unavailable`), the
+	## listing took longer than 10 seconds (`TimedOut`), or the request was not
+	## admitted or the host could not run it (`Refused`).
+	FolderListError : [NotGranted, Unavailable, TimedOut, Refused]
 
 	## Errors returned when opening a subdirectory or file relative to a folder.
-	## `TimedOut` means the open took longer than 10 seconds.
-	FolderOpenError : [NotFound, InvalidName, Unavailable, TimedOut, Refused]
+	## `NotGranted` means `Grants.files` was not registered; `TimedOut` means
+	## the open took longer than 10 seconds.
+	FolderOpenError : [NotGranted, NotFound, InvalidName, Unavailable, TimedOut, Refused]
 
 	## An immediate child of a folder: either an ordinary file or a subdirectory.
 	FolderChild : [ChildFile(Engine.File), ChildFolder(Folder)]
 
 	## Errors returned when opening a folder or file directly by filesystem path.
-	## `TimedOut` means the open took longer than 10 seconds.
-	PathOpenError : [NotFound, NotADirectory, NotAFile, InvalidPath, AccessDenied, Unavailable, TimedOut, Refused]
+	## `NotGranted` means `Grants.files` was not registered; `TimedOut` means
+	## the open took longer than 10 seconds.
+	PathOpenError : [NotGranted, NotFound, NotADirectory, NotAFile, InvalidPath, AccessDenied, Unavailable, TimedOut, Refused]
 
 	## Errors returned when reopening a folder from a persisted capability bookmark.
-	## `TimedOut` means reopening took longer than 10 seconds.
-	BookmarkError : [NotFound, Unavailable, TimedOut, Refused]
+	## `NotGranted` means `Grants.files` was not registered; `TimedOut` means
+	## reopening took longer than 10 seconds.
+	BookmarkError : [NotGranted, NotFound, Unavailable, TimedOut, Refused]
 
-	## Errors returned by scoped folder write operations. `Refused` means the
-	## request was not admitted or the host could not run it.
-	FolderWriteError : [NotFound, AlreadyExists, InvalidPath, AccessDenied, TooLarge, Unreadable, Unavailable, Refused]
+	## Errors returned by scoped folder write operations. `NotGranted` means
+	## `Grants.files` was not registered; `Refused` means the request was not
+	## admitted or the host could not run it.
+	FolderWriteError : [NotGranted, NotFound, AlreadyExists, InvalidPath, AccessDenied, TooLarge, Unreadable, Unavailable, Refused]
 
 	## Conflict policy when writing, copying, or renaming into a target path.
 	ConflictPolicy : [Overwrite, FailIfExists]
@@ -120,7 +125,7 @@ FilesInternal := [].{
 		)
 
 		## Request the folder's native filesystem path.
-		path : Folder -> Engine.Ask(Str, [Unavailable, Refused])
+		path : Folder -> Engine.Ask(Str, [NotGranted, Unavailable, Refused])
 		path = |folder| EngineHost.service_ask(
 			{
 				kind: entry_path_kind,
@@ -133,7 +138,7 @@ FilesInternal := [].{
 		)
 
 		## Persist a capability bookmark for this folder so it can be reopened in a later session.
-		bookmark : Folder -> Engine.Ask(Bookmark, [Unavailable, Refused])
+		bookmark : Folder -> Engine.Ask(Bookmark, [NotGranted, Unavailable, Refused])
 		bookmark = |folder| EngineHost.service_ask(
 			{
 				kind: folder_bookmark_kind,
@@ -300,7 +305,7 @@ FilesInternal := [].{
 
 	## Request the native filesystem path of a held file.
 	## Temporary worker files and decoded rasters answer `Err(Unavailable)`.
-	file_path : Engine.File -> Engine.Ask(Str, [Unavailable, Refused])
+	file_path : Engine.File -> Engine.Ask(Str, [NotGranted, Unavailable, Refused])
 	file_path = |file| EngineHost.service_ask(
 		{
 			kind: entry_path_kind,
@@ -366,9 +371,27 @@ FilesInternal := [].{
 	## The user either confirmed a directory or dismissed the folder picker.
 	PickFolderResult : [PickedFolder(Folder), Canceled]
 
+	## Payload to write in `Files.save_file`: inline `Bytes` or UTF-8 `Text`
+	## (up to 64 MiB), or an existing `Engine.File` handle streamed off the UI thread.
+	SavePayload : [Bytes(List(U8)), Text(Str), File(Engine.File)]
+
+	## Options and payload for opening the native Windows Save As dialog.
+	SaveFileProps := {
+		suggested_name : Str,
+		filters : List(FileFilter) ?? [],
+		default_extension : [NoDefaultExtension, Extension(Str)] ?? NoDefaultExtension,
+		payload : SavePayload,
+	}
+
+	## Outcome of `Files.save_file`: the confirmed file name and byte count, or `Cancelled`.
+	SaveResult : [Saved({ name : Str, bytes_written : U64 }), Cancelled]
+
+	## Typed failures returned by `Files.save_file`.
+	SaveError : [NotGranted, NotAllowed, TooLarge, AccessDenied, DiskFull, InvalidName, Unavailable, Refused]
+
 	## Open the native Windows file picker programmatically (for toolbar actions,
 	## menus, or keyboard shortcuts).
-	pick_files : PickFilesProps -> Engine.Ask(PickFilesResult, [Unavailable, Refused])
+	pick_files : PickFilesProps -> Engine.Ask(PickFilesResult, [NotGranted, Unavailable, Refused])
 	pick_files = |props| EngineHost.service_ask(
 		{
 			kind: pick_files_kind,
@@ -381,7 +404,7 @@ FilesInternal := [].{
 	)
 
 	## Open the native Windows folder picker programmatically.
-	pick_folder : {} -> Engine.Ask(PickFolderResult, [Unavailable, Refused])
+	pick_folder : {} -> Engine.Ask(PickFolderResult, [NotGranted, Unavailable, Refused])
 	pick_folder = |{}| EngineHost.service_ask(
 		{
 			kind: pick_folder_kind,
@@ -392,6 +415,25 @@ FilesInternal := [].{
 		},
 		read_pick_folder,
 	)
+
+	## Open the native Windows Save As dialog and write bytes, UTF-8 text, or
+	## an existing file handle to the user-chosen destination. Requires
+	## `Grants.files` and active user-gesture authority. Inline `Bytes` and
+	## `Text` payloads are capped at 64 MiB; `File` streams off the UI thread.
+	save_file : SaveFileProps -> Engine.Ask(SaveResult, SaveError)
+	save_file = |props| {
+		encoded = encode_save_file(props)
+		EngineHost.service_ask(
+			{
+				kind: save_file_kind,
+				payload: encoded.payload,
+				handles: encoded.handles,
+				policy: one_shot_policy,
+				local_refusal: if (encoded.too_large) Refused([3]) else None,
+			},
+			read_save_file,
+		)
+	}
 
 	## How a builder starts: the new file's `name`, its media `mime` type
 	## (`Auto`: the type of the file it starts from, or none), and what it
@@ -477,8 +519,20 @@ pick_files_kind = 59
 pick_folder_kind : U16
 pick_folder_kind = 60
 
+save_file_kind : U16
+save_file_kind = 65
+
+save_file_ok_tag : U16
+save_file_ok_tag = 264
+
+save_file_err_tag : U16
+save_file_err_tag = 265
+
 max_inline_write_bytes : U64
 max_inline_write_bytes = 33_554_432
+
+max_save_inline_bytes : U64
+max_save_inline_bytes = 67_108_864
 
 one_shot_policy : EngineHost.ServicePolicy
 one_shot_policy = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
@@ -526,6 +580,8 @@ ContractError : [
 	UnknownListErrorCode(U8),
 	UnknownWriteErrorCode(U8),
 	UnknownPathErrorCode(U8),
+	UnknownSaveErrorCode(U8),
+	InvalidSavePayload,
 	ChildrenCountMismatch,
 	UnknownChildKind,
 	InvalidPathPayload,
@@ -543,6 +599,8 @@ format_contract_error = |err| match err {
 	UnknownListErrorCode(code) => "unknown folder listing error code ${code.to_str()}"
 	UnknownWriteErrorCode(code) => "unknown folder write error code ${code.to_str()}"
 	UnknownPathErrorCode(code) => "unknown path open error code ${code.to_str()}"
+	UnknownSaveErrorCode(code) => "unknown save file error code ${code.to_str()}"
+	InvalidSavePayload => "a save file reply with an empty name or trailing bytes"
 	ChildrenCountMismatch => "a children count that does not match its handles"
 	UnknownChildKind => "an unknown child kind"
 	InvalidPathPayload => "a path that is empty or not UTF-8"
@@ -569,6 +627,7 @@ decode_open_error = |code| match code {
 	3 => Ok(Unavailable)
 	4 => Ok(TimedOut)
 	5 => Ok(Refused)
+	253 => Ok(NotGranted)
 	_ => Err(UnknownOpenErrorCode(code))
 }
 
@@ -577,6 +636,7 @@ decode_list_error = |code| match code {
 	1 => Ok(Unavailable)
 	2 => Ok(TimedOut)
 	3 => Ok(Refused)
+	253 => Ok(NotGranted)
 	_ => Err(UnknownListErrorCode(code))
 }
 
@@ -596,6 +656,7 @@ decode_write_error = |code| match code {
 	6 => Ok(Unreadable)
 	7 => Ok(Unavailable)
 	8 => Ok(Refused)
+	253 => Ok(NotGranted)
 	_ => Err(UnknownWriteErrorCode(code))
 }
 
@@ -607,6 +668,24 @@ decode_write_failure = |err_tag, outcome| match outcome {
 	_ => Err(UnrelatedResult)
 }
 
+encode_filters : List(U8), List(FilesInternal.FileFilter) -> List(U8)
+encode_filters = |bytes, filters| {
+	if filters.len() > 4294967295 {
+		crash "contract: file filter count exceeds wire width"
+	}
+	header = ServiceWire.put_u32(bytes, filters.len().to_u32_wrap())
+	filters.fold(
+		header,
+		|out, filter| {
+			if filter.extensions.len() > 4294967295 {
+				crash "contract: file filter extension count exceeds wire width"
+			}
+			with_label = ServiceWire.put_u32(ServiceWire.put_str(out, filter.label), filter.extensions.len().to_u32_wrap())
+			filter.extensions.fold(with_label, |acc, ext| ServiceWire.put_str(acc, ext))
+		},
+	)
+}
+
 encode_pick_files : FilesInternal.PickFilesProps -> List(U8)
 encode_pick_files = |props| {
 	multiple : U8
@@ -614,43 +693,99 @@ encode_pick_files = |props| {
 		SingleFile => 0
 		MultipleFiles => 1
 	}
-	if props.filters.len() > 4294967295 {
-		crash "contract: file filter count exceeds wire width"
-	}
-	header = ServiceWire.put_u32([multiple], props.filters.len().to_u32_wrap())
-	props.filters.fold(
-		header,
-		|bytes, filter| {
-			if filter.extensions.len() > 4294967295 {
-				crash "contract: file filter extension count exceeds wire width"
-			}
-			with_label = ServiceWire.put_u32(ServiceWire.put_str(bytes, filter.label), filter.extensions.len().to_u32_wrap())
-			filter.extensions.fold(with_label, |out, ext| ServiceWire.put_str(out, ext))
-		},
-	)
+	encode_filters([multiple], props.filters)
 }
 
-read_pick_files : EngineHost.ServiceOutcome -> Try(FilesInternal.PickFilesResult, [Unavailable, Refused])
+encode_save_file : FilesInternal.SaveFileProps -> { payload : List(U8), handles : List(EngineHost.HostHandle), too_large : Bool }
+encode_save_file = |props| {
+	too_large = match props.payload {
+		Bytes(bytes) => bytes.len() > max_save_inline_bytes
+		Text(text) => text.to_utf8().len() > max_save_inline_bytes
+		File(_) => Bool.False
+	}
+	if too_large {
+		return { payload: [], handles: [], too_large: Bool.True }
+	}
+	with_name = ServiceWire.put_str([], props.suggested_name)
+	with_filters = encode_filters(with_name, props.filters)
+	with_ext = match props.default_extension {
+		NoDefaultExtension => with_filters.append(0)
+		Extension(ext) => ServiceWire.put_str(with_filters.append(1), ext)
+	}
+	match props.payload {
+		Bytes(bytes) => {
+			payload = ServiceWire.put_u32(with_ext.append(0), bytes.len().to_u32_wrap()).concat(bytes)
+			{ payload, handles: [], too_large: Bool.False }
+		}
+		Text(text) => {
+			payload = ServiceWire.put_str(with_ext.append(1), text)
+			{ payload, handles: [], too_large: Bool.False }
+		}
+		File(file) => {
+			{ start, len, .. } = FileInternal.file_ref(file)
+			payload = ServiceWire.put_u64(ServiceWire.put_u64(with_ext.append(2), start), len)
+			{ payload, handles: [FileInternal.blob_handle(file)], too_large: Bool.False }
+		}
+	}
+}
+
+decode_save_error : U8 -> Try(FilesInternal.SaveError, [UnknownSaveErrorCode(U8)])
+decode_save_error = |code| match code {
+	1 => Ok(NotGranted)
+	2 => Ok(NotAllowed)
+	3 => Ok(TooLarge)
+	4 => Ok(AccessDenied)
+	5 => Ok(DiskFull)
+	6 => Ok(InvalidName)
+	7 => Ok(Unavailable)
+	8 => Ok(Refused)
+	_ => Err(UnknownSaveErrorCode(code))
+}
+
+read_save_file : EngineHost.ServiceOutcome -> Try(FilesInternal.SaveResult, FilesInternal.SaveError)
+read_save_file = |outcome| checked("a file save", decode_save_file(outcome))
+
+decode_save_file : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.SaveResult, FilesInternal.SaveError), ContractError)
+decode_save_file = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	LocalRefused([3]) => Ok(Err(TooLarge))
+	Answered({ tag, payload: [0], handles: [] }) if tag == save_file_ok_tag => Ok(Ok(Cancelled))
+	Answered({ tag, payload: [1, .. as rest], handles: [] }) if tag == save_file_ok_tag => {
+		bytes_written = ServiceWire.get_u64(rest, 0) ? |_| Wire(ShortOperand)
+		(name, end) = ServiceWire.get_str(rest, 8) ? |err| Wire(err)
+		if end != rest.len() or name.is_empty() {
+			return Err(InvalidSavePayload)
+		}
+		Ok(Ok(Saved({ name, bytes_written })))
+	}
+	Answered({ tag, payload: [code], handles: [] }) if tag == save_file_err_tag =>
+		Ok(Err(decode_save_error(code) ? |UnknownSaveErrorCode(c)| UnknownSaveErrorCode(c)))
+	_ => Err(UnrelatedResult)
+}
+
+read_pick_files : EngineHost.ServiceOutcome -> Try(FilesInternal.PickFilesResult, [NotGranted, Unavailable, Refused])
 read_pick_files = |outcome| checked("the file picker", decode_pick_files(outcome))
 
-decode_pick_files : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.PickFilesResult, [Unavailable, Refused]), ContractError)
+decode_pick_files : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.PickFilesResult, [NotGranted, Unavailable, Refused]), ContractError)
 decode_pick_files = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
 	Answered({ tag: 75, payload, handles }) => Ok(Ok(PickedFiles(FileInternal.decode_received(payload, handles) ? |err| FileWire(err))))
 	Answered({ tag: 76, payload: [], handles: [] }) => Ok(Ok(Canceled))
+	Answered({ tag: 77, payload: [253], handles: [] }) => Ok(Err(NotGranted))
 	Answered({ tag: 77, payload: [], handles: [] }) => Ok(Err(Unavailable))
 	_ => Err(UnrelatedResult)
 }
 
-read_pick_folder : EngineHost.ServiceOutcome -> Try(FilesInternal.PickFolderResult, [Unavailable, Refused])
+read_pick_folder : EngineHost.ServiceOutcome -> Try(FilesInternal.PickFolderResult, [NotGranted, Unavailable, Refused])
 read_pick_folder = |outcome| checked("the folder picker", decode_pick_folder(outcome))
 
-decode_pick_folder : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.PickFolderResult, [Unavailable, Refused]), ContractError)
+decode_pick_folder : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.PickFolderResult, [NotGranted, Unavailable, Refused]), ContractError)
 decode_pick_folder = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
 	Answered({ tag: 78, payload, handles: [handle] }) =>
 		Ok(Ok(PickedFolder(FilesInternal.Folder.{ file: FileInternal.decode_single_snapshot(payload, handle) ? |err| FileWire(err) })))
 	Answered({ tag: 79, payload: [], handles: [] }) => Ok(Ok(Canceled))
+	Answered({ tag: 80, payload: [253], handles: [] }) => Ok(Err(NotGranted))
 	Answered({ tag: 80, payload: [], handles: [] }) => Ok(Err(Unavailable))
 	_ => Err(UnrelatedResult)
 }
@@ -725,10 +860,10 @@ decode_folder_file = |outcome| match outcome {
 	_ => Err(UnrelatedResult)
 }
 
-read_entry_path : EngineHost.ServiceOutcome -> Try(Str, [Unavailable, Refused])
+read_entry_path : EngineHost.ServiceOutcome -> Try(Str, [NotGranted, Unavailable, Refused])
 read_entry_path = |outcome| checked("a path request", decode_entry_path(outcome))
 
-decode_entry_path : EngineHost.ServiceOutcome -> Try(Try(Str, [Unavailable, Refused]), ContractError)
+decode_entry_path : EngineHost.ServiceOutcome -> Try(Try(Str, [NotGranted, Unavailable, Refused]), ContractError)
 decode_entry_path = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
 	Answered({ tag: 53, payload, handles: [] }) =>
@@ -736,14 +871,15 @@ decode_entry_path = |outcome| match outcome {
 			Ok(path) if !path.is_empty() => Ok(Ok(path))
 			_ => Err(InvalidPathPayload)
 		}
+	Answered({ tag: 54, payload: [253], handles: [] }) => Ok(Err(NotGranted))
 	Answered({ tag: 54, payload: [], handles: [] }) => Ok(Err(Unavailable))
 	_ => Err(UnrelatedResult)
 }
 
-read_folder_bookmark : EngineHost.ServiceOutcome -> Try(FilesInternal.Bookmark, [Unavailable, Refused])
+read_folder_bookmark : EngineHost.ServiceOutcome -> Try(FilesInternal.Bookmark, [NotGranted, Unavailable, Refused])
 read_folder_bookmark = |outcome| checked("a bookmark request", decode_folder_bookmark(outcome))
 
-decode_folder_bookmark : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.Bookmark, [Unavailable, Refused]), ContractError)
+decode_folder_bookmark : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.Bookmark, [NotGranted, Unavailable, Refused]), ContractError)
 decode_folder_bookmark = |outcome| match outcome {
 	Refused => Ok(Err(Refused))
 	Answered({ tag: 55, payload, handles: [] }) =>
@@ -751,6 +887,7 @@ decode_folder_bookmark = |outcome| match outcome {
 			Ok(token) => Ok(Ok(FilesInternal.Bookmark.from_str(token).map_err(|_| EmptyBookmark)?))
 			Err(_) => Err(InvalidBookmarkUtf8)
 		}
+	Answered({ tag: 56, payload: [253], handles: [] }) => Ok(Err(NotGranted))
 	Answered({ tag: 56, payload: [], handles: [] }) => Ok(Err(Unavailable))
 	_ => Err(UnrelatedResult)
 }
@@ -766,6 +903,7 @@ decode_open_bookmark = |outcome| match outcome {
 	Answered({ tag: 58, payload: [2], handles: [] }) => Ok(Err(Unavailable))
 	Answered({ tag: 58, payload: [3], handles: [] }) => Ok(Err(TimedOut))
 	Answered({ tag: 58, payload: [4], handles: [] }) => Ok(Err(Refused))
+	Answered({ tag: 58, payload: [253], handles: [] }) => Ok(Err(NotGranted))
 	_ => Err(UnrelatedResult)
 }
 
@@ -778,6 +916,7 @@ decode_path_error = |code, wrong_kind| match code {
 	5 => Ok(Unavailable)
 	6 => Ok(TimedOut)
 	7 => Ok(Refused)
+	253 => Ok(NotGranted)
 	_ => Err(UnknownPathErrorCode(code))
 }
 
@@ -1203,6 +1342,7 @@ expect {
 		Ok(Ok(PickedFiles({ files: [file], refused }))) => "picked:${file.name()}:${file.size().to_str()}:${refused.to_str()}"
 		Ok(Ok(PickedFiles(_))) => "picked:other"
 		Ok(Ok(Canceled)) => "canceled"
+		Ok(Err(NotGranted)) => "not-granted"
 		Ok(Err(Unavailable)) => "unavailable"
 		Ok(Err(Refused)) => "refused"
 		Err(_) => "contract"
@@ -1210,6 +1350,7 @@ expect {
 	actual =
 		\\picked: ${describe(Answered({ tag: 75, payload: picked_payload, handles: [blob] }))}
 		\\canceled: ${describe(Answered({ tag: 76, payload: [], handles: [] }))}
+		\\not-granted: ${describe(Answered({ tag: 77, payload: [253], handles: [] }))}
 		\\unavailable: ${describe(Answered({ tag: 77, payload: [], handles: [] }))}
 		\\refused: ${describe(Refused)}
 		\\bad-handles: ${describe(Answered({ tag: 75, payload: picked_payload, handles: [] }))}
@@ -1217,6 +1358,7 @@ expect {
 	expected =
 		\\picked: picked:data.csv:9:2
 		\\canceled: canceled
+		\\not-granted: not-granted
 		\\unavailable: unavailable
 		\\refused: refused
 		\\bad-handles: contract
@@ -1231,6 +1373,7 @@ expect {
 	describe = |outcome| match decode_pick_folder(outcome) {
 		Ok(Ok(PickedFolder(folder))) => "folder:${folder.name()}"
 		Ok(Ok(Canceled)) => "canceled"
+		Ok(Err(NotGranted)) => "not-granted"
 		Ok(Err(Unavailable)) => "unavailable"
 		Ok(Err(Refused)) => "refused"
 		Err(_) => "contract"
@@ -1238,6 +1381,7 @@ expect {
 	actual =
 		\\picked: ${describe(Answered({ tag: 78, payload: folder_payload, handles: [blob] }))}
 		\\canceled: ${describe(Answered({ tag: 79, payload: [], handles: [] }))}
+		\\not-granted: ${describe(Answered({ tag: 80, payload: [253], handles: [] }))}
 		\\unavailable: ${describe(Answered({ tag: 80, payload: [], handles: [] }))}
 		\\refused: ${describe(Refused)}
 		\\missing-handle: ${describe(Answered({ tag: 78, payload: folder_payload, handles: [] }))}
@@ -1245,9 +1389,113 @@ expect {
 	expected =
 		\\picked: folder:Master
 		\\canceled: canceled
+		\\not-granted: not-granted
 		\\unavailable: unavailable
 		\\refused: refused
 		\\missing-handle: contract
 		\\trailing-byte: contract
 	actual == expected
+}
+
+## Save file requests encode suggested name, filters, default extension, and Bytes/Text/File payloads.
+expect {
+	blob = EngineHost.handle_from_box(Box.box(0x1010009.U64))
+	file = FileInternal.blob_snapshot(blob, { name: "data.bin", mime: "application/octet-stream", size: 12 })
+	bytes_enc = encode_save_file({
+		suggested_name: "chart.png",
+		filters: [{ label: "PNG Image", extensions: ["png"] }],
+		default_extension: Extension("png"),
+		payload: Bytes([1, 2, 3]),
+	})
+	expected_bytes =
+		ServiceWire.put_str([], "chart.png")
+			|> ServiceWire.put_u32(1)
+			|> ServiceWire.put_str("PNG Image")
+			|> ServiceWire.put_u32(1)
+			|> ServiceWire.put_str("png")
+			|> List.append(1)
+			|> ServiceWire.put_str("png")
+			|> List.append(0)
+			|> ServiceWire.put_u32(3)
+			|> List.concat([1, 2, 3])
+	text_enc = encode_save_file({
+		suggested_name: "notes.txt",
+		payload: Text("hi"),
+	})
+	expected_text =
+		ServiceWire.put_str([], "notes.txt")
+			|> ServiceWire.put_u32(0)
+			|> List.append(0)
+			|> List.append(1)
+			|> ServiceWire.put_str("hi")
+	file_enc = encode_save_file({
+		suggested_name: "copy.bin",
+		payload: File(file),
+	})
+	expected_file =
+		ServiceWire.put_str([], "copy.bin")
+			|> ServiceWire.put_u32(0)
+			|> List.append(0)
+			|> List.append(2)
+			|> ServiceWire.put_u64(0)
+			|> ServiceWire.put_u64(12)
+	bytes_enc.payload == expected_bytes
+		and bytes_enc.handles.is_empty()
+		and !bytes_enc.too_large
+		and text_enc.payload == expected_text
+		and text_enc.handles.is_empty()
+		and file_enc.payload == expected_file
+		and file_enc.handles.len() == 1
+}
+
+## Save file decoder handles Saved, Cancelled, every SaveError code, local size refusal, and rejects malformed replies.
+expect {
+	saved_payload = ServiceWire.put_str(ServiceWire.put_u64([1], 4096), "series-chart.png")
+	empty_name_payload = ServiceWire.put_str(ServiceWire.put_u64([1], 10), "")
+	show = |outcome| decoded_text(
+		decode_save_file(outcome),
+		|result| match result {
+			Ok(Saved({ name, bytes_written })) => "saved:${name}:${bytes_written.to_str()}"
+			Ok(Cancelled) => "cancelled"
+			Err(err) => "err:${Str.inspect(err)}"
+		},
+	)
+	codes : List(U8)
+	codes = [1, 2, 3, 4, 5, 6, 7, 8]
+	actual =
+		\\saved: ${show(Answered({ tag: 264, payload: saved_payload, handles: [] }))}
+		\\cancelled: ${show(Answered({ tag: 264, payload: [0], handles: [] }))}
+		\\errors: ${Str.inspect(codes.map(|code| show(Answered({ tag: 265, payload: [code], handles: [] }))))}
+		\\local_too_large: ${show(LocalRefused([3]))}
+		\\refused: ${show(Refused)}
+		\\bad_empty_name: ${show(Answered({ tag: 264, payload: empty_name_payload, handles: [] }))}
+		\\bad_trailing: ${show(Answered({ tag: 264, payload: saved_payload.append(0), handles: [] }))}
+		\\bad_cancel: ${show(Answered({ tag: 264, payload: [0, 1], handles: [] }))}
+		\\bad_code: ${show(Answered({ tag: 265, payload: [99], handles: [] }))}
+		\\bad_tag: ${show(Answered({ tag: 263, payload: [0], handles: [] }))}
+	expected =
+		\\saved: saved:series-chart.png:4096
+		\\cancelled: cancelled
+		\\errors: ["err:NotGranted", "err:NotAllowed", "err:TooLarge", "err:AccessDenied", "err:DiskFull", "err:InvalidName", "err:Unavailable", "err:Refused"]
+		\\local_too_large: err:TooLarge
+		\\refused: err:Refused
+		\\bad_empty_name: contract
+		\\bad_trailing: contract
+		\\bad_cancel: contract
+		\\bad_code: contract
+		\\bad_tag: contract
+	actual == expected
+}
+
+## All Files and Folder error decoders map missing-grant code 253 to NotGranted.
+expect {
+	decode_list_error(253) == Ok(NotGranted)
+		and decode_open_error(253) == Ok(NotGranted)
+		and decode_write_error(253) == Ok(NotGranted)
+		and decode_path_error(253, NotADirectory) == Ok(NotGranted)
+		and decode_open_bookmark(Answered({ tag: 58, payload: [253], handles: [] })) == Ok(Err(NotGranted))
+		and decode_entry_path(Answered({ tag: 54, payload: [253], handles: [] })) == Ok(Err(NotGranted))
+		and decode_folder_bookmark(Answered({ tag: 56, payload: [253], handles: [] })) == Ok(Err(NotGranted))
+		and decode_pick_files(Answered({ tag: 77, payload: [253], handles: [] })) == Ok(Err(NotGranted))
+		and decode_pick_folder(Answered({ tag: 80, payload: [253], handles: [] })) == Ok(Err(NotGranted))
 }

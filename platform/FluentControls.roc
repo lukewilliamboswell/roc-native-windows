@@ -4019,6 +4019,7 @@ FluentControls := [].{
 				layout: {
 					dir: Row,
 					gap: 12.0,
+					pad: Primitive.Edges.{ top: 0.0, right: 6.0, bottom: 0.0, left: 6.0 },
 					align: Center,
 					shrink: 0.0,
 					min_h: Px(32.0),
@@ -9935,8 +9936,10 @@ hosted_checkbox_view = |title, state, on_change, enabled| {
 			layout: {
 				dir: Row,
 				gap: 8.0,
+				pad: Primitive.Edges.{ top: 0.0, right: 6.0, bottom: 0.0, left: 6.0 },
 				align: Center,
-				shrink: 0.0,
+				shrink: 1.0,
+				min_w: Px(0.0),
 				min_h: Px(32.0),
 			},
 			paint: {
@@ -9965,7 +9968,7 @@ hosted_checkbox_view = |title, state, on_change, enabled| {
 			Primitive.static_text(
 				title,
 				{
-					layout: { shrink: 1.0 },
+					layout: { shrink: 1.0, min_w: Px(0.0) },
 					style: {
 						text_style: "body",
 						color_token: "@text.primary",
@@ -10066,6 +10069,7 @@ hosted_radio_item_view = |item, selected, group_enabled, items_enabled, on_selec
 			layout: {
 				dir: Row,
 				gap: 8.0,
+				pad: Primitive.Edges.{ top: 0.0, right: 6.0, bottom: 0.0, left: 6.0 },
 				align: Center,
 				min_h: Px(32.0),
 			},
@@ -10431,12 +10435,7 @@ hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
 	on_key = on_select.from_payload_by(
 		selected,
 		|cur, ev| match ev {
-			Ok(key_ev) =>
-				if is_activation_key(key_ev.key) {
-					item.key
-				} else {
-					FluentControls.step_tab_selection(tab_keys, cur, key_ev) ?? cur
-				}
+			Ok(key_ev) => FluentControls.step_tab_selection(tab_keys, cur, key_ev) ?? cur
 			_ => cur
 		},
 	)
@@ -10569,54 +10568,59 @@ hosted_tab_item_view = |item, selected, on_select, style, tab_keys| {
 		empty_static_box()
 	}
 	close_btn = match (style, item.closable, item.on_close) {
-		(Document, Bool.True, OnClose(close_h)) => Primitive.static_box(
-			{
-				layout: {
-					dir: Row,
-					w: Px(22.0),
-					h: Px(22.0),
-					align: Center,
-					justify: Center,
-					shrink: 0.0,
-					layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 4.0 },
-				},
-				paint: {
-					fill_token: "@subtle.transparent",
-					hover_fill: "@subtle.secondary",
-					pressed_fill: "@subtle.tertiary",
-					focus_border: "@stroke.focus.outer",
-					border_width: Uniform(1.0),
-					radius: 4.0,
-					cursor: Pointer,
-					transitions: faster_fill_transitions,
-				},
-				a11y: { role: Role(Button), actions: [Click, Focus] },
-				input: {
-					focusable: Focusable,
-					capture_pointer: CaptureOnPress,
-					on_click: OnClickRaw(close_h.from_payload_by(Engine.const({}), |_, _| {})),
-				},
-				extra_attrs: [
-					Engine.attr("spec-kind", "tab-close"),
-					Engine.attr_s("a11y-name", item.label.map(|l| "Close ${l}")),
-					Engine.attr_s("tooltip", item.label.map(|l| "Close ${l}")),
-				],
-			},
-			[
-				Primitive.static_text_literal(
-					"\u(E711)",
-					{
-						style: {
-							font_family: "Segoe Fluent Icons",
-							font_size: 10.0,
-							color_token: "@text.secondary",
-							hover_color: "@text.primary",
-							align: Center,
-							wrap: NoWrap,
-						},
+		(Document, Bool.True, OnClose(close_h)) => Engine.state(
+			{},
+			|noop_st| Primitive.static_box(
+				{
+					layout: {
+						dir: Row,
+						w: Px(22.0),
+						h: Px(22.0),
+						align: Center,
+						justify: Center,
+						shrink: 0.0,
+						layout_margin: Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 4.0 },
 					},
-				),
-			],
+					paint: {
+						fill_token: "@subtle.transparent",
+						hover_fill: "@subtle.secondary",
+						pressed_fill: "@subtle.tertiary",
+						border_token: "@subtle.transparent",
+						focus_border: "@stroke.focus.outer",
+						border_width: Uniform(1.0),
+						radius: 4.0,
+						cursor: Pointer,
+						transitions: faster_fill_transitions,
+					},
+					a11y: { role: Role(Button), actions: [Click, Focus] },
+					input: {
+						focusable: Focusable,
+						capture_pointer: CaptureOnPress,
+						on_click: OnClickRaw(close_h.lift().from_payload_by(Engine.const({}), |_, _| {})),
+						on_key_down: Handle(noop_st.set_value(|_, _| {})),
+					},
+					extra_attrs: [
+						Engine.attr("spec-kind", "tab-close"),
+						Engine.attr_s("a11y-name", item.label.lift().map(|l| "Close ${l}")),
+						Engine.attr_s("tooltip", item.label.lift().map(|l| "Close ${l}")),
+					],
+				},
+				[
+					Primitive.static_text_literal(
+						"\u(E711)",
+						{
+							style: {
+								font_family: "Segoe Fluent Icons",
+								font_size: 10.0,
+								color_token: "@text.secondary",
+								hover_color: "@text.primary",
+								align: Center,
+								wrap: NoWrap,
+							},
+						},
+					),
+				],
+			),
 		)
 		_ => empty_static_box()
 	}
@@ -12029,4 +12033,81 @@ expect {
 		and FluentControls.format_fixed_f64(snapped_f64, 2) == "0.35"
 		and tick_svg.contains("M ")
 		and bytes > 0
+}
+
+## Hosted Checkbox (wrapping inside flex row), ToggleSwitch, RadioGroup, and closable Document Tabs emit symmetric horizontal padding and guarded close-button key handling.
+expect {
+	chk_bytes = mount_wire_bytes(
+		|| Engine.state(
+			Bool.False,
+			|local| FluentControls.hosted_checkbox(
+				Engine.const("A long checkbox label that wraps cleanly inside a narrow flex row"),
+				{
+					checked: local.signal(),
+					on_change: local.set_value(|_, checked| checked),
+				},
+			),
+		),
+	)
+	tog_bytes = mount_wire_bytes(
+		|| Engine.state(
+			Bool.True,
+			|local| FluentControls.hosted_toggle_switch(
+				Engine.const("Enable sync"),
+				{
+					checked: local.signal(),
+					on_change: local.set_value(|_, on| on),
+				},
+			),
+		),
+	)
+	rad_bytes = mount_wire_bytes(
+		|| Engine.state(
+			"a",
+			|local| FluentControls.hosted_radio_group(
+				{
+					label: Engine.const("Mode"),
+					selected: local.signal(),
+					on_select: local.set_value(|_, choice| choice),
+				},
+				[
+					{ key: "a", label: Engine.const("Alpha"), enabled: Engine.const(Bool.True) },
+					{ key: "b", label: Engine.const("Beta"), enabled: Engine.const(Bool.True) },
+				],
+			),
+		),
+	)
+	tabs_bytes = mount_wire_bytes(
+		|| Engine.state(
+			"doc1",
+			|local| FluentControls.hosted_tabs_strip(
+				{
+					label: Engine.const("Documents"),
+					selected: local.signal(),
+					on_select: local.set_value(|_, tab| tab),
+					style: Document,
+				},
+				[
+					{
+						key: "doc1",
+						label: Engine.const("First.roc"),
+						closable: Bool.True,
+						on_close: OnClose(local.set_value(|s, _| s)),
+					},
+					{
+						key: "doc2",
+						label: Engine.const("Second.roc"),
+						closable: Bool.True,
+						on_close: OnClose(local.set_value(|s, _| s)),
+					},
+				],
+			),
+		),
+	)
+	wire_contains(chk_bytes, "0,6,0,6")
+		and wire_contains(chk_bytes, "layout-min-w")
+		and wire_contains(tog_bytes, "0,6,0,6")
+		and wire_contains(rad_bytes, "0,6,0,6")
+		and wire_contains(tabs_bytes, "tab-close")
+		and wire_contains(tabs_bytes, "key-down")
 }

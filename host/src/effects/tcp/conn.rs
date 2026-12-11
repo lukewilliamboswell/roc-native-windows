@@ -70,7 +70,7 @@ const TAKE: usize = 64 * 1024;
 pub(crate) enum Failure {
     /// The handle is dead: sent away, retired, or not the job's.
     Dead,
-    NotPermitted,
+    NotGranted,
     WrongContext,
     NameNotFound,
     Refused,

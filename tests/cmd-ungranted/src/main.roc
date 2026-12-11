@@ -7,7 +7,7 @@ import pf.Ui
 import pf.Worker
 
 ## An app that uses `Cmd` without the grant: it registers workers but
-## not `Grants.cmd`, so every launch answers `NotPermitted`, even one
+## not `Grants.cmd`, so every launch answers `NotGranted`, even one
 ## a spec scripts with a process fixture.
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([run.registration()])
 

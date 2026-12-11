@@ -1124,6 +1124,8 @@ impl ViewportState {
         let echo = self.emitted.iter().any(|e| same_viewport(*e, v));
         self.committed = v;
         let target = clamp_viewport(v, policy, frame);
+        let clamped = !same_viewport(v, target);
+        let mut reported_target = false;
         match self.gesture {
             GestureState::Active { .. } => {
                 if !echo {
@@ -1138,6 +1140,7 @@ impl ViewportState {
                     self.velocity = Vec2::ZERO;
                     self.gesture = GestureState::Settling { syncs: 0 };
                     self.report(ViewportPhase::End, source, true, out);
+                    reported_target = true;
                     self.go_idle();
                 }
             }
@@ -1152,6 +1155,18 @@ impl ViewportState {
                     self.move_to(target, motion, now_ms);
                 }
             }
+        }
+        if clamped && !echo && !reported_target {
+            self.committed = target;
+            if !matches!(self.gesture, GestureState::Idle) {
+                self.remember(target);
+            }
+            out.push(ViewportChange {
+                phase: ViewportPhase::End,
+                viewport: target,
+                source: GestureSource::App,
+                momentum: false,
+            });
         }
         !same_viewport(before, self.preview)
     }
@@ -1437,5 +1452,33 @@ mod tests {
         assert_eq!(s.preview, to);
         assert_eq!(s.gesture, GestureState::Idle);
         assert!(out.is_empty(), "app jumps are not reported back");
+    }
+
+    #[test]
+    fn clamped_app_commit_emits_reconciled_viewport_change() {
+        let f = frame();
+        let p = pan_zoom(); // zoom:0.5..4; bounds:clamp
+        let m = Motion::default();
+        let mut s = ViewportState::default();
+        let mut out = Vec::new();
+
+        // Commit out-of-bounds zoom + translation.
+        let unclamped = Viewport::uniform(50.0, -500.0, 9.0);
+        let expected = clamp_viewport(unclamped, &p, &f);
+        assert!(!same_viewport(unclamped, expected));
+
+        assert!(s.commit(unclamped, &p, m, &f, 10, &mut out));
+        assert_eq!(s.preview, expected);
+        assert_eq!(s.committed, expected);
+        assert_eq!(out.len(), 1, "clamped commit must reconcile back to Roc");
+        assert_eq!(out[0].phase, ViewportPhase::End);
+        assert_eq!(out[0].source, GestureSource::App);
+        assert!(!out[0].momentum);
+        assert_eq!(out[0].viewport, expected);
+
+        // Echoing the reconciled clamped viewport emits nothing further.
+        out.clear();
+        assert!(!s.commit(expected, &p, m, &f, 20, &mut out));
+        assert!(out.is_empty(), "already-clamped echo must not re-emit");
     }
 }

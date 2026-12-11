@@ -3,6 +3,7 @@
 //! D11 feature gating) and GDI `SetDIBitsToDevice` software fallback.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
@@ -17,7 +18,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -32,11 +33,13 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows_core::{GUID, HRESULT, Interface};
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, HDC, ReleaseDC, SRCCOPY,
     SetDIBitsToDevice, StretchDIBits, WindowFromDC,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 use windows_sys::core::w;
 
 use crate::Result;
@@ -121,6 +124,11 @@ struct SharedDCompDevice {
 
 thread_local! {
     static SHARED_DCOMP: RefCell<Option<SharedDCompDevice>> = const { RefCell::new(None) };
+    /// Top-level HWNDs currently inside an interactive `WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`
+    /// drag-resize loop. While active, `DirectCompSurface` keeps swap-chain
+    /// dimensions monotonic (`>= (w, h)`) so shrinking never commits a smaller
+    /// visual before DWM latches the shrunk HWND bounds.
+    static INTERACTIVE_SIZING: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
 }
 
 fn create_shared_dcomp() -> Option<SharedDCompDevice> {
@@ -175,6 +183,58 @@ pub(crate) fn reset_shared_dcomp() {
     SHARED_DCOMP.with(|slot| {
         *slot.borrow_mut() = None;
     });
+}
+
+/// Probe whether DirectComposition + D3D11 can be created on this UI thread.
+///
+/// Called before `CreateWindowExW` so DirectComposition top-level windows can
+/// set `WS_EX_NOREDIRECTIONBITMAP`, eliminating the opaque GDI redirection
+/// bitmap that otherwise blocks DWM Mica/MicaAlt/Acrylic and flashes white on
+/// resize.
+pub(crate) fn dcomp_available() -> bool {
+    acquire_shared_dcomp().is_some()
+}
+
+/// Track whether `hwnd` is inside an interactive `WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`
+/// drag-resize loop. Returns `true` when the tracked state changed.
+pub(crate) fn set_interactive_sizing(hwnd: HWND, active: bool) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    INTERACTIVE_SIZING.with(|set| {
+        let mut set = set.borrow_mut();
+        if active {
+            set.insert(hwnd as usize)
+        } else {
+            set.remove(&(hwnd as usize))
+        }
+    })
+}
+
+fn is_interactive_sizing(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    INTERACTIVE_SIZING.with(|set| set.borrow().contains(&(hwnd as usize)))
+}
+
+/// Normalized `[R, G, B, A]` clear color for the unused L-strip when holding
+/// an oversized swap chain during interactive drag-shrink.
+fn dcomp_clear_rgba(hwnd: HWND, opaque_backdrop: Option<[u8; 3]>) -> [f32; 4] {
+    let is_system_material =
+        crate::theme::ground::current(hwnd).is_some_and(|(material, _)| material.system());
+    if is_system_material {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    match opaque_backdrop {
+        Some([b, g, r]) => [
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            1.0,
+        ],
+        None => [0.0, 0.0, 0.0, 0.0],
+    }
 }
 
 struct DirectCompSurface {
@@ -254,7 +314,15 @@ impl DirectCompSurface {
 
     /// Upload the changed parts of `pixels` (a `w * h` BGRA frame) and
     /// present them. Returns the bytes uploaded, or `None` on failure.
-    fn present(&mut self, w: u32, h: u32, pixels: &[u8], damage: &DamageRender) -> Option<u64> {
+    fn present(
+        &mut self,
+        hwnd: HWND,
+        w: u32,
+        h: u32,
+        pixels: &[u8],
+        damage: &DamageRender,
+        clear_rgba: [f32; 4],
+    ) -> Option<u64> {
         let w = w.max(1);
         let h = h.max(1);
         let expected_len = (w as usize)
@@ -263,85 +331,133 @@ impl DirectCompSurface {
         if expected_len != Some(pixels.len()) {
             return None;
         }
+        let interactive = is_interactive_sizing(hwnd);
+        let target_w = if interactive { w.max(self.width) } else { w };
+        let target_h = if interactive { h.max(self.height) } else { h };
+        let shrinking = target_w < self.width || target_h < self.height;
+
         // SAFETY: Swap chain and device context belong to this UI thread; pixel
         // buffer length was verified to match `w * h * 4` bytes, and every
-        // upload box lies inside the frame.
+        // upload box lies inside `[0..w, 0..h] <= [0..target_w, 0..target_h]`.
         unsafe {
-            if self.width != w || self.height != h {
+            if self.width != target_w || self.height != target_h {
+                if shrinking && !hwnd.is_null() && IsWindowVisible(hwnd) != 0 {
+                    let _ = DwmFlush();
+                }
                 self.swap_chain
-                    .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(
+                        2,
+                        target_w,
+                        target_h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
                     .ok()?;
-                self.width = w;
-                self.height = h;
+                self.width = target_w;
+                self.height = target_h;
                 self.needs_full = true;
             }
-            if damage.dirty.is_empty() && !self.needs_full {
+            let oversized = self.width > w || self.height > h;
+            if !oversized && damage.dirty.is_empty() && !self.needs_full {
                 return Some(0);
             }
             let backbuffer = self.swap_chain.GetBuffer::<ID3D11Texture2D>(0).ok()?;
             let stride = w * 4;
-            let uploaded = match flip_upload_rects(damage, &self.prev_dirty, self.needs_full, w, h)
-            {
-                None => {
-                    self.context.UpdateSubresource(
-                        &backbuffer,
-                        0,
-                        None,
-                        pixels.as_ptr().cast(),
-                        stride,
-                        0,
-                    );
-                    self.swap_chain.Present(0, DXGI_PRESENT(0)).ok().ok()?;
-                    self.prev_dirty = vec![PixelRect { x: 0, y: 0, w, h }];
-                    u64::from(stride) * u64::from(h)
+            let uploaded = if oversized {
+                let mut rtv: Option<ID3D11RenderTargetView> = None;
+                if self
+                    .device
+                    .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))
+                    .is_ok()
+                    && let Some(rtv) = rtv
+                {
+                    self.context.ClearRenderTargetView(&rtv, &clear_rgba);
                 }
-                Some(uploads) => {
-                    let mut bytes = 0;
-                    for rect in &uploads {
-                        let target = D3D11_BOX {
-                            left: rect.x,
-                            top: rect.y,
-                            front: 0,
-                            right: rect.x + rect.w,
-                            bottom: rect.y + rect.h,
-                            back: 1,
-                        };
-                        let origin = (rect.y as usize * w as usize + rect.x as usize) * 4;
+                let target = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: w,
+                    bottom: h,
+                    back: 1,
+                };
+                self.context.UpdateSubresource(
+                    &backbuffer,
+                    0,
+                    Some(&target),
+                    pixels.as_ptr().cast(),
+                    stride,
+                    0,
+                );
+                self.swap_chain.Present(0, DXGI_PRESENT(0)).ok().ok()?;
+                self.prev_dirty.clear();
+                self.needs_full = true;
+                u64::from(stride) * u64::from(h)
+            } else {
+                let bytes = match flip_upload_rects(damage, &self.prev_dirty, self.needs_full, w, h)
+                {
+                    None => {
                         self.context.UpdateSubresource(
                             &backbuffer,
                             0,
-                            Some(&target),
-                            pixels[origin..].as_ptr().cast(),
+                            None,
+                            pixels.as_ptr().cast(),
                             stride,
                             0,
                         );
-                        bytes += rect.area() * 4;
+                        self.swap_chain.Present(0, DXGI_PRESENT(0)).ok().ok()?;
+                        self.prev_dirty = vec![PixelRect { x: 0, y: 0, w, h }];
+                        u64::from(stride) * u64::from(h)
                     }
-                    let mut dirty: Vec<RECT> = damage
-                        .dirty
-                        .iter()
-                        .map(|r| RECT {
-                            left: r.x as i32,
-                            top: r.y as i32,
-                            right: (r.x + r.w) as i32,
-                            bottom: (r.y + r.h) as i32,
-                        })
-                        .collect();
-                    let params = DXGI_PRESENT_PARAMETERS {
-                        DirtyRectsCount: dirty.len() as u32,
-                        pDirtyRects: dirty.as_mut_ptr(),
-                        pScrollRect: null_mut(),
-                        pScrollOffset: null_mut(),
-                    };
-                    self.swap_chain
-                        .Present1(0, DXGI_PRESENT(0), &params)
-                        .ok()
-                        .ok()?;
-                    self.prev_dirty.clone_from(&damage.dirty);
-                    bytes
-                }
+                    Some(uploads) => {
+                        let mut bytes = 0;
+                        for rect in &uploads {
+                            let target = D3D11_BOX {
+                                left: rect.x,
+                                top: rect.y,
+                                front: 0,
+                                right: rect.x + rect.w,
+                                bottom: rect.y + rect.h,
+                                back: 1,
+                            };
+                            let origin = (rect.y as usize * w as usize + rect.x as usize) * 4;
+                            self.context.UpdateSubresource(
+                                &backbuffer,
+                                0,
+                                Some(&target),
+                                pixels[origin..].as_ptr().cast(),
+                                stride,
+                                0,
+                            );
+                            bytes += rect.area() * 4;
+                        }
+                        let mut dirty: Vec<RECT> = damage
+                            .dirty
+                            .iter()
+                            .map(|r| RECT {
+                                left: r.x as i32,
+                                top: r.y as i32,
+                                right: (r.x + r.w) as i32,
+                                bottom: (r.y + r.h) as i32,
+                            })
+                            .collect();
+                        let params = DXGI_PRESENT_PARAMETERS {
+                            DirtyRectsCount: dirty.len() as u32,
+                            pDirtyRects: dirty.as_mut_ptr(),
+                            pScrollRect: null_mut(),
+                            pScrollOffset: null_mut(),
+                        };
+                        self.swap_chain
+                            .Present1(0, DXGI_PRESENT(0), &params)
+                            .ok()
+                            .ok()?;
+                        self.prev_dirty.clone_from(&damage.dirty);
+                        bytes
+                    }
+                };
+                self.needs_full = false;
+                bytes
             };
-            self.needs_full = false;
             self.dcomp.Commit().ok()?;
             Some(uploaded)
         }
@@ -524,8 +640,10 @@ impl Compositor {
             if let Some(surface) = self.dcomp.as_mut() {
                 // Keep Mica/Acrylic transparent (`DXGI_ALPHA_MODE_PREMULTIPLIED`
                 // over DWM). Composite when `Material::Shader` has baked window
-                // pixels ready in `theme::ground`, or when no DWM/shader ground
-                // is active (solid windows and modal dialogs) over `opaque_backdrop`.
+                // pixels ready in `theme::ground`, or whenever no DWM system
+                // material is active (solid windows, modal dialogs, and
+                // `Material::Shader` before its first bake completes) over
+                // `opaque_backdrop`.
                 let upload_pixels = resolve_dcomp_upload_pixels(
                     hwnd,
                     fw,
@@ -534,7 +652,8 @@ impl Compositor {
                     self.opaque_backdrop,
                     &mut self.blit_scratch,
                 );
-                surface.present(fw, fh, upload_pixels, &damage)
+                let clear_rgba = dcomp_clear_rgba(hwnd, self.opaque_backdrop);
+                surface.present(hwnd, fw, fh, upload_pixels, &damage, clear_rgba)
             } else {
                 None
             }
@@ -837,12 +956,13 @@ fn composite_premul_over_backdrop(
 ///
 /// - When `Material::Shader` has baked window pixels ready in `theme::ground`,
 ///   composite premultiplied `pixels` over the baked shader backdrop.
-/// - When `theme::ground::current(hwnd).is_none()` (solid-backdrop windows and
-///   modal dialogs) and `opaque_backdrop` is configured, composite premultiplied
-///   `pixels` over `opaque_backdrop` so transparent areas never expose an
-///   un-erased Win32 surface.
+/// - When no DWM system material (`Mica` / `MicaAlt` / `Acrylic`) is active
+///   (solid-backdrop windows, modal dialogs, and `Material::Shader` before its
+///   first bake completes) and `opaque_backdrop` is configured, composite
+///   premultiplied `pixels` over `opaque_backdrop` so transparent areas never
+///   flash white or expose an un-erased Win32 surface.
 /// - When a DWM system material (`Mica` / `MicaAlt` / `Acrylic`) is active
-///   (`theme::ground::current(hwnd).is_some()`), return `pixels` unchanged so
+///   (`material.system()`), return `pixels` unchanged so
 ///   `DXGI_ALPHA_MODE_PREMULTIPLIED` lets the DWM backdrop show through cleanly.
 fn resolve_dcomp_upload_pixels<'a>(
     hwnd: HWND,
@@ -857,7 +977,9 @@ fn resolve_dcomp_upload_pixels<'a>(
     {
         return scratch.as_slice();
     }
-    if crate::theme::ground::current(hwnd).is_none()
+    let is_system_material =
+        crate::theme::ground::current(hwnd).is_some_and(|(material, _)| material.system());
+    if !is_system_material
         && let Some(bgr) = opaque_backdrop
         && composite_premul_over_backdrop(fw, fh, pixels, &ChildBackdrop::Solid(bgr), scratch)
     {
@@ -1340,6 +1462,118 @@ mod tests {
         comp.present(window.0, &mut scene, 16, 16, 1.0).unwrap();
         assert_eq!(comp.blit_scratch.len(), 16 * 16 * 4);
         assert_eq!(&comp.blit_scratch[0..4], &[0x28, 0x1D, 0x1A, 0xFF]);
+
+        ground::forget(window.0);
+    }
+
+    #[test]
+    fn resolve_dcomp_upload_pixels_composites_unbaked_shader_over_opaque_backdrop() {
+        use crate::backdrop::Material;
+        use crate::raster::Pixels;
+        use crate::theme::ground;
+
+        crate::window::register_test_class();
+        let window = crate::window::create_window("comp-unbaked-shader").unwrap();
+        // SAFETY: Resize test HWND to a known non-empty client area on this thread.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::MoveWindow(window.0, 0, 0, 64, 64, 0);
+        }
+
+        // 2x1 premultiplied frame: transparent pixel + opaque green pixel.
+        let premul = [0u8, 0, 0, 0, 0x30, 0xA0, 0x10, 0xFF];
+        let dark_bgr = [0x20u8, 0x20, 0x20];
+        let mut scratch = Vec::new();
+
+        // Switch to `Material::Shader` before baking completes (`image: None`):
+        // must composite over `opaque_backdrop` with alpha=255 so no white flash
+        // is uploaded to DirectComposition.
+        ground::apply(window.0, Some((Material::Shader, 0x0020_2020)));
+        assert!(!ground::baked(window.0));
+        let unbaked =
+            resolve_dcomp_upload_pixels(window.0, 2, 1, &premul, Some(dark_bgr), &mut scratch);
+        assert_eq!(
+            unbaked,
+            &[0x20, 0x20, 0x20, 0xFF, 0x30, 0xA0, 0x10, 0xFF],
+            "unbaked Material::Shader must composite over opaque_backdrop, not upload alpha=0"
+        );
+
+        // Once shader baking finishes, upload composites over the baked shader pixels.
+        let baked = Pixels {
+            width: 2,
+            height: 1,
+            bgra: vec![0x44, 0x55, 0x66, 0xFF, 0x11, 0x22, 0x33, 0xFF],
+        };
+        ground::set_image(window.0, Some(&baked));
+        let with_shader =
+            resolve_dcomp_upload_pixels(window.0, 2, 1, &premul, Some(dark_bgr), &mut scratch);
+        assert_eq!(
+            with_shader,
+            &[0x44, 0x55, 0x66, 0xFF, 0x30, 0xA0, 0x10, 0xFF],
+            "baked Material::Shader must composite over baked shader pixels"
+        );
+
+        ground::forget(window.0);
+    }
+
+    #[test]
+    fn interactive_sizing_holds_swap_chain_size_until_exit_and_clears_by_material() {
+        use crate::backdrop::Material;
+        use crate::theme::ground;
+        use host_scene::{NodeId, NodeKind};
+
+        crate::window::register_test_class();
+        let window = crate::window::create_window("comp-interactive-shrink").unwrap();
+        // SAFETY: Resize test HWND to a known non-empty client area on this thread.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::MoveWindow(window.0, 0, 0, 120, 120, 0);
+        }
+
+        let dark_bgr = [0x20u8, 0x18, 0x10];
+        ground::apply(window.0, None);
+        assert_eq!(
+            dcomp_clear_rgba(window.0, Some(dark_bgr)),
+            [
+                0x10 as f32 / 255.0,
+                0x18 as f32 / 255.0,
+                0x20 as f32 / 255.0,
+                1.0
+            ]
+        );
+        ground::apply(window.0, Some((Material::Mica, 0x0020_2020)));
+        assert_eq!(
+            dcomp_clear_rgba(window.0, Some(dark_bgr)),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+        ground::apply(window.0, None);
+
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        scene.create_node(root, NodeKind::Box);
+        scene.set_attr(root, "layout-w", "100%");
+        scene.set_attr(root, "layout-h", "100%");
+        scene.set_root(Some(root));
+
+        let mut comp = Compositor::new(true);
+        comp.set_hwnd(window.0);
+        comp.set_opaque_backdrop(Some(dark_bgr));
+        comp.present(window.0, &mut scene, 64, 64, 1.0).unwrap();
+        if let Some(surface) = comp.dcomp.as_ref() {
+            assert_eq!((surface.width, surface.height), (64, 64));
+
+            // Shrinking during interactive drag keeps the swap chain at 64x64.
+            assert!(set_interactive_sizing(window.0, true));
+            comp.present(window.0, &mut scene, 32, 40, 1.0).unwrap();
+            let surface = comp.dcomp.as_ref().unwrap();
+            assert_eq!((surface.width, surface.height), (64, 64));
+
+            // Exiting interactive drag shrinks the swap chain back down to 32x40.
+            assert!(set_interactive_sizing(window.0, false));
+            comp.present(window.0, &mut scene, 32, 40, 1.0).unwrap();
+            let surface = comp.dcomp.as_ref().unwrap();
+            assert_eq!((surface.width, surface.height), (32, 40));
+        } else {
+            let _ = set_interactive_sizing(window.0, false);
+        }
 
         ground::forget(window.0);
     }

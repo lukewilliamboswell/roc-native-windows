@@ -47,12 +47,18 @@ initial = {
 initial_breakpoint_value : Dashboard.Breakpoint
 initial_breakpoint_value = Expanded
 
+BoundsPreset : [UnboundedPreset, Min640x480Preset, CompactRangePreset]
+
+initial_bounds_preset : BoundsPreset
+initial_bounds_preset = UnboundedPreset
+
 store = Engine.store(
 	Personalisation,
 	{
 		choices: Engine.cell(initial),
 		saved: Engine.cell(initial),
 		breakpoint: Engine.cell(initial_breakpoint_value),
+		bounds_preset: Engine.cell(initial_bounds_preset),
 		status: Engine.cell(""),
 		previews: Engine.cell(Bool.True),
 		notifications: Engine.cell(Bool.True),
@@ -113,6 +119,34 @@ breakpoint_label = |bp| match bp {
 	Medium => "Medium (640-1007 DIP)"
 	Expanded => "Expanded (1008-1439 DIP)"
 	Wide => "Wide (>= 1440 DIP)"
+}
+
+min_bounds_for : BoundsPreset -> Ui.WindowBounds
+min_bounds_for = |preset| match preset {
+	UnboundedPreset => Unbounded
+	Min640x480Preset => Constrained({ width: Dip(640), height: Dip(480) })
+	CompactRangePreset => Constrained({ width: Dip(480), height: Dip(360) })
+}
+
+max_bounds_for : BoundsPreset -> Ui.WindowBounds
+max_bounds_for = |preset| match preset {
+	UnboundedPreset => Unbounded
+	Min640x480Preset => Unbounded
+	CompactRangePreset => Constrained({ width: Dip(800), height: Dip(600) })
+}
+
+bounds_preset_label : BoundsPreset -> Str
+bounds_preset_label = |preset| match preset {
+	UnboundedPreset => "Unbounded"
+	Min640x480Preset => "Min 640×480"
+	CompactRangePreset => "Compact 480×360..800×600"
+}
+
+bounds_preset_summary : BoundsPreset -> Str
+bounds_preset_summary = |preset| match preset {
+	UnboundedPreset => "Active bounds: Unbounded (free resize)"
+	Min640x480Preset => "Active bounds: Min 640×480 DIP (max unconstrained)"
+	CompactRangePreset => "Active bounds: 480×360 .. 800×600 DIP (re-clamps live)"
 }
 
 border_for : Choices -> [SystemBorder, AccentBorder, CustomBorder(Ui.Rgb), NoBorder]
@@ -249,11 +283,14 @@ view : Dashboard.Breakpoint -> Elem(Engine.StoreRoot(_))
 view = |initial_bp| {
 	choices = cells.choices.signal()
 	breakpoint = cells.breakpoint.signal()
+	bounds_preset = cells.bounds_preset.signal()
 	density_sig = choices.map(|c| c.density)
 	Ui.window(
 		{
 			appearance: choices.map(appearance_for),
 			title: Engine.const(Title("Appearance")),
+			min_size: bounds_preset.map(min_bounds_for),
+			max_size: bounds_preset.map(max_bounds_for),
 			status_bar: StatusBar(
 				Dashboard.status_bar({
 					text: choices.map(|c| "Theme: ${Themes.find(c.theme).label}"),
@@ -304,6 +341,7 @@ view = |initial_bp| {
 						],
 					),
 					Ui.hstack(design.columns, [controls(), preview()]),
+					window_bounds_card(),
 					density_comparison_card(),
 					Ui.grid(
 						design.surfaces,
@@ -763,6 +801,41 @@ setting = |control, hint| Ui.vstack(design.setting, [control, Ui.text_with(Engin
 sample_surface : Str, Str -> Elem(ctx)
 sample_surface = |name, detail| Ui.vstack(design.setting, [Ui.text_with(Engine.const(name), design.section), Ui.text_with(Engine.const(detail), design.hint)])
 
+window_bounds_card : () -> Elem(Engine.StoreRoot(_))
+window_bounds_card = || {
+	preset = cells.bounds_preset.signal()
+	preset_button = |label, value, emphasis|
+		Ui.button(
+			Engine.const(label),
+			{
+				emphasis,
+				on_press: Engine.handle(|_| [cells.bounds_preset.set(value), cells.status.set("Window size bounds: ${label}.")]),
+			},
+		)
+	card([
+		Ui.hstack(
+			design.header_between,
+			[
+				Ui.text_with("Window Size Bounds", design.section),
+				Ui.badge(preset.map(bounds_preset_label), { tone: Engine.const(Accent) }),
+			],
+		),
+		Ui.text_with(
+			"Switch reactive min_size and max_size constraints on this window to exercise WM_GETMINMAXINFO and live re-clamping.",
+			design.hint,
+		),
+		Ui.text_with(preset.map(bounds_preset_summary), design.hint),
+		Ui.wrap(
+			design.wrap_row,
+			[
+				preset_button("Unbounded", UnboundedPreset, Subtle),
+				preset_button("Min 640×480", Min640x480Preset, Standard),
+				preset_button("Compact 480×360..800×600", CompactRangePreset, Accent),
+			],
+		),
+	])
+}
+
 density_comparison_card : () -> Elem(Engine.StoreRoot(_))
 density_comparison_card = || {
 	scope_on = cells.scope_checked.signal()
@@ -794,8 +867,8 @@ density_scope_tile = |density, heading, caption, checked|
 				[
 					Ui.text_with(Engine.const(heading), design.section),
 					Ui.text_with(Engine.const(caption), design.hint),
-					Ui.hstack(
-						design.row,
+					Ui.wrap(
+						design.wrap_row,
 						[
 							Ui.button(
 								Engine.const("${heading} button"),
@@ -898,3 +971,16 @@ expect !matches_filter("histogram", icons_keywords)
 expect matches_filter("histogram", range_keywords)
 expect !any_section_matches("nonexistent-widget")
 expect saved_summary({ ..initial, mode: "dark", theme: "library", backdrop: "mica" }) == "Saved Library (Dark, Mica)."
+expect match min_bounds_for(UnboundedPreset) {
+	Unbounded => Bool.True
+	_ => Bool.False
+}
+expect match min_bounds_for(Min640x480Preset) {
+	Constrained({ width: Dip(640), height: Dip(480) }) => Bool.True
+	_ => Bool.False
+}
+expect match max_bounds_for(CompactRangePreset) {
+	Constrained({ width: Dip(800), height: Dip(600) }) => Bool.True
+	_ => Bool.False
+}
+expect bounds_preset_label(CompactRangePreset) == "Compact 480×360..800×600"

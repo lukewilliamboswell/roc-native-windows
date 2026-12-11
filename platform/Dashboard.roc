@@ -365,6 +365,9 @@ Dashboard := [].{
 							fill_token: "@subtle.transparent",
 							hover_fill: "@subtle.secondary",
 							pressed_fill: "@subtle.tertiary",
+							border_token: "@subtle.transparent",
+							focus_border: "@stroke.focus.outer",
+							border_width: Uniform(1.0),
 							radius: 4.0,
 							cursor: Pointer,
 						},
@@ -677,6 +680,9 @@ Dashboard := [].{
 											fill_token: "@subtle.transparent",
 											hover_fill: "@subtle.secondary",
 											pressed_fill: "@subtle.tertiary",
+											border_token: "@subtle.transparent",
+											focus_border: "@stroke.focus.outer",
+											border_width: Uniform(1.0),
 											radius: 4.0,
 											cursor: Pointer,
 										},
@@ -742,6 +748,9 @@ Dashboard := [].{
 										fill_token: "@subtle.transparent",
 										hover_fill: "@subtle.secondary",
 										pressed_fill: "@subtle.tertiary",
+										border_token: "@subtle.transparent",
+										focus_border: "@stroke.focus.outer",
+										border_width: Uniform(1.0),
 										radius: 4.0,
 										cursor: Pointer,
 									},
@@ -785,6 +794,9 @@ Dashboard := [].{
 															fill_token: "@subtle.transparent",
 															hover_fill: "@menu.item.hover",
 															pressed_fill: "@menu.item.pressed",
+															border_token: "@subtle.transparent",
+															focus_border: "@stroke.focus.outer",
+															border_width: Uniform(1.0),
 															radius: 4.0,
 															cursor: Pointer,
 														},
@@ -892,6 +904,9 @@ Dashboard := [].{
 							hover_fill: hover_tok,
 							pressed_fill: press_tok,
 							disabled_fill: "@control.disabled",
+							border_token: "@subtle.transparent",
+							focus_border: "@stroke.focus.outer",
+							border_width: Uniform(1.0),
 							cursor: Pointer,
 						},
 						a11y: Primitive.A11y.{ role: Role(Button) },
@@ -943,6 +958,9 @@ Dashboard := [].{
 							hover_fill: hover_tok,
 							pressed_fill: press_tok,
 							disabled_fill: "@control.disabled",
+							border_token: "@subtle.transparent",
+							focus_border: "@stroke.focus.outer",
+							border_width: Uniform(1.0),
 							cursor: Pointer,
 						},
 						a11y: Primitive.A11y.{ role: Role(Button) },
@@ -1007,13 +1025,6 @@ Dashboard := [].{
 			{ checked: props.checked, enabled: props.enabled }.Engine.Signal,
 			|{ checked, enabled }, _| if (enabled) !checked else checked,
 		)
-		on_key = props.on_toggle.from_payload_by(
-			{ checked: props.checked, enabled: props.enabled }.Engine.Signal,
-			|{ checked, enabled }, ev| match ev {
-				Ok(key_ev) if enabled and (key_ev.key == "Enter" or key_ev.key == " " or key_ev.key == "Space") => !checked
-				_ => checked
-			},
-		)
 		unchecked_fill = match props.emphasis {
 			Standard => "@control.default"
 			Subtle => "@subtle.transparent"
@@ -1028,7 +1039,7 @@ Dashboard := [].{
 		}
 		unchecked_border = match props.emphasis {
 			Standard => "@stroke.control.default"
-			Subtle => ""
+			Subtle => "@subtle.transparent"
 		}
 		fill_sig = props.checked.map(|c| if (c) "@accent.default" else unchecked_fill)
 		hover_sig = props.checked.map(|c| if (c) "@accent.secondary" else unchecked_hover)
@@ -1047,7 +1058,8 @@ Dashboard := [].{
 					pad_token: "@space.pad-y,@space.pad-x",
 				},
 				paint: Primitive.Paint.{
-					border_width: Uniform(if (props.emphasis == Standard) 1.0 else 0.0),
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
 					radius: 4.0,
 					cursor: Pointer,
 				},
@@ -1055,14 +1067,13 @@ Dashboard := [].{
 				input: {
 					focusable: FocusableS(props.enabled),
 					on_click: OnClick(on_click),
-					on_key_down: Handle(on_key),
 				},
 				extra_attrs: [
 					Engine.attr("spec-kind", "toggle-button"),
 					Engine.attr_s("fill", fill_sig),
 					Engine.attr_s("hover-fill", hover_sig),
 					Engine.attr_s("pressed-fill", press_sig),
-					Engine.attr_presence("border-color", border_sig.map(|b| if (b.is_empty()) Absent else Present(b))),
+					Engine.attr_s("border-color", border_sig),
 					Engine.attr_s("a11y-name", title),
 					Engine.attr_s("a11y-checked", props.checked.map(bool_word)),
 					Engine.attr_s("a11y-disabled", props.enabled.map(|en| bool_word(!en))),
@@ -1308,6 +1319,9 @@ Dashboard := [].{
 											fill_token: "@subtle.transparent",
 											hover_fill: "@subtle.secondary",
 											pressed_fill: "@subtle.tertiary",
+											border_token: "@subtle.transparent",
+											focus_border: "@stroke.focus.outer",
+											border_width: Uniform(1.0),
 											radius: 4.0,
 											cursor: Pointer,
 										},
@@ -1516,6 +1530,23 @@ Dashboard := [].{
 		fresh_map(sorted, |entry| entry.cmd)
 	}
 
+	## True when `key_ev` is the `Ctrl+K` command-palette toggle shortcut.
+	is_palette_toggle_key : Primitive.KeyEvent -> Bool
+	is_palette_toggle_key = |key_ev|
+		(key_ev.key == "k" or key_ev.key == "K")
+			and key_ev.mods.ctrl
+			and !key_ev.mods.alt
+			and !key_ev.mods.meta
+
+	## Whether a key press inside an open [Dashboard.command_palette] should
+	## close the palette (`Enter` with results, `Escape` on an empty query, or
+	## `Ctrl+K` when `register_shortcut` is `True`).
+	palette_key_closes : Bool, Str, U64, Primitive.KeyEvent -> Bool
+	palette_key_closes = |register_shortcut, query, count, key_ev|
+		(register_shortcut and Dashboard.is_palette_toggle_key(key_ev))
+			or (key_ev.key == "Enter" and count > 0)
+			or (key_ev.key == "Escape" and query.is_empty())
+
 	## Modal fuzzy-search command palette toggled by `Ctrl+K` (when
 	## `register_shortcut` is `True`), with keyboard result navigation and live
 	## screen-reader result-count announcements (`a11y-announce`).
@@ -1588,6 +1619,7 @@ Dashboard := [].{
 				on_key_local = local.set_value_by(
 					count_sig,
 					|s, count, ev| match ev {
+						Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_toggle_key(key_ev) => { query: "", active: 0 }
 						Ok(key_ev) if key_ev.key == "ArrowDown" and count > 0 => { ..s, active: (s.active + 1) % count }
 						Ok(key_ev) if key_ev.key == "ArrowUp" and count > 0 => { ..s, active: if (s.active == 0) count - 1 else s.active - 1 }
 						Ok(key_ev) if key_ev.key == "Escape" and !s.query.is_empty() => { query: "", active: 0 }
@@ -1609,10 +1641,23 @@ Dashboard := [].{
 				on_key_close = on_open_l.from_payload_by(
 					{ query: query_sig, count: count_sig }.Engine.Signal,
 					|{ query, count }, ev| match ev {
-						Ok(key_ev) if key_ev.key == "Enter" and count > 0 => Bool.False
-						Ok(key_ev) if key_ev.key == "Escape" and query.is_empty() => Bool.False
+						Ok(key_ev) if Dashboard.palette_key_closes(props.register_shortcut, query, count, key_ev) => Bool.False
 						_ => Bool.True
 					},
+				)
+				on_palette_key = local.set_value(
+					|s, ev| match ev {
+						Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_toggle_key(key_ev) => { query: "", active: 0 }
+						_ => s
+					},
+				).also(
+					on_open_l.from_payload_by(
+						Engine.const({}),
+						|_, ev| match ev {
+							Ok(key_ev) if props.register_shortcut and Dashboard.is_palette_toggle_key(key_ev) => Bool.False
+							_ => Bool.True
+						},
+					),
 				)
 
 				search_row = Primitive.static_box(
@@ -1690,6 +1735,9 @@ Dashboard := [].{
 											paint: Primitive.Paint.{
 												hover_fill: "@menu.item.hover",
 												pressed_fill: "@menu.item.pressed",
+												border_token: "@subtle.transparent",
+												focus_border: "@stroke.focus.outer",
+												border_width: Uniform(1.0),
 												radius: 4.0,
 												cursor: Pointer,
 											},
@@ -1783,6 +1831,7 @@ Dashboard := [].{
 					Primitive.static_box(
 						{
 							layout: Primitive.Layout.{ dir: Column, align: Stretch, gap: 6.0, w: Pct(100.0) },
+							input: { on_key_down: Handle(on_palette_key) },
 							extra_attrs: [Engine.attr("spec-kind", "command-palette")],
 						},
 						[
@@ -2819,6 +2868,7 @@ Dashboard := [].{
 					fill_token: "@card.default",
 					hover_fill,
 					border_token: "@stroke.card.default",
+					focus_border: "@stroke.focus.outer",
 					border_width: Uniform(1.0),
 					radius: 8.0,
 					cursor,
@@ -3281,7 +3331,8 @@ Dashboard := [].{
 							grow: if (props.equal_width) 1.0 else 0.0,
 						},
 						paint: Primitive.Paint.{
-							hover_fill: "@subtle.secondary",
+							focus_border: "@stroke.focus.outer",
+							border_width: Uniform(1.0),
 							radius: 4.0,
 							cursor: Pointer,
 						},
@@ -3298,8 +3349,9 @@ Dashboard := [].{
 						extra_attrs: [
 							Engine.attr("spec-kind", "segment-item"),
 							Engine.attr_s("fill", is_sel.map(|s| if (s) "@control.solid" else "@subtle.transparent")),
-							Engine.attr_presence("border-color", is_sel.map(|s| if (s) Present("@stroke.control.default") else Absent)),
-							Engine.attr_s("border-width", is_sel.map(|s| if (s) "1" else "0")),
+							Engine.attr_s("hover-fill", is_sel.map(|s| if (s) "@control.secondary" else "@subtle.secondary")),
+							Engine.attr_s("pressed-fill", is_sel.map(|s| if (s) "@control.tertiary" else "@subtle.tertiary")),
+							Engine.attr_s("border-color", is_sel.map(|s| if (s) "@stroke.control.default" else "@subtle.transparent")),
 							Engine.attr_s("a11y-name", item.label),
 							Engine.attr_s("a11y-checked", is_sel.map(bool_word)),
 							Engine.attr_s("a11y-disabled", item.enabled.map(|en| bool_word(!en))),
@@ -3399,6 +3451,7 @@ Dashboard := [].{
 							pad_token: "0,@space.pad-x",
 						},
 						paint: Primitive.Paint.{
+							focus_border: "@stroke.focus.outer",
 							border_width: Uniform(1.0),
 							radius: 14.0,
 							cursor: Pointer,
@@ -3451,6 +3504,7 @@ Dashboard := [].{
 						paint: Primitive.Paint.{
 							fill_token: "@control.default",
 							border_token: "@stroke.control.default",
+							focus_border: "@stroke.focus.outer",
 							border_width: Uniform(1.0),
 							radius: 14.0,
 						},
@@ -3477,6 +3531,9 @@ Dashboard := [].{
 								paint: Primitive.Paint.{
 									fill_token: "@subtle.transparent",
 									hover_fill: "@subtle.secondary",
+									border_token: "@subtle.transparent",
+									focus_border: "@stroke.focus.outer",
+									border_width: Uniform(1.0),
 									radius: 9.0,
 									cursor: Pointer,
 								},
@@ -3705,6 +3762,9 @@ Dashboard := [].{
 					hover_fill: "@subtle.secondary",
 					pressed_fill: "@subtle.tertiary",
 					disabled_fill: "@subtle.disabled",
+					border_token: "@subtle.transparent",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
 					radius: 4.0,
 					cursor: Pointer,
 				},
@@ -3804,7 +3864,9 @@ Dashboard := [].{
 														pad: Primitive.Edges.{ top: 2.0, right: 6.0, bottom: 2.0, left: 6.0 },
 													},
 													paint: Primitive.Paint.{
-														hover_fill: "@subtle.secondary",
+														border_token: "@subtle.transparent",
+														focus_border: "@stroke.focus.outer",
+														border_width: Uniform(1.0),
 														radius: 4.0,
 														cursor: Pointer,
 													},
@@ -3816,6 +3878,8 @@ Dashboard := [].{
 													extra_attrs: [
 														Engine.attr("spec-kind", "pagination-page"),
 														Engine.attr_s("fill", is_cur.map(|c| if (c) "@accent.default" else "@subtle.transparent")),
+														Engine.attr_s("hover-fill", is_cur.map(|c| if (c) "@accent.secondary" else "@subtle.secondary")),
+														Engine.attr_s("pressed-fill", is_cur.map(|c| if (c) "@accent.tertiary" else "@subtle.tertiary")),
 														Engine.attr_s("a11y-name", page_num.map(|n| "Page ${n.to_str()}")),
 														Engine.attr_s("a11y-selected", is_cur.map(bool_word)),
 													],
@@ -4685,6 +4749,9 @@ icon_close_button = |a11y_name, on_click| Primitive.static_box(
 			fill_token: "@subtle.transparent",
 			hover_fill: "@subtle.secondary",
 			pressed_fill: "@subtle.tertiary",
+			border_token: "@subtle.transparent",
+			focus_border: "@stroke.focus.outer",
+			border_width: Uniform(1.0),
 			radius: 4.0,
 			cursor: Pointer,
 		},
@@ -4876,6 +4943,9 @@ nav_item_view = |item, selected, on_select, compact, overlay_close| {
 				paint: Primitive.Paint.{
 					hover_fill: "@subtle.secondary",
 					pressed_fill: "@subtle.tertiary",
+					border_token: "@subtle.transparent",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
 					radius: 4.0,
 					cursor: Pointer,
 				},
@@ -4912,6 +4982,9 @@ nav_item_view = |item, selected, on_select, compact, overlay_close| {
 				paint: Primitive.Paint.{
 					hover_fill: "@subtle.secondary",
 					pressed_fill: "@subtle.tertiary",
+					border_token: "@subtle.transparent",
+					focus_border: "@stroke.focus.outer",
+					border_width: Uniform(1.0),
 					radius: 4.0,
 					cursor: Pointer,
 				},
@@ -5000,6 +5073,9 @@ nav_items_state = |entries, selected, on_select, compact, _unused, overlay_close
 									fill_token: "@subtle.transparent",
 									hover_fill: "@subtle.secondary",
 									pressed_fill: "@subtle.tertiary",
+									border_token: "@subtle.transparent",
+									focus_border: "@stroke.focus.outer",
+									border_width: Uniform(1.0),
 									radius: 4.0,
 									cursor: Pointer,
 								},
@@ -5053,6 +5129,9 @@ nav_items_state = |entries, selected, on_select, compact, _unused, overlay_close
 									fill_token: "@subtle.transparent",
 									hover_fill: "@subtle.secondary",
 									pressed_fill: "@subtle.tertiary",
+									border_token: "@subtle.transparent",
+									focus_border: "@stroke.focus.outer",
+									border_width: Uniform(1.0),
 									radius: 4.0,
 									cursor: Pointer,
 								},
@@ -5692,9 +5771,9 @@ render_status_part = |part| {
 		|| Ui.badge(part.badge, { tone: part.tone }),
 		|| Ui.empty(),
 	)
-	(pane_role, pane_input, hover_fill, press_fill, cursor) = match part.on_press {
-		StaticPane => (NoRole, Primitive.StaticInput.{}, "", "", Default)
-		OnPress(handler) => (Role(Button), Primitive.StaticInput.{ focusable: Focusable, on_click: OnClick(handler) }, "@subtle.secondary", "@subtle.tertiary", Pointer)
+	(pane_role, pane_input, hover_fill, press_fill, border_tok, border_w, focus_border, cursor) = match part.on_press {
+		StaticPane => (NoRole, Primitive.StaticInput.{}, "", "", "@stroke.divider", PerEdge(Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 1.0 }), "", Default)
+		OnPress(handler) => (Role(Button), Primitive.StaticInput.{ focusable: Focusable, on_click: OnClick(handler) }, "@subtle.secondary", "@subtle.tertiary", "@subtle.transparent", Uniform(1.0), "@stroke.focus.outer", Pointer)
 	}
 	pane = Primitive.static_box(
 		{
@@ -5710,8 +5789,9 @@ render_status_part = |part| {
 				fill_token: "@subtle.transparent",
 				hover_fill,
 				pressed_fill: press_fill,
-				border_token: "@stroke.divider",
-				border_width: PerEdge(Primitive.Edges.{ top: 0.0, right: 0.0, bottom: 0.0, left: 1.0 }),
+				border_token: border_tok,
+				focus_border,
+				border_width: border_w,
 				radius: 3.0,
 				clip: Bool.True,
 				cursor,
@@ -6098,4 +6178,66 @@ expect {
 		),
 	)
 	Engine.mounts(prog) > 0
+}
+
+## `Ctrl+K` closes an open `Dashboard.command_palette` when `register_shortcut` is enabled,
+## and `toggle_button` / `split_button` / `pagination_bar` / `segmented_control` mount cleanly.
+expect {
+	ctrl_k_lower = Primitive.KeyEvent.{ key: "k", mods: Primitive.KeyMods.{ ctrl: Bool.True } }
+	ctrl_k_upper = Primitive.KeyEvent.{ key: "K", mods: Primitive.KeyMods.{ ctrl: Bool.True } }
+	plain_k = Primitive.KeyEvent.{ key: "k", mods: Primitive.KeyMods.{} }
+	ctrl_alt_k = Primitive.KeyEvent.{ key: "k", mods: Primitive.KeyMods.{ ctrl: Bool.True, alt: Bool.True } }
+	esc_key = Primitive.KeyEvent.{ key: "Escape", mods: Primitive.KeyMods.{} }
+	enter_key = Primitive.KeyEvent.{ key: "Enter", mods: Primitive.KeyMods.{} }
+
+	prog = Engine.program(
+		|| Engine.state(
+			{ checked: Bool.True, open: Bool.True, page: 2.U32 },
+			|st| {
+				sig = st.signal()
+				set_checked = st.set_value(|s, c| { ..s, checked: c })
+				set_open = st.set_value(|s, o| { ..s, open: o })
+				set_page = st.set_value(|s, p| { ..s, page: p })
+				noop_click = st.set_value(|s, _| s)
+				noop_str = st.set_value(|s, _| s)
+				Primitive.static_box(
+					{ layout: Primitive.Layout.{ dir: Column } },
+					[
+						Dashboard.toggle_button(
+							Engine.const("Pin"),
+							{ checked: sig.map(|s| s.checked), on_toggle: set_checked, emphasis: Subtle },
+						),
+						Dashboard.split_button(
+							Engine.const("Deploy"),
+							{ on_press: noop_click, emphasis: Accent, items: [] },
+						),
+						Dashboard.pagination_bar({
+							page: sig.map(|s| s.page),
+							page_size: Engine.const(10),
+							total_items: Engine.const(50),
+							on_page_change: set_page,
+						}),
+						Dashboard.command_palette({
+							open: sig.map(|s| s.open),
+							on_open_change: set_open,
+							commands: Engine.const([{ key: "run", title: "Run" }]),
+							on_execute: noop_str,
+						}),
+					],
+				)
+			},
+		),
+	)
+
+	Dashboard.is_palette_toggle_key(ctrl_k_lower)
+		and Dashboard.is_palette_toggle_key(ctrl_k_upper)
+		and !Dashboard.is_palette_toggle_key(plain_k)
+		and !Dashboard.is_palette_toggle_key(ctrl_alt_k)
+		and Dashboard.palette_key_closes(Bool.True, "query", 0, ctrl_k_lower)
+		and !Dashboard.palette_key_closes(Bool.False, "query", 0, ctrl_k_lower)
+		and Dashboard.palette_key_closes(Bool.True, "", 0, esc_key)
+		and !Dashboard.palette_key_closes(Bool.True, "abc", 1, esc_key)
+		and Dashboard.palette_key_closes(Bool.True, "abc", 1, enter_key)
+		and !Dashboard.palette_key_closes(Bool.True, "abc", 0, enter_key)
+		and Engine.mounts(prog) > 0
 }

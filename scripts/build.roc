@@ -19,10 +19,12 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-# `bench` is the host benchmark app (scripts/bench.roc). It is checked and
-# built with the examples but not shipped or listed in the README. Its
-# scenarios run only through the local `bench` task, never in test-native.
-examples = ["starter", "counter", "todos", "workers", "files", "http", "appearance", "variants", "programs", "tcp", "graphics", "fluent", "bench"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history"]
+
+# The host benchmark app (scripts/bench.roc). It is checked and built for x64
+# alongside the examples, never shipped, and its scenarios run only through the
+# local `bench` task.
+bench_app = "bench/app"
 
 # Specs that need a build variant other than release: the app, the spec
 # folder and the variant. The TCP example's recorded specs talk to its dev
@@ -31,7 +33,15 @@ variant_specs = [("examples/tcp", "tests/dev", "dev")]
 
 # Apps that exist only for their specs: checked, built and run with the
 # examples, never shipped. `cmd-ungranted` uses `Cmd` without the grant.
-test_apps = ["tests/native-input", "tests/cmd-ungranted", "tests/desktop-features"]
+test_apps = [
+	"tests/native-input",
+	"tests/cmd-ungranted",
+	"tests/desktop-features",
+	"tests/variants-fixture",
+	"tests/cmd-app",
+	"tests/workers-fixture",
+	"tests/todos-fixture",
+]
 
 windows_targets = [
 	{ roc: "x64mingw", rust: "x86_64-pc-windows-gnullvm", zig: "x86_64-windows-gnu" },
@@ -343,9 +353,6 @@ run_example! = |roc, options| {
 			SkipHost => require_target_inputs(target.roc, missing_target_inputs!(target.roc, target_inputs))?
 		}
 	}
-	if options.name == "programs" {
-		cmd_tool!("x86_64-windows-gnu")?
-	}
 	dir = "examples/${options.name}"
 	cli_args = run_cli_args(options)
 	match options.mode {
@@ -404,7 +411,7 @@ check! = |roc| {
 		.keep_oks(|path| Path.filename(path).map_ok(Path.display))
 		.keep_if(|name| name.ends_with(".roc") and name != "main.roc")
 		.map(|name| "platform/${name}")
-	step!(roc, ["fmt", "--check"].concat(platform_fmt_files).concat(["examples", "cli", "tests/forged-registration/allowed.roc"]))?
+	step!(roc, ["fmt", "--check"].concat(platform_fmt_files).concat(["examples", "cli", "${bench_app}/src", "tests/forged-registration/allowed.roc"]))?
 	for test_app in test_apps {
 		step!(roc, ["fmt", "--check", "${test_app}/src"])?
 	}
@@ -464,10 +471,15 @@ check! = |roc| {
 	cmd_tool!("x86_64-windows-gnu")?
 	for example in examples {
 		app_tool!(roc, "examples/${example}", ["test", "--check"])?
-		if can_fuzz and ["starter", "files"].contains(example) {
+		if can_fuzz and example == "files" {
 			app_tool!(roc, "examples/${example}", ["fuzz", "--check"])?
 		}
 	}
+	for star_suite in ["examples/starter/tests/star/correctness.roc", "examples/starter/tests/star/perf.roc"] {
+		step!(roc, ["check", star_suite])?
+		step!(roc, ["test", star_suite])?
+	}
+	app_tool!(roc, bench_app, ["test", "--check"])?
 	for test_app in test_apps {
 		app_tool!(roc, test_app, ["test", "--check"])?
 	}
@@ -513,7 +525,7 @@ test_native! = |roc, options, verify| {
 	native_target = if (options.contains("arm64mingw")) "aarch64-windows-gnu" else "x86_64-windows-gnu"
 	cmd_tool!(native_target)?
 	mode = if (verify) "fresh" else ""
-	for example in examples.drop_if(|name| name == "bench") {
+	for example in examples {
 		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
 	}
 	for (dir, specs, variant) in variant_specs {
@@ -561,10 +573,10 @@ stage_native! = |roc, target, out| {
 accessibility_apps = [
 	("counter", "examples/counter"),
 	("starter", "examples/starter"),
-	("todos", "examples/todos"),
+	("todos", "tests/todos-fixture"),
 	("files", "examples/files"),
 	("http", "examples/http"),
-	("workers", "examples/workers"),
+	("workers", "tests/workers-fixture"),
 	("appearance", "examples/appearance"),
 	("progress", "tests/accessibility/progress"),
 	("fluent", "examples/fluent"),
@@ -852,9 +864,12 @@ build! = |roc| {
 	}
 	cmd_tool!("x86_64-windows-gnu")?
 	for target in windows_targets {
-		# The benchmark runs only locally on x64, so it is not built for ARM64.
-		for example in examples.drop_if(|name| name == "bench" and target.roc != "x64mingw") {
+		for example in examples {
 			app_tool!(roc, "examples/${example}", ["build", "--target", target.roc, "--profile", "dev"])?
+		}
+		# The benchmark runs only locally on x64, so it is not built for ARM64.
+		if target.roc == "x64mingw" {
+			app_tool!(roc, bench_app, ["build", "--target", target.roc, "--profile", "dev"])?
 		}
 		for test_app in test_apps {
 			app_tool!(roc, test_app, ["build", "--target", target.roc, "--profile", "dev"])?
@@ -865,10 +880,12 @@ build! = |roc| {
 	# WinHTTP (`Grants.http`), one with Direct3D (`Grants.direct3d`) and one
 	# with `Cmd` (`Grants.cmd`), none of which may import TLS; and two that
 	# use `Tcp` (`Grants.tcp`), which must.
-	for example in ["starter", "http", "files", "programs", "tcp"] {
+	for example in ["starter", "http", "files", "tcp"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
+	app_tool!(roc, "tests/cmd-app", ["build", "--target", "x64mingw", "--profile", "size"])?
+	check_linked_features!("tests/cmd-app/build/x64mingw/cmd-app.exe", "cmd-app")?
 	app_tool!(roc, "tests/native-input", ["build", "--target", "x64mingw", "--profile", "size"])?
 	check_linked_features!("tests/native-input/build/x64mingw/native-input.exe", "native-input")?
 	app_tool!(roc, "tests/desktop-features", ["build", "--target", "x64mingw", "--profile", "size"])?
@@ -905,7 +922,7 @@ check_linked_features! = |path, example| {
 	if dlls.contains("winhttp.dll") != (example == "http") {
 		return Err(UnexpectedWinHttpImports(path))
 	}
-	if dlls.contains("d3d11.dll") != ["files", "workers", "bench"].contains(example) {
+	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app"].contains(example) {
 		return Err(UnexpectedD3dImports(path))
 	}
 	# Sockets and TLS are reached only from `Tcp` / `Grants.tcp` (D11): only the apps
@@ -918,11 +935,11 @@ check_linked_features! = |path, example| {
 		}
 	}
 	# Starting a process is reached only from `Grants.cmd` and
-	# `Cmd` (D11), which only the Programs example and `tests/native-input`
+	# `Cmd` (D11), which only `tests/cmd-app` and `tests/native-input`
 	# use: those two must contain them and no other app may. Its functions
 	# are in kernel32, which every app imports, so look for their names.
 	text = Str.from_utf8_lossy(bytes)
-	cmd = ["native-input", "programs"].contains(example)
+	cmd = ["native-input", "cmd-app"].contains(example)
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
 		if text.contains(name) != cmd {
 			return Err(UnexpectedProcessImports({ name, path }))
@@ -936,7 +953,7 @@ check_linked_features! = |path, example| {
 	has_tray = example == "desktop-features"
 	has_notifications = example == "desktop-features"
 	has_print = ["desktop-features", "files"].contains(example)
-	has_single_instance = ["desktop-features", "files", "programs"].contains(example)
+	has_single_instance = ["desktop-features", "files", "cmd-app"].contains(example)
 	if dlls.contains("comdlg32.dll") != has_print {
 		return Err(UnexpectedDesktopImports({ name: "comdlg32.dll", path }))
 	}
@@ -963,14 +980,12 @@ check_linked_features! = |path, example| {
 	Ok({})
 }
 
-# The Programs example runs a console tool built from examples/programs/tool with
-# the pinned Zig. It is built here, never checked in: the output path is
-# git-ignored, and every task that checks, builds or runs the examples
-# builds it first.
-# The Programs example's helper tool, built for `zig_target` and never
-# checked in.
+# The Cmd fixture runs a console tool built from tests/cmd-app/tool with
+# the pinned Zig. It is built here for `zig_target`, never checked in: the
+# output path is git-ignored, and every task that checks, builds or runs the
+# apps builds it first.
 cmd_tool! = |zig_target| {
-	step!("zig", ["cc", "-target", zig_target, "-Os", "-s", "examples/programs/tool/progress.c", "-o", "examples/programs/assets/progress.exe"])
+	step!("zig", ["cc", "-target", zig_target, "-Os", "-s", "tests/cmd-app/tool/progress.c", "-o", "tests/cmd-app/assets/progress.exe"])
 }
 
 pe_imports : List(U8), U64, U64 -> Try(List(Str), PeImportError)
@@ -1036,7 +1051,7 @@ hosts! = || {
 build_host_target! = |target| {
 	dir = "platform/targets/${target.roc}"
 	mkdir!(dir)?
-	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust])?
+	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust, "--", "-D", "warnings"])?
 	copy!("host/target/${target.rust}/release/libroc_native_windows.a", target_input_path(target.roc, "libhost.a"))?
 	resource = command("zig", ["rc", "windows.rc", "../../${target_input_path(target.roc, "windows.res")}"]).cwd(Path.utf8("host/windows"))
 	# The resource compiler resolves the manifest relative to the source's directory.

@@ -12,12 +12,19 @@ Files := [].{
 
 	## Open the native Windows file picker programmatically (for toolbar actions,
 	## menus, or keyboard shortcuts). Requires `Grants.files`.
-	pick_files : PickFilesProps -> Engine.Ask(PickFilesResult, [Unavailable, Refused])
+	pick_files : PickFilesProps -> Engine.Ask(PickFilesResult, [NotGranted, Unavailable, Refused])
 	pick_files = FilesInternal.pick_files
 
 	## Open the native Windows folder picker programmatically. Requires `Grants.files`.
-	pick_folder : {} -> Engine.Ask(PickFolderResult, [Unavailable, Refused])
+	pick_folder : {} -> Engine.Ask(PickFolderResult, [NotGranted, Unavailable, Refused])
 	pick_folder = FilesInternal.pick_folder
+
+	## Open the native Windows Save As dialog and write bytes, UTF-8 text, or
+	## an existing file handle to the user-chosen destination. Requires
+	## `Grants.files` and active user-gesture authority. Inline `Bytes` and
+	## `Text` payloads are capped at 64 MiB; `File` streams off the UI thread.
+	save_file : SaveFileProps -> Engine.Ask(SaveResult, SaveError)
+	save_file = FilesInternal.save_file
 
 	## Reopen a folder previously persisted with `Folder.bookmark`. Requires `Grants.files`.
 	open_bookmark : Bookmark -> Engine.Ask(Folder, BookmarkError)
@@ -34,8 +41,9 @@ Files := [].{
 	open_file_at = FilesInternal.open_file_at
 
 	## Request the native filesystem path of a held file.
-	## Temporary worker files and decoded rasters answer `Err(Unavailable)`.
-	file_path : Engine.File -> Engine.Ask(Str, [Unavailable, Refused])
+	## Returns `Err(NotGranted)` without `Grants.files`, and `Err(Unavailable)`
+	## for temporary worker files and decoded rasters.
+	file_path : Engine.File -> Engine.Ask(Str, [NotGranted, Unavailable, Refused])
 	file_path = FilesInternal.file_path
 
 	## In a task's job: a new builder for a file the job writes. Append to
@@ -68,6 +76,19 @@ Files := [].{
 
 	## The user either confirmed a directory or dismissed the folder picker.
 	PickFolderResult : FilesInternal.PickFolderResult
+
+	## Payload to write in `Files.save_file`: inline `Bytes` or UTF-8 `Text`
+	## (up to 64 MiB), or an existing `Engine.File` handle streamed off the UI thread.
+	SavePayload : FilesInternal.SavePayload
+
+	## Options and payload for opening the native Windows Save As dialog.
+	SaveFileProps : FilesInternal.SaveFileProps
+
+	## Outcome of `Files.save_file`: the confirmed file name and byte count, or `Cancelled`.
+	SaveResult : FilesInternal.SaveResult
+
+	## Typed failures returned by `Files.save_file`.
+	SaveError : FilesInternal.SaveError
 
 	## Result of a folder picker button (`FolderChosen(Folder)` or `FolderRefused(FolderFailure)`).
 	FolderSelection : FilesInternal.FolderSelection
@@ -144,4 +165,25 @@ Files := [].{
 	## operation answers some of them, so `?` gathers exactly the ones a
 	## job's code can meet; this names them all, for a task's error type.
 	BuildError : FileInternal.BuildError
+}
+
+## `Files.save_file` emits service kind 65 with encoded name, filters, extension, and payload.
+expect {
+	png_ok = match Files.save_file({
+		suggested_name: "series-chart.png",
+		filters: [{ label: "PNG Image", extensions: ["png"] }],
+		default_extension: Extension("png"),
+		payload: Bytes([0x89, 0x50, 0x4E, 0x47]),
+	}).sent() {
+		ServiceRequest(req) => req.kind() == 65 and !req.payload().is_empty()
+		_ => Bool.False
+	}
+	text_ok = match Files.save_file({
+		suggested_name: "export.csv",
+		payload: Text("a,b\n1,2\n"),
+	}).sent() {
+		ServiceRequest(req) => req.kind() == 65 and !req.payload().is_empty()
+		_ => Bool.False
+	}
+	png_ok and text_ok
 }

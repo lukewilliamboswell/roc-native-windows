@@ -463,7 +463,13 @@ impl Windows {
             let handle = surface.handle;
             if self.mounted.get(&surface.id) != Some(&handle) {
                 if !surface.is_dialog {
-                    size_window(handle, self.size)?;
+                    let (w, h) = with_app(|app| {
+                        Ok(app
+                            .surface
+                            .bounds(surface.id)
+                            .clamp_dip(self.size.0 as u32, self.size.1 as u32))
+                    })?;
+                    size_window(handle, (w as i32, h as i32))?;
                 }
                 if self.visible {
                     // Showing a window can synchronously send its window
@@ -1030,11 +1036,34 @@ impl App {
                 Ok(())
             }
             ("second-instance", args) => self.spec_second_instance(args),
+            ("save-file-at", [path]) => {
+                self.effects.spec_mut()?.save_file_queue.push_back(
+                    crate::effects::StubSaveFileOutcome::SaveAt((*path).to_owned()),
+                );
+                Ok(())
+            }
+            ("cancel-save-file", []) => {
+                self.effects
+                    .spec_mut()?
+                    .save_file_queue
+                    .push_back(crate::effects::StubSaveFileOutcome::Cancel);
+                Ok(())
+            }
             ("folder", []) => Ok(()),
             ("folder", [name]) => self.spec_folder(name),
             ("clipboard-busy", []) => {
                 self.effects.spec_mut()?.clipboard_busy = true;
                 Ok(())
+            }
+            ("set-clipboard-text", [text]) => {
+                self.effects.spec_set_clipboard_text(text)?;
+                self.poll()
+            }
+            ("set-clipboard-image", [path]) => {
+                let bytes = read_clipboard_image_fixture(path)?;
+                let pixels = crate::raster::decode_bytes(&bytes)?;
+                self.effects.spec_set_clipboard_image(pixels)?;
+                self.poll()
             }
             ("expect-clipboard", [count, text]) => {
                 let spec = self.effects.spec()?;
@@ -1262,7 +1291,11 @@ impl App {
             .into_iter()
             .find(|s| !s.is_dialog)
             .ok_or("resize-window requires an open top-level window")?;
-        size_window(surface.handle, (width_dip as i32, height_dip as i32))?;
+        let (clamped_w, clamped_h) = self
+            .surface
+            .bounds(surface.id)
+            .clamp_dip(width_dip, height_dip);
+        size_window(surface.handle, (clamped_w as i32, clamped_h as i32))?;
         if let Some(target) = self.surface.at_mut(surface.id) {
             target.resize(&self.tree)?;
         }
@@ -1271,8 +1304,8 @@ impl App {
         if let Some(placement) = self.surface.spec_update_placement(
             surface.id,
             |mut p| {
-                p.width = width_dip;
-                p.height = height_dip;
+                p.width = clamped_w;
+                p.height = clamped_h;
                 p
             },
             now_ms,
@@ -2540,6 +2573,20 @@ fn read_regional_fixture(path: &str) -> Result<Vec<u8>> {
         .map_err(|error| error.to_string())?;
     if data.len() as u64 > MAX_BYTES {
         return Err("regional or random fixture exceeds 65,536 bytes".into());
+    }
+    Ok(data)
+}
+
+fn read_clipboard_image_fixture(path: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let max_bytes = crate::clipboard::MAX_READ_IMAGE_BYTES as u64;
+    let file = std::fs::File::open(fixture_path(path)?).map_err(|error| error.to_string())?;
+    let mut data = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| error.to_string())?;
+    if data.len() as u64 > max_bytes {
+        return Err("clipboard image fixture exceeds 32 MiB".into());
     }
     Ok(data)
 }

@@ -105,10 +105,6 @@ Forms := [].{
 			Standard => 4.0
 			Compact => 2.0
 		}
-		bottom_margin = match props.density {
-			Standard => 12.0
-			Compact => 6.0
-		}
 		label_id = props.label.map(|l| FluentControls.text_field_a11y_id(l, "field-label"))
 		desc_id = props.label.map(|l| FluentControls.text_field_a11y_id(l, "field-desc"))
 		fb_id = props.label.map(|l| FluentControls.text_field_a11y_id(l, "field-feedback"))
@@ -233,8 +229,13 @@ Forms := [].{
 		)
 
 		control_column = Primitive.static_box(
-			{ layout: { dir: Column, gap: gap_y, grow: 1.0, shrink: 1.0, w: Pct(100.0) } },
+			{ layout: { dir: Column, gap: 0.0, grow: 1.0, shrink: 1.0, w: Pct(100.0) } },
 			[control, desc_elem, fb_elem],
+		)
+
+		announce_anchor = Primitive.static_box(
+			{ layout: { pos: Absolute, w: Px(0.0), h: Px(0.0) } },
+			[FluentLayout.hosted_announce_tracked(announce_input)],
 		)
 
 		outer_layout = {
@@ -253,21 +254,20 @@ Forms := [].{
 					Left(_) => 12.0
 					Top | AccessibleOnly => gap_y
 				},
-				layout_margin: Primitive.Edges.{ bottom: bottom_margin },
 			}
 		}
 
 		body_children = match props.label_placement {
-			Top => [label_row, control_column, FluentLayout.hosted_announce_tracked(announce_input)]
+			Top => [label_row, control_column, announce_anchor]
 			Left(lw) => [
 				Primitive.static_box(
 					{ layout: { dir: Column, w: Px(lw.to_f32()), min_w: Px(lw.to_f32()), pad: Primitive.Edges.{ top: 6.0 }, shrink: 0.0 } },
 					[label_row],
 				),
 				control_column,
-				FluentLayout.hosted_announce_tracked(announce_input),
+				announce_anchor,
 			]
-			AccessibleOnly => [control_column, FluentLayout.hosted_announce_tracked(announce_input)]
+			AccessibleOnly => [control_column, announce_anchor]
 		}
 
 		Primitive.static_box(
@@ -296,8 +296,8 @@ Forms := [].{
 			Compact => 10.0
 		}
 		gap_y = match props.density {
-			Standard => 8.0
-			Compact => 4.0
+			Standard => 12.0
+			Compact => 6.0
 		}
 		on_hdr_click = match props.on_toggle {
 			NoHandler => []
@@ -1136,6 +1136,32 @@ expect {
 						),
 					],
 				),
+			),
+		),
+	)
+	bytes > 0
+}
+
+## Standalone `Forms.field` mounts cleanly across `Top`, `Left`, and `AccessibleOnly` placements and densities.
+expect {
+	bytes = Engine.mounts(
+		Engine.program(
+			|| Primitive.static_box(
+				{ layout: { dir: Column, gap: 8.0 } },
+				[
+					Forms.field(
+						{ label: Engine.const("Top field"), label_placement: Top, density: Standard },
+						Primitive.static_text_literal("Control", {}),
+					),
+					Forms.field(
+						{ label: Engine.const("Left field"), label_placement: Left(100), density: Compact },
+						Primitive.static_text_literal("Control", {}),
+					),
+					Forms.field(
+						{ label: Engine.const("Hidden label"), label_placement: AccessibleOnly, density: Standard },
+						Primitive.static_text_literal("Control", {}),
+					),
+				],
 			),
 		),
 	)

@@ -184,6 +184,7 @@ view = || Ui.windows(
 			Ui.window(
 				{
 					appearance: Engine.const(design.appearance),
+					min_size: Engine.const(Constrained({ width: Dip(320), height: Dip(420) })),
 					title: entry.map(
 						|window| match window.file {
 							None => Title("Files")
@@ -369,7 +370,7 @@ main_inspector = || {
 										{
 											label: Engine.const("Picked files"),
 											columns: [
-												{ key: "name", heading: "Name", width: Fill },
+												{ key: "name", heading: "Name", width: Fixed(120) },
 												{ key: "type", heading: "Type", width: Fixed(76) },
 												{ key: "size", heading: "Size", width: Fixed(88), align: End, numerals: Tabular },
 												{ key: "status", heading: "Status", width: Fixed(92) },
@@ -547,12 +548,12 @@ main_inspector = || {
 						},
 					),
 					Ui.button(
-						"Print Preview",
+						"Print...",
 						{
 							enabled: selection.map(|sel| sel != None),
 							on_press: Engine.handle(|_| [cells.print_seq.update(|n| n + 1)]),
 							icon: Engine.const(IconGlyph(Codepoint(0xE749))),
-							tooltip: Engine.const("Print the active file inspection panel via PrintDlgExW"),
+							tooltip: Engine.const("Print the active file inspection panel"),
 						},
 					),
 				],
@@ -1226,6 +1227,7 @@ folder_listed = |base, request, answer| match (request.selected, answer) {
 		}
 		[cells.reading_folder.set(Bool.False), cells.pick_status.set(notice)].concat(set_queue(base, files, Clear))
 	}
+	(ReadFolder(_), Err(NotGranted)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "Folder reading requires Grants.files.", severity: Critical })]
 	(ReadFolder(_), Err(Unavailable)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "Could not read the selected folder.", severity: Critical })]
 	(ReadFolder(_), Err(TimedOut)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "Reading the selected folder took too long.", severity: Critical })]
 	(ReadFolder(_), Err(Refused)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "The folder could not be read right now. Try again.", severity: Critical })]

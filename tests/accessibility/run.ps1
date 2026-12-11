@@ -377,6 +377,10 @@ foreach ($name in $Example) {
                 Join-Path $PSScriptRoot "progress"
             } elseif ($name -eq "virtual-grid") {
                 Join-Path $PSScriptRoot "virtual-grid"
+            } elseif ($name -eq "todos") {
+                Join-Path $repo "tests/todos-fixture"
+            } elseif ($name -eq "workers") {
+                Join-Path $repo "tests/workers-fixture"
             } else {
                 Join-Path $repo "examples/$name"
             }

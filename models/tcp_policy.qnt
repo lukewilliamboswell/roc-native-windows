@@ -88,7 +88,7 @@ module tcp_policy {
   type Phase =
     | Fresh
     | WrongContext
-    | NotPermitted
+    | NotGranted
     | Admitted
     | Resolved
     | Connected
@@ -170,7 +170,7 @@ module tcp_policy {
     val phase =
       if (c != Task) WrongContext
       else if (admits(grant, w, p)) Admitted
-      else NotPermitted
+      else NotGranted
     // An admitted connect takes its slot at once (`TooManyConnections`
     // otherwise, not modelled); a refused one takes nothing.
     attempts' = attempts.set(a, { ...fresh, caller: c, written: w, port: p, phase: phase, slot: phase == Admitted }),
@@ -230,11 +230,11 @@ module tcp_policy {
   /// resolved no name, opened no socket and asked no simulation.
   val invDenialTouchesNothing: bool = ATTEMPTS.forall(a =>
     val t = attempts.get(a)
-    (t.phase == WrongContext or t.phase == NotPermitted) implies not(touched(t))
+    (t.phase == WrongContext or t.phase == NotGranted) implies not(touched(t))
   )
 
   /// The context is checked before the policy: a page or a preparation
-  /// never gets `NotPermitted`, and never gets past the check.
+  /// never gets `NotGranted`, and never gets past the check.
   val invContextFirst: bool = ATTEMPTS.forall(a =>
     val t = attempts.get(a)
     (t.phase != Fresh and t.caller != Task) implies t.phase == WrongContext
@@ -246,7 +246,7 @@ module tcp_policy {
   val invNameAsWritten: bool = ATTEMPTS.forall(a =>
     val t = attempts.get(a)
     (t.caller == Task and t.phase != Fresh) implies (
-      (t.phase == NotPermitted) == not(admits(grant, t.written, t.port))
+      (t.phase == NotGranted) == not(admits(grant, t.written, t.port))
     )
   )
 
@@ -310,15 +310,15 @@ module tcp_policy {
       .then(connect(3, Task, WEvil, 636))
       .expect(and {
         attempts.get(1).phase == Admitted,
-        attempts.get(2).phase == NotPermitted,
-        attempts.get(3).phase == NotPermitted,
+        attempts.get(2).phase == NotGranted,
+        attempts.get(3).phase == NotGranted,
         allInvariants,
       })
 
   run denialTouchesNothingTest =
     all { grant' = Set(), attempts' = ATTEMPTS.mapBy(_ => fresh) }
       .then(connect(1, Task, WLoop4, 389))
-      .expect(attempts.get(1).phase == NotPermitted and not(touched(attempts.get(1))) and allInvariants)
+      .expect(attempts.get(1).phase == NotGranted and not(touched(attempts.get(1))) and allInvariants)
 
   run pageGetsWrongContextTest =
     all { grant' = Set(AnyEndpoint), attempts' = ATTEMPTS.mapBy(_ => fresh) }
@@ -335,7 +335,7 @@ module tcp_policy {
       .expect(and {
         attempts.get(1).phase == Connected,
         not(attempts.get(1).dnsAsked),
-        attempts.get(2).phase == NotPermitted,
+        attempts.get(2).phase == NotGranted,
         allInvariants,
       })
 
@@ -348,7 +348,7 @@ module tcp_policy {
       .expect(and {
         attempts.get(1).simulated,
         not(attempts.get(1).socket),
-        attempts.get(2).phase == NotPermitted,
+        attempts.get(2).phase == NotGranted,
         allInvariants,
       })
 }

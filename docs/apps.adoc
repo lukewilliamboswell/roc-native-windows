@@ -112,8 +112,8 @@ differ in which file was read. Choose where each value belongs.
 
 Give one module the files and the parser, so the rest of the app sees only
 typed values. The
-https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/variants[Variants]
-example keeps its values in `src/Build.roc`.
+https://github.com/lukewilliamboswell/roc-native-windows/tree/main/tests/variants-fixture[Variants fixture]
+keeps its values in `src/Build.roc`.
 
 [source,roc]
 ----
@@ -389,9 +389,11 @@ needs core Fluent 2 controls and pure-Roc UI modules: `Canvas`, `Charts`,
 `Dashboard` (xref:guide-shells-and-grids.adoc#shells-and-grids[Shells and grids]),
 and `Forms` and `Format` (xref:guide-forms-and-formatting.adoc#forms-and-formatting[Forms and formatting]).
 The core includes native accessibility, keyboard input, signals, and app
-settings. The linker can discard optional implementations when the app
-omits their grant. Every configuration uses the same platform
-package and build commands.
+settings. The linker discards optional implementations when the app omits their
+grant. Every configuration uses the same platform package and build commands.
+See xref:security.adoc#security[Capability-oriented security and grants] for
+the full three-layer authority model, object capabilities, execution-context
+isolation, and threat model.
 
 [cols="1,3",options="header"]
 |===
@@ -820,7 +822,7 @@ The platform does not confine it. Every package the app depends on can do
 the same, so review your dependencies as you would code that runs
 programs itself.
 
-Without the registration, every `Cmd` call answers `NotPermitted` and no
+Without the registration, every `Cmd` call answers `NotGranted` and no
 process starts. The executable also leaves out the code that starts
 processes, so an app that does not use `Cmd` cannot run a program through
 the platform.
@@ -909,7 +911,7 @@ stall still stops promptly when it is stopped, and its program ends.
 
 === Three common uses
 
-The Programs example (`examples/programs`) runs all three, with specs for each on
+The Cmd fixture (`tests/cmd-app`) runs all three, with specs for each on
 simulated processes.
 
 A tool that ships with the app. Declare it in `assets.json`, for example
@@ -964,7 +966,7 @@ The example runs `certutil.exe -hashfile` on a file from
 
 A run that fails answers a `RunError`:
 
-* `NotPermitted`: the app did not grant `Grants.cmd`.
+* `NotGranted`: the app did not grant `Grants.cmd`.
 * `WrongContext`: the call was not made in a worker task.
 * `NotFound`: there is no such program or packaged file.
 * `BatchFile`: the program is a batch file.
@@ -1076,7 +1078,7 @@ a connection of its own.
 In a spec, TCP is simulated: no real socket opens unless the spec names
 `tcp` in `live-effects`. A `tcp-fixture` scripts what an endpoint says,
 and a granted endpoint without one answers `Unavailable(160)`. The grant
-is checked first, so a denied endpoint still answers `NotPermitted`.
+is checked first, so a denied endpoint still answers `NotGranted`.
 `record-fixtures` writes a fixture from a run against a real loopback
 server, as the TCP example's `tests/dev/` specs were recorded. See "Simulate connections and processes" in the spec runner
 guide.
@@ -1200,15 +1202,14 @@ editing app source files.
 [cols="1,3",options="header"]
 |===
 | Example | What it demonstrates
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List] | A pure logic package, specs, and fuzz cases
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/starter[Reading List] | A pure logic package, specs, and state-machine + performance tests
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/counter[Counter] | Local state and a label updated by button actions
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/todos[Todos] | Tasks, due dates, and notes in a modal dialog
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/workers[Workers] | A stock-count grid with validation, snapshot reconciliation on a Roc worker, and a CSV export a worker job writes with `Files.build!`
+| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/fluent[Fluent 2 Gallery] | WinUI 3-style reference of every control, token, theme, and adaptive shell pattern
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/files[Files] | File selection, text and raster previews, contrast adjustment, image comparison and SHA-256
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/http[HTTP] | WinHTTP requests and bounded response previews
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/appearance[Appearance] | Light, dark and themed appearances derived from app state, with toggle switches
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/variants[Variants] | Values built in at compile time: release and dev variants, a debug panel, a service address and a git-ignored personal value
-| https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/programs[Programs] | Running other programs from worker tasks: a bundled tool's output streamed line by line with Stop, a bundled PowerShell script, and `certutil` on a picked file
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/tcp[TCP] | Connections from worker tasks: `connect_tls!` to any host on port 443, a connection kept in state and reused across requests, a response streamed line by line, a distinct message for each failure, and a dev variant that grants a loopback test server
 | https://github.com/lukewilliamboswell/roc-native-windows/tree/main/examples/graphics[Graphics] | Vector canvases from Roc data: a 12,000-sample time series decimated to the chart's width with a sparkline, a node graph with clickable stages, and a region map with hover, picking and a companion data table
 |===
+
+Additional end-to-end fixture apps live under `tests/`: `tests/todos-fixture` (forms, dates, tray, notifications), `tests/workers-fixture` (worker reconciliation, CSV export, multi-page printing), `tests/variants-fixture` (compile-time build variants), and `tests/cmd-app` (streaming bundled tools, PowerShell, and `certutil` via `Cmd`).

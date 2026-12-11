@@ -1,3 +1,4 @@
+import engine.EngineHost
 import Canvas
 import ChartCore
 import Engine exposing [Elem, HandlerOf, Signal]
@@ -405,97 +406,66 @@ Charts := [].{
 	## and WCAG redundant dashes.
 	line_chart : LineChartProps(ctx) -> Elem(ctx)
 	line_chart = |props| {
-		w_dip = width_dip_hint(props.width, 640.0)
-		h_dip = height_dip_hint(props.height, 280.0)
-		frame = ChartCore.PlotFrame.compute({
+		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 			width: w_dip,
 			height: h_dip,
 			has_x_title: !props.x_title.is_empty(),
 			has_y_title: !props.y_title.is_empty(),
 		})
-		state = { list: props.series, vis: props.visibility }.Engine.Signal.map(
-			|{ list, vis }| compute_line_chart(list, vis, frame, props.x_scale, props.y_scale, props.curve, props.decimate, props.reference_lines, props.reference_bands),
-		)
-		x_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: BottomAxis, title: props.x_title, show_gridlines: Bool.False },
-			state.map(|s| s.x_ticks),
-		)
-		y_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: LeftAxis, title: props.y_title, show_gridlines: Bool.True },
-			state.map(|s| s.y_ticks),
-		)
-		clip_sig = Engine.const(ChartCore.PlotFrame.clip(frame))
-		var $data_layers = []
-		if !props.reference_bands.is_empty() {
-			$data_layers = $data_layers.append(
-				Primitive.LayerProps.{
-					key: "line-ref-bands",
-					kind: Rects({
-						x: state.map(|s| s.band_x),
-						y: PerMark(state.map(|s| s.band_y)),
-						w: PerMark(state.map(|s| s.band_w)),
-						h: PerMark(state.map(|s| s.band_h)),
-					}),
-					fill: PerMark(state.map(|s| s.band_fills)),
-					clip: Clip(clip_sig),
+		extra_specs = props.extra_layers.map(compile_extra_layer)
+		if !needs_responsive_size(props.width, props.height) {
+			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
+			build_line_chart_view(
+				Engine.const(frame),
+				NoHandler,
+				props.series,
+				props.visibility,
+				props.description,
+				props.width,
+				props.height,
+				props.x_scale,
+				props.y_scale,
+				props.x_title,
+				props.y_title,
+				props.curve,
+				props.decimate,
+				props.reference_lines,
+				props.reference_bands,
+				props.behavior,
+				extra_specs,
+			)
+		} else {
+			Engine.state(
+				initial_chart_size,
+				|sz| {
+					frame_sig = sz.signal().map(
+						|measured| {
+							dims = resolve_chart_dims(props.width, props.height, 640.0, 280.0, measured)
+							make_frame(dims.width, dims.height)
+						},
+					)
+					build_line_chart_view(
+						frame_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.series.lift(),
+						props.visibility.lift(),
+						lift_description(props.description),
+						props.width,
+						props.height,
+						props.x_scale,
+						props.y_scale,
+						props.x_title,
+						props.y_title,
+						props.curve,
+						props.decimate,
+						props.reference_lines,
+						props.reference_bands,
+						lift_behavior(props.behavior),
+						extra_specs.map(lift_extra_layer),
+					)
 				},
 			)
 		}
-		if !props.reference_lines.is_empty() {
-			$data_layers = $data_layers.append(
-				Primitive.LayerProps.{
-					key: "line-ref-lines",
-					kind: Lines({
-						x: state.map(|s| s.ref_x),
-						y: state.map(|s| s.ref_y),
-						runs: state.map(|s| s.ref_runs),
-					}),
-					stroke: PerMark(state.map(|s| s.ref_strokes)),
-					stroke_width: Same(Engine.const(1.0)),
-					dash: [4.0, 3.0],
-					clip: Clip(clip_sig),
-				},
-			)
-		}
-		$data_layers = $data_layers.append(
-			Primitive.LayerProps.{
-				key: "line-series",
-				kind: Shapes(state.map(|s| s.lines_geom)),
-				stroke: PerMark(state.map(|s| s.line_strokes)),
-				stroke_width: Same(Engine.const(2.0)),
-				cap: Round,
-				join: Round,
-				dash_palette: [[], [6.0, 3.0], [2.0, 2.0], [8.0, 3.0, 2.0, 3.0]],
-				dash_index: PerMark(state.map(|s| s.dash_indices)),
-				clip: Clip(clip_sig),
-				pick: PickStroke,
-				a11y: Labelled({
-					name: "Line series",
-					role_description: "series",
-					labels: state.map(|s| s.series_labels),
-				}),
-			},
-		)
-		$data_layers = $data_layers.append(
-			Primitive.LayerProps.{
-				key: "line-markers",
-				kind: Symbols({
-					symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
-					x: state.map(|s| s.dot_x),
-					y: state.map(|s| s.dot_y),
-					size: Same(Engine.const(5.5)),
-					size_space: Screen,
-				}),
-				fill: PerMark(state.map(|s| s.dot_fills)),
-				stroke: Same(Engine.const(Token("@card.default"))),
-				stroke_width: Same(Engine.const(1.5)),
-				clip: Clip(clip_sig),
-				pick: PickBounds,
-			},
-		)
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, $data_layers, x_axes.concat(y_axes), props.extra_layers)
 	}
 
 	# --- Core Chart 2: Area Chart ---
@@ -524,52 +494,62 @@ Charts := [].{
 	## alpha fills and 2 DIP top boundary strokes.
 	area_chart : AreaChartProps(ctx) -> Elem(ctx)
 	area_chart = |props| {
-		w_dip = width_dip_hint(props.width, 640.0)
-		h_dip = height_dip_hint(props.height, 280.0)
-		frame = ChartCore.PlotFrame.compute({
+		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 			width: w_dip,
 			height: h_dip,
 			has_x_title: !props.x_title.is_empty(),
 			has_y_title: !props.y_title.is_empty(),
 		})
-		state = { list: props.series, vis: props.visibility }.Engine.Signal.map(
-			|{ list, vis }| compute_area_chart(list, vis, frame, props.x_scale, props.stack, props.curve, props.gradient_fill),
-		)
-		x_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: BottomAxis, title: props.x_title, show_gridlines: Bool.False },
-			state.map(|s| s.x_ticks),
-		)
-		y_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: LeftAxis, title: props.y_title, show_gridlines: Bool.True },
-			state.map(|s| s.y_ticks),
-		)
-		clip_sig = Engine.const(ChartCore.PlotFrame.clip(frame))
-		data_layers = [
-			Primitive.LayerProps.{
-				key: "area-fills",
-				kind: Shapes(state.map(|s| s.area_geom)),
-				fill: PerMark(state.map(|s| s.area_fills)),
-				clip: Clip(clip_sig),
-				pick: PickFill,
-				a11y: Labelled({
-					name: "Area series",
-					role_description: "series",
-					labels: state.map(|s| s.series_labels),
-				}),
-			},
-			Primitive.LayerProps.{
-				key: "area-strokes",
-				kind: Shapes(state.map(|s| s.line_geom)),
-				stroke: PerMark(state.map(|s| s.line_strokes)),
-				stroke_width: Same(Engine.const(2.0)),
-				cap: Round,
-				join: Round,
-				clip: Clip(clip_sig),
-			},
-		]
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, data_layers, x_axes.concat(y_axes), props.extra_layers)
+		extra_specs = props.extra_layers.map(compile_extra_layer)
+		if !needs_responsive_size(props.width, props.height) {
+			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
+			build_area_chart_view(
+				Engine.const(frame),
+				NoHandler,
+				props.series,
+				props.visibility,
+				props.description,
+				props.width,
+				props.height,
+				props.x_scale,
+				props.stack,
+				props.gradient_fill,
+				props.curve,
+				props.x_title,
+				props.y_title,
+				props.behavior,
+				extra_specs,
+			)
+		} else {
+			Engine.state(
+				initial_chart_size,
+				|sz| {
+					frame_sig = sz.signal().map(
+						|measured| {
+							dims = resolve_chart_dims(props.width, props.height, 640.0, 280.0, measured)
+							make_frame(dims.width, dims.height)
+						},
+					)
+					build_area_chart_view(
+						frame_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.series.lift(),
+						props.visibility.lift(),
+						lift_description(props.description),
+						props.width,
+						props.height,
+						props.x_scale,
+						props.stack,
+						props.gradient_fill,
+						props.curve,
+						props.x_title,
+						props.y_title,
+						lift_behavior(props.behavior),
+						extra_specs.map(lift_extra_layer),
+					)
+				},
+			)
+		}
 	}
 
 	# --- Core Chart 3: Bar Chart ---
@@ -612,68 +592,65 @@ Charts := [].{
 	## corners, hover emphasis, and optional tabular value labels.
 	bar_chart : BarChartProps(ctx) -> Elem(ctx)
 	bar_chart = |props| {
-		w_dip = width_dip_hint(props.width, 640.0)
-		h_dip = height_dip_hint(props.height, 280.0)
-		frame = ChartCore.PlotFrame.compute({
+		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 			width: w_dip,
 			height: h_dip,
 			margins: if (props.orientation == HorizontalBars) ChartCore.Margins.{ left: 88.0 } else ChartCore.Margins.{},
 			has_x_title: !props.x_title.is_empty(),
 			has_y_title: !props.y_title.is_empty(),
 		})
-		state = { cats: props.categories, list: props.series, vis: props.visibility }.Engine.Signal.map(
-			|{ cats, list, vis }| compute_bar_chart(cats, list, vis, frame, props.orientation, props.layout),
-		)
-		x_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: BottomAxis, title: props.x_title, show_gridlines: props.orientation == HorizontalBars },
-			state.map(|s| s.x_ticks),
-		)
-		y_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: LeftAxis, title: props.y_title, show_gridlines: props.orientation == VerticalBars },
-			state.map(|s| s.y_ticks),
-		)
-		clip_sig = Engine.const(ChartCore.PlotFrame.clip(frame))
-		var $data_layers = [
-			Primitive.LayerProps.{
-				key: "bar-rects",
-				kind: Rects({
-					x: state.map(|s| s.x),
-					y: PerMark(state.map(|s| s.y)),
-					w: PerMark(state.map(|s| s.w)),
-					h: PerMark(state.map(|s| s.h)),
-				}),
-				fill: PerMark(state.map(|s| s.fills)),
-				rect_radius: props.corner_radius,
-				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
-				clip: Clip(clip_sig),
-				pick: PickFill,
-				a11y: Labelled({
-					name: "Bars",
-					role_description: "bar",
-					labels: state.map(|s| s.a11y_labels),
-				}),
-			},
-		]
-		if props.show_value_labels {
-			$data_layers = $data_layers.append(
-				Primitive.LayerProps.{
-					key: "bar-values",
-					kind: Labels({
-						x: state.map(|s| s.lbl_x),
-						y: state.map(|s| s.lbl_y),
-						text: state.map(|s| s.lbl_text),
-						font_size: Same(Engine.const(10.5)),
-						numerals: Tabular,
-						anchor: if (props.orientation == VerticalBars) Bottom else Left,
-					}),
-					fill: Same(Engine.const(Token("@viz.title"))),
-					clip: Clip(clip_sig),
+		extra_specs = props.extra_layers.map(compile_extra_layer)
+		if !needs_responsive_size(props.width, props.height) {
+			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
+			build_bar_chart_view(
+				Engine.const(frame),
+				NoHandler,
+				props.categories,
+				props.series,
+				props.visibility,
+				props.description,
+				props.width,
+				props.height,
+				props.orientation,
+				props.layout,
+				props.corner_radius,
+				props.show_value_labels,
+				props.x_title,
+				props.y_title,
+				props.behavior,
+				extra_specs,
+			)
+		} else {
+			Engine.state(
+				initial_chart_size,
+				|sz| {
+					frame_sig = sz.signal().map(
+						|measured| {
+							dims = resolve_chart_dims(props.width, props.height, 640.0, 280.0, measured)
+							make_frame(dims.width, dims.height)
+						},
+					)
+					build_bar_chart_view(
+						frame_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.categories.lift(),
+						props.series.lift(),
+						props.visibility.lift(),
+						lift_description(props.description),
+						props.width,
+						props.height,
+						props.orientation,
+						props.layout,
+						props.corner_radius,
+						props.show_value_labels,
+						props.x_title,
+						props.y_title,
+						lift_behavior(props.behavior),
+						extra_specs.map(lift_extra_layer),
+					)
 				},
 			)
 		}
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, $data_layers, x_axes.concat(y_axes), props.extra_layers)
 	}
 
 	# --- Core Chart 4: Histogram ---
@@ -701,64 +678,60 @@ Charts := [].{
 	## with an optional vertical mean indicator line.
 	histogram : HistogramProps(ctx) -> Elem(ctx)
 	histogram = |props| {
-		w_dip = width_dip_hint(props.width, 640.0)
-		h_dip = height_dip_hint(props.height, 260.0)
-		frame = ChartCore.PlotFrame.compute({
+		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 			width: w_dip,
 			height: h_dip,
 			has_x_title: !props.x_title.is_empty(),
 			has_y_title: !props.y_title.is_empty(),
 		})
-		state = props.values.map(|vals| compute_histogram_chart(vals, props.binning, props.metric, frame))
-		x_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: BottomAxis, title: props.x_title, show_gridlines: Bool.False },
-			state.map(|s| s.x_ticks),
-		)
-		y_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: LeftAxis, title: props.y_title, show_gridlines: Bool.True },
-			state.map(|s| s.y_ticks),
-		)
-		clip_sig = Engine.const(ChartCore.PlotFrame.clip(frame))
-		var $data_layers = [
-			Primitive.LayerProps.{
-				key: "hist-bars",
-				kind: Rects({
-					x: state.map(|s| s.x),
-					y: PerMark(state.map(|s| s.y)),
-					w: PerMark(state.map(|s| s.w)),
-					h: PerMark(state.map(|s| s.h)),
-				}),
-				fill: Same(Engine.const(Token(props.color_token))),
-				rect_radius: 1.5,
-				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
-				clip: Clip(clip_sig),
-				pick: PickFill,
-				a11y: Labelled({
-					name: "Histogram bins",
-					role_description: "bin",
-					labels: state.map(|s| s.a11y_labels),
-				}),
-			},
-		]
-		if props.show_mean_line {
-			$data_layers = $data_layers.append(
-				Primitive.LayerProps.{
-					key: "hist-mean",
-					kind: Lines({
-						x: state.map(|s| s.mean_x),
-						y: state.map(|s| s.mean_y),
-						runs: state.map(|s| s.mean_runs),
-					}),
-					stroke: Same(Engine.const(Token("@viz.6"))),
-					stroke_width: Same(Engine.const(1.5)),
-					dash: [5.0, 3.0],
-					clip: Clip(clip_sig),
+		extra_specs = props.extra_layers.map(compile_extra_layer)
+		if !needs_responsive_size(props.width, props.height) {
+			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 260.0))
+			build_histogram_view(
+				Engine.const(frame),
+				NoHandler,
+				props.values,
+				props.description,
+				props.width,
+				props.height,
+				props.binning,
+				props.metric,
+				props.color_token,
+				props.show_mean_line,
+				props.x_title,
+				props.y_title,
+				props.behavior,
+				extra_specs,
+			)
+		} else {
+			Engine.state(
+				initial_chart_size,
+				|sz| {
+					frame_sig = sz.signal().map(
+						|measured| {
+							dims = resolve_chart_dims(props.width, props.height, 640.0, 260.0, measured)
+							make_frame(dims.width, dims.height)
+						},
+					)
+					build_histogram_view(
+						frame_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.values.lift(),
+						lift_description(props.description),
+						props.width,
+						props.height,
+						props.binning,
+						props.metric,
+						props.color_token,
+						props.show_mean_line,
+						props.x_title,
+						props.y_title,
+						lift_behavior(props.behavior),
+						extra_specs.map(lift_extra_layer),
+					)
 				},
 			)
 		}
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, $data_layers, x_axes.concat(y_axes), props.extra_layers)
 	}
 
 	# --- Core Charts 5 & 6: Scatter Plot & Bubble Chart ---
@@ -889,68 +862,56 @@ Charts := [].{
 	## optional center KPI value/caption readout.
 	donut_chart : DonutChartProps(ctx) -> Elem(ctx)
 	donut_chart = |props| {
-		w_dip = width_dip_hint(props.width, 320.0)
-		h_dip = height_dip_hint(props.height, 260.0)
-		frame = ChartCore.PlotFrame.{
+		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.{
 			width: w_dip,
 			height: h_dip,
 			margins: ChartCore.Margins.{ top: 12.0, right: 12.0, bottom: 12.0, left: 12.0 },
 			plot: ChartCore.PlotRect.{ x: 12.0, y: 12.0, w: (w_dip - 24.0).max(1.0), h: (h_dip - 24.0).max(1.0) },
 		}
-		cx = w_dip * 0.5
-		cy = h_dip * 0.5
-		outer_r = (w_dip.min(h_dip) * 0.5 - 14.0).max(12.0)
-		inner_r = outer_r * props.inner_ratio.max(0.0).min(0.9)
-		state = props.slices.map(|sl| compute_donut_chart(sl, cx, cy, inner_r, outer_r, props.pad_angle, props.corner_radius))
-		data_layers = [
-			Primitive.LayerProps.{
-				key: "donut-slices",
-				kind: Shapes(state.map(|s| s.geom)),
-				fill: PerMark(state.map(|s| s.fills)),
-				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
-				pick: PickFill,
-				a11y: Labelled({
-					name: "Slices",
-					role_description: "slice",
-					labels: state.map(|s| s.labels),
-				}),
-			},
-		]
-		screen_layers : List(Canvas.Layer(ctx))
-		screen_layers = match props.center_kpi {
-			NoCenter => []
-			CenterKpi({ value, caption }) => [
-				Primitive.LayerProps.{
-					key: "donut-center-val",
-					kind: Labels({
-						x: Engine.const([cx]),
-						y: Engine.const([cy - 7.0]),
-						text: value.map(|v| [v]),
-						font_size: Same(Engine.const(20.0)),
-						font_weight: 600,
-						numerals: Tabular,
-						anchor: Center,
-						collide: NoCollide,
-					}),
-					fill: Same(Engine.const(Token("@viz.title"))),
-					space: ScreenSpace,
+		extra_specs = props.extra_layers.map(compile_extra_layer)
+		if !needs_responsive_size(props.width, props.height) {
+			frame = make_frame(width_dip_hint(props.width, 320.0), height_dip_hint(props.height, 260.0))
+			build_donut_chart_view(
+				Engine.const(frame),
+				NoHandler,
+				props.slices,
+				props.description,
+				props.width,
+				props.height,
+				props.inner_ratio,
+				props.pad_angle,
+				props.corner_radius,
+				props.center_kpi,
+				props.behavior,
+				extra_specs,
+			)
+		} else {
+			Engine.state(
+				initial_chart_size,
+				|sz| {
+					frame_sig = sz.signal().map(
+						|measured| {
+							dims = resolve_chart_dims(props.width, props.height, 320.0, 260.0, measured)
+							make_frame(dims.width, dims.height)
+						},
+					)
+					build_donut_chart_view(
+						frame_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.slices.lift(),
+						lift_description(props.description),
+						props.width,
+						props.height,
+						props.inner_ratio,
+						props.pad_angle,
+						props.corner_radius,
+						lift_center_kpi(props.center_kpi),
+						lift_behavior(props.behavior),
+						extra_specs.map(lift_extra_layer),
+					)
 				},
-				Primitive.LayerProps.{
-					key: "donut-center-cap",
-					kind: Labels({
-						x: Engine.const([cx]),
-						y: Engine.const([cy + 12.0]),
-						text: caption.map(|c| [c]),
-						font_size: Same(Engine.const(11.0)),
-						anchor: Center,
-						collide: NoCollide,
-					}),
-					fill: Same(Engine.const(Token("@viz.label"))),
-					space: ScreenSpace,
-				},
-			]
+			)
 		}
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, data_layers, screen_layers, props.extra_layers)
 	}
 
 	## Props for [Charts.pie_chart].
@@ -1003,67 +964,55 @@ Charts := [].{
 	## diverging (`@viz.div.1..5`) ramps with optional tabular cell value labels.
 	heatmap_matrix : HeatmapProps(ctx) -> Elem(ctx)
 	heatmap_matrix = |props| {
-		w_dip = width_dip_hint(props.width, 520.0)
-		h_dip = height_dip_hint(props.height, 280.0)
-		frame = ChartCore.PlotFrame.compute({
+		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 			width: w_dip,
 			height: h_dip,
 			margins: ChartCore.Margins.{ left: 72.0, bottom: 38.0 },
 		})
-		state = { xs: props.x_labels, ys: props.y_labels, grid: props.cells }.Engine.Signal.map(
-			|{ xs, ys, grid }| compute_heatmap(xs, ys, grid, frame, props.ramp),
-		)
-		x_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: BottomAxis, show_gridlines: Bool.False, show_domain_line: Bool.False, show_tick_marks: Bool.False },
-			state.map(|s| s.x_ticks),
-		)
-		y_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: LeftAxis, show_gridlines: Bool.False, show_domain_line: Bool.False, show_tick_marks: Bool.False },
-			state.map(|s| s.y_ticks),
-		)
-		clip_sig = Engine.const(ChartCore.PlotFrame.clip(frame))
-		var $data_layers = [
-			Primitive.LayerProps.{
-				key: "heatmap-cells",
-				kind: Rects({
-					x: state.map(|s| s.x),
-					y: PerMark(state.map(|s| s.y)),
-					w: PerMark(state.map(|s| s.w)),
-					h: PerMark(state.map(|s| s.h)),
-				}),
-				fill: PerMark(state.map(|s| s.fills)),
-				rect_radius: 2.0,
-				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
-				clip: Clip(clip_sig),
-				pick: PickFill,
-				a11y: Labelled({
-					name: "Heatmap cells",
-					role_description: "cell",
-					labels: state.map(|s| s.a11y_labels),
-				}),
-			},
-		]
-		if props.show_cell_values {
-			$data_layers = $data_layers.append(
-				Primitive.LayerProps.{
-					key: "heatmap-values",
-					kind: Labels({
-						x: state.map(|s| s.lbl_x),
-						y: state.map(|s| s.lbl_y),
-						text: state.map(|s| s.lbl_text),
-						font_size: Same(Engine.const(10.5)),
-						numerals: Tabular,
-						anchor: Center,
-						collide: NoCollide,
-					}),
-					fill: Same(Engine.const(Token("@viz.title"))),
-					clip: Clip(clip_sig),
+		extra_specs = props.extra_layers.map(compile_extra_layer)
+		if !needs_responsive_size(props.width, props.height) {
+			frame = make_frame(width_dip_hint(props.width, 520.0), height_dip_hint(props.height, 280.0))
+			build_heatmap_view(
+				Engine.const(frame),
+				NoHandler,
+				props.x_labels,
+				props.y_labels,
+				props.cells,
+				props.description,
+				props.width,
+				props.height,
+				props.ramp,
+				props.show_cell_values,
+				props.behavior,
+				extra_specs,
+			)
+		} else {
+			Engine.state(
+				initial_chart_size,
+				|sz| {
+					frame_sig = sz.signal().map(
+						|measured| {
+							dims = resolve_chart_dims(props.width, props.height, 520.0, 280.0, measured)
+							make_frame(dims.width, dims.height)
+						},
+					)
+					build_heatmap_view(
+						frame_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.x_labels.lift(),
+						props.y_labels.lift(),
+						props.cells.lift(),
+						lift_description(props.description),
+						props.width,
+						props.height,
+						props.ramp,
+						props.show_cell_values,
+						lift_behavior(props.behavior),
+						extra_specs.map(lift_extra_layer),
+					)
 				},
 			)
 		}
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, $data_layers, x_axes.concat(y_axes), props.extra_layers)
 	}
 
 	# --- Core Chart 10: Waterfall Chart ---
@@ -1096,81 +1045,53 @@ Charts := [].{
 	## `@viz.negative`, and `@viz.5` total columns plus optional dashed connectors.
 	waterfall_chart : WaterfallProps(ctx) -> Elem(ctx)
 	waterfall_chart = |props| {
-		w_dip = width_dip_hint(props.width, 640.0)
-		h_dip = height_dip_hint(props.height, 280.0)
-		frame = ChartCore.PlotFrame.compute({
+		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 			width: w_dip,
 			height: h_dip,
 			has_y_title: !props.y_title.is_empty(),
 		})
-		state = props.steps.map(|st| compute_waterfall(st, frame))
-		x_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: BottomAxis, show_gridlines: Bool.False },
-			state.map(|s| s.x_ticks),
-		)
-		y_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: LeftAxis, title: props.y_title, show_gridlines: Bool.True },
-			state.map(|s| s.y_ticks),
-		)
-		clip_sig = Engine.const(ChartCore.PlotFrame.clip(frame))
-		var $data_layers = []
-		if props.show_connectors {
-			$data_layers = $data_layers.append(
-				Primitive.LayerProps.{
-					key: "waterfall-connectors",
-					kind: Lines({
-						x: state.map(|s| s.conn_x),
-						y: state.map(|s| s.conn_y),
-						runs: state.map(|s| s.conn_runs),
-					}),
-					stroke: Same(Engine.const(Token("@viz.axis"))),
-					stroke_width: Same(Engine.const(1.0)),
-					dash: [3.0, 2.0],
-					clip: Clip(clip_sig),
+		extra_specs = props.extra_layers.map(compile_extra_layer)
+		if !needs_responsive_size(props.width, props.height) {
+			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
+			build_waterfall_view(
+				Engine.const(frame),
+				NoHandler,
+				props.steps,
+				props.description,
+				props.width,
+				props.height,
+				props.show_connectors,
+				props.show_value_labels,
+				props.y_title,
+				props.behavior,
+				extra_specs,
+			)
+		} else {
+			Engine.state(
+				initial_chart_size,
+				|sz| {
+					frame_sig = sz.signal().map(
+						|measured| {
+							dims = resolve_chart_dims(props.width, props.height, 640.0, 280.0, measured)
+							make_frame(dims.width, dims.height)
+						},
+					)
+					build_waterfall_view(
+						frame_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.steps.lift(),
+						lift_description(props.description),
+						props.width,
+						props.height,
+						props.show_connectors,
+						props.show_value_labels,
+						props.y_title,
+						lift_behavior(props.behavior),
+						extra_specs.map(lift_extra_layer),
+					)
 				},
 			)
 		}
-		$data_layers = $data_layers.append(
-			Primitive.LayerProps.{
-				key: "waterfall-bars",
-				kind: Rects({
-					x: state.map(|s| s.x),
-					y: PerMark(state.map(|s| s.y)),
-					w: PerMark(state.map(|s| s.w)),
-					h: PerMark(state.map(|s| s.h)),
-				}),
-				fill: PerMark(state.map(|s| s.fills)),
-				rect_radius: 2.5,
-				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
-				clip: Clip(clip_sig),
-				pick: PickFill,
-				a11y: Labelled({
-					name: "Waterfall steps",
-					role_description: "step",
-					labels: state.map(|s| s.a11y_labels),
-				}),
-			},
-		)
-		if props.show_value_labels {
-			$data_layers = $data_layers.append(
-				Primitive.LayerProps.{
-					key: "waterfall-values",
-					kind: Labels({
-						x: state.map(|s| s.lbl_x),
-						y: state.map(|s| s.lbl_y),
-						text: state.map(|s| s.lbl_text),
-						font_size: Same(Engine.const(10.5)),
-						numerals: Tabular,
-						anchor: Bottom,
-					}),
-					fill: Same(Engine.const(Token("@viz.title"))),
-					clip: Clip(clip_sig),
-				},
-			)
-		}
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, $data_layers, x_axes.concat(y_axes), props.extra_layers)
 	}
 
 	# --- Core Chart 11: Box Plot ---
@@ -1250,86 +1171,51 @@ Charts := [].{
 	## whiskers, and optional outlier symbols automatically.
 	box_plot : BoxPlotProps(ctx) -> Elem(ctx)
 	box_plot = |props| {
-		w_dip = width_dip_hint(props.width, 640.0)
-		h_dip = height_dip_hint(props.height, 280.0)
-		frame = ChartCore.PlotFrame.compute({
+		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 			width: w_dip,
 			height: h_dip,
 			has_y_title: !props.y_title.is_empty(),
 		})
-		state = props.groups.map(|gs| compute_box_plot(gs, frame))
-		x_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: BottomAxis, show_gridlines: Bool.False },
-			state.map(|s| s.x_ticks),
-		)
-		y_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: LeftAxis, title: props.y_title, show_gridlines: Bool.True },
-			state.map(|s| s.y_ticks),
-		)
-		clip_sig = Engine.const(ChartCore.PlotFrame.clip(frame))
-		var $data_layers = [
-			Primitive.LayerProps.{
-				key: "box-whiskers",
-				kind: Lines({
-					x: state.map(|s| s.whisk_x),
-					y: state.map(|s| s.whisk_y),
-					runs: state.map(|s| s.whisk_runs),
-				}),
-				stroke: Same(Engine.const(Token("@viz.axis"))),
-				stroke_width: Same(Engine.const(1.5)),
-				clip: Clip(clip_sig),
-			},
-			Primitive.LayerProps.{
-				key: "box-iqr",
-				kind: Rects({
-					x: state.map(|s| s.box_x),
-					y: PerMark(state.map(|s| s.box_y)),
-					w: PerMark(state.map(|s| s.box_w)),
-					h: PerMark(state.map(|s| s.box_h)),
-				}),
-				fill: PerMark(state.map(|s| s.box_fills)),
-				stroke: PerMark(state.map(|s| s.box_strokes)),
-				stroke_width: Same(Engine.const(1.5)),
-				rect_radius: 2.0,
-				clip: Clip(clip_sig),
-				pick: PickFill,
-				a11y: Labelled({
-					name: "Box groups",
-					role_description: "box",
-					labels: state.map(|s| s.a11y_labels),
-				}),
-			},
-			Primitive.LayerProps.{
-				key: "box-medians",
-				kind: Lines({
-					x: state.map(|s| s.med_x),
-					y: state.map(|s| s.med_y),
-					runs: state.map(|s| s.med_runs),
-				}),
-				stroke: Same(Engine.const(Token("@viz.title"))),
-				stroke_width: Same(Engine.const(2.0)),
-				clip: Clip(clip_sig),
-			},
-		]
-		if props.show_outliers {
-			$data_layers = $data_layers.append(
-				Primitive.LayerProps.{
-					key: "box-outliers",
-					kind: Symbols({
-						symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
-						x: state.map(|s| s.out_x),
-						y: state.map(|s| s.out_y),
-						size: Same(Engine.const(5.0)),
-						size_space: Screen,
-					}),
-					fill: Same(Engine.const(Token("@viz.6"))),
-					clip: Clip(clip_sig),
+		extra_specs = props.extra_layers.map(compile_extra_layer)
+		if !needs_responsive_size(props.width, props.height) {
+			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
+			build_box_plot_view(
+				Engine.const(frame),
+				NoHandler,
+				props.groups,
+				props.description,
+				props.width,
+				props.height,
+				props.show_outliers,
+				props.y_title,
+				props.behavior,
+				extra_specs,
+			)
+		} else {
+			Engine.state(
+				initial_chart_size,
+				|sz| {
+					frame_sig = sz.signal().map(
+						|measured| {
+							dims = resolve_chart_dims(props.width, props.height, 640.0, 280.0, measured)
+							make_frame(dims.width, dims.height)
+						},
+					)
+					build_box_plot_view(
+						frame_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.groups.lift(),
+						lift_description(props.description),
+						props.width,
+						props.height,
+						props.show_outliers,
+						props.y_title,
+						lift_behavior(props.behavior),
+						extra_specs.map(lift_extra_layer),
+					)
 				},
 			)
 		}
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, $data_layers, x_axes.concat(y_axes), props.extra_layers)
 	}
 
 	# --- Core Chart 12: Gantt Timeline ---
@@ -1370,88 +1256,49 @@ Charts := [].{
 	## diamond milestones, and directed dependency arrows.
 	gantt_timeline : GanttProps(ctx) -> Elem(ctx)
 	gantt_timeline = |props| {
-		w_dip = width_dip_hint(props.width, 640.0)
-		h_dip = height_dip_hint(props.height, 280.0)
-		frame = ChartCore.PlotFrame.compute({
+		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 			width: w_dip,
 			height: h_dip,
 			margins: ChartCore.Margins.{ left: 112.0, bottom: 34.0 },
 		})
-		state = props.tasks.map(|ts| compute_gantt(ts, props.dependencies, frame))
-		x_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: BottomAxis, show_gridlines: Bool.True },
-			state.map(|s| s.x_ticks),
-		)
-		y_axes = ChartCore.PlotFrame.axis_layers(
-			frame,
-			{ placement: LeftAxis, show_gridlines: Bool.False },
-			state.map(|s| s.y_ticks),
-		)
-		clip_sig = Engine.const(ChartCore.PlotFrame.clip(frame))
-		data_layers = [
-			Primitive.LayerProps.{
-				key: "gantt-deps",
-				kind: Lines({
-					x: state.map(|s| s.dep_x),
-					y: state.map(|s| s.dep_y),
-					runs: state.map(|s| s.dep_runs),
-				}),
-				stroke: Same(Engine.const(Token("@viz.axis"))),
-				stroke_width: Same(Engine.const(1.2)),
-				clip: Clip(clip_sig),
-			},
-			Primitive.LayerProps.{
-				key: "gantt-arrows",
-				kind: Shapes(state.map(|s| s.arrow_geom)),
-				fill: Same(Engine.const(Token("@viz.axis"))),
-				clip: Clip(clip_sig),
-			},
-			Primitive.LayerProps.{
-				key: "gantt-tasks",
-				kind: Rects({
-					x: state.map(|s| s.task_x),
-					y: PerMark(state.map(|s| s.task_y)),
-					w: PerMark(state.map(|s| s.task_w)),
-					h: PerMark(state.map(|s| s.task_h)),
-				}),
-				fill: PerMark(state.map(|s| s.task_fills)),
-				rect_radius: 4.0,
-				hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
-				clip: Clip(clip_sig),
-				pick: PickFill,
-				a11y: Labelled({
-					name: "Tasks",
-					role_description: "task",
-					labels: state.map(|s| s.a11y_labels),
-				}),
-			},
-			Primitive.LayerProps.{
-				key: "gantt-progress",
-				kind: Rects({
-					x: state.map(|s| s.prog_x),
-					y: PerMark(state.map(|s| s.prog_y)),
-					w: PerMark(state.map(|s| s.prog_w)),
-					h: PerMark(state.map(|s| s.prog_h)),
-				}),
-				fill: PerMark(state.map(|s| s.prog_fills)),
-				rect_radius: 4.0,
-				clip: Clip(clip_sig),
-			},
-			Primitive.LayerProps.{
-				key: "gantt-milestones",
-				kind: Symbols({
-					symbol: Engine.const(InlineGeometry(ChartCore.marker_geometry(DiamondMarker))),
-					x: state.map(|s| s.mile_x),
-					y: state.map(|s| s.mile_y),
-					size: Same(Engine.const(12.0)),
-					size_space: Screen,
-				}),
-				fill: Same(Engine.const(Token("@viz.6"))),
-				clip: Clip(clip_sig),
-			},
-		]
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, data_layers, x_axes.concat(y_axes), props.extra_layers)
+		extra_specs = props.extra_layers.map(compile_extra_layer)
+		if !needs_responsive_size(props.width, props.height) {
+			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
+			build_gantt_view(
+				Engine.const(frame),
+				NoHandler,
+				props.tasks,
+				props.dependencies,
+				props.description,
+				props.width,
+				props.height,
+				props.behavior,
+				extra_specs,
+			)
+		} else {
+			Engine.state(
+				initial_chart_size,
+				|sz| {
+					frame_sig = sz.signal().map(
+						|measured| {
+							dims = resolve_chart_dims(props.width, props.height, 640.0, 280.0, measured)
+							make_frame(dims.width, dims.height)
+						},
+					)
+					build_gantt_view(
+						frame_sig,
+						Handle(sz.set_value(update_chart_size)),
+						props.tasks.lift(),
+						props.dependencies,
+						lift_description(props.description),
+						props.width,
+						props.height,
+						lift_behavior(props.behavior),
+						extra_specs.map(lift_extra_layer),
+					)
+				},
+			)
+		}
 	}
 
 	# --- Composition Helpers: legend, chart_card, custom_plot ---
@@ -1939,25 +1786,113 @@ height_dip_hint = |h, fallback| match h {
 	Fill => fallback
 }
 
+needs_responsive_size : Ui.Width, Ui.SizeSpec -> Bool
+needs_responsive_size = |w, h| w == Fill or h == Fill
+
+initial_chart_size : Canvas.Size
+initial_chart_size = { width: 0.U32, height: 0.U32 }
+
+update_chart_size : Canvas.Size, Canvas.Size -> Canvas.Size
+update_chart_size = |cur, next|
+	if next.width == 0 and next.height == 0 {
+		cur
+	} else {
+		next
+	}
+
+resolve_chart_dims : Ui.Width, Ui.SizeSpec, F32, F32, Canvas.Size -> { width : F32, height : F32 }
+resolve_chart_dims = |width_spec, height_spec, default_w, default_h, measured| {
+	w_dip = match width_spec {
+		Fixed(px) => px.max(24).to_f32()
+		Fill => if (measured.width > 0) measured.width.max(24).to_f32() else default_w
+	}
+	h_dip = match height_spec {
+		Fixed(px) => px.max(24).to_f32()
+		Natural => if (measured.height > 0) measured.height.max(24).to_f32() else default_h
+		Fill => if (measured.height > 0) measured.height.max(24).to_f32() else default_h
+	}
+	{ width: w_dip, height: h_dip }
+}
+
+ExtraLayerSpec(ctx) : { slot : [BelowData, AboveData, ScreenOverlay], spec : Primitive.LayerSpec(ctx) }
+
+compile_extra_layer : Charts.ExtraLayer(ctx) -> ExtraLayerSpec(ctx)
+compile_extra_layer = |e| { slot: e.slot, spec: Primitive.layer_spec(e.layer) }
+
+lift_extra_layer : ExtraLayerSpec(ctx) -> ExtraLayerSpec(Engine.In(ctx, s))
+lift_extra_layer = |e| { slot: e.slot, spec: Primitive.lift_layer(e.spec) }
+
+lift_description : Ui.GraphicDescription(ctx) -> Ui.GraphicDescription(Engine.In(ctx, s))
+lift_description = |desc| match desc {
+	Decorative => Decorative
+	Described(d) => Described({ label: d.label.lift(), details: d.details.lift() })
+}
+
+lift_center_kpi : Charts.CenterKpi(ctx) -> Charts.CenterKpi(Engine.In(ctx, s))
+lift_center_kpi = |kpi| match kpi {
+	NoCenter => NoCenter
+	CenterKpi({ value, caption }) => CenterKpi({ value: value.lift(), caption: caption.lift() })
+}
+
+lift_behavior : Charts.ChartBehavior(ctx) -> Charts.ChartBehavior(Engine.In(ctx, s))
+lift_behavior = |b| {
+	tooltip: b.tooltip,
+	zoom: b.zoom,
+	brush: b.brush,
+	viewport: match b.viewport {
+		UncontrolledViewport => UncontrolledViewport
+		ControlledViewport({ value, on_change }) => ControlledViewport({ value: value.lift(), on_change: on_change.lift() })
+	},
+	crosshair: match b.crosshair {
+		LocalCrosshair => LocalCrosshair
+		SharedCrosshair({ value, on_change }) => SharedCrosshair({ value: value.lift(), on_change: on_change.lift() })
+	},
+	on_brush: match b.on_brush {
+		NoHandler => NoHandler
+		Handle(h) => Handle(h.lift())
+	},
+	on_select_mark: match b.on_select_mark {
+		NoHandler => NoHandler
+		Handle(h) => Handle(h.lift())
+	},
+	locale: b.locale.lift(),
+	a11y_threshold: b.a11y_threshold,
+	reference: b.reference,
+	test_id: b.test_id,
+}
+
 fallback_scale : () -> ChartCore.Scale
 fallback_scale = || ChartCore.Scale.build(LinearScale({ min: 0.0, max: 1.0 }), (0.0, 100.0)) ?? crash "invariant: fallback scale"
 
 mount_chart_canvas : ChartCore.PlotFrame, Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(Charts.ExtraLayer(ctx)) -> Elem(ctx)
-mount_chart_canvas = |frame, width, height, description, behavior, data_layers, screen_layers, extra_layers| {
-	below = extra_layers.keep_if(|e| e.slot == BelowData).map(|e| e.layer)
-	above = extra_layers.keep_if(|e| e.slot == AboveData).map(|e| e.layer)
-	overlay = extra_layers.keep_if(|e| e.slot == ScreenOverlay).map(|e| e.layer)
-	all_layers =
+mount_chart_canvas = |frame, width, height, description, behavior, data_layers, screen_layers, extra_layers|
+	mount_chart_canvas_s(
+		Engine.const(frame),
+		NoHandler,
+		width,
+		height,
+		description,
+		behavior,
+		data_layers,
+		screen_layers,
+		extra_layers.map(compile_extra_layer),
+	)
+
+mount_chart_canvas_s : Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs| {
+	below = extra_specs.keep_if(|e| e.slot == BelowData).map(|e| e.spec)
+	above = extra_specs.keep_if(|e| e.slot == AboveData).map(|e| e.spec)
+	overlay = extra_specs.keep_if(|e| e.slot == ScreenOverlay).map(|e| e.spec)
+	crosshair_specs = match behavior.crosshair {
+		LocalCrosshair => []
+		SharedCrosshair({ value, .. }) => ChartCore.crosshair_layers_s(frame_sig, value, Engine.const([])).map(Primitive.layer_spec)
+	}
+	all_specs =
 		below
-			.concat(data_layers)
+			.concat(data_layers.map(Primitive.layer_spec))
 			.concat(above)
-			.concat(screen_layers)
-			.concat(
-				match behavior.crosshair {
-					LocalCrosshair => []
-					SharedCrosshair({ value, .. }) => ChartCore.crosshair_layers(frame, value, Engine.const([]))
-				},
-			)
+			.concat(screen_layers.map(Primitive.layer_spec))
+			.concat(crosshair_specs)
 			.concat(overlay)
 	is_interactive =
 		behavior.zoom != NoZoom
@@ -2052,20 +1987,21 @@ mount_chart_canvas = |frame, width, height, description, behavior, data_layers, 
 				on_mark: on_mark_handler,
 			})
 		}
-	canvas_elem = Canvas.view(
+	canvas_elem = Canvas.view_specs(
 		{
 			description,
 			width,
 			height,
-			world: Engine.const(Canvas.world_rect(0.0, 0.0, frame.width, frame.height)),
+			world: frame_sig.map(|f| Canvas.world_rect(0.0, 0.0, f.width, f.height)),
 			fit: Fill,
 			interaction,
-			brush_bounds: BrushBounds(Engine.const(ChartCore.PlotFrame.clip(frame))),
+			brush_bounds: BrushBounds(frame_sig.map(ChartCore.PlotFrame.clip)),
 			reference: behavior.reference,
 			a11y_threshold: behavior.a11y_threshold,
 			test_id: behavior.test_id,
+			on_size,
 		},
-		all_layers,
+		all_specs,
 	)
 	match (behavior.tooltip, behavior.crosshair) {
 		(CrosshairTooltip, SharedCrosshair({ value, .. })) => {
@@ -2075,9 +2011,9 @@ mount_chart_canvas = |frame, width, height, description, behavior, data_layers, 
 					ActiveCrosshair(_) => Bool.True
 				},
 			)
-			anchor_sig = value.map(
-				|st| match ChartCore.crosshair_anchor(frame, st) {
-					NoAnchor => FluentOverlays.AnchorRect.{ x: frame.plot.x, y: frame.plot.y }
+			anchor_sig = { f: frame_sig, st: value }.Engine.Signal.map(
+				|{ f, st }| match ChartCore.crosshair_anchor(f, st) {
+					NoAnchor => FluentOverlays.AnchorRect.{ x: f.plot.x, y: f.plot.y }
 					Anchor(r) => r
 				},
 			)
@@ -2101,6 +2037,611 @@ mount_chart_canvas = |frame, width, height, description, behavior, data_layers, 
 		}
 		_ => canvas_elem
 	}
+}
+
+build_line_chart_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.LineSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, [NumericX, TimeX], [LinearY, LogY], Str, Str, ChartCore.CurveKind, Charts.DecimatePolicy, List(Charts.ReferenceLine), List(Charts.ReferenceBand), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_line_chart_view = |frame_sig, on_size, series_sig, visibility, description, width, height, x_scale, y_scale, x_title, y_title, curve, decimate, reference_lines, reference_bands, behavior, extra_specs| {
+	state = { list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
+		|{ list, vis, frame }| compute_line_chart(list, vis, frame, x_scale, y_scale, curve, decimate, reference_lines, reference_bands),
+	)
+	x_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: BottomAxis, title: x_title, show_gridlines: Bool.False },
+		state.map(|s| s.x_ticks),
+	)
+	y_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: LeftAxis, title: y_title, show_gridlines: Bool.True },
+		state.map(|s| s.y_ticks),
+	)
+	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
+	var $data_layers = []
+	if !reference_bands.is_empty() {
+		$data_layers = $data_layers.append(
+			Primitive.LayerProps.{
+				key: "line-ref-bands",
+				kind: Rects({
+					x: state.map(|s| s.band_x),
+					y: PerMark(state.map(|s| s.band_y)),
+					w: PerMark(state.map(|s| s.band_w)),
+					h: PerMark(state.map(|s| s.band_h)),
+				}),
+				fill: PerMark(state.map(|s| s.band_fills)),
+				clip: Clip(clip_sig),
+			},
+		)
+	}
+	if !reference_lines.is_empty() {
+		$data_layers = $data_layers.append(
+			Primitive.LayerProps.{
+				key: "line-ref-lines",
+				kind: Lines({
+					x: state.map(|s| s.ref_x),
+					y: state.map(|s| s.ref_y),
+					runs: state.map(|s| s.ref_runs),
+				}),
+				stroke: PerMark(state.map(|s| s.ref_strokes)),
+				stroke_width: Same(Engine.const(1.0)),
+				dash: [4.0, 3.0],
+				clip: Clip(clip_sig),
+			},
+		)
+	}
+	$data_layers = $data_layers.append(
+		Primitive.LayerProps.{
+			key: "line-series",
+			kind: Shapes(state.map(|s| s.lines_geom)),
+			stroke: PerMark(state.map(|s| s.line_strokes)),
+			stroke_width: Same(Engine.const(2.0)),
+			cap: Round,
+			join: Round,
+			dash_palette: [[], [6.0, 3.0], [2.0, 2.0], [8.0, 3.0, 2.0, 3.0]],
+			dash_index: PerMark(state.map(|s| s.dash_indices)),
+			clip: Clip(clip_sig),
+			pick: PickStroke,
+			a11y: Labelled({
+				name: "Line series",
+				role_description: "series",
+				labels: state.map(|s| s.series_labels),
+			}),
+		},
+	)
+	$data_layers = $data_layers.append(
+		Primitive.LayerProps.{
+			key: "line-markers",
+			kind: Symbols({
+				symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
+				x: state.map(|s| s.dot_x),
+				y: state.map(|s| s.dot_y),
+				size: Same(Engine.const(5.5)),
+				size_space: Screen,
+			}),
+			fill: PerMark(state.map(|s| s.dot_fills)),
+			stroke: Same(Engine.const(Token("@card.default"))),
+			stroke_width: Same(Engine.const(1.5)),
+			clip: Clip(clip_sig),
+			pick: PickBounds,
+		},
+	)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+}
+
+build_area_chart_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.LineSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, [NumericX, TimeX], Charts.AreaStack, Bool, ChartCore.CurveKind, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_area_chart_view = |frame_sig, on_size, series_sig, visibility, description, width, height, x_scale, stack, gradient_fill, curve, x_title, y_title, behavior, extra_specs| {
+	state = { list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
+		|{ list, vis, frame }| compute_area_chart(list, vis, frame, x_scale, stack, curve, gradient_fill),
+	)
+	x_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: BottomAxis, title: x_title, show_gridlines: Bool.False },
+		state.map(|s| s.x_ticks),
+	)
+	y_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: LeftAxis, title: y_title, show_gridlines: Bool.True },
+		state.map(|s| s.y_ticks),
+	)
+	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
+	data_layers = [
+		Primitive.LayerProps.{
+			key: "area-fills",
+			kind: Shapes(state.map(|s| s.area_geom)),
+			fill: PerMark(state.map(|s| s.area_fills)),
+			clip: Clip(clip_sig),
+			pick: PickFill,
+			a11y: Labelled({
+				name: "Area series",
+				role_description: "series",
+				labels: state.map(|s| s.series_labels),
+			}),
+		},
+		Primitive.LayerProps.{
+			key: "area-strokes",
+			kind: Shapes(state.map(|s| s.line_geom)),
+			stroke: PerMark(state.map(|s| s.line_strokes)),
+			stroke_width: Same(Engine.const(2.0)),
+			cap: Round,
+			join: Round,
+			clip: Clip(clip_sig),
+		},
+	]
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs)
+}
+
+build_bar_chart_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Charts.BarSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.BarOrientation, Charts.BarLayout, F32, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_bar_chart_view = |frame_sig, on_size, categories, series_sig, visibility, description, width, height, orientation, layout, corner_radius, show_value_labels, x_title, y_title, behavior, extra_specs| {
+	state = { cats: categories, list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
+		|{ cats, list, vis, frame }| compute_bar_chart(cats, list, vis, frame, orientation, layout),
+	)
+	x_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: BottomAxis, title: x_title, show_gridlines: orientation == HorizontalBars },
+		state.map(|s| s.x_ticks),
+	)
+	y_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: LeftAxis, title: y_title, show_gridlines: orientation == VerticalBars },
+		state.map(|s| s.y_ticks),
+	)
+	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
+	var $data_layers = [
+		Primitive.LayerProps.{
+			key: "bar-rects",
+			kind: Rects({
+				x: state.map(|s| s.x),
+				y: PerMark(state.map(|s| s.y)),
+				w: PerMark(state.map(|s| s.w)),
+				h: PerMark(state.map(|s| s.h)),
+			}),
+			fill: PerMark(state.map(|s| s.fills)),
+			rect_radius: corner_radius,
+			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			clip: Clip(clip_sig),
+			pick: PickFill,
+			a11y: Labelled({
+				name: "Bars",
+				role_description: "bar",
+				labels: state.map(|s| s.a11y_labels),
+			}),
+		},
+	]
+	if show_value_labels {
+		$data_layers = $data_layers.append(
+			Primitive.LayerProps.{
+				key: "bar-values",
+				kind: Labels({
+					x: state.map(|s| s.lbl_x),
+					y: state.map(|s| s.lbl_y),
+					text: state.map(|s| s.lbl_text),
+					font_size: Same(Engine.const(10.5)),
+					numerals: Tabular,
+					anchor: if (orientation == VerticalBars) Bottom else Left,
+				}),
+				fill: Same(Engine.const(Token("@viz.title"))),
+				clip: Clip(clip_sig),
+			},
+		)
+	}
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+}
+
+build_histogram_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(F64)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, ChartCore.BinProps, Charts.HistogramMetric, Str, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_histogram_view = |frame_sig, on_size, values_sig, description, width, height, binning, metric, color_token, show_mean_line, x_title, y_title, behavior, extra_specs| {
+	state = { vals: values_sig, frame: frame_sig }.Engine.Signal.map(
+		|{ vals, frame }| compute_histogram_chart(vals, binning, metric, frame),
+	)
+	x_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: BottomAxis, title: x_title, show_gridlines: Bool.False },
+		state.map(|s| s.x_ticks),
+	)
+	y_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: LeftAxis, title: y_title, show_gridlines: Bool.True },
+		state.map(|s| s.y_ticks),
+	)
+	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
+	var $data_layers = [
+		Primitive.LayerProps.{
+			key: "hist-bars",
+			kind: Rects({
+				x: state.map(|s| s.x),
+				y: PerMark(state.map(|s| s.y)),
+				w: PerMark(state.map(|s| s.w)),
+				h: PerMark(state.map(|s| s.h)),
+			}),
+			fill: Same(Engine.const(Token(color_token))),
+			rect_radius: 1.5,
+			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			clip: Clip(clip_sig),
+			pick: PickFill,
+			a11y: Labelled({
+				name: "Histogram bins",
+				role_description: "bin",
+				labels: state.map(|s| s.a11y_labels),
+			}),
+		},
+	]
+	if show_mean_line {
+		$data_layers = $data_layers.append(
+			Primitive.LayerProps.{
+				key: "hist-mean",
+				kind: Lines({
+					x: state.map(|s| s.mean_x),
+					y: state.map(|s| s.mean_y),
+					runs: state.map(|s| s.mean_runs),
+				}),
+				stroke: Same(Engine.const(Token("@viz.6"))),
+				stroke_width: Same(Engine.const(1.5)),
+				dash: [5.0, 3.0],
+				clip: Clip(clip_sig),
+			},
+		)
+	}
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+}
+
+build_donut_chart_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.PieSlice)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, F32, F32, F32, Charts.CenterKpi(ctx), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_donut_chart_view = |frame_sig, on_size, slices_sig, description, width, height, inner_ratio, pad_angle, corner_radius, center_kpi, behavior, extra_specs| {
+	state = { sl: slices_sig, frame: frame_sig }.Engine.Signal.map(
+		|{ sl, frame }| {
+			cx = frame.width * 0.5
+			cy = frame.height * 0.5
+			outer_r = (frame.width.min(frame.height) * 0.5 - 14.0).max(12.0)
+			inner_r = outer_r * inner_ratio.max(0.0).min(0.9)
+			compute_donut_chart(sl, cx, cy, inner_r, outer_r, pad_angle, corner_radius)
+		},
+	)
+	data_layers = [
+		Primitive.LayerProps.{
+			key: "donut-slices",
+			kind: Shapes(state.map(|s| s.geom)),
+			fill: PerMark(state.map(|s| s.fills)),
+			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			pick: PickFill,
+			a11y: Labelled({
+				name: "Slices",
+				role_description: "slice",
+				labels: state.map(|s| s.labels),
+			}),
+		},
+	]
+	screen_layers : List(Canvas.Layer(ctx))
+	screen_layers = match center_kpi {
+		NoCenter => []
+		CenterKpi({ value, caption }) => [
+			Primitive.LayerProps.{
+				key: "donut-center-val",
+				kind: Labels({
+					x: frame_sig.map(|f| [f.width * 0.5]),
+					y: frame_sig.map(|f| [f.height * 0.5 - 7.0]),
+					text: value.map(|v| [v]),
+					font_size: Same(Engine.const(20.0)),
+					font_weight: 600,
+					numerals: Tabular,
+					anchor: Center,
+					collide: NoCollide,
+				}),
+				fill: Same(Engine.const(Token("@viz.title"))),
+				space: ScreenSpace,
+			},
+			Primitive.LayerProps.{
+				key: "donut-center-cap",
+				kind: Labels({
+					x: frame_sig.map(|f| [f.width * 0.5]),
+					y: frame_sig.map(|f| [f.height * 0.5 + 12.0]),
+					text: caption.map(|c| [c]),
+					font_size: Same(Engine.const(11.0)),
+					anchor: Center,
+					collide: NoCollide,
+				}),
+				fill: Same(Engine.const(Token("@viz.label"))),
+				space: ScreenSpace,
+			},
+		]
+	}
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs)
+}
+
+build_heatmap_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Str)), Signal(ctx, List(List(F64))), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.HeatmapRamp, Bool, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_heatmap_view = |frame_sig, on_size, x_labels, y_labels, cells, description, width, height, ramp, show_cell_values, behavior, extra_specs| {
+	state = { xs: x_labels, ys: y_labels, grid: cells, frame: frame_sig }.Engine.Signal.map(
+		|{ xs, ys, grid, frame }| compute_heatmap(xs, ys, grid, frame, ramp),
+	)
+	x_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: BottomAxis, show_gridlines: Bool.False, show_domain_line: Bool.False, show_tick_marks: Bool.False },
+		state.map(|s| s.x_ticks),
+	)
+	y_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: LeftAxis, show_gridlines: Bool.False, show_domain_line: Bool.False, show_tick_marks: Bool.False },
+		state.map(|s| s.y_ticks),
+	)
+	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
+	var $data_layers = [
+		Primitive.LayerProps.{
+			key: "heatmap-cells",
+			kind: Rects({
+				x: state.map(|s| s.x),
+				y: PerMark(state.map(|s| s.y)),
+				w: PerMark(state.map(|s| s.w)),
+				h: PerMark(state.map(|s| s.h)),
+			}),
+			fill: PerMark(state.map(|s| s.fills)),
+			rect_radius: 2.0,
+			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			clip: Clip(clip_sig),
+			pick: PickFill,
+			a11y: Labelled({
+				name: "Heatmap cells",
+				role_description: "cell",
+				labels: state.map(|s| s.a11y_labels),
+			}),
+		},
+	]
+	if show_cell_values {
+		$data_layers = $data_layers.append(
+			Primitive.LayerProps.{
+				key: "heatmap-values",
+				kind: Labels({
+					x: state.map(|s| s.lbl_x),
+					y: state.map(|s| s.lbl_y),
+					text: state.map(|s| s.lbl_text),
+					font_size: Same(Engine.const(10.5)),
+					numerals: Tabular,
+					anchor: Center,
+					collide: NoCollide,
+				}),
+				fill: Same(Engine.const(Token("@viz.title"))),
+				clip: Clip(clip_sig),
+			},
+		)
+	}
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+}
+
+build_waterfall_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.WaterfallStep)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Bool, Bool, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_waterfall_view = |frame_sig, on_size, steps_sig, description, width, height, show_connectors, show_value_labels, y_title, behavior, extra_specs| {
+	state = { st: steps_sig, frame: frame_sig }.Engine.Signal.map(
+		|{ st, frame }| compute_waterfall(st, frame),
+	)
+	x_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: BottomAxis, show_gridlines: Bool.False },
+		state.map(|s| s.x_ticks),
+	)
+	y_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: LeftAxis, title: y_title, show_gridlines: Bool.True },
+		state.map(|s| s.y_ticks),
+	)
+	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
+	var $data_layers = []
+	if show_connectors {
+		$data_layers = $data_layers.append(
+			Primitive.LayerProps.{
+				key: "waterfall-connectors",
+				kind: Lines({
+					x: state.map(|s| s.conn_x),
+					y: state.map(|s| s.conn_y),
+					runs: state.map(|s| s.conn_runs),
+				}),
+				stroke: Same(Engine.const(Token("@viz.axis"))),
+				stroke_width: Same(Engine.const(1.0)),
+				dash: [3.0, 2.0],
+				clip: Clip(clip_sig),
+			},
+		)
+	}
+	$data_layers = $data_layers.append(
+		Primitive.LayerProps.{
+			key: "waterfall-bars",
+			kind: Rects({
+				x: state.map(|s| s.x),
+				y: PerMark(state.map(|s| s.y)),
+				w: PerMark(state.map(|s| s.w)),
+				h: PerMark(state.map(|s| s.h)),
+			}),
+			fill: PerMark(state.map(|s| s.fills)),
+			rect_radius: 2.5,
+			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			clip: Clip(clip_sig),
+			pick: PickFill,
+			a11y: Labelled({
+				name: "Waterfall steps",
+				role_description: "step",
+				labels: state.map(|s| s.a11y_labels),
+			}),
+		},
+	)
+	if show_value_labels {
+		$data_layers = $data_layers.append(
+			Primitive.LayerProps.{
+				key: "waterfall-values",
+				kind: Labels({
+					x: state.map(|s| s.lbl_x),
+					y: state.map(|s| s.lbl_y),
+					text: state.map(|s| s.lbl_text),
+					font_size: Same(Engine.const(10.5)),
+					numerals: Tabular,
+					anchor: Bottom,
+				}),
+				fill: Same(Engine.const(Token("@viz.title"))),
+				clip: Clip(clip_sig),
+			},
+		)
+	}
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+}
+
+build_box_plot_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.BoxGroup)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Bool, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_box_plot_view = |frame_sig, on_size, groups_sig, description, width, height, show_outliers, y_title, behavior, extra_specs| {
+	state = { gs: groups_sig, frame: frame_sig }.Engine.Signal.map(
+		|{ gs, frame }| compute_box_plot(gs, frame),
+	)
+	x_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: BottomAxis, show_gridlines: Bool.False },
+		state.map(|s| s.x_ticks),
+	)
+	y_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: LeftAxis, title: y_title, show_gridlines: Bool.True },
+		state.map(|s| s.y_ticks),
+	)
+	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
+	var $data_layers = [
+		Primitive.LayerProps.{
+			key: "box-whiskers",
+			kind: Lines({
+				x: state.map(|s| s.whisk_x),
+				y: state.map(|s| s.whisk_y),
+				runs: state.map(|s| s.whisk_runs),
+			}),
+			stroke: Same(Engine.const(Token("@viz.axis"))),
+			stroke_width: Same(Engine.const(1.5)),
+			clip: Clip(clip_sig),
+		},
+		Primitive.LayerProps.{
+			key: "box-iqr",
+			kind: Rects({
+				x: state.map(|s| s.box_x),
+				y: PerMark(state.map(|s| s.box_y)),
+				w: PerMark(state.map(|s| s.box_w)),
+				h: PerMark(state.map(|s| s.box_h)),
+			}),
+			fill: PerMark(state.map(|s| s.box_fills)),
+			stroke: PerMark(state.map(|s| s.box_strokes)),
+			stroke_width: Same(Engine.const(1.5)),
+			rect_radius: 2.0,
+			clip: Clip(clip_sig),
+			pick: PickFill,
+			a11y: Labelled({
+				name: "Box groups",
+				role_description: "box",
+				labels: state.map(|s| s.a11y_labels),
+			}),
+		},
+		Primitive.LayerProps.{
+			key: "box-medians",
+			kind: Lines({
+				x: state.map(|s| s.med_x),
+				y: state.map(|s| s.med_y),
+				runs: state.map(|s| s.med_runs),
+			}),
+			stroke: Same(Engine.const(Token("@viz.title"))),
+			stroke_width: Same(Engine.const(2.0)),
+			clip: Clip(clip_sig),
+		},
+	]
+	if show_outliers {
+		$data_layers = $data_layers.append(
+			Primitive.LayerProps.{
+				key: "box-outliers",
+				kind: Symbols({
+					symbol: Engine.const(InlineGeometry(Geometry.unit_circle)),
+					x: state.map(|s| s.out_x),
+					y: state.map(|s| s.out_y),
+					size: Same(Engine.const(5.0)),
+					size_space: Screen,
+				}),
+				fill: Same(Engine.const(Token("@viz.6"))),
+				clip: Clip(clip_sig),
+			},
+		)
+	}
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+}
+
+build_gantt_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.GanttTask)), List(Charts.GanttDependency), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_gantt_view = |frame_sig, on_size, tasks_sig, dependencies, description, width, height, behavior, extra_specs| {
+	state = { ts: tasks_sig, frame: frame_sig }.Engine.Signal.map(
+		|{ ts, frame }| compute_gantt(ts, dependencies, frame),
+	)
+	x_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: BottomAxis, show_gridlines: Bool.True },
+		state.map(|s| s.x_ticks),
+	)
+	y_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
+		{ placement: LeftAxis, show_gridlines: Bool.False },
+		state.map(|s| s.y_ticks),
+	)
+	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
+	data_layers = [
+		Primitive.LayerProps.{
+			key: "gantt-deps",
+			kind: Lines({
+				x: state.map(|s| s.dep_x),
+				y: state.map(|s| s.dep_y),
+				runs: state.map(|s| s.dep_runs),
+			}),
+			stroke: Same(Engine.const(Token("@viz.axis"))),
+			stroke_width: Same(Engine.const(1.2)),
+			clip: Clip(clip_sig),
+		},
+		Primitive.LayerProps.{
+			key: "gantt-arrows",
+			kind: Shapes(state.map(|s| s.arrow_geom)),
+			fill: Same(Engine.const(Token("@viz.axis"))),
+			clip: Clip(clip_sig),
+		},
+		Primitive.LayerProps.{
+			key: "gantt-tasks",
+			kind: Rects({
+				x: state.map(|s| s.task_x),
+				y: PerMark(state.map(|s| s.task_y)),
+				w: PerMark(state.map(|s| s.task_w)),
+				h: PerMark(state.map(|s| s.task_h)),
+			}),
+			fill: PerMark(state.map(|s| s.task_fills)),
+			rect_radius: 4.0,
+			hover: Hover(Engine.const(Primitive.HoverStyle.{ stroke: Token("@accent.default") })),
+			clip: Clip(clip_sig),
+			pick: PickFill,
+			a11y: Labelled({
+				name: "Tasks",
+				role_description: "task",
+				labels: state.map(|s| s.a11y_labels),
+			}),
+		},
+		Primitive.LayerProps.{
+			key: "gantt-progress",
+			kind: Rects({
+				x: state.map(|s| s.prog_x),
+				y: PerMark(state.map(|s| s.prog_y)),
+				w: PerMark(state.map(|s| s.prog_w)),
+				h: PerMark(state.map(|s| s.prog_h)),
+			}),
+			fill: PerMark(state.map(|s| s.prog_fills)),
+			rect_radius: 4.0,
+			clip: Clip(clip_sig),
+		},
+		Primitive.LayerProps.{
+			key: "gantt-milestones",
+			kind: Symbols({
+				symbol: Engine.const(InlineGeometry(ChartCore.marker_geometry(DiamondMarker))),
+				x: state.map(|s| s.mile_x),
+				y: state.map(|s| s.mile_y),
+				size: Same(Engine.const(12.0)),
+				size_space: Screen,
+			}),
+			fill: Same(Engine.const(Token("@viz.6"))),
+			clip: Clip(clip_sig),
+		},
+	]
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs)
 }
 
 # --- Sparkline / Micro-chart computations ---
@@ -2799,28 +3340,81 @@ ScatterComputed : {
 
 render_scatter_or_bubble : Signal(ctx, List(Charts.ScatterSeries)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, (F32, F32), Bool, Bool, Bool, Str, Str, Signal(ctx, ChartCore.SeriesVisibility), Charts.ChartBehavior(ctx), List(Charts.ExtraLayer(ctx)) -> Elem(ctx)
 render_scatter_or_bubble = |series_sig, description, width, height, size_range, is_bubble, show_trend, show_labels, x_title, y_title, visibility, behavior, extra_layers| {
-	w_dip = width_dip_hint(width, 640.0)
-	h_dip = height_dip_hint(height, 280.0)
-	frame = ChartCore.PlotFrame.compute({
+	make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
 		width: w_dip,
 		height: h_dip,
 		has_x_title: !x_title.is_empty(),
 		has_y_title: !y_title.is_empty(),
 	})
-	state = { list: series_sig, vis: visibility }.Engine.Signal.map(
-		|{ list, vis }| compute_scatter(list, vis, frame, size_range, is_bubble),
+	extra_specs = extra_layers.map(compile_extra_layer)
+	if !needs_responsive_size(width, height) {
+		frame = make_frame(width_dip_hint(width, 640.0), height_dip_hint(height, 280.0))
+		build_scatter_or_bubble_view(
+			Engine.const(frame),
+			NoHandler,
+			series_sig,
+			description,
+			width,
+			height,
+			size_range,
+			is_bubble,
+			show_trend,
+			show_labels,
+			x_title,
+			y_title,
+			visibility,
+			behavior,
+			extra_specs,
+		)
+	} else {
+		Engine.state(
+			initial_chart_size,
+			|sz| {
+				frame_sig = sz.signal().map(
+					|measured| {
+						dims = resolve_chart_dims(width, height, 640.0, 280.0, measured)
+						make_frame(dims.width, dims.height)
+					},
+				)
+				build_scatter_or_bubble_view(
+					frame_sig,
+					Handle(sz.set_value(update_chart_size)),
+					series_sig.lift(),
+					lift_description(description),
+					width,
+					height,
+					size_range,
+					is_bubble,
+					show_trend,
+					show_labels,
+					x_title,
+					y_title,
+					visibility.lift(),
+					lift_behavior(behavior),
+					extra_specs.map(lift_extra_layer),
+				)
+			},
+		)
+	}
+}
+
+build_scatter_or_bubble_view :
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.ScatterSeries)), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, (F32, F32), Bool, Bool, Bool, Str, Str, Signal(ctx, ChartCore.SeriesVisibility), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_scatter_or_bubble_view = |frame_sig, on_size, series_sig, description, width, height, size_range, is_bubble, show_trend, show_labels, x_title, y_title, visibility, behavior, extra_specs| {
+	state = { list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
+		|{ list, vis, frame }| compute_scatter(list, vis, frame, size_range, is_bubble),
 	)
-	x_axes = ChartCore.PlotFrame.axis_layers(
-		frame,
+	x_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
 		{ placement: BottomAxis, title: x_title, show_gridlines: Bool.True },
 		state.map(|s| s.x_ticks),
 	)
-	y_axes = ChartCore.PlotFrame.axis_layers(
-		frame,
+	y_axes = ChartCore.PlotFrame.axis_layers_s(
+		frame_sig,
 		{ placement: LeftAxis, title: y_title, show_gridlines: Bool.True },
 		state.map(|s| s.y_ticks),
 	)
-	clip_sig = Engine.const(ChartCore.PlotFrame.clip(frame))
+	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
 	var $data_layers = [
 		Primitive.LayerProps.{
 			key: if (is_bubble) "bubble-points" else "scatter-points",
@@ -2877,7 +3471,7 @@ render_scatter_or_bubble = |series_sig, description, width, height, size_range, 
 			},
 		)
 	}
-	mount_chart_canvas(frame, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_layers)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
 }
 
 compute_scatter : List(Charts.ScatterSeries), ChartCore.SeriesVisibility, ChartCore.PlotFrame, (F32, F32), Bool -> ScatterComputed
@@ -3892,4 +4486,106 @@ expect {
 		),
 	)
 	bytes > 0
+}
+
+charts_mount_wire_bytes : (() -> Elem(Engine.Root)) -> List(U8)
+charts_mount_wire_bytes = |view| {
+	(_, commands, _) = (EngineHost.driver(EngineHost.program_raw({ max_inflight: 0 }, |_| view())).init)([])
+	commands
+}
+
+## Issues #28 & #29: Responsive `Fill` charts observe `Canvas.on_size` (`size` event) and recompute `PlotFrame`, `world`, `layer-clip`, and axes reactively, while `Fixed` charts stay on the static fast path.
+expect {
+	d_initial = resolve_chart_dims(Fill, Fixed(280), 520.0, 280.0, { width: 0, height: 0 })
+	d_resized = resolve_chart_dims(Fill, Fixed(280), 520.0, 280.0, { width: 960, height: 280 })
+	d_both_fill = resolve_chart_dims(Fill, Fill, 640.0, 280.0, { width: 800, height: 420 })
+	d_fixed = resolve_chart_dims(Fixed(400), Fixed(240), 520.0, 280.0, { width: 960, height: 500 })
+
+	fill_heatmap_wire = charts_mount_wire_bytes(
+		|| Charts.heatmap_matrix({
+			x_labels: Engine.const(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]),
+			y_labels: Engine.const(["AM", "PM"]),
+			cells: Engine.const([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2.0, 3.0, 4.0, 5.0, 6.0, 7.0]]),
+			description: Described({ label: Engine.const("Responsive heatmap") }),
+			width: Fill,
+			height: Fixed(280),
+		}),
+	)
+	fixed_heatmap_wire = charts_mount_wire_bytes(
+		|| Charts.heatmap_matrix({
+			x_labels: Engine.const(["Mon", "Tue"]),
+			y_labels: Engine.const(["AM", "PM"]),
+			cells: Engine.const([[1.0, 2.0], [3.0, 4.0]]),
+			description: Described({ label: Engine.const("Static heatmap") }),
+			width: Fixed(400),
+			height: Fixed(240),
+		}),
+	)
+	fill_line_wire = charts_mount_wire_bytes(
+		|| Charts.line_chart({
+			series: Engine.const([
+				Charts.LineSeries.{
+					key: "s1",
+					label: "S1",
+					points: [ChartCore.Point2.{ x: 0.0, y: 1.0 }, ChartCore.Point2.{ x: 1.0, y: 4.0 }],
+				},
+			]),
+			description: Described({ label: Engine.const("Responsive line") }),
+			width: Fill,
+			height: Fill,
+		}),
+	)
+	fill_hm_text = Str.from_utf8_lossy(fill_heatmap_wire)
+	fixed_hm_text = Str.from_utf8_lossy(fixed_heatmap_wire)
+	fill_line_text = Str.from_utf8_lossy(fill_line_wire)
+	size_listener = "\u(0004)\u(0000)\u(0000)\u(0000)size"
+
+	fill_bar_wire = charts_mount_wire_bytes(
+		|| Charts.bar_chart({
+			categories: Engine.const(["A", "B"]),
+			series: Engine.const([Charts.BarSeries.{ key: "s", label: "S", values: [1.0, 2.0] }]),
+			description: Described({ label: Engine.const("Responsive bar") }),
+			width: Fill,
+		}),
+	)
+	fill_hist_wire = charts_mount_wire_bytes(
+		|| Charts.histogram({
+			values: Engine.const([1.0, 2.0, 3.0, 4.0]),
+			description: Described({ label: Engine.const("Responsive hist") }),
+			width: Fill,
+		}),
+	)
+	fill_scatter_wire = charts_mount_wire_bytes(
+		|| Charts.scatter_plot({
+			series: Engine.const([
+				Charts.ScatterSeries.{ key: "g", label: "G", points: [Charts.ScatterPoint.{ x: 1.0, y: 2.0 }] },
+			]),
+			description: Described({ label: Engine.const("Responsive scatter") }),
+			width: Fill,
+		}),
+	)
+	fill_area_wire = charts_mount_wire_bytes(
+		|| Charts.area_chart({
+			series: Engine.const([
+				Charts.LineSeries.{ key: "a", label: "A", points: [ChartCore.Point2.{ x: 0.0, y: 1.0 }, ChartCore.Point2.{ x: 1.0, y: 2.0 }] },
+			]),
+			description: Described({ label: Engine.const("Responsive area") }),
+			width: Fill,
+		}),
+	)
+
+	d_initial == { width: 520.0, height: 280.0 }
+		and d_resized == { width: 960.0, height: 280.0 }
+		and d_both_fill == { width: 800.0, height: 420.0 }
+		and d_fixed == { width: 400.0, height: 240.0 }
+		and needs_responsive_size(Fill, Fixed(280))
+		and needs_responsive_size(Fixed(400), Fill)
+		and !needs_responsive_size(Fixed(400), Fixed(280))
+		and fill_hm_text.contains(size_listener)
+		and !fixed_hm_text.contains(size_listener)
+		and fill_line_text.contains(size_listener)
+		and Str.from_utf8_lossy(fill_bar_wire).contains(size_listener)
+		and Str.from_utf8_lossy(fill_hist_wire).contains(size_listener)
+		and Str.from_utf8_lossy(fill_scatter_wire).contains(size_listener)
+		and Str.from_utf8_lossy(fill_area_wire).contains(size_listener)
 }

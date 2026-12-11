@@ -27,7 +27,7 @@ SingleInstance := [].{
 	## Requires `Grants.single_instance`. Keep this in a long-lived `Engine.watch`
 	## site; disposing the site cancels the subscription. To receive Explorer-opened
 	## file handles, also declare `launch_files: AcceptLaunchFiles` and `Grants.files`.
-	activations : {} -> Engine.Ask(LaunchActivation, [NotPermitted, Refused])
+	activations : {} -> Engine.Ask(LaunchActivation, [NotGranted, Refused])
 	activations = |_| EngineHost.service_ask(
 		{
 			kind: activations_kind,
@@ -63,11 +63,11 @@ decode_activation = |bytes, handles| {
 	Ok({ url, files: received.files, refused: received.refused })
 }
 
-read_activation : EngineHost.ServiceOutcome -> Try(SingleInstance.LaunchActivation, [NotPermitted, Refused])
+read_activation : EngineHost.ServiceOutcome -> Try(SingleInstance.LaunchActivation, [NotGranted, Refused])
 read_activation = |outcome| match outcome {
 	Answered({ tag, payload: [0, .. as rest], handles }) if tag == activation_tag =>
 		Ok(decode_activation(rest, handles) ?? crash "contract: malformed single-instance activation payload")
-	Answered({ tag, payload: [1], handles: [] }) if tag == activation_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == activation_tag => Err(NotGranted)
 	Answered({ tag, payload: [2], handles: [] }) if tag == activation_tag => Err(Refused)
 	Refused => Err(Refused)
 	_ => crash "contract: single-instance activations received an unrelated result"
@@ -86,7 +86,7 @@ expect {
 			_ => False
 		},
 		read_activation(Answered({ tag: activation_tag, payload: focus_only, handles: [] })) == Ok({ url: NoUrl, files: [], refused: 0 }),
-		read_activation(Answered({ tag: activation_tag, payload: [1], handles: [] })) == Err(NotPermitted),
+		read_activation(Answered({ tag: activation_tag, payload: [1], handles: [] })) == Err(NotGranted),
 		read_activation(Answered({ tag: activation_tag, payload: [2], handles: [] })) == Err(Refused),
 		read_activation(Refused) == Err(Refused),
 	]

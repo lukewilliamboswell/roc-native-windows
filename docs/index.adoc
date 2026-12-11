@@ -14,7 +14,9 @@ the topic guides for xref:guide-shells-and-grids.adoc#shells-and-grids[shells an
 xref:guide-forms-and-formatting.adoc#forms-and-formatting[forms and formatting],
 xref:guide-graphics-charts-maps.adoc#graphics-charts-maps[graphics, charts, and maps],
 and xref:guide-desktop-integration.adoc#desktop-integration[desktop integration].
-When you need custom controls or pure-Roc UI packages, see
+Read xref:security.adoc#security[capability-oriented security and grants] for
+how startup grants, object capabilities, linker dead-stripping, and trust
+boundaries work. When you need custom controls or pure-Roc UI packages, see
 xref:advanced.adoc#advanced-seam[the `Advanced` authoring seam]. To diagnose
 performance, see xref:observatory.adoc#observatory[Record and read performance];
 contributors can start at
@@ -64,6 +66,8 @@ include::guide-forms-and-formatting.adoc[leveloffset=+1]
 include::guide-graphics-charts-maps.adoc[leveloffset=+1]
 
 include::guide-desktop-integration.adoc[leveloffset=+1]
+
+include::security.adoc[leveloffset=+1]
 
 include::advanced.adoc[leveloffset=+1]
 

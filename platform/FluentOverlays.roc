@@ -182,11 +182,18 @@ FluentOverlays := [].{
 	}
 
 	## Props for `FluentOverlays.flyout`. `label` names the surface for UIA.
+	## Layout defaults match WinUI `FlyoutPresenter` (`pad: 15/16/17/16`, `min: 96x40`,
+	## `max: 456x758`), and may be overridden for compact steppers or wide multi-month pickers.
 	FlyoutProps(ctx) := {
 		open : Signal(ctx, Bool),
 		on_dismiss : HandlerOf(ctx, {}),
 		label : Signal(ctx, Str) ?? Engine.const(""),
 		placement : Placement ?? Top,
+		pad : Primitive.Edges ?? Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
+		min_w : Primitive.Dim ?? Px(96.0),
+		min_h : Primitive.Dim ?? Px(40.0),
+		max_w : Primitive.Dim ?? Px(456.0),
+		max_h : Primitive.Dim ?? Px(758.0),
 	}
 
 	## Whether the host shows a tooltip on hover / keyboard focus after its delay,
@@ -492,9 +499,19 @@ FluentOverlays := [].{
 	flyout : FlyoutProps(ctx), Elem(ctx), Signal(ctx, OverlayTokens) -> Elem(ctx)
 	flyout = |props, content, tokens| {
 		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
+		open_layout = |inset| flyout_open_layout_sized(
+			inset,
+			{
+				pad: props.pad,
+				min_w: props.min_w,
+				min_h: props.min_h,
+				max_w: props.max_w,
+				max_h: props.max_h,
+			},
+		)
 		Primitive.box(
 			{
-				layout: props.open.map(|open| overlay_layout(open, props.placement, flyout_open_layout)),
+				layout: props.open.map(|open| overlay_layout(open, props.placement, open_layout)),
 				paint: { open: props.open, tokens }.Engine.Signal.map(
 					|{ open, tokens: t }| surface_paint(open, t.flyout.fill, t.flyout.border, t.flyout.border_width, 8.0, Bool.True),
 				),
@@ -516,7 +533,16 @@ FluentOverlays := [].{
 		dismiss = props.on_dismiss.from_payload_by(Engine.const({}), |_, _| {})
 		Primitive.static_box(
 			{
-				layout: flyout_open_layout(placement_inset(props.placement)),
+				layout: flyout_open_layout_sized(
+					placement_inset(props.placement),
+					{
+						pad: props.pad,
+						min_w: props.min_w,
+						min_h: props.min_h,
+						max_w: props.max_w,
+						max_h: props.max_h,
+					},
+				),
 				paint: Primitive.Paint.{
 					fill_token: "@menu.fill",
 					border_token: "@menu.border",
@@ -846,6 +872,12 @@ FluentOverlays := [].{
 	is_focusable_entry : MenuEntry -> Bool
 	is_focusable_entry = |entry| entry.enabled and entry.kind != Separator
 
+	## Whether a menu panel container itself should accept keyboard focus:
+	## only when the level has zero enabled non-separator items, so focus
+	## starts on and stays strictly on `MenuItem`s whenever items exist.
+	menu_panel_focusable : List(MenuEntry) -> Bool
+	menu_panel_focusable = |entries| !entries.any(FluentOverlays.is_focusable_entry)
+
 	## The first focusable row of a menu level, or `NoFocus` when every row is
 	## disabled or a separator.
 	first_focusable : List(MenuEntry) -> MenuFocus
@@ -1084,18 +1116,31 @@ menu_open_layout = |inset| Primitive.Layout.{
 	min_h: Px(32.0),
 }
 
-## FlyoutPresenter layout: WinUI padding 16 / 15 / 16 / 17 inside the border, min 96 x 40, max 456 x 758.
-flyout_open_layout : Primitive.Insets -> Primitive.Layout
-flyout_open_layout = |inset| Primitive.Layout.{
+## FlyoutPresenter layout with configurable padding and min/max bounds.
+flyout_open_layout_sized : Primitive.Insets, { pad : Primitive.Edges, min_w : Primitive.Dim, min_h : Primitive.Dim, max_w : Primitive.Dim, max_h : Primitive.Dim } -> Primitive.Layout
+flyout_open_layout_sized = |inset, sizing| Primitive.Layout.{
 	dir: Column,
 	pos: Absolute,
 	inset,
-	pad: Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
-	min_w: Px(96.0),
-	min_h: Px(40.0),
-	max_w: Px(456.0),
-	max_h: Px(758.0),
+	pad: sizing.pad,
+	min_w: sizing.min_w,
+	min_h: sizing.min_h,
+	max_w: sizing.max_w,
+	max_h: sizing.max_h,
 }
+
+## FlyoutPresenter layout: WinUI padding 16 / 15 / 16 / 17 inside the border, min 96 x 40, max 456 x 758.
+flyout_open_layout : Primitive.Insets -> Primitive.Layout
+flyout_open_layout = |inset| flyout_open_layout_sized(
+	inset,
+	{
+		pad: Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
+		min_w: Px(96.0),
+		min_h: Px(40.0),
+		max_w: Px(456.0),
+		max_h: Px(758.0),
+	},
+)
 
 ## ContentDialog layout with configurable `min_w`/`max_w` bounds.
 dialog_open_layout_sized : Primitive.Insets, U32, U32 -> Primitive.Layout
@@ -1462,7 +1507,7 @@ menu_panel = |reference, local, chain, items, dismiss, tokens| {
 	Primitive.box(
 		{
 			layout: Engine.const(Primitive.Layout.{ dir: Column }),
-			input: { focusable: Engine.const(Bool.True), on_key_down: Handle(on_key) },
+			input: { focusable: entries.map(FluentOverlays.menu_panel_focusable), on_key_down: Handle(on_key) },
 			reference: panel_ref(reference, chain),
 		},
 		$rows,
@@ -2023,7 +2068,7 @@ hosted_menu_panel = |reference, local, chain, items, dismiss| {
 	}
 	Primitive.static_box(
 		{
-			input: { focusable: Focusable, on_key_down: Handle(on_key) },
+			input: { focusable: FocusableS(entries.map(FluentOverlays.menu_panel_focusable)), on_key_down: Handle(on_key) },
 			reference: panel_ref(reference, chain),
 		},
 		$rows,
@@ -3504,6 +3549,91 @@ expect {
 			{ min_w: 480, max_w: 760 },
 			{ min_w: 480, max_w: 1200 },
 		]
+		and mounted > 0
+}
+
+## `menu_panel_focusable` is `False` whenever enabled items exist and `True` only when zero
+## enabled items exist; `hosted_flyout` supports compact and wide layout overrides.
+expect {
+	enabled_action : FluentOverlays.MenuEntry
+	enabled_action = { kind: Action, enabled: Bool.True, label: "Open" }
+	disabled_action : FluentOverlays.MenuEntry
+	disabled_action = { kind: Action, enabled: Bool.False, label: "Disabled" }
+	sep : FluentOverlays.MenuEntry
+	sep = { kind: Separator, enabled: Bool.True, label: "" }
+
+	compact_layout = flyout_open_layout_sized(
+		placement_inset(RightStart),
+		{
+			pad: Primitive.edges_all(4.0),
+			min_w: Px(36.0),
+			min_h: Px(40.0),
+			max_w: Px(44.0),
+			max_h: Px(758.0),
+		},
+	)
+	wide_layout = flyout_open_layout_sized(
+		placement_inset(BottomStart),
+		{
+			pad: Primitive.Edges.{ top: 15.0, right: 16.0, bottom: 17.0, left: 16.0 },
+			min_w: Px(96.0),
+			min_h: Px(40.0),
+			max_w: Px(760.0),
+			max_h: Px(758.0),
+		},
+	)
+
+	mounted = Engine.mounts(
+		Engine.program(
+			|| Engine.state(
+				Bool.True,
+				|local| {
+					close = local.set_value(|_, _| Bool.False)
+					Primitive.static_box(
+						{},
+						[
+							FluentOverlays.hosted_flyout(
+								{
+									open: local.signal(),
+									on_dismiss: close,
+									placement: RightStart,
+									pad: Primitive.edges_all(4.0),
+									min_w: Px(36.0),
+									max_w: Px(44.0),
+								},
+								Primitive.static_text_literal("+", {}),
+							),
+							FluentOverlays.hosted_flyout(
+								{
+									open: local.signal(),
+									on_dismiss: close,
+									placement: BottomStart,
+									max_w: Px(760.0),
+								},
+								Primitive.static_text_literal("Wide", {}),
+							),
+							FluentOverlays.hosted_menu_surface(
+								{ reference: "m1", open: local.signal(), on_dismiss: close },
+								[MenuAction({ key: "a", label: Engine.const("Action"), on_select: close })],
+							),
+							FluentOverlays.hosted_menu_surface(
+								{ reference: "m2", open: local.signal(), on_dismiss: close },
+								[],
+							),
+						],
+					)
+				},
+			),
+		),
+	)
+
+	FluentOverlays.menu_panel_focusable([])
+		and FluentOverlays.menu_panel_focusable([sep, disabled_action])
+		and !FluentOverlays.menu_panel_focusable([sep, disabled_action, enabled_action])
+		and compact_layout.min_w == Px(36.0)
+		and compact_layout.max_w == Px(44.0)
+		and compact_layout.pad == Primitive.edges_all(4.0)
+		and wide_layout.max_w == Px(760.0)
 		and mounted > 0
 }
 

@@ -8,6 +8,6 @@
     (toggle (checkbox "TreeGrid columns"))
     (expect-visible (test-id "picked-files-tree-grid"))
     (stub-print ok 1)
-    (click (button "Print Preview"))
+    (click (button "Print..."))
     (expect-printed "File Inspection" 1 1)
     (expect-visible (text "Printed 1 page (1 copy)."))))

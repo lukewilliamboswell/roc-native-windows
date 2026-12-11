@@ -277,12 +277,12 @@ Enforced by `host_policy::context::Effect::permits` and its shell,
 
 === Authority is granted at registration and checked first
 
-A feature's authority comes from its registration in `native`, such as
+A feature's authority comes from its registration in `grants`, such as
 `Grants.tcp({ endpoints })`. The startup pass checks every grant
 and seals the table, and nothing extends it later (<<native-linking>>).
 Each call checks the grant in the host before it looks up a name, opens
 a socket, starts a process, takes a slot or plays a spec fixture. A
-denied call answers `NotPermitted` (253) and touches nothing.
+denied call answers `NotGranted` (253) and touches nothing.
 
 A feature the app does not register costs nothing and is not linked.
 Its hosted functions are bound in a module of their own (`TcpHost.roc`,
@@ -641,14 +641,18 @@ when scheduled. Scene accessibility through `host-a11y` stays enabled
 for all controls, including collections and editable data grids.
 
 Use xref:apps.adoc#native-features[the capability grants configuration] to select
-implementations and state their grants. File choices and the grants in
-`grants` control access to external resources.
+implementations and state their grants, and see
+xref:security.adoc#startup-sealing[Startup sealing and linker dead-stripping]
+for the full grant reference and verified PE import exclusions. File choices
+and the grants in `grants` control access to external resources.
 
 [#capability-boundary]
 == Authority at the application boundary
 
-This section defines the platform's intended security contract. The
-app and control chapters describe the APIs available today.
+This section defines the platform's design contract for host authority. For the
+complete guide to grants, object capabilities, execution contexts, and the
+threat model, see xref:security.adoc#security[Capability-oriented security and
+grants].
 
 === Start with the user's choice
 
@@ -695,7 +699,7 @@ Start with the workflow and show why platform-provided authority or a
 user grant cannot cover it. Then allow an optional, narrowly scoped
 grant for access that must occur without a fresh user choice. State it
 in Roc, as an argument to the feature that uses it in the app's
-`native` configuration, such as the origins in
+`grants` configuration, such as the origins in
 `Grants.http({ origins })`. The grant sets an auditable ceiling
 for the application, reviewed with the code that relies on it. Any code
 able to construct a public app-wide request can use that grant.
@@ -799,7 +803,7 @@ that is handed one can use it.
 *Untrusted targets.* A target may come from data the app does not
 control, such as an LDAP referral, a host name in a server's reply or a
 user's input. With `Exact` grants, a target outside the list answers
-`NotPermitted` before any lookup, socket or slot. With `AnyHostOn` or
+`NotGranted` before any lookup, socket or slot. With `AnyHostOn` or
 `AnyEndpoint`, the data chooses the host. It can point the app at an
 internal service or at `localhost`. A library that follows a referral
 may also send its bind credentials to the new host. TLS then proves that
@@ -908,7 +912,7 @@ The author owns what the app runs.
 *What code can use it.* Any code that runs in a worker task, every
 dependency included, can run anything. Review dependencies as you would
 code that starts programs itself. Without the registration every call
-answers `NotPermitted`, nothing starts, and the executable does not
+answers `NotGranted`, nothing starts, and the executable does not
 contain the code that starts processes (`check_linked_features!` in
 `scripts/build.roc`).
 

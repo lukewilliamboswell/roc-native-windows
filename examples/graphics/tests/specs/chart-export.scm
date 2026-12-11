@@ -1,8 +1,15 @@
 (test "time series exports SVG, PNG, clipboard copy, and stubbed Print.scene"
   (setup (window-size 1000 760))
   (steps
+    (save-file-at "series-chart.svg")
     (click (button "Export SVG"))
+    (await-work)
     (expect-text (test-id "export-state") "svg-ok")
+    (cancel-save-file)
+    (click (button "Export SVG"))
+    (await-work)
+    (expect-text (test-id "export-state") "svg-cancelled")
+    (save-file-at "series-chart.png")
     (click (button "Export PNG"))
     (await-work)
     (expect-text (test-id "export-state") "png-ok")

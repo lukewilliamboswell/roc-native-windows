@@ -1451,7 +1451,7 @@ impl SceneTokens {
         let grid_header_bg = if dark {
             custom.map_or(Rgba::rgb(0x2D, 0x2D, 0x2D), |cp| mix(cp.surface, WHITE, 4))
         } else {
-            TRANSPARENT_WHITE
+            custom.map_or(Rgba::rgb(0xF9, 0xF9, 0xF9), |cp| mix(cp.surface, BLACK, 2))
         };
         let (viz_cat, viz_seq, viz_div) = if dark {
             (
@@ -3349,7 +3349,7 @@ mod tests {
         );
         assert_eq!(
             light.resolve_color("@grid.header.bg").as_deref(),
-            Some("#FFFFFF00")
+            Some("#F9F9F9FF")
         );
         assert_eq!(
             light.resolve_color("@grid.cell.selected").as_deref(),

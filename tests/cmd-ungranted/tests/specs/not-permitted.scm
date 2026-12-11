@@ -4,4 +4,4 @@
   (steps
     (click (button "Run"))
     (await-work)
-    (expect-visible (text "NotPermitted"))))
+    (expect-visible (text "NotGranted"))))

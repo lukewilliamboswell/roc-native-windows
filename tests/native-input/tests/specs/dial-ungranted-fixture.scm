@@ -4,4 +4,4 @@
   (steps
     (click (button "Dial"))
     (await-work)
-    (expect-visible (text "Dialled Unavailable(160), NotPermitted"))))
+    (expect-visible (text "Dialled Unavailable(160), NotGranted"))))

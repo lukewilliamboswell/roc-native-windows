@@ -68,8 +68,8 @@ pub(crate) mod code {
     /// Then the bytes, a `u64`.
     pub(crate) const UNREAD_PLAINTEXT: u8 = 85;
     pub(crate) const ALREADY_TLS: u8 = 86;
-    /// The shared `NotPermitted`.
-    pub(crate) const NOT_PERMITTED: u8 = 253;
+    /// The shared `NotGranted`.
+    pub(crate) const NOT_GRANTED: u8 = 253;
     pub(crate) const WRONG_CONTEXT: u8 = super::WrongContext::CODE;
 }
 
@@ -158,7 +158,7 @@ fn put_failure(out: &mut [u8; 9], failure: Failure) -> usize {
     };
     match failure {
         Failure::Dead => only(out, code::DEAD),
-        Failure::NotPermitted => only(out, code::NOT_PERMITTED),
+        Failure::NotGranted => only(out, code::NOT_GRANTED),
         Failure::WrongContext => only(out, code::WRONG_CONTEXT),
         Failure::NameNotFound => only(out, code::NAME_NOT_FOUND),
         Failure::Refused => only(out, code::REFUSED),
@@ -312,10 +312,10 @@ impl From<Failure> for AdmitError {
 fn admit(request: &[u8]) -> Result<Admission, AdmitError> {
     context()?;
     let request = decode(request).ok_or(Failure::ConnectUnavailable(tls_status::E_INVALIDARG))?;
-    let target = Target::parse(request.host, request.port).ok_or(Failure::NotPermitted)?;
-    let policy = policy().ok_or(Failure::NotPermitted)?;
+    let target = Target::parse(request.host, request.port).ok_or(Failure::NotGranted)?;
+    let policy = policy().ok_or(Failure::NotGranted)?;
     if !policy.admits(&target) {
-        return Err(AdmitError::Failed(Failure::NotPermitted));
+        return Err(AdmitError::Failed(Failure::NotGranted));
     }
     let text = target.host.text();
     let admitted = Admitted { target, text };
