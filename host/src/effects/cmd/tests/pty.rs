@@ -96,3 +96,78 @@ fn killing_the_console_is_idempotent() {
         let _ = drain(token);
     });
 }
+
+#[test]
+fn dropping_the_session_ends_its_process_tree() {
+    let request = command(&fixture("spawn-child"), &["stay", "60000"]);
+    let pids = Arc::new(Mutex::new(Vec::new()));
+    let seen = pids.clone();
+    Jobs::new(1).run(false, move || {
+        let token = launch_console(&request);
+        let control = mint_terminal();
+        assert!(take(roc_pty_writer(token, control)).is_empty());
+        let mut text = Vec::new();
+        loop {
+            let frame = take(roc_pty_read(token));
+            if let [0, bytes @ ..] = frame.as_slice() {
+                text.extend_from_slice(bytes);
+            } else {
+                break;
+            }
+            if let Some((_, child)) = String::from_utf8_lossy(&text).split_once("child ")
+                && let Some(end) = child.find(|c: char| !c.is_ascii_digit())
+                && let Ok(pid) = child[..end].parse::<u32>()
+            {
+                seen.lock().unwrap().extend([terminal_pid(token), pid]);
+                break;
+            }
+        }
+    });
+    handles::reap_retired();
+    let pids = pids.lock().unwrap();
+    assert_eq!(pids.len(), 2);
+    for &pid in pids.iter() {
+        assert!(
+            ends_within(pid, Duration::from_secs(5)),
+            "{pid} outlived its console"
+        );
+    }
+}
+
+#[test]
+fn noisy_output_reaches_the_last_line_and_eof() {
+    let transcript = Arc::new(Mutex::new(String::new()));
+    let seen = transcript.clone();
+    Jobs::new(1).run(false, move || {
+        let request = command("cmd.exe", &["/d", "/q"]);
+        let token = launch_console(&request);
+        assert!(
+            take(roc_pty_write(
+                token,
+                list(b"for /l %n in (1,1,5000) do @echo line-%n\rexit\r")
+            ))
+            .is_empty()
+        );
+        *seen.lock().unwrap() = drain(token);
+    });
+    assert!(transcript.lock().unwrap().contains("line-5000"));
+}
+
+#[test]
+fn powershell_observes_a_console_and_the_new_dimensions() {
+    let transcript = Arc::new(Mutex::new(String::new()));
+    let seen = transcript.clone();
+    Jobs::new(1).run(false, move || {
+        let request = command("powershell.exe", &[
+            "-NoLogo", "-NoProfile", "-Command",
+            "$line = Read-Host; $size = $Host.UI.RawUI.WindowSize; Write-Host ($line + ':' + $size.Width + 'x' + $size.Height + ':' + [Console]::IsOutputRedirected) -ForegroundColor Green",
+        ]);
+        let token = launch_console(&request);
+        assert!(take(roc_pty_resize(token, 101, 33)).is_empty());
+        assert!(take(roc_pty_write(token, list(b"hello\r"))).is_empty());
+        *seen.lock().unwrap() = drain(token);
+    });
+    let text = transcript.lock().unwrap();
+    assert!(text.contains("hello:101x33:False"), "{text:?}");
+    assert!(text.contains("\x1b["), "{text:?}");
+}
