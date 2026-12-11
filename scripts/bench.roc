@@ -599,12 +599,13 @@ measure_plan! = |exe, app_dir, plan, steps, measured| {
 # ── Paired chart timings ────────────────────────────────────────────────
 
 ## Compare already staged speed builds. Both binaries receive the same
-## current plan. Controlled selection can run on the current build alone.
+## current plan. New controlled overlays can run on the current build alone.
 chart_cases : List((Str, U64))
 chart_cases = [
 	("chart-100k-line-zoom-x", 100_000),
 	("chart-100k-scatter", 100_000),
 	("chart-crosshair-sweep", 60),
+	("chart-crosshair-step", 60),
 	("chart-brush-drag", 100_000),
 	("chart-theme-flip", 6),
 	("chart-export-png-2x", 10_000),
@@ -690,7 +691,7 @@ chart_pair! = |baseline_dir, { repeats, only }| {
 	for (name, size) in selected {
 		plan = plans.find_first(|p| scenario_name(p) == name) ? |_| NoMatchingScenario(name)
 		paired = baseline_plans.any(|p| scenario_name(p) == name)
-		if !paired and name != "chart-selection" {
+		if !paired and name != "chart-selection" and name != "chart-crosshair-step" {
 			return Err(NoMatchingScenario(name))
 		}
 		say!("+ ${name} n=${size.to_str()}")

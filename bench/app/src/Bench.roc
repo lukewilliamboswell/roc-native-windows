@@ -42,6 +42,7 @@ Bench := [].{
 		Chart100kScatter,
 		Chart100kLineZoomX,
 		ChartCrosshairSweep,
+		ChartCrosshairStep,
 		ChartBrushDrag,
 		ChartThemeFlip,
 		ChartSelection,
@@ -96,6 +97,7 @@ Bench := [].{
 		("chart-100k-scatter", Chart100kScatter),
 		("chart-100k-line-zoom-x", Chart100kLineZoomX),
 		("chart-crosshair-sweep", ChartCrosshairSweep),
+		("chart-crosshair-step", ChartCrosshairStep),
 		("chart-brush-drag", ChartBrushDrag),
 		("chart-theme-flip", ChartThemeFlip),
 		("chart-selection", ChartSelection),
@@ -130,6 +132,7 @@ Bench := [].{
 		| Chart100kScatter
 		| Chart100kLineZoomX
 		| ChartCrosshairSweep
+		| ChartCrosshairStep
 		| ChartBrushDrag
 		| ChartThemeFlip
 		| ChartSelection

@@ -1,3 +1,4 @@
+[#visualization-cost]
 = What visualization adds to a Windows executable
 
 Counter grew by *zero bytes* when a local module acquired three unused functions for a bar chart, a tree and a report. Each function took the live count as input. The app still called another function in that module to format the count. The result held across both optimized profiles on x64 and ARM64.

@@ -325,6 +325,7 @@ scenario = |config| match config.scenario {
 	Chart100kScatter => scatter_bench_canvas(config.size)
 	Chart100kLineZoomX => line_zoom_x_bench_canvas(config.size)
 	ChartCrosshairSweep => crosshair_sweep_bench()
+	ChartCrosshairStep => crosshair_step_bench()
 	ChartBrushDrag => brush_drag_bench_canvas(config.size)
 	ChartThemeFlip => theme_flip_dashboard()
 	ChartSelection => selection_bench(config.size)
@@ -559,6 +560,56 @@ line_zoom_x_bench_canvas = |size| {
 				stroke_width: Same(Engine.const(1.5)),
 				clip: Clip(clip_rect),
 			},
+		],
+	)
+}
+
+## Drive the shared overlay explicitly. Pointer sweeps can stay entirely in
+## the host cache, while this case must move a line and four markers.
+crosshair_step_bench = || {
+	frame = Charts.Core.PlotFrame.compute({ width: 640, height: 300 })
+	project_x = |x| frame.plot.x + x.to_f32_wrap() * frame.plot.w / 59
+	project_y = |y| frame.plot.y + (1 - y.to_f32_wrap() / 100) * frame.plot.h
+	series = Bench.crosshair_series
+	traces = series.map(
+		|s| Canvas.Layer.{
+			key: s.key,
+			kind: Lines({ x: Engine.const(s.points.map(|p| project_x(p.x))), y: Engine.const(s.points.map(|p| project_y(p.y))), runs: Engine.const([60]) }),
+			stroke: Same(Engine.const(Token(s.token))),
+			stroke_width: Same(Engine.const(1.5)),
+		},
+	)
+	state = cells.crosshair.signal()
+	selected = |index| {
+		x = index.to_f64()
+		y = series.first().map_ok(|s| s.points.get(index).map_ok(|p| p.y) ?? 0) ?? 0
+		ActiveCrosshair(Charts.Core.CrosshairPoint.{ x_world: x, y_world: y, x_dip: project_x(x), y_dip: project_y(y), snapped_x: x, snapped_index: index })
+	}
+	markers = state.map(
+		|st| match st {
+			NoCrosshair => []
+			ActiveCrosshair(pt) => series.keep_oks(|s| s.points.get(pt.snapped_index).map_ok(|p| { y_dip: project_y(p.y), token: s.token }))
+		},
+	)
+	label = state.map(
+		|st| match st {
+			NoCrosshair => "No crosshair"
+			ActiveCrosshair(pt) => "Crosshair at ${pt.snapped_index.to_str()}"
+		},
+	)
+	Ui.vstack(
+		design.rows,
+		[
+			Ui.hstack(
+				design.commands,
+				[
+					command("Tick 15", [cells.crosshair.set(selected(15))]),
+					command("Tick 45", [cells.crosshair.set(selected(45))]),
+					command("Clear crosshair", [cells.crosshair.set(NoCrosshair)]),
+					Ui.text(label),
+				],
+			),
+			Canvas.view({ description: Described({ label: Engine.const("Controlled crosshair") }), width: Fixed(640), height: Fixed(300), world: Engine.const(Canvas.world_rect(0, 0, 640, 300)), fit: Fill, cache: AutoCache, test_id: "bench-canvas" }, traces.concat(Charts.Core.crosshair_layers(frame, state, markers))),
 		],
 	)
 }
