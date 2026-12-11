@@ -94,10 +94,13 @@ roc_dependencies = [
 	{ name: "roc-parser", owner: "lukewilliamboswell", release: "6.0.0-rc.3.1", revision: "eb2cd2d0d96f79bd8f5de1b2c1e17e9a96dd9472", license: "UPL-1.0" },
 	{ name: "roc-parser", owner: "lukewilliamboswell", release: "8.0.0-rc.1", revision: "df1aaf5d2810bfa2e83ffcf92da46d56b928bad5", license: "UPL-1.0" },
 	{ name: "roc-xlsx", owner: "lukewilliamboswell", release: "0.3.0-rc1", revision: "e4b7bf70f1c90f3cc249ccd615187cc55fcc1563", license: "Apache-2.0" },
-	{ name: "roc-zip", owner: "lukewilliamboswell", release: "0.3.0-rc3", revision: "5228cb32205d06926f0a688517b97a42fbe0cbd2", license: "Apache-2.0" },
 	{ name: "roc-zip", owner: "lukewilliamboswell", release: "0.3.0-rc7", revision: "76c6740e8fc7f6a917ef556c63e03727d7ddec67", license: "Apache-2.0" },
 	{ name: "roc-xml", owner: "niclas-ahden", release: "2.0.5", revision: "20298ce13caae92ed96926e3a6897618563705ea", license: "Apache-2.0" },
 	{ name: "unicode", owner: "roc-lang", release: "4.3.3", revision: "6a230bf2a9a8d327e2160e000e84651363a923ce", license: "UPL-1.0" },
+	{ name: "roc-deflate", owner: "lukewilliamboswell", release: "0.4.0-rc4", revision: "78e74dd544e8d6af2cefbe6308ca3b38e576e756", license: "Apache-2.0" },
+	{ name: "roc-font", owner: "lukewilliamboswell", release: "0.2.0", revision: "e9f8dbc3302fb59b9172710f8c01da51bcd8b999", license: "UPL-1.0" },
+	{ name: "roc-pdf", owner: "lukewilliamboswell", release: "0.7.0", revision: "b01f0a447a470db50a8f2de686c5919c85245b09", license: "UPL-1.0" },
+	{ name: "unicode", owner: "roc-lang", release: "4.4.0", revision: "37ac0b869ad4bbb8427ebe80499b2b95e4ade93a", license: "UPL-1.0" },
 ]
 
 # The files whose package URLs the Roc dependencies above must match.
@@ -1462,7 +1465,7 @@ platform_sources! = |root| {
 	layout = roc_package(roc, "roc-graph-layout")
 	var $components = [signals, layout, toolchain.rust, toolchain.zig, roc.compiler, hosted_windows]
 	var $links = [link(Subject, "DEPENDS_ON", Component(layout), "Pure Roc diagram layout"), link(Subject, "DEPENDS_ON", Component(signals), "Resolved when compiling an app"), link(Component(roc.compiler), "BUILD_DEPENDENCY_OF", Subject, "Bundles the platform")]
-	for dep in roc_dependencies.keep_if(|d| ["roc-docx", "roc-xlsx", "roc-xml", "roc-parser", "unicode", "roc-zip", "roc-crc32", "roc-deflate"].contains(d.name) and d.release != "0.3.0-rc4") {
+	for dep in roc_dependencies.keep_if(|d| ["roc-docx", "roc-pdf", "roc-font", "roc-xlsx", "roc-xml", "roc-parser", "unicode", "roc-zip", "roc-crc32", "roc-deflate"].contains(d.name) and d.release != "0.3.0-rc4") {
 		first = roc_package(roc, dep.name)
 		resolved = if (first.version == dep.release) first else roc_package(roc, "${dep.name}@${dep.release}")
 		$components = $components.append(resolved)
