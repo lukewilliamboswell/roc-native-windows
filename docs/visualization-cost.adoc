@@ -5,13 +5,13 @@ Counter grew by *zero bytes* when a local module acquired three unused functions
 
 == Measurements
 
-The following table records bytes for Roc 0.1.0 using the Windows host with batch text measurement. The last three columns show the increase over Counter when the app calls that function.
+The following table records bytes for Roc 0.1.0 using the Windows host with batch text measurement and roc-docx 0.4.1-rc1. The last three columns show the increase over Counter when the app calls that function.
 
 [cols="2,2,2,2,2,2",options="header"]
 |===
 | Target and profile | Counter | Unused | Bar | Tree | Report
 | x64 size | 6,798,848 | 6,798,848 | 1,127,424 | 1,051,136 | 25,664,000
-| x64 speed | 8,009,216 | 8,009,216 | 2,064,896 | 1,853,952 | 35,725,824
+| x64 speed | 8,009,216 | 8,009,216 | 2,064,896 | 1,853,952 | 35,725,312
 | ARM64 size | 5,597,184 | 5,597,184 | 980,480 | 912,384 | 23,645,696
 | ARM64 speed | 6,483,456 | 6,483,456 | 1,696,768 | 1,520,128 | 30,514,176
 |===
