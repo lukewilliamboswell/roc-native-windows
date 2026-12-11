@@ -62,6 +62,8 @@ pub enum Feature {
     Print = 46,
     /// Single-instance per-session coordination and activation forwarding.
     SingleInstance = 47,
+    /// Shared output and media playback.
+    Audio = 48,
     /// SQLite for worker tasks.
     Sqlite = 52,
     /// Interactive shells with the same execution authority as Cmd.
@@ -73,7 +75,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
@@ -87,6 +89,7 @@ impl Feature {
         Self::Notifications,
         Self::Print,
         Self::SingleInstance,
+        Self::Audio,
         Self::Sqlite,
         Self::Pty,
         Self::Telemetry,
@@ -109,6 +112,7 @@ impl Feature {
             Self::Notifications => "notifications",
             Self::Print => "print",
             Self::SingleInstance => "single_instance",
+            Self::Audio => "audio",
             Self::Sqlite => "sqlite",
             Self::Pty => "pty",
             Self::Telemetry => "telemetry",
@@ -601,6 +605,7 @@ mod tests {
             Feature::SingleInstance.to_string(),
             "Grants.single_instance"
         );
+        assert_eq!(Feature::Audio.to_string(), "Grants.audio");
         assert_eq!(Feature::Sqlite.to_string(), "Grants.sqlite");
         assert_eq!(Feature::Pty.to_string(), "Grants.pty");
         assert_eq!(Feature::Telemetry.to_string(), "Grants.telemetry");

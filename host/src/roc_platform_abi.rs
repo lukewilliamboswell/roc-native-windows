@@ -1299,6 +1299,34 @@ const _: () = assert!(core::mem::size_of::<AnonStructF29a1b847614096c>() == 28, 
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::align_of::<AnonStructF29a1b847614096c>() == 4, "AnonStructF29a1b847614096c alignment mismatch");
 
+/// Arguments for AudioHost.boxed!
+/// Roc signature: U64 => Box(U64)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AudioHostBoxedArgs {
+    pub arg0: u64,
+}
+
+/// Arguments for AudioHost.open!
+/// Roc signature: List(U8) => List(U8)
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AudioHostOpenArgs {
+    pub arg0: RocListWith<u8, false>,
+}
+
+/// Arguments for AudioHost.write!
+/// Roc signature: U64, List(F32) => U8
+/// Refcounted fields are owned by the hosted function.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AudioHostWriteArgs {
+    pub arg0: u64,
+    pub arg1: RocListWith<f32, false>,
+}
+
 /// Arguments for CmdHost.close_input!
 /// Roc signature: U64 => List(U8)
 /// Refcounted fields are owned by the hosted function.
@@ -1677,7 +1705,7 @@ impl AnonStruct7a0276c81cf30b48 {
     /// `self` must own one live Roc reference for each refcounted field.
     pub unsafe fn decref(self, roc_host: &RocHost) {
         let value = self;
-        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type33), roc_host); }
+        unsafe { decref_box_with(value.held as RocBox, core::mem::align_of::<WorkerRuntimeKept>(), true, Some(decref_box_payload_type39), roc_host); }
         unsafe { value.out.decref(roc_host); }
     }
 
@@ -1757,7 +1785,7 @@ impl AnonStructF29a1b847614096c {
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type41(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type47(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
@@ -1768,11 +1796,11 @@ pub unsafe fn decref_list_of_box_of_type41(value: RocList<*mut u64>, roc_host: &
 ///
 /// # Safety
 /// `value` must own one live Roc list reference.
-pub unsafe fn decref_list_of_box_of_type46(value: RocList<*mut u64>, roc_host: &RocHost) {
+pub unsafe fn decref_list_of_box_of_type52(value: RocList<*mut u64>, roc_host: &RocHost) {
     unsafe { value.release_with::<RocBoxSpineRelease<u64>>(roc_host); }
 }
 
-extern "C" fn decref_box_payload_type33(data_ptr: *mut c_void, roc_host: *mut RocHost) {
+extern "C" fn decref_box_payload_type39(data_ptr: *mut c_void, roc_host: *mut RocHost) {
     if data_ptr.is_null() || roc_host.is_null() {
         return;
     }
@@ -1845,6 +1873,26 @@ fn direct_roc_host() -> RocHost {
 
 #[allow(improper_ctypes)]
 unsafe extern "C" {
+    /// Hosted symbol for AudioHost.boxed!
+    /// Roc signature: U64 => Box(U64)
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_audio_box(arg0: u64) -> *mut u64;
+
+    /// Hosted symbol for AudioHost.open!
+    /// Roc signature: List(U8) => List(U8)
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg0.decref(roc_host); }
+    /// The result is owned by Roc: return exactly one owned reference.
+    pub fn roc_audio_open(arg0: RocListWith<u8, false>) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for AudioHost.write!
+    /// Roc signature: U64, List(F32) => U8
+    /// Owned arguments. Release each exactly once before returning, unless it is
+    /// moved into storage or into the result:
+    ///     unsafe { arg1.decref(roc_host); }
+    pub fn roc_audio_write(arg0: u64, arg1: RocListWith<f32, false>) -> u8;
+
     /// Hosted symbol for CmdHost.close_input!
     /// Roc signature: U64 => List(U8)
     /// The result is owned by Roc: return exactly one owned reference.
@@ -2070,6 +2118,10 @@ unsafe extern "C" {
     /// Roc signature: U64 => List(U8)
     /// The result is owned by Roc: return exactly one owned reference.
     pub fn roc_wait_sleep(arg0: u64) -> RocListWith<u8, false>;
+
+    /// Hosted symbol for GrantHost.audio!
+    /// Roc signature: {} => U8
+    pub fn roc_windows_register_audio() -> u8;
 
     /// Hosted symbol for GrantHost.clipboard!
     /// Roc signature: {} => U8

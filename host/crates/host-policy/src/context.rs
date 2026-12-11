@@ -67,16 +67,19 @@ pub enum Effect {
     Tcp,
     /// Database operations can block and change persistent state.
     Sqlite,
+    /// PCM output waits on the consumer and can make sound.
+    Audio,
 }
 
 impl Effect {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Registration,
         Self::JobFile,
         Self::JobInput,
         Self::Wait,
         Self::Tcp,
         Self::Sqlite,
+        Self::Audio,
     ];
 
     /// Whether code running in `context` may call this effect.
@@ -85,7 +88,7 @@ impl Effect {
             (self, context),
             (Self::Registration, Context::Startup)
                 | (Self::JobFile, Context::Preparation | Context::Task)
-                | (Self::JobInput | Self::Wait | Self::Tcp | Self::Sqlite, Context::Task)
+                | (Self::JobInput | Self::Wait | Self::Tcp | Self::Sqlite | Self::Audio, Context::Task)
         )
     }
 
@@ -109,6 +112,7 @@ impl fmt::Display for Effect {
             Self::JobFile => "a job file effect",
             Self::JobInput => "a job clock or random effect",
             Self::Wait => "a waiting effect",
+            Self::Audio => "a PCM output effect",
             Self::Sqlite => "a SQLite effect",
             Self::Tcp => "a TCP connection effect",
         })
@@ -162,6 +166,7 @@ mod tests {
         );
         assert_eq!(permitted(Effect::JobInput), [Context::Task]);
         assert_eq!(permitted(Effect::Wait), [Context::Task]);
+        assert_eq!(permitted(Effect::Audio), [Context::Task]);
         assert_eq!(permitted(Effect::Sqlite), [Context::Task]);
         assert_eq!(permitted(Effect::Tcp), [Context::Task]);
         for effect in Effect::ALL {

@@ -986,6 +986,7 @@ impl App {
                             self.surface.shutdown();
                             self.finish_exit();
                         }
+                        343 => self.effects.audio_command(&handles, &mut body)?,
                         _ => return Err(format!("unsupported service command {kind}")),
                     }
                     if !body.done() {

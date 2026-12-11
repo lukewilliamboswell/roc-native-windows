@@ -110,6 +110,10 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 | Any dependency can start an interactive program as the current user from a worker task. Treat untrusted terminal input as code when the program is a shell.
 | `Pty.spawn!` returns `NotGranted` (`253`).
 
+| `Grants.audio`
+| Enumerate output devices, play packaged assets or granted file bytes, and send PCM from tasks. Dependencies can make sound. No microphone access.
+| Opening tracks or PCM streams and listing devices return `NotGranted`. Registration is the only link to the WASAPI and Media Foundation backend.
+
 | `Grants.sqlite`
 | Worker tasks can create databases in memory or under the app's database directory. Opening another database takes a whole `Engine.File` (read only) or a `Files.Folder` and a leaf name.
 | Opens return `NotGranted` before SQLite loads or the host touches a file.
@@ -141,6 +145,11 @@ New platform capabilities follow the same rule: each distinct authority gets its
 === Layer 2: User-confirmed and unforgeable object capabilities
 
 Startup grants establish which subsystems an app may use. Within those subsystems, the host narrows authority through opaque handles backed by OS objects and through user-confirmed native dialogs.
+
+Audio output (`Audio.Track` and `Audio.PcmStream`)::
+`Audio.open` takes an asset alias or an existing file capability. Media Foundation reads the granted range from a read-only COM stream. No path or URL is accepted. Tracks stay on the page and PCM streams stay in the creating task. The host allows up to 16 outputs per owner and 32 per app. Cancelling the task discards queued PCM. Playback uses shared mode and the installed Windows decoders.
++
+In a spec, each readable, nonempty track lasts 10 virtual seconds. `advance-time` moves playback and frees PCM queue space. The simulated endpoint ID is `spec-speakers`. Selecting an unknown ID on a playing track reports `DeviceLost` until the app selects the default or test speakers. Specs never activate a real output client.
 
 SQLite databases (`Sqlite.Db`)::
 A worker can hand its database to another task. Once sent, the old handle answers `Closed`. Only one job uses a connection at a time. The host opens the database through Windows' `winsqlite3.dll`, so the SQLite version depends on the installed Windows updates. A worker can hold 32 connections and an app can hold 256.
@@ -194,6 +203,12 @@ Separating these contexts protects two invariants: UI turns never block on socke
 | Allowed
 
 | Waiting effects (`System.sleep!`, `Cmd`, `Pty`)
+| Denied
+| Denied
+| Denied
+| Allowed
+
+| PCM output (`Audio`)
 | Denied
 | Denied
 | Denied
