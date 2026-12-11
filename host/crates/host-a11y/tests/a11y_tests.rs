@@ -662,6 +662,53 @@ fn progress_indicator_exposes_read_only_and_numeric_bounds() {
     assert_eq!(ak_progress.numeric_value(), Some(1.0));
 }
 
+#[test]
+fn reduced_motion_exposes_indeterminate_progress_as_busy_text() {
+    let build = |reduced_motion: bool, value: Option<&str>| {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        scene.create_node(root, NodeKind::Box);
+        scene.set_attr(root, "layout-w", "320");
+        scene.set_attr(root, "layout-h", "40");
+        let progress = NodeId(2);
+        scene.create_node(progress, NodeKind::Box);
+        scene.set_attr(progress, "layout-w", "280");
+        scene.set_attr(progress, "layout-h", "4");
+        scene.set_attr(progress, "a11y-role", "progress");
+        scene.set_attr(progress, "a11y-name", "Request progress");
+        if let Some(value) = value {
+            scene.set_attr(progress, "a11y-min", "0");
+            scene.set_attr(progress, "a11y-max", "4");
+            scene.set_attr(progress, "a11y-value", value);
+        }
+        scene.set_children(root, &[progress]);
+        scene.set_root(Some(root));
+        scene.set_reduced_motion(reduced_motion);
+        scene.layout(320.0, 40.0, 1.0);
+        let mut tree = A11yTree::new();
+        let _ = tree.build_initial_update(&mut scene, "Progress Window");
+        let node = tree.emitted_node(scene_to_a11y_id(progress)).unwrap();
+        (
+            node.role(),
+            node.label().map(str::to_owned),
+            node.value().map(str::to_owned),
+        )
+    };
+
+    // UIA names a label from its value, so the busy text is both.
+    let busy = Some("Request progress (busy)".to_owned());
+    assert_eq!(build(true, None), (Role::Label, busy.clone(), busy));
+    assert_eq!(
+        build(false, None),
+        (Role::ProgressIndicator, Some("Request progress".to_owned()), None)
+    );
+    // Determinate progress keeps its range under reduced motion.
+    assert_eq!(
+        build(true, Some("1")),
+        (Role::ProgressIndicator, Some("Request progress".to_owned()), None)
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 

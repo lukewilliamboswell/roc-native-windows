@@ -5434,6 +5434,12 @@ impl Scene {
     // Canvas Viewports
     // -------------------------------------------------------------------------
 
+    /// Whether the OS asks for reduced motion.
+    #[must_use]
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
     /// Set the OS reduced-motion preference: it disables inertia and
     /// animated viewport jumps, and ends any coast at once.
     pub fn set_reduced_motion(&mut self, on: bool) {

@@ -453,6 +453,18 @@ impl A11yTree {
             Role::Image if kind == NodeKind::Canvas && focus_eligible => Role::GraphicsDocument,
             role => role,
         };
+        // Reduced motion stills an indeterminate progress indicator, so it is
+        // exposed as steady "<label> (busy)" text instead, as the platform's
+        // `progress_a11y` documents for progress bars and rings.
+        // A label's UIA Name comes from its value, so the text is set as both.
+        let busy_text = (role == Role::ProgressIndicator
+            && a11y.value_now.is_none()
+            && scene.reduced_motion())
+        .then(|| match a11y.name.as_deref() {
+            Some(name) if !name.is_empty() => format!("{name} (busy)"),
+            None | Some(_) => "(busy)".to_owned(),
+        });
+        let role = if busy_text.is_some() { Role::Label } else { role };
         let mut ak_node = Node::new(role);
 
         // AccessKit bounds live in the space of the nearest transformed
@@ -478,7 +490,9 @@ impl A11yTree {
             y1: bounds.y1,
         });
 
-        if let Some(name) = a11y.name.as_deref() {
+        if let Some(busy) = busy_text.as_deref() {
+            ak_node.set_label(busy);
+        } else if let Some(name) = a11y.name.as_deref() {
             ak_node.set_label(name);
         } else if kind == NodeKind::Text
             && matches!(role, Role::Status | Role::Alert | Role::Label)
@@ -538,7 +552,9 @@ impl A11yTree {
         if let Some(v) = a11y.value_step {
             ak_node.set_numeric_value_step(v);
         }
-        if let Some(vt) = a11y.value_text.as_deref() {
+        if let Some(busy) = busy_text.as_deref() {
+            ak_node.set_value(busy);
+        } else if let Some(vt) = a11y.value_text.as_deref() {
             ak_node.set_value(vt);
         } else if kind == NodeKind::Text && !text_content.is_empty() {
             ak_node.set_value(text_content);
