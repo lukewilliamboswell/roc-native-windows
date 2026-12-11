@@ -4,7 +4,7 @@ import ChartCore
 import ChartPicks
 import FluentTokens
 import PlotFrame
-import Comparisons
+import ComparisonPlots
 import Viz
 import Engine exposing [Elem, HandlerOf, Signal]
 import FluentOverlays
@@ -32,35 +32,35 @@ Charts := [].{
 	Core : ChartCore
 
 	## Why a comparison was refused. Mismatches point to the first inconsistent balance.
-	ComparisonError : Comparisons.Error
-	Pair : Comparisons.Pair
-	PairProps : Comparisons.PairProps
-	BridgeStep : Comparisons.Step
-	BridgeProps : Comparisons.BridgeProps
+	ComparisonError : ComparisonPlots.Error
+	Pair : ComparisonPlots.Pair
+	PairProps : ComparisonPlots.PairProps
+	BridgeStep : ComparisonPlots.Step
+	BridgeProps : ComparisonPlots.BridgeProps
 
 	## Prepare a keyed paired-dot comparison for Viz.view or Viz.svg.
 	dumbbell : PairProps -> Try(Viz.Plan, ComparisonError)
-	dumbbell = Comparisons.dumbbell
+	dumbbell = ComparisonPlots.dumbbell
 
 	## Compare endpoints on parallel axes.
 	slope : PairProps -> Try(Viz.Plan, ComparisonError)
-	slope = Comparisons.slope
+	slope = ComparisonPlots.slope
 
 	## End a zero-based stem at the second observation.
 	lollipop : PairProps -> Try(Viz.Plan, ComparisonError)
-	lollipop = Comparisons.lollipop
+	lollipop = ComparisonPlots.lollipop
 
 	## Plot signed changes around zero.
 	variance : PairProps -> Try(Viz.Plan, ComparisonError)
-	variance = Comparisons.variance
+	variance = ComparisonPlots.variance
 
 	## Rank the second observation from highest to lowest.
 	ranking : PairProps -> Try(Viz.Plan, ComparisonError)
-	ranking = Comparisons.ranking
+	ranking = ComparisonPlots.ranking
 
 	## Draw a financial bridge in minor units. All declared balances must reconcile.
 	bridge : BridgeProps -> Try(Viz.Plan, ComparisonError)
-	bridge = Comparisons.bridge
+	bridge = ComparisonPlots.bridge
 
 	# --- Shared Behavior & Composition Types ---
 
