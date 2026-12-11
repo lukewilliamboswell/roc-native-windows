@@ -113,6 +113,20 @@ PlotFrame := [].{
 	rule : { x1 : F32, y1 : F32, x2 : F32, y2 : F32 } -> Viz.Mark
 	rule = |p| Viz.Mark.{ shape: Line([Viz.Point.{ x: p.x1, y: p.y1 }, Viz.Point.{ x: p.x2, y: p.y2 }]), token: "@viz.axis", stroke: 1.0 }
 
+	x_labels : Frame, { scale : Scale, y : F32 } -> List(Viz.Mark)
+	x_labels = |frame, p| if p.scale.high == p.scale.low {
+		[PlotFrame.text(PlotFrame.number(frame, p.scale.low), { x: (p.scale.start + p.scale.end) / 2, y: p.y, align: Mid })]
+	} else {
+		[PlotFrame.text(PlotFrame.number(frame, p.scale.low), { x: p.scale.start, y: p.y, align: Start }), PlotFrame.text(PlotFrame.number(frame, p.scale.high), { x: p.scale.end, y: p.y, align: End })]
+	}
+
+	y_labels : Frame, Scale -> List(Viz.Mark)
+	y_labels = |frame, scale| if scale.high == scale.low {
+		[PlotFrame.text(PlotFrame.number(frame, scale.low), { x: 4, y: (scale.start + scale.end) / 2, align: Start })]
+	} else {
+		[PlotFrame.text(PlotFrame.number(frame, scale.low), { x: 4, y: scale.start, align: Start }), PlotFrame.text(PlotFrame.number(frame, scale.high), { x: 4, y: scale.end, align: Start })]
+	}
+
 	finish : Frame, { description : Str, marks : List(Viz.Mark), columns : List(Str), rows : List(Viz.Row) } -> Viz.Plan
 	finish = |frame, plan| Viz.Plan.{
 		title: frame.title,
