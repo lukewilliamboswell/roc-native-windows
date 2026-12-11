@@ -188,7 +188,7 @@ view = |initial_bp| {
 						],
 					),
 					Canvas.with_table(
-						{ canvas_ref: "dispatch", table_ref: "steps", canvas_label: "Order workflow", table_label: "Workflow details", layout: Stacked({ spacing: 12 }) },
+						{ canvas_ref: "dispatch", table_ref: "steps", canvas_label: "Order workflow", table_label: "Workflow details", height: Natural, layout: Stacked({ spacing: 12 }) },
 						Ui.panel(
 							{ surface: Elevated, border: Subtle, width: Fill, padding: 14, radius: 8 },
 							Ui.vstack(
