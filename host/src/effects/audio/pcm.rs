@@ -4,6 +4,7 @@ use super::{Format, Lease, REFUSED, Slot, TABLE, api};
 use crate::abi::{RocBox, RocList, try_box_worker_handle};
 use crate::effects::{handles, preempt, waits, workers};
 use crate::roc_platform_abi::RocListWith;
+use crate::spec::io;
 use crate::wire::Reader;
 use host_handles::token::Token;
 use host_policy::context::Effect;
@@ -14,6 +15,12 @@ const INVALID: u8 = 192;
 const CLOSED: u8 = 48;
 const LOST: u8 = 193;
 const WRONG_CONTEXT: u8 = 254;
+
+// The window thread's spec flag is thread-local. Worker fibers must
+// consult the process-wide simulation installed before the app mounts.
+fn simulated() -> bool {
+    io::with(|_| ()).is_some()
+}
 
 fn open(bytes: &[u8]) -> Result<Token, u8> {
     crate::context::check(Effect::Audio).map_err(|_| WRONG_CONTEXT)?;
@@ -31,7 +38,7 @@ fn open(bytes: &[u8]) -> Result<Token, u8> {
     }
     preempt::mark_active_run();
     let format = Format { rate, channels };
-    let output = if crate::spec_active() {
+    let output = if simulated() {
         if !device.is_empty() && device != "spec-speakers" {
             return Err(LOST);
         }
@@ -126,7 +133,7 @@ fn write(token: u64, mut samples: &[f32]) -> Result<(), u8> {
     crate::context::check(Effect::Audio).map_err(|_| WRONG_CONTEXT)?;
     preempt::mark_active_run();
     loop {
-        let now = crate::spec_active().then(crate::spec::io::simulation_now);
+        let now = simulated().then(io::simulation_now);
         let n = TABLE
             .with(Token(token), &workers::job_owns, |slot| {
                 enqueue(&slot.output, samples, now)
@@ -138,7 +145,11 @@ fn write(token: u64, mut samples: &[f32]) -> Result<(), u8> {
         }
         if n == 0 {
             if let Some(now) = now {
-                waits::park_on_simulation(Some(now.saturating_add(4)))
+                io::park_simulation(
+                    Some(now.saturating_add(4)),
+                    waits::sleep_until,
+                    waits::park_on_simulation,
+                )
             } else {
                 waits::sleep_until(Instant::now() + Duration::from_millis(4))
             }
