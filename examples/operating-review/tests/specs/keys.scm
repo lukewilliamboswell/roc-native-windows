@@ -1,0 +1,17 @@
+(test "Inspect a driver and change the scenario with arrow keys"
+  (setup (window-size 1160 850))
+  (steps
+    (await-work)
+    (key-press (test-id "drivers") "ArrowRight")
+    (key-press (test-id "drivers") "Enter")
+    (expect-visible (text "P05 · Revenue less cost of goods, operations and freight"))
+    (key-press (test-id "comparison") "ArrowRight")
+    (key-press (test-id "comparison") "Enter")
+    (expect-visible (text "Revenue"))
+    (key-press (test-id "comparison") "ArrowRight")
+    (key-press (test-id "comparison") "ArrowRight")
+    (key-press (test-id "comparison") "ArrowRight")
+    (key-press (test-id "comparison") "Enter")
+    (expect-visible (text "Freight"))
+    (key-press (slider "Freight recovery") "ArrowRight")
+    (expect-visible (text "Forecast profit $10.1m  ·  $1.9m below plan"))))
