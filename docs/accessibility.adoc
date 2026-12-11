@@ -191,16 +191,23 @@ foreground-focus checks via `-Mode`:
   `LiveRegionChanged`, and `NotificationEvent`). It performs zero
   `SetForegroundWindow`, zero `FocusedElement` polling, and zero
   `SendInput` calls, so it runs deterministically on Windows CI runners,
-  locked desktops, and SSH sessions.
+  locked desktops, and SSH sessions. It is the default, and runs the app
+  and the UIA client on a private desktop: their windows never appear on
+  screen, and your keyboard and mouse can't reach them, so you can keep
+  working while it runs.
 * `-Mode Full` (Tier 2 — interactive desktop and release gate): runs all
   Tier 1 assertions plus interactive foreground-focus checks
   (`HasKeyboardFocus`, `FocusedElement`, `F2` inline cell editing,
   `Escape` overlay focus restoration, and non-stealing `http`
   live-region focus checks), after verifying `OpenInputDesktop` and
-  clearing shell overlay windows.
-* `-Mode Auto` (default): selects `Full` when an unlocked interactive
-  desktop session (`SessionId > 0`) is available, and falls back to
-  `Headless` with an explicit log message otherwise.
+  clearing shell overlay windows. It drives the real keyboard, mouse and
+  foreground window, so it only runs when you ask for it; don't use the
+  machine while it runs.
+
+Each probe runs twice, with the app's animations forced on and then off
+through `ROC_HOST_ANIMATIONS`, so a result doesn't depend on the
+machine's animation setting. Pass `-Motion On`, `Off` or `System` to run
+one of them.
 
 Add `-- -FreshStarter` to also scaffold and verify a Reading List
 project with `windows.roc init`. For a focused run, a specific mode, or
@@ -210,7 +217,7 @@ a project created by the release launcher, invoke `run.ps1` directly:
 ----
 powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Headless
 powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Full -FreshStarter
-powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Auto -Example workers,virtual-grid
+powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Example workers,virtual-grid
 powershell.exe -NoProfile -File tests/accessibility/run.ps1 -Mode Full -Example starter -Starter C:\work\reading-list
 ----
 

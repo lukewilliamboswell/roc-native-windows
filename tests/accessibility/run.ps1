@@ -2,7 +2,10 @@ param(
     [string] $Roc = "roc",
     [ValidateSet("x64mingw", "arm64mingw")] [string] $Target,
     [ValidateSet("dev", "size", "speed")] [string] $BuildProfile = "dev",
-    [ValidateSet("Auto", "Headless", "Full")] [string] $Mode = "Auto",
+    # Headless runs on a private desktop that real input can't reach. Full
+    # drives the real input desktop with SendInput and foreground changes,
+    # so it only runs when asked for.
+    [ValidateSet("Headless", "Full")] [string] $Mode = "Headless",
     [ValidateSet("counter", "starter", "todos", "files", "http", "workers", "appearance", "progress", "fluent", "graphics", "virtual-grid")] [string[]] $Example,
     [string] $Starter,
     [switch] $FreshStarter,
@@ -113,6 +116,88 @@ public static class RocDesktopSession {
 }
 '@
 
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+// A desktop of this window station that is never the input desktop: the
+// user's keyboard and mouse can't reach windows on it and they never show
+// on screen. Headless probes start the app and the UIA client on it.
+public sealed class RocPrivateDesktop : IDisposable {
+    private const uint DesktopAllAccess = 0x01FF | 0x000F0000;
+    private const int StartfUseStdHandles = 0x00000100;
+    private const uint HandleFlagInherit = 0x00000001;
+    private IntPtr handle;
+    public readonly string Name;
+
+    public RocPrivateDesktop() {
+        Name = "roc-native-windows-probe-" + Guid.NewGuid().ToString("N");
+        handle = CreateDesktopW(Name, IntPtr.Zero, IntPtr.Zero, 0, DesktopAllAccess, IntPtr.Zero);
+        if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateDesktop");
+    }
+
+    // Start a process on this desktop. It inherits the environment and this
+    // console's standard handles, so its output reaches the same log.
+    public System.Diagnostics.Process Start(string commandLine, string directory) {
+        var info = new StartupInfo();
+        info.cb = Marshal.SizeOf(typeof(StartupInfo));
+        info.lpDesktop = Name;
+        info.dwFlags = StartfUseStdHandles;
+        info.hStdInput = Inheritable(GetStdHandle(-10));
+        info.hStdOutput = Inheritable(GetStdHandle(-11));
+        info.hStdError = Inheritable(GetStdHandle(-12));
+        ProcessInformation process;
+        if (!CreateProcessW(null, commandLine, IntPtr.Zero, IntPtr.Zero, true, 0, IntPtr.Zero, directory, ref info, out process))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateProcess " + commandLine);
+        CloseHandle(process.hThread);
+        try {
+            // Open the Process (and its handle) while ours still pins the
+            // process, so its exit code stays readable.
+            var started = System.Diagnostics.Process.GetProcessById(process.dwProcessId);
+            var pinned = started.Handle;
+            return started;
+        } finally {
+            CloseHandle(process.hProcess);
+        }
+    }
+
+    private static IntPtr Inheritable(IntPtr std) {
+        if (std != IntPtr.Zero && std != new IntPtr(-1)) SetHandleInformation(std, HandleFlagInherit, HandleFlagInherit);
+        return std;
+    }
+
+    public void Dispose() {
+        if (handle != IntPtr.Zero) { CloseDesktop(handle); handle = IntPtr.Zero; }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfo {
+        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr attributes);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessW(string application, string commandLine, IntPtr processAttributes, IntPtr threadAttributes,
+        bool inheritHandles, uint flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInformation information);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetStdHandle(int which);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+}
+'@
+
 function Test-InteractiveDesktopUnlocked {
     if (-not [Environment]::UserInteractive) { return $false }
     $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
@@ -169,23 +254,15 @@ function Clear-DesktopOverlays {
     Write-Warning "A desktop overlay (WWAHost, StartMenuExperienceHost, or SearchHost) remained in the foreground."
 }
 
-$desktopUnlocked = Test-InteractiveDesktopUnlocked
-if ($Mode -eq "Auto") {
-    if ($desktopUnlocked) {
-        $effectiveMode = "Full"
-        Write-Output "Interactive unlocked desktop detected; running Tier 1 + Tier 2 Full UI Automation checks."
-    } else {
-        $effectiveMode = "Headless"
-        Write-Output "Desktop locked or non-interactive; running Tier 1 Headless COM UIA checks."
-    }
-} elseif ($Mode -eq "Full") {
-    if (-not $desktopUnlocked) {
-        throw "An interactive, unlocked Windows desktop is required for Full UI Automation verification. Use -Mode Headless or -Mode Auto."
+if ($Mode -eq "Full") {
+    if (-not (Test-InteractiveDesktopUnlocked)) {
+        throw "An interactive, unlocked Windows desktop is required for Full UI Automation verification. Use -Mode Headless."
     }
     $effectiveMode = "Full"
+    Write-Output "Running Tier 1 + Tier 2 Full UI Automation checks on the input desktop; they take the keyboard and mouse."
 } else {
     $effectiveMode = "Headless"
-    Write-Output "Running Tier 1 Headless COM UIA checks."
+    Write-Output "Running Tier 1 Headless COM UIA checks on a private desktop."
 }
 
 if ($effectiveMode -eq "Full") {
@@ -245,17 +322,26 @@ function Invoke-ProbeRun($name, $directory, $label, $exePath, $animations) {
         try {
             $env:ROC_HOST_OBSERVE = $null
             $env:ROC_HOST_OBSERVE_DETAIL = $null
-            $app = Start-Process -FilePath $exePath -WorkingDirectory $directory -PassThru
+            $app = if ($privateDesktop) {
+                $privateDesktop.Start(('"' + $exePath + '"'), $directory)
+            } else {
+                Start-Process -FilePath $exePath -WorkingDirectory $directory -PassThru
+            }
         } finally {
             $env:ROC_HOST_OBSERVE = $observe
             $env:ROC_HOST_OBSERVE_DETAIL = $observeDetail
         }
         $probe = $null
         try {
-            $probe = Start-Process -FilePath "powershell.exe" -ArgumentList @(
+            $probeArguments = @(
                 "-NoProfile", "-Mta", "-File", ('"' + $PSCommandPath + '"'),
                 "-AppPid", $app.Id, "-Check", $name, "-Mode", $effectiveMode
-            ) -WorkingDirectory $directory -NoNewWindow -PassThru
+            )
+            $probe = if ($privateDesktop) {
+                $privateDesktop.Start("powershell.exe " + ($probeArguments -join " "), $directory)
+            } else {
+                Start-Process -FilePath "powershell.exe" -ArgumentList $probeArguments -WorkingDirectory $directory -NoNewWindow -PassThru
+            }
             [void] $probe.Handle
             if (-not $probe.WaitForExit(60000)) { throw "$label UI Automation client exceeded 60 seconds ($motionLabel)." }
             if ($probe.ExitCode -ne 0) { throw "$label UI Automation client exited with code $($probe.ExitCode) ($motionLabel)." }
@@ -279,6 +365,7 @@ function Invoke-ProbeRun($name, $directory, $label, $exePath, $animations) {
 }
 
 $launcher = Join-Path $repo "cli/windows.roc"
+$privateDesktop = if ($effectiveMode -eq "Headless") { [RocPrivateDesktop]::new() }
 $failures = @()
 foreach ($name in $Example) {
     try {
@@ -331,6 +418,8 @@ if ($FreshStarter) {
         if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
     }
 }
+
+if ($privateDesktop) { $privateDesktop.Dispose() }
 
 if ($failures.Count -gt 0) {
     throw "UI Automation verification failed:`n$($failures -join "`n")"

@@ -144,11 +144,10 @@ blueprint run test-native -- --target x64mingw
 blueprint run test-accessibility -- -FreshStarter
 ----
 
-The probes open real windows that take keyboard focus, so don't type
-while they run. Each probe runs twice: with the app's animations forced
-on and forced off through `ROC_HOST_ANIMATIONS`, so a result doesn't
-depend on this machine's animation setting. Pass `-Motion On`, `Off`, or
-`System` to run one of them.
+The accessibility probes run on a private desktop by default, so they
+don't take your keyboard or mouse; `-Mode Full` does (see
+xref:accessibility.adoc#probe-modes[probe tiers]). Native scenarios
+drive their windows directly and ignore real input.
 
 Run the keyboard probes in `tests/native-keyboard/` and repeat the
 Reading List accessibility check on a project created by the standalone

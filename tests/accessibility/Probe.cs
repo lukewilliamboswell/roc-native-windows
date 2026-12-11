@@ -1511,6 +1511,10 @@ public static class RocWindowsAccessibility
             catch (InvalidOperationException) {}
             catch (NotImplementedException) {}
             catch (COMException) {}
+            // Windows' own HWND proxy answers Close on a desktop that isn't
+            // the input desktop (the private desktop Headless probes use)
+            // with "element not available", though the dialog stays open.
+            catch (ElementNotAvailableException) {}
 
             if (!closedViaPattern)
             {
