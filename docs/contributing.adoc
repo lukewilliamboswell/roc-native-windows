@@ -8,14 +8,10 @@ write your own app, start at xref:apps.adoc#get-started[Create and package a sta
 
 Install the x64 Windows builds of
 https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.15.0[Blueprint 0.15.0]
-and the pinned Roc nightly
-(https://github.com/roc-lang/nightlies/releases/tag/nightly-2026-11-26-890d6c8[`nightly-2026-11-26-890d6c8`]).
+and https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0].
 Put `blueprint.exe` and `roc.exe` on your PowerShell path. Pull-request CI,
-platform bundling, and internal repository scripts (`scripts/*.roc`) use the
-pinned nightly, while release CI verifies the examples, Reading List starter,
-and installers with versioned
-https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0] (the release
-recommended for app development). Use a platform bundle
+platform bundling, internal repository scripts (`scripts/*.roc`), and release
+CI all use Roc 0.1.0, the release recommended for app development. Use a platform bundle
 built from this checkout. In a scratch directory, run `roc unbundle` on
 its raw `HASH.tar.zst` archive and copy the extracted `targets/` folder
 into `platform/` in your checkout.
@@ -1177,10 +1173,8 @@ For the maintainer build on Apple Silicon macOS, install Blueprint 0.15.0,
 Roc as `roc`, Zig 0.17.1, and Rustup.
 `Blueprint.roc` names the tooling compiler and `Blueprint.lock` carries
 the fetched digests. `rust-toolchain.toml` selects the Rust version and
-Windows targets. Pull-request CI and platform/script builds use the pinned
-Roc nightly validated by this checkout (`nightly-2026-11-26-890d6c8`), while
-release CI verifies the examples, Reading List starter, and installers with
-versioned https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0].
+Windows targets. Pull-request CI, platform/script builds, and release CI all
+use https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0].
 
 [source,sh]
 ----

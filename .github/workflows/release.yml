@@ -28,7 +28,6 @@ permissions:
 
 env:
   ROC_RELEASE_VERSION: '0.1.0'
-  ROC_BUILD_NIGHTLY: 'nightly-2026-11-26-890d6c8'
 
 concurrency:
   group: windows-release-${{ github.ref }}
@@ -47,8 +46,7 @@ jobs:
           persist-credentials: false
       - uses: roc-lang/setup-roc@19c9da4f0158ca74c4ac27d8999c17b5c2739cbf
         with:
-          version: nightly
-          nightly-tag: ${{ env.ROC_BUILD_NIGHTLY }}
+          version: ${{ env.ROC_RELEASE_VERSION }}
           cache: 'false'
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:

@@ -175,10 +175,13 @@ def roc_components(notices):
         url = match.group()
         notices[f"roc/{name}-{release}/LICENSE"] = download(f"https://raw.githubusercontent.com/{owner}/{name}/{revision}/LICENSE")
         components[name] = package(name, release, url, license_, comment=f"Reviewed source revision {revision}. The Roc URL embeds the archive content hash.")
-    compiler = re.search(r'compiler: "(nightly-[^"]+)"', configured_urls)[1]
-    revision = compiler.rsplit("-", 1)[1]
+    compiler = re.search(r'compiler: "([^"]+)"', configured_urls)[1]
+    if compiler.startswith("nightly-"):
+        revision, release_url = compiler.rsplit("-", 1)[1], f"https://github.com/roc-lang/nightlies/releases/tag/{compiler}"
+    else:
+        revision, release_url = compiler, f"https://github.com/roc-lang/roc/releases/tag/{compiler}"
     notices[f"roc/{compiler}/LICENSE"] = download(f"https://raw.githubusercontent.com/roc-lang/roc/{revision}/LICENSE")
-    return components, package("Roc", compiler, f"https://github.com/roc-lang/nightlies/releases/tag/{compiler}", "UPL-1.0")
+    return components, package("Roc", compiler, release_url, "UPL-1.0")
 
 
 def toolchain_notices(notices):

@@ -2,12 +2,7 @@ app [config] { pf: platform "https://github.com/lukewilliamboswell/roc-blueprint
 
 import pf.Recipes
 
-# TODO(roc-lang/roc#13736): nightlies from 2026-11-27 (f79ae91) through at
-# least 2026-12-09 (43f9ac8) miscompile the files, http, programs, starter and
-# tcp examples ("ARC field take consumed an absent committed field place" in the
-# -safe builds; an access violation in release builds) and the fluent and
-# graphics dev builds crash at startup. Move past 890d6c8 once a nightly fixes it.
-tooling = { compiler: "nightly-2026-11-26-890d6c8" }
+tooling = { compiler: "0.1.0" }
 
 docs_tool = |system|
 	if (system == "x86_64-windows") Unavailable else Recipes.file("https://github.com/lukewilliamboswell/roc-automation/releases/download/tools-0.12.1/roc-docs-{system}")(system)
@@ -18,7 +13,7 @@ config = [
 	Environment(
 		"dev",
 		[
-			Programs([Fetch("roc-stable", Recipes.roc_nightly(tooling.compiler))]),
+			Programs([Fetch("roc-stable", Recipes.roc_release(tooling.compiler))]),
 			RocPackages([
 				"https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 				"https://github.com/roc-lang/http/releases/download/1.0.0/6ZUwqYhCS8PU9Mo6MF7oV82ET2o7KYb57CLKDq4cq4sS.tar.zst",
@@ -36,14 +31,14 @@ config = [
 	Environment(
 		"release",
 		[
-			Programs([Fetch("roc-stable", Recipes.roc_nightly(tooling.compiler))]),
+			Programs([Fetch("roc-stable", Recipes.roc_release(tooling.compiler))]),
 			Expect(["roc"]),
 		],
 	),
 	Environment(
 		"roc-release",
 		[
-			Programs([Fetch("roc-release", Recipes.roc_release("0.1.0"))]),
+			Programs([Fetch("roc-release", Recipes.roc_release(tooling.compiler))]),
 			Expect(["zig"]),
 		],
 	),
