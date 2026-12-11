@@ -1,6 +1,7 @@
 import engine.EngineHost
 import Canvas
 import ChartCore
+import ChartPicks
 import Comparisons
 import Viz
 import Engine exposing [Elem, HandlerOf, Signal]
@@ -75,6 +76,12 @@ Charts := [].{
 	## Rectangular brush drag interaction policy for a core chart.
 	ChartBrush : [NoBrush, BrushX, BrushXY, ShiftBrushX, ShiftBrushXY]
 
+	## Unresolvable activations leave the previous selection up to the caller.
+	ActivationError : ChartPicks.Error
+
+	## Associate a custom plot layer with one semantic pick per drawn mark.
+	LayerPicks : ChartPicks.Layer
+
 	## Shared interactive chrome, viewport, brush, crosshair, locale, and export
 	## options accepted by every core chart.
 	ChartBehavior(ctx) := {
@@ -84,7 +91,10 @@ Charts := [].{
 		viewport : [UncontrolledViewport, ControlledViewport({ value : Signal(ctx, Canvas.Viewport), on_change : HandlerOf(ctx, Canvas.Viewport) })] ?? UncontrolledViewport,
 		crosshair : [LocalCrosshair, SharedCrosshair({ value : Signal(ctx, ChartCore.CrosshairState), on_change : HandlerOf(ctx, ChartCore.CrosshairState) })] ?? LocalCrosshair,
 		on_brush : [NoHandler, Handle(HandlerOf(ctx, ChartCore.BrushRange))] ?? NoHandler,
-		on_select_mark : [NoHandler, Handle(HandlerOf(ctx, { series : Str, index : U64 }))] ?? NoHandler,
+
+		## Increment when the underlying observations or group membership change.
+		revision : Signal(ctx, U64) ?? Engine.const(0),
+		on_select_mark : [NoHandler, Handle(HandlerOf(ctx, Try(Viz.Pick, ActivationError)))] ?? NoHandler,
 		locale : Signal(ctx, Format.LocaleInfo) ?? Engine.const(Format.en_us),
 		a11y_threshold : U32 ?? 500,
 		reference : Str ?? "",
@@ -605,6 +615,7 @@ Charts := [].{
 
 	## Props for [Charts.bar_chart].
 	BarChartProps(ctx) := {
+		category_keys : Signal(ctx, List(Str)) ?? Engine.const([]),
 		categories : Signal(ctx, List(Str)),
 		series : Signal(ctx, List(BarSeries)),
 		description : Ui.GraphicDescription(ctx),
@@ -639,6 +650,7 @@ Charts := [].{
 				Engine.const(frame),
 				NoHandler,
 				props.categories,
+				props.category_keys,
 				props.series,
 				props.visibility,
 				props.description,
@@ -667,6 +679,7 @@ Charts := [].{
 						frame_sig,
 						Handle(sz.set_value(update_chart_size)),
 						props.categories.lift(),
+						props.category_keys.lift(),
 						props.series.lift(),
 						props.visibility.lift(),
 						lift_description(props.description),
@@ -781,6 +794,8 @@ Charts := [].{
 
 	## One series in a [Charts.scatter_plot] or [Charts.bubble_chart].
 	ScatterSeries := {
+		## Optional keys in input point order. Without keys the series is selected.
+		point_keys : List(Str) ?? [],
 		key : Str,
 		label : Str,
 		points : List(ScatterPoint),
@@ -1055,6 +1070,7 @@ Charts := [].{
 
 	## One step in a [Charts.waterfall_chart].
 	WaterfallStep := {
+		key : Str ?? "",
 		label : Str,
 		kind : WaterfallKind,
 	}.{
@@ -1131,6 +1147,7 @@ Charts := [].{
 
 	## Named sample distribution for one group in [Charts.box_plot].
 	BoxGroup := {
+		key : Str ?? "",
 		label : Str,
 		values : List(F64),
 	}.{
@@ -1540,6 +1557,7 @@ Charts := [].{
 
 	## Props for [Charts.custom_plot].
 	CustomPlotProps(ctx) := {
+		picks : Signal(ctx, List(LayerPicks)) ?? Engine.const([]),
 		description : Ui.GraphicDescription(ctx),
 		width : Ui.Width ?? Fill,
 		height : Ui.SizeSpec ?? Fixed(280),
@@ -1584,7 +1602,7 @@ Charts := [].{
 			} else {
 				[]
 			}
-		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, data_layers, axes, props.extra_layers)
+		mount_chart_canvas(frame, props.width, props.height, props.description, props.behavior, data_layers, axes, props.extra_layers, props.picks)
 	}
 
 	# --- VectorScene Export Builders (for Charts.Core.emit_svg & roc-pdf) ---
@@ -1847,6 +1865,41 @@ resolve_chart_dims = |width_spec, height_spec, default_w, default_h, measured| {
 	{ width: w_dip, height: h_dip }
 }
 
+bar_picks : List(Str), List(Str), List(Charts.BarSeries), ChartCore.SeriesVisibility -> List(Viz.Pick)
+bar_picks = |labels, keys, series, visibility| {
+	visible = series.keep_if(|s| visibility.is_visible(s.key))
+	var $out = []
+	for i in 0.U64..<labels.len() {
+		key = (if (keys.is_empty()) labels else keys).get(i) ?? ""
+		for s in visible {
+			$out = $out.append(Part({ key, series: s.key, part: "bar" }))
+		}
+	}
+	$out
+}
+
+scatter_picks : List(Charts.ScatterSeries), ChartCore.SeriesVisibility -> List(Viz.Pick)
+scatter_picks = |series, visibility| {
+	var $out = []
+	for s in series {
+		if visibility.is_visible(s.key) {
+			var $index = 0.U64
+			for p in s.points {
+				if p.x.is_finite() and p.y.is_finite() {
+					pick = if s.point_keys.is_empty() {
+						Entity(s.key)
+					} else {
+						Part({ key: s.point_keys.get($index) ?? "", series: s.key, part: "point" })
+					}
+					$out = $out.append(pick)
+				}
+				$index = $index + 1
+			}
+		}
+	}
+	$out
+}
+
 ExtraLayerSpec(ctx) : { slot : [BelowData, AboveData, ScreenOverlay], spec : Primitive.LayerSpec(ctx) }
 
 compile_extra_layer : Charts.ExtraLayer(ctx) -> ExtraLayerSpec(ctx)
@@ -1884,6 +1937,7 @@ lift_behavior = |b| {
 		NoHandler => NoHandler
 		Handle(h) => Handle(h.lift())
 	},
+	revision: b.revision.lift(),
 	on_select_mark: match b.on_select_mark {
 		NoHandler => NoHandler
 		Handle(h) => Handle(h.lift())
@@ -1897,8 +1951,8 @@ lift_behavior = |b| {
 fallback_scale : () -> ChartCore.Scale
 fallback_scale = || ChartCore.Scale.build(LinearScale({ min: 0.0, max: 1.0 }), (0.0, 100.0)) ?? crash "invariant: fallback scale"
 
-mount_chart_canvas : ChartCore.PlotFrame, Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(Charts.ExtraLayer(ctx)) -> Elem(ctx)
-mount_chart_canvas = |frame, width, height, description, behavior, data_layers, screen_layers, extra_layers|
+mount_chart_canvas : ChartCore.PlotFrame, Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(Charts.ExtraLayer(ctx)), Signal(ctx, List(ChartPicks.Layer)) -> Elem(ctx)
+mount_chart_canvas = |frame, width, height, description, behavior, data_layers, screen_layers, extra_layers, picks|
 	mount_chart_canvas_s(
 		Engine.const(frame),
 		NoHandler,
@@ -1909,10 +1963,23 @@ mount_chart_canvas = |frame, width, height, description, behavior, data_layers, 
 		data_layers,
 		screen_layers,
 		extra_layers.map(compile_extra_layer),
+		picks,
 	)
 
-mount_chart_canvas_s : Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
-mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs| {
+mount_chart_canvas_s : Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Ui.Width, Ui.SizeSpec, Ui.GraphicDescription(ctx), Charts.ChartBehavior(ctx), List(Canvas.Layer(ctx)), List(Canvas.Layer(ctx)), List(ExtraLayerSpec(ctx)), Signal(ctx, List(ChartPicks.Layer)) -> Elem(ctx)
+mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs, picks| {
+	index = picks.map2(behavior.revision, ChartPicks.build)
+	installed = match behavior.on_select_mark {
+		NoHandler => data_layers
+		Handle(_) => data_layers.map(
+			|layer| if layer.pick == NotPickable {
+				layer
+			} else {
+				ids = index.map(|lookup| lookup.get(layer.key).map_ok(|entry| entry.ids) ?? [])
+				{ ..layer, ids: Ids(ids) }
+			},
+		)
+	}
 	below = extra_specs.keep_if(|e| e.slot == BelowData).map(|e| e.spec)
 	above = extra_specs.keep_if(|e| e.slot == AboveData).map(|e| e.spec)
 	overlay = extra_specs.keep_if(|e| e.slot == ScreenOverlay).map(|e| e.spec)
@@ -1922,7 +1989,7 @@ mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior
 	}
 	all_specs =
 		below
-			.concat(data_layers.map(Primitive.layer_spec))
+			.concat(installed.map(Primitive.layer_spec))
 			.concat(above)
 			.concat(screen_layers.map(Primitive.layer_spec))
 			.concat(crosshair_specs)
@@ -1996,16 +2063,7 @@ mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior
 			}
 			on_mark_handler = match behavior.on_select_mark {
 				NoHandler => NoHandler
-				Handle(h) =>
-					Handle(
-						h.from_payload_by(
-							Engine.const({}),
-							|_, res| match res {
-								Ok(ev) => { series: ev.layer, index: ev.id.to_u64() }
-								Err(_) => { series: "", index: 0 }
-							},
-						),
-					)
+				Handle(h) => Activate(h.from_payload_by(index, ChartPicks.resolve))
 			}
 			Interactive({
 				viewport: vp_sig,
@@ -2075,8 +2133,12 @@ mount_chart_canvas_s = |frame_sig, on_size, width, height, description, behavior
 build_line_chart_view :
 	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Charts.LineSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, [NumericX, TimeX], [LinearY, LogY], Str, Str, ChartCore.CurveKind, Charts.DecimatePolicy, List(Charts.ReferenceLine), List(Charts.ReferenceBand), Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
 build_line_chart_view = |frame_sig, on_size, series_sig, visibility, description, width, height, x_scale, y_scale, x_title, y_title, curve, decimate, reference_lines, reference_bands, behavior, extra_specs| {
+	enabled = match behavior.on_select_mark {
+		NoHandler => Bool.False
+		Handle(_) => Bool.True
+	}
 	state = { list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
-		|{ list, vis, frame }| compute_line_chart(list, vis, frame, x_scale, y_scale, curve, decimate, reference_lines, reference_bands),
+		|{ list, vis, frame }| compute_line_chart(list, vis, frame, x_scale, y_scale, curve, decimate, reference_lines, reference_bands, enabled),
 	)
 	x_axes = ChartCore.PlotFrame.axis_layers_s(
 		frame_sig,
@@ -2157,7 +2219,7 @@ build_line_chart_view = |frame_sig, on_size, series_sig, visibility, description
 			pick: PickBounds,
 		},
 	)
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, state.map(|s| [{ layer: "line-series", picks: s.series_keys.map(|key| Entity(key)) }, { layer: "line-markers", picks: s.dot_picks }]))
 }
 
 build_area_chart_view :
@@ -2200,12 +2262,12 @@ build_area_chart_view = |frame_sig, on_size, series_sig, visibility, description
 			clip: Clip(clip_sig),
 		},
 	]
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs, state.map(|s| [{ layer: "area-fills", picks: s.keys.map(|key| Entity(key)) }]))
 }
 
 build_bar_chart_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Charts.BarSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.BarOrientation, Charts.BarLayout, F32, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
-build_bar_chart_view = |frame_sig, on_size, categories, series_sig, visibility, description, width, height, orientation, layout, corner_radius, show_value_labels, x_title, y_title, behavior, extra_specs| {
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Str)), Signal(ctx, List(Charts.BarSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.BarOrientation, Charts.BarLayout, F32, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_bar_chart_view = |frame_sig, on_size, categories, category_keys, series_sig, visibility, description, width, height, orientation, layout, corner_radius, show_value_labels, x_title, y_title, behavior, extra_specs| {
 	state = { cats: categories, list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
 		|{ cats, list, vis, frame }| compute_bar_chart(cats, list, vis, frame, orientation, layout),
 	)
@@ -2258,7 +2320,7 @@ build_bar_chart_view = |frame_sig, on_size, categories, series_sig, visibility, 
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, { categories, category_keys, list: series_sig, vis: visibility }.Engine.Signal.map(|v| [{ layer: "bar-rects", picks: bar_picks(v.categories, v.category_keys, v.list, v.vis) }]))
 }
 
 build_histogram_view :
@@ -2315,7 +2377,32 @@ build_histogram_view = |frame_sig, on_size, values_sig, description, width, heig
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+	mount_chart_canvas_s(
+		frame_sig,
+		on_size,
+		width,
+		height,
+		description,
+		behavior,
+		$data_layers,
+		x_axes.concat(y_axes),
+		extra_specs,
+		state.map2(
+			behavior.revision,
+			|s, rev| [
+				{
+					layer: "hist-bars",
+					picks: s.bins.map_with_index(
+						|b, i| {
+							close = if (i + 1 == s.bins.len()) "]" else ")"
+							range = "[${b.x0.to_str()},${b.x1.to_str()}${close}"
+							Group({ key: range, query: range, revision: rev })
+						},
+					),
+				},
+			],
+		),
+	)
 }
 
 build_donut_chart_view :
@@ -2378,7 +2465,7 @@ build_donut_chart_view = |frame_sig, on_size, slices_sig, description, width, he
 			},
 		]
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, screen_layers, extra_specs, state.map(|s| [{ layer: "donut-slices", picks: s.keys.map(|key| Entity(key)) }]))
 }
 
 build_heatmap_view :
@@ -2437,7 +2524,7 @@ build_heatmap_view = |frame_sig, on_size, x_labels, y_labels, cells, description
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, x_labels.map2(y_labels, |xs, ys| [{ layer: "heatmap-cells", picks: ys.fold([], |acc, y| acc.concat(xs.map(|x| Part({ key: y, series: x, part: "cell" })))) }]))
 }
 
 build_waterfall_view :
@@ -2512,7 +2599,7 @@ build_waterfall_view = |frame_sig, on_size, steps_sig, description, width, heigh
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, steps_sig.map(|steps| [{ layer: "waterfall-bars", picks: steps.map(|step| Entity(if (step.key.is_empty()) step.label else step.key)) }]))
 }
 
 build_box_plot_view :
@@ -2592,7 +2679,7 @@ build_box_plot_view = |frame_sig, on_size, groups_sig, description, width, heigh
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, state.map(|s| [{ layer: "box-iqr", picks: s.keys.map(|key| Entity(key)) }]))
 }
 
 build_gantt_view :
@@ -2663,6 +2750,7 @@ build_gantt_view = |frame_sig, on_size, tasks_sig, dependencies, description, wi
 		},
 		Primitive.LayerProps.{
 			key: "gantt-milestones",
+			pick: PickBounds,
 			kind: Symbols({
 				symbol: Engine.const(InlineGeometry(ChartCore.marker_geometry(DiamondMarker))),
 				x: state.map(|s| s.mile_x),
@@ -2674,7 +2762,7 @@ build_gantt_view = |frame_sig, on_size, tasks_sig, dependencies, description, wi
 			clip: Clip(clip_sig),
 		},
 	]
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, data_layers, x_axes.concat(y_axes), extra_specs, tasks_sig.map(|tasks| [{ layer: "gantt-tasks", picks: tasks.keep_if(|task| !task.milestone).map(|task| Entity(task.id.to_str())) }, { layer: "gantt-milestones", picks: tasks.keep_if(|task| task.milestone).map(|task| Entity(task.id.to_str())) }]))
 }
 
 # --- Sparkline / Micro-chart computations ---
@@ -2884,6 +2972,8 @@ LineChartComputed : {
 	line_strokes : List(Canvas.MarkColor),
 	dash_indices : List(U32),
 	series_labels : List(Str),
+	series_keys : List(Str),
+	dot_picks : List(Viz.Pick),
 	dot_x : List(F32),
 	dot_y : List(F32),
 	dot_fills : List(Canvas.MarkColor),
@@ -2898,8 +2988,8 @@ LineChartComputed : {
 	ref_strokes : List(Canvas.MarkColor),
 }
 
-compute_line_chart : List(Charts.LineSeries), ChartCore.SeriesVisibility, ChartCore.PlotFrame, [NumericX, TimeX], [LinearY, LogY], ChartCore.CurveKind, Charts.DecimatePolicy, List(Charts.ReferenceLine), List(Charts.ReferenceBand) -> LineChartComputed
-compute_line_chart = |all_series, vis, frame, x_kind, y_kind, curve, decimate_policy, ref_lines, ref_bands| {
+compute_line_chart : List(Charts.LineSeries), ChartCore.SeriesVisibility, ChartCore.PlotFrame, [NumericX, TimeX], [LinearY, LogY], ChartCore.CurveKind, Charts.DecimatePolicy, List(Charts.ReferenceLine), List(Charts.ReferenceBand), Bool -> LineChartComputed
+compute_line_chart = |all_series, vis, frame, x_kind, y_kind, curve, decimate_policy, ref_lines, ref_bands, enabled| {
 	visible = all_series.keep_if(|s| vis.is_visible(s.key))
 	plot = frame.plot
 	(xmin, xmax, ymin, ymax) = series_extents(visible, y_kind == LogY)
@@ -2920,6 +3010,8 @@ compute_line_chart = |all_series, vis, frame, x_kind, y_kind, curve, decimate_po
 	var $strokes = []
 	var $dash_idx = []
 	var $labels = []
+	var $keys = []
+	var $picks = []
 	var $dot_x = []
 	var $dot_y = []
 	var $dot_fills = []
@@ -2945,8 +3037,16 @@ compute_line_chart = |all_series, vis, frame, x_kind, y_kind, curve, decimate_po
 			$strokes = $strokes.append(Token(tok))
 			$dash_idx = $dash_idx.append((($idx // 8).rem_by(4)).to_u32_wrap())
 			$labels = $labels.append(s.label)
+			$keys = $keys.append(s.key)
 		}
 		if s.show_points or mapped.len() == 1 {
+			if enabled {
+				for src in decimated {
+					if src.x.is_finite() and src.y.is_finite() {
+						$picks = $picks.append(Part({ key: s.key, series: s.key, part: src.x.to_str() }))
+					}
+				}
+			}
 			for pt in mapped {
 				$dot_x = $dot_x.append(pt.x)
 				$dot_y = $dot_y.append(pt.y)
@@ -3022,6 +3122,8 @@ compute_line_chart = |all_series, vis, frame, x_kind, y_kind, curve, decimate_po
 		line_strokes: $strokes,
 		dash_indices: $dash_idx,
 		series_labels: $labels,
+		series_keys: $keys,
+		dot_picks: $picks,
 		dot_x: $dot_x,
 		dot_y: $dot_y,
 		dot_fills: $dot_fills,
@@ -3045,6 +3147,7 @@ AreaChartComputed : {
 	line_geom : Canvas.GeometrySource,
 	line_strokes : List(Canvas.MarkColor),
 	series_labels : List(Str),
+	keys : List(Str),
 }
 
 compute_area_chart : List(Charts.LineSeries), ChartCore.SeriesVisibility, ChartCore.PlotFrame, [NumericX, TimeX], Charts.AreaStack, ChartCore.CurveKind, Bool -> AreaChartComputed
@@ -3052,7 +3155,7 @@ compute_area_chart = |all_series, vis, frame, x_kind, stack_mode, curve, _gradie
 	visible = all_series.keep_if(|s| vis.is_visible(s.key))
 	plot = frame.plot
 	if visible.is_empty() {
-		return { x_ticks: [], y_ticks: [], area_geom: NoGeometry, area_fills: [], line_geom: NoGeometry, line_strokes: [], series_labels: [] }
+		return { x_ticks: [], y_ticks: [], area_geom: NoGeometry, area_fills: [], line_geom: NoGeometry, line_strokes: [], series_labels: [], keys: [] }
 	}
 	max_len = visible.fold(0.U64, |acc, s| acc.max(s.points.len()))
 	(xmin, xmax, raw_ymin, raw_ymax) = series_extents(visible, Bool.False)
@@ -3085,6 +3188,7 @@ compute_area_chart = |all_series, vis, frame, x_kind, stack_mode, curve, _gradie
 	var $fills = []
 	var $strokes = []
 	var $labels = []
+	var $keys = []
 	var $idx = 0.U64
 	for s in visible {
 		ch = ChartCore.series_channel($idx)
@@ -3118,6 +3222,7 @@ compute_area_chart = |all_series, vis, frame, x_kind, stack_mode, curve, _gradie
 			$line_feats = $line_feats.append({ id: $idx.to_u32_wrap(), path: l_els })
 			$fills = $fills.append(Token("${tok}*0.28"))
 			$strokes = $strokes.append(Token(tok))
+			$keys = $keys.append(s.key)
 			$labels = $labels.append(s.label)
 		}
 		$idx = $idx + 1
@@ -3138,6 +3243,7 @@ compute_area_chart = |all_series, vis, frame, x_kind, stack_mode, curve, _gradie
 		line_geom,
 		line_strokes: $strokes,
 		series_labels: $labels,
+		keys: $keys,
 	}
 }
 
@@ -3291,6 +3397,7 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 # --- Histogram computation ---
 
 HistogramComputed : {
+	bins : List(ChartCore.Bin),
 	x_ticks : List(ChartCore.Tick),
 	y_ticks : List(ChartCore.Tick),
 	x : List(F32),
@@ -3307,7 +3414,7 @@ compute_histogram_chart : List(F64), ChartCore.BinProps, Charts.HistogramMetric,
 compute_histogram_chart = |values, bin_props, metric, frame| {
 	bins = ChartCore.histogram_bins(values, bin_props)
 	if bins.is_empty() {
-		return { x_ticks: [], y_ticks: [], x: [], y: [], w: [], h: [], a11y_labels: [], mean_x: [], mean_y: [], mean_runs: [] }
+		return { bins: [], x_ticks: [], y_ticks: [], x: [], y: [], w: [], h: [], a11y_labels: [], mean_x: [], mean_y: [], mean_runs: [] }
 	}
 	plot = frame.plot
 	xmin = (bins.first() ?? ChartCore.Bin.{ x0: 0.0, x1: 1.0, count: 0, density: 0.0 }).x0
@@ -3339,6 +3446,7 @@ compute_histogram_chart = |values, bin_props, metric, frame| {
 	mean = if (finite.is_empty()) 0.0 else finite.fold(0.0, |acc, v| acc + v) / finite.len().to_f64()
 	mx = ChartCore.Scale.forward(x_scale, mean).to_f32_wrap()
 	{
+		bins,
 		x_ticks: ChartCore.Scale.ticks(x_scale, 6),
 		y_ticks: ChartCore.Scale.ticks(y_scale, 5),
 		x: $xs,
@@ -3504,7 +3612,7 @@ build_scatter_or_bubble_view = |frame_sig, on_size, series_sig, description, wid
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs)
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, series_sig.map2(visibility, |list, vis| [{ layer: if (is_bubble) "bubble-points" else "scatter-points", picks: scatter_picks(list, vis) }]))
 }
 
 compute_scatter : List(Charts.ScatterSeries), ChartCore.SeriesVisibility, ChartCore.PlotFrame, (F32, F32), Bool -> ScatterComputed
@@ -3642,6 +3750,7 @@ DonutComputed : {
 	geom : Canvas.GeometrySource,
 	fills : List(Canvas.MarkColor),
 	labels : List(Str),
+	keys : List(Str),
 }
 
 compute_donut_chart : List(Charts.PieSlice), F32, F32, F32, F32, F32, F32 -> DonutComputed
@@ -3649,12 +3758,13 @@ compute_donut_chart = |slices, cx, cy, inner_r, outer_r, pad_angle, corner_radiu
 	pos = slices.keep_if(|s| s.value.is_finite() and s.value > 0.0)
 	total = pos.fold(0.0, |acc, s| acc + s.value)
 	if total <= 0.0 {
-		return { geom: NoGeometry, fills: [], labels: [] }
+		return { geom: NoGeometry, fills: [], labels: [], keys: [] }
 	}
 	var $angle = 0.0
 	var $feats = []
 	var $fills = []
 	var $labels = []
+	var $keys = []
 	var $idx = 0.U64
 	for s in pos {
 		sweep = (s.value / total) * F64.tau
@@ -3675,6 +3785,7 @@ compute_donut_chart = |slices, cx, cy, inner_r, outer_r, pad_angle, corner_radiu
 			$feats = $feats.append({ id: $idx.to_u32_wrap(), path })
 			$fills = $fills.append(Token(tok))
 			pct = Format.percent(s.value / total, { decimals: 1 })
+			$keys = $keys.append(s.key)
 			$labels = $labels.append("${s.label}: ${pct}")
 		}
 		$angle = end_a
@@ -3684,7 +3795,7 @@ compute_donut_chart = |slices, cx, cy, inner_r, outer_r, pad_angle, corner_radiu
 		Ok(g) if !$feats.is_empty() => InlineGeometry(g)
 		_ => NoGeometry
 	}
-	{ geom, fills: $fills, labels: $labels }
+	{ geom, fills: $fills, labels: $labels, keys: $keys }
 }
 
 # --- Heatmap computation ---
@@ -3895,6 +4006,7 @@ compute_waterfall = |steps, frame| {
 # --- Box plot computation ---
 
 BoxPlotComputed : {
+	keys : List(Str),
 	x_ticks : List(ChartCore.Tick),
 	y_ticks : List(ChartCore.Tick),
 	whisk_x : List(F32),
@@ -3917,7 +4029,7 @@ BoxPlotComputed : {
 compute_box_plot : List(Charts.BoxGroup), ChartCore.PlotFrame -> BoxPlotComputed
 compute_box_plot = |groups, frame| {
 	if groups.is_empty() {
-		return { x_ticks: [], y_ticks: [], whisk_x: [], whisk_y: [], whisk_runs: [], box_x: [], box_y: [], box_w: [], box_h: [], box_fills: [], box_strokes: [], med_x: [], med_y: [], med_runs: [], out_x: [], out_y: [], a11y_labels: [] }
+		return { keys: [], x_ticks: [], y_ticks: [], whisk_x: [], whisk_y: [], whisk_runs: [], box_x: [], box_y: [], box_w: [], box_h: [], box_fills: [], box_strokes: [], med_x: [], med_y: [], med_runs: [], out_x: [], out_y: [], a11y_labels: [] }
 	}
 	plot = frame.plot
 	cats = groups.map(|g| g.label)
@@ -3928,7 +4040,7 @@ compute_box_plot = |groups, frame| {
 	for g in groups {
 		match Charts.compute_box_summary(g.values) {
 			Ok(sum) => {
-				$summaries = $summaries.append({ label: g.label, sum })
+				$summaries = $summaries.append({ key: if (g.key.is_empty()) g.label else g.key, label: g.label, sum })
 				for v in g.values {
 					if v.is_finite() {
 						if !$has_v {
@@ -3946,7 +4058,7 @@ compute_box_plot = |groups, frame| {
 		}
 	}
 	if !$has_v {
-		return { x_ticks: [], y_ticks: [], whisk_x: [], whisk_y: [], whisk_runs: [], box_x: [], box_y: [], box_w: [], box_h: [], box_fills: [], box_strokes: [], med_x: [], med_y: [], med_runs: [], out_x: [], out_y: [], a11y_labels: [] }
+		return { keys: [], x_ticks: [], y_ticks: [], whisk_x: [], whisk_y: [], whisk_runs: [], box_x: [], box_y: [], box_w: [], box_h: [], box_fills: [], box_strokes: [], med_x: [], med_y: [], med_runs: [], out_x: [], out_y: [], a11y_labels: [] }
 	}
 	x_scale = ChartCore.Scale.build(BandScale({ categories: cats, padding_inner: 0.35, padding_outer: 0.2 }), (plot.x.to_f64(), (plot.x + plot.w).to_f64())) ?? fallback_scale()
 	y_scale = ChartCore.Scale.nice(ChartCore.Scale.build(LinearScale({ min: $vmin, max: $vmax }), ((plot.y + plot.h).to_f64(), plot.y.to_f64())) ?? fallback_scale(), 5)
@@ -4005,6 +4117,7 @@ compute_box_plot = |groups, frame| {
 		$idx = $idx + 1
 	}
 	{
+		keys: $summaries.map(|entry| entry.key),
 		x_ticks: ChartCore.Scale.ticks(x_scale, 12),
 		y_ticks: ChartCore.Scale.ticks(y_scale, 5),
 		whisk_x: $wx,
@@ -4621,4 +4734,19 @@ expect {
 		and Str.from_utf8_lossy(fill_hist_wire).contains(size_listener)
 		and Str.from_utf8_lossy(fill_scatter_wire).contains(size_listener)
 		and Str.from_utf8_lossy(fill_area_wire).contains(size_listener)
+}
+
+## Hidden series and invalid scatter coordinates do not shift keys.
+expect {
+	bars = [Charts.BarSeries.{ key: "actual", label: "Actual", values: [-32] }, Charts.BarSeries.{ key: "plan", label: "Plan", values: [30] }]
+	vis = ChartCore.SeriesVisibility.{ hidden: Set.from_list(["actual"]) }
+	points = [Charts.ScatterSeries.{ key: "plan", label: "Plan", points: [{ x: 0, y: 0.0.F64 / 0.0 }, { x: 3, y: 4 }], point_keys: ["absent", "present"] }]
+	bar_picks(["Freight"], ["freight"], bars, vis) == [Part({ key: "freight", series: "plan", part: "bar" })] and scatter_picks(points, vis) == [Part({ key: "present", series: "plan", part: "point" })]
+}
+
+## The activation handler enables one native ID column and subscribes only to clicks.
+expect {
+	wire = charts_mount_wire_bytes(|| Engine.state(Cleared, |picked| Charts.bar_chart({ categories: Engine.const(["Freight"]), category_keys: Engine.const(["freight"]), series: Engine.const([Charts.BarSeries.{ key: "actual", label: "Actual", values: [-32] }]), description: Described({ label: Engine.const("Spend") }), orientation: HorizontalBars, behavior: { revision: Engine.const(37), on_select_mark: Handle(picked.set_value(|old, result| result ?? old)) } })))
+	markup = Str.from_utf8_lossy(wire)
+	markup.contains("layer-ids") and markup.contains("mark-click") and !markup.contains("mark-enter")
 }
