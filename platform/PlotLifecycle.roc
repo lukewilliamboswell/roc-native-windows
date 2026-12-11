@@ -82,10 +82,10 @@ PlotLifecycle := [].{
 			var $future = Bool.False
 			var $x = frame.width * 0.26 + width * 0.5
 			var $index = 0.U64
-			$marks = $marks.append(Frame.text(cohort.label, { x: 4, y: $y, align: Start }))
+			$marks = $marks.append(Frame.text(Viz.fit_label(cohort.label, frame.width * 0.26 - 8, 12), { x: 4, y: $y, align: Start }))
 			for period in props.periods {
 				if $rows.is_empty() and width >= 36 {
-					$marks = $marks.append(Frame.text(period, { x: $x, y: 11, align: Mid }))
+					$marks = $marks.append(Frame.text(Viz.fit_label(period, width - 4, 12), { x: $x, y: 11, align: Mid }))
 				}
 				observed = cohort.periods.get($index) ?? NotYetObserved
 				if $future and observed != NotYetObserved {
@@ -217,7 +217,7 @@ PlotLifecycle := [].{
 			}
 			$marks = $marks.append(Viz.Mark.{ shape: Dot({ x: $x, y, r: 3 }), token: "@viz.2", key: row.key, label: "${row.label} · cumulative ${share}", part: "cumulative" })
 			if step > 44 {
-				$marks = $marks.append(Frame.text(row.label, { x: $x, y: frame.height - 17, align: Mid }))
+				$marks = $marks.append(Frame.text(Viz.fit_label(row.label, step - 4, 12), { x: $x, y: frame.height - 17, align: Mid }))
 			}
 			$rows = $rows.append(Viz.Row.{ key: row.key, label: row.label, cells: [row.count.to_str(), share] })
 			$x = $x + step

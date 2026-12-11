@@ -116,7 +116,7 @@ empirical : PlotDistribution.EmpiricalProps, [Quantile, Cumulative] -> Try(Viz.P
 empirical = |props, kind| {
 	frame = props.frame
 	source = props.sample.observations
-	Frame.validate(frame, source.map(|s| s.key))?
+	Frame.validate(frame, [props.sample.key].concat(source.map(|s| s.key)))?
 	bounds = Frame.domain(source.map(|s| s.value), props.sample.key)?
 	n = source.len()
 	probability = { low: 0.0.F64, high: 1.0.F64 }
@@ -172,7 +172,7 @@ samples = |props, mode| {
 			$keys = $keys.append(obs.key)
 		}
 	}
-	Frame.unique($keys)?
+	Frame.unique(props.samples.map(|s| s.key).concat($keys))?
 	bounds = Frame.domain($values, "sample")?
 	axis = { low: bounds.low, high: bounds.high, start: frame.width * 0.25, end: frame.width - 18 }
 	slot = (frame.height - 28) / props.samples.len().to_f32()
@@ -222,7 +222,7 @@ samples = |props, mode| {
 							$lanes = $lanes.set($lane, px) ?? crash "swarm: lane exists"
 						}
 					}
-					y = $y + dy.max(-slot * 0.42).min(slot * 0.42)
+					y = $y + if (mode == Swarm) dy else dy.max(-slot * 0.42).min(slot * 0.42)
 					$marks = $marks.append(Viz.Mark.{ shape: Dot({ x: px, y, r: 3 }), token, key: obs.key, series: sample.key, label: "${sample.label} · ${Frame.number(frame, obs.value)}" })
 				}
 				$idx = $idx + 1
@@ -298,6 +298,13 @@ expect {
 	grouped : PlotDistribution.Sample
 	grouped = { key: "g", label: "Group", observations: [{ key: "a", value: 1 }, { key: "b", value: 1 }, { key: "c", value: 1 }, { key: "d", value: 1 }, { key: "e", value: 1 }] }
 	PlotDistribution.beeswarm({ frame: { title: "Ties" }, samples: [grouped] }).map_ok(|p| p.rows.len()) == Ok(5)
+}
+
+## A grouping key cannot mask the details of an individual observation.
+expect {
+	sample : PlotDistribution.Sample
+	sample = { key: "parcel", label: "Shipments", observations: [{ key: "parcel", value: 3 }] }
+	PlotDistribution.violin({ frame: { title: "Shipments" }, samples: [sample] }) == Err(DuplicateKey("parcel")) and PlotDistribution.cumulative({ frame: { title: "Shipments" }, sample }) == Err(DuplicateKey("parcel"))
 }
 
 ## The UTC calendar crosses the epoch without missing the first day.

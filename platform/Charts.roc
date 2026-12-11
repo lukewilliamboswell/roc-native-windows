@@ -3543,7 +3543,8 @@ compute_histogram_chart = |values, bin_props, metric, frame| {
 		$ys = $ys.append(top_y)
 		$ws = $ws.append((x1 - x0 - 1.0).max(1.0))
 		$hs = $hs.append((base_y - top_y).max(0.0))
-		$a11y = $a11y.append("[${Format.number(b.x0, {})}, ${Format.number(b.x1, {})}): ${b.count.to_str()}")
+		close = if ($a11y.len() + 1 == bins.len()) "]" else ")"
+		$a11y = $a11y.append("[${Format.number(b.x0, {})}, ${Format.number(b.x1, {})}${close} · ${b.count.to_str()}")
 	}
 	finite = values.keep_if(|v| v.is_finite())
 	mean = if (finite.is_empty()) 0.0 else finite.fold(0.0, |acc, v| acc + v) / finite.len().to_f64()
