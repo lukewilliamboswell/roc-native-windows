@@ -1,0 +1,478 @@
+import DiagramLayout
+import DiagramGraph
+import Viz
+
+## Diagrams turn business keys and relationships into a shared vector plan.
+##
+## **When to use:** Show how services, roles, phases or financial drivers relate.
+## **Where to start:** Pass a root and an ordered list of nodes to `Diagrams.tree`.
+## Mount the returned plan with `Viz.view` or export it with `Viz.svg`.
+Diagrams := [].{
+
+	## Pure placement, graph analysis and logical focus navigation.
+	Layout : DiagramLayout
+
+	## Position and route graph edges by business key.
+	Graph : DiagramGraph
+
+	## Invalid keys, relationships or constraints. A cycle includes its first
+	## key again at the end so the offending link is explicit.
+	Error : DiagramLayout.Error
+
+	## Input to a driver, issue or organisation tree. Each node has one
+	## stable key and at most one primary parent. Set `detail` to a formatted
+	## amount, owner or observation. `relation` names its role in the parent.
+	TreeProps := {
+		title : Str,
+		root : Str,
+		nodes : List(DiagramLayout.Node),
+		direction : DiagramLayout.Direction ?? LeftToRight,
+		collapsed : List(Str) ?? [],
+		revision : U64 ?? 0,
+	}
+
+	## Fold branches by key. Rows and selectable cards follow the same
+	## depth-first reading order. The caller supplies amounts and totals
+	## from the full model, independent of which branches are visible.
+	tree : TreeProps -> Try(Viz.Plan, Error)
+	tree = |props| {
+		layout = DiagramLayout.tree({
+			root: props.root,
+			nodes: props.nodes,
+			direction: props.direction,
+			collapsed: props.collapsed,
+		})?
+		marks = layout.connectors.map(|edge| path_mark(edge.points, { token: "@viz.axis" }))
+		var $marks = marks
+		var $rows = []
+		for branch in layout.branches {
+			node = branch.node
+			relation = match node.relation {
+				Topic => ""
+				Add => "+"
+				Subtract => "−"
+				Multiply => "×"
+				Divide => "÷"
+				ReportsTo => "Reports to"
+			}
+			owner = match node.parent {
+				Root => ""
+				Parent(key) => key
+			}
+			state = match branch.disclosure {
+				Open => "Expanded"
+				Closed => "Collapsed"
+				Leaf => "Leaf"
+			}
+			label = if relation.is_empty() or node.relation == ReportsTo {
+				node.label
+			} else {
+				"${relation} ${node.label}"
+			}
+			text = if branch.disclosure == Closed {
+				"▸ ${label}"
+			} else {
+				label
+			}
+			description = Str.join_with([node.label, node.detail, relation, owner, state].drop_if(Str.is_empty), ", ")
+			$marks = card_marks(
+				$marks,
+				{
+					key: node.key,
+					label: text,
+					detail: node.detail,
+					description,
+					rect: branch.rect,
+					token: if (branch.depth == 0) "@viz.1*0.28" else "@viz.1*0.11",
+				},
+			)
+			$rows = $rows.append(Viz.Row.{ key: node.key, label: node.label, cells: [owner, relation, node.detail, state] })
+		}
+		Ok(
+			Viz.Plan.{
+				title: props.title,
+				width: layout.width.to_f32_wrap(),
+				height: layout.height.to_f32_wrap(),
+				revision: props.revision,
+				description: "Hierarchy in outline order",
+				marks: $marks,
+				rows: $rows,
+				columns: ["Parent", "Relationship", "Detail", "Branch"],
+			},
+		)
+	}
+
+	## A threshold belongs to the upper interval. The range is closed at
+	## both ends, including a threshold set to the maximum.
+	Axis : { label : Str, min : F64, max : F64, threshold : F64 }
+	Candidate : { key : Str, label : Str, x : F64, y : F64 }
+	Quadrant : [LowLow, LowHigh, HighLow, HighHigh]
+	QuadrantProps := {
+		title : Str,
+		items : List(Candidate),
+		x_axis : Axis,
+		y_axis : Axis,
+		width : F32 ?? 600.0,
+		height : F32 ?? 340.0,
+		revision : U64 ?? 0,
+		basis : [Judgement, Measured] ?? Judgement,
+	}
+
+	## Use this classification in a linked filter as well as the diagram.
+	quadrant : Candidate, { x_axis : Axis, y_axis : Axis } -> Try(Quadrant, Error)
+	quadrant = |candidate, axes| {
+		if !valid_axis(axes.x_axis) {
+			return Err(InvalidAxis(axes.x_axis.label))
+		}
+		if !valid_axis(axes.y_axis) {
+			return Err(InvalidAxis(axes.y_axis.label))
+		}
+		if candidate.key.is_empty() {
+			return Err(EmptyKey)
+		}
+		if !candidate.x.is_finite() or !candidate.y.is_finite()
+			or candidate.x < axes.x_axis.min or candidate.x > axes.x_axis.max
+			or candidate.y < axes.y_axis.min or candidate.y > axes.y_axis.max {
+			return Err(OutOfRange(candidate.key))
+		}
+		Ok(
+			match (candidate.x >= axes.x_axis.threshold, candidate.y >= axes.y_axis.threshold) {
+				(Bool.True, Bool.True) => HighHigh
+				(Bool.True, Bool.False) => HighLow
+				(Bool.False, Bool.True) => LowHigh
+				(Bool.False, Bool.False) => LowLow
+			},
+		)
+	}
+
+	## Plot assessments against two explicit decision thresholds. The y
+	## scale increases upward. Coincident points keep independent rows.
+	quadrants : QuadrantProps -> Try(Viz.Plan, Error)
+	quadrants = |props| {
+		if !props.width.is_finite() or props.width < 220 or props.width > 32768 or !props.height.is_finite() or props.height < 160 or props.height > 32768 {
+			return Err(BadMetrics(props.title))
+		}
+		if props.items.len() > 4096 {
+			return Err(TooLarge)
+		}
+		x_axis = props.x_axis
+		y_axis = props.y_axis
+		if !valid_axis(x_axis) {
+			return Err(InvalidAxis(x_axis.label))
+		}
+		if !valid_axis(y_axis) {
+			return Err(InvalidAxis(y_axis.label))
+		}
+		left = 58.F32
+		right = props.width - 24.F32
+		top = 36.F32
+		bottom = props.height - 48.F32
+		x_position = |v| left + (right - left) * ((v - x_axis.min) / (x_axis.max - x_axis.min)).to_f32_wrap()
+		y_position = |v| bottom - (bottom - top) * ((v - y_axis.min) / (y_axis.max - y_axis.min)).to_f32_wrap()
+		xt = x_position(x_axis.threshold)
+		yt = y_position(y_axis.threshold)
+		basis = match props.basis {
+			Judgement => "Judgement"
+			Measured => "Measured"
+		}
+		var $marks = [
+			Viz.Mark.{ shape: Line([{ x: left, y: top }, { x: left, y: bottom }, { x: right, y: bottom }]), token: "@viz.axis" },
+			Viz.Mark.{ shape: Line([{ x: xt, y: top }, { x: xt, y: bottom }]), token: "@viz.axis", dash: [4.0, 4.0] },
+			Viz.Mark.{ shape: Line([{ x: left, y: yt }, { x: right, y: yt }]), token: "@viz.axis", dash: [4.0, 4.0] },
+			Viz.Mark.{ shape: Text({ x: left, y: 12.0, anchor: Left, text: "↑ ${y_axis.label} · ${basis}" }), token: "@viz.label" },
+			Viz.Mark.{ shape: Text({ x: left - 12.0, y: yt, anchor: Right, text: y_axis.threshold.to_str() }), token: "@viz.label" },
+			Viz.Mark.{ shape: Text({ x: xt, y: bottom + 15.0, text: x_axis.threshold.to_str() }), token: "@viz.label" },
+			Viz.Mark.{ shape: Text({ x: (left + right) * 0.5, y: props.height - 10.0, text: "${x_axis.label} →" }), token: "@viz.label" },
+		]
+		var $rows = []
+		var $seen = Set.empty()
+		var $boxes = []
+		var $issues = []
+		for item in props.items {
+			if $seen.contains(item.key) {
+				return Err(DuplicateKey(item.key))
+			}
+			$seen = $seen.insert(item.key)
+			section = quadrant(item, { x_axis, y_axis })?
+			x = x_position(item.x)
+			y = y_position(item.y)
+			group = match section {
+				HighHigh => { token: "@viz.1", label: "High / High" }
+				HighLow => { token: "@viz.2", label: "High / Low" }
+				LowHigh => { token: "@viz.3", label: "Low / High" }
+				LowLow => { token: "@viz.4", label: "Low / Low" }
+			}
+			description = "${item.label}, ${x_axis.label} ${item.x.to_str()}, ${y_axis.label} ${item.y.to_str()}, ${group.label}"
+			$marks = $marks.append(Viz.Mark.{ key: item.key, label: description, shape: Dot({ x, y, r: 5.0 }), token: group.token })
+			$rows = $rows.append(Viz.Row.{ key: item.key, label: item.label, cells: [item.x.to_str(), item.y.to_str(), group.label] })
+			rect = Viz.Rect.{ x: x - 6.0, y: y - 6.0, w: 12.0, h: 12.0 }
+			if $boxes.any(|other| intersects({ a: rect, b: other })) {
+				$issues = $issues.append(Viz.Issue.{ key: item.key, code: "overlap", message: "Candidates overlap. Use the table for individual values." })
+			}
+			$boxes = $boxes.append(rect)
+		}
+		for item in props.items {
+			x = x_position(item.x)
+			y = y_position(item.y)
+			w = item.label.to_utf8().len().to_f32() * 8.0
+			h = 18.F32
+			candidates = [
+				Viz.Rect.{ x: x + 9.0, y: y - h * 0.5, w, h },
+				Viz.Rect.{ x: x - w - 9.0, y: y - h * 0.5, w, h },
+				Viz.Rect.{ x: x - 0.5 * w, y: y - h - 9.0, w, h },
+				Viz.Rect.{ x: x - 0.5 * w, y: y + 9.0, w, h },
+			]
+			match candidates.find_first(
+				|box|
+					box.x >= left and box.x + w <= right and box.y >= top and box.y + h <= bottom
+						and !$boxes.any(|other| intersects({ a: box, b: other })),
+			) {
+				Ok(box) => {
+					$marks = $marks.append(Viz.Mark.{ shape: Text({ x: box.x, y: box.y + 0.5 * h, text: item.label, anchor: Left }), token: "@viz.label" })
+					$boxes = $boxes.append(box)
+				}
+				Err(_) => {
+					$issues = $issues.append(Viz.Issue.{ key: item.key, code: "table-label", message: "Read this label in the table." })
+				}
+			}
+		}
+		Ok(
+			Viz.Plan.{ title: props.title, description: "${basis} thresholds. Values on a threshold count as high.", width: props.width, height: props.height, revision: props.revision, marks: $marks, columns: [x_axis.label, y_axis.label, "Quadrant"], rows: $rows, issues: $issues },
+		)
+	}
+
+	## Draw a dependency graph, activity flow, state machine or organisation
+	## with secondary reporting links. Cards may supply pins or order hints.
+	## Explicit port offsets run from zero to one along the requested side.
+	DirectedProps := {
+		title : Str,
+		nodes : List(DiagramGraph.Vertex),
+		edges : List(DiagramGraph.Edge),
+		direction : DiagramLayout.Direction ?? LeftToRight,
+		highlight : List(Str) ?? [],
+		revision : U64 ?? 0,
+	}
+
+	## Place a directed graph, route its relationships and render one plan.
+	directed : DirectedProps -> Try(Viz.Plan, Error)
+	directed = |props| {
+		result = DiagramGraph.directed({ nodes: props.nodes, edges: props.edges }, props.direction)?
+		Ok(drawing(result, { title: props.title, highlight: props.highlight, revision: props.revision }))
+	}
+
+	DrawingProps := { title : Str, highlight : List(Str) ?? [], revision : U64 ?? 0 }
+
+	## Call separately to highlight an impact trace without relaying out
+	## the graph. A route with no clear path moves to the ordered table.
+	drawing : DiagramGraph.Drawing, DrawingProps -> Viz.Plan
+	drawing = |placed, props| {
+		marked = props.highlight.fold(Set.empty(), |s, key| s.insert(key))
+		var $marks = []
+		var $rows = []
+		for region in placed.groups {
+			r = region.rect
+			x = r.x.to_f32_wrap()
+			y = r.y.to_f32_wrap()
+			right = (r.x + r.w).to_f32_wrap()
+			bottom = (r.y + r.h).to_f32_wrap()
+			$marks = $marks.append(Viz.Mark.{ shape: Polygon([{ x, y }, { x: right, y }, { x: right, y: bottom }, { x, y: bottom }]), token: "@viz.1*0.05" })
+				.append(Viz.Mark.{ shape: Line([{ x, y }, { x: right, y }, { x: right, y: bottom }, { x, y: bottom }, { x, y }]), token: "@viz.axis", stroke: 1.0 })
+				.append(Viz.Mark.{ shape: Text({ x: x + 10.0, y: y + 13.0, text: region.label, anchor: Left }), token: "@viz.label" })
+		}
+		for station in placed.cards {
+			vertex = station.vertex
+			role = match vertex.role {
+				Step => "Step"
+				Decision => "Decision"
+				Merge => "Merge"
+				State => "State"
+				Start => "Start"
+				End => "End"
+			}
+			label = match vertex.role {
+				Decision => "◇ ${vertex.label}"
+				Merge => "⊕ ${vertex.label}"
+				State => "○ ${vertex.label}"
+				Start => "● ${vertex.label}"
+				End => "◎ ${vertex.label}"
+				Step => vertex.label
+			}
+			selected = marked.contains(vertex.key)
+			display = if selected {
+				"› ${label}"
+			} else {
+				label
+			}
+			description = Str.join_with([role, vertex.label, vertex.detail, vertex.owner].drop_if(Str.is_empty), ", ")
+			$marks = card_marks($marks, { key: vertex.key, label: display, description, detail: vertex.detail, rect: station.rect, token: if (selected) "@viz.2*0.35" else "@viz.1*0.15" })
+			$rows = $rows.append(Viz.Row.{ key: vertex.key, label: vertex.label, cells: [role, vertex.owner, vertex.detail] })
+		}
+		for link in placed.links {
+			edge = link.edge
+			marked_link = marked.contains(edge.key) or (marked.contains(edge.source) and marked.contains(edge.target))
+			token = if link.feedback {
+				"@viz.negative"
+			} else if marked_link {
+				"@viz.2"
+			} else {
+				"@viz.axis"
+			}
+			dash = if link.feedback {
+				[5.F32, 3.F32]
+			} else if edge.kind == Secondary {
+				[2.F32, 3.F32]
+			} else {
+				[]
+			}
+			relation = if link.feedback {
+				"Feedback"
+			} else if edge.kind == Secondary {
+				"Secondary"
+			} else {
+				"Flow"
+			}
+			description = Str.join_with([relation, edge.source, "→", edge.target, edge.label].drop_if(Str.is_empty), " ")
+			if link.points.len() > 1 {
+				route = path_mark(link.points, { token, stroke: if (marked_link) 3.0 else 1.6, dash })
+				$marks = $marks.append({ ..route, key: edge.key, label: description })
+				$marks = arrow($marks, { points: link.points, token })
+			}
+			match link.caption {
+				At(anchor) => {
+					x = anchor.x.to_f32_wrap()
+					y = anchor.y.to_f32_wrap()
+					width = edge.label.to_utf8().len().to_f32() * 7.5 + 10.0
+					$marks = $marks.append(Viz.Mark.{ shape: Box({ x: x - width * 0.5, y: y - 9.0, w: width, h: 18.0 }), token: "@viz.paper", key: edge.key, label: description })
+						.append(Viz.Mark.{ shape: Text({ x, y, text: edge.label, size: 11.0 }), token: "@viz.label" })
+				}
+				_ => {}
+			}
+			$rows = $rows.append(Viz.Row.{ key: edge.key, label: "${edge.source} → ${edge.target}", cells: [relation, "", edge.label] })
+		}
+		issues = placed.warnings.map(
+			|warning| match warning {
+				Reroute(key) => Viz.Issue.{ key, code: "path-in-table", message: "A card blocks the route. Read the link in the table." }
+				LabelInTable(key) => Viz.Issue.{ key, code: "label-in-table", message: "The link label moved to the table." }
+				IterationLimit => Viz.Issue.{ code: "iteration-limit", message: "The layout reached its iteration budget." }
+			},
+		)
+		Viz.Plan.{ title: props.title, width: placed.width.to_f32_wrap(), height: placed.height.to_f32_wrap(), revision: props.revision, description: "${placed.cards.len().to_str()} steps and ${placed.links.len().to_str()} links. Dashed arrows show return paths or secondary relationships.", rows: $rows, columns: ["Role", "Owner", "Detail"], marks: $marks, issues }
+	}
+
+}
+
+PathStyle := { token : Str, stroke : F32 ?? 1.5, dash : List(F32) ?? [] }
+
+path_mark : List(DiagramLayout.Point), PathStyle -> Viz.Mark
+path_mark = |points, style| Viz.Mark.{
+	shape: Line(points.map(|pt| Viz.Point.{ x: pt.x.to_f32_wrap(), y: pt.y.to_f32_wrap() })),
+	token: style.token,
+	stroke: style.stroke,
+	dash: style.dash,
+}
+
+CardStyle : { key : Str, label : Str, description : Str, detail : Str, rect : DiagramLayout.Rect, token : Str }
+
+card_marks : List(Viz.Mark), CardStyle -> List(Viz.Mark)
+card_marks = |marks, card| {
+	rect = card.rect
+	x = (rect.x + 0.5 * rect.w).to_f32_wrap()
+	y = (rect.y + 0.5 * rect.h).to_f32_wrap()
+	offset = if card.detail.is_empty() {
+		0.F32
+	} else {
+		9.F32
+	}
+	labelled = marks.append(
+		Viz.Mark.{
+			key: card.key,
+			label: card.description,
+			shape: Box({ x: rect.x.to_f32_wrap(), y: rect.y.to_f32_wrap(), w: rect.w.to_f32_wrap(), h: rect.h.to_f32_wrap() }),
+			token: card.token,
+		},
+	).append(Viz.Mark.{ shape: Text({ x, y: y - offset, text: card.label, size: 13.0 }), token: "@viz.label" })
+	if card.detail.is_empty() {
+		labelled
+	} else {
+		labelled.append(Viz.Mark.{ shape: Text({ x, y: y + 10.0, text: card.detail, size: 11.0 }), token: "@viz.label" })
+	}
+}
+
+## Formatted values and subtraction signs survive folding.
+expect {
+	match Diagrams.tree({
+		title: "Forecast",
+		root: "profit",
+		nodes: [
+			{ key: "profit", label: "Profit", detail: "$10m" },
+			{ key: "freight", label: "Freight", detail: "$7.5m", parent: Parent("profit"), relation: Subtract },
+		],
+	}) {
+		Ok(plan) => plan.rows.map(|r| r.key) == ["profit", "freight"] and plan.rows.map(|r| r.cells) == [["", "", "$10m", "Expanded"], ["profit", "−", "$7.5m", "Leaf"]]
+		Err(_) => Bool.False
+	}
+}
+
+valid_axis : Diagrams.Axis -> Bool
+valid_axis = |axis| axis.min.is_finite() and axis.max.is_finite() and (axis.max - axis.min).is_finite()
+	and axis.max > axis.min and axis.threshold >= axis.min and axis.threshold <= axis.max
+
+intersects : { a : Viz.Rect, b : Viz.Rect } -> Bool
+intersects = |{ a, b }| a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+
+## A candidate exactly on the crossing belongs to the high-high quadrant.
+expect {
+	axis = { label: "Risk", min: 0.F64, max: 10.F64, threshold: 5.F64 }
+	item = { key: "a", label: "A", x: 5.F64, y: 5.F64 }
+	Diagrams.quadrant(item, { x_axis: axis, y_axis: axis }) == Ok(HighHigh)
+		and Diagrams.quadrant({ ..item, x: 4.9 }, { x_axis: axis, y_axis: axis }) == Ok(LowHigh)
+		and Diagrams.quadrant({ ..item, x: 10.1 }, { x_axis: axis, y_axis: axis }) == Err(OutOfRange("a"))
+		and match Diagrams.quadrants({ title: "Review", x_axis: axis, y_axis: axis, items: [item, { ..item, key: "b" }] }) {
+			Ok(plan) => plan.rows.len() == 2 and plan.issues.any(|issue| issue.code == "overlap")
+			Err(_) => Bool.False
+		}
+}
+
+arrow : List(Viz.Mark), { points : List(DiagramLayout.Point), token : Str } -> List(Viz.Mark)
+arrow = |marks, { points, token }| {
+	match points.last() {
+		Err(_) => marks
+		Ok(tip) => {
+			var $end = points.len()
+			while $end > 1 {
+				$end = $end - 1
+				prev = points.get($end - 1) ?? tip
+				dx = tip.x - prev.x
+				dy = tip.y - prev.y
+				len = (dx * dx + dy * dy).sqrt()
+				if len > 0.001 {
+					x = dx / len * 7.0
+					y = dy / len * 7.0
+					return marks.append(
+						path_mark(
+							[
+								{ x: tip.x - x + y * 0.5, y: tip.y - y - x * 0.5 },
+								tip,
+								{ x: tip.x - x - y * 0.5, y: tip.y - y + x * 0.5 },
+							],
+							{ token, stroke: 2.0 },
+						),
+					)
+				}
+			}
+			marks
+		}
+	}
+}
+
+## Feedback links carry an explicit table role and a dashed line.
+expect {
+	match Diagrams.directed({
+		title: "Handoff",
+		nodes: [{ key: "a", label: "Intake" }, { key: "b", label: "Pick" }],
+		edges: [{ key: "ab", source: "a", target: "b" }, { key: "ba", source: "b", target: "a", kind: Feedback }],
+	}) {
+		Ok(plan) => plan.rows.len() == 4 and plan.marks.any(|mark| mark.key == "ba" and !mark.dash.is_empty())
+		Err(_) => Bool.False
+	}
+}
