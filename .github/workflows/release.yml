@@ -8,8 +8,7 @@ on:
       - packaging/**
       - scripts/release.roc
       - scripts/release_evidence.py
-      - scripts/release_notes.py
-      - tests/test_release_notes.py
+      - scripts/release_notes.roc
       - tests/accessibility/installer.ps1
       - tests/accessibility/standalone.ps1
   workflow_dispatch:
@@ -59,8 +58,8 @@ jobs:
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: |
-          python3 -B -m unittest discover -s tests -p test_release_notes.py
-          version=$(python3 scripts/release_notes.py --version "$REQUESTED_VERSION")
+          roc test scripts/release_notes.roc
+          version=$(roc scripts/release_notes.roc -- --version "$REQUESTED_VERSION")
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
           echo "RELEASE_BASE_URL=https://github.com/$GITHUB_REPOSITORY/releases/download/$version" >> "$GITHUB_ENV"
@@ -96,7 +95,7 @@ jobs:
         env:
           ROC_DOCS: ${{ steps.renderer.outputs.binary }}
         run: |
-          python3 scripts/release_notes.py --version "$RELEASE_VERSION" --assets dist/release \
+          roc scripts/release_notes.roc -- --version "$RELEASE_VERSION" --assets dist/release \
             --base-url "$RELEASE_BASE_URL" --roc-version "$ROC_RELEASE_VERSION" \
             --renderer "$ROC_DOCS" --output dist/release-notes.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
