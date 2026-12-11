@@ -6679,6 +6679,7 @@ mod turn_tests {
             .attr(720, "a11y-role", Some("button"))
             .attr(720, "a11y-name", Some("Copy Token"))
             .attr(720, "host-copy", Some("tok_12345"))
+            .attr(720, "host-copy-shortcut", Some("ctrl-shift-c"))
             .listen(720, 103, "host-copy-result")
             .element(721, 720, 0, "prim-text")
             .attr(721, "text", Some("Copy Token"))
@@ -6766,11 +6767,24 @@ mod turn_tests {
         one_default.attr(720, "window-default", None);
         apply_cmds(&mut app, one_default).unwrap();
 
+        // A declared shortcut activates the same Copy button once, outside text editors.
+        use crate::surface_input::Phase;
+        use crate::wire::ROOT;
+        let mut shortcut = |repeat, editing| {
+            app.dispatch_document_key(ROOT, Phase::KeyDown, u16::from(b'C'), 0, 5, repeat, editing)
+                .unwrap()
+        };
+        assert!(!shortcut(false, true));
+        assert!(shortcut(false, false));
+        assert!(shortcut(true, false));
+        assert_eq!(*received.borrow(), vec![(103, "copied".to_owned())]);
+        received.borrow_mut().clear();
+
         // B. Copy button (host-copy + host-copy-result): copied, unavailable, invalid, too-large.
         app.spec_step(&step("click", vec!["1", "button", "Copy Token"]))
             .unwrap();
         assert_eq!(*received.borrow(), vec![(103, "copied".to_owned())]);
-        app.spec_step(&step("expect-clipboard", vec!["1", "tok_12345"]))
+        app.spec_step(&step("expect-clipboard", vec!["2", "tok_12345"]))
             .unwrap();
         received.borrow_mut().clear();
 

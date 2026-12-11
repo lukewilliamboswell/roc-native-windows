@@ -1087,6 +1087,10 @@ Ui := [].{
 	CopyButtonProps(ctx) := {
 		text : Signal(ctx, Str),
 		on_result : HandlerOf(ctx, CopyResult),
+
+		## Let Ctrl+Shift+C activate this button outside text editors.
+		## Only one mounted button per window may claim the shortcut.
+		shortcut : [NoShortcut, CtrlShiftC] ?? NoShortcut,
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		icon : Signal(ctx, CommandIcon) ?? Engine.const(NoIcon),
 		emphasis : ButtonEmphasis ?? Standard,
@@ -1112,6 +1116,7 @@ Ui := [].{
 			title,
 			{
 				text: props.text,
+				shortcut: props.shortcut,
 				on_result,
 				enabled: props.enabled,
 				icon: props.icon,

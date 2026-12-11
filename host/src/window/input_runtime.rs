@@ -416,7 +416,7 @@ impl App {
             WM_KEYUP | WM_SYSKEYUP => Phase::KeyUp,
             _ => return Ok(false),
         };
-        if !self.tree.has_document_keys() {
+        if !self.tree.has_document_keys() && message.wParam != usize::from(b'C') {
             return Ok(false);
         }
         // SAFETY: Query focus on this UI thread before matching document shortcuts.
@@ -468,11 +468,32 @@ impl App {
                 .surface
                 .at(surface_id)
                 .is_some_and(|s| s.has_modal_overlay(&self.tree))
-            || !self.tree.has_document_keys()
         {
             return Ok(false);
         }
         let modifiers = modifiers & 0x0F;
+        // Preserve the native Copy gesture and its committed text. A raw
+        // service request never acquires clipboard authority this way.
+        if phase == Phase::KeyDown && modifiers == 5 && vk == u16::from(b'C') && !in_text_edit {
+            let target = {
+                let mut buttons = self.tree.nodes().filter_map(|(key, node)| {
+                    (node.attr("host-copy-shortcut") == Some("ctrl-shift-c")
+                        && node.attr("host-copy").is_some()
+                        && self.surface.for_key(&self.tree, key) == Some(surface_id))
+                    .then_some(key)
+                });
+                buttons.next().filter(|_| buttons.next().is_none())
+            };
+            if let Some(key) = target {
+                if !repeat {
+                    self.invoke_scene_click(key)?;
+                }
+                return Ok(true);
+            }
+        }
+        if !self.tree.has_document_keys() {
+            return Ok(false);
+        }
         let shift = (modifiers & 4) != 0;
         let Some(translated) = translate_vk(vk, lparam, shift) else {
             return Ok(false);
