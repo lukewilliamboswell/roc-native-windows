@@ -617,6 +617,8 @@ Charts := [].{
 
 	## Props for [Charts.bar_chart].
 	BarChartProps(ctx) := {
+		## Highlight a full row for Entity or one series within that row for Part.
+		highlight : [NoHighlight, Highlight(Signal(ctx, Viz.Pick))] ?? NoHighlight,
 		category_keys : Signal(ctx, List(Str)) ?? Engine.const([]),
 		categories : Signal(ctx, List(Str)),
 		series : Signal(ctx, List(BarSeries)),
@@ -647,6 +649,7 @@ Charts := [].{
 				NoHandler,
 				props.categories,
 				props.category_keys,
+				props.highlight,
 				props.series,
 				props.visibility,
 				props.description,
@@ -676,6 +679,10 @@ Charts := [].{
 						Handle(sz.set_value(update_chart_size)),
 						props.categories.lift(),
 						props.category_keys.lift(),
+						match props.highlight {
+							NoHighlight => NoHighlight
+							Highlight(s) => Highlight(s.lift())
+						},
 						props.series.lift(),
 						props.visibility.lift(),
 						lift_description(props.description),
@@ -2328,8 +2335,8 @@ build_area_chart_view = |frame_sig, on_size, series_sig, visibility, description
 }
 
 build_bar_chart_view :
-	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Str)), Signal(ctx, List(Charts.BarSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.BarOrientation, Charts.BarLayout, F32, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
-build_bar_chart_view = |frame_sig, on_size, categories, category_keys, series_sig, visibility, description, width, height, orientation, layout, corner_radius, show_value_labels, x_title, y_title, behavior, extra_specs| {
+	Signal(ctx, ChartCore.PlotFrame), [NoHandler, Handle(HandlerOf(ctx, Canvas.Size))], Signal(ctx, List(Str)), Signal(ctx, List(Str)), [NoHighlight, Highlight(Signal(ctx, Viz.Pick))], Signal(ctx, List(Charts.BarSeries)), Signal(ctx, ChartCore.SeriesVisibility), Ui.GraphicDescription(ctx), Ui.Width, Ui.SizeSpec, Charts.BarOrientation, Charts.BarLayout, F32, Bool, Str, Str, Charts.ChartBehavior(ctx), List(ExtraLayerSpec(ctx)) -> Elem(ctx)
+build_bar_chart_view = |frame_sig, on_size, categories, category_keys, highlight, series_sig, visibility, description, width, height, orientation, layout, corner_radius, show_value_labels, x_title, y_title, behavior, extra_specs| {
 	state = { cats: categories, list: series_sig, vis: visibility, frame: frame_sig }.Engine.Signal.map(
 		|{ cats, list, vis, frame }| compute_bar_chart(cats, list, vis, frame, orientation, layout),
 	)
@@ -2344,9 +2351,32 @@ build_bar_chart_view = |frame_sig, on_size, categories, category_keys, series_si
 		state.map(|s| s.y_ticks),
 	)
 	clip_sig = frame_sig.map(ChartCore.PlotFrame.clip)
+	picks = { categories, category_keys, list: series_sig, vis: visibility }.Engine.Signal.map(|v| bar_picks(v.categories, v.category_keys, v.list, v.vis))
 	var $data_layers = [
 		Primitive.LayerProps.{
 			key: "bar-rects",
+			stroke: match highlight {
+				NoHighlight => Default
+				Highlight(_) => Same(Engine.const(Token("@viz.title")))
+			},
+			stroke_width: match highlight {
+				NoHighlight => Default
+				Highlight(selected) => PerMark(
+					picks.map2(
+						selected,
+						|items, pick| items.map(
+							|item| {
+								active = match pick {
+									Entity(key) => Viz.key(item) == key
+									Part(_) => item == pick
+									_ => Bool.False
+								}
+								if (active) 3.0 else 0.0
+							},
+						),
+					),
+				)
+			},
 			kind: Rects({
 				x: state.map(|s| s.x),
 				y: PerMark(state.map(|s| s.y)),
@@ -2382,7 +2412,7 @@ build_bar_chart_view = |frame_sig, on_size, categories, category_keys, series_si
 			},
 		)
 	}
-	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, { categories, category_keys, list: series_sig, vis: visibility }.Engine.Signal.map(|v| [{ layer: "bar-rects", picks: bar_picks(v.categories, v.category_keys, v.list, v.vis) }]))
+	mount_chart_canvas_s(frame_sig, on_size, width, height, description, behavior, $data_layers, x_axes.concat(y_axes), extra_specs, picks.map(|entries| [{ layer: "bar-rects", picks: entries }]))
 }
 
 build_histogram_view :
