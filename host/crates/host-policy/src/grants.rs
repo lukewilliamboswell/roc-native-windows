@@ -62,12 +62,14 @@ pub enum Feature {
     Print = 46,
     /// Single-instance per-session coordination and activation forwarding.
     SingleInstance = 47,
+    /// SQLite for worker tasks.
+    Sqlite = 52,
     /// Opt-in clipboard watching and reading (`Clipboard.watch_changes`, `read_text`, `read_image`).
     ClipboardRead = 55,
 }
 
 impl Feature {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
@@ -81,6 +83,7 @@ impl Feature {
         Self::Notifications,
         Self::Print,
         Self::SingleInstance,
+        Self::Sqlite,
         Self::ClipboardRead,
     ];
 
@@ -100,6 +103,7 @@ impl Feature {
             Self::Notifications => "notifications",
             Self::Print => "print",
             Self::SingleInstance => "single_instance",
+            Self::Sqlite => "sqlite",
             Self::ClipboardRead => "clipboard_read",
         }
     }

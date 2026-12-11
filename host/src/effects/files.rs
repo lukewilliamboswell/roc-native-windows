@@ -65,6 +65,13 @@ impl Entry {
         Self::from_path(path, file)
     }
 
+    pub(super) fn open_asset(reference: &str) -> io::Result<Self> {
+        let name = crate::asset_catalog::resolve(reference).map_err(|_| io::ErrorKind::NotFound)?;
+        let root = std::env::current_exe()?.with_file_name("assets");
+        let file = crate::rooted::read_asset(&root, name).map_err(io::Error::other)?;
+        Self::from_path(&root.join(name), file)
+    }
+
     pub(super) fn open_file_at(path: &Path) -> io::Result<Self> {
         if remaining_handles() == 0 {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -943,7 +950,7 @@ fn is_disk_file(file: &File) -> bool {
     unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
 }
 
-fn final_path(file: &File) -> Option<PathBuf> {
+pub(super) fn final_path(file: &File) -> Option<PathBuf> {
     // SAFETY: Query the required UTF-16 buffer length (including NUL) for the live handle.
     let required = unsafe {
         GetFinalPathNameByHandleW(

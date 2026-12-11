@@ -19,6 +19,7 @@ mod pool;
 pub(crate) mod preempt;
 mod reactor;
 pub(crate) mod scheduler;
+mod sqlite;
 mod storage;
 mod streams;
 mod system;
@@ -1087,6 +1088,7 @@ impl Effects {
 
     pub(crate) fn configure_spec(&mut self, mut options: SpecOptions) -> Result<()> {
         let local_root = storage::Local::fixture(&options.storage);
+        storage::set_spec_root(local_root.clone());
         self.bookmarks = local_root.clone().map(bookmarks::Store::new);
         self.local = local_root.map(storage::Store::start);
         for (key, value) in std::mem::take(&mut options.local) {
@@ -2363,25 +2365,29 @@ impl Effects {
                     self.answer(id, bookmarks::open_file_err(bookmarks::PATH_NOT_GRANTED));
                     return Ok(());
                 }
-                let path = match bookmarks::validate_path(&raw, self.spec.is_some()) {
-                    Ok(path) => path,
-                    Err(code) => {
-                        self.answer(id, bookmarks::open_file_err(code));
-                        return Ok(());
-                    }
-                };
+                let allow_relative = self.spec.is_some();
                 self.spawn(
                     id,
                     path_open_options(bookmarks::open_file_err),
-                    move |_, _| match files::Entry::open_file_at(&path) {
-                        Ok(entry) => Outcome::Entry {
-                            tag: 61,
-                            entry,
-                            unavailable: bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE),
-                        },
-                        Err(error) => Outcome::Bytes(bookmarks::open_file_err(
-                            bookmarks::classify_file_error(&error),
-                        )),
+                    move |_, _| {
+                        let result = if raw.starts_with("asset-ref:") {
+                            files::Entry::open_asset(&raw)
+                        } else {
+                            match bookmarks::validate_path(&raw, allow_relative) {
+                                Ok(path) => files::Entry::open_file_at(&path),
+                                Err(code) => return Outcome::Bytes(bookmarks::open_file_err(code)),
+                            }
+                        };
+                        match result {
+                            Ok(entry) => Outcome::Entry {
+                                tag: 61,
+                                entry,
+                                unavailable: bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE),
+                            },
+                            Err(error) => Outcome::Bytes(bookmarks::open_file_err(
+                                bookmarks::classify_file_error(&error),
+                            )),
+                        }
                     },
                 );
             }

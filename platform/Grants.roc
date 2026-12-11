@@ -78,6 +78,11 @@ Grants := [].{
 	cmd : Grant
 	cmd = GrantHost.grant(GrantHost.cmd!)
 
+	## Let worker tasks use SQLite in memory and in the app's database
+	## directory. Other databases need a file or folder handle.
+	sqlite : Grant
+	sqlite = GrantHost.grant(GrantHost.sqlite!)
+
 	## Let worker tasks open TCP connections (`Tcp`) to the `endpoints`
 	## listed, and no others. Use the narrowest form that fits:
 	##

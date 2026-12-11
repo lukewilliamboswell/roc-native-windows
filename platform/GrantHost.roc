@@ -52,6 +52,7 @@ GrantHost := [].{
 
 	## Takes the granted application identity: `ServiceWire.put_str([], app_id)`.
 	single_instance! : List(U8) => U8
+	sqlite! : () => U8
 	taskbar! : () => U8
 
 	## Takes the granted endpoints: a 32-bit count, then each endpoint as a
