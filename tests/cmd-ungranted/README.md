@@ -1,14 +1,13 @@
-# Cmd without the grant
+# Missing grants
 
-This app calls `Win.Cmd` from a worker task but does not register
-`Win.Features.cmd`. Its spec scripts the program with a process fixture
-and checks that the launch still answers `NotGranted`: a fixture cannot
-grant anything.
+The app grants only `Grants.workers`. A spec supplies a process fixture and
+a simulated audio endpoint. The page and its worker still have to receive
+`NotGranted` for Cmd, Pty, Serial, Hid, Sqlite, Telemetry and Audio.
+The optimized build also checks that the native entry points for launching
+programs, opening devices and playing audio are absent.
 
-From the repository root, prepare the host with `blueprint run bundle`.
-Then run the spec from this directory on a Windows desktop.
+After `blueprint run build`, run the spec on Windows from this directory.
 
 ```sh
-cd tests/cmd-ungranted
 roc ../../cli/windows.roc -- test
 ```
