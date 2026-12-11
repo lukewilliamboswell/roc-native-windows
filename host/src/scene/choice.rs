@@ -900,6 +900,7 @@ impl ChoiceWidget {
 
         ensure_node(scene, text_id, NodeKind::Text);
         scene.set_attr(text_id, "layout-grow", "1");
+        scene.set_attr(text_id, "layout-min-w", "0");
         scene.set_attr(text_id, "font-family", &self.palette.font_family);
         scene.set_attr(text_id, "font-size", &self.palette.font_size);
         scene.set_attr(

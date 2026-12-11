@@ -2100,6 +2100,10 @@ pub struct LayerPaint<'a> {
     pub hovered: Option<usize>,
     /// Paint only this mark (the hover overlay over a cached raster).
     pub only: Option<usize>,
+    /// True when painting only the hover delta over a cached plain raster.
+    /// When `props.hover_fill` is `None` and `props.hover_stroke` is `Some`,
+    /// the unchanged fill is skipped so it cannot cover overlying layers.
+    pub hover_only: bool,
     /// High Contrast system colours, unless the layer preserves its own.
     pub forced: Option<ForcedColors>,
     /// Optional positional quad images collected from child `prim-image` nodes
@@ -2181,6 +2185,9 @@ fn mark_fill(
     opacity: f32,
     bounds: impl FnOnce() -> Rect,
 ) -> Option<PaintType> {
+    if layer.hover_only && layer.props.hover_fill.is_none() && layer.props.hover_stroke.is_some() {
+        return None;
+    }
     if let Some(forced) = layer.forced {
         let hovered = layer.hovered == Some(i) && layer.props.hover_fill.is_some();
         ResolvedLayer::color(&layer.resolved.fill, i)
@@ -2283,6 +2290,8 @@ pub fn paint_layer(
         } else {
             mark_fill(layer, i, opacity, || geom.path.bounding_box())
         };
+        let has_base_fill =
+            fill.is_some() || ResolvedLayer::color(&resolved.fill, i).is_some();
         let stroke = hovered
             .then_some(props.hover_stroke)
             .flatten()
@@ -2290,7 +2299,7 @@ pub fn paint_layer(
             .or_else(|| ResolvedLayer::color(&resolved.stroke, i))
             .map(|c| match layer.forced {
                 Some(forced) => {
-                    forced.stroke(hovered && props.hover_stroke.is_some(), fill.is_some())
+                    forced.stroke(hovered && props.hover_stroke.is_some(), has_base_fill)
                 }
                 None => c,
             })

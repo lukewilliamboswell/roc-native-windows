@@ -15,8 +15,8 @@ use vello_cpu::{
 
 use crate::attrs::TextProps;
 use crate::canvas::{
-    CanvasTransform, LayerKind, LayerPaint, LayerSpace, LayerTarget, ScaleBarAnchor, ScaleBarProps,
-    ScaleBarUnits, paint_layer,
+    CanvasTransform, LayerKind, LayerPaint, LayerSpace, LayerTarget, MarkSpace, ScaleBarAnchor,
+    ScaleBarProps, ScaleBarUnits, paint_layer,
 };
 use crate::layer_cache::{CachePlan, LayerCacheDecision, LayerCacheStats, LayerCaches};
 use crate::scene::{
@@ -1127,6 +1127,7 @@ fn paint_layer_list(
             resolved: &resolved,
             hovered,
             only,
+            hover_only: pass == LayerPass::HoverOnly,
             forced: scene.forced_colors().filter(|_| !props.hc_preserve_color),
             quad_images: &quad_images,
         };
@@ -1137,6 +1138,105 @@ fn paint_layer_list(
         if opacity < 1.0 {
             ctx.pop_layer();
         }
+    }
+}
+
+/// Paint the hovered mark of a cached `World` layer, then repaint any overlying
+/// `World` layers `world[k + 1..]` clipped to that mark's expanded bounding box
+/// so dots, labels, and cell annotations in higher layers stay visible on top
+/// of the hovered mark in exact layer z-order.
+fn paint_world_hover_overlay(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    scene: &mut Scene,
+    world: &[NodeId],
+    target: &LayerTarget<'_>,
+) {
+    for (k, &layer) in world.iter().enumerate() {
+        let Some(resolved) = scene.resolved_layer(layer) else {
+            continue;
+        };
+        let Some(hovered_idx) = scene
+            .hovered_mark(layer)
+            .and_then(|id| resolved.index_of(id))
+        else {
+            continue;
+        };
+        if !resolved.is_visible(hovered_idx) {
+            continue;
+        }
+        let Some((styled, space_kind, stroke_scaling, clip_rect, opacity)) =
+            scene.nodes.get(&layer).and_then(|n| {
+                let p = n.layer_props.as_deref()?;
+                Some((
+                    p.hover_fill.is_some() || p.hover_stroke.is_some(),
+                    p.space,
+                    p.stroke_scaling,
+                    p.clip_in_layout(target.content),
+                    n.effective_opacity(),
+                ))
+            })
+        else {
+            continue;
+        };
+        if !styled || opacity <= 0.0 {
+            continue;
+        }
+
+        let mut dirty_dip = {
+            let space = MarkSpace::new(space_kind, target.transform, target.content);
+            let stroke_w = resolved
+                .mark_stroke_width(hovered_idx)
+                .max(resolved.max_stroke_width);
+            let stroke_pad = match stroke_scaling {
+                StrokeScaling::Screen => stroke_w,
+                StrokeScaling::World => {
+                    if space.units_per_dip > 1e-6 {
+                        stroke_w / space.units_per_dip
+                    } else {
+                        stroke_w
+                    }
+                }
+            } + 4.0;
+            resolved
+                .mark_layout_bounds(hovered_idx, &space)
+                .map_or(target.cull_dip, |b| b.inflate(stroke_pad, stroke_pad))
+        };
+        dirty_dip = dirty_dip.intersect(target.cull_dip);
+        if let Some(clip) = clip_rect {
+            dirty_dip = dirty_dip.intersect(clip);
+        }
+        if dirty_dip.width() <= 0.0 || dirty_dip.height() <= 0.0 {
+            continue;
+        }
+
+        paint_layer_list(
+            ctx,
+            resources,
+            scene,
+            &world[k..=k],
+            target,
+            LayerPass::HoverOnly,
+        );
+
+        if k + 1 < world.len() {
+            let overlay_target = LayerTarget {
+                cull_dip: dirty_dip,
+                ..*target
+            };
+            ctx.set_transform(target.canvas_to_device);
+            ctx.push_clip_layer(&dirty_dip.to_path(0.1));
+            paint_layer_list(
+                ctx,
+                resources,
+                scene,
+                &world[k + 1..],
+                &overlay_target,
+                LayerPass::Plain,
+            );
+            ctx.pop_layer();
+        }
+        break;
     }
 }
 
@@ -1338,7 +1438,7 @@ fn paint_canvas_layers(
             ctx.set_transform(composite.transform);
             ctx.set_paint(composite.image);
             ctx.fill_rect(&composite.rect);
-            paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::HoverOnly);
+            paint_world_hover_overlay(ctx, resources, scene, &world, &target);
         }
         None => paint_layer_list(ctx, resources, scene, &world, &target, LayerPass::Full),
     }
@@ -1371,7 +1471,9 @@ fn paint_canvas_layers(
     }
     // The focused mark's 2-DIP outline: outer colour outside, inner inside.
     let ring = scene
-        .focused_mark()
+        .has_window_focus()
+        .then(|| scene.focused_mark())
+        .flatten()
         .filter(|&(layer, _)| {
             scene
                 .nodes
@@ -2002,7 +2104,7 @@ fn paint_text_edit(
     node_id: NodeId,
     transform: Affine,
 ) {
-    let is_focused = scene.focused() == Some(node_id);
+    let is_focused = scene.has_window_focus() && scene.focused() == Some(node_id);
     let Some((rect, radius, pad, props)) = scene.nodes.get(&node_id).map(|n| {
         paint_box_chrome(ctx, n, transform);
         (
@@ -2320,5 +2422,103 @@ fn draw_glyph_runs(
             });
             let _ = builder.fill_glyphs(glyphs);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    }
+
+    #[test]
+    fn auto_cache_hover_preserves_overlying_world_layers_and_skips_unchanged_fill() {
+        let mut scene = Scene::new();
+        let canvas = NodeId(1);
+        let base_layer = NodeId(2);
+        let top_layer = NodeId(3);
+
+        scene.create_node(canvas, NodeKind::Canvas);
+        scene.set_attr(canvas, "layout-w", "100");
+        scene.set_attr(canvas, "layout-h", "100");
+        scene.set_attr(canvas, "fill", "#000000FF");
+        scene.set_attr(canvas, "canvas-world", "0,0,100,100");
+        scene.set_attr(canvas, "canvas-y", "down");
+        scene.set_attr(canvas, "canvas-fit", "fill");
+        scene.set_attr(canvas, "canvas-cache", "auto");
+
+        // Layer 0: green rect with red hover fill.
+        scene.create_node(base_layer, NodeKind::Layer);
+        scene.set_attr(base_layer, "layer-key", "regions");
+        scene.set_attr(base_layer, "layer-kind", "rects");
+        scene.set_attr(base_layer, "layer-x", "10");
+        scene.set_attr(base_layer, "layer-y", "10");
+        scene.set_attr(base_layer, "layer-w", "80");
+        scene.set_attr(base_layer, "layer-h", "80");
+        scene.set_attr(base_layer, "layer-fill", "#00FF00FF");
+        scene.set_attr(base_layer, "layer-hover-fill", "#FF0000FF");
+        scene.set_attr(base_layer, "layer-pick", "fill");
+
+        // Layer 1 (overlying World layer): blue dot/rect centered at (40..60, 40..60).
+        scene.create_node(top_layer, NodeKind::Layer);
+        scene.set_attr(top_layer, "layer-key", "markers");
+        scene.set_attr(top_layer, "layer-kind", "rects");
+        scene.set_attr(top_layer, "layer-x", "40");
+        scene.set_attr(top_layer, "layer-y", "40");
+        scene.set_attr(top_layer, "layer-w", "20");
+        scene.set_attr(top_layer, "layer-h", "20");
+        scene.set_attr(top_layer, "layer-fill", "#0000FFFF");
+
+        scene.set_children(canvas, &[base_layer, top_layer]);
+        scene.set_root(Some(canvas));
+        scene.layout(100.0, 100.0, 1.0);
+
+        let mut renderer = SceneRenderer::new(100, 100);
+        // First render populates the AutoCache plain raster.
+        let unhovered = renderer.render_rgba(&mut scene, 100, 100);
+        assert_eq!(pixel_at(&unhovered.pixels, 100, 20, 20), [0, 255, 0, 255]);
+        assert_eq!(pixel_at(&unhovered.pixels, 100, 50, 50), [0, 0, 255, 255]);
+
+        // Hover base_layer at (20, 20) so AutoCache composites HoverOnly + overlying World layers.
+        scene.pointer_move(20.0, 20.0, crate::types::PointerButton::None);
+        assert_eq!(scene.hovered_mark(base_layer), Some(0));
+
+        let hovered = renderer.render_rgba(&mut scene, 100, 100);
+        assert_eq!(
+            pixel_at(&hovered.pixels, 100, 20, 20),
+            [255, 0, 0, 255],
+            "hovered mark in layer 0 must display hover-fill"
+        );
+        assert_eq!(
+            pixel_at(&hovered.pixels, 100, 50, 50),
+            [0, 0, 255, 255],
+            "overlying world layer k+1 must stay visible on top of hovered layer k"
+        );
+
+        // Now test hover-stroke ONLY (no hover-fill): unchanged green fill stays untouched
+        // and overlying blue layer stays crisp on top while hover stroke paints at border.
+        scene.set_attr(base_layer, "layer-hover-fill", "");
+        scene.set_attr(base_layer, "layer-hover-stroke", "#FF0000FF");
+        scene.set_attr(base_layer, "layer-stroke-width", "4");
+
+        let stroke_only = renderer.render_rgba(&mut scene, 100, 100);
+        assert_eq!(
+            pixel_at(&stroke_only.pixels, 100, 20, 20),
+            [0, 255, 0, 255],
+            "interior of hover-stroke-only mark keeps base fill"
+        );
+        assert_eq!(
+            pixel_at(&stroke_only.pixels, 100, 10, 50),
+            [255, 0, 0, 255],
+            "border of hover-stroke-only mark paints hover stroke"
+        );
+        assert_eq!(
+            pixel_at(&stroke_only.pixels, 100, 50, 50),
+            [0, 0, 255, 255],
+            "overlying world layer k+1 stays visible under hover-stroke-only"
+        );
     }
 }

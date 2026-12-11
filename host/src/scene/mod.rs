@@ -363,6 +363,8 @@ pub(crate) struct SceneHost {
     /// Maps synced scene nodes inside a `spec-kind="context-menu"` subtree to
     /// their enclosing cursor-placed menu overlay `WireKey`.
     context_menu_targets: HashMap<NodeId, WireKey>,
+    /// Synced wire nodes that registered their own `"key-down"` listener.
+    key_down_listeners: HashSet<NodeId>,
     /// Maps `scroll-target="<name>"` strings on live `prim-scroll` nodes to
     /// their `NodeId` for O(1) `ServiceCommand(122)` dispatch.
     scroll_targets: HashMap<String, NodeId>,
@@ -425,6 +427,7 @@ impl SceneHost {
             split_panes: HashMap::new(),
             split_targets: HashMap::new(),
             context_menu_targets: HashMap::new(),
+            key_down_listeners: HashSet::new(),
             scroll_targets: HashMap::new(),
             open_combo_popup: None,
             pending_wire_events: Vec::new(),
@@ -785,6 +788,11 @@ impl SceneHost {
                 .map(|p| p.forced_colors()),
         );
 
+        let prev_focused = self.scene.focused();
+        let prev_editor_cell = prev_focused
+            .filter(|&id| self.node_attr(id, "spec-kind") == Some("grid-editor"))
+            .and_then(|id| self.enclosing_spec_kind(id, &["grid-cell"]));
+
         let mut live_ids = HashSet::new();
         self.context_menu_targets.clear();
         let inherited_ctx_menu =
@@ -827,6 +835,7 @@ impl SceneHost {
             self.synced_attrs.remove(&id);
             self.tokenized_nodes.remove(&id);
             self.node_density.remove(&id);
+            self.key_down_listeners.remove(&id);
             self.scroll_targets.retain(|_, v| *v != id);
         }
 
@@ -835,6 +844,22 @@ impl SceneHost {
             self.scene.set_root(Some(root_id));
         } else {
             self.scene.set_root(None);
+        }
+
+        // Editable DataGrid inline editor focus lifecycle:
+        // - Restore focus to the parent `grid-cell` when a focused `grid-editor` unmounts.
+        // - Auto-focus a newly mounted `grid-editor` inside the currently focused `grid-cell`.
+        if let (Some(prev_id), Some(cell_id)) = (prev_focused, prev_editor_cell) {
+            if !live_ids.contains(&prev_id) && live_ids.contains(&cell_id) {
+                let _ = self.scene.set_focus(Some(cell_id));
+            }
+        } else if let Some(focused_cell) = self
+            .scene
+            .focused()
+            .filter(|&id| self.node_attr(id, "spec-kind") == Some("grid-cell"))
+            && let Some(editor_id) = self.find_focusable_grid_editor(focused_cell)
+        {
+            let _ = self.scene.set_focus(Some(editor_id));
         }
         // Canvases waiting for Roc to commit a gesture count this sync.
         self.scene.sync_completed();
@@ -974,6 +999,11 @@ impl SceneHost {
         let density_changed = prev_density.is_some() && prev_density != Some(own_density);
         if let Some(menu_key) = active_ctx_menu {
             self.context_menu_targets.insert(id, menu_key);
+        }
+        if node.listens("key-down") {
+            self.key_down_listeners.insert(id);
+        } else {
+            self.key_down_listeners.remove(&id);
         }
 
         let needs_create = self.synced_nodes.get(&id) != Some(&kind);
@@ -3545,6 +3575,21 @@ impl SceneHost {
                         let a11y = self.a11y.sync(&mut self.scene, &self.title);
                         return (true, a11y);
                     }
+                    if key == SceneKey::Tab
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                        && let Some(menu_root) = self.is_non_modal_menu_overlay()
+                    {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: menu_root.0 as WireKey,
+                            event: "overlay-dismiss",
+                            payload: "escape".to_owned(),
+                        });
+                        let _ = self.present_if_dirty();
+                        let a11y = self.a11y.sync(&mut self.scene, &self.title);
+                        return (true, a11y);
+                    }
                     self.scene.key_down(key, mods);
                     ime::update_ime_window_position(self.hwnd, &mut self.scene);
                     self.collect_scene_events();
@@ -3620,17 +3665,29 @@ impl SceneHost {
                 (handled, a11y)
             }
             WM_SETFOCUS => {
+                self.scene.set_window_focused(true);
                 if self.scene.focused().is_none() {
-                    let _ = self.scene.focus_next();
+                    if let Some(menu_root) = self.is_non_modal_menu_overlay()
+                        && let Some(first_item) =
+                            self.collect_menu_items(menu_root).into_iter().next()
+                    {
+                        let _ = self.scene.set_focus(Some(first_item));
+                    } else {
+                        let _ = self.scene.focus_next();
+                    }
                     self.collect_scene_events();
                     let _ = self.present_if_dirty();
                     let _ = self.a11y.sync(&mut self.scene, &self.title);
+                } else {
+                    let _ = self.present_if_dirty();
                 }
                 let a11y = self.a11y.set_focus(true);
                 ime::update_ime_window_position(self.hwnd, &mut self.scene);
                 (false, a11y)
             }
             WM_KILLFOCUS => {
+                self.scene.set_window_focused(false);
+                let _ = self.present_if_dirty();
                 let a11y = self.a11y.set_focus(false);
                 (false, a11y)
             }
@@ -3942,9 +3999,13 @@ impl SceneHost {
             crate::work::add(crate::work::Op::Pick, picks);
         }
         self.drain_scene_work_counters();
-        let raw_events = self.scene.drain_events();
         let mut clicked_choice_nodes: HashSet<NodeId> = HashSet::new();
-        for ev in raw_events {
+        for _pass in 0..4 {
+            let raw_events = self.scene.drain_events();
+            if raw_events.is_empty() {
+                break;
+            }
+            for ev in raw_events {
             if self.handle_choice_scene_event(&ev, &mut clicked_choice_nodes) {
                 continue;
             }
@@ -4037,55 +4098,36 @@ impl SceneHost {
                     });
                 }
                 SceneEvent::KeyDown { node, key, mods } => {
-                    self.pending_wire_events.push(SceneWireEvent {
-                        node: node.0 as WireKey,
-                        event: "key-down",
-                        payload: format_key_payload(&key, mods),
-                    });
-                    if self.node_attr(node, "spec-kind") == Some("grid-editor")
-                        && !mods.ctrl
-                        && !mods.alt
-                        && !mods.meta
+                    let unmodified = !mods.ctrl && !mods.alt && !mods.meta && !mods.shift;
+
+                    // RadioGroup arrow-key focus sync: move focus to the next/prev
+                    // enabled radio (wrapping), synthesize `click` on it, and skip
+                    // emitting raw arrow `key-down` so Roc's `step_radio_selection`
+                    // does not double-step.
+                    if unmodified
+                        && matches!(
+                            key,
+                            SceneKey::ArrowUp
+                                | SceneKey::ArrowDown
+                                | SceneKey::ArrowLeft
+                                | SceneKey::ArrowRight
+                        )
+                        && !is_effectively_disabled(&self.scene, node)
+                        && self
+                            .scene
+                            .node(node)
+                            .is_some_and(|n| n.a11y.role == Some(A11yRole::Radio))
+                        && let Some(next_radio) = self.next_radio_in_group(node, &key)
                     {
-                        if key == SceneKey::Enter && !mods.shift {
-                            self.pending_wire_events.push(SceneWireEvent {
-                                node: node.0 as WireKey,
-                                event: "grid-commit",
-                                payload: String::new(),
-                            });
-                        } else if key == SceneKey::Escape {
-                            self.pending_wire_events.push(SceneWireEvent {
-                                node: node.0 as WireKey,
-                                event: "grid-cancel",
-                                payload: String::new(),
-                            });
-                        }
-                    } else if self.node_attr(node, "spec-kind") == Some("collection-viewport")
-                        && !mods.ctrl
-                        && !mods.alt
-                        && !mods.meta
-                        && !mods.shift
-                    {
-                        if key == SceneKey::Enter {
-                            self.pending_wire_events.push(SceneWireEvent {
-                                node: node.0 as WireKey,
-                                event: "collection-activate",
-                                payload: String::new(),
-                            });
-                        } else if key == SceneKey::ArrowRight {
-                            self.pending_wire_events.push(SceneWireEvent {
-                                node: node.0 as WireKey,
-                                event: "collection-expand",
-                                payload: String::new(),
-                            });
-                        } else if key == SceneKey::ArrowLeft {
-                            self.pending_wire_events.push(SceneWireEvent {
-                                node: node.0 as WireKey,
-                                event: "collection-collapse",
-                                payload: String::new(),
-                            });
-                        }
+                        let _ = self.scene.set_focus(Some(next_radio));
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: next_radio.0 as WireKey,
+                            event: "click",
+                            payload: String::new(),
+                        });
+                        continue;
                     }
+
                     // Platform Primitive contract:
                     // - Enter or Space (unmodified) on an enabled `button`, `link`, `tab`,
                     //   `disclosure`, or `menu-item` synthesizes `click`.
@@ -4122,6 +4164,106 @@ impl SceneHost {
                             ),
                             _ => false,
                         });
+                    // Prevent Enter/Space on a nested Role::Button (e.g. `tab-close`
+                    // inside `Role::Tab`) without its own `key-down` handler from
+                    // bubbling `key-down` into its interactive ancestor.
+                    let suppress_key_down_bubble = synth_click
+                        && self
+                            .scene
+                            .node(node)
+                            .is_some_and(|n| n.a11y.role == Some(A11yRole::Button))
+                        && !self.key_down_listeners.contains(&node)
+                        && (self.node_attr(node, "spec-kind") == Some("tab-close")
+                            || self.has_interactive_key_ancestor(node));
+                    if !suppress_key_down_bubble {
+                        self.pending_wire_events.push(SceneWireEvent {
+                            node: node.0 as WireKey,
+                            event: "key-down",
+                            payload: format_key_payload(&key, mods),
+                        });
+                    }
+
+                    // Native Menu arrow-key / Home / End focus navigation across enabled MenuItems.
+                    if unmodified
+                        && matches!(
+                            key,
+                            SceneKey::ArrowUp
+                                | SceneKey::ArrowDown
+                                | SceneKey::Home
+                                | SceneKey::End
+                        )
+                        && self
+                            .scene
+                            .node(node)
+                            .is_some_and(|n| n.kind != NodeKind::TextEdit)
+                        && let Some(next_item) = self.next_menu_item_for_key(node, &key)
+                    {
+                        let _ = self.scene.set_focus(Some(next_item));
+                    }
+
+                    // DataGrid cell arrow-key focus sync: keep `Scene::focused` aligned
+                    // with `active_cell` across cells in the same row or adjacent rows.
+                    if !mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                        && matches!(
+                            key,
+                            SceneKey::ArrowLeft
+                                | SceneKey::ArrowRight
+                                | SceneKey::ArrowUp
+                                | SceneKey::ArrowDown
+                        )
+                        && self.node_attr(node, "spec-kind") == Some("grid-cell")
+                        && self
+                            .scene
+                            .node(node)
+                            .is_some_and(|n| n.kind != NodeKind::TextEdit)
+                        && let Some(target_cell) = self.adjacent_grid_cell(node, &key)
+                    {
+                        let _ = self.scene.set_focus(Some(target_cell));
+                    }
+
+                    if self.node_attr(node, "spec-kind") == Some("grid-editor")
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !mods.meta
+                    {
+                        if key == SceneKey::Enter && !mods.shift {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "grid-commit",
+                                payload: String::new(),
+                            });
+                        } else if key == SceneKey::Escape {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "grid-cancel",
+                                payload: String::new(),
+                            });
+                        }
+                    } else if self.node_attr(node, "spec-kind") == Some("collection-viewport")
+                        && unmodified
+                    {
+                        if key == SceneKey::Enter {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "collection-activate",
+                                payload: String::new(),
+                            });
+                        } else if key == SceneKey::ArrowRight {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "collection-expand",
+                                payload: String::new(),
+                            });
+                        } else if key == SceneKey::ArrowLeft {
+                            self.pending_wire_events.push(SceneWireEvent {
+                                node: node.0 as WireKey,
+                                event: "collection-collapse",
+                                payload: String::new(),
+                            });
+                        }
+                    }
                     if synth_click {
                         self.pending_wire_events.push(SceneWireEvent {
                             node: node.0 as WireKey,
@@ -4451,7 +4593,274 @@ impl SceneHost {
                     }
                 }
             }
+            }
         }
+    }
+
+    /// Find a focus-eligible `spec-kind="grid-editor"` descendant inside `cell`,
+    /// preferring a `NodeKind::TextEdit` editor when present.
+    fn find_focusable_grid_editor(&self, cell: NodeId) -> Option<NodeId> {
+        let mut fallback = None;
+        let mut stack = Vec::new();
+        if let Some(node) = self.scene.node(cell) {
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(node) = self.scene.node(id) else {
+                continue;
+            };
+            if self.node_attr(id, "spec-kind") == Some("grid-editor")
+                && !is_effectively_disabled(&self.scene, id)
+                && node.is_focus_eligible()
+            {
+                if node.kind == NodeKind::TextEdit {
+                    return Some(id);
+                }
+                if fallback.is_none() {
+                    fallback = Some(id);
+                }
+            }
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        fallback
+    }
+
+    /// Find the next or previous enabled `A11yRole::Radio` sibling (wrapping)
+    /// inside `radio`'s enclosing `spec-kind="radio-group"` / `A11yRole::RadioGroup`.
+    fn next_radio_in_group(&self, radio: NodeId, key: &SceneKey) -> Option<NodeId> {
+        let mut cursor = self.scene.node(radio).and_then(|n| n.parent);
+        let mut group = None;
+        let mut depth = 0usize;
+        while let Some(id) = cursor {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            if self.node_attr(id, "spec-kind") == Some("radio-group")
+                || self
+                    .scene
+                    .node(id)
+                    .is_some_and(|n| n.a11y.role == Some(A11yRole::RadioGroup))
+            {
+                group = Some(id);
+                break;
+            }
+            cursor = self.scene.node(id).and_then(|n| n.parent);
+        }
+        let group = group?;
+        if is_effectively_disabled(&self.scene, group) {
+            return None;
+        }
+        let mut radios = Vec::new();
+        let mut stack = vec![group];
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(node) = self.scene.node(id) else {
+                continue;
+            };
+            if node.a11y.role == Some(A11yRole::Radio) {
+                if !is_effectively_disabled(&self.scene, id) && node.is_focus_eligible() {
+                    radios.push(id);
+                }
+                continue;
+            }
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        if radios.is_empty() {
+            return None;
+        }
+        let pos = radios.iter().position(|&id| id == radio)?;
+        let next_idx = match key {
+            SceneKey::ArrowDown | SceneKey::ArrowRight => (pos + 1) % radios.len(),
+            SceneKey::ArrowUp | SceneKey::ArrowLeft => (pos + radios.len() - 1) % radios.len(),
+            _ => return None,
+        };
+        radios.get(next_idx).copied()
+    }
+
+    /// Return the root `NodeId` if this `SceneHost` represents a non-modal menu overlay.
+    fn is_non_modal_menu_overlay(&self) -> Option<NodeId> {
+        let root = self.scene.root()?;
+        let is_menu = self.node_attr(root, "overlay-kind") == Some("menu")
+            || self.node_attr(root, "spec-kind") == Some("menu")
+            || self
+                .scene
+                .node(root)
+                .is_some_and(|n| n.a11y.role == Some(A11yRole::Menu));
+        let is_modal = self.node_attr(root, "a11y-modal") == Some("true")
+            || self.node_attr(root, "overlay-modal") == Some("true")
+            || self.scene.node(root).is_some_and(|n| n.a11y.modal);
+        (is_menu && !is_modal).then_some(root)
+    }
+
+    /// Collect enabled, focus-eligible `A11yRole::MenuItem` descendants of `menu_root`
+    /// in DFS pre-order, stopping descent at nested submenu containers.
+    fn collect_menu_items(&self, menu_root: NodeId) -> Vec<NodeId> {
+        let mut items = Vec::new();
+        let mut stack = Vec::new();
+        if let Some(node) = self.scene.node(menu_root) {
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        let mut visited = 0usize;
+        let limit = self.scene.node_count().max(1);
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > limit {
+                break;
+            }
+            let Some(node) = self.scene.node(id) else {
+                continue;
+            };
+            if node.a11y.role == Some(A11yRole::Menu)
+                || self.node_attr(id, "overlay-kind") == Some("menu")
+            {
+                continue;
+            }
+            if node.a11y.role == Some(A11yRole::MenuItem) {
+                if !is_effectively_disabled(&self.scene, id) && node.is_focus_eligible() {
+                    items.push(id);
+                }
+                continue;
+            }
+            for &cid in node.children.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        items
+    }
+
+    /// Resolve native `ArrowDown`/`ArrowUp`/`Home`/`End` focus movement inside a menu.
+    fn next_menu_item_for_key(&self, current: NodeId, key: &SceneKey) -> Option<NodeId> {
+        let mut cursor = Some(current);
+        let mut menu_root = None;
+        let mut depth = 0usize;
+        while let Some(id) = cursor {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            if self
+                .scene
+                .node(id)
+                .is_some_and(|n| n.a11y.role == Some(A11yRole::Menu))
+                || self.node_attr(id, "overlay-kind") == Some("menu")
+                || self.node_attr(id, "spec-kind") == Some("menu")
+            {
+                menu_root = Some(id);
+                break;
+            }
+            cursor = self.scene.node(id).and_then(|n| n.parent);
+        }
+        let menu_root = menu_root?;
+        let items = self.collect_menu_items(menu_root);
+        if items.is_empty() {
+            return None;
+        }
+        let cur_idx = items.iter().position(|&id| id == current);
+        match key {
+            SceneKey::Home => items.first().copied(),
+            SceneKey::End => items.last().copied(),
+            SceneKey::ArrowDown => Some(match cur_idx {
+                Some(i) => items[(i + 1) % items.len()],
+                None => items[0],
+            }),
+            SceneKey::ArrowUp => Some(match cur_idx {
+                Some(i) => items[(i + items.len() - 1) % items.len()],
+                None => *items.last()?,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Resolve the adjacent focus-eligible `spec-kind="grid-cell"` for arrow-key
+    /// navigation inside a `DataGrid`.
+    fn adjacent_grid_cell(&self, cell: NodeId, key: &SceneKey) -> Option<NodeId> {
+        let row = self.enclosing_spec_kind(cell, &["grid-row"])?;
+        let row_cells = self.collect_descendants_with_kind(row, "grid-cell");
+        let col_idx = row_cells.iter().position(|&c| c == cell)?;
+        let candidate = match key {
+            SceneKey::ArrowLeft => col_idx.checked_sub(1).and_then(|i| row_cells.get(i).copied()),
+            SceneKey::ArrowRight => row_cells.get(col_idx + 1).copied(),
+            SceneKey::ArrowUp | SceneKey::ArrowDown => {
+                let owner = self.enclosing_data_grid(row)?;
+                let rows = self.collect_descendants_with_kind(owner, "grid-row");
+                let row_idx = rows.iter().position(|&r| r == row)?;
+                let next_row = match key {
+                    SceneKey::ArrowUp => row_idx.checked_sub(1).and_then(|i| rows.get(i).copied()),
+                    SceneKey::ArrowDown => rows.get(row_idx + 1).copied(),
+                    _ => None,
+                }?;
+                let next_cells = self.collect_descendants_with_kind(next_row, "grid-cell");
+                if let Some(col_key) = self.node_attr(cell, "spec-col-key") {
+                    next_cells
+                        .iter()
+                        .copied()
+                        .find(|&c| self.node_attr(c, "spec-col-key") == Some(col_key))
+                        .or_else(|| next_cells.get(col_idx).copied())
+                } else {
+                    next_cells.get(col_idx).copied()
+                }
+            }
+            _ => None,
+        }?;
+        (!is_effectively_disabled(&self.scene, candidate)
+            && self
+                .scene
+                .node(candidate)
+                .is_some_and(|n| n.is_focus_eligible()))
+        .then_some(candidate)
+    }
+
+    /// True if any strict ancestor of `node` listens to `"key-down"` or holds an
+    /// interactive composite role (`Tab`, `Row`, `Cell`, `ListItem`, `TreeItem`, `Disclosure`).
+    fn has_interactive_key_ancestor(&self, node: NodeId) -> bool {
+        let mut cursor = self.scene.node(node).and_then(|n| n.parent);
+        let mut depth = 0usize;
+        while let Some(id) = cursor {
+            depth += 1;
+            if depth > 64 {
+                break;
+            }
+            if self.key_down_listeners.contains(&id) {
+                return true;
+            }
+            if self.scene.node(id).is_some_and(|n| {
+                matches!(
+                    n.a11y.role,
+                    Some(
+                        A11yRole::Tab
+                            | A11yRole::Row
+                            | A11yRole::Cell
+                            | A11yRole::ListItem
+                            | A11yRole::TreeItem
+                            | A11yRole::Disclosure
+                    )
+                )
+            }) {
+                return true;
+            }
+            cursor = self.scene.node(id).and_then(|n| n.parent);
+        }
+        false
     }
 
     fn select_choice_list_row(&mut self, owner: NodeId, index: usize) {
@@ -6924,5 +7333,258 @@ mod token_engine_tests {
         );
         let dnd_delta = crate::work::Work::since(before_dnd);
         assert!(dnd_delta.get(crate::work::Op::DndHitTest) >= 1);
+    }
+
+    #[test]
+    fn radio_group_arrow_keys_sync_focus_click_next_and_skip_raw_key_down() {
+        use host_scene::{Key as SceneKey, Modifiers};
+
+        let mut host = SceneHost::new(null_mut(), false, "RadioGroup Test");
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.attr(1, "spec-kind", Some("radio-group"));
+        cmd.attr(1, "a11y-role", Some("group"));
+
+        for (k, disabled) in [(2u32, false), (3, true), (4, false)] {
+            cmd.element(k, 1, 0, "prim-box");
+            cmd.attr(k, "a11y-role", Some("radio"));
+            cmd.attr(k, "focusable", Some(if disabled { "false" } else { "true" }));
+            if disabled {
+                cmd.attr(k, "a11y-disabled", Some("true"));
+            }
+        }
+        let mut tree = Tree::new();
+        cmd.apply(&mut tree).unwrap();
+        host.sync_wire_tree(&tree, 1).unwrap();
+
+        assert!(host.scene_mut().set_focus(Some(NodeId(2))));
+        host.drain_wire_events();
+
+        // ArrowDown skips disabled radio 3, moves focus to 4, synthesizes click on 4,
+        // and does not emit raw arrow key-down.
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(4)));
+        let evs = host.drain_wire_events();
+        assert!(
+            evs.iter().any(|e| e.node == 4 && e.event == "click"),
+            "expected synthesized click on radio 4, got {evs:?}"
+        );
+        assert!(
+            !evs.iter().any(|e| e.event == "key-down"),
+            "raw arrow key-down must be skipped to prevent double-stepping, got {evs:?}"
+        );
+
+        // ArrowDown from last enabled radio 4 wraps back to 2.
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(2)));
+        let wrap_evs = host.drain_wire_events();
+        assert!(wrap_evs.iter().any(|e| e.node == 2 && e.event == "click"));
+    }
+
+    #[test]
+    fn editable_data_grid_editor_focus_lifecycle_and_arrow_navigation() {
+        use host_scene::{Key as SceneKey, Modifiers};
+
+        let mut host = SceneHost::new(null_mut(), false, "DataGrid Test");
+
+        // Mount a 2x2 data-grid (rows 2, 5; cells (3,4) and (6,7); editor 8).
+        let build_grid = |with_editor: bool| {
+            let mut cmd = Commands::new();
+            cmd.element(1, 0, 0, "prim-box");
+            cmd.attr(1, "spec-kind", Some("data-grid"));
+            cmd.attr(1, "a11y-role", Some("grid"));
+
+            for (row_k, cell_a, cell_b) in [(2u32, 3u32, 4u32), (5, 6, 7)] {
+                cmd.element(row_k, 1, 0, "prim-box");
+                cmd.attr(row_k, "spec-kind", Some("grid-row"));
+
+                for (cell_k, col_key) in [(cell_a, "name"), (cell_b, "qty")] {
+                    cmd.element(cell_k, row_k, 0, "prim-box");
+                    cmd.attr(cell_k, "spec-kind", Some("grid-cell"));
+                    cmd.attr(cell_k, "spec-col-key", Some(col_key));
+                    cmd.attr(cell_k, "focusable", Some("true"));
+                    cmd.attr(cell_k, "a11y-role", Some("cell"));
+                }
+            }
+            if with_editor {
+                cmd.element(8, 3, 0, "prim-text-edit");
+                cmd.attr(8, "spec-kind", Some("grid-editor"));
+                cmd.attr(8, "focusable", Some("true"));
+            }
+            let mut tree = Tree::new();
+            cmd.apply(&mut tree).unwrap();
+            tree
+        };
+
+        let tree_closed = build_grid(false);
+        host.sync_wire_tree(&tree_closed, 1).unwrap();
+
+        // Focus cell (row 0, col 0) = NodeId(3).
+        assert!(host.scene_mut().set_focus(Some(NodeId(3))));
+        host.drain_wire_events();
+
+        // ArrowRight moves focus to (row 0, col 1) = NodeId(4).
+        host.scene_mut()
+            .key_down(SceneKey::ArrowRight, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(4)));
+
+        // ArrowDown moves focus to (row 1, col 1) = NodeId(7).
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(7)));
+
+        // ArrowLeft moves focus to (row 1, col 0) = NodeId(6).
+        host.scene_mut()
+            .key_down(SceneKey::ArrowLeft, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(6)));
+
+        // ArrowUp moves focus back to (row 0, col 0) = NodeId(3).
+        host.scene_mut()
+            .key_down(SceneKey::ArrowUp, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+
+        // Mounting a `grid-editor` inside the focused `grid-cell` auto-focuses the editor!
+        let tree_open = build_grid(true);
+        host.sync_wire_tree(&tree_open, 1).unwrap();
+        assert_eq!(host.scene().focused(), Some(NodeId(8)));
+
+        // Unmounting the focused `grid-editor` restores focus to its parent `grid-cell`!
+        host.sync_wire_tree(&tree_closed, 1).unwrap();
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+    }
+
+    #[test]
+    fn tab_close_button_enter_space_synthesizes_click_without_key_down_bubble() {
+        use host_scene::{Key as SceneKey, Modifiers};
+
+        let mut host = SceneHost::new(null_mut(), false, "TabClose Test");
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.element(2, 1, 0, "prim-box");
+        cmd.attr(2, "a11y-role", Some("tab"));
+        cmd.attr(2, "focusable", Some("true"));
+        cmd.listen(2, 1, "key-down");
+
+        cmd.element(3, 2, 0, "prim-box");
+        cmd.attr(3, "spec-kind", Some("tab-close"));
+        cmd.attr(3, "a11y-role", Some("button"));
+        cmd.attr(3, "focusable", Some("true"));
+        cmd.listen(3, 2, "click");
+
+        let mut tree = Tree::new();
+        cmd.apply(&mut tree).unwrap();
+        host.sync_wire_tree(&tree, 1).unwrap();
+
+        assert!(host.scene_mut().set_focus(Some(NodeId(3))));
+        host.drain_wire_events();
+
+        for key in [SceneKey::Enter, SceneKey::Space] {
+            host.scene_mut().key_down(key, Modifiers::default());
+            host.collect_scene_events();
+            let evs = host.drain_wire_events();
+            assert!(
+                evs.iter().any(|e| e.node == 3 && e.event == "click"),
+                "expected click on tab-close, got {evs:?}"
+            );
+            assert!(
+                !evs.iter().any(|e| e.event == "key-down"),
+                "tab-close Enter/Space must not emit bubbling key-down, got {evs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn menu_arrow_navigation_tab_dismiss_and_killfocus_ring_suppression() {
+        use host_scene::{Key as SceneKey, Modifiers};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WM_KEYDOWN, WM_KILLFOCUS, WM_SETFOCUS,
+        };
+
+        let mut host = SceneHost::new(null_mut(), false, "Menu Test");
+        let mut cmd = Commands::new();
+        cmd.element(1, 0, 0, "prim-box");
+        cmd.attr(1, "overlay-kind", Some("menu"));
+        cmd.attr(1, "spec-kind", Some("menu"));
+        cmd.attr(1, "a11y-role", Some("menu"));
+
+        // Focusable `hosted_menu_panel` wrapper (no role).
+        cmd.element(2, 1, 0, "prim-box");
+        cmd.attr(2, "focusable", Some("true"));
+
+        // Menu items: 3 (enabled), 4 (disabled), 5 (enabled).
+        for (k, disabled) in [(3u32, false), (4, true), (5, false)] {
+            cmd.element(k, 2, 0, "prim-box");
+            cmd.attr(k, "a11y-role", Some("menu-item"));
+            cmd.attr(k, "focusable", Some(if disabled { "false" } else { "true" }));
+            if disabled {
+                cmd.attr(k, "a11y-disabled", Some("true"));
+            }
+        }
+
+        let mut tree = Tree::new();
+        cmd.apply(&mut tree).unwrap();
+        host.sync_wire_tree(&tree, 1).unwrap();
+
+        // WM_SETFOCUS lands directly on first enabled MenuItem (3), not invisible panel (2).
+        let _ = host.handle_message(WM_SETFOCUS, 0, 0);
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+        assert!(host.scene().has_window_focus());
+        host.drain_wire_events();
+
+        // ArrowDown skips disabled item 4 -> focuses 5.
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(5)));
+
+        // ArrowDown wraps back to 3.
+        host.scene_mut()
+            .key_down(SceneKey::ArrowDown, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+
+        // End jumps to 5; Home jumps to 3.
+        host.scene_mut()
+            .key_down(SceneKey::End, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(5)));
+
+        host.scene_mut()
+            .key_down(SceneKey::Home, Modifiers::default());
+        host.collect_scene_events();
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+
+        // WM_KILLFOCUS suppresses window focus visuals while keeping logical focus.
+        let _ = host.handle_message(WM_KILLFOCUS, 0, 0);
+        assert!(!host.scene().has_window_focus());
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+        assert!(!host.scene().node(NodeId(3)).unwrap().is_focused);
+
+        // WM_SETFOCUS restores window focus visuals on item 3.
+        let _ = host.handle_message(WM_SETFOCUS, 0, 0);
+        assert!(host.scene().has_window_focus());
+        assert!(host.scene().node(NodeId(3)).unwrap().is_focused);
+
+        // Tab in a non-modal menu overlay dismisses the menu instead of focusing panel 2.
+        host.drain_wire_events();
+        let (handled, _) = host.handle_message(WM_KEYDOWN, VK_TAB as usize, 0);
+        assert!(handled);
+        assert_eq!(host.scene().focused(), Some(NodeId(3)));
+        let tab_evs = host.drain_wire_events();
+        assert!(
+            tab_evs
+                .iter()
+                .any(|e| e.node == 1 && e.event == "overlay-dismiss"),
+            "Tab in non-modal menu must emit overlay-dismiss on menu root, got {tab_evs:?}"
+        );
     }
 }

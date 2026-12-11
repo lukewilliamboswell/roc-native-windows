@@ -36,11 +36,11 @@ use crate::canvas::{
 use crate::text_edit::{DefaultWordBreaker, TextEditState, WordBreaker};
 use crate::transition::{AnimValue, NodeTransitions, TransitionProp};
 use crate::types::{
-    A11yAnnouncement, A11yProps, CapturePolicy, ColorBrush, CursorKind, DamageTracker, DragAxis,
-    DragGhost, DropAxis, DropPlacement, EdgeWidths, FillRule, ImageFit, InputMode, Key, LayoutDir,
-    MarkEventKind, Modifiers, NodeId, NodeKind, PickMode, PointerButton, PointerKind,
-    SceneChromeColors, SceneEvent, ScrollAlign, ScrollAxis, ScrollBehavior, ScrollbarMode,
-    ShapeKind, TextAlign, TextWrap, Transform2D, WheelPolicy,
+    A11yAnnouncement, A11yChecked, A11yProps, A11yRole, CapturePolicy, ColorBrush, CursorKind,
+    DamageTracker, DragAxis, DragGhost, DropAxis, DropPlacement, EdgeWidths, FillRule, ImageFit,
+    InputMode, Key, LayoutDir, MarkEventKind, Modifiers, NodeId, NodeKind, PickMode,
+    PointerButton, PointerKind, SceneChromeColors, SceneEvent, ScrollAlign, ScrollAxis,
+    ScrollBehavior, ScrollbarMode, ShapeKind, TextAlign, TextWrap, Transform2D, WheelPolicy,
 };
 use crate::viewport::{
     BrushAxis, BrushState, DragMode, GestureSource, KEY_PAN_DIP, KEY_ZOOM_STEP, LassoState, Motion,
@@ -295,6 +295,8 @@ pub struct SceneNode {
     pub is_focused: bool,
     /// Whether an ancestor's disabled state is inherited by this node.
     pub is_disabled_inherited: bool,
+    /// Whether this node carries `spec-kind="radio-group"` for roving tabindex.
+    pub is_radio_group: bool,
 }
 
 impl SceneNode {
@@ -356,6 +358,7 @@ impl SceneNode {
             is_pressed: false,
             is_focused: false,
             is_disabled_inherited: false,
+            is_radio_group: false,
         }
     }
 
@@ -762,6 +765,7 @@ pub struct Scene {
     pressed: Option<NodeId>,
     ime_node: Option<NodeId>,
     window_active: bool,
+    window_focused: bool,
     modal_blocked: bool,
     events: Vec<SceneEvent>,
     pending_move: Option<PendingMove>,
@@ -889,6 +893,7 @@ impl Scene {
             pressed: None,
             ime_node: None,
             window_active: true,
+            window_focused: true,
             modal_blocked: false,
             events: Vec::new(),
             pending_move: None,
@@ -1118,6 +1123,32 @@ impl Scene {
         self.window_active = active;
         if !active {
             self.cancel_capture();
+        }
+    }
+
+    /// True if the host Win32 window currently holds keyboard focus (`WM_SETFOCUS` / `WM_KILLFOCUS`).
+    /// Defaults to `true` so headless and screenshot tests render focus visuals normally.
+    #[must_use]
+    pub const fn has_window_focus(&self) -> bool {
+        self.window_focused
+    }
+
+    /// Update whether the host Win32 window holds keyboard focus.
+    /// When `false`, logical `focused` is preserved while focus rings and text
+    /// carets are suppressed until focus returns.
+    pub fn set_window_focused(&mut self, focused: bool) {
+        if self.window_focused == focused {
+            return;
+        }
+        self.window_focused = focused;
+        if let Some(id) = self.focused {
+            if let Some(node) = self.nodes.get(&id) {
+                self.damage.mark_rect(node.damage_bounds());
+            }
+            self.sync_interactive_states(None, None, Some(id));
+        }
+        if let Some(mark) = self.mark_focus {
+            self.touch_focus_ring(mark.canvas);
         }
     }
 
@@ -2163,6 +2194,20 @@ impl Scene {
                     visual_changed = true;
                 }
             }
+            "overflow" => {
+                let clip = match value.trim() {
+                    "clip" | "hidden" => Some(true),
+                    "visible" => Some(false),
+                    _ => None,
+                };
+                if let Some(clip) = clip
+                    && node.paint_props.clip != clip
+                {
+                    node.paint_props.clip = clip;
+                    layout_changed = true;
+                    visual_changed = true;
+                }
+            }
             "paint-elevation-border" => {
                 let elevation = parse_elevation_border(value);
                 if node.paint_props.elevation_border != elevation {
@@ -2714,6 +2759,9 @@ impl Scene {
             "wheel-policy" => {
                 node.input_props.wheel_policy = parse_wheel_policy(value);
             }
+            "spec-kind" => {
+                node.is_radio_group = value.trim() == "radio-group";
+            }
 
             _ => {}
         }
@@ -3123,6 +3171,35 @@ impl Scene {
             if style.min_size.width == auto() {
                 style.min_size.width = length(0.0);
             }
+        }
+
+        // Ellipsized or growing text inside a `Row` defaults to `min-width: auto`,
+        // which keeps its intrinsic single-line width and pushes sibling chevrons
+        // or badges off-screen instead of shrinking and truncating with `…`.
+        if is_relative
+            && parent.dir == Some(LayoutDir::Row)
+            && !parent.is_stack
+            && node.kind == NodeKind::Text
+            && (node.text_props.wrap == TextWrap::Ellipsis || node.layout_props.grow > 0.0)
+            && style.min_size.width == auto()
+        {
+            style.min_size.width = length(0.0);
+        }
+
+        // Growing or shrinking `TextEdit` inside a flex `Row` or `Column` should
+        // shrink below its 180 DIP MaxContent width (e.g. alongside inline stepper
+        // buttons) unless an explicit `layout-min-w` was set.
+        if is_relative
+            && matches!(parent.dir, Some(LayoutDir::Row | LayoutDir::Column))
+            && !parent.is_stack
+            && node.kind == NodeKind::TextEdit
+            && (node.layout_props.grow > 0.0
+                || node.layout_props.fill_width
+                || width_is_pct_100
+                || node.layout_props.shrink > 0.0)
+            && style.min_size.width == auto()
+        {
+            style.min_size.width = length(0.0);
         }
 
         // Defect 4: Direct children of a scroll container keep their natural
@@ -4387,11 +4464,71 @@ impl Scene {
         let Some(node) = self.nodes.get(&node_id) else {
             return;
         };
+        if node.is_radio_group || node.a11y.role == Some(A11yRole::RadioGroup) {
+            if !node.is_enabled() {
+                return;
+            }
+            if node.is_focus_eligible() {
+                out.push(node_id);
+            }
+            let mut radios = Vec::new();
+            let mut other = Vec::new();
+            for &cid in &node.children {
+                self.collect_radio_group_members(cid, &mut radios, &mut other);
+            }
+            // Roving tabindex: a radio group contributes a single Tab stop:
+            // the currently focused radio (if inside this group so Tab/Shift+Tab
+            // cleanly exits), else the checked/selected enabled radio, else the
+            // first enabled radio.
+            if let Some(tab_stop) = self
+                .focused
+                .filter(|f| radios.contains(f))
+                .or_else(|| {
+                    radios.iter().copied().find(|&r| {
+                        self.nodes.get(&r).is_some_and(|n| {
+                            n.a11y.checked == Some(A11yChecked::True)
+                                || n.a11y.selected == Some(true)
+                        })
+                    })
+                })
+                .or_else(|| radios.first().copied())
+            {
+                out.push(tab_stop);
+            }
+            out.extend(other);
+            return;
+        }
         if node.is_focus_eligible() {
             out.push(node_id);
         }
         for &cid in &node.children {
             self.collect_focusable(cid, out);
+        }
+    }
+
+    fn collect_radio_group_members(
+        &self,
+        node_id: NodeId,
+        radios: &mut Vec<NodeId>,
+        other: &mut Vec<NodeId>,
+    ) {
+        let Some(node) = self.nodes.get(&node_id) else {
+            return;
+        };
+        if !node.is_enabled() {
+            return;
+        }
+        if node.a11y.role == Some(A11yRole::Radio) {
+            if node.is_focus_eligible() {
+                radios.push(node_id);
+            }
+            return;
+        }
+        if node.is_focus_eligible() {
+            other.push(node_id);
+        }
+        for &cid in &node.children {
+            self.collect_radio_group_members(cid, radios, other);
         }
     }
 
@@ -7093,8 +7230,9 @@ impl Scene {
         true
     }
 
-    /// Scroll the nearest `prim-scroll` ancestor of the node under the
-    /// pointer by `(delta_x, delta_y)` DIPs.
+    /// Scroll `prim-scroll` ancestors of the node under the pointer by
+    /// `(delta_x, delta_y)` DIPs, chaining any unconsumed remainder to outer
+    /// scroll containers along axes they support.
     pub fn scroll(&mut self, x_dip: f32, y_dip: f32, delta_x: f32, delta_y: f32) {
         if !self.input_open() {
             return;
@@ -7102,18 +7240,54 @@ impl Scene {
         let Some(hit) = self.hit_test(x_dip, y_dip) else {
             return;
         };
-        let Some(scroll_id) = self.find_ancestor(hit, |n| n.kind == NodeKind::Scroll) else {
-            return;
-        };
-        let Some((cur_x, cur_y)) = self.nodes.get(&scroll_id).map(|n| (n.scroll_x, n.scroll_y))
-        else {
-            return;
-        };
-        self.set_scroll_offset(
-            scroll_id,
-            cur_x + f64::from(delta_x),
-            cur_y + f64::from(delta_y),
-        );
+        let mut scroll_ancestors = Vec::new();
+        let mut cursor = Some(hit);
+        while let Some(id) = cursor {
+            let Some(node) = self.nodes.get(&id) else {
+                break;
+            };
+            if node.kind == NodeKind::Scroll {
+                scroll_ancestors.push(id);
+            }
+            cursor = node.parent;
+        }
+        let mut rem_x = f64::from(delta_x);
+        let mut rem_y = f64::from(delta_y);
+        for scroll_id in scroll_ancestors {
+            if rem_x.abs() < 1e-6 && rem_y.abs() < 1e-6 {
+                break;
+            }
+            let Some((cur_x, cur_y, axis)) = self
+                .nodes
+                .get(&scroll_id)
+                .map(|n| (n.scroll_x, n.scroll_y, n.scroll_props.axis))
+            else {
+                continue;
+            };
+            let (allow_x, allow_y) = match axis {
+                ScrollAxis::Y => (false, true),
+                ScrollAxis::X => (true, false),
+                ScrollAxis::Both => (true, true),
+            };
+            let apply_x = if allow_x { rem_x } else { 0.0 };
+            let apply_y = if allow_y { rem_y } else { 0.0 };
+            if apply_x.abs() < 1e-6 && apply_y.abs() < 1e-6 {
+                continue;
+            }
+            self.set_scroll_offset(scroll_id, cur_x + apply_x, cur_y + apply_y);
+            if let Some((after_x, after_y)) = self
+                .nodes
+                .get(&scroll_id)
+                .map(|n| (n.scroll_x, n.scroll_y))
+            {
+                if allow_x {
+                    rem_x -= after_x - cur_x;
+                }
+                if allow_y {
+                    rem_y -= after_y - cur_y;
+                }
+            }
+        }
     }
 
     /// Set the scroll offset of a `NodeKind::Scroll` node, clamping to its content bounds.
@@ -7410,7 +7584,7 @@ impl Scene {
 
         let own_hovered = hovered_chain.contains(&node_id);
         let own_pressed = pressed_chain.contains(&node_id);
-        let own_focused = self.focused == Some(node_id);
+        let own_focused = self.window_focused && self.focused == Some(node_id);
 
         let now_ms = self.now_ms;
         let (children, state_changed, was_active, now_active) = {
@@ -7425,7 +7599,7 @@ impl Scene {
                     {
                         let h = self.hovered == Some(pid) || (p_owner && ph);
                         let p = self.pressed == Some(pid) || (p_owner && pp);
-                        let f = self.focused == Some(pid) || (p_owner && pf);
+                        let f = (self.window_focused && self.focused == Some(pid)) || (p_owner && pf);
                         (h, p, f, pd)
                     }
                     _ => (false, false, false, false),
@@ -7956,7 +8130,8 @@ fn measure_text_edit_node(
 ) -> Size<f32> {
     let default_w = match avail_space.width {
         AvailableSpace::Definite(w) => w.max(0.0),
-        _ => 180.0,
+        AvailableSpace::MinContent => 0.0,
+        AvailableSpace::MaxContent => 180.0,
     };
     let line_h = (node.text_edit_props.font_size * 1.4).ceil();
     let pad_v = node.layout_props.pad.top + node.layout_props.pad.bottom;
@@ -8968,5 +9143,253 @@ mod state_paint_tests {
         assert_eq!(tall_page.height(), 900.0);
         assert!((tall_status.y1 - (900.0 - 12.0)).abs() <= 1.0);
         assert!(tall_next.y1 <= tall_status.y0);
+    }
+
+    #[test]
+    fn row_ellipsized_growing_text_shrinks_and_keeps_chevron_visible() {
+        let mut scene = Scene::new();
+        let row = NodeId(1);
+        let text = NodeId(2);
+        let chevron = NodeId(3);
+
+        scene.create_node(row, NodeKind::Box);
+        scene.set_attr(row, "layout-dir", "row");
+        scene.set_attr(row, "layout-w", "120");
+        scene.set_attr(row, "layout-h", "32");
+        scene.set_attr(row, "layout-pad", "0,8");
+        scene.set_attr(row, "layout-gap", "6");
+
+        scene.create_node(text, NodeKind::Text);
+        scene.set_attr(text, "layout-grow", "1");
+        scene.set_attr(text, "text-wrap", "ellipsis");
+        scene.set_text(
+            text,
+            "An extraordinarily long combo box option label that must truncate",
+        );
+
+        scene.create_node(chevron, NodeKind::Box);
+        scene.set_attr(chevron, "layout-w", "16");
+        scene.set_attr(chevron, "layout-h", "16");
+        scene.set_attr(chevron, "layout-shrink", "0");
+
+        scene.set_children(row, &[text, chevron]);
+        scene.set_root(Some(row));
+        scene.layout(200.0, 100.0, 1.0);
+
+        let row_rect = scene.node(row).unwrap().abs_rect;
+        let text_rect = scene.node(text).unwrap().abs_rect;
+        let chevron_rect = scene.node(chevron).unwrap().abs_rect;
+        assert!(
+            chevron_rect.x1 <= row_rect.x1 - 7.5,
+            "chevron must remain inside row bounds: row={row_rect:?} chevron={chevron_rect:?}"
+        );
+        assert!(
+            text_rect.x1 <= chevron_rect.x0,
+            "ellipsized text must shrink before chevron: text={text_rect:?} chevron={chevron_rect:?}"
+        );
+    }
+
+    #[test]
+    fn text_edit_min_content_shrinks_inside_narrow_row_with_steppers() {
+        let mut scene = Scene::new();
+        let row = NodeId(1);
+        let edit = NodeId(2);
+        let stepper = NodeId(3);
+
+        scene.create_node(row, NodeKind::Box);
+        scene.set_attr(row, "layout-dir", "row");
+        scene.set_attr(row, "layout-w", "110");
+        scene.set_attr(row, "layout-h", "32");
+
+        scene.create_node(edit, NodeKind::TextEdit);
+        scene.set_attr(edit, "layout-grow", "1");
+        scene.set_attr(edit, "layout-pad", "4,8");
+
+        scene.create_node(stepper, NodeKind::Box);
+        scene.set_attr(stepper, "layout-w", "32");
+        scene.set_attr(stepper, "layout-h", "32");
+        scene.set_attr(stepper, "layout-shrink", "0");
+
+        scene.set_children(row, &[edit, stepper]);
+        scene.set_root(Some(row));
+        scene.layout(300.0, 100.0, 1.0);
+
+        let edit_rect = scene.node(edit).unwrap().abs_rect;
+        let stepper_rect = scene.node(stepper).unwrap().abs_rect;
+        assert!(
+            (edit_rect.width() - 78.0).abs() <= 1.0,
+            "TextEdit must shrink to remaining 78 DIP instead of 180 DIP: {edit_rect:?}"
+        );
+        assert!(
+            (stepper_rect.x1 - 110.0).abs() <= 1.0,
+            "stepper must stay inside 110 DIP row: {stepper_rect:?}"
+        );
+    }
+
+    #[test]
+    fn radio_group_roving_tabindex_single_tab_stop_and_arrow_focusable() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        let before = NodeId(2);
+        let group = NodeId(3);
+        let r1 = NodeId(4);
+        let r2 = NodeId(5);
+        let r3 = NodeId(6);
+        let after = NodeId(7);
+
+        scene.create_node(root, NodeKind::Box);
+        for id in [before, after] {
+            scene.create_node(id, NodeKind::Box);
+            scene.set_attr(id, "focusable", "true");
+            scene.set_attr(id, "a11y-role", "button");
+        }
+        scene.create_node(group, NodeKind::Box);
+        scene.set_attr(group, "spec-kind", "radio-group");
+        scene.set_attr(group, "a11y-role", "group");
+
+        for id in [r1, r2, r3] {
+            scene.create_node(id, NodeKind::Box);
+            scene.set_attr(id, "focusable", "true");
+            scene.set_attr(id, "a11y-role", "radio");
+        }
+        scene.set_attr(r2, "a11y-checked", "true");
+
+        scene.set_children(group, &[r1, r2, r3]);
+        scene.set_children(root, &[before, group, after]);
+        scene.set_root(Some(root));
+
+        // Checked radio r2 is the group's single Tab stop.
+        assert_eq!(scene.focusable_order(), vec![before, r2, after]);
+        assert_eq!(scene.focus_next(), Some(before));
+        assert_eq!(scene.focus_next(), Some(r2));
+        assert_eq!(scene.focus_next(), Some(after));
+        assert_eq!(scene.focus_prev(), Some(r2));
+        assert_eq!(scene.focus_prev(), Some(before));
+
+        // Direct set_focus (arrow keys / clicks) still focuses any enabled radio.
+        assert!(scene.set_focus(Some(r3)));
+        assert_eq!(scene.focused(), Some(r3));
+        // Tab from r3 exits the group cleanly to `after`.
+        assert_eq!(scene.focus_next(), Some(after));
+
+        // When no radio is checked, Tab lands on the first enabled radio (skipping disabled r1).
+        scene.set_attr(r2, "a11y-checked", "false");
+        scene.set_attr(r1, "a11y-disabled", "true");
+        assert!(scene.set_focus(Some(before)));
+        assert_eq!(scene.focusable_order(), vec![before, r2, after]);
+        assert_eq!(scene.focus_next(), Some(r2));
+    }
+
+    #[test]
+    fn nested_scroll_chaining_no_overflow_at_boundary_and_mid_scroll() {
+        let mut scene = Scene::new();
+        let outer = NodeId(1);
+        let outer_content = NodeId(2);
+        let inner = NodeId(3);
+        let inner_content = NodeId(4);
+        let spacer = NodeId(5);
+
+        scene.create_node(outer, NodeKind::Scroll);
+        scene.set_attr(outer, "scroll-axis", "y");
+        scene.set_attr(outer, "layout-w", "200");
+        scene.set_attr(outer, "layout-h", "200");
+
+        scene.create_node(outer_content, NodeKind::Box);
+        scene.set_attr(outer_content, "layout-dir", "column");
+        scene.set_attr(outer_content, "layout-w", "200");
+
+        scene.create_node(inner, NodeKind::Scroll);
+        scene.set_attr(inner, "scroll-axis", "y");
+        scene.set_attr(inner, "layout-w", "200");
+        scene.set_attr(inner, "layout-h", "100");
+        scene.set_attr(inner, "layout-shrink", "0");
+
+        scene.create_node(inner_content, NodeKind::Box);
+        scene.set_attr(inner_content, "layout-w", "200");
+        scene.set_attr(inner_content, "layout-h", "80"); // no overflow initially
+
+        scene.create_node(spacer, NodeKind::Box);
+        scene.set_attr(spacer, "layout-w", "200");
+        scene.set_attr(spacer, "layout-h", "500");
+        scene.set_attr(spacer, "layout-shrink", "0");
+
+        scene.set_children(inner, &[inner_content]);
+        scene.set_children(outer_content, &[inner, spacer]);
+        scene.set_children(outer, &[outer_content]);
+        scene.set_root(Some(outer));
+        scene.layout(200.0, 200.0, 1.0);
+
+        // 1. Inner scroll has no overflow: wheel over inner chains immediately to outer.
+        scene.scroll(50.0, 50.0, 0.0, 40.0);
+        assert_eq!(scene.node(inner).unwrap().scroll_y, 0.0);
+        assert_eq!(scene.node(outer).unwrap().scroll_y, 40.0);
+
+        // Reset outer and give inner 100 DIP of overflow (200 content inside 100 viewport).
+        scene.set_scroll_offset(outer, 0.0, 0.0);
+        scene.set_attr(inner_content, "layout-h", "200");
+        scene.layout(200.0, 200.0, 1.0);
+
+        // 2. Mid-scroll: inner consumes full delta, outer stays at 0.
+        scene.scroll(50.0, 50.0, 0.0, 60.0);
+        assert_eq!(scene.node(inner).unwrap().scroll_y, 60.0);
+        assert_eq!(scene.node(outer).unwrap().scroll_y, 0.0);
+
+        // 3. Crossing boundary: inner consumes remaining 40 DIP, outer receives 30 DIP.
+        scene.scroll(50.0, 50.0, 0.0, 70.0);
+        assert_eq!(scene.node(inner).unwrap().scroll_y, 100.0);
+        assert_eq!(scene.node(outer).unwrap().scroll_y, 30.0);
+
+        // 4. Already at bottom boundary: inner consumes 0, outer receives full 25 DIP.
+        scene.scroll(50.0, 50.0, 0.0, 25.0);
+        assert_eq!(scene.node(inner).unwrap().scroll_y, 100.0);
+        assert_eq!(scene.node(outer).unwrap().scroll_y, 55.0);
+    }
+
+    #[test]
+    fn window_focus_loss_suppresses_focus_ring_without_clearing_logical_focus() {
+        let mut scene = Scene::new();
+        let root = NodeId(1);
+        let btn = NodeId(2);
+        scene.create_node(root, NodeKind::Box);
+        scene.create_node(btn, NodeKind::Box);
+        scene.set_attr(btn, "focusable", "true");
+        scene.set_attr(btn, "border-color", "#000000FF");
+        scene.set_attr(btn, "focus-border", "#005FB8FF");
+        scene.set_children(root, &[btn]);
+        scene.set_root(Some(root));
+        scene.layout(100.0, 40.0, 1.0);
+
+        assert!(scene.has_window_focus());
+        assert!(scene.set_focus(Some(btn)));
+        assert!(scene.node(btn).unwrap().is_focused);
+
+        // WM_KILLFOCUS hides focus ring while preserving logical focus.
+        scene.set_window_focused(false);
+        assert!(!scene.has_window_focus());
+        assert_eq!(scene.focused(), Some(btn));
+        assert!(!scene.node(btn).unwrap().is_focused);
+
+        // WM_SETFOCUS restores focus ring on the same node.
+        scene.set_window_focused(true);
+        assert!(scene.has_window_focus());
+        assert_eq!(scene.focused(), Some(btn));
+        assert!(scene.node(btn).unwrap().is_focused);
+    }
+
+    #[test]
+    fn overflow_attr_clip_hidden_and_visible_alias_clip() {
+        let mut scene = Scene::new();
+        let id = NodeId(1);
+        scene.create_node(id, NodeKind::Box);
+        assert!(!scene.node(id).unwrap().paint_props.clip);
+
+        scene.set_attr(id, "overflow", "clip");
+        assert!(scene.node(id).unwrap().paint_props.clip);
+
+        scene.set_attr(id, "overflow", "visible");
+        assert!(!scene.node(id).unwrap().paint_props.clip);
+
+        scene.set_attr(id, "overflow", "hidden");
+        assert!(scene.node(id).unwrap().paint_props.clip);
     }
 }
