@@ -13,12 +13,12 @@ Capabilities that touch Windows shell state, system dialogs, or cross-process IP
 | Integration | Grant required | Platform API | Extra declaration
 
 | System tray icon & menu | `Grants.tray` | `Tray`, `Ui.window` (`tray`, `visibility`, `on_minimize`) | None
-| Windows 11 toasts | `Grants.notifications({ app_id })` | `Notifications` | Set `"aumid"` in `windows.json` for MSI builds
+| Windows 11 toasts | `Grants.notifications` with `app_id` | `Notifications` | Set `"aumid"` in `windows.json` for MSI builds
 | Native Windows printing | `Grants.print` | `Print.scene`, `Print.pages` | Tag targets with `reference` or `Engine.ref`
-| Single-instance forwarding | `Grants.single_instance({ app_id })` | `SingleInstance.activations` | `ProgramProps.url_schemes` and/or `launch_files`
-| Cold-launch custom URLs | None | `Engine.boot_url(boot)` | `ProgramProps.url_schemes`
-| Cold-launch "Open With" files | `Grants.files` | `boot.launch_files`, `boot.launch_files_refused` | `ProgramProps.launch_files: AcceptLaunchFiles`
-| Window placement restore | None | `Ui.window` (`on_placement_change`, `startup`) | `ProgramProps.storage_keys`
+| Single-instance forwarding | `Grants.single_instance` with `app_id` | `SingleInstance.activations` | `url_schemes` and/or `launch_files` in `ProgramProps`
+| Cold-launch custom URLs | None | `Engine.boot_url(boot)` | `url_schemes` in `ProgramProps`
+| Cold-launch "Open With" files | `Grants.files` | `boot.launch_files` and `boot.launch_files_refused` | `launch_files` in `ProgramProps`
+| Window placement restore | None | `Ui.window` (`on_placement_change`, `startup`) | `storage_keys` in `ProgramProps`
 |===
 
 `Grants.notifications` and `Grants.single_instance` both validate `app_id` at startup. An `app_id` must be 3 to 128 ASCII bytes with 2 to 4 dot-separated segments, each starting with an ASCII letter and containing only `[A-Za-z0-9_-]` (for example `"Acme.Notebook"`). Malformed IDs stop startup immediately with a diagnostic naming the entry. See xref:apps.adoc#native-features[Native features] for how grants compose across build variants.
