@@ -9,7 +9,7 @@
 ##   `grants = Grants.none`).
 ## - **Tier 2 (Rich UI & Data — pure Roc, zero grants):** `Canvas` (retained
 ##   2D vector graphics and `Canvas.Geometry`), `Charts` (statistical and micro
-##   charts plus `Charts.Core`), `Dashboard` (adaptive shell, breakpoints,
+##   charts plus `Charts.Core`), `Plots`, `Viz`, `Diagrams`, `Evidence`, `Reports`, `Dashboard` (adaptive shell, breakpoints,
 ##   density scoping, overlays, KPI widgets, and status bar), `Format`
 ##   (synchronous locale formatting and CSV), `Forms` (form layout, `Check`
 ##   validation, `number_box`, searchable choice, `date_range_picker`,
@@ -24,7 +24,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Print, Pty, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Video, Viz, Worker]
+	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Diagrams, Engine, Evidence, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Plots, Print, Pty, Reports, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Video, Viz, Worker]
 	packages {
 		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
 		layout: "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.4.0/layout-21Hp5xxSFLU3WN25NxREEzxZ8JHqEBTt9j3VNRJkLCL4.tar.zst",
@@ -129,8 +129,10 @@ import Cmd
 import CmdHost
 import Dashboard
 import DeviceHost
+import Diagrams
 import Effects
 import Engine
+import Evidence
 import Files
 import FluentCollections
 import FluentControls
@@ -147,10 +149,12 @@ import Hid
 import Hosted
 import JobInputHost
 import Notifications
+import Plots
 import Print
 import ProgramCore
 import Pty
 import PtyHost
+import Reports
 import Serial
 import SingleInstance
 import StreamHost
