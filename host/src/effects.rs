@@ -1,6 +1,7 @@
 //! Operating-system effects requested by the engine. Only the UI thread delivers turns.
 
 pub(crate) mod arena;
+mod audio;
 mod bookmarks;
 mod cmd;
 #[cfg(test)]
@@ -803,6 +804,7 @@ struct CapacitySub {
 enum Outcome {
     Bytes(Vec<u8>),
     Progress(Vec<u8>),
+    Audio(audio::Lease),
     Raster(Arc<crate::raster::Pixels>),
     Work {
         output: Vec<u8>,
@@ -961,6 +963,7 @@ pub(crate) struct Effects {
     display_name: String,
     /// The delivery queues of open streaming requests (kind 184).
     streams: streams::Streams,
+    audio: audio::Pump,
     device_watches: devices::Watches,
     telemetry: telemetry::Pump,
     timers: HashMap<u32, Timer>,
@@ -1017,6 +1020,7 @@ impl Effects {
             clipboard_listener_active: false,
             display_name: String::new(),
             streams: streams::Streams::default(),
+            audio: audio::Pump::default(),
             device_watches: devices::Watches::default(),
             telemetry: telemetry::Pump::default(),
             timers: HashMap::new(),
@@ -1150,7 +1154,7 @@ impl Effects {
             && self.flights.is_empty()
             && self.timers.is_empty()
             && !self.device_watches.busy()
-            && (self.spec.is_some() || self.telemetry.is_empty())
+            && (self.spec.is_some() || (self.telemetry.is_empty() && self.audio.is_empty()))
             && !self.has_unsent_capacity_update()
     }
 
@@ -1280,9 +1284,10 @@ impl Effects {
         if self.device_watches.busy() {
             self.device_watches.poll(&mut answers);
         }
-        if !self.telemetry.is_empty() {
+        if !self.telemetry.is_empty() || !self.audio.is_empty() {
             let simulated = self.spec.as_ref().map(|spec| spec.simulated.mono);
             let clock = simulated.unwrap_or_else(|| self.started.elapsed().as_millis() as u64);
+            self.audio.poll(clock, simulated.is_some(), &mut answers);
             self.telemetry
                 .poll(clock, simulated.is_some(), &mut answers);
         }
@@ -1353,6 +1358,7 @@ impl Effects {
                     Outcome::Work { output, files } => {
                         self.work_answer(id, files, &output);
                     }
+                    Outcome::Audio(lease) => self.audio_answer(id, lease),
                     Outcome::Raster(pixels) => {
                         self.file_answer(
                             id,
@@ -1787,7 +1793,7 @@ impl Effects {
             false
         };
         let device_watch = self.device_watches.cancel(id);
-        let sampled = self.telemetry.cancel(id);
+        let sampled = self.audio.cancel(id) | self.telemetry.cancel(id);
         let timer = self.timers.remove(&id);
         let cap_sub = self.capacity_subs.remove(&id).is_some();
         let media_sub = self.media_subs.remove(&id).is_some();
@@ -1885,6 +1891,7 @@ impl Effects {
                 id.wrapping_sub(known) < KEEP as u32
                     || flights.contains_key(&known)
                     || timers.contains_key(&known)
+                    || self.audio.has(known)
                     || self.telemetry.has(known)
                     || cap_subs.contains_key(&known)
                     || media_subs.contains_key(&known)
@@ -2649,6 +2656,9 @@ impl Effects {
                 ) {
                     self.answer(id, devices::failed(code));
                 }
+            }
+            audio::OPEN | audio::WATCH | audio::DEVICES => {
+                self.audio_request(id, kind, handles, reader)?;
             }
             telemetry::SYSTEM | telemetry::WATCH | telemetry::PROCESSES => {
                 let interval = if kind == telemetry::WATCH {
@@ -3941,7 +3951,8 @@ impl Outcome {
             Outcome::Bytes(payload) | Outcome::Progress(payload) => payload.len() as u64,
             Outcome::Work { output, .. } => output.len() as u64,
             Outcome::Raster(pixels) => pixels.bgra.len() as u64,
-            Outcome::Folder { .. }
+            Outcome::Audio(_)
+            | Outcome::Folder { .. }
             | Outcome::FolderEntries { .. }
             | Outcome::FolderOpen { .. }
             | Outcome::Entry { .. }

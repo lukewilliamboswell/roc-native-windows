@@ -35,6 +35,7 @@ GrantHost := [].{
 	## when its grant is invalid, and 254 outside the startup pass
 	## (`docs/allocations.adoc`). The host names the entry when it stops
 	## startup.
+	audio! : () => U8
 	clipboard! : () => U8
 	clipboard_read! : () => U8
 	cmd! : () => U8

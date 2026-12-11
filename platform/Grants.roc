@@ -109,6 +109,11 @@ Grants := [].{
 	pty : Grant
 	pty = GrantHost.grant(GrantHost.pty!)
 
+	## Play packaged tracks, files already available to the app, and PCM
+	## from worker tasks. Lets dependencies enumerate output devices.
+	audio : Grant
+	audio = GrantHost.grant(GrantHost.audio!)
+
 	## Let worker tasks use SQLite in memory and in the app's database
 	## directory. Other databases need a file or folder handle.
 	sqlite : Grant

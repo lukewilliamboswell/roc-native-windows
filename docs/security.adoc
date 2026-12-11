@@ -110,6 +110,9 @@ A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/v
 | Any dependency can start an interactive program as the current user from a worker task. Treat untrusted terminal input as code when the program is a shell.
 | `Pty.spawn!` returns `NotGranted` (`253`).
 
+| `Grants.audio`
+| Enumerate output devices, play packaged assets or granted file bytes, and send PCM from tasks. Dependencies can make sound. No microphone access.
+| Opening tracks or PCM streams and listing devices return `NotGranted`. Registration is the only link to the WASAPI and Media Foundation backend.
 | `Grants.serial`
 | Worker tasks can open and configure the named COM ports, or every port with `AnyPort`. Subscriptions disclose when those ports come and go.
 | Discovery, opening and notifications return `NotGranted`.
@@ -149,6 +152,11 @@ New platform capabilities follow the same rule: each distinct authority gets its
 === Layer 2: User-confirmed and unforgeable object capabilities
 
 Startup grants establish which subsystems an app may use. Within those subsystems, the host narrows authority through opaque handles backed by OS objects and through user-confirmed native dialogs.
+
+Audio output (`Audio.Track` and `Audio.PcmStream`)::
+`Audio.open` takes an asset alias or an existing file capability. Media Foundation reads the granted range from a read-only COM stream. No path or URL is accepted. Tracks stay on the page and PCM streams stay in the creating task. The host allows up to 16 outputs per owner and 32 per app. Cancelling the task discards queued PCM. Playback uses shared mode and the installed Windows decoders.
++
+In a spec, each readable, nonempty track lasts 10 virtual seconds. `advance-time` moves playback and frees PCM queue space. The simulated endpoint ID is `spec-speakers`. Selecting an unknown ID on a playing track reports `DeviceLost` until the app selects the default or test speakers. Specs never activate a real output client.
 
 Serial ports and HID collections::
 Use `Grants.serial({ ports: Named(["COM7"]) })` for a specific port. The host accepts 1–64 distinct uppercase names from `COM1` to `COM65535`. `AnyPort` still checks this syntax. A port number can point to a different peripheral after reconnection.
@@ -215,6 +223,12 @@ Separating these contexts protects two invariants: UI turns never block on socke
 | Allowed
 
 | Serial and HID discovery, open, I/O and close
+| Denied
+| Denied
+| Denied
+| Allowed
+
+| PCM output (`Audio`)
 | Denied
 | Denied
 | Denied

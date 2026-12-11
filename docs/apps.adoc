@@ -398,6 +398,7 @@ isolation, and threat model.
 [cols="1,3",options="header"]
 |===
 | Grant | Use it for
+| `Grants.audio` | Listing output devices, playing packaged or selected audio, and streaming PCM samples from a worker. Dependencies can play sound.
 | `Grants.clipboard` | Copy buttons and gesture-authorized image writes. Use `Ui.copy_button` to copy text.
 | `Grants.clipboard_read` | Reading text and images and watching for clipboard changes.
 | `Grants.cmd` | Running other programs from worker tasks (<<run-programs>>). With it, the app and every package it depends on can run any program.

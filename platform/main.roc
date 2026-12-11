@@ -15,7 +15,7 @@
 ##   validation, `number_box`, searchable choice, `date_range_picker`,
 ##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
 ##   thematic maps).
-## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Hid`, `Serial`, `Pty`, `Sqlite`, `Tcp`,
+## - **Tier 3 (Opt-in OS & Workers):** `Audio`, `Files`, `Clipboard`, `Cmd`, `Hid`, `Serial`, `Pty`, `Sqlite`, `Tcp`,
 ##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, `Telemetry`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
 ##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
@@ -24,7 +24,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Print, Pty, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Worker]
+	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Print, Pty, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -40,6 +40,9 @@ platform ""
 		"roc_engine_work": work_for_host!,
 	}
 	hosted {
+		"roc_audio_box": AudioHost.boxed!,
+		"roc_audio_open": AudioHost.open!,
+		"roc_audio_write": AudioHost.write!,
 		"roc_cmd_close_input": CmdHost.close_input!,
 		"roc_cmd_kill": CmdHost.kill!,
 		"roc_cmd_mint": CmdHost.mint!,
@@ -81,6 +84,7 @@ platform ""
 		"roc_tcp_start_tls": TcpHost.start_tls!,
 		"roc_tcp_write": TcpHost.write!,
 		"roc_wait_sleep": WaitHost.sleep!,
+		"roc_windows_register_audio": GrantHost.audio!,
 		"roc_windows_register_clipboard": GrantHost.clipboard!,
 		"roc_windows_register_clipboard_read": GrantHost.clipboard_read!,
 		"roc_windows_register_cmd": GrantHost.cmd!,
@@ -109,6 +113,8 @@ platform ""
 
 import engine.EngineHost
 import Advanced
+import Audio
+import AudioHost
 import Canvas
 import Charts
 import Clipboard

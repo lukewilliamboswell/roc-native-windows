@@ -65,6 +65,8 @@ pub enum Feature {
     Print = 46,
     /// Single-instance per-session coordination and activation forwarding.
     SingleInstance = 47,
+    /// Shared output and media playback.
+    Audio = 48,
     Serial = 50,
     Hid = 51,
     /// SQLite for worker tasks.
@@ -78,7 +80,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Clipboard,
         Self::Direct3d,
         Self::Files,
@@ -92,6 +94,7 @@ impl Feature {
         Self::Notifications,
         Self::Print,
         Self::SingleInstance,
+        Self::Audio,
         Self::Serial,
         Self::Hid,
         Self::Sqlite,
@@ -116,6 +119,7 @@ impl Feature {
             Self::Notifications => "notifications",
             Self::Print => "print",
             Self::SingleInstance => "single_instance",
+            Self::Audio => "audio",
             Self::Serial => "serial",
             Self::Hid => "hid",
             Self::Sqlite => "sqlite",
@@ -628,7 +632,7 @@ mod tests {
         assert_eq!(
             numbers,
             [
-                1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 50, 51, 52, 53, 54, 55
+                1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 48, 50, 51, 52, 53, 54, 55
             ]
         );
         assert_eq!(Feature::Cmd.to_string(), "Grants.cmd");
@@ -640,6 +644,7 @@ mod tests {
             Feature::SingleInstance.to_string(),
             "Grants.single_instance"
         );
+        assert_eq!(Feature::Audio.to_string(), "Grants.audio");
         assert_eq!(Feature::Sqlite.to_string(), "Grants.sqlite");
         assert_eq!(Feature::Pty.to_string(), "Grants.pty");
         assert_eq!(Feature::Telemetry.to_string(), "Grants.telemetry");
