@@ -1,6 +1,7 @@
 import Evidence
 import Format
 import ReportOffice
+import ReportPdf
 import ReportDrawing
 import Viz
 
@@ -206,6 +207,15 @@ Reports := [].{
 	preview_workbook : Snapshot, { plan : Viz.Plan, png : List(U8) } -> Try(List(U8), ExportError)
 	preview_workbook = |snapshot, image| ReportDrawing.preview(Reports.table(snapshot), image)
 
+	## PDF errors identify unsupported report content or a generation failure.
+	PdfError : ReportPdf.Error
+
+	## Write a tagged PDF with an editable source table's values, the
+	## review settings and approved sources. Each A4 page follows the
+	## orientation of the frozen page. Unsupported glyphs fail the export.
+	pdf : Snapshot -> Try(List(U8), PdfError)
+	pdf = |snapshot| ReportPdf.write(Reports.table(snapshot))
+
 	## Write a Word brief with editable tables for the review and its sources.
 	document : Snapshot -> Try(List(U8), ExportError)
 	document = |snapshot| ReportOffice.document(Reports.table(snapshot))
@@ -345,5 +355,26 @@ expect {
 				and Reports.freeze({ ..props, sources: [{ row: "missing", column: "forecast", observation }] }) == Err(SourceMismatch("missing"))
 		}
 		_ => Bool.False
+	}
+}
+
+## A tagged PDF, complete through the trailer.
+expect {
+	snapshot = Reports.freeze({
+		title: "Q1 operating review",
+		revision: 3,
+		columns: [{ key: "plan", label: "Plan", unit: "USD" }, { key: "forecast", label: "Forecast", unit: "USD" }],
+		rows: [{ key: "goods", label: "Cost of goods", values: [Number({ unscaled: 320, scale: 1 }), Number({ unscaled: 375, scale: 1 })] }],
+		assumptions: ["No recovery"],
+	})
+	match snapshot {
+		Ok(report) => {
+			res = Reports.pdf(report)
+			match res {
+				Ok(bytes) => bytes.take_first(5) == "%PDF-".to_utf8() and Str.from_utf8_lossy(bytes).contains("%%EOF")
+				Err(_) => Bool.False
+			}
+		}
+		Err(_) => Bool.False
 	}
 }
