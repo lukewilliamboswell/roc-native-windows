@@ -115,12 +115,13 @@ view = || {
 													label: "Review lens",
 													width: Fixed(224),
 													selected: model.map(|m| Selected(m.report)),
-													on_select: Engine.handle(
-														|choice| match choice {
+													on_select: Engine.handle_by(
+														category,
+														|page, choice| match choice {
 															NoSelection => []
 															Selected(key) => [
 																cells.model.update(|s| { ..s, report: key, revision: s.revision + 1 }),
-																cells.pick.set(Cleared),
+																cells.pick.update(|pick| if (page == "committee" and Portfolio.proposals.any(|p| p.key == Viz.key(pick))) Entity(Viz.key(pick)) else Cleared),
 																cells.status.set(""),
 															]
 														},
@@ -136,6 +137,7 @@ view = || {
 															"committee" => Review.summary(m.settings)
 															"budget" => "$2.03m requested across three workstreams"
 															"customers" => "3,100 of 12,000 invited households received a delivery"
+															"delivery" if m.report == "panels" => "1,420 locker pickups across two depots"
 															"delivery" => "Compare the pilot with previous delivery times"
 															_ => "3,100 parcels moved through two depots"
 														},

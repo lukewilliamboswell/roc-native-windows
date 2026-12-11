@@ -14,12 +14,14 @@ Review := [].{
 	reports = |category| match category {
 		"committee" => [
 			{ key: "priority", label: "Impact and readiness" },
+			{ key: "scorecard", label: "Investment scorecard" },
 			{ key: "sensitivity", label: "Weight sensitivity" },
 			{ key: "ranges", label: "Alternatives in rank order" },
 			{ key: "cost", label: "Cost per parcel" },
 		]
 		"budget" => [
 			{ key: "mix", label: "Spend by workstream" },
+			{ key: "indicators", label: "Funding indicators" },
 			{ key: "tree", label: "Allocation by project" },
 			{ key: "shares", label: "Workstream shares" },
 			{ key: "balance", label: "Locker break-even" },
@@ -34,6 +36,7 @@ Review := [].{
 		]
 		"delivery" => [
 			{ key: "forecast", label: "Delivery forecast" },
+			{ key: "panels", label: "Weekly locker pickups" },
 			{ key: "effects", label: "Pilot effects" },
 			{ key: "density", label: "Travel time density" },
 			{ key: "spread", label: "Individual routes" },
@@ -103,6 +106,30 @@ committee = |frame, model| {
 	if ordered.is_empty() {
 		return Viz.Plan.{ title: frame.title, width: frame.width, height: frame.height, revision: frame.revision, description: "Change the quadrant or threshold", marks: [Viz.Mark.{ shape: Text({ x: 340, y: 160, text: "No proposals match the current filter." }), token: "@viz.label" }] }
 	}
+	if model.report == "scorecard" {
+		standard : Plots.Participant
+		standard = { key: "standard", label: "Target", role: Benchmark, readings: [{ metric: "score", value: Value(70) }, { metric: "cost", value: Value(350) }, { metric: "impact", value: Value(75) }, { metric: "ready", value: Value(3) }, { metric: "trial", value: History([Value(70), Value(70), Value(70), Value(70), Value(70)]) }] }
+		peers : List(Plots.Participant)
+		peers = ordered.map(
+			|project| {
+				trials = [0.I32, 25, 50, 75, 100].map(|weight| Value(Portfolio.score(project, weight).to_f64() / 100))
+				{ key: project.key, label: project.name, role: Peer, readings: [{ metric: "score", value: Value(Portfolio.score(project, settings.weight).to_f64() / 100) }, { metric: "cost", value: Value(project.cost.to_f64()) }, { metric: "impact", value: Value(project.impact.to_f64()) }, { metric: "ready", value: Value(((project.readiness + 12) // 25).to_f64()) }, { metric: "trial", value: History(trials) }] }
+			},
+		)
+		card = Plots.scorecard({
+			frame,
+			measures: [
+				{ key: "score", label: "Score", unit: "pts", encoding: Number, direction: HigherBetter },
+				{ key: "cost", label: "Cost", unit: "$k", encoding: RankHeatmap, direction: LowerBetter },
+				{ key: "impact", label: "Impact", unit: "pts", encoding: Magnitude, direction: HigherBetter },
+				{ key: "ready", label: "Readiness", unit: "level", encoding: Quarters, direction: HigherBetter },
+				{ key: "trial", label: "Scenarios", unit: "pts", encoding: Sparkline, direction: HigherBetter },
+			],
+			participants: [standard].concat(peers),
+			order: BestFirst("score"),
+		}) ?? crash "invalid committee scores"
+		return { ..card, description: "† Target excluded from ranks. Scenarios vary impact weight from 0 to 100% in 25-point steps." }
+	}
 	if model.report == "priority" {
 		threshold = settings.threshold.to_f64()
 		mapped = Diagrams.quadrants({
@@ -140,6 +167,15 @@ committee = |frame, model| {
 
 evidence : Plots.Frame, Str -> Try(Viz.Plan, Plots.Error)
 evidence = |frame, key| match key {
+	"indicators" => Plots.kpi_strip({
+		frame,
+		indicators: [
+			{ key: "ask", label: "Funding request", unit: "$k", current: Value(2030), benchmark: Value(2000), direction: LowerBetter },
+			{ key: "trials", label: "First deliveries", unit: "homes", current: Value(3100), benchmark: Value(3000), direction: HigherBetter },
+			{ key: "repeat", label: "Repeat users", unit: "homes", current: Value(1840), benchmark: Value(1800), direction: HigherBetter },
+			{ key: "price", label: "June diesel", unit: "¢/L", current: Value(174), benchmark: Value(180), direction: LowerBetter },
+		],
+	})
 	"mix" => Plots.marimekko({ frame, segments })
 	"tree" => Plots.treemap({ frame, segments })
 	"shares" => Plots.nested_shares({ frame, segments })
@@ -210,6 +246,13 @@ evidence = |frame, key| match key {
 			{ key: "east", label: "East", polygon: [{ x: 72, y: 36 }, { x: 75, y: 4 }, { x: 100, y: 35 }, { x: 96, y: 62 }, { x: 70, y: 90 }], value: Value(980) },
 		],
 	})
+	"panels" => Plots.small_multiples({
+		frame,
+		panels: [
+			pickups("central", "Central", [54, 62, 57, 84, 80, 110, 113]),
+			pickups("west", "West", [98, 109, 117, 119, 146, 123, 148]),
+		],
+	})
 	"effects" => Plots.forest({
 		frame,
 		reference: 0,
@@ -266,6 +309,12 @@ edges = [
 	{ key: "ch", from: "central", to: "home", volume: 1490 },
 	{ key: "cl", from: "central", to: "locker", volume: 560 },
 ]
+
+pickups : Str, Str, List(F64) -> Plots.Panel
+pickups = |key, label, values| {
+	periods = values.map_with_index(|n, i| { key: "${key}-${i.to_str()}", label: "${label} · W${(i + 1).to_str()}", x: (i + 1).to_f64(), value: Observed(n) })
+	{ series: { key, label, periods }, unit: "Parcels", calendar: "Pilot week" }
+}
 
 route_panel : Str, Str, F64 -> Plots.Series
 route_panel = |key, label, base| {
