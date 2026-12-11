@@ -1963,6 +1963,30 @@ impl App {
         Ok(())
     }
 
+    fn deliver_window_scene_events(
+        &mut self,
+        hwnd: HWND,
+        mut events: Vec<crate::scene::SceneWireEvent>,
+    ) -> Result<()> {
+        let surface = self.surface.for_handle(hwnd);
+        if self.driven {
+            // Specs supply their own input. Layout still reports the real size
+            // of a mounted canvas, including changes after a split or resize.
+            // Never feed events from a fresh verification twin into the app.
+            events.retain(|event| event.event == "size");
+            if surface.is_none() || events.is_empty() {
+                return Ok(());
+            }
+        }
+        if let Some(id) = surface {
+            if self.window_blocked(id) {
+                return Ok(());
+            }
+            let _ = self.select_surface(id);
+        }
+        self.deliver_scene_events(events)
+    }
+
     fn deliver_scene_events(&mut self, events: Vec<crate::scene::SceneWireEvent>) -> Result<()> {
         for ev in events {
             if matches!(ev.event, "focus" | "blur") {
@@ -2922,16 +2946,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                 let Some(app) = state.as_mut() else {
                     return (Ok(()), Vec::new(), Vec::new());
                 };
-                if app.driven {
-                    return (Ok(()), Vec::new(), Vec::new());
-                }
-                if let Some(id) = app.surface.for_handle(hwnd) {
-                    if app.window_blocked(id) {
-                        return (Ok(()), Vec::new(), Vec::new());
-                    }
-                    let _ = app.select_surface(id);
-                }
-                let res = app.deliver_scene_events(wire_events);
+                let res = app.deliver_window_scene_events(hwnd, wire_events);
                 let a11y = app.take_pending_a11y();
                 let announcements = app.take_pending_announcements();
                 (res, a11y, announcements)
@@ -3120,16 +3135,7 @@ pub(crate) unsafe extern "system" fn window_proc(
                         let Some(app) = state.as_mut() else {
                             return (Ok(()), Vec::new(), Vec::new());
                         };
-                        if app.driven {
-                            return (Ok(()), Vec::new(), Vec::new());
-                        }
-                        if let Some(id) = app.surface.for_handle(hwnd) {
-                            if app.window_blocked(id) {
-                                return (Ok(()), Vec::new(), Vec::new());
-                            }
-                            let _ = app.select_surface(id);
-                        }
-                        let res = app.deliver_scene_events(wire_events);
+                        let res = app.deliver_window_scene_events(hwnd, wire_events);
                         let a11y = app.take_pending_a11y();
                         let announcements = app.take_pending_announcements();
                         (res, a11y, announcements)

@@ -39,6 +39,13 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   Command Prompt or WSL in separate tabs. The example draws its screen on
   a Canvas and handles common VT cursor, erase and color sequences in Roc.
 
+* Native specs now deliver Canvas size changes, so a test can resize a
+  window and check how the app responds. Terminal Workspace checks that
+  the terminal grid follows the window.
+
+* Optimized apps that call `Cmd` or `Pty` without either launch grant
+  return `NotGranted` without linking the Windows process launcher.
+
 * `Sqlite.Db.query!` accepts `skip_rows` for paging. Data grid headings
   now take signals, so a results view can update column names and their
   accessible labels when you run a different query.

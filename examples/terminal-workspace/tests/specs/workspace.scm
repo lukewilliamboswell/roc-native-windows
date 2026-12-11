@@ -1,4 +1,5 @@
 (test "Switch sessions, interrupt a command, paste a script and copy the screen"
+  (setup (window-size 1060 740))
   (steps
     (await-work)
     (select (combo-box "Shell") "Command Prompt")
@@ -8,6 +9,10 @@
     (await-work)
     (expect-disabled (button "End session") false)
     (screenshot "sessions")
+    (resize-window 920 640)
+    (await-work)
+    (expect-visible (text "Command Prompt  /  Running  /  72 x 24"))
+    (screenshot "resized")
     (click (button "End session"))
     (await-work)
     (expect-disabled (button "End session") true)
