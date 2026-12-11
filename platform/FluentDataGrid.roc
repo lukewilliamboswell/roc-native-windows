@@ -650,7 +650,9 @@ FluentDataGrid := [].{
 	## Full declaration of one column in a pure-Roc virtualized `Ui.data_grid`.
 	GridColumnDef(ctx, k, v) := {
 		key : Str,
-		heading : Str,
+
+		## Header and accessible label. The column key stays stable as this changes.
+		heading : Signal(ctx, Str),
 		width : ColumnWidth ?? Fixed(140),
 		min_width : F32 ?? 48.0,
 		align : [Start, Center, End] ?? Start,
@@ -1784,7 +1786,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 				Engine.attr("layout-grow", "1"),
 				Engine.attr("layout-min-w", "0"),
 			],
-			[Engine.text(col.heading)],
+			[Engine.text_s(col.heading)],
 		)
 		sort_badge = Engine.element(
 			"prim-text",
@@ -1817,7 +1819,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 							Engine.attr("hover-fill", "@grid.header.hover"),
 							Engine.attr("cursor", "pointer"),
 							Engine.attr("a11y-role", "button"),
-							Engine.attr("a11y-name", "Filter ${col.heading}"),
+							Engine.attr_s("a11y-name", col.heading.map(|label| "Filter ${label}")),
 							Engine.on_click(Engine.handle(|_| [props.controller.update(|ctrl| ctrl.toggle_filter_popover(col_key))])),
 						],
 						[
@@ -1833,7 +1835,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 						],
 					),
 					Engine.popover_element({
-						label: "Filter ${col.heading}",
+						label: "Filter ${col.key}",
 						open: open_sig,
 						on_toggle: Engine.handle(|is_open| if (is_open) [] else [props.controller.update(|ctrl| ctrl.close_filter_popover())]),
 						dismiss: Auto,
@@ -1852,7 +1854,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 								"prim-text-edit",
 								[
 									Engine.attr_s("value", filter_val_sig),
-									Engine.attr("placeholder", "Filter ${col.heading}…"),
+									Engine.attr_s("placeholder", col.heading.map(|label| "Filter ${label}…")),
 									Engine.attr("layout-h", "28"),
 									Engine.attr("layout-w", "100%"),
 									Engine.attr("layout-min-w", "0"),
@@ -1861,7 +1863,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 									Engine.attr("caret-color", "@field.caret"),
 									Engine.attr("selection-color", "@field.selection"),
 									Engine.attr("a11y-role", "text-input"),
-									Engine.attr("a11y-name", "Filter ${col.heading}"),
+									Engine.attr_s("a11y-name", col.heading.map(|label| "Filter ${label}")),
 									Engine.on("input", Engine.handle(|text| [props.controller.update(|ctrl| ctrl.set_filter(col_key, text))])),
 								],
 								[],
@@ -1938,7 +1940,7 @@ build_header_cells = |props, ctrl_sig, declared_keys, col_meta, dnd_channel, has
 				Engine.attr("border-color", "@grid.line"),
 				Engine.attr("border-width", border_r),
 				Engine.attr("a11y-role", "column-header"),
-				Engine.attr("a11y-name", col.heading),
+				Engine.attr_s("a11y-name", col.heading),
 				Engine.attr("a11y-col-index", a11y_col_idx.to_str()),
 				Engine.attr_s("a11y-sort", sort_info_sig.map(|i| i.a11y)),
 			]
@@ -2435,9 +2437,9 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 				is_editing_sig,
 				|| match col.editor {
 					ReadOnly => render_cell_display(col, key, row, value_sig, has_tone, tone_sig, has_pres, pres_sig)
-					TextEditor({ placeholder, .. }) => render_inline_text_editor(col.heading, placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
-					NumberEditor(_) => render_inline_text_editor(col.heading, "", draft_sig, props.controller, commit_str_handler(draft_sig))
-					DateEditor({ placeholder, .. }) => render_inline_text_editor(col.heading, placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
+					TextEditor({ placeholder, .. }) => render_inline_text_editor(col.heading.lift_row(), placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
+					NumberEditor(_) => render_inline_text_editor(col.heading.lift_row(), "", draft_sig, props.controller, commit_str_handler(draft_sig))
+					DateEditor({ placeholder, .. }) => render_inline_text_editor(col.heading.lift_row(), placeholder, draft_sig, props.controller, commit_str_handler(draft_sig))
 					ChoiceEditor({ options, on_commit }) => render_inline_choice_editor(col.heading, options, value_sig, key, row, props.controller, on_commit)
 					ToggleEditor({ checked, on_toggle }) => {
 						chk_sig = checked(key, row)
@@ -2450,7 +2452,7 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 								Engine.attr("layout-gap", "6"),
 								Engine.attr("cursor", "pointer"),
 								Engine.attr("a11y-role", "checkbox"),
-								Engine.attr("a11y-name", col.heading),
+								Engine.attr_s("a11y-name", col.heading.lift_row()),
 								Engine.attr_s("a11y-checked", chk_sig.map(|on| if (on) "true" else "false")),
 								Engine.on_click(
 									on_toggle(key, row)
@@ -2590,7 +2592,7 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 	Engine.element("prim-box", $cell_attrs, [cell_content])
 }
 
-render_inline_text_editor : Str, Str, Signal(ctx, Str), Engine.Cell(st, FluentDataGrid.GridController), HandlerOf(ctx, {}) -> Elem(ctx)
+render_inline_text_editor : Signal(ctx, Str), Str, Signal(ctx, Str), Engine.Cell(st, FluentDataGrid.GridController), HandlerOf(ctx, {}) -> Elem(ctx)
 	where [ctx.store : () -> Engine.Reach(ctx, st)]
 render_inline_text_editor = |heading, placeholder, draft_sig, controller, on_commit|
 	Engine.element(
@@ -2611,7 +2613,7 @@ render_inline_text_editor = |heading, placeholder, draft_sig, controller, on_com
 			Engine.attr("border-width", "1"),
 			Engine.attr("radius", "4"),
 			Engine.attr("a11y-role", "text-input"),
-			Engine.attr("a11y-name", heading),
+			Engine.attr_s("a11y-name", heading),
 			Engine.attr("focusable", "true"),
 			Engine.on("input", Engine.handle(|text| [controller.update(|ctrl| ctrl.set_draft(text))])),
 			Engine.on("grid-commit", on_commit.from_payload_by(Engine.const({}), |_, _| {})),
@@ -2621,7 +2623,7 @@ render_inline_text_editor = |heading, placeholder, draft_sig, controller, on_com
 	)
 
 render_inline_choice_editor :
-	Str, List({ key : Str, label : Str }), Signal(Engine.ViewRow(ctx, k), Str), Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), Engine.Cell(st, FluentDataGrid.GridController), (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> HandlerOf(Engine.ViewRow(ctx, k), Str)) -> Elem(Engine.ViewRow(ctx, k))
+	Signal(ctx, Str), List({ key : Str, label : Str }), Signal(Engine.ViewRow(ctx, k), Str), Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v), Engine.Cell(st, FluentDataGrid.GridController), (Signal(Engine.ViewRow(ctx, k), k), Engine.State(Engine.ViewRow(ctx, k), v) -> HandlerOf(Engine.ViewRow(ctx, k), Str)) -> Elem(Engine.ViewRow(ctx, k))
 		where [ctx.store : () -> Engine.Reach(ctx, st)]
 render_inline_choice_editor = |heading, options, current_sig, key, row, controller, on_commit| {
 	buttons = fresh_map(
@@ -2634,7 +2636,7 @@ render_inline_choice_editor = |heading, options, current_sig, key, row, controll
 				Engine.attr("cursor", "pointer"),
 				Engine.attr_s("fill", current_sig.map(|cur| if (cur == opt.key or cur == opt.label) "@accent.default" else "@subtle.secondary")),
 				Engine.attr("a11y-role", "button"),
-				Engine.attr("a11y-name", "${heading}: ${opt.label}"),
+				Engine.attr_s("a11y-name", heading.lift_row().map(|label| "${label}: ${opt.label}")),
 				Engine.on_click(
 					on_commit(key, row)
 						.from_payload_by(Engine.const({}), |_, _| opt.key)
