@@ -1,4 +1,4 @@
-#!/usr/bin/env roc-stable
+#!/usr/bin/env roc
 app [main!] {
 	cli: platform "https://github.com/roc-lang/basic-cli/releases/download/0.28.1/7brgwR8YUqfeGrkdfF1V4GPPN7DnP7ftqub9KcrTEZtr.tar.zst",
 	roc: "0.1.0",
@@ -386,7 +386,7 @@ bundle! = |roc| {
 }
 
 check! = |roc| {
-	step!("roc-stable", ["fmt", "--check", "scripts"])?
+	step!("roc", ["fmt", "--check", "scripts"])?
 	# Pinned roc-nightly-2026-11-26-890d6c8 `roc fmt` sorts `requires` entries
 	# alphabetically, moving `grants` ahead of `[Store : st] for main` and
 	# producing syntax Roc's own parser rejects. Check every other platform module.
@@ -400,15 +400,15 @@ check! = |roc| {
 		step!(roc, ["fmt", "--check", "${test_app}/src"])?
 	}
 	for file in ["scripts/build.roc", "scripts/check_glue.roc", "scripts/models.roc", "scripts/release.roc", "scripts/release_evidence.roc", "scripts/release_notes.roc", "scripts/serve.roc", "scripts/bench.roc"] {
-		step!("roc-stable", ["test", file])?
+		step!("roc", ["test", file])?
 	}
 	# The newest reviewed notes in docs/releases, as the release workflow
 	# selects and checks them when no version is requested.
-	step!("roc-stable", ["scripts/release_notes.roc"])?
+	step!("roc", ["scripts/release_notes.roc"])?
 	# Every source component a release records: the Cargo graphs (vendored
 	# crates included), the Roc packages and their notices. This reads
 	# crates.io and GitHub, and fails where staging a release would.
-	step!("roc-stable", ["scripts/release_evidence.roc", "--", "--sources-only"])?
+	step!("roc", ["scripts/release_evidence.roc", "--", "--sources-only"])?
 	check_glue!(roc)?
 	check_pure_crates!()?
 	check_repo_hygiene!()?
@@ -527,7 +527,7 @@ test_accessibility! = |roc, options| {
 
 check_glue! = |roc| {
 	spec = Env.var_str!("ROC_WINDOWS_GLUE_SPEC") ?? "host/glue/RustGlue.roc"
-	step!("roc-stable", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
+	step!("roc", ["scripts/check_glue.roc", "--", "--roc", roc, "--spec", spec])
 }
 
 pure_crates = ["host-a11y", "host-cmd", "host-desktop", "host-handles", "host-net", "host-policy", "host-reactor", "host-scene", "host-scheduler", "host-spec-io"]

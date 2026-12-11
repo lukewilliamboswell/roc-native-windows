@@ -43,10 +43,10 @@ With Quint 0.35.0 on `PATH` or `ROC_WINDOWS_QUINT` pointing to `quint.exe`, run 
 
 ```powershell
 # Run parse, typecheck, test, and randomized simulation across all models
-roc-stable scripts/models.roc --
+roc scripts/models.roc --
 
 # Filter to specific models or override simulation bounds
-roc-stable scripts/models.roc -- --max-samples 5000 host_pump http_policy
+roc scripts/models.roc -- --max-samples 5000 host_pump http_policy
 ```
 
 Or invoke `quint` directly on a single model:

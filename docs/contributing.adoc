@@ -6,12 +6,14 @@
 Use this path to work on Win32 behaviour and test the app examples. To
 write your own app, start at xref:apps.adoc#get-started[Create and package a starter app].
 
-Install the x64 Windows builds of
+Install the x64 Windows build of
 https://github.com/lukewilliamboswell/roc-blueprint/releases/tag/0.15.0[Blueprint 0.15.0]
-and https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0].
-Put `blueprint.exe` and `roc.exe` on your PowerShell path. Pull-request CI,
-platform bundling, internal repository scripts (`scripts/*.roc`), and release
-CI all use Roc 0.1.0, the release recommended for app development. Use a platform bundle
+and put `blueprint.exe` on your PowerShell path. Blueprint fetches and
+verifies https://github.com/roc-lang/roc/releases/tag/0.1.0[Roc 0.1.0]
+for every task and puts it first on the task's path, so tasks never use
+another `roc` you have installed. Pull-request CI runs the same tasks, and
+release CI uses Roc 0.1.0 too, the release recommended for app
+development. Install Roc 0.1.0 yourself only to run apps by hand. Use a platform bundle
 built from this checkout. In a scratch directory, run `roc unbundle` on
 its raw `HASH.tar.zst` archive and copy the extracted `targets/` folder
 into `platform/` in your checkout.
