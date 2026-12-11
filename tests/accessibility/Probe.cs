@@ -1888,7 +1888,12 @@ public static class RocWindowsAccessibility
         // Windows can place owned dialogs under their owner in the UI Automation tree.
         var owner = new IntPtr(root.Current.NativeWindowHandle);
         var popup = GetLastActivePopup(owner);
-        if (popup == owner || popup == IntPtr.Zero) return null;
+        // GetLastActivePopup only reports a popup that has been active. On a
+        // desktop without input, such as Headless mode's private desktop, a
+        // new dialog may not be activated yet, so fall back to the topmost
+        // visible window the app owns.
+        if (popup == owner || popup == IntPtr.Zero) popup = TopOwnedWindow(owner);
+        if (popup == IntPtr.Zero) return null;
         try
         {
             var element = AutomationElement.FromHandle(popup);
@@ -1908,6 +1913,19 @@ public static class RocWindowsAccessibility
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetLastActivePopup(IntPtr window);
+
+    private static IntPtr TopOwnedWindow(IntPtr owner)
+    {
+        var found = IntPtr.Zero;
+        // EnumWindows walks the desktop in z-order, topmost first.
+        EnumWindows((hwnd, _) =>
+        {
+            if (!IsWindowVisible(hwnd) || GetWindow(hwnd, 4 /* GW_OWNER */) != owner) return true;
+            found = hwnd;
+            return false;
+        }, IntPtr.Zero);
+        return found;
+    }
 
     private static bool ClientAnimationsEnabled()
     {
