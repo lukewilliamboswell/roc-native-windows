@@ -157,7 +157,8 @@ jobs:
           # Build the Cmd fixture's helper binary (never checked in).
           zig cc -target x86_64-windows-gnu -Os -s tests/cmd-app/tool/progress.c -o tests/cmd-app/assets/progress.exe
 
-          for example in starter counter files http appearance tcp graphics fluent; do
+          for app in examples/*/windows.json; do
+            example="$(basename "$(dirname "$app")")"
             (cd "examples/$example" && roc ../../cli/windows.roc -- test --check)
             (cd "examples/$example" && roc ../../cli/windows.roc -- build --target x64mingw --profile dev)
             (cd "examples/$example" && roc ../../cli/windows.roc -- build --target arm64mingw --profile dev)

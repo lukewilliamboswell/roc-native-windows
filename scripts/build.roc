@@ -19,9 +19,9 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "system-monitor"]
 
-star_examples = ["starter"]
+star_examples = ["starter", "system-monitor"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
@@ -894,7 +894,7 @@ build! = |roc| {
 	# WinHTTP (`Grants.http`), one with Direct3D (`Grants.direct3d`) and one
 	# with `Cmd` (`Grants.cmd`), none of which may import TLS; and two that
 	# use `Tcp` (`Grants.tcp`), which must.
-	for example in ["starter", "http", "files", "tcp"] {
+	for example in ["starter", "http", "files", "tcp", "system-monitor"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
@@ -946,6 +946,11 @@ check_linked_features! = |path, example| {
 	for dll in ["ws2_32.dll", "secur32.dll", "crypt32.dll"] {
 		if dlls.contains(dll) != tcp {
 			return Err(UnexpectedTcpImports({ dll, path }))
+		}
+	}
+	for dll in ["iphlpapi.dll", "dxgi.dll", "pdh.dll"] {
+		if dlls.contains(dll) != (example == "system-monitor") {
+			return Err(UnexpectedDesktopImports({ name: dll, path }))
 		}
 	}
 	# Starting a process is reached only from `Grants.cmd` and

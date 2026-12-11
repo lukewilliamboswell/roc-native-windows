@@ -1810,7 +1810,7 @@ spec_screenshot_name = |name, pos|
 
 spec_locator_parts : SpecExpr -> Try(List(Str), SpecIssue)
 spec_locator_parts = |expr| {
-	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "progress-ring", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
+	kinds = ["button", "checkbox", "toggle-switch", "text-field", "text-area", "search-box", "text", "file-button", "folder-button", "file-drop-target", "image", "test-id", "combo-box", "list-box", "radio-group", "list-view", "date-picker", "time-picker", "date-field", "time-field", "data-grid", "tabs", "progress-bar", "progress-ring", "toolbar", "toolbar-button", "tree-view", "slider", "range-slider", "shader-view"]
 	match expr {
 		Form([Word("within", _), outer, inner], _) => {
 			left = spec_locator_parts(outer)?
@@ -3065,6 +3065,12 @@ expect {
 	fields = ["roc-windows-spec 1", "test", "Café", "3", "10", "5", "fill", "1", "text-field", "Title", "quoted \"text\"\n\tab"]
 	expected = fields.fold([], |bytes, field| bytes.concat(field.to_utf8()).append(0))
 	scenario.map_ok(spec_encode) == Ok(expected)
+}
+
+## Search fields retain their own locator through the native plan.
+expect {
+	plan = spec_parse("search.scm", "(test \"filter\" (steps (fill (search-box \"Find\") \"roc\")))")?
+	plan.steps.map(|step| step.fields) == [["1", "search-box", "Find", "roc"]]
 }
 
 expect spec_parse("ticks.scm", "(test \"a\" (steps (tick-interval 1000 coalesced) (tick-interval 5)))").map_ok(|scenario| scenario.steps.map(|step| (step.op, step.fields))) ==

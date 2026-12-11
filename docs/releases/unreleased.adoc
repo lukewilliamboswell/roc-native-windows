@@ -18,6 +18,8 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   `Telemetry.watch_system` for updates at intervals of 250 ms or longer.
   `Telemetry.list_processes` returns up to 2,048 processes, including
   names and IDs for processes whose resource counters Windows protects.
+  Run `blueprint run example -- system-monitor` to chart the last 60
+  samples or filter and sort the process table.
 
 * Worker tasks can open in-memory, app-private and folder-scoped SQLite
   databases with `Grants.sqlite`. `Sqlite.Db` supports typed parameters,

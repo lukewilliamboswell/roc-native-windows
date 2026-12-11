@@ -49,7 +49,7 @@ thread. Scenario windows ignore queued desktop keyboard and mouse messages,
 including while shown for recording. Use a normal app build for manual
 keyboard traversal and physical mouse capture checks.
 
-Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `text`,
+Selectors look up `button`, `checkbox`, `toggle-switch`, `text-field`, `text-area`, `search-box`, `text`,
 `file-button`, `folder-button`, `file-drop-target`, `image`, `combo-box`, `list-box`, `radio-group`, `list-view`,
 `date-field`, `time-field`, `data-grid`, `tabs`, `toolbar`, `toolbar-button`,
 `progress-bar`, `progress-ring`, `tree-view`, `slider`, `range-slider`, and `shader-view`.
@@ -352,6 +352,14 @@ In spec mode, worker scheduling and UI turns stay deterministic:
 * UI turns run synchronously on the inline turn executor rather than on the
   live `roc-engine` thread, keeping `(expect-work ...)` step attribution and
   native sync ordering repeatable across runs.
+
+Telemetry scenarios require `Grants.telemetry` and always use synthetic
+counters. Call `(advance-time 0)` to collect the first sample. CPU starts
+at 25% and increases by one percentage point every 250 ms of virtual time,
+wrapping after ten seconds. Each advance delivers at most one sample per
+watch. The process fixture contains `System`, `explorer.exe` and `roc.exe`.
+See `examples/system-monitor/tests/specs/monitor.scm` for interval, pause,
+sorting and filtering checks.
 
 Clipboard requests in a scenario use a private test clipboard.
 `(expect-clipboard N "value")` checks the successful write count and last
