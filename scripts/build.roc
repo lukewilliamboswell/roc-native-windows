@@ -81,7 +81,7 @@ RunOptions := {
 }
 
 BuildError : [
-	Usage([General, TestNative, TestNativeVerify, RunExample]),
+	Usage([General, TestNative, TestNativeVerify, TestAccessibility, RunExample]),
 	WindowsOnly([TestNative, TestAccessibility, RunExample]),
 	UnknownExample(Str),
 	UnknownTarget(Str),
@@ -120,7 +120,8 @@ BuildError : [
 
 format_build_error : BuildError -> Str
 format_build_error = |err| match err {
-	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]"
+	Usage(TestNative) => "Usage: scripts/build.roc -- test-native [--target TARGET] [--skip-expects]\n       scripts/build.roc -- test-native --target TARGET --stage DIR"
+	Usage(TestAccessibility) => "Usage: scripts/build.roc -- test-accessibility [run.ps1 options]\n       scripts/build.roc -- test-accessibility --target TARGET --stage DIR"
 	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
 	Usage(RunExample) => "Usage: scripts/build.roc -- run <name> [--dev] [--skip-host] [--target x64mingw|arm64mingw] [--config CONFIG]\nExamples: ${Str.join_with(examples, ", ")}"
 	Usage(General) => "Usage: scripts/build.roc -- check | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
@@ -187,11 +188,19 @@ dispatch! = |args, roc| match args {
 	}
 	["test-native", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
 		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.False)
+		["--target", target, "--stage", dir] => {
+			found = windows_targets.find_first(|t| t.roc == target) ? |_| Usage(TestNative)
+			stage_native!(roc, found, dir)
+		}
 		_ => Err(Usage(TestNative))
 	}
 	["test-native-verify", .. as options] => match options.drop_if(|arg| arg == "--skip-expects") {
 		[] | ["--target", "x64mingw"] | ["--target", "arm64mingw"] => test_native!(roc, options, Bool.True)
 		_ => Err(Usage(TestNativeVerify))
+	}
+	["test-accessibility", "--target", target, "--stage", dir] => {
+		found = windows_targets.find_first(|t| t.roc == target) ? |_| Usage(TestAccessibility)
+		stage_accessibility!(roc, found, dir)
 	}
 	["test-accessibility", .. as options] => test_accessibility!(roc, options)
 	["bundle"] => {
@@ -335,7 +344,7 @@ run_example! = |roc, options| {
 		}
 	}
 	if options.name == "programs" {
-		cmd_tool!({})?
+		cmd_tool!("x86_64-windows-gnu")?
 	}
 	dir = "examples/${options.name}"
 	cli_args = run_cli_args(options)
@@ -452,7 +461,7 @@ check! = |roc| {
 		(MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
 		_ => Bool.False
 	}
-	cmd_tool!({})?
+	cmd_tool!("x86_64-windows-gnu")?
 	for example in examples {
 		app_tool!(roc, "examples/${example}", ["test", "--check"])?
 		if can_fuzz and ["starter", "files"].contains(example) {
@@ -476,7 +485,10 @@ check! = |roc| {
 app_tool! = |roc, dir, args| run!(app_command!(roc, dir, args), "${dir}: ${Str.join_with(args, " ")}")
 
 app_command! = |roc, dir, args| {
-	cmd = command(roc, ["../../cli/windows.roc", "--"].concat(args))
+	# The launcher, relative to the app directory `dir` (which is relative
+	# to the repository root).
+	up = Str.repeat("../", dir.split_on("/").len())
+	cmd = command(roc, ["${up}cli/windows.roc", "--"].concat(args))
 		.cwd(Path.utf8(dir))
 		.env("ROC_WINDOWS_ROC", OsStr.from_str(roc))
 		.env("ROC_WINDOWS_STRICT", OsStr.from_str("1"))
@@ -498,7 +510,8 @@ test_native! = |roc, options, verify| {
 		Windows(_) => {}
 		_ => return Err(WindowsOnly(TestNative))
 	}
-	cmd_tool!({})?
+	native_target = if (options.contains("arm64mingw")) "aarch64-windows-gnu" else "x86_64-windows-gnu"
+	cmd_tool!(native_target)?
 	mode = if (verify) "fresh" else ""
 	for example in examples.drop_if(|name| name == "bench") {
 		spec_tool!(roc, "examples/${example}", ["test"].concat(options), mode)?
@@ -508,6 +521,85 @@ test_native! = |roc, options, verify| {
 	}
 	for test_app in test_apps {
 		spec_tool!(roc, test_app, ["test"].concat(options), mode)?
+	}
+	Ok({})
+}
+
+# Build every app's scenario executable and plans for `target` without
+# running them, into `out/scenarios/<app>`, for
+# tests/run-staged-scenarios.ps1 on a Windows machine of that architecture.
+# Works on any host OS. The apps are the ones test-native runs.
+stage_native! = |roc, target, out| {
+	cmd_tool!(target.zig)?
+	stage! = |dir, args, name| {
+		built = "${dir}/build/spec-executables/${target.roc}"
+		if Path.exists!(Path.utf8(built)) ?? Bool.False {
+			Path.delete_all!(Path.utf8(built)) ? |error| FsFailed({ action: "Could not clean ${built}", detail: Str.inspect(error) })
+		}
+		app_tool!(roc, dir, ["test"].concat(args).concat(["--stage-native", "--target", target.roc]))?
+		copy_tree!(built, "${out}/scenarios/${name}")
+	}
+	for example in examples.drop_if(|name| name == "bench") {
+		stage!("examples/${example}", [], "examples/${example}")?
+	}
+	for test_app in test_apps {
+		stage!(test_app, [], test_app)?
+	}
+	# A variant's specs get their own folder so they don't collide with the
+	# release variant's executable and plans; app-dir.txt names the app's
+	# working directory.
+	for (dir, specs, variant) in variant_specs {
+		name = "${dir}-${variant}"
+		stage!(dir, ["--config", variant, "--specs", specs], name)?
+		write_text!("${out}/scenarios/${name}/app-dir.txt", "${dir}\n")?
+	}
+	Ok({})
+}
+
+# The apps tests/accessibility/run.ps1 probes by default, in its order;
+# keep the two lists in step.
+accessibility_apps = [
+	("counter", "examples/counter"),
+	("starter", "examples/starter"),
+	("todos", "examples/todos"),
+	("files", "examples/files"),
+	("http", "examples/http"),
+	("workers", "examples/workers"),
+	("appearance", "examples/appearance"),
+	("progress", "tests/accessibility/progress"),
+	("fluent", "examples/fluent"),
+	("graphics", "examples/graphics"),
+	("virtual-grid", "tests/accessibility/virtual-grid"),
+]
+
+# Build the accessibility probe apps, and a freshly generated Reading List,
+# for `target` into `out/accessibility/<name>` for `run.ps1 -BuiltApps` on a
+# Windows machine of that architecture. Works on any host OS.
+stage_accessibility! = |roc, target, out| {
+	for (name, dir) in accessibility_apps {
+		app_tool!(roc, dir, ["build", "--target", target.roc, "--profile", "dev"])?
+		copy_tree!("${dir}/build/${target.roc}", "${out}/accessibility/${name}")?
+	}
+	generated = "build/accessibility-stage/reading-list"
+	if Path.exists!(Path.utf8(generated)) ?? Bool.False {
+		Path.delete_all!(Path.utf8(generated)) ? |error| FsFailed({ action: "Could not clean ${generated}", detail: Str.inspect(error) })
+	}
+	step!(roc, ["cli/windows.roc", "--", "init", "--platform", "platform/main.roc", generated])?
+	run!(command(roc, ["windows.roc", "--", "build", "--target", target.roc, "--profile", "dev"]).cwd(Path.utf8(generated)), "${generated}: build --target ${target.roc}")?
+	copy_tree!("${generated}/build/${target.roc}", "${out}/accessibility/fresh-starter")
+}
+
+# Copy the directory `source` into `destination`, recursively.
+copy_tree! = |source, destination| {
+	mkdir!(destination)?
+	entries = Path.list!(Path.utf8(source)) ? |error| FsFailed({ action: "Could not list ${source}", detail: Str.inspect(error) })
+	for entry in entries {
+		name = Path.filename(entry).map_ok(Path.display) ? |_| FsFailed({ action: "Could not name an entry of ${source}", detail: Path.display(entry) })
+		if Path.is_dir!(entry) ?? Bool.False {
+			copy_tree!("${source}/${name}", "${destination}/${name}")?
+		} else {
+			copy!("${source}/${name}", "${destination}/${name}")?
+		}
 	}
 	Ok({})
 }
@@ -758,7 +850,7 @@ build! = |roc| {
 	if bundle_url!().is_empty() {
 		hosts!()?
 	}
-	cmd_tool!({})?
+	cmd_tool!("x86_64-windows-gnu")?
 	for target in windows_targets {
 		# The benchmark runs only locally on x64, so it is not built for ARM64.
 		for example in examples.drop_if(|name| name == "bench" and target.roc != "x64mingw") {
@@ -875,8 +967,10 @@ check_linked_features! = |path, example| {
 # the pinned Zig. It is built here, never checked in: the output path is
 # git-ignored, and every task that checks, builds or runs the examples
 # builds it first.
-cmd_tool! = |_| {
-	step!("zig", ["cc", "-target", "x86_64-windows-gnu", "-Os", "-s", "examples/programs/tool/progress.c", "-o", "examples/programs/assets/progress.exe"])
+# The Programs example's helper tool, built for `zig_target` and never
+# checked in.
+cmd_tool! = |zig_target| {
+	step!("zig", ["cc", "-target", zig_target, "-Os", "-s", "examples/programs/tool/progress.c", "-o", "examples/programs/assets/progress.exe"])
 }
 
 pe_imports : List(U8), U64, U64 -> Try(List(Str), PeImportError)
@@ -1055,5 +1149,7 @@ run! = |cmd, label| {
 }
 
 mkdir! = |dir| Path.create_all!(Path.utf8(dir)).map_err(|error| FsFailed({ action: "Could not create ${dir}", detail: Str.inspect(error) }))
+
+write_text! = |path, text| Path.write_utf8!(Path.utf8(path), text).map_err(|error| FsFailed({ action: "Could not write ${path}", detail: Str.inspect(error) }))
 
 copy! = |source, destination| Path.copy!(Path.utf8(source), Path.utf8(destination)).map_ok(|_| {}).map_err(|error| FsFailed({ action: "Could not copy ${source} to ${destination}", detail: Str.inspect(error) }))

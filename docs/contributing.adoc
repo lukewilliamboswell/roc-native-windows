@@ -29,6 +29,19 @@ On Windows on Arm, run the x64 Blueprint and Roc binaries under Windows
 emulation and pass `--target arm64mingw` to test native ARM64 executables.
 The task runs Roc expects and the app's specs where present.
 
+To test ARM64 executables on a Windows on Arm machine without building
+there, stage them on any machine, as CI's Windows ARM64 jobs do:
+
+[source,powershell]
+----
+blueprint run test-native -- --target arm64mingw --stage C:\arm64
+blueprint run test-accessibility -- --target arm64mingw --stage C:\arm64
+----
+
+Copy the directory to the Arm machine and the checkout, then run
+`tests/run-staged-scenarios.ps1 -Directory C:\arm64\scenarios` and
+`tests/accessibility/run.ps1 -Target arm64mingw -FreshStarter -BuiltApps C:\arm64\accessibility`.
+
 For host changes on Windows, install Rustup and Zig 0.17.1. Run
 `blueprint run build` to rebuild the local link inputs and cross-build the
 examples with the Roc dev backend.
