@@ -134,8 +134,6 @@ parse_args = |args| {
 
 known_option = |name| ["--directory", "--version", "--assets", "--base-url", "--renderer", "--output", "--roc-version", "--roc-build-version"].contains(name)
 
-run! : Options => Try({}, Str)
-
 ## Text as read on any checkout: a Windows checkout may have CRLF line
 ## endings, which the notes' checks must not see.
 lf_newlines : Str -> Str
@@ -143,6 +141,7 @@ lf_newlines = |text| text.replace_each("\r\n", "\n")
 
 expect lf_newlines("= roc-native-windows 0.3.0\r\n\r\nBody\r\n") == "= roc-native-windows 0.3.0\n\nBody\n"
 
+run! : Options => Try({}, Str)
 run! = |options| {
 	names = list_names!(options.directory)?
 	version = select_version(names.keep_if(|(_, kind)| kind != Missing).map(|(name, _)| name), options.directory, options.version)?
