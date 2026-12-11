@@ -210,3 +210,43 @@ expect {
 		Err(_) => Bool.False
 	}
 }
+
+## Exact signed observations match an integer oracle, regardless of definition
+## order. The public report sees one derived value and no private inputs.
+check_report : U64 -> Bool
+check_report = |seed| {
+	a = (seed % 1_000_000).to_i128() - 500_000
+	b = ((seed // 1_000_000) % 1_000_000).to_i128() - 500_000
+	first = Evidence.Measure.{ key: "private.plan", label: "Plan", unit: "USD", period: "Q1", origin: Recorded({ unscaled: a, scale: 2 }) }
+	second = { ..first, key: "private.forecast", origin: Estimate({ unscaled: b, scale: 2 }) }
+	delta = { ..first, key: "delta", source: { reference: "private.source" }, origin: Difference({ left: second.key, right: first.key }) }
+	measures = if (seed % 2 == 0) [first, second, delta] else [delta, first, second]
+	values = Evidence.evaluate(measures) ?? crash "Valid forecast rejected"
+	obs = values.find_first(|v| v.measure.key == "delta") ?? crash "Missing derived measure"
+	if obs.amount.unscaled != b - a or obs.amount.scale != 2 or obs.basis != Estimated {
+		return Bool.False
+	}
+	prefix = ["+", "-", "=", "@", "＝", "＋", "－", "＠"].get(seed % 8) ?? crash "Invalid prefix"
+	name = "${prefix}input"
+	row = Reports.Row.{ key: "visible", label: name, values: [Number(obs.amount)] }
+	props = Reports.FreezeProps.{ title: "Scenario", revision: seed, columns: [{ key: "impact", label: "Impact", unit: "USD" }], rows: [row], sources: [{ row: "visible", column: "impact", observation: obs }] }
+	snapshot = Reports.freeze(props) ?? crash "Valid amount rejected"
+	table = Reports.table(snapshot)
+	csv = Reports.csv(snapshot)
+	wrong = { ..row, values: [Number({ unscaled: b - a + 1, scale: 2 })] }
+	table.revision == seed
+		and !table.sources.any(|source| source.any(|field| field.contains("private.")))
+		and csv.ends_with("visible,'${name},${obs.amount.to_canonical_str()}")
+		and Reports.freeze({ ..props, rows: [wrong] }) == Err(SourceMismatch("delta"))
+}
+
+expect {
+	var $seed = 0.U64
+	while $seed < 128 {
+		if !check_report($seed * 999_999_937) {
+			crash "Report lost precision or exposed hidden evidence"
+		}
+		$seed = $seed + 1
+	}
+	check_report(U64.highest)
+}
