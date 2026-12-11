@@ -183,7 +183,7 @@ focused mark, button or toggle, and `Escape` leaves the marks. On an
 interactive canvas, `+`, `-` and `0` zoom and reset the view, and
 `Ctrl+` with an arrow pans it. `KEY` is one of `ArrowLeft`, `ArrowRight`,
 `ArrowUp`, `ArrowDown`, `Home`, `End`, `PageUp`, `PageDown`, `Enter`,
-`Space`, `Escape`, `+`, `-` or `0`. It can have `Ctrl+`, `Shift+` and
+`Space`, `Escape`, `F6`, `+`, `-` or `0`. It can have `Ctrl+`, `Shift+` and
 `Alt+` prefixes, as in `"Ctrl+ArrowUp"`. Custom surfaces take only the
 navigation keys, without prefixes.
 

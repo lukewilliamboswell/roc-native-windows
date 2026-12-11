@@ -1704,7 +1704,7 @@ spec_texts = |nodes, problem| {
 ## after any `Ctrl+`, `Shift+` and `Alt+` prefixes.
 spec_key_name : Str -> Bool
 spec_key_name = |key| {
-	keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Enter", "Space", "Escape", "+", "-", "0"]
+	keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Enter", "Space", "Escape", "F6", "+", "-", "0"]
 	if keys.contains(key) {
 		Bool.True
 	} else {

@@ -2653,6 +2653,7 @@ fn scene_key(name: &str) -> Result<(host_scene::Key, host_scene::Modifiers)> {
             "Enter" => K::Enter,
             "Space" => K::Space,
             "Escape" => K::Escape,
+            "F6" => K::Named(rest.to_owned()),
             "+" | "-" | "0" => K::Character(rest.to_owned()),
             _ => {
                 let (flag, tail) = if let Some(tail) = rest.strip_prefix("Ctrl+") {
@@ -2875,6 +2876,9 @@ mod tests {
             scene_key("Enter").unwrap(),
             (K::Enter, Modifiers::default())
         );
+        let (focus, modifiers) = scene_key("Shift+F6").unwrap();
+        assert_eq!(focus, K::Named("F6".into()));
+        assert!(modifiers.shift);
         assert_eq!(scene_key("Space").unwrap().0, K::Space);
         assert_eq!(scene_key("Escape").unwrap().0, K::Escape);
         assert_eq!(scene_key("+").unwrap().0, K::Character("+".into()));
