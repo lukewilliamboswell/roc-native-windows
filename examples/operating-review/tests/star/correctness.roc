@@ -4,6 +4,7 @@ app [target] {
 	star: platform "https://github.com/lukewilliamboswell/roc-star/releases/download/0.9.0/H3eSzfPVYWLuu72sYBELu47Au5orUA34FBPBfeW88qaX.tar.zst",
 }
 import finance.Comparisons
+import finance.Evidence
 import logic.Ledger
 import star.Fuzz
 
@@ -48,6 +49,41 @@ expect {
 	Comparisons.reconcile([opening, adjustment]) == Err(Overflow("cost"))
 }
 
+## An independent integer calculation checks scale alignment and half-even
+## ties for a signed ratio. Estimates must propagate through both branches.
+evidence : U64 -> Bool
+evidence = |seed| {
+	a = (seed % 1_000_001).to_i128() - 500_000
+	b = ((seed // 1_000_001) % 1_000_001).to_i128() - 500_000
+	budget = Evidence.Measure.{ key: "budget", label: "Plan", period: "Q2", unit: "USD", origin: Recorded({ unscaled: a, scale: 1 }) }
+	forecast = { ..budget, key: "forecast", origin: Estimate({ unscaled: b, scale: 2 }) }
+	change = { ..budget, key: "change", origin: Difference({ left: "forecast", right: "budget" }) }
+	total = { ..budget, key: "total", origin: Sum(["budget", "change"]) }
+	two = { ..budget, key: "base", origin: Recorded({ unscaled: 2, scale: 2 }) }
+	half = { ..budget, key: "share", unit: "ratio", origin: Ratio({ numerator: "total", denominator: "base", scale: 0 }) }
+	inputs = if (seed % 2 == 0) [half, total, change, budget, forecast, two] else [two, budget, forecast, change, total, half]
+	out = Evidence.evaluate(inputs) ?? crash "Valid evidence rejected"
+	delta = out.find_first(|n| n.measure.key == "change") ?? crash "No difference"
+	sum = out.find_first(|n| n.measure.key == "total") ?? crash "No sum"
+	ratio = out.find_first(|n| n.measure.key == "share") ?? crash "No ratio"
+	magnitude = b.abs()
+	truncated = magnitude // 2
+	nearest = if (magnitude % 4 == 3) truncated + 1 else truncated
+	expected = if (b < 0) 0 - nearest else nearest
+	zero = { ..two, origin: Recorded({ unscaled: 0, scale: 2 }) }
+	bad = { ..budget, unit: "EUR" }
+	cycle = { ..forecast, origin: Sum(["total"]) }
+	delta.amount.unscaled == b - a * 10 and delta.amount.scale == 2 and delta.basis == Estimated
+		and sum.amount.unscaled == b and sum.amount.scale == 2 and sum.basis == Estimated
+		and ratio.amount.unscaled == expected and ratio.amount.scale == 0 and ratio.basis == Estimated
+		and out.map(|o| o.measure.key) == inputs.map(|input| input.key)
+		and Evidence.evaluate([half, total, change, budget, forecast, zero]) == Err(ZeroDenominator("share"))
+		and Evidence.evaluate([change, bad, forecast]) == Err(MismatchedUnit("change"))
+		and Evidence.evaluate([total, change, budget, cycle]) == Err(Cycle(["total", "change", "forecast", "total"]))
+}
+
+expect evidence(0) and evidence(1_000_001) and evidence(3_000_003) and evidence(U64.highest)
+
 verify : U64 -> Fuzz.Outcome
 verify = |seed| {
 	recovery = (seed % 40).to_i32_wrap() - 12
@@ -85,6 +121,9 @@ verify = |seed| {
 	}
 	if !comparison(seed) {
 		crash "Comparison lost order, observations or signed balances"
+	}
+	if !evidence(seed) {
+		crash "Derived amount, basis or dependencies disagree"
 	}
 	Fuzz.keep
 }
