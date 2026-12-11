@@ -10,7 +10,7 @@ import Ui
 ## **When to use:** Show a clip from your app's assets or a file the user
 ## picked. Windows chooses the installed decoder for the container and codec.
 ## **Where to start:** Add `Grants.video` and call `Video.view` with an
-## `AssetSource(Ui.asset("demo"))` or `FileSource(file)`. Picked files
+## `AssetSource("demo")` or `FileSource(file)`. Picked files
 ## also need `Grants.files`. See `examples/video-player` for transport controls.
 Video := [].{
 	Source : [NoVideo, FileSource(Engine.File), AssetSource(Str)]
@@ -132,7 +132,7 @@ bind_source = |key, source| {
 	prefix = ServiceWire.put_u64([], key)
 	match source {
 		NoVideo => EngineHost.service_command({ kind: 360, payload: prefix.append(0), handles: [] })
-		AssetSource(name) => EngineHost.service_command({ kind: 360, payload: ServiceWire.put_str(prefix.append(1), name), handles: [] })
+		AssetSource(name) => EngineHost.service_command({ kind: 360, payload: ServiceWire.put_str(prefix.append(1), "asset-ref:${name}"), handles: [] })
 		FileSource(file) => {
 			{ start, len, .. } = FileInternal.file_ref(file)
 			EngineHost.service_command({
