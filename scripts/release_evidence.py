@@ -114,6 +114,38 @@ def archive_notices(pkg, checksum, notices):
         notices[f"sources/{stem}.crate"] = data
 
 
+def registry_checksum(name, version):
+    lower = name.lower()
+    shard = {1: "1", 2: "2", 3: f"3/{lower[0]}"}.get(len(lower), f"{lower[:2]}/{lower[2:4]}")
+    for line in download(f"https://index.crates.io/{shard}/{lower}").decode("utf-8").splitlines():
+        entry = json.loads(line)
+        if entry["vers"] == version:
+            return entry["cksum"]
+    raise ValueError(f"{name} {version} is not in the crates.io index")
+
+
+def vendored_component(pkg, notices):
+    """Record a `[patch.crates-io]` crate vendored under host/third_party.
+
+    Its notices come from the matching crates.io release, which the vendored
+    copy patches; PATCHES.md describes the local changes.
+    """
+    name, version = pkg["name"], pkg["version"]
+    directory = Path(pkg["manifest_path"]).resolve().parent
+    relative = directory.relative_to(ROOT).as_posix()
+    checksum = registry_checksum(name, version)
+    if f"crates/{name}-{version}/Cargo.toml" not in notices:
+        archive_notices(pkg, checksum, notices)
+    patches = directory / "PATCHES.md"
+    if not patches.is_file():
+        raise ValueError(f"describe the local changes to {name} in {relative}/PATCHES.md")
+    notices[f"crates/{name}-{version}/PATCHES.md"] = patches.read_bytes()
+    return package(
+        name, version, f"{REPO}/tree/main/{relative}", pkg.get("license"), purl=f"pkg:cargo/{name}@{version}",
+        comment=f"Patched copy of the crates.io release (SHA-256 {checksum}) vendored in {relative}; PATCHES.md lists the changes.",
+    )
+
+
 def rust_graph(manifest, target, notices):
     manifest = ROOT / manifest
     cargo_lock = tomllib.loads(manifest.with_name("Cargo.lock").read_text(encoding="utf-8"))
@@ -147,6 +179,9 @@ def rust_graph(manifest, target, notices):
         name, version = pkg["name"], pkg["version"]
         if ident in workspace_members and pkg["source"] is None:
             components[ident] = package(name, version, REPO, "UPL-1.0", comment=f"Workspace crate for {target}.")
+            continue
+        if pkg["source"] is None and Path(pkg["manifest_path"]).resolve().is_relative_to(ROOT / "host/third_party"):
+            components[ident] = vendored_component(pkg, notices)
             continue
         if pkg["source"] != REGISTRY:
             raise ValueError(f"unsupported Cargo source for {name}")
