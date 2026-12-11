@@ -19,9 +19,9 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player"]
 
-star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace"]
+star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
@@ -901,7 +901,7 @@ build! = |roc| {
 	}
 	# The dev backend links every host feature. Audit optional imports in
 	# optimized apps, including a fixture that calls both launch APIs without grants.
-	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace"] {
+	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace", "music-player", "shaders", "database-browser"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
@@ -945,7 +945,7 @@ check_linked_features! = |path, example| {
 	if dlls.contains("winhttp.dll") != (example == "http") {
 		return Err(UnexpectedWinHttpImports(path))
 	}
-	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app"].contains(example) {
+	if dlls.contains("d3d11.dll") != ["files", "workers-fixture", "app", "shaders"].contains(example) {
 		return Err(UnexpectedD3dImports(path))
 	}
 	# Sockets and TLS are reached only from `Tcp` / `Grants.tcp` (D11): only the apps
@@ -965,6 +965,18 @@ check_linked_features! = |path, example| {
 	# Every app imports kernel32. Check individual functions to distinguish
 	# shared process support from the ConPTY entry points.
 	text = Str.from_utf8_lossy(bytes)
+	# Both media backends load System32 exports dynamically. An optimized
+	# binary includes only the entry points for the grants it requested.
+	for (name, granted) in [
+		("MFStartup", ["music-player", "video-player"].contains(example)),
+		("MFCreateSourceReaderFromByteStream", example == "music-player"),
+		("AvSetMmThreadCharacteristicsW", example == "music-player"),
+		("MFCreateDXGIDeviceManager", example == "video-player"),
+	] {
+		if text.contains(name) != granted {
+			return Err(UnexpectedDesktopImports({ name, path }))
+		}
+	}
 	cmd = ["native-input", "cmd-app", "terminal-workspace"].contains(example)
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
 		if text.contains(name) != cmd {

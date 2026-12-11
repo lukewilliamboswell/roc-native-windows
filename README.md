@@ -72,6 +72,7 @@ Run `blueprint run example -- NAME` in the checkout to try these apps.
 | [shaders](examples/shaders/) | Move the pointer through a field of lights, adjust a raymarched surface and compare frame rates. |
 | [system-monitor](examples/system-monitor/) | Chart CPU and memory use, then sort running programs by resource use. |
 | [terminal-workspace](examples/terminal-workspace/) | Run interactive shells in tabs, resize the console and interrupt a running command. |
+| [music-player](examples/music-player/) | Play a bundled track or a local album, then change the sound of a generated tone. |
 | [clipboard-history](examples/clipboard-history/) | Search copied items and keep the app in the notification area. |
 | [counter](examples/counter/) | Connect buttons and keyboard input to one piece of state. |
 | [tcp](examples/tcp/) | Inspect a streamed response over TLS. |
