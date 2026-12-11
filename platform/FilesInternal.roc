@@ -366,6 +366,24 @@ FilesInternal := [].{
 	## The user either confirmed a directory or dismissed the folder picker.
 	PickFolderResult : [PickedFolder(Folder), Canceled]
 
+	## Payload to write in `Files.save_file`: inline `Bytes` or UTF-8 `Text`
+	## (up to 64 MiB), or an existing `Engine.File` handle streamed off the UI thread.
+	SavePayload : [Bytes(List(U8)), Text(Str), File(Engine.File)]
+
+	## Options and payload for opening the native Windows Save As dialog.
+	SaveFileProps := {
+		suggested_name : Str,
+		filters : List(FileFilter) ?? [],
+		default_extension : [NoDefaultExtension, Extension(Str)] ?? NoDefaultExtension,
+		payload : SavePayload,
+	}
+
+	## Outcome of `Files.save_file`: the confirmed file name and byte count, or `Cancelled`.
+	SaveResult : [Saved({ name : Str, bytes_written : U64 }), Cancelled]
+
+	## Typed failures returned by `Files.save_file`.
+	SaveError : [NotPermitted, NotAllowed, TooLarge, AccessDenied, DiskFull, InvalidName, Unavailable, Refused]
+
 	## Open the native Windows file picker programmatically (for toolbar actions,
 	## menus, or keyboard shortcuts).
 	pick_files : PickFilesProps -> Engine.Ask(PickFilesResult, [Unavailable, Refused])
@@ -392,6 +410,25 @@ FilesInternal := [].{
 		},
 		read_pick_folder,
 	)
+
+	## Open the native Windows Save As dialog and write bytes, UTF-8 text, or
+	## an existing file handle to the user-chosen destination. Requires
+	## `Grants.files` and active user-gesture authority. Inline `Bytes` and
+	## `Text` payloads are capped at 64 MiB; `File` streams off the UI thread.
+	save_file : SaveFileProps -> Engine.Ask(SaveResult, SaveError)
+	save_file = |props| {
+		encoded = encode_save_file(props)
+		EngineHost.service_ask(
+			{
+				kind: save_file_kind,
+				payload: encoded.payload,
+				handles: encoded.handles,
+				policy: one_shot_policy,
+				local_refusal: if (encoded.too_large) Refused([3]) else None,
+			},
+			read_save_file,
+		)
+	}
 
 	## How a builder starts: the new file's `name`, its media `mime` type
 	## (`Auto`: the type of the file it starts from, or none), and what it
@@ -477,8 +514,20 @@ pick_files_kind = 59
 pick_folder_kind : U16
 pick_folder_kind = 60
 
+save_file_kind : U16
+save_file_kind = 65
+
+save_file_ok_tag : U16
+save_file_ok_tag = 264
+
+save_file_err_tag : U16
+save_file_err_tag = 265
+
 max_inline_write_bytes : U64
 max_inline_write_bytes = 33_554_432
+
+max_save_inline_bytes : U64
+max_save_inline_bytes = 67_108_864
 
 one_shot_policy : EngineHost.ServicePolicy
 one_shot_policy = { dispose: Cancel, supersede: Cancel, keep_current: Allow, delivery: OneShot, exclusive: 0 }
@@ -526,6 +575,8 @@ ContractError : [
 	UnknownListErrorCode(U8),
 	UnknownWriteErrorCode(U8),
 	UnknownPathErrorCode(U8),
+	UnknownSaveErrorCode(U8),
+	InvalidSavePayload,
 	ChildrenCountMismatch,
 	UnknownChildKind,
 	InvalidPathPayload,
@@ -543,6 +594,8 @@ format_contract_error = |err| match err {
 	UnknownListErrorCode(code) => "unknown folder listing error code ${code.to_str()}"
 	UnknownWriteErrorCode(code) => "unknown folder write error code ${code.to_str()}"
 	UnknownPathErrorCode(code) => "unknown path open error code ${code.to_str()}"
+	UnknownSaveErrorCode(code) => "unknown save file error code ${code.to_str()}"
+	InvalidSavePayload => "a save file reply with an empty name or trailing bytes"
 	ChildrenCountMismatch => "a children count that does not match its handles"
 	UnknownChildKind => "an unknown child kind"
 	InvalidPathPayload => "a path that is empty or not UTF-8"
@@ -607,6 +660,24 @@ decode_write_failure = |err_tag, outcome| match outcome {
 	_ => Err(UnrelatedResult)
 }
 
+encode_filters : List(U8), List(FilesInternal.FileFilter) -> List(U8)
+encode_filters = |bytes, filters| {
+	if filters.len() > 4294967295 {
+		crash "contract: file filter count exceeds wire width"
+	}
+	header = ServiceWire.put_u32(bytes, filters.len().to_u32_wrap())
+	filters.fold(
+		header,
+		|out, filter| {
+			if filter.extensions.len() > 4294967295 {
+				crash "contract: file filter extension count exceeds wire width"
+			}
+			with_label = ServiceWire.put_u32(ServiceWire.put_str(out, filter.label), filter.extensions.len().to_u32_wrap())
+			filter.extensions.fold(with_label, |acc, ext| ServiceWire.put_str(acc, ext))
+		},
+	)
+}
+
 encode_pick_files : FilesInternal.PickFilesProps -> List(U8)
 encode_pick_files = |props| {
 	multiple : U8
@@ -614,20 +685,74 @@ encode_pick_files = |props| {
 		SingleFile => 0
 		MultipleFiles => 1
 	}
-	if props.filters.len() > 4294967295 {
-		crash "contract: file filter count exceeds wire width"
+	encode_filters([multiple], props.filters)
+}
+
+encode_save_file : FilesInternal.SaveFileProps -> { payload : List(U8), handles : List(EngineHost.HostHandle), too_large : Bool }
+encode_save_file = |props| {
+	too_large = match props.payload {
+		Bytes(bytes) => bytes.len() > max_save_inline_bytes
+		Text(text) => text.to_utf8().len() > max_save_inline_bytes
+		File(_) => Bool.False
 	}
-	header = ServiceWire.put_u32([multiple], props.filters.len().to_u32_wrap())
-	props.filters.fold(
-		header,
-		|bytes, filter| {
-			if filter.extensions.len() > 4294967295 {
-				crash "contract: file filter extension count exceeds wire width"
-			}
-			with_label = ServiceWire.put_u32(ServiceWire.put_str(bytes, filter.label), filter.extensions.len().to_u32_wrap())
-			filter.extensions.fold(with_label, |out, ext| ServiceWire.put_str(out, ext))
-		},
-	)
+	if too_large {
+		return { payload: [], handles: [], too_large: Bool.True }
+	}
+	with_name = ServiceWire.put_str([], props.suggested_name)
+	with_filters = encode_filters(with_name, props.filters)
+	with_ext = match props.default_extension {
+		NoDefaultExtension => with_filters.append(0)
+		Extension(ext) => ServiceWire.put_str(with_filters.append(1), ext)
+	}
+	match props.payload {
+		Bytes(bytes) => {
+			payload = ServiceWire.put_u32(with_ext.append(0), bytes.len().to_u32_wrap()).concat(bytes)
+			{ payload, handles: [], too_large: Bool.False }
+		}
+		Text(text) => {
+			payload = ServiceWire.put_str(with_ext.append(1), text)
+			{ payload, handles: [], too_large: Bool.False }
+		}
+		File(file) => {
+			{ start, len, .. } = FileInternal.file_ref(file)
+			payload = ServiceWire.put_u64(ServiceWire.put_u64(with_ext.append(2), start), len)
+			{ payload, handles: [FileInternal.blob_handle(file)], too_large: Bool.False }
+		}
+	}
+}
+
+decode_save_error : U8 -> Try(FilesInternal.SaveError, [UnknownSaveErrorCode(U8)])
+decode_save_error = |code| match code {
+	1 => Ok(NotPermitted)
+	2 => Ok(NotAllowed)
+	3 => Ok(TooLarge)
+	4 => Ok(AccessDenied)
+	5 => Ok(DiskFull)
+	6 => Ok(InvalidName)
+	7 => Ok(Unavailable)
+	8 => Ok(Refused)
+	_ => Err(UnknownSaveErrorCode(code))
+}
+
+read_save_file : EngineHost.ServiceOutcome -> Try(FilesInternal.SaveResult, FilesInternal.SaveError)
+read_save_file = |outcome| checked("a file save", decode_save_file(outcome))
+
+decode_save_file : EngineHost.ServiceOutcome -> Try(Try(FilesInternal.SaveResult, FilesInternal.SaveError), ContractError)
+decode_save_file = |outcome| match outcome {
+	Refused => Ok(Err(Refused))
+	LocalRefused([3]) => Ok(Err(TooLarge))
+	Answered({ tag, payload: [0], handles: [] }) if tag == save_file_ok_tag => Ok(Ok(Cancelled))
+	Answered({ tag, payload: [1, .. as rest], handles: [] }) if tag == save_file_ok_tag => {
+		bytes_written = ServiceWire.get_u64(rest, 0) ? |_| Wire(ShortOperand)
+		(name, end) = ServiceWire.get_str(rest, 8) ? |err| Wire(err)
+		if end != rest.len() or name.is_empty() {
+			return Err(InvalidSavePayload)
+		}
+		Ok(Ok(Saved({ name, bytes_written })))
+	}
+	Answered({ tag, payload: [code], handles: [] }) if tag == save_file_err_tag =>
+		Ok(Err(decode_save_error(code) ? |UnknownSaveErrorCode(c)| UnknownSaveErrorCode(c)))
+	_ => Err(UnrelatedResult)
 }
 
 read_pick_files : EngineHost.ServiceOutcome -> Try(FilesInternal.PickFilesResult, [Unavailable, Refused])
@@ -1249,5 +1374,95 @@ expect {
 		\\refused: refused
 		\\missing-handle: contract
 		\\trailing-byte: contract
+	actual == expected
+}
+
+## Save file requests encode suggested name, filters, default extension, and Bytes/Text/File payloads.
+expect {
+	blob = EngineHost.handle_from_box(Box.box(0x1010009.U64))
+	file = FileInternal.blob_snapshot(blob, { name: "data.bin", mime: "application/octet-stream", size: 12 })
+	bytes_enc = encode_save_file({
+		suggested_name: "chart.png",
+		filters: [{ label: "PNG Image", extensions: ["png"] }],
+		default_extension: Extension("png"),
+		payload: Bytes([1, 2, 3]),
+	})
+	expected_bytes =
+		ServiceWire.put_str([], "chart.png")
+			|> ServiceWire.put_u32(1)
+			|> ServiceWire.put_str("PNG Image")
+			|> ServiceWire.put_u32(1)
+			|> ServiceWire.put_str("png")
+			|> List.append(1)
+			|> ServiceWire.put_str("png")
+			|> List.append(0)
+			|> ServiceWire.put_u32(3)
+			|> List.concat([1, 2, 3])
+	text_enc = encode_save_file({
+		suggested_name: "notes.txt",
+		payload: Text("hi"),
+	})
+	expected_text =
+		ServiceWire.put_str([], "notes.txt")
+			|> ServiceWire.put_u32(0)
+			|> List.append(0)
+			|> List.append(1)
+			|> ServiceWire.put_str("hi")
+	file_enc = encode_save_file({
+		suggested_name: "copy.bin",
+		payload: File(file),
+	})
+	expected_file =
+		ServiceWire.put_str([], "copy.bin")
+			|> ServiceWire.put_u32(0)
+			|> List.append(0)
+			|> List.append(2)
+			|> ServiceWire.put_u64(0)
+			|> ServiceWire.put_u64(12)
+	bytes_enc.payload == expected_bytes
+		and bytes_enc.handles.is_empty()
+		and !bytes_enc.too_large
+		and text_enc.payload == expected_text
+		and text_enc.handles.is_empty()
+		and file_enc.payload == expected_file
+		and file_enc.handles.len() == 1
+}
+
+## Save file decoder handles Saved, Cancelled, every SaveError code, local size refusal, and rejects malformed replies.
+expect {
+	saved_payload = ServiceWire.put_str(ServiceWire.put_u64([1], 4096), "series-chart.png")
+	empty_name_payload = ServiceWire.put_str(ServiceWire.put_u64([1], 10), "")
+	show = |outcome| decoded_text(
+		decode_save_file(outcome),
+		|result| match result {
+			Ok(Saved({ name, bytes_written })) => "saved:${name}:${bytes_written.to_str()}"
+			Ok(Cancelled) => "cancelled"
+			Err(err) => "err:${Str.inspect(err)}"
+		},
+	)
+	codes : List(U8)
+	codes = [1, 2, 3, 4, 5, 6, 7, 8]
+	actual =
+		\\saved: ${show(Answered({ tag: 264, payload: saved_payload, handles: [] }))}
+		\\cancelled: ${show(Answered({ tag: 264, payload: [0], handles: [] }))}
+		\\errors: ${Str.inspect(codes.map(|code| show(Answered({ tag: 265, payload: [code], handles: [] }))))}
+		\\local_too_large: ${show(LocalRefused([3]))}
+		\\refused: ${show(Refused)}
+		\\bad_empty_name: ${show(Answered({ tag: 264, payload: empty_name_payload, handles: [] }))}
+		\\bad_trailing: ${show(Answered({ tag: 264, payload: saved_payload.append(0), handles: [] }))}
+		\\bad_cancel: ${show(Answered({ tag: 264, payload: [0, 1], handles: [] }))}
+		\\bad_code: ${show(Answered({ tag: 265, payload: [99], handles: [] }))}
+		\\bad_tag: ${show(Answered({ tag: 263, payload: [0], handles: [] }))}
+	expected =
+		\\saved: saved:series-chart.png:4096
+		\\cancelled: cancelled
+		\\errors: ["err:NotPermitted", "err:NotAllowed", "err:TooLarge", "err:AccessDenied", "err:DiskFull", "err:InvalidName", "err:Unavailable", "err:Refused"]
+		\\local_too_large: err:TooLarge
+		\\refused: err:Refused
+		\\bad_empty_name: contract
+		\\bad_trailing: contract
+		\\bad_cancel: contract
+		\\bad_code: contract
+		\\bad_tag: contract
 	actual == expected
 }

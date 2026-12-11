@@ -1409,6 +1409,13 @@ spec_step = |expr| {
 		}
 		("files", _) | ("drop-files-outside", _) => spec_texts(args, "Expected a fixture path in quotes")
 		("folder", []) | ("folder", [Quoted(_, _)]) => spec_texts(args, "Expected a fixture directory in quotes")
+		("save-file-at", [Quoted(path, path_pos)]) => {
+			if path.is_empty() or path.to_utf8().contains(0) {
+				return Err(spec_error(path_pos, "Expected a nonempty save destination path without NUL"))
+			}
+			Ok([path])
+		}
+		("cancel-save-file", []) => Ok([])
 		("await-work", []) | ("clipboard-busy", []) | ("expect-exit", []) => Ok([])
 		("pointer-down", [locator, x, y]) => {
 			parts = spec_locator(locator)?
@@ -4039,7 +4046,7 @@ expect {
 expect {
 	valid = spec_parse(
 		"desktop.scm",
-		"(test \"desktop\" (setup (launch-url \"myapp://doc/1\") (launch-file \"sample.txt\")) (steps (move-window -120 40) (set-window-mode maximized) (expect-toast \"t1\" \"Due\") (expect-toast-count 1) (activate-toast \"t1\" \"open\") (dismiss-toast \"t2\" timed-out) (set-notification-status disabled-for-app) (stub-print ok 2 \"1-2\") (expect-printed \"Report\" 2 2) (expect-print-pixel 1 10 10 \"#FF0000\") (second-instance \"myapp://doc/2\") (tray-click) (tray-restart-explorer) (expect-tray-tooltip \"Ready\")))",
+		"(test \"desktop\" (setup (launch-url \"myapp://doc/1\") (launch-file \"sample.txt\")) (steps (move-window -120 40) (set-window-mode maximized) (expect-toast \"t1\" \"Due\") (expect-toast-count 1) (activate-toast \"t1\" \"open\") (dismiss-toast \"t2\" timed-out) (set-notification-status disabled-for-app) (stub-print ok 2 \"1-2\") (expect-printed \"Report\" 2 2) (expect-print-pixel 1 10 10 \"#FF0000\") (save-file-at \"out/chart.png\") (cancel-save-file) (second-instance \"myapp://doc/2\") (tray-click) (tray-restart-explorer) (expect-tray-tooltip \"Ready\")))",
 	)
 	invalid = [
 		"(test \"a\" (setup (launch-url \"\")) (steps (await-work)))",
@@ -4048,6 +4055,8 @@ expect {
 		"(test \"a\" (steps (stub-print ok 0)))",
 		"(test \"a\" (steps (expect-print-pixel 0 1 1 \"#FFFFFF\")))",
 		"(test \"a\" (steps (expect-print-pixel 1 1 1 \"red\")))",
+		"(test \"a\" (steps (save-file-at \"\")))",
+		"(test \"a\" (steps (cancel-save-file \"extra\")))",
 	]
 	valid.is_ok() and invalid.all(|source| spec_parse("desktop.scm", source).is_err())
 }

@@ -53,6 +53,7 @@ use crate::wire::{Declarations, MAX_ENV_VALUE_BYTES, Reader, service_answer};
 use crate::work::{self, Span};
 use crate::{Event, Result};
 
+pub(crate) use files::SAVE_FILE_KIND;
 pub(crate) use pickers::parse_filters;
 pub(crate) use waits::simulation_time;
 
@@ -166,6 +167,8 @@ impl Stop {
 }
 
 type NativeSave = fn(HWND, u64, u64, u64, &str) -> Result<Option<files::SaveJob>>;
+type NativeSaveAsk =
+    fn(HWND, &str, &[pickers::FileFilter], Option<&str>) -> Result<Option<pickers::Destination>>;
 type FolderList = fn(folders::ListRequest, &AtomicBool) -> Outcome;
 type FolderOpen = fn(folders::OpenRequest, &AtomicBool) -> Outcome;
 type FolderWrite = fn(folder_write::Request, &AtomicBool) -> Outcome;
@@ -189,6 +192,7 @@ struct FileOperations {
     open: fn(HWND, bool, &[pickers::FileFilter]) -> Result<Option<files::Selection>>,
     folder: fn(HWND) -> pickers::FolderChoice,
     save: NativeSave,
+    save_ask: NativeSaveAsk,
     run: fn(files::FileTask, &AtomicBool) -> Vec<u8>,
     list: FolderList,
     entries: FolderList,
@@ -221,6 +225,7 @@ fn install_files() {
                 Ok(None)
             })
         },
+        save_ask: pickers::save,
         run: files::FileTask::run,
         list: |request, stop| match request.folder.list(request.limit, &request.after, stop) {
             Ok((files, flags)) => Outcome::Folder { files, flags },
@@ -318,6 +323,15 @@ pub(crate) fn register_clipboard_for_tests() {
     install_clipboard();
 }
 
+pub(crate) struct SaveFileAskRequest {
+    owner: HWND,
+    id: u32,
+    suggested_name: String,
+    filters: Vec<pickers::FileFilter>,
+    default_extension: Option<String>,
+    payload: files::SavePayload,
+}
+
 pub(crate) enum ModalDialog {
     Open {
         owner: HWND,
@@ -348,6 +362,7 @@ pub(crate) enum ModalDialog {
         len: u64,
         name: String,
     },
+    SaveFileAsk(Box<SaveFileAskRequest>),
     SaveError {
         owner: HWND,
         message: String,
@@ -387,6 +402,17 @@ impl Drop for FileHandles {
     }
 }
 
+enum SaveFileDialogOutcome {
+    Confirmed(Box<(pickers::Destination, files::SavePayload)>),
+    Cancelled,
+    Unavailable,
+}
+
+pub(crate) struct SaveFileModalOutcome {
+    id: u32,
+    outcome: SaveFileDialogOutcome,
+}
+
 pub(crate) enum ModalOutcome {
     Files {
         node: u32,
@@ -403,6 +429,7 @@ pub(crate) enum ModalOutcome {
         owner: HWND,
         job: files::SaveJob,
     },
+    SaveFileAsk(SaveFileModalOutcome),
     Print {
         id: u32,
         job: crate::print::PreparedPrintJob,
@@ -413,10 +440,11 @@ pub(crate) enum ModalOutcome {
 
 impl ModalDialog {
     pub(crate) fn ask_id(&self) -> Option<u32> {
-        match *self {
+        match self {
             Self::OpenAsk { id, .. } | Self::FolderAsk { id, .. } | Self::Print { id, .. } => {
-                Some(id)
+                Some(*id)
             }
+            Self::SaveFileAsk(req) => Some(req.id),
             Self::Open { .. }
             | Self::Folder { .. }
             | Self::Save { .. }
@@ -429,7 +457,7 @@ impl ModalDialog {
         match self {
             Self::Open { .. } | Self::OpenAsk { .. } => "file picker",
             Self::Folder { .. } | Self::FolderAsk { .. } => "folder picker",
-            Self::Save { .. } => "Save As dialog",
+            Self::Save { .. } | Self::SaveFileAsk(_) => "Save As dialog",
             Self::SaveError { .. } => "save error message box",
             Self::Print { .. } => "print dialog",
         }
@@ -557,6 +585,32 @@ impl ModalDialog {
                 Some(job) => ModalOutcome::Save { owner, job },
                 None => ModalOutcome::Canceled,
             }),
+            Self::SaveFileAsk(req) => {
+                let SaveFileAskRequest {
+                    owner,
+                    id,
+                    suggested_name,
+                    filters,
+                    default_extension,
+                    payload,
+                } = *req;
+                let outcome = match (operations.save_ask)(
+                    owner,
+                    &suggested_name,
+                    &filters,
+                    default_extension.as_deref(),
+                ) {
+                    Ok(Some(destination)) => {
+                        SaveFileDialogOutcome::Confirmed(Box::new((destination, payload)))
+                    }
+                    Ok(None) => SaveFileDialogOutcome::Cancelled,
+                    Err(_) => SaveFileDialogOutcome::Unavailable,
+                };
+                Ok(ModalOutcome::SaveFileAsk(SaveFileModalOutcome {
+                    id,
+                    outcome,
+                }))
+            }
             Self::SaveError { .. } | Self::Print { .. } => unreachable!(),
         }
     }
@@ -645,6 +699,42 @@ fn system_options(timeout: u32, failure: fn(u8) -> Vec<u8>) -> WorkOptions {
         finish_on_cancel: false,
         unavailable: failure(system::REFUSED),
     }
+}
+
+fn save_file_options() -> WorkOptions {
+    WorkOptions {
+        timeout: 0,
+        timed_out: Vec::new(),
+        finish_on_cancel: false,
+        unavailable: files::save_file_err_answer(files::SaveFileError::Refused),
+    }
+}
+
+fn resolve_spec_save_path(
+    output_root: &Path,
+    raw_path: &str,
+) -> std::result::Result<PathBuf, files::SaveFileError> {
+    use std::path::Component;
+
+    if raw_path.is_empty() {
+        return Err(files::SaveFileError::InvalidName);
+    }
+    let candidate = Path::new(raw_path);
+    if candidate.is_absolute() {
+        return Ok(candidate.to_path_buf());
+    }
+    if candidate
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(files::SaveFileError::InvalidName);
+    }
+    let saved_root = output_root.join("saved");
+    let dest = saved_root.join(candidate);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| files::classify_save_io_error(&err))?;
+    }
+    Ok(dest)
 }
 
 /// A folder listing (`error_tag` 41 or 52) answers its own timeout and
@@ -767,6 +857,12 @@ pub(crate) struct SpecOptions {
     pub(crate) launch_files: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StubSaveFileOutcome {
+    SaveAt(String),
+    Cancel,
+}
+
 pub(crate) struct SpecState {
     pub(crate) options: SpecOptions,
     pub(crate) simulated: Simulated,
@@ -777,6 +873,7 @@ pub(crate) struct SpecState {
     pub(crate) clipboard_image_png: Vec<u8>,
     pub(crate) notifications: crate::notifications::VirtualNotificationSink,
     pub(crate) printer: crate::print::SpecPrinter,
+    pub(crate) save_file_queue: VecDeque<StubSaveFileOutcome>,
 }
 
 impl SpecState {
@@ -799,6 +896,7 @@ impl SpecState {
             clipboard_image_png: Vec::new(),
             notifications: crate::notifications::VirtualNotificationSink::default(),
             printer: crate::print::SpecPrinter::default(),
+            save_file_queue: VecDeque::new(),
         }
     }
 }
@@ -2802,6 +2900,33 @@ impl Effects {
                 }
             }
             ModalOutcome::Save { owner, job } => self.spawn_save_job(owner, job),
+            ModalOutcome::SaveFileAsk(SaveFileModalOutcome { id, outcome }) => {
+                if active == Some((id, true)) {
+                    return Ok(());
+                }
+                match outcome {
+                    SaveFileDialogOutcome::Cancelled => {
+                        self.answer(id, files::save_file_cancelled_answer());
+                    }
+                    SaveFileDialogOutcome::Unavailable => {
+                        self.answer(
+                            id,
+                            files::save_file_err_answer(files::SaveFileError::Unavailable),
+                        );
+                    }
+                    SaveFileDialogOutcome::Confirmed(confirmed) => {
+                        let (destination, payload) = *confirmed;
+                        self.spawn(id, save_file_options(), move |stop, _| {
+                            Outcome::Bytes(files::run_save_file_to_destination(
+                                payload,
+                                destination,
+                                stop,
+                            ))
+                        });
+                    }
+                }
+                Ok(())
+            }
             ModalOutcome::Print { id, job, outcome } => {
                 if active == Some((id, true)) {
                     return Ok(());
@@ -3069,6 +3194,181 @@ impl Effects {
             }
             _ => Err(format!("unsupported picker effect kind {kind}")),
         }
+    }
+
+    /// Decode a `Files.save_file` Ask (service kind 65). Enforces `Grants.files`,
+    /// active user-gesture authority, the 64 MiB inline cap, and filename rules.
+    /// In `--test` spec mode, pops the scripted `(save-file-at "path")` or
+    /// `(cancel-save-file)` response without opening a native COM dialog.
+    pub(crate) fn prepare_save_file(
+        &mut self,
+        id: u32,
+        owner: HWND,
+        has_user_gesture: bool,
+        handles: &[u64],
+        reader: &mut Reader<'_>,
+    ) -> Result<Option<ModalDialog>> {
+        let suggested_name = reader.string()?.to_owned();
+        let filter_count = reader.u32()? as usize;
+        let mut filters = Vec::new();
+        for _ in 0..filter_count {
+            let label = pickers::sanitize_label(reader.string()?);
+            let ext_count = reader.u32()? as usize;
+            let mut extensions = Vec::new();
+            for _ in 0..ext_count {
+                if let Some(ext) = pickers::sanitize_extension(reader.string()?) {
+                    extensions.push(ext);
+                }
+            }
+            if !label.is_empty() && !extensions.is_empty() {
+                filters.push(pickers::FileFilter { label, extensions });
+            }
+        }
+        let default_extension = match reader.u8()? {
+            0 => None,
+            1 => pickers::sanitize_extension(reader.string()?),
+            other => return Err(format!("invalid save_file default_extension tag {other}")),
+        };
+        enum RawPayload<'a> {
+            Bytes(&'a [u8]),
+            File { token: u64, start: u64, len: u64 },
+        }
+        let raw_payload = match reader.u8()? {
+            0 => {
+                if !handles.is_empty() {
+                    return Err("save_file Bytes payload takes no handles".into());
+                }
+                let len = reader.u32()? as usize;
+                RawPayload::Bytes(reader.raw(len)?)
+            }
+            1 => {
+                if !handles.is_empty() {
+                    return Err("save_file Text payload takes no handles".into());
+                }
+                RawPayload::Bytes(reader.string()?.as_bytes())
+            }
+            2 => {
+                if handles.len() != 1 {
+                    return Err("save_file File payload requires one file handle".into());
+                }
+                let start = reader.u64()?;
+                let len = reader.u64()?;
+                RawPayload::File {
+                    token: handles[0],
+                    start,
+                    len,
+                }
+            }
+            other => return Err(format!("invalid save_file payload tag {other}")),
+        };
+
+        if FILES.get().is_none() {
+            self.answer(
+                id,
+                files::save_file_err_answer(files::SaveFileError::NotPermitted),
+            );
+            return Ok(None);
+        }
+        if !has_user_gesture {
+            self.answer(
+                id,
+                files::save_file_err_answer(files::SaveFileError::NotAllowed),
+            );
+            return Ok(None);
+        }
+        let payload = match raw_payload {
+            RawPayload::Bytes(bytes) => {
+                if bytes.len() > files::MAX_SAVE_INLINE_BYTES {
+                    self.answer(
+                        id,
+                        files::save_file_err_answer(files::SaveFileError::TooLarge),
+                    );
+                    return Ok(None);
+                }
+                files::SavePayload::Bytes(bytes.to_vec())
+            }
+            RawPayload::File { token, start, len } => {
+                let Ok(entry) = files::resolve(token) else {
+                    self.answer(
+                        id,
+                        files::save_file_err_answer(files::SaveFileError::Unavailable),
+                    );
+                    return Ok(None);
+                };
+                if !start.checked_add(len).is_some_and(|end| end <= entry.size) {
+                    self.answer(
+                        id,
+                        files::save_file_err_answer(files::SaveFileError::Unavailable),
+                    );
+                    return Ok(None);
+                }
+                files::SavePayload::File { entry, start, len }
+            }
+        };
+        if !suggested_name.is_empty() && !valid_file_name(&suggested_name) {
+            self.answer(
+                id,
+                files::save_file_err_answer(files::SaveFileError::InvalidName),
+            );
+            return Ok(None);
+        }
+
+        if let Some(spec) = self.spec.as_mut() {
+            let outcome = spec.save_file_queue.pop_front();
+            let Some(outcome) = outcome else {
+                self.answer(
+                    id,
+                    files::save_file_err_answer(files::SaveFileError::Unavailable),
+                );
+                return Ok(None);
+            };
+            match outcome {
+                StubSaveFileOutcome::Cancel => {
+                    self.answer(id, files::save_file_cancelled_answer());
+                    return Ok(None);
+                }
+                StubSaveFileOutcome::SaveAt(raw_path) => {
+                    let output_root = spec.options.output.clone();
+                    let dest = match resolve_spec_save_path(&output_root, &raw_path) {
+                        Ok(path) => path,
+                        Err(code) => {
+                            self.answer(id, files::save_file_err_answer(code));
+                            return Ok(None);
+                        }
+                    };
+                    let Some(leaf) = dest.file_name().and_then(|n| n.to_str()) else {
+                        self.answer(
+                            id,
+                            files::save_file_err_answer(files::SaveFileError::InvalidName),
+                        );
+                        return Ok(None);
+                    };
+                    if !valid_file_name(leaf) {
+                        self.answer(
+                            id,
+                            files::save_file_err_answer(files::SaveFileError::InvalidName),
+                        );
+                        return Ok(None);
+                    }
+                    let name = leaf.to_owned();
+                    self.spawn(id, save_file_options(), move |stop, _| {
+                        Outcome::Bytes(files::run_save_file_to_path(payload, dest, name, stop))
+                    });
+                    return Ok(None);
+                }
+            }
+        }
+
+        Ok(Some(ModalDialog::SaveFileAsk(Box::new(
+            SaveFileAskRequest {
+                owner,
+                id,
+                suggested_name,
+                filters,
+                default_extension,
+                payload,
+            },
+        ))))
     }
 
     pub(crate) fn deliver_folder(
@@ -4160,6 +4460,310 @@ mod tests {
             panic!("expected spec pick_folder unavailable answer");
         };
         assert_eq!(spec_folder, service_answer(true, 80, 0, &[]));
+    }
+
+    fn encode_save_file_request(
+        suggested_name: &str,
+        filters: &[(&str, &[&str])],
+        default_ext: Option<&str>,
+        mode: u8,
+        bytes: &[u8],
+        file_range: Option<(u64, u64)>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_string(&mut out, suggested_name);
+        out.extend((filters.len() as u32).to_le_bytes());
+        for (label, exts) in filters {
+            put_string(&mut out, label);
+            out.extend((exts.len() as u32).to_le_bytes());
+            for ext in *exts {
+                put_string(&mut out, ext);
+            }
+        }
+        match default_ext {
+            None => out.push(0),
+            Some(ext) => {
+                out.push(1);
+                put_string(&mut out, ext);
+            }
+        }
+        out.push(mode);
+        match mode {
+            0 | 1 => {
+                out.extend((bytes.len() as u32).to_le_bytes());
+                out.extend(bytes);
+            }
+            2 => {
+                let (start, len) = file_range.unwrap();
+                out.extend(start.to_le_bytes());
+                out.extend(len.to_le_bytes());
+            }
+            _ => unreachable!(),
+        }
+        out
+    }
+
+    #[test]
+    fn save_file_enforces_grant_gesture_limits_and_spec_scripts() {
+        clear_files_for_test();
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+
+        let text_req = encode_save_file_request(
+            "series-chart.svg",
+            &[("SVG Vector Image", &["svg"])],
+            Some("svg"),
+            1,
+            b"<svg/>",
+            None,
+        );
+
+        // 1. Missing Grants.files -> NotPermitted (code 1).
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(20, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        assert!(reader.done());
+        let Event::Turn {
+            handler: 20,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected NotPermitted answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::NotPermitted)
+        );
+
+        // 2. Missing active user gesture -> NotAllowed (code 2).
+        install_files();
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(21, null_mut(), false, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 21,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected NotAllowed answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::NotAllowed)
+        );
+
+        // 3. Invalid suggested filename -> InvalidName (code 6).
+        let bad_name_req = encode_save_file_request("../evil.txt", &[], None, 1, b"x", None);
+        let mut reader = Reader::new(&bad_name_req);
+        assert!(
+            effects
+                .prepare_save_file(22, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 22,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected InvalidName answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::InvalidName)
+        );
+
+        // 4. Live mode queues ModalDialog::SaveFileAsk with decoded metadata.
+        let mut reader = Reader::new(&text_req);
+        let Some(ModalDialog::SaveFileAsk(req)) = effects
+            .prepare_save_file(23, null_mut(), true, &[], &mut reader)
+            .unwrap()
+        else {
+            panic!("expected queued SaveFileAsk modal dialog");
+        };
+        assert_eq!(req.id, 23);
+        let SaveFileAskRequest {
+            suggested_name,
+            filters,
+            default_extension,
+            ..
+        } = *req;
+        assert!(reader.done());
+        assert_eq!(suggested_name, "series-chart.svg");
+        assert_eq!(
+            filters,
+            vec![pickers::FileFilter {
+                label: "SVG Vector Image".into(),
+                extensions: vec!["svg".into()],
+            }]
+        );
+        assert_eq!(default_extension.as_deref(), Some("svg"));
+
+        // 5. Spec mode without scripted outcome answers Unavailable (code 7).
+        let mut spec_opts = spec_options(1);
+        let scratch = std::env::temp_dir().join(format!(
+            "roc-save-file-spec-{}-{}",
+            std::process::id(),
+            files::next_token()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        spec_opts.output = scratch.clone();
+        effects.spec = Some(SpecState::new(spec_opts));
+
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(24, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 24,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec Unavailable answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::Unavailable)
+        );
+
+        // 6. Spec mode with (cancel-save-file) answers Cancelled (tag 264, [0]).
+        effects
+            .spec_mut()
+            .unwrap()
+            .save_file_queue
+            .push_back(StubSaveFileOutcome::Cancel);
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(25, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 25,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec Cancelled answer");
+        };
+        assert_eq!(payload, files::save_file_cancelled_answer());
+
+        // 7. Spec mode with (save-file-at "exports/chart.svg") writes file on background thread.
+        effects
+            .spec_mut()
+            .unwrap()
+            .save_file_queue
+            .push_back(StubSaveFileOutcome::SaveAt("exports/chart.svg".into()));
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(26, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effects.work_settled() && Instant::now() < deadline {
+            effects.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        effects.poll();
+        let Event::Turn {
+            handler: 26,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec Saved answer");
+        };
+        assert_eq!(payload, files::save_file_saved_answer("chart.svg", 6));
+        assert_eq!(
+            std::fs::read(scratch.join("saved").join("exports").join("chart.svg")).unwrap(),
+            b"<svg/>"
+        );
+
+        // 8. Spec mode rejects traversal path with InvalidName.
+        effects
+            .spec_mut()
+            .unwrap()
+            .save_file_queue
+            .push_back(StubSaveFileOutcome::SaveAt("../escape.svg".into()));
+        let mut reader = Reader::new(&text_req);
+        assert!(
+            effects
+                .prepare_save_file(27, null_mut(), true, &[], &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let Event::Turn {
+            handler: 27,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec traversal InvalidName answer");
+        };
+        assert_eq!(
+            payload,
+            files::save_file_err_answer(files::SaveFileError::InvalidName)
+        );
+
+        // 9. Spec mode with File payload streams held file handle to disk.
+        let src_file = scratch.join("input.dat");
+        std::fs::write(&src_file, b"hello-stream-world").unwrap();
+        let entry = files::Entry::open_picked(&src_file).unwrap();
+        let mut record = Vec::new();
+        let tokens = files::mint_entries(vec![entry], &mut record).unwrap();
+        let file_req = encode_save_file_request("streamed.dat", &[], None, 2, &[], Some((6, 6)));
+        effects
+            .spec_mut()
+            .unwrap()
+            .save_file_queue
+            .push_back(StubSaveFileOutcome::SaveAt("streamed.dat".into()));
+        let mut reader = Reader::new(&file_req);
+        assert!(
+            effects
+                .prepare_save_file(28, null_mut(), true, &tokens, &mut reader)
+                .unwrap()
+                .is_none()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !effects.work_settled() && Instant::now() < deadline {
+            effects.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        effects.poll();
+        let Event::Turn {
+            handler: 28,
+            payload,
+            ..
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected spec File Saved answer");
+        };
+        assert_eq!(payload, files::save_file_saved_answer("streamed.dat", 6));
+        assert_eq!(
+            std::fs::read(scratch.join("saved").join("streamed.dat")).unwrap(),
+            b"stream"
+        );
+        files::discard_entries(tokens);
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]

@@ -151,21 +151,23 @@ up to 87 are used by core services (including 87 for `locale_info`).
 | Print (`0.4.0`) | 248–249 | Print scene and paginated print answers.
 | Single instance (`0.4.0`) | 256 | Single-instance activation answer.
 | Canvas export & copy (`0.4.0`) | 260–263 | 260–261 (`canvas_export_png`), 262–263 (`canvas_copy_image`).
-| Unassigned | 245–247, 250–255, 257–259, 264 and above |
+| Save file (`0.4.0`) | 264–265 | 264 (`files_save_file` saved/cancelled), 265 (`files_save_file` typed error).
+| Unassigned | 245–247, 250–255, 257–259, 266 and above |
 |===
 
 == Service kinds
 
-The `U16` kind of a service request. Kinds 1–23, 40–64 (including 62
-`locale_info` and 64 `canvas_copy_image`), 120 (`bind_raster`), 121
-(`bind_buffer`), 122 (`scene_scroll`), and 123 (`canvas_export_png`) are
-used by core and canvas services.
+The `U16` kind of a service request. Kinds 1–23, 40–65 (including 62
+`locale_info`, 64 `canvas_copy_image`, and 65 `files_save_file`), 120
+(`bind_raster`), 121 (`bind_buffer`), 122 (`scene_scroll`), and 123
+(`canvas_export_png`) are used by core, canvas, and file services.
 
 [cols="2,2,4",options="header"]
 |===
 | Subsystem | Range | Notes
 | Core | 1–23, 40–63, 120–122 | Includes 62 (`locale_info`), 120 (`bind_raster`), 121 (`bind_buffer`), 122 (`scene_scroll`).
 | Canvas export & copy (`0.4.0`) | 64, 123 | 64 (`canvas_copy_image`), 123 (`canvas_export_png`).
+| Save file (`0.4.0`) | 65 | 65 (`files_save_file` over COM `IFileSaveDialog`).
 | Feature registration | 124–127 |
 | Workers and waits | 128–143 |
 | Host-owned handles | 144–151 |
@@ -178,7 +180,7 @@ used by core and canvas services.
 | Print (`0.4.0`) | 216–217 | Native `PrintDlgExW` scene and paginated printing.
 | Single instance (`0.4.0`) | 224 | Single-instance activation forwarding.
 | Tray (`0.4.0`) | 232–233 | System tray commands (`quit`, `force_quit`).
-| Unassigned | 24–39, 65–119, 213–215, 218–223, 225–231, 234 and above |
+| Unassigned | 24–39, 66–119, 213–215, 218–223, 225–231, 234 and above |
 |===
 
 == Boot and declaration sections

@@ -154,7 +154,12 @@ fn show_open(
     }
 }
 
-pub(super) fn save(owner: HWND, suggested_name: &str) -> crate::Result<Option<Destination>> {
+pub(super) fn save(
+    owner: HWND,
+    suggested_name: &str,
+    filters: &[FileFilter],
+    default_extension: Option<&str>,
+) -> crate::Result<Option<Destination>> {
     let _apartment = Apartment::sta().map_err(dialog_error)?;
     // Keep the same suggested-name limit as the previous Win32 dialog.
     let name = suggested_name
@@ -163,7 +168,28 @@ pub(super) fn save(owner: HWND, suggested_name: &str) -> crate::Result<Option<De
         .take(260)
         .chain([0])
         .collect::<Vec<_>>();
-    // SAFETY: COM is initialized and the name remains live through SetFileName.
+    let wide_filters: Vec<(Vec<u16>, Vec<u16>)> = filter_specs(filters)
+        .into_iter()
+        .map(|(label, pattern)| {
+            (
+                label.encode_utf16().chain([0]).collect(),
+                pattern.encode_utf16().chain([0]).collect(),
+            )
+        })
+        .collect();
+    let specs: Vec<COMDLG_FILTERSPEC> = wide_filters
+        .iter()
+        .map(|(label, pattern)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(label.as_ptr()),
+            pszSpec: PCWSTR(pattern.as_ptr()),
+        })
+        .collect();
+    let wide_ext: Option<Vec<u16>> = default_extension
+        .and_then(sanitize_extension)
+        .map(|ext| ext.encode_utf16().chain([0]).collect());
+    // SAFETY: COM is initialized and `name`, `wide_filters`, `specs`, and
+    // `wide_ext` remain live through SetFileTypes, SetDefaultExtension,
+    // SetFileName, and Show.
     let result = unsafe {
         let dialog: IFileDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).map_err(dialog_error)?;
@@ -174,6 +200,15 @@ pub(super) fn save(owner: HWND, suggested_name: &str) -> crate::Result<Option<De
                     & !FOS_OVERWRITEPROMPT,
             )
             .map_err(dialog_error)?;
+        if !specs.is_empty() {
+            dialog.SetFileTypes(&specs).map_err(dialog_error)?;
+            dialog.SetFileTypeIndex(1).map_err(dialog_error)?;
+        }
+        if let Some(ref ext) = wide_ext {
+            dialog
+                .SetDefaultExtension(PCWSTR(ext.as_ptr()))
+                .map_err(dialog_error)?;
+        }
         dialog
             .SetFileName(PCWSTR(name.as_ptr()))
             .map_err(dialog_error)?;
@@ -262,6 +297,7 @@ fn bound_folder(dialog: &IFileDialog) -> Option<Entry> {
 pub(super) struct Destination {
     parent: Directory,
     parent_path: PathBuf,
+    name: String,
     target: Target,
 }
 
@@ -271,9 +307,10 @@ enum Target {
 }
 
 impl Destination {
-    fn bind(path: &Path) -> io::Result<Self> {
+    pub(super) fn bind(path: &Path) -> io::Result<Self> {
         let parent_path = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let leaf = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = leaf.to_string_lossy().into_owned();
         let parent = Directory::open(parent_path)?;
         let target = match parent.open_for_export(leaf) {
             Ok(file) => {
@@ -286,8 +323,13 @@ impl Destination {
         Ok(Self {
             parent,
             parent_path: parent_path.to_owned(),
+            name,
             target,
         })
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
     pub(super) fn open(&self) -> io::Result<File> {
@@ -970,5 +1012,17 @@ mod tests {
             ]
         );
         assert!(parse_filters("").is_empty());
+    }
+
+    #[test]
+    fn destination_retains_leaf_name_and_sanitizes_default_extensions() {
+        let scratch = Scratch::new();
+        let target = scratch.0.join("series-chart.png");
+        let bound = Destination::bind(&target).unwrap();
+        assert_eq!(bound.name(), "series-chart.png");
+        assert_eq!(sanitize_extension(".png"), Some("png".into()));
+        assert_eq!(sanitize_extension("svg"), Some("svg".into()));
+        assert_eq!(sanitize_extension("..bad/ext"), None);
+        assert_eq!(sanitize_extension(" "), None);
     }
 }

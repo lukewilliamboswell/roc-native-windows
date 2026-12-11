@@ -19,6 +19,13 @@ Files := [].{
 	pick_folder : {} -> Engine.Ask(PickFolderResult, [Unavailable, Refused])
 	pick_folder = FilesInternal.pick_folder
 
+	## Open the native Windows Save As dialog and write bytes, UTF-8 text, or
+	## an existing file handle to the user-chosen destination. Requires
+	## `Grants.files` and active user-gesture authority. Inline `Bytes` and
+	## `Text` payloads are capped at 64 MiB; `File` streams off the UI thread.
+	save_file : SaveFileProps -> Engine.Ask(SaveResult, SaveError)
+	save_file = FilesInternal.save_file
+
 	## Reopen a folder previously persisted with `Folder.bookmark`. Requires `Grants.files`.
 	open_bookmark : Bookmark -> Engine.Ask(Folder, BookmarkError)
 	open_bookmark = FilesInternal.open_bookmark
@@ -68,6 +75,19 @@ Files := [].{
 
 	## The user either confirmed a directory or dismissed the folder picker.
 	PickFolderResult : FilesInternal.PickFolderResult
+
+	## Payload to write in `Files.save_file`: inline `Bytes` or UTF-8 `Text`
+	## (up to 64 MiB), or an existing `Engine.File` handle streamed off the UI thread.
+	SavePayload : FilesInternal.SavePayload
+
+	## Options and payload for opening the native Windows Save As dialog.
+	SaveFileProps : FilesInternal.SaveFileProps
+
+	## Outcome of `Files.save_file`: the confirmed file name and byte count, or `Cancelled`.
+	SaveResult : FilesInternal.SaveResult
+
+	## Typed failures returned by `Files.save_file`.
+	SaveError : FilesInternal.SaveError
 
 	## Result of a folder picker button (`FolderChosen(Folder)` or `FolderRefused(FolderFailure)`).
 	FolderSelection : FilesInternal.FolderSelection
@@ -144,4 +164,25 @@ Files := [].{
 	## operation answers some of them, so `?` gathers exactly the ones a
 	## job's code can meet; this names them all, for a task's error type.
 	BuildError : FileInternal.BuildError
+}
+
+## `Files.save_file` emits service kind 65 with encoded name, filters, extension, and payload.
+expect {
+	png_ok = match Files.save_file({
+		suggested_name: "series-chart.png",
+		filters: [{ label: "PNG Image", extensions: ["png"] }],
+		default_extension: Extension("png"),
+		payload: Bytes([0x89, 0x50, 0x4E, 0x47]),
+	}).sent() {
+		ServiceRequest(req) => req.kind() == 65 and !req.payload().is_empty()
+		_ => Bool.False
+	}
+	text_ok = match Files.save_file({
+		suggested_name: "export.csv",
+		payload: Text("a,b\n1,2\n"),
+	}).sent() {
+		ServiceRequest(req) => req.kind() == 65 and !req.payload().is_empty()
+		_ => Bool.False
+	}
+	png_ok and text_ok
 }

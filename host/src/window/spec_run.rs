@@ -1025,6 +1025,19 @@ impl App {
                 Ok(())
             }
             ("second-instance", args) => self.spec_second_instance(args),
+            ("save-file-at", [path]) => {
+                self.effects.spec_mut()?.save_file_queue.push_back(
+                    crate::effects::StubSaveFileOutcome::SaveAt((*path).to_owned()),
+                );
+                Ok(())
+            }
+            ("cancel-save-file", []) => {
+                self.effects
+                    .spec_mut()?
+                    .save_file_queue
+                    .push_back(crate::effects::StubSaveFileOutcome::Cancel);
+                Ok(())
+            }
             ("folder", []) => Ok(()),
             ("folder", [name]) => self.spec_folder(name),
             ("clipboard-busy", []) => {

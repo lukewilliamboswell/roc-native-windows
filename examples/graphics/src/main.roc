@@ -10,6 +10,7 @@ import pf.Canvas
 import pf.Charts
 import pf.Dashboard
 import pf.Engine exposing [Elem, HandlerOf, Signal]
+import pf.Files
 import pf.Format
 import pf.GeoMap
 import pf.Grants
@@ -19,12 +20,17 @@ import pf.Ui
 main : Engine.Program(_)
 main = Engine.program_store({}, |_| store, |_| view())
 
-grants = Grants.use([Grants.clipboard, Grants.print])
+grants = Grants.use([Grants.clipboard, Grants.files, Grants.print])
 
 ExportAction : [Idle, ExportSeriesPng, PrintSeriesScene]
 
 initial_export_action : ExportAction
 initial_export_action = Idle
+
+SaveRequest : [NoSave, SaveSeriesPng(List(U8)), SaveSeriesSvg(Str)]
+
+initial_save_request : SaveRequest
+initial_save_request = NoSave
 
 initial_crosshair : Charts.Core.CrosshairState
 initial_crosshair = NoCrosshair
@@ -46,6 +52,8 @@ store = Engine.store(
 		series_brush: Engine.cell(initial_brush),
 		export_seq: Engine.cell(0.U64),
 		export_action: Engine.cell(initial_export_action),
+		save_seq: Engine.cell(0.U64),
+		save_request: Engine.cell(initial_save_request),
 		export_status: Engine.cell("Ready to export PNG, SVG, or print"),
 		export_state: Engine.cell("idle"),
 		graph_view: Engine.cell(Canvas.viewport_rest),
@@ -115,6 +123,10 @@ view = || {
 		cells.export_action.signal(),
 		|seq, act| (seq, act),
 	)
+	save_req = cells.save_seq.signal().map2(
+		cells.save_request.signal(),
+		|seq, req| (seq, req),
+	)
 	Ui.window(
 		{
 			appearance: Engine.const(design.appearance),
@@ -146,17 +158,62 @@ view = || {
 					},
 					Engine.react(
 						|_, res| match res {
-							Ok(png_bytes) => {
-								size_label = Format.bytes(png_bytes.len(), { decimals: 1 })
-								[
-									cells.export_status.set("PNG exported (${size_label})"),
-									cells.export_state.set("png-ok"),
-								]
-							}
+							Ok(png_bytes) => [
+								cells.save_request.set(SaveSeriesPng(png_bytes)),
+								cells.save_seq.update(|n| n + 1),
+							]
 							Err(err) => [
 								cells.export_status.set("PNG export failed: ${Str.inspect(err)}"),
 								cells.export_state.set("png-err"),
 							]
+						},
+					),
+				),
+				Engine.watch(
+					save_req,
+					|(seq, req)| match req {
+						SaveSeriesPng(png_bytes) if seq > 0 => [
+							Files.save_file({
+								suggested_name: "series-chart.png",
+								filters: [{ label: "PNG Image", extensions: ["png"] }],
+								default_extension: Extension("png"),
+								payload: Bytes(png_bytes),
+							}),
+						]
+						SaveSeriesSvg(svg) if seq > 0 => [
+							Files.save_file({
+								suggested_name: "series-chart.svg",
+								filters: [{ label: "SVG Vector Image", extensions: ["svg"] }],
+								default_extension: Extension("svg"),
+								payload: Text(svg),
+							}),
+						]
+						_ => []
+					},
+					Engine.react(
+						|(_, req), res| {
+							kind = match req {
+								SaveSeriesPng(_) => "png"
+								SaveSeriesSvg(_) => "svg"
+								NoSave => "export"
+							}
+							match res {
+								Ok(Saved({ name, bytes_written })) => {
+									size_label = Format.bytes(bytes_written, { decimals: 1 })
+									[
+										cells.export_status.set("Saved ${name} (${size_label})"),
+										cells.export_state.set("${kind}-ok"),
+									]
+								}
+								Ok(Cancelled) => [
+									cells.export_status.set("Export cancelled"),
+									cells.export_state.set("${kind}-cancelled"),
+								]
+								Err(err) => [
+									cells.export_status.set("Export failed: ${Str.inspect(err)}"),
+									cells.export_state.set("${kind}-err"),
+								]
+							}
 						},
 					),
 				),
@@ -357,10 +414,9 @@ series_page = || {
 		viewport,
 		|v, _| {
 			svg = Charts.Core.emit_svg(Series.vector_scene(v), {})
-			size_label = Format.bytes(svg.to_utf8().len(), { decimals: 1 })
 			[
-				cells.export_status.set("SVG exported (${size_label})"),
-				cells.export_state.set("svg-ok"),
+				cells.save_request.set(SaveSeriesSvg(svg)),
+				cells.save_seq.update(|n| n + 1),
 			]
 		},
 	)

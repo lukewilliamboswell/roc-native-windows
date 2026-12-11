@@ -193,8 +193,13 @@ struct App {
     /// A deferred turn changed the tree since the last native sync.
     unsynced: bool,
     /// Nesting depth of user-initiated gesture turns (click, key, pointer-up,
-    /// a11y action), used to authorize clipboard image copy requests (kind 64).
+    /// a11y action), used to authorize clipboard image copy (kind 64) and
+    /// `Files.save_file` (kind 65) requests.
     user_gesture_depth: u32,
+    /// One-shot compute/export effect IDs started inside a user gesture turn
+    /// (such as `Canvas.export_png` or worker jobs) whose completion turn
+    /// inherits transient user-gesture authority for chained saves.
+    gesture_effect_ids: HashSet<u32>,
     pump_armed: bool,
     idle_ticks: u8,
     /// Names disproportionate syncs in a running app; see `sentry_enabled`.
@@ -281,6 +286,7 @@ impl App {
             display_settings,
             unsynced: false,
             user_gesture_depth: 0,
+            gesture_effect_ids: HashSet::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: sentry_enabled(driven).then(Sentry::default),
@@ -469,12 +475,19 @@ impl App {
         }
         let observe_turn_id = turn_scope.as_ref().map_or(0, recording::TurnScope::id);
         let turn_start_focus = self.dirty.focus_counter();
+        let inherited_gesture = matches!(
+            &queued.event,
+            Event::Turn { node, handler, .. }
+                if *node == EFFECT_NODE && self.gesture_effect_ids.remove(handler)
+        );
+        let user_gesture = queued.user_gesture || inherited_gesture;
         self.pump_state = PumpState::InFlight;
         self.in_flight = Some(InFlightMeta {
             turn_scope,
             dirty_clear: queued.dirty_clear,
             turn_start_focus,
             is_remote,
+            user_gesture,
         });
 
         #[cfg(test)]
@@ -536,6 +549,9 @@ impl App {
             }
         }
 
+        if meta.user_gesture {
+            self.user_gesture_depth += 1;
+        }
         let result = (|| -> Result<()> {
             let bytes = completion.output?;
             if let Some((key, seq)) = meta.dirty_clear {
@@ -545,6 +561,9 @@ impl App {
             self.dirty.clear_inflight_untracked();
             Ok(())
         })();
+        if meta.user_gesture {
+            self.user_gesture_depth = self.user_gesture_depth.saturating_sub(1);
+        }
 
         self.pump_state = PumpState::Idle;
         result
@@ -766,6 +785,7 @@ impl App {
             match opcode {
                 14 => {
                     let id = reader.u32()?;
+                    self.gesture_effect_ids.remove(&id);
                     self.effects.cancel(id);
                     self.dialogs.retain(|dialog| dialog.ask_id() != Some(id));
                 }
@@ -825,7 +845,25 @@ impl App {
                         {
                             self.queue_dialog(dialog)?;
                         }
+                    } else if kind == crate::effects::SAVE_FILE_KIND {
+                        let owner = self
+                            .surface
+                            .handle(self.surface.selected())
+                            .or_else(|| self.surface.legacy_handle())
+                            .unwrap_or(null_mut());
+                        if let Some(dialog) = self.effects.prepare_save_file(
+                            id,
+                            owner,
+                            self.user_gesture_depth > 0,
+                            &handles,
+                            &mut body,
+                        )? {
+                            self.queue_dialog(dialog)?;
+                        }
                     } else if kind == crate::effects::CANVAS_EXPORT_PNG_KIND {
+                        if self.user_gesture_depth > 0 {
+                            self.gesture_effect_ids.insert(id);
+                        }
                         self.handle_canvas_export_png(id, &handles, &mut body)?;
                     } else if kind == crate::effects::CANVAS_COPY_IMAGE_KIND {
                         self.handle_canvas_copy_image(id, &handles, &mut body)?;
@@ -857,6 +895,9 @@ impl App {
                             self.queue_dialog(dialog)?;
                         }
                     } else {
+                        if self.user_gesture_depth > 0 && matches!(kind, 8 | 11 | 13) {
+                            self.gesture_effect_ids.insert(id);
+                        }
                         self.effects
                             .start(id, kind, progress_ms, &handles, &mut body)?;
                     }
@@ -1520,14 +1561,12 @@ impl App {
                     | "mark-click"
                     | "mark-press"
             );
-            if is_gesture {
-                self.user_gesture_depth += 1;
-            }
-            let result = self.deliver(turn);
-            if is_gesture {
-                self.user_gesture_depth = self.user_gesture_depth.saturating_sub(1);
-            }
-            result?;
+            let queued = if is_gesture {
+                QueuedEvent::gesture(turn)
+            } else {
+                QueuedEvent::plain(turn)
+            };
+            self.enqueue_and_step(queued)?;
             self.drain_private()?;
         }
         Ok(())
@@ -3887,6 +3926,7 @@ mod turn_tests {
             display_settings: DisplaySettings::new(),
             unsynced: false,
             user_gesture_depth: 0,
+            gesture_effect_ids: HashSet::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -5119,6 +5159,7 @@ mod turn_tests {
             display_settings: DisplaySettings::new(),
             unsynced: false,
             user_gesture_depth: 0,
+            gesture_effect_ids: HashSet::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,
@@ -6929,6 +6970,7 @@ mod turn_tests {
             display_settings: DisplaySettings::new(),
             unsynced: false,
             user_gesture_depth: 0,
+            gesture_effect_ids: HashSet::new(),
             pump_armed: true,
             idle_ticks: 0,
             sentry: None,

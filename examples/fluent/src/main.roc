@@ -7,6 +7,8 @@ import pf.Canvas
 import pf.Charts
 import pf.Dashboard
 import pf.Engine exposing [Elem, Signal]
+import pf.Files
+import pf.Format
 import pf.Forms
 import pf.Grants
 import pf.Tray
@@ -182,6 +184,9 @@ store = Engine.store(
 				pins: Dict.empty().insert("component", PinLeft),
 			}),
 		),
+		csv_export_seq: Engine.cell(0.U64),
+		csv_export_payload: Engine.cell(""),
+		csv_export_status: Engine.cell("Export table rows as CSV."),
 		priority_queue: Engine.cell(GalleryData.initial_queue),
 		queue_status: Engine.cell("Drag rows or use buttons to reorder palette priority."),
 		anchored_open: Engine.cell(Bool.False),
@@ -463,6 +468,31 @@ view = |initial_bp| {
 					cells.quit_requested.signal(),
 					|requested| if (requested) [Engine.command(Tray.quit({}))] else [],
 					Engine.ignore({}),
+				),
+				Engine.watch(
+					cells.csv_export_seq.signal().map2(cells.csv_export_payload.signal(), |seq, csv| (seq, csv)),
+					|(seq, csv)| if seq > 0 {
+						[
+							Files.save_file({
+								suggested_name: "component-metrics.csv",
+								filters: [{ label: "CSV Spreadsheet", extensions: ["csv"] }],
+								default_extension: Extension("csv"),
+								payload: Text(csv),
+							}),
+						]
+					} else {
+						[]
+					},
+					Engine.react(
+						|_, res| match res {
+							Ok(Saved({ name, bytes_written })) => {
+								size_label = Format.bytes(bytes_written, { decimals: 1 })
+								[cells.csv_export_status.set("Saved ${name} (${size_label})")]
+							}
+							Ok(Cancelled) => [cells.csv_export_status.set("Export cancelled")]
+							Err(err) => [cells.csv_export_status.set("Export failed: ${Str.inspect(err)}")]
+						},
+					),
 				),
 				Dashboard.auto_dismiss_toasts(cells.toasts.signal(), |q| [cells.toasts.set(q)]),
 				Ui.announce(cells.announcement.signal()),
@@ -2090,6 +2120,29 @@ collections_page = || {
 				"Editable DataGrid",
 				"Virtualized DataGrid with PinLeft Component column, multi-sort, CustomCell coverage bars, inline Score editing, and sticky totals.",
 				[
+					Ui.hstack(
+						{ spacing: 10, align: Center, justify: SpaceBetween },
+						[
+							Ui.text_with(cells.csv_export_status.signal(), design.caption),
+							Ui.button(
+								"Export CSV...",
+								{
+									on_press: Engine.handle_by(
+										cells.metrics.signal(),
+										|tbl, _| {
+											rows = tbl.to_list().map(|entry| entry.row)
+											[
+												cells.csv_export_payload.set(GalleryData.metrics_to_csv(rows)),
+												cells.csv_export_seq.update(|n| n + 1),
+											]
+										},
+									),
+									emphasis: Subtle,
+									icon: Engine.const(IconGlyph(Download)),
+								},
+							),
+						],
+					),
 					Ui.data_grid({
 						label: "Component quality metrics",
 						controller: cells.metrics_grid,

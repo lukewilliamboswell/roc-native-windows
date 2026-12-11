@@ -739,7 +739,27 @@ GalleryData := [].{
 		y: 120.0,
 		value: "42 tokens",
 	}
+
+	## Serialize DataGrid metric rows to RFC 4180 CSV for disk export.
+	metrics_to_csv : List(MetricRow) -> Str
+	metrics_to_csv = |rows| {
+		var $lines = ["Component,Category,Score,Coverage,Health"]
+		for row in rows {
+			line = "${csv_cell(row.component)},${csv_cell(row.group)},${row.score.to_str()},${csv_cell(row.coverage)},${csv_cell(health_label(row.score))}"
+			$lines = $lines.append(line)
+		}
+		"${Str.join_with($lines, "\n")}\n"
+	}
 }
+
+csv_cell : Str -> Str
+csv_cell = |value|
+	if value.contains(",") or value.contains("\"") or value.contains("\n") or value.contains("\r") {
+		escaped = Str.join_with(value.split_on("\""), "\"\"")
+		"\"${escaped}\""
+	} else {
+		value
+	}
 
 rgb : U8, U8, U8 -> Ui.Rgb
 rgb = |red, green, blue| { red, green, blue }
@@ -865,3 +885,11 @@ expect GalleryData.format_demo_readouts("en-US").compact_val == "1.5M"
 expect GalleryData.format_demo_readouts("en-US").currency_val == "$84,250.75"
 expect GalleryData.format_demo_readouts("de-DE").currency_val == "84.250,75 €"
 expect GalleryData.palette_commands.len() == 20
+
+## CSV export formats DataGrid rows with header and RFC 4180 quoting.
+expect {
+	csv = GalleryData.metrics_to_csv([
+		{ id: 1, component: "Button, Primary", group: "Input", score: 95, coverage: "98%", coverage_pct: 98, feedback: Clear },
+	])
+	csv == "Component,Category,Score,Coverage,Health\n\"Button, Primary\",Input,95,98%,Excellent\n"
+}
