@@ -7,7 +7,7 @@ A Roc app describes a view and how events change its state. The
 Roc Signals engine owns the reactive state and emits incremental
 commands. The Rust host applies those commands to a retained scene of
 composable `prim-*` primitives (`SceneHost`) rendered onto the window's
-single DirectComposition surface (with a GDI fallback) and owned popup
+root DirectComposition surface (with a GDI fallback) and owned popup
 overlays (`OverlayBridge`). It translates Win32 input and UI Automation
 notifications into Roc events on the window thread.
 
@@ -46,8 +46,13 @@ Windows Imaging Component decodes bounded images off the window thread.
 The image worker resamples large images to their display size and keeps
 the immutable source available for shader input. A separate Direct3D 11
 worker retains textures and coalesces pending changes for each view.
-It reads back the committed frame for compositing in the view surface.
-Screenshots and recordings use that same frame.
+For static views it reads back the committed frame for compositing in the
+scene. For animated views the worker renders directly into a flip-model
+swapchain. A child visual follows the node's position and ancestor clips.
+Pointer events update one atomic sample. The shader reads it on the
+render thread, so moving the pointer alone requires no Roc event.
+Scenarios step the clock explicitly and read back each requested frame
+for screenshots and pixel assertions.
 
 [#incremental-sync]
 === Incremental sync

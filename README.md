@@ -1,6 +1,6 @@
 # roc-native-windows
 
-Build native Windows desktop apps in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) connects application state to pure-Roc Fluent 2 controls, and a Rust host renders each window onto a single DirectComposition surface with Windows UI Automation.
+Build native Windows desktop apps in Roc. [Roc Signals](https://github.com/lukewilliamboswell/roc-signals) connects application state to pure-Roc Fluent 2 controls, and a Rust host presents the scene through DirectComposition and exposes it to Windows UI Automation.
 
 The platform targets Windows x64 and ARM64. See the [Windows validation checklist](docs/contributing.adoc#windows-handoff) for the native test coverage and remaining checks.
 
@@ -64,11 +64,20 @@ Select a recording to open its example folder. [Run the examples on Windows](doc
   </tr>
 </table>
 
-More examples in [`examples/`](examples/): [**Counter**](examples/counter/) and [**TCP**](examples/tcp/).
+Run `blueprint run example -- NAME` in the checkout to try these apps.
+
+| Name | What to try |
+| --- | --- |
+| [database-browser](examples/database-browser/) | Explore a 50,000-row sample, cancel a query and export a page of results. |
+| [shaders](examples/shaders/) | Move the pointer through a field of lights, adjust a raymarched surface and compare frame rates. |
+| [system-monitor](examples/system-monitor/) | Chart CPU and memory use, then sort running programs by resource use. |
+| [clipboard-history](examples/clipboard-history/) | Search copied items and keep the app in the notification area. |
+| [counter](examples/counter/) | Connect buttons and keyboard input to one piece of state. |
+| [tcp](examples/tcp/) | Inspect a streamed response over TLS. |
 
 ## Architecture
 
-`roc-native-windows` splits UI into three testable layers: pure Roc Fluent 2 controls built from eight primitives, a portable Rust scene and accessibility engine, and a native Windows host presenting each window on a single DirectComposition surface with Windows UI Automation and Mica/Acrylic backdrops. See the [architecture guide](docs/architecture.adoc) for the full design.
+`roc-native-windows` splits UI into three testable layers: pure Roc Fluent 2 controls built from eight primitives, a portable Rust scene and accessibility engine, and a native Windows host presenting the scene through DirectComposition with Windows UI Automation and Mica/Acrylic backdrops. See the [architecture guide](docs/architecture.adoc) for the full design.
 
 ```mermaid
 flowchart LR

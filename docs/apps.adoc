@@ -405,6 +405,9 @@ isolation, and threat model.
 | `Grants.http({ origins })` | Native HTTP requests (`Engine.http`) to exactly the origins listed.
 | `Grants.image_codecs` | PNG, JPEG, and BMP assets and selected file decoding.
 | `Grants.notifications({ app_id })` | Native Windows 11 toast notifications (`Notifications`) under the declared AppUserModelID (`app_id`, 2 to 4 dot-separated ASCII segments such as `"Acme.Notebook"`). See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
+| `Grants.pty` | Running interactive console programs with `Pty.spawn!` and `Grants.workers`. Every dependency can run arbitrary programs as the current user.
+| `Grants.sqlite` | Using SQLite in worker tasks. Open a private or in-memory database, or pass a file or folder handle to the job.
+| `Grants.telemetry` | Sampling resource counters and listing running programs. Process names are visible to dependencies.
 | `Grants.print` | User-confirmed native Windows printing (`Print`) via `PrintDlgExW`. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
 | `Grants.single_instance({ app_id })` | Single running instance per user session for `app_id` (`SingleInstance`), forwarding subsequent custom-scheme URLs and Explorer-opened files to the primary instance. See xref:guide-desktop-integration.adoc#desktop-integration[Desktop integration].
 | `Grants.taskbar` | Progress on the Windows taskbar button.
