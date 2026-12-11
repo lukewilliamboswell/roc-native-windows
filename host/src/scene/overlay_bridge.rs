@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
-use host_scene::{A11yAnnouncement, NodeId};
+use host_scene::{A11yAnnouncement, A11yRole, NodeId};
 use windows::Win32::UI::Accessibility::IRawElementProviderSimple;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -50,7 +50,7 @@ use super::{BackdropEnvironment, OverlayBackdrop, PlacedOverlay, choose_backdrop
 use super::{
     DismissReason, OVERLAY_EVENTS, OverlayEvent, OverlayId, OverlayKind, OverlayPlacement,
     OverlayRect, OverlayRequest, OverlayStack, PlacementMetrics, TooltipController, TooltipTiming,
-    TooltipTrigger, TooltipUpdate, is_overlay_window, owner_client_screen_rect,
+    TooltipTrigger, TooltipUpdate, is_overlay_window, monitor_work_area, owner_client_screen_rect,
     tooltip_key_keeps_open,
 };
 
@@ -478,12 +478,22 @@ fn owner_client_dip(owner: HWND, scale: f32) -> Option<(f32, f32)> {
     ))
 }
 
+fn work_area_dip(anchor: OverlayRect, metrics: PlacementMetrics, scale: f32) -> Option<(f32, f32)> {
+    let work = monitor_work_area(anchor).ok()?;
+    let safe_scale = scale.max(0.25);
+    let margin = (metrics.margin_dip.max(0) * 2) as f32;
+    let w = (work.width() as f32 / safe_scale - margin).max(1.0);
+    let h = (work.height() as f32 / safe_scale - margin).max(1.0);
+    Some((w, h))
+}
+
 fn measure_overlay_dip(
     host: &mut SceneHost,
     node: &WireNode,
     spec: &WireOverlaySpec,
     metrics: PlacementMetrics,
     owner_client: Option<(f32, f32)>,
+    work_area: Option<(f32, f32)>,
 ) -> (f32, f32) {
     let (default_w, default_h) = default_measure_bounds(spec.kind);
     let max_w = spec
@@ -496,12 +506,22 @@ fn measure_overlay_dip(
         None
     };
 
+    // Unconstrained flyouts (such as wide multi-pane pickers like DateRangePicker)
+    // measure up to the monitor work area width/height instead of clipping at
+    // 456 DIP; flyouts that declare explicit `layout-max-w` / `overlay-max-w`
+    // still honor their declared cap.
+    let (fallback_w, fallback_h) = if spec.kind == OverlayKind::Flyout {
+        work_area.unwrap_or((960.0, default_h))
+    } else {
+        (default_w, default_h)
+    };
+
     let mut avail_w = parse_px_attr(node.attr("layout-w"))
         .or(max_w)
-        .unwrap_or(default_w);
+        .unwrap_or(fallback_w);
     let mut avail_h = parse_px_attr(node.attr("layout-h"))
         .or(max_h)
-        .unwrap_or(default_h);
+        .unwrap_or(fallback_h);
     if let Some((cw, ch)) = dialog_clamp {
         avail_w = avail_w.min(cw);
         avail_h = avail_h.min(ch);
@@ -725,6 +745,21 @@ fn focus_initial_overlay_node(
         let _ = host.focus_node_or_first(NodeId(af_key as u64));
         if host.scene().focused().is_some() {
             return;
+        }
+    }
+    if kind == OverlayKind::Menu {
+        let order = host.scene().focusable_order();
+        // Focus the first enabled `MenuItem` inside the menu rather than the
+        // outer `hosted_menu_panel` wrapper.
+        if let Some(&menu_item) = order.iter().find(|&&id| {
+            host.scene().node(id).is_some_and(|node| {
+                !node.is_effectively_disabled() && node.a11y.role == Some(A11yRole::MenuItem)
+            })
+        }) {
+            let _ = host.focus_node_or_first(menu_item);
+            if host.scene().focused().is_some() {
+                return;
+            }
         }
     }
     if kind == OverlayKind::Dialog {
@@ -1100,8 +1135,15 @@ impl OverlayBridge {
                     let anns = host.take_pending_announcements();
                     prepare_overlay_root_for_measure(&mut host, wire_node, key);
                     let owner_client = owner_client_dip(self.owner_hwnd, scale);
-                    let size =
-                        measure_overlay_dip(&mut host, wire_node, &spec, metrics, owner_client);
+                    let work_area = work_area_dip(anchor, metrics, scale);
+                    let size = measure_overlay_dip(
+                        &mut host,
+                        wire_node,
+                        &spec,
+                        metrics,
+                        owner_client,
+                        work_area,
+                    );
                     pin_overlay_root_to_viewport(&mut host, key);
                     (size, a11y, anns)
                 };
@@ -1156,6 +1198,7 @@ impl OverlayBridge {
             request.anchor_node = find_anchor_wire_key(tree, key).map(|k| NodeId(k as u64));
 
             let owner_client = owner_client_dip(self.owner_hwnd, scale);
+            let work_area = work_area_dip(anchor, metrics, scale);
             let id = self
                 .stack
                 .open_measured(&request, |host| {
@@ -1167,7 +1210,14 @@ impl OverlayBridge {
                         focus_initial_overlay_node(host, tree, key, spec.kind);
                     }
                     prepare_overlay_root_for_measure(host, wire_node, key);
-                    let size = measure_overlay_dip(host, wire_node, &spec, metrics, owner_client);
+                    let size = measure_overlay_dip(
+                        host,
+                        wire_node,
+                        &spec,
+                        metrics,
+                        owner_client,
+                        work_area,
+                    );
                     pin_overlay_root_to_viewport(host, key);
                     Ok((size, a11y))
                 })
@@ -1783,5 +1833,178 @@ impl Drop for OverlayBridge {
         // Drop our cloned `Rc<RefCell<SceneHost>>` references before `self.stack` drops.
         self.active.clear();
         self.id_to_key.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire_builder::Commands;
+    use windows_sys::Win32::UI::WindowsAndMessaging::MoveWindow;
+
+    #[test]
+    fn wide_flyout_unclamped_to_small_owner_and_above_456_dip() {
+        crate::window::register_test_class();
+        let owner = crate::window::create_window("wide-flyout-owner").unwrap();
+        // Small 360x260 owner window near top-left of the primary monitor work area.
+        // SAFETY: `owner` belongs to this thread.
+        unsafe {
+            MoveWindow(owner.0, 120, 120, 360, 260, 0);
+        }
+        let mut owner_rect = RECT::default();
+        // SAFETY: `owner` is a live window on this thread.
+        unsafe {
+            GetWindowRect(owner.0, &mut owner_rect);
+        }
+        let anchor = RECT {
+            left: owner_rect.left + 20,
+            top: owner_rect.top + 60,
+            right: owner_rect.left + 140,
+            bottom: owner_rect.top + 92,
+        };
+
+        // 1. Wide DateRangePicker-like flyout (680 DIP wide) without `layout-max-w`:
+        //    must NOT be clipped to 456 DIP and must NOT be clamped to the 360px owner.
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("row"))
+            .attr(1, "overlay-kind", Some("flyout"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("bottom-start"))
+            .attr(1, "a11y-name", Some("Date Range Picker"))
+            .element(2, 1, 0, "prim-box")
+            .attr(2, "layout-w", Some("340"))
+            .attr(2, "layout-h", Some("240"))
+            .element(3, 1, 0, "prim-box")
+            .attr(3, "layout-w", Some("340"))
+            .attr(3, "layout-h", Some("240"));
+        c.apply(&mut tree).expect("apply wide flyout tree");
+
+        let mut bridge = OverlayBridge::new(owner.0);
+        let key = tree.key(1).unwrap();
+        bridge
+            .sync_from_wire(&tree, &[key], |_| Some(anchor), 1.0)
+            .expect("open wide flyout");
+        let placed = bridge
+            .active_overlay_placed(key)
+            .expect("wide flyout placed");
+        assert!(
+            placed.rect.width() >= 670,
+            "wide flyout without layout-max-w must not clip at 456 DIP or small 360px owner; got {:?}",
+            placed.rect
+        );
+        let work = monitor_work_area(OverlayRect::from(anchor)).expect("work area");
+        assert!(
+            work.contains_rect(placed.rect),
+            "wide flyout {:?} must remain within monitor work area {:?}",
+            placed.rect,
+            work
+        );
+
+        // 2. Explicit `layout-max-w="456"` is still respected when declared.
+        let mut c2 = Commands::new();
+        c2.attr(1, "layout-max-w", Some("456"));
+        c2.apply(&mut tree).expect("set explicit layout-max-w");
+        bridge
+            .sync_from_wire(&tree, &[key], |_| Some(anchor), 1.0)
+            .expect("reposition capped flyout");
+        let capped = bridge
+            .active_overlay_placed(key)
+            .expect("capped flyout placed");
+        assert!(
+            capped.rect.width() <= 460,
+            "explicit layout-max-w=456 must still cap flyout width; got {:?}",
+            capped.rect
+        );
+        bridge.dismiss_all();
+    }
+
+    #[test]
+    fn menu_initial_focus_picks_first_enabled_menu_item_over_panel() {
+        crate::window::register_test_class();
+        let owner = crate::window::create_window("menu-focus-owner").unwrap();
+        // SAFETY: `owner` belongs to this thread.
+        unsafe {
+            MoveWindow(owner.0, 120, 120, 480, 360, 0);
+        }
+        let mut owner_rect = RECT::default();
+        // SAFETY: `owner` is a live window on this thread.
+        unsafe {
+            GetWindowRect(owner.0, &mut owner_rect);
+        }
+        let anchor = RECT {
+            left: owner_rect.left + 20,
+            top: owner_rect.top + 60,
+            right: owner_rect.left + 140,
+            bottom: owner_rect.top + 92,
+        };
+
+        // Hosted menu shape: focusable outer `hosted_menu_panel` (3), disabled
+        // first item (10), enabled second item (20).
+        let mut tree = WireTree::new();
+        let mut c = Commands::new();
+        c.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "overlay-kind", Some("menu"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "overlay-placement", Some("bottom-start"))
+            .attr(1, "a11y-role", Some("menu"))
+            .attr(1, "a11y-name", Some("Actions"))
+            .element(3, 1, 0, "prim-box")
+            .attr(3, "focusable", Some("true"))
+            .element(10, 3, 0, "prim-box")
+            .attr(10, "a11y-role", Some("menu-item"))
+            .attr(10, "a11y-name", Some("Disabled Item"))
+            .attr(10, "a11y-disabled", Some("true"))
+            .attr(10, "focusable", Some("true"))
+            .element(20, 3, 0, "prim-box")
+            .attr(20, "a11y-role", Some("menu-item"))
+            .attr(20, "a11y-name", Some("Enabled Item"))
+            .attr(20, "focusable", Some("true"));
+        c.apply(&mut tree).expect("apply menu tree");
+
+        let mut bridge = OverlayBridge::new(owner.0);
+        let menu_key = tree.key(1).unwrap();
+        let enabled_item_key = tree.key(20).unwrap();
+        bridge
+            .sync_from_wire(&tree, &[menu_key], |_| Some(anchor), 1.0)
+            .expect("open menu");
+
+        let focused = bridge
+            .active_overlay_host(menu_key)
+            .expect("menu host")
+            .scene()
+            .focused();
+        assert_eq!(
+            focused,
+            Some(NodeId(enabled_item_key as u64)),
+            "menu must focus first enabled MenuItem instead of hosted_menu_panel or disabled item"
+        );
+        bridge.dismiss_all();
+
+        // Fallback when no enabled MenuItem exists: focuses first eligible node (`hosted_menu_panel`).
+        let mut fallback_tree = WireTree::new();
+        let mut c2 = Commands::new();
+        c2.element(1, 0, 0, "prim-box")
+            .attr(1, "layout-dir", Some("column"))
+            .attr(1, "overlay-kind", Some("menu"))
+            .attr(1, "overlay-open", Some("true"))
+            .attr(1, "a11y-role", Some("menu"))
+            .element(3, 1, 0, "prim-box")
+            .attr(3, "focusable", Some("true"));
+        c2.apply(&mut fallback_tree).expect("apply fallback menu");
+        let fb_menu_key = fallback_tree.key(1).unwrap();
+        let panel_key = fallback_tree.key(3).unwrap();
+        bridge
+            .sync_from_wire(&fallback_tree, &[fb_menu_key], |_| Some(anchor), 1.0)
+            .expect("open fallback menu");
+        let fb_focused = bridge
+            .active_overlay_host(fb_menu_key)
+            .expect("fallback menu host")
+            .scene()
+            .focused();
+        assert_eq!(fb_focused, Some(NodeId(panel_key as u64)));
+        bridge.dismiss_all();
     }
 }

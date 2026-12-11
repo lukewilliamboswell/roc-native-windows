@@ -935,7 +935,7 @@ hosts! = || {
 build_host_target! = |target| {
 	dir = "platform/targets/${target.roc}"
 	mkdir!(dir)?
-	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust])?
+	step!("cargo", ["rustc", "--manifest-path", "host/Cargo.toml", "--lib", "--crate-type=staticlib", "--release", "--locked", "--target", target.rust, "--", "-D", "warnings"])?
 	copy!("host/target/${target.rust}/release/libroc_native_windows.a", target_input_path(target.roc, "libhost.a"))?
 	resource = command("zig", ["rc", "windows.rc", "../../${target_input_path(target.roc, "windows.res")}"]).cwd(Path.utf8("host/windows"))
 	# The resource compiler resolves the manifest relative to the source's directory.

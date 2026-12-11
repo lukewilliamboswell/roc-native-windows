@@ -17,14 +17,14 @@ use crate::win32::{
 };
 use crate::wire::{Declarations, EFFECT_NODE, Key, Reader, SYSTEM_FACTS_EVENT, Tree, enabled_flag};
 use crate::{Event, Result};
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, channel};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, HDC};
+use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
@@ -77,6 +77,30 @@ thread_local! {
     // property update. A nested window callback must not re-enter the app.
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static FAILURE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// True while `WM_ACTIVATEAPP(0)` indicates the application is not foreground.
+    static APP_INACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Owner HWNDs whose non-client titlebar was kept visually active via
+    /// `WM_NCACTIVATE(1)` while an owned activating overlay popup is open.
+    static NC_KEPT_ACTIVE: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+/// Decide whether `WM_NCACTIVATE` on `hwnd` should override `wparam` to `1` so
+/// opening an owned activating dropdown/menu/flyout does not gray out the owner
+/// window's titlebar while the application remains foreground.
+fn resolve_nc_activate(hwnd: HWND, wparam: WPARAM) -> Option<WPARAM> {
+    if wparam != 0 {
+        APP_INACTIVE.with(|flag| flag.set(false));
+        NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+        return None;
+    }
+    if !APP_INACTIVE.with(Cell::get)
+        && crate::scene::overlay::has_owned_activating_overlay(hwnd)
+    {
+        NC_KEPT_ACTIVE.with(|set| set.borrow_mut().insert(hwnd as usize));
+        return Some(1);
+    }
+    NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+    None
 }
 
 fn decode_scene_scroll_command(body: &mut Reader<'_>) -> Result<crate::scene::SceneScrollCommand> {
@@ -2149,10 +2173,18 @@ fn suppress_crash_ui() {
 
 pub(crate) fn create_window(title: &str) -> Result<OwnedWindow> {
     let title = wide(title);
+    let mut ex_style = WS_EX_CONTROLPARENT;
+    // DirectComposition windows use `WS_EX_NOREDIRECTIONBITMAP` so Win32 never
+    // allocates an opaque GDI redirection bitmap behind DWM Mica/MicaAlt/Acrylic
+    // or exposes a white L-strip during shrink-resizing. GDI fallback retains a
+    // normal redirection bitmap.
+    if crate::scene::compositor::dcomp_available() {
+        ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+    }
     // SAFETY: The class and caption are valid terminated strings on this UI thread.
     let handle = unsafe {
         CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            ex_style,
             WINDOW_CLASS,
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
@@ -2226,7 +2258,10 @@ fn register_window_class() -> Result<()> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+            // No background brush: DirectComposition (or the GDI fallback /
+            // `theme::erase`) paints the client area so Win32 never flashes
+            // an opaque white `COLOR_WINDOW` surface over DWM backdrops.
+            hbrBackground: null_mut(),
             lpszClassName: WINDOW_CLASS,
             ..WNDCLASSEXW::default()
         };
@@ -2893,6 +2928,20 @@ pub(crate) unsafe extern "system" fn window_proc(
                 }
             }
             WM_ERASEBKGND => {
+                // When a window lacks `WS_EX_NOREDIRECTIONBITMAP` (e.g. GDI
+                // fallback) and uses a DWM system backdrop (Mica/MicaAlt/Acrylic),
+                // clear its GDI redirection bitmap to 0x00000000 so DWM shows
+                // through instead of an opaque stale surface.
+                // SAFETY: `GetWindowLongPtrW` only reads the window's extended style.
+                let has_redirection = unsafe {
+                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP == 0
+                };
+                if has_redirection
+                    && crate::theme::ground::current(hwnd)
+                        .is_some_and(|(material, _)| material.system())
+                {
+                    let _ = crate::theme::erase(hwnd, wparam as HDC);
+                }
                 return 1;
             }
             WM_SETCURSOR => {
@@ -3035,6 +3084,43 @@ pub(crate) unsafe extern "system" fn window_proc(
             })
         {
             return MA_NOACTIVATEANDEAT as LRESULT;
+        }
+        if message == WM_ENTERSIZEMOVE {
+            crate::scene::compositor::set_interactive_sizing(hwnd, true);
+        }
+        if message == WM_EXITSIZEMOVE
+            && crate::scene::compositor::set_interactive_sizing(hwnd, false)
+            && let Some(scene_host) = crate::scene::lookup_host(hwnd)
+            && let Ok(mut host) = scene_host.try_borrow_mut()
+        {
+            let _ = host.present();
+        }
+        if message == WM_NCACTIVATE
+            && let Some(override_active) = resolve_nc_activate(hwnd, wparam)
+        {
+            return DefWindowProcW(hwnd, WM_NCACTIVATE, override_active, lparam);
+        }
+        if message == WM_ACTIVATEAPP {
+            let active = wparam != 0;
+            APP_INACTIVE.with(|flag| flag.set(!active));
+            if !active {
+                let was_kept = NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+                if was_kept {
+                    DefWindowProcW(hwnd, WM_NCACTIVATE, 0, 0);
+                }
+            } else if crate::scene::overlay::has_owned_activating_overlay(hwnd) {
+                NC_KEPT_ACTIVE.with(|set| set.borrow_mut().insert(hwnd as usize));
+                DefWindowProcW(hwnd, WM_NCACTIVATE, 1, 0);
+            }
+        }
+        if message == WM_ACTIVATE && (wparam & 0xFFFF) as u32 == WA_INACTIVE {
+            let other = lparam as HWND;
+            if !crate::scene::overlay::is_owned_activating_overlay(hwnd, other) {
+                let was_kept = NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
+                if was_kept {
+                    DefWindowProcW(hwnd, WM_NCACTIVATE, 0, 0);
+                }
+            }
         }
         if message == WM_ERASEBKGND {
             crate::work::touch(crate::work::Op::Erase, hwnd as usize);
@@ -3346,6 +3432,8 @@ pub(crate) unsafe extern "system" fn window_proc(
                 }
             }
             WM_NCDESTROY => {
+                crate::scene::compositor::set_interactive_sizing(hwnd, false);
+                NC_KEPT_ACTIVE.with(|set| set.borrow_mut().remove(&(hwnd as usize)));
                 crate::theme::clear_props(hwnd);
                 let unexpected = APP.with(|state| {
                     state
@@ -7345,5 +7433,82 @@ mod turn_tests {
             received.borrow().is_empty(),
             "modal-blocked window must NOT deliver document keys"
         );
+    }
+
+    #[test]
+    fn top_level_window_uses_null_brush_and_noredirectionbitmap_when_dcomp_available() {
+        register_test_class();
+        let window = create_window("backdrop-style-check").unwrap();
+        // SAFETY: Querying class brush and extended style on our thread's HWND.
+        let (class_brush, ex_style) = unsafe {
+            (
+                GetClassLongPtrW(window.0, GCLP_HBRBACKGROUND),
+                GetWindowLongPtrW(window.0, GWL_EXSTYLE) as u32,
+            )
+        };
+        assert_eq!(
+            class_brush, 0,
+            "top-level window class must use null hbrBackground so Win32 never paints white"
+        );
+        if crate::scene::compositor::dcomp_available() {
+            assert_ne!(
+                ex_style & WS_EX_NOREDIRECTIONBITMAP,
+                0,
+                "DirectComposition top-level window must carry WS_EX_NOREDIRECTIONBITMAP"
+            );
+        } else {
+            assert_eq!(
+                ex_style & WS_EX_NOREDIRECTIONBITMAP,
+                0,
+                "GDI fallback window must keep its redirection bitmap"
+            );
+        }
+    }
+
+    #[test]
+    fn nc_activate_keeps_owner_titlebar_active_for_owned_popup_until_app_deactivates() {
+        use crate::scene::overlay::{
+            OverlayKind, OverlayPlacement, OverlayRect, OverlayRequest, OverlayStack,
+        };
+
+        register_test_class();
+        let owner = create_window("nc-activate-owner").unwrap();
+        APP_INACTIVE.with(|flag| flag.set(false));
+        NC_KEPT_ACTIVE.with(|set| set.borrow_mut().clear());
+
+        // Without any owned activating overlay, WM_NCACTIVATE(0) is not overridden.
+        assert_eq!(resolve_nc_activate(owner.0, 0), None);
+
+        // Open an activating flyout owned by `owner`.
+        let stack = OverlayStack::new(owner.0);
+        let mut req = OverlayRequest::new(
+            OverlayKind::Flyout,
+            "Dropdown",
+            OverlayRect::from_origin_size(140, 140, 100, 32),
+            OverlayPlacement::BottomStart,
+            (200.0, 120.0),
+        );
+        req.focusable = true;
+        let _id = stack.open(&req, |_| {}).expect("open activating flyout");
+
+        // While the owned popup is live and app is foreground, WM_NCACTIVATE(0)
+        // overrides to `1` so the owner titlebar stays visually active.
+        assert_eq!(resolve_nc_activate(owner.0, 0), Some(1));
+        assert!(NC_KEPT_ACTIVE.with(|set| set.borrow().contains(&(owner.0 as usize))));
+
+        // Switching to another app (`WM_ACTIVATEAPP(0)`) clears the active override
+        // and repaints the owner titlebar inactive.
+        // SAFETY: Dispatching `WM_ACTIVATEAPP(0)` to our thread's test HWND.
+        unsafe {
+            window_proc(owner.0, WM_ACTIVATEAPP, 0, 0);
+        }
+        assert!(APP_INACTIVE.with(Cell::get));
+        assert!(!NC_KEPT_ACTIVE.with(|set| set.borrow().contains(&(owner.0 as usize))));
+        assert_eq!(resolve_nc_activate(owner.0, 0), None);
+
+        // Restoring app activation clears `APP_INACTIVE`.
+        assert_eq!(resolve_nc_activate(owner.0, 1), None);
+        assert!(!APP_INACTIVE.with(Cell::get));
+        let _ = stack.dismiss_all(crate::scene::overlay::DismissReason::Programmatic);
     }
 }

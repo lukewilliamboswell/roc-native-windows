@@ -75,7 +75,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CWPSTRUCT, CallNextHookEx, CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW,
     DestroyWindow, GA_ROOT, GA_ROOTOWNER, GetAncestor, GetClientRect, GetForegroundWindow,
-    GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, HTTRANSPARENT, HWND_TOP, IDC_ARROW,
+    GetWindowThreadProcessId, HC_ACTION, HHOOK, HTTRANSPARENT, HWND_TOP, IDC_ARROW,
     IsChild, IsWindow, LoadCursorW, MA_NOACTIVATE, MOUSEHOOKSTRUCT, PostMessageW, RegisterClassExW,
     SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOZORDER, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
@@ -1958,6 +1958,49 @@ pub(crate) fn is_overlay_window(hwnd: HWND) -> bool {
     !hwnd.is_null() && window_info(hwnd, |_| ()).is_some()
 }
 
+/// True if `hwnd` is a live activating overlay window (menu, flyout, combo
+/// dropdown, or dialog) owned by `owner`.
+pub(crate) fn is_owned_activating_overlay(owner: HWND, hwnd: HWND) -> bool {
+    if owner.is_null() || hwnd.is_null() {
+        return false;
+    }
+    window_info(hwnd, |info| {
+        info.owner == owner
+            && info.activating
+            && match &info.binding {
+                OverlayBinding::Popup(p) => !p.dismissed,
+                OverlayBinding::Stack(_) => true,
+            }
+    })
+    .unwrap_or(false)
+}
+
+/// True if `owner` currently owns at least one live activating overlay popup
+/// on this thread.
+pub(crate) fn has_owned_activating_overlay(owner: HWND) -> bool {
+    if owner.is_null() {
+        return false;
+    }
+    OVERLAY_WINDOWS.with(|map| {
+        let Ok(map) = map.try_borrow() else {
+            return false;
+        };
+        map.iter().any(|(&raw_hwnd, info)| {
+            if info.owner != owner || !info.activating {
+                return false;
+            }
+            if let OverlayBinding::Popup(p) = &info.binding
+                && p.dismissed
+            {
+                return false;
+            }
+            let hwnd = raw_hwnd as HWND;
+            // SAFETY: `IsWindow` safely validates any HWND value.
+            unsafe { IsWindow(hwnd) != 0 }
+        })
+    })
+}
+
 /// Return the live standalone `ScenePopup` HWND currently owned by `owner`, if any.
 pub(crate) fn active_popup_hwnd_for_owner(owner: HWND) -> Option<HWND> {
     if owner.is_null() {
@@ -2255,8 +2298,10 @@ pub(crate) fn owner_client_screen_rect(owner: HWND) -> Option<OverlayRect> {
 }
 
 /// Bounds an overlay is placed in: the work area of the monitor nearest the
-/// anchor, constrained to the owner window for flyouts, and inset by
-/// `12 * scale` inside the owner's client area for dialogs.
+/// anchor for flyouts, menus, and tooltips (matching WinUI 3
+/// `ShouldConstrainToRootBounds = false` so pickers are never clipped by small
+/// owner windows), and inset by `12 * scale` inside the owner's client area for
+/// dialogs.
 fn placement_bounds(
     kind: OverlayKind,
     owner: HWND,
@@ -2265,19 +2310,6 @@ fn placement_bounds(
 ) -> Result<(OverlayRect, PlacementMetrics), OverlayError> {
     let work = monitor_work_area(anchor)?;
     match kind {
-        OverlayKind::Flyout if !owner.is_null() => {
-            let mut owner_rect = RECT::default();
-            // SAFETY: `owner` is a window on this thread; `owner_rect` is writable.
-            if unsafe { GetWindowRect(owner, &mut owner_rect) } == 0 {
-                return Ok((work, metrics));
-            }
-            Ok((
-                OverlayRect::from(owner_rect)
-                    .intersect(work)
-                    .unwrap_or(work),
-                metrics,
-            ))
-        }
         OverlayKind::Dialog if !owner.is_null() => {
             let work_inset = work.inset(metrics.px(metrics.margin_dip).max(0));
             let effective_work = if work_inset.is_empty() {
