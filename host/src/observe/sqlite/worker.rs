@@ -257,6 +257,7 @@ impl Connection {
         sql: &str,
         params: &[Value<'_>],
         max_rows: u32,
+        mut skip_rows: u64,
         columns: impl FnOnce(&[String]) -> Result<T, String>,
         mut row: impl FnMut(&mut T, &[Value<'_>]) -> Result<bool, String>,
     ) -> Result<(T, bool), String> {
@@ -285,6 +286,10 @@ impl Connection {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut output = columns(&names)?;
+        while more && skip_rows > 0 {
+            skip_rows -= 1;
+            more = statement.step()?;
+        }
         let mut count = 0;
         while more && count < max_rows {
             let cells = (0..width)

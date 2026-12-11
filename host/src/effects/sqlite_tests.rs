@@ -12,6 +12,7 @@ fn number(db: &mut Connection, sql: &str) -> i64 {
         sql,
         &[],
         1,
+        0,
         |_| Ok(0),
         |out, row| {
             let [Value::Int(n)] = row else {
@@ -48,6 +49,7 @@ fn round_trip_every_storage_class_and_row_limit() {
     let mut db = memory();
     let mut query = vec![0];
     query.extend(1u32.to_le_bytes());
+    query.extend(0u64.to_le_bytes());
     put_str(&mut query, "SELECT ?1 a, ?2 b, ?3 c, ?4 d, ?5 e, ?6 f");
     let values = [
         Value::Null,
@@ -61,9 +63,28 @@ fn round_trip_every_storage_class_and_row_limit() {
     let mut expected = columns(&["a", "b", "c", "d", "e", "f"].map(String::from)).unwrap();
     append_row(&mut expected, &values).unwrap();
     assert_eq!(run(&mut db, &query).unwrap(), expected);
+    let (page, truncated) = db
+        .query(
+            "SELECT 1 UNION ALL SELECT 2",
+            &[],
+            1,
+            1,
+            columns,
+            append_row,
+        )
+        .unwrap();
+    assert!(!truncated);
+    assert!(page.ends_with(&2i64.to_le_bytes()));
     for (cap, truncated) in [(0, true), (1, true), (2, false), (3, false)] {
         let (out, more) = db
-            .query("SELECT 1 UNION ALL SELECT 2", &[], cap, columns, append_row)
+            .query(
+                "SELECT 1 UNION ALL SELECT 2",
+                &[],
+                cap,
+                0,
+                columns,
+                append_row,
+            )
             .unwrap();
         assert_eq!(more, truncated);
         assert_eq!(out.len(), 11 + 9 * cap.min(2) as usize);
@@ -96,7 +117,7 @@ fn reject_authority_changes_and_partial_execution() {
     assert_eq!(number(&mut db, "SELECT count(*) FROM sqlite_master"), 0);
     assert_eq!(number(&mut db, "PRAGMA foreign_keys"), 1);
     assert!(
-        db.query("CREATE TABLE unintended(x)", &[], 5, columns, append_row)
+        db.query("CREATE TABLE unintended(x)", &[], 5, 0, columns, append_row)
             .is_err()
     );
 }
@@ -174,6 +195,7 @@ fn guard_disk_names_and_reopen_readonly() {
                 "SELECT journal_mode FROM pragma_journal_mode",
                 &[],
                 1,
+                0,
                 columns,
                 append_row,
             )
@@ -204,7 +226,7 @@ impl JobBody for Scan {
             let mut db = memory();
             preempt::interruptible(db.interrupt(), || {
                 self.0.send(()).unwrap();
-                let error=db.query("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<1000000000) SELECT sum(i) FROM n",&[],1,columns,append_row).unwrap_err();
+                let error=db.query("WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<1000000000) SELECT sum(i) FROM n",&[],1,0,columns,append_row).unwrap_err();
                 assert!(error.contains("interrupted"), "{error}");
             });
         });
