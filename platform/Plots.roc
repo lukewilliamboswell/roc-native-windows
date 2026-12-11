@@ -5,6 +5,7 @@ import PlotRisk
 import PlotLifecycle
 import PlotMarket
 import PlotDistribution
+import PlotTrend
 
 ## Quantitative plans for Viz.view, table inspection and vector export.
 ## Pass each constructor a frame and keyed observations. All dimensions use DIPs.
@@ -174,4 +175,20 @@ Plots := [].{
 	## Arrange observations by UTC week and weekday.
 	calendar : CalendarProps -> Try(Viz.Plan, Error)
 	calendar = PlotDistribution.calendar
+
+	## Options used by trend.
+	TrendProps : PlotTrend.TrendProps
+
+	## A pair of numeric limits with low no greater than high.
+	Interval : PlotTrend.Interval
+
+	## Numeric position, display label and observed, projected or unavailable amount.
+	Period : PlotTrend.Period
+
+	## One panel with periods in strictly increasing order.
+	Series : PlotTrend.Series
+
+	## Show actuals, interval fans, control limits, reference windows and events. Multiple panels share domains.
+	trend : TrendProps -> Try(Viz.Plan, Error)
+	trend = PlotTrend.trend
 }
