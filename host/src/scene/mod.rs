@@ -9,6 +9,7 @@ pub(crate) mod fonts;
 pub(crate) mod icu;
 pub(crate) mod ime;
 pub(crate) mod input;
+mod live;
 pub(crate) mod manipulation;
 pub(crate) mod popup;
 pub(crate) mod split_pane;
@@ -89,6 +90,7 @@ const MAX_FONT_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Timer ID driving active `host_scene` property transitions (killed when settled).
 pub(crate) const SCENE_ANIM_TIMER: usize = 0x5343_4E45;
+pub(crate) const VISIBILITY_TIMER: usize = 0x5343_4E46;
 /// Animation tick interval (~60 Hz while transitions are active).
 const SCENE_ANIM_INTERVAL_MS: u32 = 16;
 /// Posted from a `ScenePopup` or `OverlayBridge` surface to its top-level owner
@@ -147,6 +149,7 @@ impl Drop for SceneHandle {
     fn drop(&mut self) {
         if let Ok(mut host) = self.inner.try_borrow_mut() {
             host.stop_animation_timer();
+            host.watch_visibility(false);
             host.close_combo_popup(false);
         }
         SCENE_HOSTS.with(|map| {
@@ -323,6 +326,8 @@ pub(crate) struct SceneHost {
     hwnd: HWND,
     scene: Scene,
     compositor: Compositor,
+    visibility_timer: bool,
+    shader_views: HashMap<NodeId, std::sync::Weak<crate::shader::Live>>,
     a11y: A11yShell,
     title: String,
     dpi: u32,
@@ -398,6 +403,8 @@ impl SceneHost {
             hwnd,
             scene,
             compositor: Compositor::new(allow_dcomp),
+            visibility_timer: false,
+            shader_views: HashMap::new(),
             a11y: A11yShell::new(hwnd),
             title: title.into(),
             dpi,
@@ -1985,6 +1992,7 @@ impl SceneHost {
         self.layout_scene_with_splits(w as f32 / scale, eff_h as f32 / scale, scale);
         self.compositor
             .present(self.hwnd, &mut self.scene, w, h, scale)?;
+        self.sync_live_shaders();
         self.collect_scene_events();
         if !self.pending_wire_events.is_empty() {
             notify_root(self.hwnd);
@@ -3262,6 +3270,9 @@ impl SceneHost {
         lparam: LPARAM,
     ) -> (bool, Option<QueuedEvents>) {
         self.scene.set_now_ms(self.now_ms());
+        if !self.shader_views.is_empty() {
+            self.shader_pointer(message, wparam, lparam);
+        }
         // Mark events report the modifiers held during the pointer input.
         self.scene.set_input_modifiers(current_modifiers());
         if matches!(

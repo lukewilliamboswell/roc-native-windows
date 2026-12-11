@@ -1120,6 +1120,13 @@ impl App {
                     .random_cancelled(number(count)?)?,
                 true,
             ),
+            ("step-shader-clock", [milliseconds]) => {
+                let delta: u32 = number(milliseconds)?;
+                for surface in self.surface.surfaces_mut() {
+                    surface.step_shader_clock(delta);
+                }
+                Ok(())
+            }
             ("advance-time", [milliseconds]) => {
                 let delta: i64 = number(milliseconds)?;
                 let now_ms = {

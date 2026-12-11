@@ -1,3 +1,4 @@
+use super::motion::{Clock, Live, Motion, Timeline};
 use super::worker::Worker;
 
 use crate::Result;
@@ -26,6 +27,8 @@ struct Backend {
 /// size, scheme or parameter change rather than every frame.
 pub(crate) trait BackdropBake {
     fn set_inputs(&mut self, inputs: Inputs);
+    fn live(&self) -> Option<&Arc<Live>>;
+    fn step(&mut self, ms: u32);
     /// The surface's pixel size; zero while minimized or collapsed.
     fn set_size(&mut self, width: i32, height: i32);
     /// Submit a pending bake and collect a finished one: `Some(Some(..))`
@@ -67,6 +70,14 @@ pub(crate) fn backdrop() -> Result<Box<dyn BackdropBake>> {
         .get()
         .ok_or("a shader backdrop requires Grants.direct3d")?;
     (backend.backdrop)()
+}
+
+pub(super) fn visibility_changed() {
+    RENDERER.with_borrow(|worker| {
+        if let Some(worker) = worker {
+            worker.wake();
+        }
+    });
 }
 
 pub(crate) fn ready() -> bool {
@@ -112,6 +123,7 @@ impl PartialEq for Source {
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Inputs {
+    pub(crate) clock: Option<Clock>,
     pub(super) assets: PathBuf,
     pub(super) shader: String,
     pub(super) parameters: String,
@@ -127,6 +139,8 @@ impl Inputs {
         assets: &Path,
         tree: &Tree,
         key: Key,
+        dark: bool,
+        scale: f32,
         raster: impl Fn(Key) -> Option<Arc<Pixels>>,
     ) -> Self {
         let node = tree.node(key);
@@ -163,7 +177,16 @@ impl Inputs {
                 Sampling::Linear
             },
             sources,
-            builtins: Vec::new(),
+            clock: node.attr("shader-clock").map(|state| Clock {
+                running: state == "running",
+                cap: node
+                    .attr("shader-fps")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .map(|n| n.clamp(1, 240)),
+                pointer: node.attr("shader-pointer") == Some("enabled"),
+                stats: node.attr("shader-stats") == Some("enabled"),
+            }),
+            builtins: vec![("dark", f32::from(u8::from(dark))), ("scale", scale)],
         }
     }
 
@@ -179,6 +202,7 @@ impl Inputs {
     ) -> Self {
         Self {
             assets: assets.to_owned(),
+            clock: None,
             shader: shader.into(),
             parameters: parameters.into(),
             sampling: Sampling::Linear,
@@ -190,6 +214,7 @@ impl Inputs {
 
 #[derive(Clone)]
 pub(super) struct Snapshot {
+    pub(super) motion: Option<Motion>,
     pub(super) revision: u64,
     pub(super) size: FrameSize,
     pub(super) inputs: Inputs,
@@ -207,6 +232,7 @@ pub(super) enum Display {
     #[default]
     Pending,
     Rendered(Arc<Pixels>),
+    Presented,
     Failed(String),
 }
 
@@ -219,6 +245,7 @@ struct NativeBackdrop {
     revision: u64,
     sent: Option<((u32, u32), Inputs)>,
     awaiting: bool,
+    motion: Option<Motion>,
 }
 
 impl NativeBackdrop {
@@ -239,6 +266,7 @@ impl NativeBackdrop {
             revision: 0,
             sent: None,
             awaiting: false,
+            motion: None,
         })
     }
 
@@ -289,8 +317,37 @@ fn bake_size(width: u32, height: u32) -> FrameSize {
 
 impl BackdropBake for NativeBackdrop {
     fn set_inputs(&mut self, inputs: Inputs) {
+        self.motion = inputs.clock.map(|clock| {
+            let mut motion = self.motion.take().unwrap_or_else(|| Motion {
+                clock,
+                live: Arc::default(),
+                stepped: crate::spec::io::with(|_| Timeline::default()),
+            });
+            motion.clock = clock;
+            motion.live.playing.store(
+                clock.running && motion.stepped.is_none(),
+                std::sync::atomic::Ordering::Release,
+            );
+            motion
+        });
         self.wanted = Some(inputs);
         self.sync_pending();
+    }
+
+    fn live(&self) -> Option<&Arc<Live>> {
+        self.motion.as_ref().map(|m| &m.live)
+    }
+
+    fn step(&mut self, ms: u32) {
+        if let Some(motion) = &mut self.motion
+            && motion.clock.running
+            && let Some(mut time) = motion.stepped
+        {
+            time.advance(std::time::Duration::from_millis(ms.into()), motion);
+            motion.stepped = Some(time);
+            self.sent = None;
+            self.sync_pending();
+        }
     }
 
     fn set_size(&mut self, width: i32, height: i32) {
@@ -321,8 +378,13 @@ impl BackdropBake for NativeBackdrop {
                 ("aspect", width as f32 / height as f32),
             ]);
             let request = Snapshot {
+                motion: self.motion.clone(),
                 revision: self.revision,
-                size: bake_size(width, height),
+                size: if self.motion.as_ref().is_some_and(|m| m.stepped.is_none()) {
+                    FrameSize { width, height }
+                } else {
+                    bake_size(width, height)
+                },
                 inputs: baked,
             };
             let result = RENDERER.with_borrow_mut(|worker| {
@@ -355,7 +417,7 @@ impl BackdropBake for NativeBackdrop {
                 eprintln!("roc-native-windows shader backdrop: {error}");
                 Some(None)
             }
-            Display::Pending => None,
+            Display::Pending | Display::Presented => None,
         }
     }
 }

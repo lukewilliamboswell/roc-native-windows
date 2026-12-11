@@ -24,7 +24,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, Pty, SingleInstance, Sqlite, System, Tcp, Telemetry, Tray, Ui, Worker]
+	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, Pty, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -136,6 +136,7 @@ import StreamHost
 import System
 import Sqlite
 import SqliteHost
+import SystemFacts
 import Tcp
 import TcpHost
 import Telemetry
