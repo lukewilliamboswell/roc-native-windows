@@ -2124,7 +2124,15 @@ collections_page = || {
 					Ui.hstack(
 						{ spacing: 10, align: Center, justify: SpaceBetween },
 						[
-							Ui.text_with(cells.csv_export_status.signal(), design.caption),
+							Engine.element(
+								"prim-text",
+								[
+									Engine.test_id("csv-export-status"),
+									Engine.attr("text-style", "caption"),
+									Engine.attr("color", "@text.secondary"),
+								],
+								[Engine.text_s(cells.csv_export_status.signal())],
+							),
 							Ui.button(
 								"Export CSV...",
 								{
@@ -3523,6 +3531,7 @@ doc_workspace_tabs = |doc_tabs, doc_sel| {
 			Engine.attr("layout-w", "100%"),
 			Engine.attr("border-color", "@stroke.divider"),
 			Engine.attr("border-width", "0,0,1,0"),
+			Engine.attr("spec-kind", "tabs"),
 			Engine.attr("a11y-role", "tablist"),
 			Engine.attr("a11y-name", "Document workspace"),
 		],
@@ -3568,6 +3577,7 @@ doc_workspace_tabs = |doc_tabs, doc_sel| {
 									Engine.attr("layout-gap", "6"),
 									Engine.attr("cursor", "pointer"),
 									Engine.attr("focusable", "true"),
+									Engine.attr_s("spec-choice-key", key_sig),
 									Engine.attr("a11y-role", "tab"),
 									Engine.attr_s("a11y-name", title_sig),
 									Engine.attr_s("a11y-selected", is_sel.map(|sel| if (sel) "true" else "false")),

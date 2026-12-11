@@ -20,11 +20,11 @@
     (save-file-at "component-metrics.csv")
     (click (button "Export CSV..."))
     (await-work)
-    (expect-visible (text "Saved component-metrics.csv"))
+    (expect-text (test-id "csv-export-status") "Saved component-metrics.csv (241 B)")
     (cancel-save-file)
     (click (button "Export CSV..."))
     (await-work)
-    (expect-visible (text "Export cancelled"))
+    (expect-text (test-id "csv-export-status") "Export cancelled")
 
     ; Scroll down so the drag-reorder card is inside the viewport, then test in-scene drag-and-drop
     (wheel (test-id "gallery-content") 10 50 0 600)

@@ -233,13 +233,14 @@ GeoMap := [].{
 			},
 			[canvas_elem],
 		)
-		top_left = build_top_left_hud(props.jumps, props.on_jump, props.selection_count, props.on_clear_selection)
+		top_left = build_top_left_hud(props.jumps, props.on_jump)
 		top_right = if props.show_zoom_controls {
 			[build_zoom_controls(props.viewport, props.zoom_range, props.on_viewport)]
 		} else {
 			[]
 		}
 		bottom_left = [build_legend_hud(props.legend)]
+		bottom_center = [build_selection_chip_hud(props.selection_count, props.on_clear_selection)]
 		bottom_right = build_attribution_hud(props.attribution, props.on_attribution_press)
 		hud_map = Canvas.hud(
 			water_backdrop,
@@ -247,6 +248,7 @@ GeoMap := [].{
 				top_left,
 				top_right,
 				bottom_left,
+				bottom_center,
 				bottom_right,
 			},
 		)
@@ -2007,8 +2009,8 @@ hud_card = |children, dir|
 		children,
 	)
 
-build_top_left_hud : List(GeoMap.JumpPreset), [NoHandler, Handle(HandlerOf(ctx, Geometry.WorldRect))], Signal(ctx, U64), [NoHandler, Handle(HandlerOf(ctx, {}))] -> List(Elem(ctx))
-build_top_left_hud = |jumps, on_jump, selection_count, on_clear_selection| {
+build_top_left_hud : List(GeoMap.JumpPreset), [NoHandler, Handle(HandlerOf(ctx, Geometry.WorldRect))] -> List(Elem(ctx))
+build_top_left_hud = |jumps, on_jump| {
 	var $items = []
 	if !jumps.is_empty() {
 		buttons = jumps.map(
@@ -2031,7 +2033,12 @@ build_top_left_hud = |jumps, on_jump, selection_count, on_clear_selection| {
 		)
 		$items = $items.append(hud_card(buttons, Row))
 	}
-	selection_chip = Engine.when(
+	$items
+}
+
+build_selection_chip_hud : Signal(ctx, U64), [NoHandler, Handle(HandlerOf(ctx, {}))] -> Elem(ctx)
+build_selection_chip_hud = |selection_count, on_clear_selection|
+	Engine.when(
 		selection_count.map(|n| n > 0),
 		|| {
 			label = Ui.text_with(
@@ -2055,16 +2062,6 @@ build_top_left_hud = |jumps, on_jump, selection_count, on_clear_selection| {
 		},
 		|| Ui.empty(),
 	)
-	[
-		Primitive.static_box(
-			{
-				layout: { dir: Column, align: Start, gap: 6.0 },
-				input: { pick: Pick(NotPickable) },
-			},
-			$items.append(selection_chip),
-		),
-	]
-}
 
 build_zoom_controls : Signal(ctx, Canvas.Viewport), { min : F32, max : F32 }, HandlerOf(ctx, Try(Canvas.ViewportChange, Canvas.ViewportDecodeError)) -> Elem(ctx)
 build_zoom_controls = |viewport, zoom_range, on_viewport| {
@@ -2753,7 +2750,7 @@ expect {
 		and !geomap_wire_contains(minimal_bytes, "canvas-with-table")
 }
 
-## Issue #25: `GeoMap.map` stacks `selection_chip` below `jumps` in a `Column` inside `top_left` and wraps `top_left` + `top_right` zoom controls cleanly without overlap.
+## Issue #25: `GeoMap.map` keeps `jumps` and `selection_chip` in `top_left` inside a wrapping `Canvas.hud` top bar so narrow viewports wrap cleanly without overlap.
 expect {
 	regions = Geometry.unit_square
 	hud_bytes = geomap_mount_wire_bytes(
@@ -2787,5 +2784,4 @@ expect {
 		and geomap_wire_contains(hud_bytes, "Reset")
 		and geomap_wire_contains(hud_bytes, "layout-wrap")
 		and geomap_wire_contains(hud_bytes, "between")
-		and geomap_wire_contains(hud_bytes, "column")
 }

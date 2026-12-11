@@ -262,14 +262,14 @@ Canvas := [].{
 		if has_tl and has_tr {
 			left_group = Primitive.static_box(
 				{
-					layout: { dir: Row, gap: 6.0, align: Start },
+					layout: { dir: Row, wrap: Bool.True, gap: 6.0, align: Start },
 					input: { pick: Pick(NotPickable) },
 				},
 				slots.top_left,
 			)
 			right_group = Primitive.static_box(
 				{
-					layout: { dir: Row, gap: 6.0, align: Start },
+					layout: { dir: Row, gap: 6.0, align: Start, justify: End, grow: 1.0 },
 					input: { pick: Pick(NotPickable) },
 				},
 				slots.top_right,
@@ -315,7 +315,10 @@ Canvas := [].{
 		if !slots.bottom_left.is_empty() {
 			$layers = $layers.append(
 				Primitive.static_box(
-					{ layout: { pos: Absolute, inset: { bottom: pad, left: pad }, dir: Column, gap: 6.0 } },
+					{
+						layout: { pos: Absolute, inset: { bottom: pad, left: pad }, dir: Column, gap: 6.0 },
+						input: { pick: Pick(NotPickable) },
+					},
 					slots.bottom_left,
 				),
 			)
@@ -323,7 +326,10 @@ Canvas := [].{
 		if !slots.bottom_right.is_empty() {
 			$layers = $layers.append(
 				Primitive.static_box(
-					{ layout: { pos: Absolute, inset: { bottom: pad, right: pad }, dir: Column, gap: 6.0, align: End } },
+					{
+						layout: { pos: Absolute, inset: { bottom: pad, right: pad }, dir: Column, gap: 6.0, align: End },
+						input: { pick: Pick(NotPickable) },
+					},
 					slots.bottom_right,
 				),
 			)
@@ -331,7 +337,10 @@ Canvas := [].{
 		if !slots.bottom_center.is_empty() {
 			$layers = $layers.append(
 				Primitive.static_box(
-					{ layout: { pos: Absolute, inset: { bottom: pad, left: pad, right: pad }, dir: Row, justify: Center, gap: 6.0 } },
+					{
+						layout: { pos: Absolute, inset: { bottom: pad, left: pad, right: pad }, dir: Row, justify: Center, gap: 6.0 },
+						input: { pick: Pick(NotPickable) },
+					},
 					slots.bottom_center,
 				),
 			)

@@ -369,6 +369,24 @@ FluentDataGrid := [].{
 		close_filter_popover : GridController -> GridController
 		close_filter_popover = |GridController.(s)| GridController.({ ..s, open_filter: NoFilterPopover })
 
+		## Move keyboard focus cursor to `coord` without overwriting any
+		## multi-cell UIA selection set. Preserves an open editor on `coord`.
+		focus_active_cell : GridController, GridCoord -> GridController
+		focus_active_cell = |GridController.(s), coord| {
+			next_editor = match s.editor {
+				Open(ed) if ed.coord == coord => Open(ed)
+				_ => Closed
+			}
+			GridController.(
+				{
+					..s,
+					selection: Range({ anchor: coord, active: coord }),
+					spec_range: NoSpecRange,
+					editor: next_editor,
+				},
+			)
+		}
+
 		## Activate one cell and close any open inline editor on a different cell.
 		## Preserves an already-open editor when re-activating the same `coord`.
 		set_active_cell : GridController, GridCoord -> GridController
@@ -2340,7 +2358,7 @@ build_grid_cell = |props, col, col_idx, a11y_col_idx, key, row, row_key_sig, ctr
 	cell_focus_handler = Engine.handle_by(
 		{ rk: row_key_sig, enabled: enabled_sig }.Engine.Signal,
 		|{ rk, enabled }, _|
-			if (enabled) [props.controller.update(|ctrl| ctrl.set_active_cell({ row_key: rk, col: col_idx }))] else [],
+			if (enabled) [props.controller.update(|ctrl| ctrl.focus_active_cell({ row_key: rk, col: col_idx }))] else [],
 	)
 
 	cell_key_handler = Engine.handle_by(
