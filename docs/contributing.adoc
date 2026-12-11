@@ -110,7 +110,9 @@ Keep pure decisions in an app's `logic/` package. Import it in both
 https://github.com/lukewilliamboswell/roc-star[roc-star]. For example,
 the Reading List test checks every edit against a separate model.
 
-On Windows, `blueprint run check` type-checks these targets and runs
+Run `blueprint run test-star` to check all the pure Roc targets separately.
+The full `blueprint run check` task includes the same checks.
+On Windows, the task type-checks these targets and runs
 their `expect` tests. On Linux x64 and Apple Silicon macOS it also runs
 a seeded campaign of up to 10,000 inputs per app. To reproduce a run
 from the checkout on a supported host, use the same seed and keep

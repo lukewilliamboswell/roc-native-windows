@@ -39,6 +39,7 @@ config = [
 	Environment("docs", [Programs([Fetch("roc-docs", docs_tool)])]),
 	Shell("default", [Use("dev")]),
 	Task("check", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "check"])]),
+	Task("test-star", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-star"])]),
 	Task("test-native", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-native"])]),
 	Task("test-native-verify", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-native-verify"])]),
 	Task("bench", [Use("release"), Run(["roc", "scripts/bench.roc", "--"])]),

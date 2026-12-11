@@ -136,7 +136,7 @@ format_build_error = |err| match err {
 	Usage(TestAccessibility) => "Usage: scripts/build.roc -- test-accessibility [run.ps1 options]\n       scripts/build.roc -- test-accessibility --target TARGET --stage DIR"
 	Usage(TestNativeVerify) => "Usage: scripts/build.roc -- test-native-verify [--target TARGET] [--skip-expects]"
 	Usage(RunExample) => "Usage: scripts/build.roc -- run <name> [--dev] [--skip-host] [--target x64mingw|arm64mingw] [--config CONFIG]\nExamples: ${Str.join_with(examples, ", ")}"
-	Usage(General) => "Usage: scripts/build.roc -- check | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
+	Usage(General) => "Usage: scripts/build.roc -- check | test-star | build | bundle | run <name> [--dev] [--skip-host] [--target TARGET] [--config CONFIG] | test-native [--target TARGET] [--skip-expects] | test-native-verify [--target TARGET] [--skip-expects] | test-accessibility"
 	WindowsOnly(TestNative) => "Run the test-native task on Windows"
 	WindowsOnly(TestAccessibility) => "Run test-accessibility in an interactive Windows desktop session"
 	WindowsOnly(RunExample) => "Run an example on Windows"
@@ -193,6 +193,7 @@ main! = |args| {
 dispatch! : List(Str), Str => Try({}, BuildError)
 dispatch! = |args, roc| match args {
 	["check"] => check!(roc)
+	["test-star"] => test_star!(roc, supports_fuzz!())
 	["build"] => build!(roc)
 	["run", .. as options] => {
 		parsed = parse_run_options(options)?
@@ -403,6 +404,34 @@ bundle! = |roc| {
 	run!(command(roc, arguments).cwd(Path.utf8(stage)), "bundle the Windows platform and both hosts")
 }
 
+supports_fuzz! = || {
+	system = System.target!()
+	match (system.os(), system.arch()) {
+		(MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
+		_ => Bool.False
+	}
+}
+
+test_star! = |roc, can_fuzz| {
+	for example in star_examples {
+		source = "examples/${example}/tests/star/correctness.roc"
+		step!(roc, ["check", source])?
+		step!(roc, ["test", source])?
+		if can_fuzz {
+			dir = "build/star/${example}"
+			mkdir!(dir)?
+			step!(roc, ["build", "--fuzz", source, "--output=${dir}/campaign"])?
+			run!(
+				command("./campaign", ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
+				"${example} roc-star campaign",
+			)?
+		}
+	}
+	step!(roc, ["check", "examples/starter/tests/star/perf.roc"])?
+	step!(roc, ["test", "examples/starter/tests/star/perf.roc"])?
+	Ok({})
+}
+
 check! = |roc| {
 	step!("roc", ["fmt", "--check", "scripts"])?
 	# Pinned roc-nightly-2026-11-26-890d6c8 `roc fmt` sorts `requires` entries
@@ -465,11 +494,7 @@ check! = |roc| {
 	for (file, diagnostic) in forged_registrations {
 		refused!(roc, "tests/forged-registration/${file}", diagnostic)?
 	}
-	system = System.target!()
-	can_fuzz = match (system.os(), system.arch()) {
-		(MacOS(_), Arm64) | (Linux(_), X64) => Bool.True
-		_ => Bool.False
-	}
+	can_fuzz = supports_fuzz!()
 	cmd_tool!("x86_64-windows-gnu")?
 	for example in examples {
 		app_tool!(roc, "examples/${example}", ["test", "--check"])?
@@ -477,22 +502,7 @@ check! = |roc| {
 			app_tool!(roc, "examples/${example}", ["fuzz", "--check"])?
 		}
 	}
-	for example in star_examples {
-		source = "examples/${example}/tests/star/correctness.roc"
-		step!(roc, ["check", source])?
-		step!(roc, ["test", source])?
-		if can_fuzz {
-			dir = "build/star/${example}"
-			mkdir!(dir)?
-			step!(roc, ["build", "--fuzz", source, "--output=${dir}/campaign"])?
-			run!(
-				command("./campaign", ["run", "--seed=1", "--runs=10000", "--agent"]).cwd(Path.utf8(dir)),
-				"${example} roc-star campaign",
-			)?
-		}
-	}
-	step!(roc, ["check", "examples/starter/tests/star/perf.roc"])?
-	step!(roc, ["test", "examples/starter/tests/star/perf.roc"])?
+	test_star!(roc, can_fuzz)?
 	app_tool!(roc, bench_app, ["test", "--check"])?
 	for test_app in test_apps {
 		app_tool!(roc, test_app, ["test", "--check"])?
