@@ -60,6 +60,70 @@ Viz := [].{
 		test_id : Str ?? "",
 	}
 
+	## Attach to all marks of a key or just one part. Supplying another key
+	## in to spans the combined bounds. Positions follow the data on replan.
+	Note := {
+		key : Str,
+		part : Str ?? "",
+		to : Str ?? "",
+		text : Str ?? "",
+		style : [Label, Outline, Bracket, Brace, Band, Benchmark, Event, Numbered(U32)] ?? Label,
+		placement : [Above, Below, Before, After] ?? Above,
+		token : Str ?? "@viz.title",
+	}
+
+	## Add guided notes to the plan used for display and export. Missing anchors
+	## produce warnings without emitting their text. Call layout after annotate
+	## to check the final labels against measured widths.
+	annotate : Plan, List(Note) -> Plan
+	annotate = |plan, notes| {
+		if notes.is_empty() {
+			return plan
+		}
+		var $targets = Set.empty()
+		for note in notes {
+			$targets = $targets.insert((note.key, note.part))
+			if !note.to.is_empty() {
+				$targets = $targets.insert((note.to, note.part))
+			}
+		}
+		var $anchors = Dict.empty()
+		for mark in plan.marks {
+			parts = if (mark.key.is_empty()) [] else if (mark.part.is_empty()) [""] else ["", mark.part]
+			for part in parts {
+				target = (mark.key, part)
+				if $targets.contains(target) {
+					match mark_bounds(mark) {
+						Ok(box) => {
+							bounds = union_rect($anchors.get(target) ?? box, box)
+							$anchors = $anchors.insert(target, bounds)
+						}
+						Err(_) => {}
+					}
+				}
+			}
+		}
+		var $marks = plan.marks
+		var $issues = plan.issues
+		for note in notes {
+			last = if (note.to.is_empty()) note.key else note.to
+			match ($anchors.get((note.key, note.part)), $anchors.get((last, note.part))) {
+				(Ok(a), Ok(b)) => {
+					result = draw_note(note, union_rect(a, b), plan.width, plan.height)
+					$marks = $marks.concat(result.marks)
+					if result.tight {
+						$issues = $issues.append(Issue.{ key: note.key, code: "annotation-fit", message: "Reserve more space or shorten the note." })
+					}
+				}
+				(start, _) => {
+					missing = if (start.is_ok()) last else note.key
+					$issues = $issues.append(Issue.{ key: missing, code: "stale-annotation", message: "Choose an anchor visible in this revision." })
+				}
+			}
+		}
+		{ ..plan, marks: $marks, issues: $issues }
+	}
+
 	## Extract the business key without exposing an array index.
 	key : Pick -> Str
 	key = |pick| match pick {
@@ -209,14 +273,15 @@ Viz := [].{
 
 # The retained and vector adapters use the same stacking order.
 paint_order : List(Str)
-paint_order = ["polygons", "lines", "boxes", "overlay-lines", "dots", "center", "left", "right", "top", "bottom", "tl", "tr", "bl", "br"]
+paint_order = ["guide-polygons", "polygons", "guide-lines", "lines", "guide-boxes", "boxes", "guide-overlay-lines", "overlay-lines", "guide-dots", "dots", "center", "left", "right", "top", "bottom", "tl", "tr", "bl", "br"]
 
 layer_key : Viz.Mark -> Str
 layer_key = |m| match m.shape {
-	Polygon(_) => "polygons"
-	Line(_) => if (m.foreground) "overlay-lines" else "lines"
-	Box(_) => "boxes"
-	Dot(_) => "dots"
+	Polygon(_) => if (m.key.is_empty()) "guide-polygons" else "polygons"
+	Line(_) if m.foreground => if (m.key.is_empty()) "guide-overlay-lines" else "overlay-lines"
+	Line(_) => if (m.key.is_empty()) "guide-lines" else "lines"
+	Box(_) => if (m.key.is_empty()) "guide-boxes" else "boxes"
+	Dot(_) => if (m.key.is_empty()) "guide-dots" else "dots"
 	Text(t) => match t.anchor {
 		Center => "center"
 		Left => "left"
@@ -304,16 +369,20 @@ hash_key = |s| s.to_utf8().fold(5381.U32, |h, b| (h.to_u64() * 33 + b.to_u64()).
 
 index_plan : Viz.Plan -> Index
 index_plan = |plan| {
-	var $seen = Set.empty()
+	var $next = Dict.empty()
 	var $picks = Dict.empty()
 	var $entries = List.with_capacity(plan.marks.len())
 	for m in plan.marks {
-		var $id = if (m.key.is_empty()) $entries.len().to_u32_wrap() else hash_key(Str.inspect((plan.revision, m.key, m.series, m.part, m.query)))
-		while $seen.contains($id) {
-			$id = ($id.to_u64() + 1 + $entries.len()).to_u32_wrap()
-		}
-		$seen = $seen.insert($id)
+		var $id = $entries.len().to_u32_wrap()
 		if !m.key.is_empty() {
+			# Keep a cursor per hash bucket. Repeated marks of one business
+			# entity allocate consecutive probes instead of rescanning its IDs.
+			base = hash_key(Str.inspect((plan.revision, m.key, m.series, m.part, m.query)))
+			$id = $next.get(base) ?? base
+			while $picks.contains($id) {
+				$id = ($id.to_u64() + 2654435761).to_u32_wrap()
+			}
+			$next = $next.insert(base, ($id.to_u64() + 2654435761).to_u32_wrap())
 			pick = if !m.query.is_empty() {
 				Group({ key: m.key, query: m.query, revision: plan.revision })
 			} else if m.part.is_empty() and m.series.is_empty() {
@@ -360,6 +429,95 @@ label_rect = |t, w, h| {
 
 overlaps : Viz.Rect, Viz.Rect -> Bool
 overlaps = |a, b| a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+
+union_rect : Viz.Rect, Viz.Rect -> Viz.Rect
+union_rect = |a, b| {
+	x = a.x.min(b.x)
+	y = a.y.min(b.y)
+	Viz.Rect.{ x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+}
+
+mark_bounds : Viz.Mark -> Try(Viz.Rect, [Empty])
+mark_bounds = |mark| match mark.shape {
+	Box(b) => Ok(b)
+	Dot(d) => Ok(Viz.Rect.{ x: d.x - d.r, y: d.y - d.r, w: d.r * 2, h: d.r * 2 })
+	Text(t) => Ok(label_rect(t, Viz.measure(t.text, t.size), t.size * 1.25))
+	Line(points) | Polygon(points) => {
+		first = points.first() ? |_| Empty
+		Ok(points.fold(Viz.Rect.{ x: first.x, y: first.y, w: 0, h: 0 }, |box, p| union_rect(box, Viz.Rect.{ x: p.x, y: p.y, w: 0, h: 0 })))
+	}
+}
+
+draw_note : Viz.Note, Viz.Rect, F32, F32 -> { marks : List(Viz.Mark), tight : Bool }
+draw_note = |note, bounds, width, height| {
+	left = (bounds.x - 3).max(1).min(width - 1)
+	top = (bounds.y - 3).max(1).min(height - 1)
+	right = (bounds.x + bounds.w + 3).min(width - 1).max(left)
+	bottom = (bounds.y + bounds.h + 3).min(height - 1).max(top)
+	x = (left + right) / 2
+	y = (top + bottom) / 2
+	caption = match note.style {
+		Numbered(n) => "${n.to_str()}. ${note.text}"
+		_ => note.text
+	}
+	label = Viz.fit_label(caption, width - 4, 12)
+	half = Viz.measure(label, 12) / 2
+	base = Viz.Mark.{ key: note.key, part: note.part, label: caption, token: note.token, stroke: 1.5, foreground: Bool.True, shape: Line([]) }
+	var $marks = []
+	match note.style {
+		Outline => {
+			$marks = $marks.append({ ..base, shape: Line([{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }, { x: left, y: top }]) })
+		}
+		Band => {
+			$marks = $marks.append({ ..base, shape: Polygon([{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }]), token: "${note.token}*0.12" })
+		}
+		Benchmark => {
+			$marks = $marks.append({ ..base, shape: Line([{ x: 0, y }, { x: width, y }]), dash: [5, 3] })
+		}
+		Event => {
+			$marks = $marks.append({ ..base, shape: Line([{ x, y: 0 }, { x, y: height }]), dash: [3, 3] })
+		}
+		Bracket | Brace => {
+			vertical = note.placement == Before or note.placement == After
+			low = if (vertical) top else left
+			high = if (vertical) bottom else right
+			mid = (low + high) / 2
+			edge = match note.placement {
+				Above => top
+				Below => bottom
+				Before => left
+				After => right
+			}
+			dir = if (note.placement == Above or note.placement == Before) -1.F32 else 1.F32
+			point = |v, step| {
+				offset = (edge + dir * step).min((if (vertical) width else height) - 1).max(1)
+				if (vertical) Viz.Point.{ x: offset, y: v } else Viz.Point.{ x: v, y: offset }
+			}
+			r = ((high - low) / 4).min(4)
+			points = if note.style == Brace {
+				[point(low, 0), point(low + r, 4), point(mid - r, 4), point(mid, 8), point(mid + r, 4), point(high - r, 4), point(high, 0)]
+			} else {
+				[point(low, 0), point(low, 5), point(high, 5), point(high, 0)]
+			}
+			$marks = $marks.append({ ..base, shape: Line(points) })
+		}
+		Label | Numbered(_) => {}
+	}
+	gap = if (note.style == Bracket or note.style == Brace) 11.F32 else 4.F32
+	center = match note.placement {
+		Above => Viz.Point.{ x, y: top - gap - 8 }
+		Below => Viz.Point.{ x, y: bottom + gap + 8 }
+		Before => Viz.Point.{ x: left - gap - half, y }
+		After => Viz.Point.{ x: right + gap + half, y }
+	}
+	tx = center.x.max(half + 2).min(width - half - 2)
+	ty = center.y.max(8).min(height - 8)
+	if !label.is_empty() and height >= 16 {
+		$marks = $marks.append({ ..base, shape: Text({ x: tx, y: ty, text: label }) })
+	}
+	tight = !caption.is_empty() and (label != caption or ty != center.y or tx != center.x)
+	{ marks: $marks, tight }
+}
 
 mount : Signal(ctx, Viz.Plan), Signal(ctx, Viz.Pick), HandlerOf(ctx, Viz.Pick), Ui.Width, Ui.SizeSpec, Str, Str -> Elem(ctx)
 mount = |plan, selected, change, width, height, reference, test_id| {
@@ -437,16 +595,38 @@ label_anchor = |kind| match kind {
 	_ => Center
 }
 
+layer_title : Str -> Str
+layer_title = |key| match key {
+	"lines" | "overlay-lines" => "Connections"
+	"polygons" => "Regions"
+	"boxes" => "Items"
+	_ => "Points"
+}
+
+accessible_label : Viz.Mark -> Str
+accessible_label = |mark| {
+	name = if (mark.label.is_empty()) mark.key else mark.label
+	qualifiers = [mark.series, mark.part].keep_if(|s| !s.is_empty())
+	if (qualifiers.is_empty()) name else Str.join_with([name].concat(qualifiers), ", ")
+}
+
+# Guides retain their geometry and paint order in both adapters. Keep them
+# out of pointer hit testing and the keyboard and accessibility trees.
 layer : Str, Signal(ctx, List(Entry)), Signal(ctx, Str) -> Canvas.Layer(ctx)
-layer = |key, entries, selected| {
+layer = |layer_name, entries, selected| {
+	key = match layer_name.split_first("guide-") {
+		Ok({ after, .. }) => after
+		Err(_) => layer_name
+	}
+	guide = key != layer_name
 	glyphs = entries.map(|es| es.map(glyph))
 	x = glyphs.map(|gs| gs.map(|g| g.x))
 	y = glyphs.map(|gs| gs.map(|g| g.y))
 	sizes = glyphs.map(|gs| gs.map(|g| g.w))
 	colors = entries.map(|es| es.map(|e| Token(e.mark.token)))
-	labels = entries.map(|es| es.map(|e| if (e.mark.label.is_empty()) e.mark.key else e.mark.label))
+	labels = entries.map(|es| es.map(|e| accessible_label(e.mark)))
 	ids = Ids(entries.map(|es| es.map(|e| e.id)))
-	a11y = Labelled({ name: key, role_description: "Data", labels })
+	a11y = if (guide) Unlabelled else Labelled({ name: layer_title(key), role_description: "Data item", labels })
 	widths = { entries, selected }.Signal.map(
 		|s| s.entries.map(
 			|e| {
@@ -463,13 +643,13 @@ layer = |key, entries, selected| {
 	)
 	match key {
 		"lines" | "overlay-lines" => Canvas.Layer.{
-			key,
+			key: layer_name,
 			ids,
 			a11y,
 			kind: Shapes(entries.map(paths)),
 			stroke: PerMark(colors),
 			stroke_width: PerMark(widths),
-			pick: PickStroke,
+			pick: if (guide) NotPickable else PickStroke,
 			join: Round,
 			dash_palette: [[], [5.0, 3.0], [2.0, 2.0]],
 			dash_index: PerMark(entries.map(|es| es.map(|e| if (e.mark.dash.is_empty()) 0 else if ((e.mark.dash.first() ?? 5.0) < 4.0) 2 else 1))),
@@ -480,7 +660,7 @@ layer = |key, entries, selected| {
 				"dots" => Symbols({ symbol: Engine.const(InlineGeometry(Geometry.unit_circle)), x, y, size: PerMark(sizes), size_space: World })
 				_ => Shapes(entries.map(paths))
 			}
-			Canvas.Layer.{ key, kind, ids, a11y, fill: PerMark(colors), stroke: Same(Engine.const(Token("@viz.title"))), stroke_width: PerMark(widths), pick: PickFill }
+			Canvas.Layer.{ key: layer_name, kind, ids, a11y, fill: PerMark(colors), stroke: Same(Engine.const(Token("@viz.title"))), stroke_width: PerMark(widths), pick: if (guide) NotPickable else PickFill }
 		}
 		_ => Canvas.Layer.{
 			key,
@@ -488,6 +668,18 @@ layer = |key, entries, selected| {
 			fill: PerMark(colors),
 		}
 	}
+}
+
+## Guides neither consume business IDs nor become keyboard targets.
+expect {
+	guide = Viz.Mark.{ shape: Line([{ x: 0, y: 0 }, { x: 10, y: 10 }]) }
+	line = { ..guide, key: "q1", label: "Q1 revenue", series: "Forecast", part: "gap" }
+	plan = Viz.Plan.{ width: 80, height: 80, title: "Sales", marks: [guide, line, line, line] }
+	idx = index_plan(plan)
+	layer_key(guide) == "guide-lines" and layer_key(line) == "lines"
+		and accessible_label(line) == "Q1 revenue, Forecast, gap"
+		and idx.picks.len() == 3
+		and idx.entries.drop_first(1).all(|e| idx.picks.contains(e.id))
 }
 
 ## Reordering never redirects a pick, and an old generation is ignored.
@@ -509,4 +701,25 @@ expect {
 	p = Viz.Plan.{ title: "Income & expenses", width: 120, height: 80, marks: [m, m] }
 	fitted = Viz.layout_with(p, [28.0])
 	Viz.requests(p).len() == 1 and fitted.issues.map(|issue| issue.code) == ["label-overlap"] and Viz.svg(p).contains("Income &amp; expenses") and Viz.fit_label("東京駅", 27, 12) == "東…"
+}
+
+## Keyed notes follow geometry through reorder and never reveal stale text.
+expect {
+	a = Viz.Mark.{ key: "q1", shape: Dot({ x: 25, y: 40, r: 2 }) }
+	b = Viz.Mark.{ key: "q2", shape: Box({ x: 100, y: 35, w: 10, h: 10 }) }
+	p = Viz.Plan.{ width: 160, height: 90, title: "Change", revision: 2, marks: [b, a] }
+	notes = [Viz.Note.{ key: "q1", to: "q2", style: Bracket, text: "Plan" }, Viz.Note.{ key: "q2", style: Outline }, Viz.Note.{ key: "q1", to: "q3", text: "private" }]
+	result = Viz.annotate(p, notes)
+	svg = Viz.svg(result)
+	result.revision == 2 and result.marks.len() == 5 and result.issues.map(|issue| (issue.code, issue.key)) == [("stale-annotation", "q3")]
+		and result.marks.drop_first(2) == Viz.annotate({ ..p, marks: [a, b] }, notes).marks.drop_first(2)
+		and svg.contains("Plan") and !svg.contains("private")
+}
+
+expect {
+	m = Viz.Mark.{ key: "a", part: "end", shape: Line([{ x: 20, y: 24 }, { x: 50, y: 35 }]) }
+	p = Viz.Plan.{ width: 120, height: 80, title: "Window", marks: [m] }
+	options = Viz.Note.{ key: "a", part: "end", placement: After }
+	result = Viz.annotate(p, [{ ..options, style: Brace }, { ..options, style: Event }, { ..options, style: Benchmark }, { ..options, style: Band }, { ..options, style: Numbered(1), text: "Peak" }, { ..options, part: "start", text: "invalid" }])
+	result.issues.map(|issue| issue.code) == ["stale-annotation"] and result.marks.len() == 6 and Viz.svg(result).contains("1. Peak")
 }
