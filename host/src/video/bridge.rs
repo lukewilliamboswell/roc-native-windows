@@ -77,7 +77,9 @@ impl View {
     }
 
     fn load(&mut self, source: Source, simulated: bool) {
+        let clear = self.simulated;
         *self = Self::new(self.controls);
+        self.placeholder = clear;
         if matches!(source, Source::Empty) {
             return;
         }
@@ -179,6 +181,9 @@ impl View {
         if !std::mem::take(&mut self.placeholder) {
             return None;
         }
+        if !self.simulated {
+            return Some(vec![0; 160 * 90 * 4]);
+        }
         let x = self.status.position * 159 / self.status.duration;
         let mut pixels = Vec::with_capacity(160 * 90 * 4);
         for row in 0..90 {
@@ -197,7 +202,10 @@ impl View {
     }
 
     fn busy(&self) -> bool {
-        self.dirty || (self.driver.is_some() && matches!(self.status.state, "loading" | "playing"))
+        self.dirty
+            || self.driver.as_ref().is_some_and(|player| {
+                matches!(self.status.state, "loading" | "playing") || player.pending()
+            })
     }
 
     fn poll(&mut self) -> Option<String> {
@@ -305,5 +313,43 @@ impl Bridge {
 
     pub(crate) fn busy(&self) -> bool {
         self.views.values().any(|view| view.borrow().busy())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_clock_obeys_rate_pause_and_end() {
+        let mut view = View::new(Controls {
+            playing: true,
+            muted: true,
+            rate: 1.5,
+            volume: 0.0,
+            fit: Fit::Contain,
+            seek: Seek::None,
+        });
+        view.simulated = true;
+        view.status.duration = 10_000;
+        view.simulate(false, 1_000);
+        assert_eq!(view.status.position, 1_500);
+        view.controls.playing = false;
+        view.simulate(false, 500);
+        assert_eq!(view.status.state, "paused");
+        assert_eq!(view.status.position, 1_500);
+        view.controls.seek = Seek::Position(1, 9_999);
+        view.simulate(true, 0);
+        view.controls.seek = Seek::Step(2, true);
+        view.simulate(true, 0);
+        assert_eq!((view.status.position, view.status.state), (10_000, "ended"));
+        view.load(Source::Empty, true);
+        assert_eq!(view.status, Status::new("idle"));
+        assert!(
+            view.placeholder_pixels()
+                .unwrap()
+                .iter()
+                .all(|&byte| byte == 0)
+        );
     }
 }
