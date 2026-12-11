@@ -14,13 +14,14 @@ ChartPicks := [].{
 	build : List(Layer), U64 -> Index
 	build = |layers, revision| {
 		var $out = Dict.empty()
+		salt = mix(5381, revision.to_str())
 		for layer in layers {
 			var $ids = List.with_capacity(layer.picks.len())
 			var $lookup = Dict.empty()
 			var $next = Dict.empty()
 			for target in layer.picks {
 				key = Viz.key(target)
-				hash = mix(mix(5381, revision.to_str()), key)
+				hash = mix(salt, key)
 				base = match target {
 					Part(p) => mix(mix(hash, p.series), p.part)
 					Group(g) => mix(hash, g.query)

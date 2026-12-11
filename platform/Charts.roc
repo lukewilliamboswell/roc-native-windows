@@ -2,6 +2,8 @@ import engine.EngineHost
 import Canvas
 import ChartCore
 import ChartPicks
+import FluentTokens
+import PlotFrame
 import Comparisons
 import Viz
 import Engine exposing [Elem, HandlerOf, Signal]
@@ -636,13 +638,7 @@ Charts := [].{
 	## corners, hover emphasis, and optional tabular value labels.
 	bar_chart : BarChartProps(ctx) -> Elem(ctx)
 	bar_chart = |props| {
-		make_frame = |w_dip, h_dip| ChartCore.PlotFrame.compute({
-			width: w_dip,
-			height: h_dip,
-			margins: if (props.orientation == HorizontalBars) ChartCore.Margins.{ left: 88.0 } else ChartCore.Margins.{},
-			has_x_title: !props.x_title.is_empty(),
-			has_y_title: !props.y_title.is_empty(),
-		})
+		make_frame = |w_dip, h_dip| bar_frame(w_dip, h_dip, props.orientation, !props.x_title.is_empty(), !props.y_title.is_empty())
 		extra_specs = props.extra_layers.map(compile_extra_layer)
 		if !needs_responsive_size(props.width, props.height) {
 			frame = make_frame(width_dip_hint(props.width, 640.0), height_dip_hint(props.height, 280.0))
@@ -1699,71 +1695,137 @@ Charts := [].{
 		}
 	}
 
-	## Props for [Charts.bar_scene].
+	## Configure grouped, stacked and normalized bars for display and export.
 	BarSceneProps := {
 		title : Str,
 		description : Str ?? "",
-		width : F32 ?? 640.0,
-		height : F32 ?? 280.0,
+		width : F32 ?? 640,
+		height : F32 ?? 280,
 		categories : List(Str),
+		category_keys : List(Str) ?? [],
 		series : List(BarSeries),
+		orientation : BarOrientation ?? VerticalBars,
+		layout : BarLayout ?? GroupedBars,
+		visibility : ChartCore.SeriesVisibility ?? ChartCore.SeriesVisibility.all_visible,
+		revision : U64 ?? 0,
 	}.{
 		is_eq : _
 	}
 
-	## Build a signal-free `Charts.Core.VectorScene` for a grouped vertical bar chart.
-	bar_scene : BarSceneProps -> ChartCore.VectorScene
-	bar_scene = |{ title, description, width, height, categories, series }| {
-		frame = ChartCore.PlotFrame.compute({ width, height })
-		computed = compute_bar_chart(categories, series, ChartCore.SeriesVisibility.all_visible, frame, VerticalBars, GroupedBars)
-		var $bars = []
-		var $i = 0.U64
-		while $i < computed.x.len() {
-			rx = computed.x.get($i) ?? 0.0
-			ry = computed.y.get($i) ?? 0.0
-			rw = computed.w.get($i) ?? 0.0
-			rh = computed.h.get($i) ?? 0.0
-			s_idx = computed.series_indices.get($i) ?? 0
-			ch = ChartCore.series_channel(s_idx)
-			$bars = $bars.append(
-				ChartCore.VectorItem.VRect(
-					ChartCore.VRectProps.{
-						x: rx,
-						y: ry,
-						w: rw,
-						h: rh,
-						radius: 3.0,
-						paint: ChartCore.VectorPaint.{ fill: SolidFill(ch.fallback_light) },
-					},
-				),
-			)
-			$i = $i + 1
+	## Identity, domain and data validation failures from bar_plan.
+	BarError : PlotFrame.Error
+
+	## Use the live bar layout to produce a selectable plan and a keyed table.
+	## Each cell preserves the original value, even with NormalizedBars.
+	bar_plan : BarSceneProps -> Try(Viz.Plan, BarError)
+	bar_plan = |props| {
+		keys = if (props.category_keys.is_empty()) props.categories else props.category_keys
+		if !(props.width.is_finite() and props.height.is_finite() and props.width > 104 and props.height > 52) {
+			return Err(InvalidSize)
 		}
-		var $items = []
+		PlotFrame.unique(keys)?
+		if keys.len() != props.categories.len() {
+			return Err(InvalidCount("categories"))
+		}
+		PlotFrame.unique(props.series.map(|s| s.key))?
+		visible = props.series.keep_if(|s| props.visibility.is_visible(s.key))
+		for s in visible {
+			if s.values.len() != keys.len() {
+				return Err(InvalidCount(s.key))
+			}
+		}
+		var $rows = []
+		if !visible.is_empty() {
+			for i in 0.U64..<keys.len() {
+				key = keys.get(i) ?? crash "validated category"
+				var $cells = []
+				var $pos = 0.0.F64
+				var $neg = 0.0.F64
+				for s in visible {
+					value = s.values.get(i) ?? crash "validated series length"
+					if !value.is_finite() {
+						return Err(NonFinite(s.key))
+					}
+					if props.layout == NormalizedBars and value < 0 {
+						return Err(InvalidRange(s.key))
+					}
+					if props.layout != GroupedBars {
+						$pos = $pos + value.max(0)
+						$neg = $neg + value.min(0)
+						if !($pos - $neg).is_finite() {
+							return Err(NonFinite(key))
+						}
+					}
+					$cells = $cells.append(value.to_str())
+				}
+				if props.layout == NormalizedBars and $pos == 0 {
+					return Err(InvalidBase(key))
+				}
+				$rows = $rows.append(Viz.Row.{ key, label: props.categories.get(i) ?? "", cells: $cells })
+			}
+		}
+		frame = bar_frame(props.width, props.height, props.orientation, Bool.False, Bool.False)
+		plot = frame.plot
+		computed = compute_bar_chart(props.categories, props.series, props.visibility, frame, props.orientation, props.layout)
+		var $marks = []
 		for tick in computed.x_ticks {
-			$items = $items.append(
-				ChartCore.VectorItem.VText(
-					ChartCore.VTextProps.{
-						x: tick.position,
-						y: frame.plot.y + frame.plot.h + 10.0,
-						text: tick.label,
-						font_family: "Segoe UI",
-						font_size: 11.0,
-						color: SystemFacts.rgba(0, 0, 0, 158),
-						anchor: Top,
-					},
-				),
-			)
+			if props.orientation == HorizontalBars {
+				$marks = $marks.append(Viz.Mark.{ shape: Line([{ x: tick.position, y: plot.y }, { x: tick.position, y: plot.y + plot.h }]), token: if (tick.value == 0) "@viz.axis" else "@viz.gridline", stroke: 1 })
+			}
+			$marks = $marks.append(Viz.Mark.{ shape: Text({ x: tick.position, y: plot.y + plot.h + 14, text: tick.label, size: 11 }), token: "@viz.label" })
 		}
-		$items = $items.append(ChartCore.VectorItem.VClipGroup({ clip: frame.plot, children: $bars }))
-		ChartCore.VectorScene.{
-			width,
-			height,
-			title,
-			description,
-			background: SolidBg(SystemFacts.rgb(255, 255, 255)),
-			items: $items,
+		for tick in computed.y_ticks {
+			if props.orientation == VerticalBars {
+				$marks = $marks.append(Viz.Mark.{ shape: Line([{ x: plot.x, y: tick.position }, { x: plot.x + plot.w, y: tick.position }]), token: if (tick.value == 0) "@viz.axis" else "@viz.gridline", stroke: 1 })
+			}
+			$marks = $marks.append(Viz.Mark.{ shape: Text({ x: plot.x - 8, y: tick.position, text: tick.label, size: 11, anchor: Right }), token: "@viz.label" })
 		}
+		var $i = 0.U64
+		for row in $rows {
+			for s in visible {
+				x = computed.x.get($i) ?? crash "validated x"
+				y = computed.y.get($i) ?? crash "validated y"
+				w = computed.w.get($i) ?? crash "validated width"
+				h = computed.h.get($i) ?? crash "validated height"
+				if !(x.is_finite() and y.is_finite() and w.is_finite() and h.is_finite()) {
+					return Err(InvalidRange(row.key))
+				}
+				token = match computed.fills.get($i) {
+					Ok(Token(name)) => name
+					_ => "@viz.1"
+				}
+				$marks = $marks.append(Viz.Mark.{ key: row.key, series: s.key, part: "bar", label: computed.a11y_labels.get($i) ?? row.label, token, shape: Box({ x, y, w, h }) })
+				$i = $i + 1
+			}
+		}
+		Ok(Viz.Plan.{ title: props.title, description: props.description, width: props.width, height: props.height, revision: props.revision, rows: $rows, columns: visible.map(|s| s.label), marks: $marks })
+	}
+
+	## A clipped signal-free scene. Use bar_plan to report invalid input before saving.
+	bar_scene : BarSceneProps -> ChartCore.VectorScene
+	bar_scene = |props| {
+		plan = match Charts.bar_plan(props) {
+			Ok(p) => p
+			Err(problem) => return ChartCore.VectorScene.{ title: props.title, description: Str.inspect(problem), width: 640, height: 280, items: [] }
+		}
+		plot = bar_frame(props.width, props.height, props.orientation, Bool.False, Bool.False).plot
+		vector = Viz.scene(plan, FluentTokens.default_light.data_viz)
+		var $data = []
+		var $labels = []
+		for item in vector.items {
+			match item {
+				VText(_) => {
+					$labels = $labels.append(item)
+				}
+				VRect(rect) => {
+					$data = $data.append(VRect({ ..rect, radius: 3 }))
+				}
+				_ => {
+					$data = $data.append(item)
+				}
+			}
+		}
+		{ ..vector, items: [VClipGroup({ clip: plot, children: $data })].concat($labels) }
 	}
 }
 
@@ -3249,6 +3311,9 @@ compute_area_chart = |all_series, vis, frame, x_kind, stack_mode, curve, _gradie
 
 # --- Bar chart computation ---
 
+bar_frame : F32, F32, Charts.BarOrientation, Bool, Bool -> ChartCore.PlotFrame
+bar_frame = |width, height, orientation, has_x_title, has_y_title| ChartCore.PlotFrame.compute({ width, height, has_x_title, has_y_title, margins: if (orientation == HorizontalBars) ChartCore.Margins.{ left: 88 } else ChartCore.Margins.{} })
+
 BarChartComputed : {
 	x_ticks : List(ChartCore.Tick),
 	y_ticks : List(ChartCore.Tick),
@@ -3257,7 +3322,7 @@ BarChartComputed : {
 	w : List(F32),
 	h : List(F32),
 	fills : List(Canvas.MarkColor),
-	series_indices : List(U64),
+
 	a11y_labels : List(Str),
 	lbl_x : List(F32),
 	lbl_y : List(F32),
@@ -3268,7 +3333,7 @@ compute_bar_chart : List(Str), List(Charts.BarSeries), ChartCore.SeriesVisibilit
 compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 	visible = all_series.keep_if(|s| vis.is_visible(s.key))
 	if categories.is_empty() or visible.is_empty() {
-		return { x_ticks: [], y_ticks: [], x: [], y: [], w: [], h: [], fills: [], series_indices: [], a11y_labels: [], lbl_x: [], lbl_y: [], lbl_text: [] }
+		return { x_ticks: [], y_ticks: [], x: [], y: [], w: [], h: [], fills: [], a11y_labels: [], lbl_x: [], lbl_y: [], lbl_text: [] }
 	}
 	plot = frame.plot
 	n_cats = categories.len()
@@ -3276,7 +3341,7 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 	# Determine value domain
 	var $val_min = 0.0
 	var $val_max = 0.0
-	var $cat_totals = repeat_f64_local(0.0, n_cats)
+	var $cat_totals = []
 	for c_i in 0.U64..<n_cats {
 		var $pos_sum = 0.0
 		var $neg_sum = 0.0
@@ -3294,7 +3359,7 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 		if layout != GroupedBars {
 			$val_min = $val_min.min($neg_sum)
 			$val_max = $val_max.max($pos_sum)
-			$cat_totals = list_set_f64_local($cat_totals, c_i, ($pos_sum - $neg_sum).max(1.0e-9))
+			$cat_totals = $cat_totals.append(if ($pos_sum > 0) $pos_sum else 1.0)
 		}
 	}
 	(dmin, dmax) =
@@ -3315,14 +3380,14 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 	var $ws = []
 	var $hs = []
 	var $fills = []
-	var $s_indices = []
+
 	var $a11y = []
 	var $lx = []
 	var $ly = []
 	var $lt = []
 	for c_i in 0.U64..<n_cats {
 		cat_name = categories.get(c_i) ?? ""
-		band_start = ChartCore.Scale.forward_category(cat_scale, cat_name) ?? 0.0
+		band_start = ChartCore.Scale.forward(cat_scale, c_i.to_f64())
 		var $pos_acc = 0.0
 		var $neg_acc = 0.0
 		var $s_i = 0.U64
@@ -3351,8 +3416,8 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 			}
 			(sub_start, sub_bw) =
 				if layout == GroupedBars and n_series > 1 {
-					gap = 2.0
-					sw = ((bw - gap * (n_series - 1).to_f64()) / n_series.to_f64()).max(2.0)
+					gap = (2.0.F64).min(bw / (n_series.to_f64() * 3))
+					sw = (bw - gap * (n_series - 1).to_f64()) / n_series.to_f64()
 					(band_start + $s_i.to_f64() * (sw + gap), sw)
 				} else {
 					(band_start, bw)
@@ -3362,12 +3427,12 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 			(rx, ry, rw, rh, tx, ty) = match orientation {
 				VerticalBars => {
 					top_y = p_a.min(p_b).to_f32_wrap()
-					h_b = (p_b - p_a).abs().to_f32_wrap().max(1.0)
+					h_b = (p_b - p_a).abs().to_f32_wrap()
 					(sub_start.to_f32_wrap(), top_y, sub_bw.to_f32_wrap(), h_b, (sub_start + sub_bw * 0.5).to_f32_wrap(), top_y - 4.0)
 				}
 				HorizontalBars => {
 					left_x = p_a.min(p_b).to_f32_wrap()
-					w_b = (p_b - p_a).abs().to_f32_wrap().max(1.0)
+					w_b = (p_b - p_a).abs().to_f32_wrap()
 					(left_x, sub_start.to_f32_wrap(), w_b, sub_bw.to_f32_wrap(), left_x + w_b + 4.0, (sub_start + sub_bw * 0.5).to_f32_wrap())
 				}
 			}
@@ -3377,7 +3442,7 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 			$ws = $ws.append(rw)
 			$hs = $hs.append(rh)
 			$fills = $fills.append(Token(tok))
-			$s_indices = $s_indices.append($s_i)
+
 			$a11y = $a11y.append("${cat_name}, ${s.label}: ${val_txt}")
 			$lx = $lx.append(tx)
 			$ly = $ly.append(ty)
@@ -3385,13 +3450,16 @@ compute_bar_chart = |categories, all_series, vis, frame, orientation, layout| {
 			$s_i = $s_i + 1
 		}
 	}
-	cat_ticks = ChartCore.Scale.ticks(cat_scale, 12)
+	space = if (orientation == HorizontalBars) plot.h / 18 else plot.w / 48
+	count = (space.round_to_i64_try() ?? 1).max(1).to_u64_wrap().min(12)
+	width = if (orientation == HorizontalBars) plot.x - 14 else (bw.to_f32_wrap() + 6).max(8)
+	cat_ticks = ChartCore.Scale.ticks(cat_scale, count).map(|tick| { ..tick, label: Viz.fit_label(tick.label, width, 12) })
 	val_ticks = ChartCore.Scale.ticks(val_scale, 5)
 	(x_ticks, y_ticks) = match orientation {
 		VerticalBars => (cat_ticks, val_ticks)
 		HorizontalBars => (val_ticks, cat_ticks)
 	}
-	{ x_ticks, y_ticks, x: $xs, y: $ys, w: $ws, h: $hs, fills: $fills, series_indices: $s_indices, a11y_labels: $a11y, lbl_x: $lx, lbl_y: $ly, lbl_text: $lt }
+	{ x_ticks, y_ticks, x: $xs, y: $ys, w: $ws, h: $hs, fills: $fills, a11y_labels: $a11y, lbl_x: $lx, lbl_y: $ly, lbl_text: $lt }
 }
 
 # --- Histogram computation ---
@@ -4749,4 +4817,35 @@ expect {
 	wire = charts_mount_wire_bytes(|| Engine.state(Cleared, |picked| Charts.bar_chart({ categories: Engine.const(["Freight"]), category_keys: Engine.const(["freight"]), series: Engine.const([Charts.BarSeries.{ key: "actual", label: "Actual", values: [-32] }]), description: Described({ label: Engine.const("Spend") }), orientation: HorizontalBars, behavior: { revision: Engine.const(37), on_select_mark: Handle(picked.set_value(|old, result| result ?? old)) } })))
 	markup = Str.from_utf8_lossy(wire)
 	markup.contains("layer-ids") and markup.contains("mark-click") and !markup.contains("mark-enter")
+}
+
+## Horizontal signed bars preserve keys, absolute values and a shared zero.
+expect {
+	props = Charts.BarSceneProps.{ title: "Profit impact", categories: ["Air freight and regional contracts", "Air freight and regional contracts"], category_keys: ["prior", "latest"], orientation: HorizontalBars, revision: 9, series: [{ key: "plan", label: "Plan", values: [-32.125, 9] }, { key: "budget", label: "Budget", values: [14, -20] }] }
+	ready = Charts.bar_plan(props) ?? crash "valid financial inputs"
+	hidden = Charts.bar_plan({ ..props, visibility: { hidden: Set.from_list(["budget"]) } }) ?? crash "valid filtered inputs"
+	bars = ready.marks.keep_if(|m| m.part == "bar")
+	scene = Charts.bar_scene(props)
+	svg = ChartCore.emit_svg(scene, { output_scale: 2 })
+	cases = match bars {
+		[a, b, c, d] => match (a.shape, b.shape, c.shape, d.shape) {
+			(Box(left), Box(right), Box(next), Box(last)) => left.x < right.x and (left.x + left.w - right.x).abs() < 0.01 and left.y < right.y and right.y < next.y and next.y < last.y
+			_ => Bool.False
+		}
+		_ => Bool.False
+	}
+	cases and Viz.layout(ready).issues.is_empty()
+		and bars.map(|m| (m.key, m.series)) == [("prior", "plan"), ("prior", "budget"), ("latest", "plan"), ("latest", "budget")]
+		and ready.revision == 9 and hidden.columns == ["Plan"] and !hidden.marks.any(|m| m.series == "budget")
+		and svg.contains("width=\"1280\" height=\"560\" viewBox=\"0 0 640 280\"")
+		and svg.contains("clipPath") and svg.contains("…")
+		and svg.contains("<row key=\"prior\" label=\"Air freight and regional contracts\"><cell>-32.125</cell>")
+}
+
+## Invalid category counts, ambiguous keys and zero percentage bases are caught before layout.
+expect {
+	p = Charts.BarSceneProps.{ title: "Units", categories: ["One", "Two"], series: [{ key: "a", label: "A", values: [1, 0] }] }
+	Charts.bar_plan({ ..p, category_keys: ["a"] }) == Err(InvalidCount("categories"))
+		and Charts.bar_plan({ ..p, category_keys: ["a", "a"] }) == Err(DuplicateKey("a"))
+		and Charts.bar_plan({ ..p, layout: NormalizedBars }) == Err(InvalidBase("Two"))
 }
