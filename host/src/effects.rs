@@ -3122,6 +3122,9 @@ impl Effects {
                     return Ok(());
                 }
                 match outcome {
+                    crate::print::DialogOutcome::Completed(answer) => {
+                        self.answer(id, answer);
+                    }
                     crate::print::DialogOutcome::Cancelled => {
                         self.answer(id, crate::print::cancelled_answer());
                     }
@@ -3160,9 +3163,9 @@ impl Effects {
         self.display_name = name;
     }
 
-    /// Prepare a `Print.scene` (216) or `Print.pages` (217) service request on
-    /// the UI thread. In `--test` mode, executes immediately against `SpecPrinter`;
-    /// in live mode returns `Ok(Some(ModalDialog::Print { .. }))`.
+    /// Prepare a `Print.scene` (216 / 218) or `Print.pages` (217 / 219) service
+    /// request on the UI thread. In `--test` mode, executes immediately against
+    /// `SpecPrinter`; in live mode returns `Ok(Some(ModalDialog::Print { .. }))`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_print(
         &mut self,
@@ -3179,11 +3182,7 @@ impl Effects {
             return Err("print request takes no handles".into());
         }
         let raw = reader.raw(reader.rest().len())?;
-        let decoded = match kind {
-            crate::print::KIND_SCENE => crate::print::decode_scene_request(raw),
-            crate::print::KIND_PAGES => crate::print::decode_pages_request(raw),
-            _ => return Err(format!("unsupported print effect kind {kind}")),
-        };
+        let decoded = crate::print::decode_print_request(kind, raw);
         let req = match decoded {
             Ok(req) => req,
             Err(err) if err.starts_with("too_many_pages:") => {

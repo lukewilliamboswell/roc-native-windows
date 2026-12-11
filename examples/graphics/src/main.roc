@@ -71,6 +71,9 @@ store = Engine.store(
 		analytics_selected: Engine.cell(Ui.Selection.NoSelection),
 		analytics_svg_status: Engine.cell("Click Export SVG or Show data table"),
 		analytics_svg_state: Engine.cell("idle"),
+		analytics_print_seq: Engine.cell(0.U64),
+		analytics_print_status: Engine.cell("Ready to print all 6 analytics charts"),
+		analytics_print_state: Engine.cell("idle"),
 	}.Engine.Cells,
 )
 
@@ -1200,6 +1203,81 @@ analytics_page = || {
 	Ui.vstack(
 		{ spacing: 12, align: Stretch },
 		[
+			Engine.watch_latest(
+				cells.analytics_print_seq.signal(),
+				|seq|
+					if seq == 0 {
+						[]
+					} else {
+						[
+							Print.pages({
+								doc_name: "Analytics Report",
+								pages: [
+									SceneRef("analytics-line"),
+									SceneRef("analytics-area"),
+									SceneRef("analytics-bar"),
+									SceneRef("analytics-histogram"),
+									SceneRef("analytics-scatter"),
+									SceneRef("analytics-heatmap"),
+								],
+								orientation: Landscape,
+								scale: FitToPage,
+								quality: Standard,
+								theme: LightPaper,
+								dialog: NativePreview,
+							}),
+						]
+					},
+				Engine.react(
+					|_, res| match res {
+						Ok({ pages_printed, copies }) => {
+							page_word = if (pages_printed == 1) "page" else "pages"
+							copy_word = if (copies == 1) "copy" else "copies"
+							[
+								cells.analytics_print_status.set("Printed ${pages_printed.to_str()} ${page_word} (${copies.to_str()} ${copy_word})"),
+								cells.analytics_print_state.set("print-ok"),
+							]
+						}
+						Err(Cancelled) => [
+							cells.analytics_print_status.set("Report print cancelled"),
+							cells.analytics_print_state.set("print-cancelled"),
+						]
+						Err(err) => [
+							cells.analytics_print_status.set("Report print failed: ${Str.inspect(err)}"),
+							cells.analytics_print_state.set("print-err"),
+						]
+					},
+				),
+			),
+			Ui.hstack(
+				design.toolbar_row,
+				[
+					Ui.hstack(
+						{ spacing: 8, align: Center },
+						[
+							Ui.text_with(cells.analytics_print_status.signal(), design.caption),
+							Engine.element(
+								"prim-text",
+								[
+									Engine.test_id("analytics-print-state"),
+									Engine.attr("color", "@text.tertiary"),
+									Engine.attr("text-style", "caption"),
+								],
+								[Engine.text_s(cells.analytics_print_state.signal())],
+							),
+						],
+					),
+					Ui.button(
+						"Print Report (Multi-Page)...",
+						{
+							on_press: Engine.handle(|_| [cells.analytics_print_seq.update(|n| n + 1)]),
+							emphasis: Subtle,
+							icon: Engine.const(IconGlyph(Codepoint(0xE749))),
+							tooltip: Engine.const("Open native Windows Print Preview for all 6 analytics charts"),
+						},
+					),
+				],
+			),
 			Charts.chart_card(
 				{
 					title: Engine.const("Quarterly telemetry"),
@@ -1272,7 +1350,7 @@ analytics_page = || {
 									stack: StackedArea,
 									curve: MonotoneX,
 									y_title: "Units",
-									behavior: { test_id: "analytics-area" },
+									behavior: { reference: "analytics-area", test_id: "analytics-area" },
 								}),
 							],
 						),
@@ -1291,7 +1369,7 @@ analytics_page = || {
 									height: Fixed(200),
 									show_value_labels: Bool.True,
 									y_title: "Ops/s",
-									behavior: { test_id: "analytics-bar" },
+									behavior: { reference: "analytics-bar", test_id: "analytics-bar" },
 								}),
 							],
 						),
@@ -1310,7 +1388,7 @@ analytics_page = || {
 									show_mean_line: Bool.True,
 									x_title: "ms",
 									y_title: "Count",
-									behavior: { test_id: "analytics-histogram" },
+									behavior: { reference: "analytics-histogram", test_id: "analytics-histogram" },
 								}),
 							],
 						),
@@ -1329,7 +1407,7 @@ analytics_page = || {
 									show_trendline: Bool.True,
 									x_title: "Throughput",
 									y_title: "p95 ms",
-									behavior: { test_id: "analytics-scatter" },
+									behavior: { reference: "analytics-scatter", test_id: "analytics-scatter" },
 								}),
 							],
 						),
@@ -1350,7 +1428,7 @@ analytics_page = || {
 							height: Fixed(220),
 							ramp: SequentialRamp,
 							show_cell_values: Bool.True,
-							behavior: { test_id: "analytics-heatmap" },
+							behavior: { reference: "analytics-heatmap", test_id: "analytics-heatmap" },
 						}),
 					],
 				),

@@ -2,7 +2,8 @@ import engine.EngineHost
 import Engine
 import ServiceWire
 
-## User-confirmed native Windows printing via `PrintDlgExW` and banded high-DPI spooling.
+## User-confirmed native Windows printing with live Windows 11 Print Preview
+## (`IPrintManagerInterop` + `ID2D1PrintControl`) and `PrintDlgExW` fallback.
 ##
 ## **When to use:** Print a mounted scene subtree (`Canvas` chart, diagram, or
 ## report) or a multi-page sequence directly to a Windows printer (including
@@ -25,6 +26,15 @@ Print := [].{
 	## Whether printing switches to light paper tokens or preserves the active screen theme.
 	ThemeMode : [LightPaper, PreserveScreenTheme]
 
+	## Which native Windows print dialog experience to open.
+	##
+	## - `NativePreview` (default): Opens the modern Windows 11 Print Preview
+	##   dialog via WinRT `IPrintManagerInterop` + `ID2D1PrintControl`, falling
+	##   back cleanly to `PrintDlgExW` when WinRT print activation is unavailable.
+	## - `DirectDialog`: Opens the classic Win32 `PrintDlgExW` print dialog
+	##   directly with banded GDI spooling.
+	DialogMode : [NativePreview, DirectDialog]
+
 	## Page margins in device-independent pixels (default 36 DIP = 0.375 in).
 	Margins := { top : U32 ?? 36, right : U32 ?? 36, bottom : U32 ?? 36, left : U32 ?? 36 }
 
@@ -37,6 +47,7 @@ Print := [].{
 		quality : Quality ?? Standard,
 		margins : Margins ?? {},
 		theme : ThemeMode ?? LightPaper,
+		dialog : DialogMode ?? NativePreview,
 	}
 
 	## Content of one page in `Print.pages`.
@@ -54,6 +65,7 @@ Print := [].{
 		quality : Quality ?? Standard,
 		margins : Margins ?? {},
 		theme : ThemeMode ?? LightPaper,
+		dialog : DialogMode ?? NativePreview,
 	}
 
 	## Completed print job counts reported by Windows after spooling finishes.
@@ -76,11 +88,11 @@ Print := [].{
 	## Open the native Windows Print dialog and print the mounted element named by
 	## `target_ref` (such as a `Canvas.view` or report container). Requires
 	## `Grants.print`. Defaults to `Portrait`, `FitToPage`, `Standard` (300 DPI),
-	## 36 DIP margins, and `LightPaper`.
+	## 36 DIP margins, `LightPaper`, and `NativePreview`.
 	scene : ScenePrintProps -> Engine.Ask(PrintSummary, PrintError)
 	scene = |props| EngineHost.service_ask(
 		{
-			kind: print_scene_kind,
+			kind: scene_kind_for(props.dialog),
 			payload: encode_scene_request(props),
 			handles: [],
 			policy: one_shot_policy,
@@ -92,12 +104,13 @@ Print := [].{
 	## Open the native Windows Print dialog and print a sequence of up to 256 pages.
 	## Requires `Grants.print`. Passing more than 256 pages returns
 	## `Err(TooManyPages({ limit: 256 }))` immediately without opening the dialog.
+	## Defaults to `NativePreview` for live multi-page preview.
 	pages : PagesPrintProps -> Engine.Ask(PrintSummary, PrintError)
 	pages = |props| {
 		too_many = props.pages.len() > 256
 		EngineHost.service_ask(
 			{
-				kind: print_pages_kind,
+				kind: pages_kind_for(props.dialog),
 				payload: if (too_many) [] else encode_pages_request(props),
 				handles: [],
 				policy: one_shot_policy,
@@ -113,6 +126,24 @@ print_scene_kind = 216
 
 print_pages_kind : U16
 print_pages_kind = 217
+
+print_preview_scene_kind : U16
+print_preview_scene_kind = 218
+
+print_preview_pages_kind : U16
+print_preview_pages_kind = 219
+
+scene_kind_for : Print.DialogMode -> U16
+scene_kind_for = |dialog| match dialog {
+	NativePreview => print_preview_scene_kind
+	DirectDialog => print_scene_kind
+}
+
+pages_kind_for : Print.DialogMode -> U16
+pages_kind_for = |dialog| match dialog {
+	NativePreview => print_preview_pages_kind
+	DirectDialog => print_pages_kind
+}
 
 print_ok_tag : U16
 print_ok_tag = 248
@@ -238,14 +269,27 @@ expect {
 		]
 }
 
-## `Print.scene` and `Print.pages` emit service kinds 216 and 217 respectively.
+## `Print.scene` and `Print.pages` default to `NativePreview` (kinds 218 and 219)
+## and emit `DirectDialog` kinds 216 and 217 with identical wire payloads when requested.
 expect {
-	s = match Print.scene({ target_ref: "chart", doc_name: "Quarterly" }).sent() {
-		ServiceRequest(req) => req.kind() == 216 and !req.payload().is_empty()
+	scene_preview = Print.scene({ target_ref: "chart", doc_name: "Quarterly" }).sent()
+	scene_direct = Print.scene({ target_ref: "chart", doc_name: "Quarterly", dialog: DirectDialog }).sent()
+	pages_preview = Print.pages({ doc_name: "Report", pages: [SceneRef("p1"), RasterRgba({ width: 1, height: 1, rgba: [255, 0, 0, 255] })] }).sent()
+	pages_direct = Print.pages({ doc_name: "Report", pages: [SceneRef("p1"), RasterRgba({ width: 1, height: 1, rgba: [255, 0, 0, 255] })], dialog: DirectDialog }).sent()
+	s = match (scene_preview, scene_direct) {
+		(ServiceRequest(prev), ServiceRequest(dir)) =>
+			prev.kind() == 218
+				and dir.kind() == 216
+				and !prev.payload().is_empty()
+				and prev.payload() == dir.payload()
 		_ => False
 	}
-	p = match Print.pages({ doc_name: "Report", pages: [SceneRef("p1"), RasterRgba({ width: 1, height: 1, rgba: [255, 0, 0, 255] })] }).sent() {
-		ServiceRequest(req) => req.kind() == 217 and !req.payload().is_empty()
+	p = match (pages_preview, pages_direct) {
+		(ServiceRequest(prev), ServiceRequest(dir)) =>
+			prev.kind() == 219
+				and dir.kind() == 217
+				and !prev.payload().is_empty()
+				and prev.payload() == dir.payload()
 		_ => False
 	}
 	s and p

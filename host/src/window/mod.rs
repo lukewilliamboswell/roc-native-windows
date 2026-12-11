@@ -868,7 +868,7 @@ impl App {
                         self.handle_canvas_export_png(id, &handles, &mut body)?;
                     } else if kind == crate::effects::CANVAS_COPY_IMAGE_KIND {
                         self.handle_canvas_copy_image(id, &handles, &mut body)?;
-                    } else if matches!(kind, crate::print::KIND_SCENE | crate::print::KIND_PAGES) {
+                    } else if crate::print::is_print_service_kind(kind) {
                         let owner = self
                             .surface
                             .handle(self.surface.selected())

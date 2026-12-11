@@ -179,11 +179,11 @@ The `U16` kind of a service request. Kinds 1–23, 40–65 (including 62
 | Spec simulation | 192–199 |
 | Build-time values | 200–207 |
 | Notifications (`0.4.0`) | 208–212 | Toast notifications.
-| Print (`0.4.0`) | 216–217 | Native `PrintDlgExW` scene and paginated printing.
+| Print (`0.4.0`) | 216–219 | Native printing: `216–217` (`DirectDialog` via `PrintDlgExW` scene/pages), `218–219` (`NativePreview` via WinRT `IPrintManagerInterop` + `ID2D1PrintControl` scene/pages, with `PrintDlgExW` fallback).
 | Single instance (`0.4.0`) | 224 | Single-instance activation forwarding.
 | Tray (`0.4.0`) | 232–233 | System tray commands (`quit`, `force_quit`).
 | Clipboard watch & read | 262–264 | 262 (`clipboard_watch_changes`), 263 (`clipboard_read_text`), 264 (`clipboard_read_image`).
-| Unassigned | 24–39, 66–119, 213–215, 218–223, 225–231, 234–261, 265 and above |
+| Unassigned | 24–39, 66–119, 213–215, 220–223, 225–231, 234–261, 265 and above |
 |===
 
 == Boot and declaration sections
