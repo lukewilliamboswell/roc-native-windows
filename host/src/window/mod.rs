@@ -6031,6 +6031,9 @@ mod turn_tests {
         let (mut app, send) = scripted_app();
         app.driven = false;
         app.script = None;
+        // Scheduling the real engine thread can take longer than a batch on
+        // loaded machines. Advance batch time explicitly in the timeout test.
+        app.batch.test_now = Some(std::time::Instant::now());
         let engine_thread = turn_executor::EngineThread::from_runner(app.pump.0, runner).unwrap();
         app.executor = TurnExecutor::EngineThread(engine_thread);
         (app, send)
@@ -6221,9 +6224,6 @@ mod turn_tests {
         let (app, send) = async_app(|event| {
             let mut out = vec![0];
             if let Event::Turn { handler, .. } = event {
-                if handler == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(60));
-                }
                 text(
                     &mut out,
                     12,
@@ -6248,8 +6248,13 @@ mod turn_tests {
         let work_start = crate::work::Work::now();
         APP.with(|state| state.borrow_mut().as_mut().unwrap().poll().unwrap());
 
-        // Turn 0 ran > 50 ms: batch expires and flushes BEFORE Turn 1 starts!
+        // At exactly 50 ms the batch must flush before Turn 1 starts.
         wait_turn_complete(pump);
+        APP.with(|state| {
+            let mut state = state.borrow_mut();
+            let batch = &mut state.as_mut().unwrap().batch;
+            *batch.test_now.as_mut().unwrap() += turn_executor::BATCH_LIMIT;
+        });
         unsafe { window_proc(pump, TURN_COMPLETE, 0, 0) };
         assert_eq!(
             crate::work::Work::since(work_start).get(Op::SurfaceSync),
