@@ -6,6 +6,10 @@ import FluentTokens
 import Geometry
 
 ## Shared geometry, diagnostics and linked interaction for charts and diagrams.
+##
+## **When to use:** Keep selection, an accessible table and an exported chart in sync.
+## **Where to start:** Mount a plan with `Viz.view`. Use its rows for the table
+## and call `Viz.svg` on that same plan when the user requests an export.
 Viz := [].{
 	Point := { x : F32, y : F32 }.{
 		is_eq : _

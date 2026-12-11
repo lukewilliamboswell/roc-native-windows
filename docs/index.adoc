@@ -38,6 +38,11 @@ Import every platform module directly from `pf` (for example `import pf.Engine`,
 | *Core* _(every app)_ | `Grants` | — | Startup capability and link declarations (`Grants.none`, `Grants.use([...])`).
 | *Rich UI & Data* _(pure Roc)_ | `Canvas` | None | Retained 2D vector graphics (`Canvas.view`, `Canvas.data_table`, `Canvas.Geometry`, layers, pan/zoom).
 | *Rich UI & Data* _(pure Roc)_ | `Charts` | None | Statistical and micro charts, legends, chart cards, crosshairs, and `Charts.Core` scales and SVG export.
+| *Rich UI & Data* _(pure Roc)_ | `Plots` | None | Analytical charts, scorecards, maps and flow diagrams.
+| *Rich UI & Data* _(pure Roc)_ | `Diagrams` | None | Trees, routed graphs, process maps, portfolios and timelines.
+| *Rich UI & Data* _(pure Roc)_ | `Viz` | None | Shared plans, stable selection, annotation, text layout and vector export.
+| *Rich UI & Data* _(pure Roc)_ | `Evidence` | None | Validate calculations and trace a result to its inputs.
+| *Rich UI & Data* _(pure Roc)_ | `Reports` | None | Freeze a review and generate CSV, Excel, Word and PDF in memory.
 | *Rich UI & Data* _(pure Roc)_ | `Dashboard` | None | Adaptive shell, responsive breakpoints, density scoping, command palette, drawers, toasts, KPI cards, and status bar.
 | *Rich UI & Data* _(pure Roc)_ | `Format` | None | Synchronous locale-aware formatting for numbers, currency, compact SI, dates, durations, and RFC 4180 CSV/TSV.
 | *Rich UI & Data* _(pure Roc)_ | `Forms` | None | Form layouts, `Forms.Check` validation, `number_box`, searchable choice, date-range and masked inputs, `UndoStack`, and wizards.
