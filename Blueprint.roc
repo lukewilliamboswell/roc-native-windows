@@ -56,7 +56,7 @@ config = [
 	Task("test-star", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-star"])]),
 	Task("test-native", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-native"])]),
 	Task("test-native-verify", [Use("dev"), Run(["roc", "scripts/build.roc", "--", "test-native-verify"])]),
-	Task("viz-dce", [Use("dev"), Run(["python3", "scripts/check-viz-dce.py"])]),
+	Task("viz-dce", [Use("dev"), Run(["python", "scripts/check-viz-dce.py"])]),
 	Task("bench", [Use("release"), Run(["roc", "scripts/bench.roc", "--"])]),
 	Task("test-accessibility", [Use("release"), Run(["roc", "scripts/build.roc", "--", "test-accessibility"])]),
 	Task("test-models", [Use("release"), Run(["roc", "scripts/models.roc", "--"])]),
