@@ -23,6 +23,7 @@ mod storage;
 mod streams;
 mod system;
 mod tcp;
+mod telemetry;
 mod waits;
 mod worker_coordinator;
 mod workers;
@@ -958,6 +959,7 @@ pub(crate) struct Effects {
     display_name: String,
     /// The delivery queues of open streaming requests (kind 184).
     streams: streams::Streams,
+    telemetry: telemetry::Pump,
     timers: HashMap<u32, Timer>,
     session: HashMap<String, String>,
     env: HashMap<String, String>,
@@ -1012,6 +1014,7 @@ impl Effects {
             clipboard_listener_active: false,
             display_name: String::new(),
             streams: streams::Streams::default(),
+            telemetry: telemetry::Pump::default(),
             timers: HashMap::new(),
             session: HashMap::new(),
             env,
@@ -1141,6 +1144,7 @@ impl Effects {
         self.work_done()
             && self.flights.is_empty()
             && self.timers.is_empty()
+            && (self.spec.is_some() || self.telemetry.is_empty())
             && !self.has_unsent_capacity_update()
     }
 
@@ -1267,6 +1271,12 @@ impl Effects {
     pub(crate) fn poll(&mut self) -> Vec<ModalDialog> {
         let now = Instant::now();
         let mut answers = Vec::new();
+        if !self.telemetry.is_empty() {
+            let simulated = self.spec.as_ref().map(|spec| spec.simulated.mono);
+            let clock = simulated.unwrap_or_else(|| self.started.elapsed().as_millis() as u64);
+            self.telemetry
+                .poll(clock, simulated.is_some(), &mut answers);
+        }
         self.timers.retain(|&id, timer| {
             if now < timer.next {
                 return true;
@@ -1767,6 +1777,7 @@ impl Effects {
         } else {
             false
         };
+        let sampled = self.telemetry.cancel(id);
         let timer = self.timers.remove(&id);
         let cap_sub = self.capacity_subs.remove(&id).is_some();
         let media_sub = self.media_subs.remove(&id).is_some();
@@ -1784,6 +1795,7 @@ impl Effects {
             .is_some_and(|workers| workers.cancel(id));
         if observe::admits(Detail::Standard)
             && (simulated
+                || sampled
                 || timer.is_some()
                 || cap_sub
                 || media_sub
@@ -1862,6 +1874,7 @@ impl Effects {
                 id.wrapping_sub(known) < KEEP as u32
                     || flights.contains_key(&known)
                     || timers.contains_key(&known)
+                    || self.telemetry.has(known)
                     || cap_subs.contains_key(&known)
                     || media_subs.contains_key(&known)
                     || workers.as_ref().is_some_and(|w| w.has_live(known))
@@ -2607,6 +2620,22 @@ impl Effects {
                 self.single_instance_subs.insert(id);
                 if self.request == Some((id, crate::single_instance::KIND_ACTIVATIONS)) {
                     self.request = None;
+                }
+            }
+            telemetry::SYSTEM | telemetry::WATCH | telemetry::PROCESSES => {
+                let interval = if kind == telemetry::WATCH {
+                    Some(reader.u32()?.max(250))
+                } else {
+                    None
+                };
+                if !handles.is_empty() || !reader.done() {
+                    return Err("unexpected telemetry operands".into());
+                }
+                if let Err(answer) = self
+                    .telemetry
+                    .request(id, kind, interval, self.spec.is_some())
+                {
+                    self.answer(id, answer);
                 }
             }
             clipboard::KIND_WATCH_CHANGES => {
@@ -5731,6 +5760,95 @@ offset 100 60",
             }
         }
         assert_eq!(section_6, Some(&[1u8, 1, 1][..]));
+    }
+
+    #[test]
+    fn telemetry_grant_pacing_and_cancellation_apply_to_the_virtual_clock() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.configure_spec(spec_options(91)).unwrap();
+        let start = |effects: &mut Effects| {
+            effects
+                .start(1, telemetry::SYSTEM, 0, &[], &mut Reader::new(&[]))
+                .unwrap();
+            effects
+                .start(
+                    2,
+                    telemetry::WATCH,
+                    0,
+                    &[],
+                    &mut Reader::new(&10_u32.to_le_bytes()),
+                )
+                .unwrap();
+            effects
+                .start(3, telemetry::PROCESSES, 0, &[], &mut Reader::new(&[]))
+                .unwrap();
+        };
+        start(&mut effects);
+        let denied = answers(&mut effects, &receive, 3);
+        for id in 1..=3 {
+            assert_eq!(denied[&id], service_answer(true, 301, 0, &[253]));
+        }
+        let grants =
+            crate::grants::run_pass(|| vec![telemetry::roc_windows_register_telemetry()]).unwrap();
+        assert!(grants.has(Feature::Telemetry));
+        start(&mut effects);
+        let initial = answers(&mut effects, &receive, 3);
+        assert_eq!(&initial[&1][..4], &[32, 1, 44, 1]);
+        assert_eq!(&initial[&2][..4], &[32, 0, 44, 1]);
+        assert_eq!(&initial[&1][12..], &initial[&2][12..]);
+        assert_eq!(&initial[&1][12..16], &25_f32.to_le_bytes());
+        assert_eq!(&initial[&3][12..16], &3_u32.to_le_bytes());
+        effects.spec_mut().unwrap().simulated.advance(249).unwrap();
+        effects.poll();
+        assert!(receive.try_recv().is_err());
+        effects.spec_mut().unwrap().simulated.advance(1).unwrap();
+        let next = answers(&mut effects, &receive, 1);
+        assert_eq!(&next[&2][12..16], &26_f32.to_le_bytes());
+        effects.cancel(2);
+        effects.spec_mut().unwrap().simulated.advance(1000).unwrap();
+        effects.poll();
+        assert!(receive.try_recv().is_err());
+        assert!(effects.telemetry.is_empty());
+        assert!(
+            effects
+                .start(4, telemetry::WATCH, 0, &[], &mut Reader::new(&[]))
+                .is_err()
+        );
+        assert!(
+            effects
+                .start(5, telemetry::SYSTEM, 0, &[5], &mut Reader::new(&[]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn telemetry_delivers_background_samples_and_stops_after_cancellation() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        crate::grants::run_pass(|| vec![telemetry::roc_windows_register_telemetry()]).unwrap();
+        effects
+            .start(
+                1,
+                telemetry::WATCH,
+                0,
+                &[],
+                &mut Reader::new(&1000_u32.to_le_bytes()),
+            )
+            .unwrap();
+        effects.poll();
+        effects.cancel(1);
+        effects
+            .start(2, telemetry::SYSTEM, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        effects
+            .start(3, telemetry::PROCESSES, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        assert!(!effects.idle());
+        let live = answers(&mut effects, &receive, 2);
+        assert_eq!(&live[&2][..4], &[32, 1, 44, 1]);
+        assert_eq!(&live[&3][..4], &[32, 1, 46, 1]);
+        assert!(effects.telemetry.is_empty());
     }
 
     #[test]

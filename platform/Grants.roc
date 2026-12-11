@@ -57,6 +57,11 @@ Grants := [].{
 	taskbar : Grant
 	taskbar = GrantHost.grant(GrantHost.taskbar!)
 
+	## Read system usage counters and enumerate other running applications.
+	## Every dependency can see process names and resource use with this grant.
+	telemetry : Grant
+	telemetry = GrantHost.grant(GrantHost.telemetry!)
+
 	## Enable native clipboard write actions (`Ui.copy_button`, `Canvas.copy_button`,
 	## `Clipboard.copy_canvas`, `Clipboard.copy_png_bytes`). Without this grant,
 	## clipboard write requests return `NotGranted`.

@@ -16,7 +16,7 @@
 ##   `masked_text_field`, `UndoStack`, and `wizard`), and `GeoMap` (accessible
 ##   thematic maps).
 ## - **Tier 3 (Opt-in OS & Workers):** `Files`, `Clipboard`, `Cmd`, `Tcp`,
-##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, and `Worker`.
+##   `Tray`, `Notifications`, `Print`, `SingleInstance`, `System`, `Telemetry`, and `Worker`.
 ## - **Low-Level Extensibility:** `Advanced` (`Primitives`, `Tokens`,
 ##   `Overlay`, `Layout`, `Wire`) for custom controls and handwritten codecs.
 platform ""
@@ -24,7 +24,7 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, SingleInstance, System, Tcp, Tray, Ui, Worker]
+	exposes [Advanced, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Notifications, Print, SingleInstance, System, Tcp, Telemetry, Tray, Ui, Worker]
 	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
 	provides {
 		"roc_engine_ask": ask_for_host!,
@@ -79,6 +79,7 @@ platform ""
 		"roc_windows_register_single_instance": GrantHost.single_instance!,
 		"roc_windows_register_taskbar": GrantHost.taskbar!,
 		"roc_windows_register_tcp": GrantHost.tcp!,
+		"roc_windows_register_telemetry": GrantHost.telemetry!,
 		"roc_windows_register_tray": GrantHost.tray!,
 		"roc_windows_register_workers": GrantHost.workers!,
 	}
@@ -120,6 +121,7 @@ import StreamHost
 import System
 import Tcp
 import TcpHost
+import Telemetry
 import Tray
 import Ui
 import WaitHost
