@@ -265,6 +265,7 @@ Diagrams := [].{
 	## Draw a dependency graph, activity flow, state machine or organisation
 	## with secondary reporting links. Cards may supply pins or order hints.
 	## Explicit port offsets run from zero to one along the requested side.
+	## Set output_label or input_label to name either end of a hand-off.
 	DirectedProps := {
 		title : Str,
 		nodes : List(DiagramGraph.Vertex),
@@ -359,23 +360,25 @@ Diagrams := [].{
 			}
 			source = names.get(edge.source) ?? edge.source
 			target = names.get(edge.target) ?? edge.target
-			description = Str.join_with([relation, source, "→", target, edge.label].drop_if(Str.is_empty), " ")
+			detail = Str.join_with([edge.label, if (edge.output_label.is_empty()) "" else "Out · ${edge.output_label}", if (edge.input_label.is_empty()) "" else "In · ${edge.input_label}"].drop_if(Str.is_empty), " / ")
+			description = Str.join_with([relation, source, "→", target, detail].drop_if(Str.is_empty), " ")
 			if link.points.len() > 1 {
 				route = path_mark(link.points, { token, stroke: if (marked_link) 3.0 else 1.6, dash })
 				$marks = $marks.append({ ..route, key: edge.key, label: description })
 				$marks = arrow($marks, { points: link.points, token })
 			}
-			match link.caption {
-				At(anchor) => {
-					x = anchor.x.to_f32_wrap()
-					y = anchor.y.to_f32_wrap()
-					width = edge.label.to_utf8().len().to_f32() * 7.5 + 10.0
-					$marks = $marks.append(Viz.Mark.{ shape: Box({ x: x - width * 0.5, y: y - 9.0, w: width, h: 18.0 }), token: "@viz.paper", key: edge.key, label: description })
-						.append(Viz.Mark.{ shape: Text({ x, y, text: edge.label, size: 11.0 }), token: "@viz.label" })
-				}
-				_ => {}
+			captions = match link.caption {
+				At(anchor) => link.port_labels.append({ text: edge.label, at: anchor })
+				_ => link.port_labels
 			}
-			$rows = $rows.append(Viz.Row.{ key: edge.key, label: "${source} → ${target}", cells: [relation, "", edge.label] })
+			for caption in captions {
+				x = caption.at.x.to_f32_wrap()
+				y = caption.at.y.to_f32_wrap()
+				width = caption.text.to_utf8().len().to_f32() * 7.5 + 10.0
+				$marks = $marks.append(Viz.Mark.{ shape: Box({ x: x - width * 0.5, y: y - 9.0, w: width, h: 18.0 }), token: "@viz.paper", key: edge.key, label: description })
+					.append(Viz.Mark.{ shape: Text({ x, y, text: caption.text, size: 11.0 }), token: "@viz.label" })
+			}
+			$rows = $rows.append(Viz.Row.{ key: edge.key, label: "${source} → ${target}", cells: [relation, "", detail] })
 		}
 		issues = placed.warnings.map(
 			|warning| match warning {
@@ -388,19 +391,49 @@ Diagrams := [].{
 	}
 
 	## Map each step to the lane named by its owner. Return links travel
-	## against source order. Use the rows to offer a matching owner list.
+	## against source order. Supply waits in milliseconds to group the table
+	## by team and highlight every tie for the longest observed wait.
+	## Use Graph.owner_steps for a list when the full diagram cannot fit.
 	SwimlaneProps := {
 		title : Str,
 		nodes : List(DiagramGraph.Vertex),
 		edges : List(DiagramGraph.Edge),
 		highlight : List(Str) ?? [],
+		waits : List(DiagramGraph.Wait) ?? [],
 		revision : U64 ?? 0,
 	}
 
 	swimlanes : SwimlaneProps -> Try(Viz.Plan, Error)
 	swimlanes = |props| {
-		result = DiagramGraph.swimlanes({ nodes: props.nodes, edges: props.edges })?
-		Ok(drawing(result, { title: props.title, highlight: props.highlight, revision: props.revision }))
+		graph = { nodes: props.nodes, edges: props.edges }
+		result = DiagramGraph.swimlanes(graph)?
+		if props.waits.is_empty() {
+			return Ok(drawing(result, { title: props.title, highlight: props.highlight, revision: props.revision }))
+		}
+		groups = DiagramGraph.owner_steps(graph, props.waits)?
+		steps = groups.join_map(|group| group.steps)
+		delays = steps.keep_if(|step| step.longest)
+		keys = delays.map(|step| step.vertex.key)
+		plan = drawing(result, { title: props.title, highlight: props.highlight.concat(keys), revision: props.revision })
+		by_key = plan.rows.fold(Dict.empty(), |dict, row| dict.insert(row.key, row))
+		var $rows = []
+		for step in steps {
+			key = step.vertex.key
+			row = by_key.get(key) ? |_| MissingNode(key)
+			elapsed = match step.wait {
+				Missing => "Unmeasured"
+				Observed(ms) => ms.to_str()
+			}
+			marker = if (step.longest) "Longest wait" else ""
+			$rows = $rows.append({ ..row, cells: row.cells.append(elapsed).append(marker) })
+		}
+		links = plan.rows.drop_first(steps.len()).map(|row| { ..row, cells: row.cells.concat(["", ""]) })
+		summary = if delays.is_empty() {
+			"No positive waits recorded."
+		} else {
+			"Longest observed wait at ${Str.join_with(delays.map(|step| step.vertex.label), ", ")}."
+		}
+		Ok({ ..plan, rows: $rows.concat(links), columns: plan.columns.concat(["Wait (ms)", "Delay"]), description: "${plan.description} ${summary}" })
 	}
 
 	## A container key names a team or subsystem. Cards reference their
@@ -856,6 +889,21 @@ expect {
 			and plan.rows.any(|row| row.key == "release" and row.cells.contains("Release [Count matches]"))
 			and plan.rows.any(|row| row.key == "ready" and row.cells.last() == Ok("Current"))
 			and plan.rows.any(|row| row.key == "dispatch" and row.cells.last() == Ok("Next transition"))
+		Err(_) => Bool.False
+	}
+}
+
+## Team order is stable across equal waits. The list keeps full labels
+## and raw elapsed milliseconds, including waits below the maximum.
+expect {
+	match Diagrams.swimlanes({
+		title: "Review",
+		nodes: [{ key: "check", label: "Check", owner: "Ops" }, { key: "approve", label: "Approve", owner: "Credit" }, { key: "send", label: "Send", owner: "Ops" }],
+		edges: [{ key: "submit", source: "check", target: "approve" }, { key: "release", source: "approve", target: "send" }],
+		waits: [{ key: "check", ms: 40 }, { key: "approve", ms: 40 }, { key: "send", ms: 5 }],
+	}) {
+		Ok(plan) => plan.rows.map(|r| r.key) == ["check", "send", "approve", "submit", "release"] and plan.rows.count_if(|r| r.cells.last() == Ok("Longest wait")) == 2
+			and plan.rows.all(|r| r.cells.len() == plan.columns.len()) and plan.description.contains("Check, Approve")
 		Err(_) => Bool.False
 	}
 }
