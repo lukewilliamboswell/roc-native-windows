@@ -195,7 +195,7 @@ finish = |flow, p| {
 			Viz.Row.{ key: e.key, label: caption(e, p.graph), cells: [a.label, Str.inspect(a.role), b.label, Str.inspect(b.role), e.volume.to_str()] }
 		},
 	)
-	Frame.finish(flow.frame, { description: "Flow in ${flow.unit}. Table in input edge order.", rows, columns: ["Origin", "Role", "Destination", "Role", flow.unit], marks: p.marks })
+	Frame.finish(flow.frame, { description: "Flow in ${flow.unit}. Table in input edge order.", rows, columns: ["Origin", "Origin role", "Destination", "Destination role", flow.unit], marks: p.marks })
 }
 
 diagram : PlotFlow.FlowProps, Mode -> Try(Viz.Plan, Frame.Error)
@@ -212,7 +212,7 @@ diagram = |flow, mode| {
 	for node in flow.nodes {
 		count = g.stage_count.get(node.stage) ?? 1
 		volume = g.stage_size.get(node.stage) ?? 1
-		room = frame.height - 32 - (count - 1).to_f32() * gap
+		room = frame.height - (if (mode == Channels) 44 else 32) - (count - 1).to_f32() * gap
 		if room <= 0 {
 			return Err(InvalidSize)
 		}
@@ -235,7 +235,7 @@ diagram = |flow, mode| {
 		label = "${node.label} · ${amount.to_str()}"
 		$marks = $marks.append(Viz.Mark.{ key: node.key, label, shape: Box(rect), token: g.tokens.get(node.key) ?? "@viz.1" })
 		if mode == Channels or h > 16 {
-			$marks = $marks.append(Frame.text(Viz.fit_label(label, span.min(120), 12), { x: x + bar * 0.5, y: if (mode == Channels) y - 9 else y + h * 0.5, align: Mid }))
+			$marks = $marks.append(Frame.text(Viz.fit_label(label, span.min(120), 12), { x: x + bar * 0.5, y: if (mode == Channels) y - 11 else y + h * 0.5, align: Mid }))
 		}
 	}
 	var $tails = Dict.empty()

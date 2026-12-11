@@ -34,7 +34,7 @@ PlotLifecycle := [].{
 			ratio = Frame.percent(frame, percent)
 			conversion = if ($previous == 0) "Undefined" else Frame.percent(frame, stage.count.to_f64() / $previous.to_f64())
 			width = frame.width * 0.46 * percent.to_f32_wrap()
-			$marks = $marks.append(Frame.text(stage.label, { x: 5, y: $y, align: Start }))
+			$marks = $marks.append(Frame.text(Viz.fit_label(stage.label, frame.width * 0.30, 12), { x: 5, y: $y, align: Start }))
 				.append(Frame.text(ratio, { x: frame.width - 6, y: $y, align: End }))
 			if width > 0 {
 				$marks = $marks.append(
@@ -158,7 +158,7 @@ PlotLifecycle := [].{
 			}
 			var $x = center - scale * ((row.disagree.to_f64() + row.neutral.to_f64() * 0.5) / valid.to_f64()).to_f32_wrap()
 			var $cells = [row.eligible.to_str(), valid.to_str()]
-			$marks = $marks.append(Frame.text(row.label, { x: 4, y: $y, align: Start }))
+			$marks = $marks.append(Frame.text(Viz.fit_label(row.label, frame.width * 0.26, 12), { x: 4, y: $y, align: Start }))
 			for segment in [{ part: "Disagree", count: row.disagree, token: "@viz.negative" }, { part: "Neutral", count: row.neutral, token: "@viz.gridline" }, { part: "Agree", count: row.agree, token: "@viz.positive" }] {
 				ratio = segment.count.to_f64() / valid.to_f64()
 				share = Frame.percent(frame, ratio)
@@ -222,7 +222,7 @@ PlotLifecycle := [].{
 			$rows = $rows.append(Viz.Row.{ key: row.key, label: row.label, cells: [row.count.to_str(), share] })
 			$x = $x + step
 		}
-		$marks = $marks.append(Viz.Mark.{ shape: Line($points), token: "@viz.2", stroke: 2 })
+		$marks = $marks.append(Viz.Mark.{ shape: Line($points), foreground: Bool.True, token: "@viz.2", stroke: 2 })
 		Ok(Frame.finish(frame, { description: "Count on the left axis. Cumulative share on the right.", marks: $marks, columns: ["Count", "Cumulative"], rows: $rows }))
 	}
 }

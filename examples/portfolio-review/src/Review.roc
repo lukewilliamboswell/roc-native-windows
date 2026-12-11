@@ -1,0 +1,291 @@
+import logic.Portfolio
+import pf.Diagrams
+import pf.Format
+import pf.Plots
+import pf.Ui
+import pf.Viz
+
+## The committee reviews six proposals alongside a quarter of pilot evidence.
+Review := [].{
+	categories : List(Str)
+	categories = ["committee", "budget", "customers", "delivery", "network"]
+
+	reports : Str -> List(Ui.Choice)
+	reports = |category| match category {
+		"committee" => [
+			{ key: "priority", label: "Impact and readiness" },
+			{ key: "sensitivity", label: "Weight sensitivity" },
+			{ key: "ranges", label: "Alternatives in rank order" },
+			{ key: "cost", label: "Cost per parcel" },
+		]
+		"budget" => [
+			{ key: "mix", label: "Spend by workstream" },
+			{ key: "tree", label: "Allocation by project" },
+			{ key: "shares", label: "Workstream shares" },
+			{ key: "balance", label: "Locker break-even" },
+			{ key: "fuel", label: "Diesel contract prices" },
+		]
+		"customers" => [
+			{ key: "signup", label: "Pilot sign-ups" },
+			{ key: "retention", label: "Repeat usage" },
+			{ key: "survey", label: "Customer feedback" },
+			{ key: "incidents", label: "Sources of support tickets" },
+			{ key: "regions", label: "Demand by territory" },
+		]
+		"delivery" => [
+			{ key: "forecast", label: "Delivery forecast" },
+			{ key: "effects", label: "Pilot effects" },
+			{ key: "density", label: "Travel time density" },
+			{ key: "spread", label: "Individual routes" },
+			{ key: "swarm", label: "Travel time clusters" },
+			{ key: "cdf", label: "Share delivered by time" },
+			{ key: "quantile", label: "Service time percentiles" },
+			{ key: "calendar", label: "Daily late arrivals" },
+		]
+		_ => [
+			{ key: "flow", label: "Shipment routing" },
+			{ key: "channels", label: "Rerouted volume" },
+			{ key: "links", label: "Depot connections" },
+		]
+	}
+
+	first_report : Str -> Str
+	first_report = |category| Review.reports(category).first().map_ok(|o| o.key) ?? crash "a review section requires at least one report"
+
+	score_label : Portfolio.Project, I32 -> Str
+	score_label = |project, weight| Format.number(Portfolio.score(project, weight).to_f64() / 100, {})
+
+	summary : Portfolio.Settings -> Str
+	summary = |settings| {
+		ordered = Portfolio.ranked(settings)
+		match ordered {
+			[only] => "1 proposal · ${only.name} at ${Review.score_label(only, settings.weight)}/100"
+			[leader, ..] => "${ordered.len().to_str()} proposals · ${leader.name} leads at ${Review.score_label(leader, settings.weight)}/100"
+			[] => "No proposal in this quadrant. Try another threshold."
+		}
+	}
+
+	## Regenerate geometry only when the report, filter or weights change.
+	plan : { category : Str, report : Str, settings : Portfolio.Settings, revision : U64 } -> Viz.Plan
+	plan = |model| {
+		topic = Review.reports(model.category).find_first(|choice| choice.key == model.report) ?? crash "report and section must match"
+		frame : Plots.Frame
+		frame = { title: topic.label, revision: model.revision, width: 680, height: 320 }
+		if model.category == "committee" {
+			return committee(frame, model)
+		}
+		match evidence(frame, model.report) {
+			Ok(result) => result
+			Err(problem) => crash "invalid bundled pilot data · ${Str.inspect(problem)}"
+		}
+	}
+
+	row_detail : Viz.Plan, Viz.Pick -> Str
+	row_detail = |chart, pick| {
+		key = Viz.key(pick)
+		if key.is_empty() {
+			return "Select a mark or table row to inspect its values."
+		}
+		match chart.rows.find_first(|row| row.key == key) {
+			Ok(row) => {
+				values = row.cells.map_with_index(|cell, i| "${chart.columns.get(i) ?? "Value"} ${cell}")
+				"${row.label} · ${Str.join_with(values, "  /  ")}"
+			}
+			Err(_) => chart.marks.find_first(|m| m.key == key).map_ok(|m| m.label) ?? "Selection outside the current filter"
+		}
+	}
+}
+
+committee : Plots.Frame, { category : Str, report : Str, settings : Portfolio.Settings, revision : U64 } -> Viz.Plan
+committee = |frame, model| {
+	settings = model.settings
+	ordered = Portfolio.ranked(settings)
+	if ordered.is_empty() {
+		return Viz.Plan.{ title: frame.title, width: frame.width, height: frame.height, revision: frame.revision, description: "Change the quadrant or threshold", marks: [Viz.Mark.{ shape: Text({ x: 340, y: 160, text: "No proposals match the current filter." }), token: "@viz.label" }] }
+	}
+	if model.report == "priority" {
+		threshold = settings.threshold.to_f64()
+		mapped = Diagrams.quadrants({
+			title: frame.title,
+			width: frame.width,
+			height: frame.height,
+			revision: frame.revision,
+			items: ordered.map(|p| { key: p.key, label: p.name, x: p.readiness.to_f64(), y: p.impact.to_f64() }),
+			x_axis: { label: "Readiness", min: 0, max: 100, threshold },
+			y_axis: { label: "Impact", min: 0, max: 100, threshold },
+		}) ?? crash "invalid score outside 0 to 100"
+		rows = ordered.map(|p| Viz.Row.{ key: p.key, label: p.name, cells: [Review.score_label(p, settings.weight), p.impact.to_str(), p.readiness.to_str()] })
+		return { ..mapped, description: "Weighted score out of 100. Both thresholds include their boundary.", columns: ["Score", "Impact", "Readiness"], rows }
+	}
+	if model.report == "cost" {
+		return Plots.cost_curve({ frame, unit: "thousand parcels", price: Price(2.0), items: ordered.map(|p| { key: p.key, label: p.name, unit_cost: p.cost.to_f64() / p.parcels.to_f64(), volume: p.parcels.to_f64() }) }) ?? crash "invalid parcel counts"
+	}
+	# Compare the score change for the same two weighting policies, holding the project fixed.
+	settings_low = (settings.weight - 20).max(0)
+	settings_high = (settings.weight + 20).min(100)
+	scenarios = ordered.map(
+		|project| {
+			base = Portfolio.score(project, settings.weight)
+			{ key: project.key, label: project.name, low_case: (Portfolio.score(project, settings_low) - base).to_f64() / 100, high_case: (Portfolio.score(project, settings_high) - base).to_f64() / 100 }
+		},
+	)
+	display = if model.report == "sensitivity" {
+		Plots.tornado({ frame, baseline: 0, scenarios })
+	} else {
+		Plots.scenario_ranges({ frame, baseline: 0, scenarios })
+	}
+	chart = display ?? crash "invalid proposal scores"
+	{ ..chart, description: "Score change at ${settings_low.to_str()}% impact (top) and ${settings_high.to_str()}% impact (bottom), in points." }
+}
+
+evidence : Plots.Frame, Str -> Try(Viz.Plan, Plots.Error)
+evidence = |frame, key| match key {
+	"mix" => Plots.marimekko({ frame, segments })
+	"tree" => Plots.treemap({ frame, segments })
+	"shares" => Plots.nested_shares({ frame, segments })
+	"balance" => Plots.break_even({ frame, fixed_cost: 670000, unit_cost: 1.8, unit_price: 6.8, capacity: 180000 })
+	"fuel" => Plots.candles({
+		frame,
+		periods: [
+			{ key: "jan", label: "Jan", time: 1, open: 185, high: 193, low: 172, close: 179 },
+			{ key: "feb", label: "Feb", time: 2, open: 179, high: 199, low: 176, close: 196 },
+			{ key: "mar", label: "Mar", time: 3, open: 196, high: 201, low: 185, close: 192 },
+			{ key: "apr", label: "Apr", time: 4, open: 192, high: 196, low: 177, close: 182 },
+			{ key: "may", label: "May", time: 5, open: 182, high: 189, low: 165, close: 177 },
+			{ key: "jun", label: "Jun", time: 6, open: 177, high: 181, low: 157, close: 174 },
+		],
+	})
+	"signup" => Plots.funnel({
+		frame,
+		eligible: 12000,
+		period: "Q2 · households",
+		stages: [
+			{ key: "invited", label: "Invited", count: 12000 },
+			{ key: "opened", label: "Opened", count: 8700 },
+			{ key: "enrolled", label: "Signed up", count: 4490 },
+			{ key: "delivery", label: "First delivery", count: 3100 },
+			{ key: "repeat", label: "Used twice", count: 1840 },
+		],
+	})
+	"retention" => Plots.retention({
+		frame,
+		periods: ["First month", "Month 2", "Month 3"],
+		cohorts: [
+			{ key: "apr", label: "April", eligible: 1300, periods: [Count(1300), Count(915), Count(820)] },
+			{ key: "may", label: "May", eligible: 1120, periods: [Count(1120), Count(763)] },
+			{ key: "jun", label: "June", eligible: 680, periods: [Count(680)] },
+		],
+	})
+	"survey" => Plots.survey({
+		frame,
+		period: "June",
+		questions: [
+			{ key: "close", label: "Convenient", eligible: 680, agree: 413, neutral: 58, disagree: 93 },
+			{ key: "intuitive", label: "Clear prompts", eligible: 680, agree: 331, neutral: 96, disagree: 130 },
+			{ key: "trust", label: "Secure", eligible: 680, agree: 465, neutral: 38, disagree: 44 },
+			{ key: "returns", label: "Easy returns", eligible: 680, agree: 184, neutral: 132, disagree: 202 },
+		],
+	})
+	"incidents" => Plots.pareto({
+		frame,
+		causes: [
+			{ key: "pin", label: "Lost PIN", count: 82 },
+			{ key: "size", label: "Locker full", count: 94 },
+			{ key: "fault", label: "Fault", count: 21 },
+			{ key: "return", label: "Returns", count: 142 },
+			{ key: "route", label: "Misroute", count: 33 },
+			{ key: "late", label: "Delay", count: 64 },
+		],
+	})
+	"regions" => Plots.choropleth({
+		frame,
+		labels: CalloutRail,
+		breaks: [15, 25, 35],
+		emphasis: ["east"],
+		normalize: Per({ basis: 100, unit: "invitations", populations: Dict.empty().insert("east", 2600).insert("west", 4200).insert("central", 3600).insert("north", 1600) }),
+		regions: [
+			{ key: "north", label: "North", polygon: [{ x: 20, y: 0 }, { x: 75, y: 4 }, { x: 72, y: 36 }, { x: 28, y: 30 }], value: Value(220) },
+			{ key: "west", label: "West", polygon: [{ x: 28, y: 30 }, { x: 50, y: 33 }, { x: 40, y: 70 }, { x: 9, y: 78 }, { x: 0, y: 44 }], value: Value(980) },
+			{ key: "central", label: "Central", polygon: [{ x: 50, y: 33 }, { x: 72, y: 36 }, { x: 70, y: 90 }, { x: 40, y: 70 }], value: Value(920) },
+			{ key: "east", label: "East", polygon: [{ x: 72, y: 36 }, { x: 75, y: 4 }, { x: 100, y: 35 }, { x: 96, y: 62 }, { x: 70, y: 90 }], value: Value(980) },
+		],
+	})
+	"effects" => Plots.forest({
+		frame,
+		reference: 0,
+		estimator: "Minutes saved",
+		studies: [
+			{ key: "locker", label: "Locker pickup", n: 78, estimate: 4.2, low: 2.9, high: 6.4 },
+			{ key: "scanning", label: "New scanners", n: 128, estimate: 1.0, low: -0.2, high: 2.4 },
+			{ key: "planning", label: "Route planner", n: 206, estimate: 6.9, low: 4.3, high: 9.5 },
+			{ key: "notify", label: "Early alerts", n: 166, estimate: 3.1, low: 0.9, high: 4.1 },
+		],
+	})
+	"forecast" => Plots.trend({ frame, unit: "Minutes", levels: [0.5, 0.9], limits: Control({ low: 20, high: 60 }), events: [{ label: "Pilot", x: 4 }], windows: [{ start: 6, end: 9, label: "Forecast" }], panels: [route_panel("central", "Central", 38), route_panel("west", "West", 48)] })
+	"density" => Plots.violin({ frame, samples: routes })
+	"spread" => Plots.strip({ frame, samples: routes })
+	"swarm" => Plots.beeswarm({ frame, samples: routes })
+	"cdf" => Plots.cumulative({ frame, sample: pilot })
+	"quantile" => Plots.quantile({ frame, sample: pilot })
+	"calendar" => Plots.calendar({ frame, days: arrivals })
+	"flow" => Plots.sankey({ frame, unit: "Parcels", nodes, edges })
+	"channels" => Plots.alluvial({ frame, unit: "Parcels", nodes, edges })
+	"links" => Plots.flow_map({
+		flow: { frame, unit: "Parcels", nodes, edges },
+		positions: Dict.empty().insert("store", { x: 0, y: 12 }).insert("online", { x: 4, y: 43 }).insert("west", { x: 35, y: 8 })
+			.insert("central", { x: 49, y: 52 }).insert("home", { x: 95, y: 20 }).insert("locker", { x: 78, y: 62 }),
+	})
+	_ => crash "unknown pilot report"
+}
+
+segments : List(Plots.Segment)
+segments = [
+	{ key: "sites", label: "Collection", volume: 1040, parts: [{ key: "lockers", label: "Lockers", volume: 670 }, { key: "returns", label: "Kiosks", volume: 370 }] },
+	{ key: "parcels", label: "Last mile", volume: 480, parts: [{ key: "routing", label: "Planning", volume: 280 }, { key: "scanners", label: "Scanning", volume: 110 }, { key: "notifications", label: "Alerts", volume: 90 }] },
+	{ key: "rail", label: "Line haul", volume: 510, parts: [{ key: "linehaul", label: "Rail", volume: 510 }] },
+]
+
+nodes : List(Plots.Junction)
+nodes = [
+	{ key: "store", label: "Retail", stage: 0, role: Source },
+	{ key: "online", label: "Online", stage: 0, role: Source },
+	{ key: "west", label: "West", stage: 1, role: Transfer },
+	{ key: "central", label: "Central", stage: 1, role: Transfer },
+	{ key: "home", label: "Home", stage: 2, role: Sink },
+	{ key: "locker", label: "Lockers", stage: 2, role: Sink },
+]
+
+edges : List(Plots.Transfer)
+edges = [
+	{ key: "sw", from: "store", to: "west", volume: 600 },
+	{ key: "sc", from: "store", to: "central", volume: 300 },
+	{ key: "ow", from: "online", to: "west", volume: 450 },
+	{ key: "oc", from: "online", to: "central", volume: 1750 },
+	{ key: "wh", from: "west", to: "home", volume: 190 },
+	{ key: "wl", from: "west", to: "locker", volume: 860 },
+	{ key: "ch", from: "central", to: "home", volume: 1490 },
+	{ key: "cl", from: "central", to: "locker", volume: 560 },
+]
+
+route_panel : Str, Str, F64 -> Plots.Series
+route_panel = |key, label, base| {
+	periods = [8.0.F64, 12, 10, 5, 2, 3, 1, 0, -1].map_with_index(
+		|delta, i| {
+			value = base + delta
+			{ key: "${key}-${i.to_str()}", label: "${label} · W${(i + 1).to_str()}", x: (i + 1).to_f64(), value: if (i < 6) Observed(value) else Forecast({ estimate: value, intervals: [{ low: value - 3, high: value + 3 }, { low: value - 7, high: value + 7 }] }) }
+		},
+	)
+	{ key, label, periods }
+}
+
+pilot : Plots.Sample
+pilot = { key: "pilot", label: "Pilot minutes", observations: observations("pilot", [28, 29, 29, 30, 31, 32, 32, 32, 33, 35, 35, 35, 36, 38, 40, 44, 46, 47, 54, 65]) }
+
+routes : List(Plots.Sample)
+routes = [{ key: "baseline", label: "Previous", observations: observations("base", [36, 37, 39, 40, 42, 42, 43, 43, 43, 44, 45, 46, 47, 49, 53, 58, 60, 61, 63, 69]) }, pilot]
+
+observations : Str, List(F64) -> List(Plots.Observation)
+observations = |group, values| values.map_with_index(|value, i| { key: "${group}-${(i + 1).to_str()}", value })
+
+arrivals : List(Plots.CalendarDay)
+arrivals = [1.U64, 3, 6, 7, 3, 5, 6, 0, 4, 1, 2, 3, 5, 2, 3, 2, 1, 1, 2, 4, 2, 1, 1, 0, 3, 2, 1, 0, 1, 3, 5, 5, 6, 1, 0].map_with_index(|n, i| { key: "day-${i.to_str()}", unix_day: 20605.I64 + i.to_i64_wrap(), value: if (i == 14) Missing("Depot closed") else Value(n.to_f64()) })
