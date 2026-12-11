@@ -79,16 +79,37 @@ Player := [].{
 	}
 }
 
+## An empty queue has no previous track.
 expect Player.step({ index: 0, count: 0 }, Previous) == Finish
+
+## Previous wraps from the first track to the last.
 expect Player.step({ index: 0, count: 3 }, Previous) == Select(2)
+
+## Next wraps from the last track to the first.
 expect Player.step({ index: 2, count: 3 }, Next) == Select(0)
+
+## Automatic playback stops after the final track.
 expect Player.step({ index: 2, count: 3 }, Ended) == Finish
+
+## Playback advances to the next track when a song ends.
 expect Player.step({ index: 1, count: 3 }, Ended) == Select(2)
+
+## Seeking halfway rounds down to a whole millisecond.
 expect Player.seek(10_001, 500) == 5_000
+
+## Seeking past the end clamps without overflowing the duration.
 expect Player.seek(U64.highest, 1001) == U64.highest
+
+## Dragging left of the slider starts at zero.
 expect Player.seek(12000, -1) == 0
+
+## The clock counts total minutes and pads seconds.
 expect Player.clock(3_661_234) == "61:01"
+
+## Only the final extension determines whether a track appears.
 expect Player.supported("Test.FLAC") and !Player.supported("song.mp3.txt")
+
+## Consecutive ten-millisecond blocks retain the phase of the oscillator.
 expect {
 	first = Player.block({ frequency: 440, wave: Sine }, 0)
 	second = Player.block({ frequency: 440, wave: Sine }, first.phase)

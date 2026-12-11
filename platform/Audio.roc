@@ -226,18 +226,26 @@ decode_devices = |bytes| {
 	Ok($devices)
 }
 
+## A lost output device retains the track position and duration.
 expect {
 	bytes = ServiceWire.put_u64(ServiceWire.put_u64([4], 2_000), 8_000)
 	decode_state(bytes) == Ok({ status: DeviceLost, position_ms: 2_000, duration_ms: 8_000 })
 }
 
+## A status without a position or duration is incomplete.
 expect decode_state([0]) == Err(ShortOperand)
+
+## Unknown playback states are invalid.
 expect decode_state([9]) == Err(InvalidStatus)
+
+## A position beyond the end of a track is invalid.
 expect decode_state(ServiceWire.put_u64(ServiceWire.put_u64([3], 11), 10)) == Err(InvalidTime)
 
+## Each device descriptor pairs its identifier and display name.
 expect {
 	bytes = ServiceWire.put_str(ServiceWire.put_str(ServiceWire.put_u32([], 1), "id"), "Headphones")
 	decode_devices(bytes) == Ok([{ id: "id", name: "Headphones" }])
 }
 
+## An empty device list ends immediately after its count.
 expect decode_devices([0, 0, 0, 0, 0]) == Err(ExtraBytes)

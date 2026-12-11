@@ -61,4 +61,5 @@ target = Fuzz.target_with({
 	],
 })
 
+## A quoted identifier cannot consume a trailing SQL clause.
 expect read_identifier("SELECT * FROM \"t\" WHERE 1=\"x\"") == Err(BadIdentifier)
