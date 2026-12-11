@@ -41,9 +41,9 @@ use super::overlay::{
     BackdropEnvironment, DismissReason, OVERLAY_EVENTS, OverlayBackdrop, OverlayError,
     OverlayEvent, OverlayId, OverlayKind, OverlayManager, OverlayPlacement, OverlayRect,
     OverlayRequest, OverlaySide, OverlayStack, OwnerDisableGuard, OwnerWindow, PlacementMetrics,
-    TooltipController, TooltipTiming, TooltipTrigger, TooltipUpdate, choose_backdrop, dip_to_px,
-    hooks_installed, is_overlay_window, overlay_window_styles, place_overlay_rect, route_key,
-    route_press, tooltip_key_keeps_open,
+    TooltipController, TooltipTiming, TooltipTrigger, TooltipUpdate, activates_on_show,
+    choose_backdrop, dip_to_px, hooks_installed, is_overlay_window, overlay_window_styles,
+    place_overlay_rect, route_key, route_press, tooltip_key_keeps_open,
 };
 use super::{SCENE_CHILD_EVENTS, SceneHost, SceneWireEvent, lookup_host, try_capture_hwnd};
 
@@ -806,6 +806,16 @@ fn owner_guard_reenables_on_release_drop_and_panic() {
     let owner = FakeOwner::new(false);
     drop(OwnerDisableGuard::engage(owner.clone()));
     assert!(!owner.enabled.get());
+}
+
+#[test]
+fn light_dismiss_overlays_activate_only_in_the_foreground() {
+    // (activating, light_dismiss, thread_is_foreground)
+    assert!(activates_on_show(true, true, true));
+    assert!(!activates_on_show(true, true, false));
+    // Dialogs take activation even from the background.
+    assert!(activates_on_show(true, false, false));
+    assert!(!activates_on_show(false, false, true));
 }
 
 #[test]

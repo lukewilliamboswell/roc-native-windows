@@ -2302,6 +2302,20 @@ fn placement_bounds(
     }
 }
 
+/// Whether showing an overlay activates it. A light-dismiss menu, flyout or
+/// popup activates only while this thread owns the foreground: a UIA
+/// `Expand()` from an inspector or automation client in front (or on a
+/// desktop with no foreground at all) would otherwise bounce activation
+/// straight back to the owner, and that light-dismisses the overlay it just
+/// opened. Dialogs always take activation.
+pub(crate) const fn activates_on_show(
+    activating: bool,
+    light_dismiss: bool,
+    thread_is_foreground: bool,
+) -> bool {
+    activating && (!light_dismiss || thread_is_foreground)
+}
+
 /// A borderless top-level overlay window backed by `SceneHost`.
 ///
 /// Closing (explicitly or by `Drop`) re-enables a dialog's owner before the
@@ -2554,17 +2568,16 @@ impl OverlaySurface {
             host.layout_to_client();
         });
         // SAFETY: `self.hwnd` is a live window of this thread; no borrow on
-        // the stack or the scene host is held across these calls. Only
-        // activate when this thread currently owns foreground activation so
-        // programmatic UIA `Expand()` calls while an external inspector or
-        // automation client is foreground do not trigger an immediate Win32
-        // foreground-lock bounce (`WM_ACTIVATE(WA_INACTIVE)` / `WM_KILLFOCUS`).
+        // the stack or the scene host is held across these calls.
         unsafe {
             let fg = GetForegroundWindow();
             let thread_is_foreground =
                 !fg.is_null() && GetWindowThreadProcessId(fg, null_mut()) == GetCurrentThreadId();
-            let activate =
-                self.activating && (!is_popup_overlay(self.hwnd) || thread_is_foreground);
+            let activate = activates_on_show(
+                self.activating,
+                self.kind.light_dismiss() || is_popup_overlay(self.hwnd),
+                thread_is_foreground,
+            );
             ShowWindow(
                 self.hwnd,
                 if activate { SW_SHOW } else { SW_SHOWNOACTIVATE },
