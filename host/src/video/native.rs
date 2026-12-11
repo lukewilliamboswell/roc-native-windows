@@ -76,7 +76,7 @@ impl Drop for Foundation {
     fn drop(&mut self) {
         // SAFETY: Balance the one successful startup on this thread.
         unsafe {
-            (self.shutdown)().ok().ok();
+            let _ = (self.shutdown)();
         }
     }
 }
@@ -102,6 +102,7 @@ struct Player {
     controls: Option<Controls>,
     target: Option<(u32, u32, Fit)>,
     surface: Option<IUnknown>,
+    follow_up: bool,
     _foundation: Foundation,
 }
 
@@ -151,6 +152,7 @@ pub(super) fn open(input: FileSlice) -> Result<Box<dyn Driver>> {
             _foundation: foundation,
             controls: None,
             surface: None,
+            follow_up: false,
             target: None,
         };
         player.engine.SetMuted(true)?;
@@ -204,6 +206,11 @@ fn crop(
 }
 
 impl Driver for Player {
+    fn pending(&self) -> bool {
+        // SAFETY: This is the UI thread and the engine is still live.
+        self.follow_up || unsafe { self.engine.IsSeeking().as_bool() }
+    }
+
     fn poll(&mut self, controls: Controls) -> Result<Status> {
         let failure = self.error.load(Ordering::Acquire);
         if failure != 0 {
@@ -227,16 +234,26 @@ impl Driver for Player {
                 return Ok(Status::new("unsupported"));
             }
             let duration = (engine.GetDuration() * 1000.0).round() as u64;
+            self.follow_up = false;
             if self.controls != Some(controls) {
                 let prev = self.controls;
-                engine.SetVolume(controls.volume)?;
-                engine.SetMuted(controls.muted)?;
-                engine.SetPlaybackRate(controls.rate)?;
+                if prev.is_none_or(|old| old.volume != controls.volume) {
+                    engine.SetVolume(controls.volume)?;
+                }
+                if prev.is_none_or(|old| old.muted != controls.muted) {
+                    engine.SetMuted(controls.muted)?;
+                }
+                if prev.is_none_or(|old| old.rate != controls.rate) {
+                    engine.SetPlaybackRate(controls.rate)?;
+                }
                 if prev.is_none_or(|old| old.playing != controls.playing) && !controls.playing {
                     engine.Pause()?;
                 }
                 let seek = prev.is_none_or(|old| old.seek != controls.seek);
                 if seek {
+                    // A paused seek or frame step may settle after the command
+                    // returns. Poll once more even when the clock is stopped.
+                    self.follow_up = true;
                     match controls.seek {
                         Seek::None => {}
                         Seek::Position(_, ms) => {
@@ -281,10 +298,32 @@ impl Driver for Player {
                 self.target = Some(key);
             }
             if self.surface.is_none() {
+                use std::os::windows::io::{FromRawHandle, OwnedHandle};
                 let handle = self.engine.GetVideoSwapchainHandle()?;
+                // The call gives us our own handle. DirectComposition holds
+                // a separate reference after CreateSurfaceFromHandle.
+                let _owned = OwnedHandle::from_raw_handle(handle.0);
                 self.surface = Some(self.dcomp.CreateSurfaceFromHandle(handle)?);
             }
         }
         Ok(self.surface.as_ref().unwrap().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_modes_center_the_picture_or_crop_the_source() {
+        let (src, dst) = crop((400, 400), (800, 400), Fit::Contain);
+        assert_eq!((src.left, src.right), (0.0, 1.0));
+        assert_eq!((dst.top, dst.bottom), (100, 300));
+        let (src, dst) = crop((400, 400), (400, 800), Fit::Cover);
+        assert_eq!((src.top, src.bottom), (0.25, 0.75));
+        assert_eq!((dst.top, dst.bottom), (0, 400));
+        let (src, dst) = crop((400, 400), (800, 400), Fit::Fill);
+        assert_eq!((src.left, src.right), (0.0, 1.0));
+        assert_eq!((dst.top, dst.bottom), (0, 400));
     }
 }

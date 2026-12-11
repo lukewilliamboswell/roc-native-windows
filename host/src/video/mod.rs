@@ -52,6 +52,7 @@ impl Status {
 }
 
 trait Driver {
+    fn pending(&self) -> bool;
     fn poll(&mut self, controls: Controls) -> Result<Status>;
     fn layer(&mut self, bounds: (u32, u32), status: Status, fit: Fit) -> Result<IUnknown>;
 }
@@ -90,6 +91,7 @@ mod tests {
             };
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut seeked = false;
+            let mut stepped = false;
             loop {
                 let status = player.poll(controls).unwrap();
                 assert!(Instant::now() < deadline, "timed out at {status:?}");
@@ -110,9 +112,15 @@ mod tests {
                         controls.fit = Fit::Cover;
                         seeked = true;
                     } else if seeked
+                        && !stepped
+                        && !player.pending()
                         && status.state == "paused"
                         && status.position.abs_diff(5000) < 150
                     {
+                        controls.seek = Seek::Step(2, true);
+                        controls.fit = Fit::Fill;
+                        stepped = true;
+                    } else if stepped && !player.pending() && status.position > 5000 {
                         break;
                     }
                 }
