@@ -17,11 +17,12 @@ Sqlite := [].{
 	Cell : [Null, Int(I64), Real(F64), Text(Str), Blob(List(U8))]
 
 	## A row has one cell per column, in SELECT order. Truncated means at
-	## least one further row exists. Use ORDER BY with LIMIT and OFFSET to page.
+	## least one further row exists. Use ORDER BY for stable pages.
 	QueryResult : { columns : List(Str), rows : List(List(Cell)), completeness : [Complete, Truncated] }
 
-	## The host stops at 100,000 rows or 16 MiB of encoded results.
-	QueryProps := { sql : Str, params : List(Cell) ?? [], max_rows : U32 ?? 10_000 }
+	## Skip the first `skip_rows` rows before applying `max_rows`. The host
+	## stops at 100,000 returned rows or 16 MiB of encoded results.
+	QueryProps := { sql : Str, params : List(Cell) ?? [], max_rows : U32 ?? 10_000, skip_rows : U64 ?? 0 }
 
 	## Bind one value per SQLite parameter index, starting at ?1.
 	ExecuteProps := { sql : Str, params : List(Cell) ?? [] }
@@ -73,7 +74,7 @@ Sqlite := [].{
 		## Run one read-only statement and copy its rows.
 		query! : Db, QueryProps => Try(QueryResult, QueryError)
 		query! = |db, props| {
-			request = statement(ServiceWire.put_u32([0], props.max_rows), { sql: props.sql, params: props.params })
+			request = statement(ServiceWire.put_u64(ServiceWire.put_u32([0], props.max_rows), props.skip_rows), { sql: props.sql, params: props.params })
 			bytes = answer(SqliteHost.run!(db.handle.token(), request))?
 			Ok(decode_rows(bytes) ?? crash "contract: malformed SQLite rows")
 		}

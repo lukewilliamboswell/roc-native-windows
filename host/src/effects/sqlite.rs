@@ -311,9 +311,10 @@ fn run(connection: &mut Connection, bytes: &[u8]) -> crate::Result<Vec<u8>> {
     match reader.u8()? {
         0 => {
             let limit = reader.u32()?.min(MAX_ROWS);
+            let skip = reader.u64()?;
             let sql = reader.string()?;
             let (mut reply, truncated) =
-                connection.query(sql, &params(&mut reader)?, limit, columns, append_row)?;
+                connection.query(sql, &params(&mut reader)?, limit, skip, columns, append_row)?;
             reply[1] = u8::from(truncated);
             return Ok(reply);
         }
