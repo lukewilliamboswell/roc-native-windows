@@ -272,6 +272,7 @@ fn activate_print_manager_interop(dlls: &PrintWinRtDlls) -> Option<IPrintManager
 // -----------------------------------------------------------------------------
 
 /// `Windows.Foundation.IAsyncOperation<bool>` (`windows.graphics.printing.h`).
+/// `Windows.Foundation.IAsyncOperation<bool>` (parameterized IID).
 /// Inherits `IInspectable` (3 methods after `IUnknown`), followed by
 /// `put_Completed`, `get_Completed`, and `GetResults`.
 #[allow(non_snake_case)]
@@ -286,6 +287,18 @@ mod async_abi {
         fn put_Completed(&self, handler: *mut c_void) -> HRESULT;
         fn get_Completed(&self, handler: *mut *mut c_void) -> HRESULT;
         fn GetResults(&self, result: *mut bool) -> HRESULT;
+    }
+
+    impl IAsyncOperationBool {
+        pub(super) unsafe fn put_completed(&self, handler: *mut c_void) -> HRESULT {
+            // SAFETY: Caller provides a valid COM `IAsyncOperationCompletedHandler<bool>` pointer.
+            unsafe { self.put_Completed(handler) }
+        }
+
+        pub(super) unsafe fn get_results(&self, result: *mut bool) -> HRESULT {
+            // SAFETY: Caller provides a valid writable `bool` out-pointer in Completed state.
+            unsafe { self.GetResults(result) }
+        }
     }
 
     /// `Windows.Foundation.AsyncOperationCompletedHandler<bool>`.
@@ -315,7 +328,7 @@ impl IAsyncOperationBoolCompletedHandler_Impl for ShowUiCompletedHandler_Impl {
             if let Some(op) = unsafe { IAsyncOperationBool::from_raw_borrowed(&async_info) } {
                 let mut value = false;
                 // SAFETY: `op` is a valid `IAsyncOperationBool` in `Completed` state.
-                if unsafe { op.GetResults(&mut value) }.is_ok() {
+                if unsafe { op.get_results(&mut value) }.is_ok() {
                     shown = value;
                 }
             }
@@ -1270,7 +1283,7 @@ pub(crate) fn run_native_print_preview(
     }
     .into();
     // SAFETY: Attaches our COM completion callback to `IAsyncOperation<bool>`.
-    let hr_put = unsafe { show_op.put_Completed(show_handler.as_raw()) };
+    let hr_put = unsafe { show_op.put_completed(show_handler.as_raw()) };
     if hr_put.is_err() {
         return WinRtPreviewOutcome::FallbackToDirectDialog;
     }
