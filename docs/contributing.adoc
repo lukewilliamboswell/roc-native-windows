@@ -142,6 +142,12 @@ blueprint run test-native -- --target x64mingw
 blueprint run test-accessibility -- -FreshStarter
 ----
 
+The probes open real windows that take keyboard focus, so don't type
+while they run. Each probe runs twice: with the app's animations forced
+on and forced off through `ROC_HOST_ANIMATIONS`, so a result doesn't
+depend on this machine's animation setting. Pass `-Motion On`, `Off`, or
+`System` to run one of them.
+
 Run the keyboard probes in `tests/native-keyboard/` and repeat the
 Reading List accessibility check on a project created by the standalone
 release launcher. In `windows.roc dev`, press Ctrl+R after a valid edit

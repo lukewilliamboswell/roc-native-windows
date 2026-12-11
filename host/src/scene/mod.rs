@@ -58,14 +58,14 @@ use windows_sys::Win32::UI::Input::Pointer::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DM_POINTERHITTEST, GetClientRect, GetMessageExtraInfo, GetParent, IDC_ARROW, IDC_HAND,
     IDC_IBEAM, IDC_SIZENS, IDC_SIZEWE, KillTimer, LoadCursorW, PT_TOUCH, PT_TOUCHPAD, PostMessageW,
-    SPI_GETCLIENTAREAANIMATION, SetCursor, SetTimer, SystemParametersInfoW, WA_INACTIVE,
-    WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DPICHANGED,
-    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    SetCursor, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CONTEXTMENU, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
+    WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER,
 };
 
 use crate::Result;
@@ -775,8 +775,9 @@ impl SceneHost {
         let now_ms = self.now_ms();
         self.scene.set_now_ms(now_ms);
         // Canvas inertia and animated viewport jumps follow the OS setting.
-        self.scene
-            .set_reduced_motion(self.tokens.reduced_motion || !client_area_animation());
+        self.scene.set_reduced_motion(
+            self.tokens.reduced_motion || !crate::display_preferences::client_area_animation(),
+        );
         // Canvas layers take the system colours under High Contrast.
         self.scene.set_forced_colors(
             self.tokens
@@ -4945,21 +4946,6 @@ fn wparam_to_button(wparam: WPARAM) -> PointerButton {
     } else {
         PointerButton::None
     }
-}
-
-/// `SPI_GETCLIENTAREAANIMATION`: whether the OS allows UI animation.
-fn client_area_animation() -> bool {
-    let mut animations = 1i32;
-    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one Win32 BOOL.
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            (&mut animations as *mut i32).cast(),
-            0,
-        )
-    };
-    animations != 0
 }
 
 fn encode_clipboard_paste_payload(

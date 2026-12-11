@@ -1908,6 +1908,11 @@ public static class RocWindowsAccessibility
 
     private static bool ClientAnimationsEnabled()
     {
+        // run.ps1 forces the app's motion setting with ROC_HOST_ANIMATIONS;
+        // the probe inherits it, so both sides agree whatever the OS says.
+        var forced = Environment.GetEnvironmentVariable("ROC_HOST_ANIMATIONS");
+        if (forced != null && forced.Trim() == "0") return false;
+        if (forced != null && forced.Trim() == "1") return true;
         bool enabled;
         Require(SystemParametersInfo(0x1042, 0, out enabled, 0), "Could not read the Windows client animation setting.");
         return enabled;

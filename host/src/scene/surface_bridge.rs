@@ -24,10 +24,9 @@ use crate::wire::{Changes, Key as WireKey, Kind as WireKind, Tree as WireTree};
 use super::choice::{ChoiceKind, ChoiceTarget};
 use super::split_pane::SplitTarget;
 use super::{
-    SCENE_HOSTS, SceneHost, SceneWireEvent, apply_text_shortcuts, client_area_animation,
-    default_attr_value, find_theme_carrier_child, has_non_empty, is_semantic_attr,
-    is_token_metric_attr, notify_root, overlay, parse_density_attr, resolve_attr_value,
-    system_facts,
+    SCENE_HOSTS, SceneHost, SceneWireEvent, apply_text_shortcuts, default_attr_value,
+    find_theme_carrier_child, has_non_empty, is_semantic_attr, is_token_metric_attr, notify_root,
+    overlay, parse_density_attr, resolve_attr_value, system_facts,
 };
 
 /// Convert top-down premultiplied BGRA8 (`crate::raster::Pixels.bgra`) into
@@ -295,7 +294,8 @@ impl SceneHost {
         self.measure_cache = None;
         let now_ms = self.now_ms();
         self.scene.set_now_ms(now_ms);
-        self.scene.set_reduced_motion(!client_area_animation());
+        self.scene
+            .set_reduced_motion(!crate::display_preferences::client_area_animation());
         self.scene.set_forced_colors(
             system_facts::ContrastPalette::read_live().map(|p| p.forced_colors()),
         );

@@ -7,6 +7,10 @@ param(
     [string] $Starter,
     [switch] $FreshStarter,
     [string] $BuiltApps,
+    # Each probe runs with the app's animations forced on and forced off
+    # (ROC_HOST_ANIMATIONS), so results never depend on this machine's
+    # setting. System uses the OS setting instead.
+    [ValidateSet("Both", "On", "Off", "System")] [string] $Motion = "Both",
     [int] $AppPid,
     [string] $Check
 )
@@ -203,6 +207,13 @@ $env:ROC_WINDOWS_ROC = $Roc
 $windows = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
 Write-Output "Windows build $($windows.CurrentBuild).$($windows.UBR), app target $Target, mode $effectiveMode"
 
+$motions = switch ($Motion) {
+    "Both" { @("1", "0") }
+    "On" { @("1") }
+    "Off" { @("0") }
+    "System" { @($null) }
+}
+
 function Invoke-ExampleProbe($name, $directory, $tool, $label, $builtDirectory) {
     Push-Location -LiteralPath $directory
     try {
@@ -213,6 +224,19 @@ function Invoke-ExampleProbe($name, $directory, $tool, $label, $builtDirectory) 
         }
         $exe = @(Get-ChildItem -LiteralPath $builtDirectory -File -Filter "*.exe")
         if ($exe.Count -ne 1) { throw "Expected exactly one built executable for $label in $builtDirectory." }
+        foreach ($animations in $motions) {
+            Invoke-ProbeRun $name $directory $label $exe[0].FullName $animations
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+function Invoke-ProbeRun($name, $directory, $label, $exePath, $animations) {
+    $motionLabel = switch ($animations) { "1" { "motion on" } "0" { "motion off" } default { "system motion" } }
+    $savedAnimations = $env:ROC_HOST_ANIMATIONS
+    $env:ROC_HOST_ANIMATIONS = $animations
+    try {
         # The app inherits this shell's environment. Clear the observatory
         # variables for its launch only, so a probe never records into the
         # default observatory under %LOCALAPPDATA%.
@@ -221,7 +245,7 @@ function Invoke-ExampleProbe($name, $directory, $tool, $label, $builtDirectory) 
         try {
             $env:ROC_HOST_OBSERVE = $null
             $env:ROC_HOST_OBSERVE_DETAIL = $null
-            $app = Start-Process -FilePath $exe[0].FullName -WorkingDirectory $directory -PassThru
+            $app = Start-Process -FilePath $exePath -WorkingDirectory $directory -PassThru
         } finally {
             $env:ROC_HOST_OBSERVE = $observe
             $env:ROC_HOST_OBSERVE_DETAIL = $observeDetail
@@ -233,9 +257,9 @@ function Invoke-ExampleProbe($name, $directory, $tool, $label, $builtDirectory) 
                 "-AppPid", $app.Id, "-Check", $name, "-Mode", $effectiveMode
             ) -WorkingDirectory $directory -NoNewWindow -PassThru
             [void] $probe.Handle
-            if (-not $probe.WaitForExit(60000)) { throw "$label UI Automation client exceeded 60 seconds." }
-            if ($probe.ExitCode -ne 0) { throw "$label UI Automation client exited with code $($probe.ExitCode)." }
-            Write-Output "PASS $label accessibility ($Target, $effectiveMode)"
+            if (-not $probe.WaitForExit(60000)) { throw "$label UI Automation client exceeded 60 seconds ($motionLabel)." }
+            if ($probe.ExitCode -ne 0) { throw "$label UI Automation client exited with code $($probe.ExitCode) ($motionLabel)." }
+            Write-Output "PASS $label accessibility ($Target, $effectiveMode, $motionLabel)"
         } finally {
             if ($probe -and -not $probe.HasExited) {
                 $probe.Kill()
@@ -250,7 +274,7 @@ function Invoke-ExampleProbe($name, $directory, $tool, $label, $builtDirectory) 
             }
         }
     } finally {
-        Pop-Location
+        $env:ROC_HOST_ANIMATIONS = $savedAnimations
     }
 }
 
