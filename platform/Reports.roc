@@ -1,6 +1,8 @@
 import Evidence
 import Format
 import ReportOffice
+import ReportDrawing
+import Viz
 
 ## Freeze a visible table and the assumptions used to calculate it.
 ##
@@ -180,6 +182,29 @@ Reports := [].{
 	## Numbers with over 15 significant digits return `NumericPrecision`.
 	workbook : Snapshot -> Try(List(U8), ExportError)
 	workbook = |snapshot| ReportOffice.sheets(Reports.table(snapshot))
+
+	## Native Excel chart with a backing range on the Review sheet. Every
+	## measure must be numeric, share a unit and fit in 15 significant digits.
+	## Missing cells stay blank. The Availability sheet records the reason.
+	chart_workbook : Snapshot, [Columns, Lines] -> Try(List(U8), ExportError)
+	chart_workbook = |snapshot, kind| ReportDrawing.chart(Reports.table(snapshot), kind)
+
+	## A movable card in DIPs within the frozen page.
+	Card : ReportDrawing.Card
+
+	## Link cards by key so the spreadsheet can keep them connected when moved.
+	Network : ReportDrawing.Network
+
+	## An editable diagram beside the frozen table. Reject out-of-bounds
+	## boxes and unresolved links rather than flattening them.
+	diagram_workbook : Snapshot, Network -> Try(List(U8), ExportError)
+	diagram_workbook = |snapshot, network| ReportDrawing.connected(Reports.table(snapshot), network)
+
+	## Pair the editable table with an explicitly noneditable SVG illustration.
+	## Supply a PNG of the same view for readers without SVG support. Both
+	## the plan and the PNG must contain only data approved for export.
+	preview_workbook : Snapshot, { plan : Viz.Plan, png : List(U8) } -> Try(List(U8), ExportError)
+	preview_workbook = |snapshot, image| ReportDrawing.preview(Reports.table(snapshot), image)
 
 	## Write a Word brief with editable tables for the review and its sources.
 	document : Snapshot -> Try(List(U8), ExportError)

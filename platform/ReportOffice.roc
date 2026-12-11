@@ -65,47 +65,64 @@ ReportOffice := [].{
 	## A plain workbook retains literal numeric cells for further calculations.
 	## Reject amounts exceeding Excel's 15 significant digits.
 	sheets : Table -> Try(List(U8), Error)
-	sheets = |table| {
-		validate(table)?
-		var $rows = [table.headings.map(|name| Text(name))]
-		for row in table.rows {
-			var $cells = []
-			for cell in row {
-				match cell {
-					Label(text) | Unavailable(text) => {
-						$cells = $cells.append(Text(text))
-					}
-					Amount(spelling) => {
-						digits = spelling.to_utf8().keep_if(|b| b >= '0' and b <= '9')
-						var $significant = 0
-						var $last = 0
-						for digit in digits {
-							if digit != '0' or $significant > 0 {
-								$significant = $significant + 1
-								if digit != '0' {
-									$last = $significant
-								}
+	sheets = |table| build_sheets(table, Literal)
+
+	## Missing values in the backing range must remain blank on recalculate.
+	chart_sheets : Table -> Try(List(U8), Error)
+	chart_sheets = |table| build_sheets(table, Numeric)
+}
+
+build_sheets : ReportOffice.Table, [Literal, Numeric] -> Try(List(U8), ReportOffice.Error)
+build_sheets = |table, mode| {
+	var $missing = [[Text("Row"), Text("Column"), Text("Reason")]]
+	validate(table)?
+	var $rows = [table.headings.map(|name| Text(name))]
+	for row in table.rows {
+		var $cells = []
+		for cell in row {
+			match cell {
+				Label(_) if mode == Numeric and $cells.len() >= 2 => return Err(IncompatibleSeries)
+				Unavailable(text) if mode == Numeric => {
+					name = table.headings.get($cells.len()) ?? crash "ReportOffice.sheets: missing heading"
+					identifier = $cells.first() ?? crash "ReportOffice.sheets: missing row key"
+					$missing = $missing.append([identifier, Text(name), Text(text)])
+					$cells = $cells.append(Blank)
+				}
+				Label(text) | Unavailable(text) => {
+					$cells = $cells.append(Text(text))
+				}
+				Amount(spelling) => {
+					digits = spelling.to_utf8().keep_if(|b| b >= '0' and b <= '9')
+					var $significant = 0
+					var $last = 0
+					for digit in digits {
+						if digit != '0' or $significant > 0 {
+							$significant = $significant + 1
+							if digit != '0' {
+								$last = $significant
 							}
 						}
-						if $last > 15 {
-							name = table.headings.get($cells.len()) ?? crash "ReportOffice.sheets: missing heading"
-							return Err(NumericPrecision(name))
-						}
-						number = Xlsx.Number.from_str(spelling) ? |_| InvalidTable
-						$cells = $cells.append(Number(number))
 					}
+					if $last > 15 {
+						name = table.headings.get($cells.len()) ?? crash "ReportOffice.sheets: missing heading"
+						return Err(NumericPrecision(name))
+					}
+					number = Xlsx.Number.from_str(spelling) ? |_| InvalidTable
+					$cells = $cells.append(Number(number))
 				}
 			}
-			$rows = $rows.append($cells)
 		}
-		text_rows = |rows| rows.map(|row| row.map(|value| Text(value)))
-		bytes = Xlsx.create([
-			{ name: "Review", rows: $rows },
-			{ name: "Context", rows: text_rows(table.context) },
-			{ name: "Sources", rows: text_rows(table.sources) },
-		]) ? |_| SpreadsheetError
-		Ok(bytes)
+		$rows = $rows.append($cells)
 	}
+	text_rows = |rows| rows.map(|row| row.map(|value| Text(value)))
+	sheets = [
+		{ name: "Review", rows: $rows },
+		{ name: "Context", rows: text_rows(table.context) },
+		{ name: "Sources", rows: text_rows(table.sources) },
+	]
+	all_sheets = if ($missing.len() > 1) sheets.append({ name: "Availability", rows: $missing }) else sheets
+	bytes = Xlsx.create(all_sheets) ? |_| SpreadsheetError
+	Ok(bytes)
 }
 
 validate : ReportOffice.Table -> Try({}, ReportOffice.Error)
