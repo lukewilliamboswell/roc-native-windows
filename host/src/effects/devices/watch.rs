@@ -10,7 +10,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc;
 use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::GUID};
 
-pub(super) struct Listener(HDEVNOTIFY);
+// Keep the release path behind the grant, too.
+pub(super) struct Listener {
+    handle: HDEVNOTIFY,
+    release: unsafe extern "system" fn(HDEVNOTIFY) -> i32,
+}
 impl Listener {
     pub(super) fn new(hwnd: HWND, guid: GUID) -> Result<Self> {
         let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
@@ -29,13 +33,16 @@ impl Listener {
         if handle.is_null() {
             Err(UNAVAILABLE)
         } else {
-            Ok(Self(handle))
+            Ok(Self {
+                handle,
+                release: UnregisterDeviceNotification,
+            })
         }
     }
 }
 impl Drop for Listener {
     fn drop(&mut self) {
-        unsafe { UnregisterDeviceNotification(self.0) };
+        unsafe { (self.release)(self.handle) };
     }
 }
 
