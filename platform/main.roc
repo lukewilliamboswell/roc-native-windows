@@ -24,8 +24,14 @@ platform ""
 		[Store : st] for main : Engine.Program(st),
 		grants : Grants.Config
 	}
-	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Print, Pty, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Video, Worker]
-	packages { engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst" }
+	exposes [Advanced, Audio, Canvas, Charts, Clipboard, Cmd, Dashboard, Engine, Files, Format, Forms, GeoMap, Grants, Hid, Notifications, Print, Pty, Serial, SingleInstance, Sqlite, System, SystemFacts, Tcp, Telemetry, Tray, Ui, Video, Viz, Worker]
+	packages {
+		engine: "https://github.com/lukewilliamboswell/roc-signals/releases/download/0.10.0/engine-DEgjeYswFwzf74NtPnnwgoTVc2rToDkrsjxUhHRS5nAF.tar.zst",
+		layout: "https://github.com/lukewilliamboswell/roc-graph-layout/releases/download/0.4.0/layout-21Hp5xxSFLU3WN25NxREEzxZ8JHqEBTt9j3VNRJkLCL4.tar.zst",
+		docx: "https://github.com/lukewilliamboswell/roc-docx/releases/download/0.4.0/F6vLa2TJk3XUSC3Yr649NZjUVBzsBBrFTXXkBHr6CHRt.tar.zst",
+		xlsx: "https://github.com/lukewilliamboswell/roc-xlsx/releases/download/0.3.0-rc1/31nr4zR78QD9NhbfKTi1SV57eRWfBhBN7jKFMCz3kXJg.tar.zst",
+		zip: "https://github.com/lukewilliamboswell/roc-zip/releases/download/0.3.0-rc7/YM2MXrYcdhYeAX8CsvveD4hTZ3D2AC2adkp6PCHhTdN.tar.zst",
+	}
 	provides {
 		"roc_engine_ask": ask_for_host!,
 		"roc_engine_drop": drop_for_host,
@@ -158,6 +164,7 @@ import Telemetry
 import Tray
 import Ui
 import Video
+import Viz
 import WaitHost
 import Worker
 import WorkerRuntime

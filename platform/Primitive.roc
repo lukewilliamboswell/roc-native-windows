@@ -1843,7 +1843,7 @@ Primitive := [].{
 
 		## Receives `mark-enter`, `mark-leave`, `mark-press`, `mark-click`,
 		## `mark-context` and `mark-focus`.
-		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
+		on_mark : [NoHandler, Handle(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError))), Activate(HandlerOf(ctx, Try(MarkEvent, MarkDecodeError)))] ?? NoHandler,
 
 		## Receives `viewport-change`.
 		on_viewport : [NoHandler, Handle(HandlerOf(ctx, Try(ViewportChange, ViewportDecodeError)))] ?? NoHandler,
@@ -1863,6 +1863,7 @@ Primitive := [].{
 		interaction_word = Primitive.encode_interaction(props.interaction)
 		mark_count = match props.on_mark {
 			NoHandler => 0
+			Activate(_) => 1
 			Handle(_) => 6
 		}
 		viewport_count = match props.on_viewport {
@@ -1915,6 +1916,9 @@ Primitive := [].{
 		$attrs = append_input_attrs($attrs, props.input)
 		match props.on_mark {
 			NoHandler => {}
+			Activate(handler) => {
+				$attrs = $attrs.append(Engine.on("mark-click", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Click, p))))
+			}
 			Handle(handler) => {
 				$attrs = $attrs.append(Engine.on("mark-enter", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Enter, p))))
 				$attrs = $attrs.append(Engine.on("mark-leave", handler.from_payload_by(Engine.const({}), |_, p| Primitive.decode_mark(Leave, p))))
