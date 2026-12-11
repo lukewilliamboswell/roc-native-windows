@@ -19,9 +19,9 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace"]
 
-star_examples = ["starter", "database-browser", "shaders", "system-monitor"]
+star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
@@ -889,15 +889,14 @@ build! = |roc| {
 			app_tool!(roc, test_app, ["build", "--target", target.roc, "--profile", "dev"])?
 		}
 	}
-	# The dev backend links every host feature, so feature gating is checked
-	# on optimized builds: one app without optional grants, one with
-	# WinHTTP (`Grants.http`), one with Direct3D (`Grants.direct3d`) and one
-	# with `Cmd` (`Grants.cmd`), none of which may import TLS; and two that
-	# use `Tcp` (`Grants.tcp`), which must.
-	for example in ["starter", "http", "files", "tcp", "system-monitor"] {
+	# The dev backend links every host feature. Audit optional imports in
+	# optimized apps, including a fixture that calls both launch APIs without grants.
+	for example in ["starter", "http", "files", "tcp", "system-monitor", "terminal-workspace"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
+	app_tool!(roc, "tests/cmd-ungranted", ["build", "--target", "x64mingw", "--profile", "size"])?
+	check_linked_features!("tests/cmd-ungranted/build/x64mingw/cmd-ungranted.exe", "cmd-ungranted")?
 	app_tool!(roc, "tests/cmd-app", ["build", "--target", "x64mingw", "--profile", "size"])?
 	check_linked_features!("tests/cmd-app/build/x64mingw/cmd-app.exe", "cmd-app")?
 	app_tool!(roc, "tests/native-input", ["build", "--target", "x64mingw", "--profile", "size"])?
@@ -953,14 +952,17 @@ check_linked_features! = |path, example| {
 			return Err(UnexpectedDesktopImports({ name: dll, path }))
 		}
 	}
-	# Starting a process is reached only from `Grants.cmd` and
-	# `Cmd` (D11), which only `tests/cmd-app` and `tests/native-input`
-	# use: those two must contain them and no other app may. Its functions
-	# are in kernel32, which every app imports, so look for their names.
+	# Every app imports kernel32. Check individual functions to distinguish
+	# shared process support from the ConPTY entry points.
 	text = Str.from_utf8_lossy(bytes)
-	cmd = ["native-input", "cmd-app"].contains(example)
+	cmd = ["native-input", "cmd-app", "terminal-workspace"].contains(example)
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
 		if text.contains(name) != cmd {
+			return Err(UnexpectedProcessImports({ name, path }))
+		}
+	}
+	for name in ["CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole"] {
+		if text.contains(name) != (example == "terminal-workspace") {
 			return Err(UnexpectedProcessImports({ name, path }))
 		}
 	}

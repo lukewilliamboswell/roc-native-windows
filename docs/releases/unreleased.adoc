@@ -34,6 +34,9 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   Split off a `Pty.Control` to send keystrokes and resize the terminal
   while `Worker.stream` reads output. Grant `Grants.pty` only to trusted
   code. It can run arbitrary programs as the current user.
+  Run `blueprint run example -- terminal-workspace` to open PowerShell,
+  Command Prompt or WSL in separate tabs. The example draws its screen on
+  a Canvas and handles common VT cursor, erase and color sequences in Roc.
 
 * `Sqlite.Db.query!` accepts `skip_rows` for paging. Data grid headings
   now take signals, so a results view can update column names and their

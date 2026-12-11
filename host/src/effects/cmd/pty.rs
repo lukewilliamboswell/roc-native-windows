@@ -144,6 +144,11 @@ fn real(token: u64) -> Result<Arc<process::Shared>, u8> {
     }
 }
 
+#[cfg(test)]
+pub(super) fn terminal_pid(token: u64) -> u32 {
+    real(token).expect("a live console").pid()
+}
+
 fn size(columns: u16, rows: u16) -> Result<COORD, u8> {
     if columns == 0 || rows == 0 || columns > i16::MAX as u16 || rows > i16::MAX as u16 {
         return Err(INVALID_SIZE);

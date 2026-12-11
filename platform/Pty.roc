@@ -4,15 +4,17 @@ import HandleWire
 import PtyHost
 import ServiceWire
 
-## **When to use:** Run an interactive shell or another console program
-## that expects a terminal and handles resize events.
+## Interactive console programs on Windows 10 version 1809 or later.
 ##
-## **Where to start:** Call `Pty.spawn!` in a worker task. Add `Grants.workers`
-## and `Grants.pty` only when you trust every dependency to run arbitrary
-## programs as the current user.
+## **When to use:** Choose `Pty` when a program needs a console for prompts,
+## colors, line editing or resize events. `Cmd` supplies ordinary pipes.
+## **Where to start:** Add `Grants.workers` and `Grants.pty`. Call `Pty.spawn!`
+## in a worker and split off a `Control` with `session.writer!()`. Send
+## `session.output()` to `Worker.stream`. Separate jobs can use the control
+## while the stream waits for more output.
 ##
-## Use `Session.output` with `Worker.stream`. Split off a `Control` first
-## with `writer!` so other jobs can send input while the stream waits.
+## Only grant `Pty` when you trust every dependency to run arbitrary programs
+## as the current user. Pasting into a running shell can execute commands.
 Pty := [].{
 
 	## A path or a name on PATH. Arguments use Windows executable quoting.
