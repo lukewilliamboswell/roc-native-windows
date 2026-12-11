@@ -26,6 +26,7 @@ Viz := [].{
 		query : Str ?? "",
 		token : Str ?? "@viz.1",
 		stroke : F32 ?? 1.5,
+		foreground : Bool ?? Bool.False,
 		dash : List(F32) ?? [],
 	}.{
 		is_eq : _
@@ -208,12 +209,12 @@ Viz := [].{
 
 # The retained and vector adapters use the same stacking order.
 paint_order : List(Str)
-paint_order = ["polygons", "lines", "boxes", "dots", "center", "left", "right", "top", "bottom", "tl", "tr", "bl", "br"]
+paint_order = ["polygons", "lines", "boxes", "overlay-lines", "dots", "center", "left", "right", "top", "bottom", "tl", "tr", "bl", "br"]
 
 layer_key : Viz.Mark -> Str
 layer_key = |m| match m.shape {
 	Polygon(_) => "polygons"
-	Line(_) => "lines"
+	Line(_) => if (m.foreground) "overlay-lines" else "lines"
 	Box(_) => "boxes"
 	Dot(_) => "dots"
 	Text(t) => match t.anchor {
@@ -230,7 +231,26 @@ layer_key = |m| match m.shape {
 }
 
 color : Str, Canvas.DataVizTokens -> Canvas.Rgba
-color = |token, palette| match token {
+color = |token, palette| {
+	(name, alpha) = match token.split_first("*") {
+		Ok({ before, after }) => (before, (F32.from_str(after) ?? 1.0).max(0).min(1))
+		Err(_) => (token, 1.0)
+	}
+	c = base_color(name, palette)
+	{ ..c, a: (c.a.to_f32() * alpha).round_to_i64_try().map_ok(|v| v.to_u8_wrap()) ?? c.a }
+}
+
+base_color : Str, Canvas.DataVizTokens -> Canvas.Rgba
+base_color = |token, palette| match token {
+	"@map.land" => FluentTokens.default_light.map.land
+	"@map.water" => FluentTokens.default_light.map.water
+	"@map.land.stroke" => FluentTokens.default_light.map.land_stroke
+	"@map.separator" => FluentTokens.default_light.map.separator
+	"@map.selection" => FluentTokens.default_light.map.selection
+	"@map.label" => FluentTokens.default_light.map.label
+	"@map.label.halo" => FluentTokens.default_light.map.label_halo
+	"@map.scalebar.bg" => FluentTokens.default_light.map.scalebar_bg
+	"@map.scalebar.ink" => FluentTokens.default_light.map.scalebar_ink
 	"@viz.paper" => palette.paper
 	"@viz.gridline" => palette.gridline
 	"@viz.axis" => palette.axis
@@ -431,7 +451,7 @@ layer = |key, entries, selected| {
 		|s| s.entries.map(
 			|e| {
 				active = !s.selected.is_empty() and e.mark.key == s.selected
-				if key == "lines" {
+				if key == "lines" or key == "overlay-lines" {
 					e.mark.stroke + (if (active) 2.0 else 0.0)
 				} else if active {
 					2.5
@@ -442,7 +462,7 @@ layer = |key, entries, selected| {
 		),
 	)
 	match key {
-		"lines" => Canvas.Layer.{
+		"lines" | "overlay-lines" => Canvas.Layer.{
 			key,
 			ids,
 			a11y,

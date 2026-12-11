@@ -19,8 +19,8 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   uses `roc-graph-layout` for node placement.
 
 * `Evidence.evaluate` checks keyed calculations and tracks estimates.
-  Freeze a report with `Reports.freeze` before exporting CSV, Excel or
-  Word. The platform includes the Roc spreadsheet, document and ZIP
+  Freeze a report with `Reports.freeze` before exporting CSV, PDF, Excel or
+  Word. Excel reports can include editable charts or connected shapes. The platform includes the Roc spreadsheet, document and ZIP
   adapters. Your app only needs to import `pf.Reports`. Source references
   are redacted by default.
 

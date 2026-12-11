@@ -391,7 +391,11 @@ bundle! = |roc| {
 	mkdir!("dist/platform")?
 	out = Path.absolute!(Path.utf8("dist/platform")) ? |error| FsFailed({ action: "Invalid platform output directory", detail: Str.inspect(error) })
 	entries = Path.list!(Path.utf8("platform")) ? |error| FsFailed({ action: "Could not list platform source", detail: Str.inspect(error) })
-	modules = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc"))
+	top_level = entries.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc"))
+	docx = "vendor/docx"
+	mkdir!("${stage}/${docx}")?
+	sources = Path.list!(Path.utf8("platform/${docx}")) ? |error| FsFailed({ action: "Could not list Word sources", detail: Str.inspect(error) })
+	modules = top_level.concat(sources.keep_oks(|path| Path.filename(path).map_ok(Path.display)).keep_if(|name| name.ends_with(".roc") or name == "LICENSE" or name == "README.md").map(|name| "${docx}/${name}"))
 	for target in windows_targets {
 		mkdir!("${stage}/targets/${target.roc}")?
 	}
