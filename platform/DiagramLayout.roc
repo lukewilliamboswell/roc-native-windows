@@ -39,6 +39,8 @@ DiagramLayout := [].{
 		Cycle(List(Str)),
 		BadMetrics(Str),
 		TooLarge,
+		InvalidAxis(Str),
+		OutOfRange(Str),
 	]
 
 	Card : { key : Str, label : Str, detail : Str, rect : Rect }

@@ -97,6 +97,146 @@ Diagrams := [].{
 			},
 		)
 	}
+
+	## A threshold belongs to the upper interval. The range is closed at
+	## both ends, including a threshold set to the maximum.
+	Axis : { label : Str, min : F64, max : F64, threshold : F64 }
+	Candidate : { key : Str, label : Str, x : F64, y : F64 }
+	Quadrant : [LowLow, LowHigh, HighLow, HighHigh]
+	QuadrantProps := {
+		title : Str,
+		items : List(Candidate),
+		x_axis : Axis,
+		y_axis : Axis,
+		width : F32 ?? 600.0,
+		height : F32 ?? 340.0,
+		revision : U64 ?? 0,
+		basis : [Judgement, Measured] ?? Judgement,
+	}
+
+	## Use this classification in a linked filter as well as the diagram.
+	quadrant : Candidate, { x_axis : Axis, y_axis : Axis } -> Try(Quadrant, Error)
+	quadrant = |candidate, axes| {
+		if !valid_axis(axes.x_axis) {
+			return Err(InvalidAxis(axes.x_axis.label))
+		}
+		if !valid_axis(axes.y_axis) {
+			return Err(InvalidAxis(axes.y_axis.label))
+		}
+		if candidate.key.is_empty() {
+			return Err(EmptyKey)
+		}
+		if !candidate.x.is_finite() or !candidate.y.is_finite()
+			or candidate.x < axes.x_axis.min or candidate.x > axes.x_axis.max
+			or candidate.y < axes.y_axis.min or candidate.y > axes.y_axis.max {
+			return Err(OutOfRange(candidate.key))
+		}
+		Ok(
+			match (candidate.x >= axes.x_axis.threshold, candidate.y >= axes.y_axis.threshold) {
+				(Bool.True, Bool.True) => HighHigh
+				(Bool.True, Bool.False) => HighLow
+				(Bool.False, Bool.True) => LowHigh
+				(Bool.False, Bool.False) => LowLow
+			},
+		)
+	}
+
+	## Plot assessments against two explicit decision thresholds. The y
+	## scale increases upward. Coincident points keep independent rows.
+	quadrants : QuadrantProps -> Try(Viz.Plan, Error)
+	quadrants = |props| {
+		if !props.width.is_finite() or props.width < 220 or props.width > 32768 or !props.height.is_finite() or props.height < 160 or props.height > 32768 {
+			return Err(BadMetrics(props.title))
+		}
+		if props.items.len() > 4096 {
+			return Err(TooLarge)
+		}
+		x_axis = props.x_axis
+		y_axis = props.y_axis
+		if !valid_axis(x_axis) {
+			return Err(InvalidAxis(x_axis.label))
+		}
+		if !valid_axis(y_axis) {
+			return Err(InvalidAxis(y_axis.label))
+		}
+		left = 58.F32
+		right = props.width - 24.F32
+		top = 36.F32
+		bottom = props.height - 48.F32
+		x_position = |v| left + (right - left) * ((v - x_axis.min) / (x_axis.max - x_axis.min)).to_f32_wrap()
+		y_position = |v| bottom - (bottom - top) * ((v - y_axis.min) / (y_axis.max - y_axis.min)).to_f32_wrap()
+		xt = x_position(x_axis.threshold)
+		yt = y_position(y_axis.threshold)
+		basis = match props.basis {
+			Judgement => "Judgement"
+			Measured => "Measured"
+		}
+		var $marks = [
+			Viz.Mark.{ shape: Line([{ x: left, y: top }, { x: left, y: bottom }, { x: right, y: bottom }]), token: "@viz.axis" },
+			Viz.Mark.{ shape: Line([{ x: xt, y: top }, { x: xt, y: bottom }]), token: "@viz.axis", dash: [4.0, 4.0] },
+			Viz.Mark.{ shape: Line([{ x: left, y: yt }, { x: right, y: yt }]), token: "@viz.axis", dash: [4.0, 4.0] },
+			Viz.Mark.{ shape: Text({ x: left, y: 12.0, anchor: Left, text: "↑ ${y_axis.label} · ${basis}" }), token: "@viz.label" },
+			Viz.Mark.{ shape: Text({ x: left - 12.0, y: yt, anchor: Right, text: y_axis.threshold.to_str() }), token: "@viz.label" },
+			Viz.Mark.{ shape: Text({ x: xt, y: bottom + 15.0, text: x_axis.threshold.to_str() }), token: "@viz.label" },
+			Viz.Mark.{ shape: Text({ x: (left + right) * 0.5, y: props.height - 10.0, text: "${x_axis.label} →" }), token: "@viz.label" },
+		]
+		var $rows = []
+		var $seen = Set.empty()
+		var $boxes = []
+		var $issues = []
+		for item in props.items {
+			if $seen.contains(item.key) {
+				return Err(DuplicateKey(item.key))
+			}
+			$seen = $seen.insert(item.key)
+			section = quadrant(item, { x_axis, y_axis })?
+			x = x_position(item.x)
+			y = y_position(item.y)
+			group = match section {
+				HighHigh => { token: "@viz.1", label: "High / High" }
+				HighLow => { token: "@viz.2", label: "High / Low" }
+				LowHigh => { token: "@viz.3", label: "Low / High" }
+				LowLow => { token: "@viz.4", label: "Low / Low" }
+			}
+			description = "${item.label}, ${x_axis.label} ${item.x.to_str()}, ${y_axis.label} ${item.y.to_str()}, ${group.label}"
+			$marks = $marks.append(Viz.Mark.{ key: item.key, label: description, shape: Dot({ x, y, r: 5.0 }), token: group.token })
+			$rows = $rows.append(Viz.Row.{ key: item.key, label: item.label, cells: [item.x.to_str(), item.y.to_str(), group.label] })
+			rect = Viz.Rect.{ x: x - 6.0, y: y - 6.0, w: 12.0, h: 12.0 }
+			if $boxes.any(|other| intersects({ a: rect, b: other })) {
+				$issues = $issues.append(Viz.Issue.{ key: item.key, code: "overlap", message: "Candidates overlap. Use the table for individual values." })
+			}
+			$boxes = $boxes.append(rect)
+		}
+		for item in props.items {
+			x = x_position(item.x)
+			y = y_position(item.y)
+			w = item.label.to_utf8().len().to_f32() * 8.0
+			h = 18.F32
+			candidates = [
+				Viz.Rect.{ x: x + 9.0, y: y - h * 0.5, w, h },
+				Viz.Rect.{ x: x - w - 9.0, y: y - h * 0.5, w, h },
+				Viz.Rect.{ x: x - 0.5 * w, y: y - h - 9.0, w, h },
+				Viz.Rect.{ x: x - 0.5 * w, y: y + 9.0, w, h },
+			]
+			match candidates.find_first(
+				|box|
+					box.x >= left and box.x + w <= right and box.y >= top and box.y + h <= bottom
+						and !$boxes.any(|other| intersects({ a: box, b: other })),
+			) {
+				Ok(box) => {
+					$marks = $marks.append(Viz.Mark.{ shape: Text({ x: box.x, y: box.y + 0.5 * h, text: item.label, anchor: Left }), token: "@viz.label" })
+					$boxes = $boxes.append(box)
+				}
+				Err(_) => {
+					$issues = $issues.append(Viz.Issue.{ key: item.key, code: "table-label", message: "Read this label in the table." })
+				}
+			}
+		}
+		Ok(
+			Viz.Plan.{ title: props.title, description: "${basis} thresholds. Values on a threshold count as high.", width: props.width, height: props.height, revision: props.revision, marks: $marks, columns: [x_axis.label, y_axis.label, "Quadrant"], rows: $rows, issues: $issues },
+		)
+	}
+
 }
 
 PathStyle := { token : Str, stroke : F32 ?? 1.5, dash : List(F32) ?? [] }
@@ -149,4 +289,24 @@ expect {
 		Ok(plan) => plan.rows.map(|r| r.key) == ["profit", "freight"] and plan.rows.map(|r| r.cells) == [["", "", "$10m", "Expanded"], ["profit", "−", "$7.5m", "Leaf"]]
 		Err(_) => Bool.False
 	}
+}
+
+valid_axis : Diagrams.Axis -> Bool
+valid_axis = |axis| axis.min.is_finite() and axis.max.is_finite() and (axis.max - axis.min).is_finite()
+	and axis.max > axis.min and axis.threshold >= axis.min and axis.threshold <= axis.max
+
+intersects : { a : Viz.Rect, b : Viz.Rect } -> Bool
+intersects = |{ a, b }| a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
+
+## A candidate exactly on the crossing belongs to the high-high quadrant.
+expect {
+	axis = { label: "Risk", min: 0.F64, max: 10.F64, threshold: 5.F64 }
+	item = { key: "a", label: "A", x: 5.F64, y: 5.F64 }
+	Diagrams.quadrant(item, { x_axis: axis, y_axis: axis }) == Ok(HighHigh)
+		and Diagrams.quadrant({ ..item, x: 4.9 }, { x_axis: axis, y_axis: axis }) == Ok(LowHigh)
+		and Diagrams.quadrant({ ..item, x: 10.1 }, { x_axis: axis, y_axis: axis }) == Err(OutOfRange("a"))
+		and match Diagrams.quadrants({ title: "Review", x_axis: axis, y_axis: axis, items: [item, { ..item, key: "b" }] }) {
+			Ok(plan) => plan.rows.len() == 2 and plan.issues.any(|issue| issue.code == "overlap")
+			Err(_) => Bool.False
+		}
 }
