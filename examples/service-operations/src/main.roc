@@ -2,6 +2,7 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 
 import pf.Engine exposing [Elem, Signal]
 import pf.Grants
+import pf.Canvas
 import pf.Dashboard
 import pf.Diagrams
 import pf.Viz
@@ -186,44 +187,52 @@ view = |initial_bp| {
 							Ui.button(upstream.map(|on| if (on) "Trace downstream" else "Trace upstream"), { enabled: request.map(|req| req != Idle), emphasis: Accent, on_press: Engine.handle(|_| [cells.upstream.update(|on| !on)]) }),
 						],
 					),
-					Ui.panel(
-						{ surface: Elevated, border: Subtle, width: Fill, padding: 14, radius: 8 },
-						Ui.vstack(
-							{ spacing: 6, align: Stretch },
-							[
-								Ui.hstack(
-									{ spacing: 14, stack_below: 680, align: Center },
-									[
-										Ui.text_with(plan.map(|p| p.title), { style: Subtitle }),
-										Ui.spacer(),
-										Ui.badge(retry.map(Order.summary), { tone: retry.map(|on| if (on) Warning else Positive) }),
-									],
-								),
-								Ui.text_with(page.map(Order.note), { style: Caption, tone: SecondaryText }),
-								Engine.when(narrow, || Ui.text_with("Select a row below for full details. Widen this window to see the diagram.", { style: BodyStrong }), || Viz.view({ plan, selection: Controlled({ value: current, on_change: Engine.handle(|pick| [cells.picked.set(pick)]) }), height: Fixed(336), test_id: "workflow" })),
-							],
-						),
-					),
-					Ui.status_text(status, { announcement: Polite, text: { style: BodyStrong } }),
-					Ui.list_view(
-						{
-							label: "Details",
-							label_visibility: AccessibleOnly,
-							columns: [{ key: "stage", heading: "Selection", width: Fixed(132) }, { key: "detail", heading: "Details", width: Fill }],
-							selected,
-							height: Fixed(160),
-							on_select: Engine.handle(
-								|choice| [
-									cells.picked.set(
-										match choice {
-											Selected(k) => Entity(k)
-											NoSelection => Cleared
-										},
+					Canvas.with_table(
+						{ canvas_ref: "dispatch", table_ref: "steps", canvas_label: "Order workflow", table_label: "Workflow details", layout: Stacked({ spacing: 12 }) },
+						Ui.panel(
+							{ surface: Elevated, border: Subtle, width: Fill, padding: 14, radius: 8 },
+							Ui.vstack(
+								{ spacing: 6, align: Stretch },
+								[
+									Ui.hstack(
+										{ spacing: 14, stack_below: 680, align: Center },
+										[
+											Ui.text_with(plan.map(|p| p.title), { style: Subtitle }),
+											Ui.spacer(),
+											Ui.badge(retry.map(Order.summary), { tone: retry.map(|on| if (on) Warning else Positive) }),
+										],
 									),
+									Ui.text_with(page.map(Order.note), { style: Caption, tone: SecondaryText }),
+									Engine.when(narrow, || Ui.text_with("Select a row below for full details. Widen this window to see the diagram.", { style: BodyStrong }), || Viz.view({ plan, selection: Controlled({ value: current, on_change: Engine.handle(|pick| [cells.picked.set(pick)]) }), height: Fixed(336), reference: "dispatch", test_id: "workflow" })),
 								],
 							),
-						},
-						rows,
+						),
+						Ui.vstack(
+							{ spacing: 12, align: Stretch },
+							[
+								Ui.status_text(status, { announcement: Polite, text: { style: BodyStrong } }),
+								Ui.list_view(
+									{
+										label: "Details",
+										label_visibility: AccessibleOnly,
+										columns: [{ key: "stage", heading: "Selection", width: Fixed(132) }, { key: "detail", heading: "Details", width: Fill }],
+										selected,
+										height: Fixed(160),
+										on_select: Engine.handle(
+											|choice| [
+												cells.picked.set(
+													match choice {
+														Selected(k) => Entity(k)
+														NoSelection => Cleared
+													},
+												),
+											],
+										),
+									},
+									rows,
+								),
+							],
+						),
 					),
 					Ui.text_with("Training data · Route times and territories are synthetic.", { style: Caption, tone: SecondaryText }),
 				],
