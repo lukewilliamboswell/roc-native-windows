@@ -353,6 +353,14 @@ In spec mode, worker scheduling and UI turns stay deterministic:
   live `roc-engine` thread, keeping `(expect-work ...)` step attribution and
   native sync ordering repeatable across runs.
 
+Telemetry scenarios require `Grants.telemetry` and always use synthetic
+counters. Call `(advance-time 0)` to collect the first sample. CPU starts
+at 25% and increases by one percentage point every 250 ms of virtual time,
+wrapping after ten seconds. Each advance delivers at most one sample per
+watch. The process fixture contains `System`, `explorer.exe` and `roc.exe`.
+See `examples/system-monitor/tests/specs/monitor.scm` for interval, pause,
+sorting and filtering checks.
+
 Clipboard requests in a scenario use a private test clipboard.
 `(expect-clipboard N "value")` checks the successful write count and last
 text. `(clipboard-busy)` makes the next plain-text copy return
