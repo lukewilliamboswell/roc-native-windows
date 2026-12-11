@@ -185,11 +185,13 @@ Canvas := [].{
 	)
 
 	## Result reported by `Canvas.copy_button` after a click.
-	CopyResult : [Copied, NotAllowed, TooLarge, InvalidImage, NotFound, Unavailable]
+	## `NotGranted` means `Grants.clipboard` was not registered; `NotAllowed`
+	## means active user-gesture authority was missing.
+	CopyResult : [Copied, NotGranted, NotAllowed, TooLarge, InvalidImage, NotFound, Unavailable]
 
 	## Props for `Canvas.copy_button`, a user-gesture button that copies the
-	## referenced canvas to the Windows clipboard as `CF_DIBV5` and `"PNG"`
-	## without requiring `Grants.clipboard`.
+	## referenced canvas to the Windows clipboard as `CF_DIBV5` and `"PNG"`.
+	## Requires `Grants.clipboard`.
 	CopyButtonProps(ctx) := {
 		reference : Str,
 		on_result : HandlerOf(ctx, CopyResult),
@@ -215,6 +217,7 @@ Canvas := [].{
 			Engine.const({}),
 			|_, report| match report {
 				"copied" => Copied
+				"not-granted" => NotGranted
 				"not-allowed" => NotAllowed
 				"too-large" => TooLarge
 				"invalid" => InvalidImage

@@ -1649,6 +1649,10 @@ impl App {
                 let scale = f32::from_le_bytes(body.raw(4)?.try_into().unwrap());
                 let bg_rgba = body.u32()?;
                 let include_screen = body.u8()? != 0;
+                if !crate::effects::is_clipboard_installed() {
+                    self.effects.canvas_copy_image_err(id, 253);
+                    return Ok(());
+                }
                 if self.user_gesture_depth == 0 {
                     self.effects.canvas_copy_image_err(id, 1);
                     return Ok(());
@@ -1667,6 +1671,10 @@ impl App {
             1 => {
                 let len = body.u32()? as usize;
                 let png = body.raw(len)?.to_vec();
+                if !crate::effects::is_clipboard_installed() {
+                    self.effects.canvas_copy_image_err(id, 253);
+                    return Ok(());
+                }
                 if self.user_gesture_depth == 0 {
                     self.effects.canvas_copy_image_err(id, 1);
                     return Ok(());
@@ -1795,9 +1803,13 @@ impl App {
             .and_then(|s| s.trim().parse::<u32>().ok())
             .unwrap_or(0);
         let include_screen = parts.next().is_none_or(|s| s.trim() != "0");
+        if !crate::effects::is_clipboard_installed() {
+            return "not-granted";
+        }
         match self.render_canvas_by_ref(ref_name, scale, bg_rgba, include_screen) {
             Ok(frame) => match self.effects.copy_image_frame(owner, &frame) {
                 Ok(()) => "copied",
+                Err(253) => "not-granted",
                 Err(1) => "not-allowed",
                 Err(3) => "too-large",
                 Err(4) => "invalid",

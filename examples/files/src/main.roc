@@ -1227,6 +1227,7 @@ folder_listed = |base, request, answer| match (request.selected, answer) {
 		}
 		[cells.reading_folder.set(Bool.False), cells.pick_status.set(notice)].concat(set_queue(base, files, Clear))
 	}
+	(ReadFolder(_), Err(NotGranted)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "Folder reading requires Grants.files.", severity: Critical })]
 	(ReadFolder(_), Err(Unavailable)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "Could not read the selected folder.", severity: Critical })]
 	(ReadFolder(_), Err(TimedOut)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "Reading the selected folder took too long.", severity: Critical })]
 	(ReadFolder(_), Err(Refused)) => [cells.reading_folder.set(Bool.False), cells.pick_status.set({ text: "The folder could not be read right now. Try again.", severity: Critical })]

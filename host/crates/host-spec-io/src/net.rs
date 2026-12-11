@@ -8,7 +8,7 @@
 //! else. Nothing in this crate implements `Admitted`, and no fixture
 //! carries one, so a fixture can script an endpoint but never open one: a
 //! spec with a fixture for an endpoint the app was not granted still gets
-//! `NotPermitted`, from the policy check, before the simulation is asked.
+//! `NotGranted`, from the policy check, before the simulation is asked.
 //!
 //! **Names.** The network compares endpoint names exactly. The shell
 //! passes both the spec's name and the admitted name through the TCP
@@ -40,7 +40,7 @@ pub enum Mode {
 }
 
 /// Why a simulated connect failed: N4's `ConnectError` and `TlsError`,
-/// less what the shell decides itself (`NotPermitted`, `TimedOut`,
+/// less what the shell decides itself (`NotGranted`, `TimedOut`,
 /// `TooManyConnections`), plus the simulation's own failures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectFailure {

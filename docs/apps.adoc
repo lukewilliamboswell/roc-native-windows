@@ -822,7 +822,7 @@ The platform does not confine it. Every package the app depends on can do
 the same, so review your dependencies as you would code that runs
 programs itself.
 
-Without the registration, every `Cmd` call answers `NotPermitted` and no
+Without the registration, every `Cmd` call answers `NotGranted` and no
 process starts. The executable also leaves out the code that starts
 processes, so an app that does not use `Cmd` cannot run a program through
 the platform.
@@ -966,7 +966,7 @@ The example runs `certutil.exe -hashfile` on a file from
 
 A run that fails answers a `RunError`:
 
-* `NotPermitted`: the app did not grant `Grants.cmd`.
+* `NotGranted`: the app did not grant `Grants.cmd`.
 * `WrongContext`: the call was not made in a worker task.
 * `NotFound`: there is no such program or packaged file.
 * `BatchFile`: the program is a batch file.
@@ -1078,7 +1078,7 @@ a connection of its own.
 In a spec, TCP is simulated: no real socket opens unless the spec names
 `tcp` in `live-effects`. A `tcp-fixture` scripts what an endpoint says,
 and a granted endpoint without one answers `Unavailable(160)`. The grant
-is checked first, so a denied endpoint still answers `NotPermitted`.
+is checked first, so a denied endpoint still answers `NotGranted`.
 `record-fixtures` writes a fixture from a run against a real loopback
 server, as the TCP example's `tests/dev/` specs were recorded. See "Simulate connections and processes" in the spec runner
 guide.

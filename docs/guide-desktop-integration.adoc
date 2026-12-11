@@ -6,7 +6,7 @@ Windows desktop apps often live beyond a single window: they minimize to the sys
 [#desktop-grants]
 == Opt-in capabilities and zero unused overhead
 
-Capabilities that touch Windows shell state, system dialogs, or cross-process IPC require a dedicated `Grants.*` entry in your app's `grants` export. At startup, before the window mounts, the host runs your `grants` list once and installs only the vtables you requested. Subsystems you omit are never initialized at runtime, any call to them returns `Err(NotPermitted)`, and link-time optimization strips their Win32 and WinRT code from the shipping executable.
+Capabilities that touch Windows shell state, system dialogs, or cross-process IPC require a dedicated `Grants.*` entry in your app's `grants` export. At startup, before the window mounts, the host runs your `grants` list once and installs only the vtables you requested. Subsystems you omit are never initialized at runtime, any call to them returns `Err(NotGranted)`, and link-time optimization strips their Win32 and WinRT code from the shipping executable.
 
 [cols="2,2,3,3",options="header"]
 |===
@@ -161,7 +161,7 @@ Print.pages({
 
 Defaults are `Portrait`, `FitToPage` (alternatives: `FillPage`, `ActualSize`), `Standard` quality (300 DPI; `Draft` caps at 150 DPI and `High` at 600 DPI), `margins` of 36 DIPs (0.375 inches) on every edge, and `LightPaper` (which switches dark-mode controls and `@viz.*` tokens to light paper tokens for printing unless you pass `PreserveScreenTheme`). The host rasterizes pages in 512-pixel horizontal bands so 600 DPI jobs do not allocate full-page bitmaps in RAM.
 
-Successful jobs return `Ok({ pages_printed, copies })`. Failures arrive as structured `PrintError` tags: `Cancelled` (user closed the dialog), `PrinterUnavailable`, `InvalidTarget` (missing `target_ref`), `PageRangeInvalid`, `SpoolFailed(win32_code)`, `Aborted`, `TooManyPages({ limit: 256 })`, `NotPermitted`, or `Refused`.
+Successful jobs return `Ok({ pages_printed, copies })`. Failures arrive as structured `PrintError` tags: `Cancelled` (user closed the dialog), `PrinterUnavailable`, `InvalidTarget` (missing `target_ref`), `PageRangeInvalid`, `SpoolFailed(win32_code)`, `Aborted`, `TooManyPages({ limit: 256 })`, `NotGranted`, or `Refused`.
 
 [#single-instance-and-launch]
 == Single-instance activation, custom URLs, and launch files

@@ -77,7 +77,7 @@ Roc decodes them to one tag with one name everywhere.
 |===
 | Code | Tag | Meaning
 | 254 | `WrongContext` | The effect was called in a context that may not call it (`host_policy::context`). Nothing happened.
-| 253 | `NotPermitted` | The app's grants do not admit the target, or the feature is not registered. Nothing happened.
+| 253 | `NotGranted` | The app's grants do not admit the target, or the feature is not registered. Nothing happened.
 | 240–252, 255 | | Reserved for the platform.
 |===
 
@@ -120,7 +120,7 @@ The failure byte of a worker job's answer (`host/src/effects/workers.rs`).
 [cols="2,2,4",options="header"]
 |===
 | Subsystem | Range | Notes
-| Core | 1–15 | 1 contract, 2 resource limit, 3 out of memory, 4 app crash, 5 expect failed, 6 unavailable, 7 executor, 8 internal.
+| Core | 1–15 | 1 contract, 2 resource limit, 3 out of memory, 4 app crash, 5 expect failed, 6 unavailable, 7 executor, 8 internal. (253: `NotGranted`, shared platform code when `Grants.workers` is absent.)
 | Workers and waits | 16–23 | A job abandoned after a waiting effect (`Interrupted`), and other wait outcomes.
 | Host-owned handles | 24–31 | Handle transfer failures.
 | TCP and TLS | 32–39 | Reserved.

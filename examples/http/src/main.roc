@@ -500,6 +500,7 @@ badge_tone = |state| match state {
 copy_result_message : Ui.CopyResult -> Str
 copy_result_message = |result| match result {
 	Copied => "Request details copied."
+	NotGranted => "Clipboard copy requires Grants.clipboard."
 	TooLarge => "Request details are too large to copy."
 	InvalidText => "Request details could not be copied."
 	Unavailable => "Clipboard is busy; try again."

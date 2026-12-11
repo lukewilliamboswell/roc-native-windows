@@ -348,7 +348,7 @@ WorkerRuntime := [].{
 
 	## A worker completion, with the handles its answer gave the page, or
 	## the reason no task answer was delivered.
-	Outcome : [Reply({ output : List(U8), handles : List(EngineHost.HostHandle) }), Timeout, Refused, TooDeep, NanKeys, Lost(WorkFault)]
+	Outcome : [Reply({ output : List(U8), handles : List(EngineHost.HostHandle) }), NotGranted, Timeout, Refused, TooDeep, NanKeys, Lost(WorkFault)]
 
 	## Strictly interpret a worker answer from the generic effect channel.
 	outcome : Engine.Result -> Outcome
@@ -366,6 +366,7 @@ outcome_of = |service| match service {
 	LocalRefused([3]) => Lost(ResourceLimit)
 	Answered({ tag: 7, payload: [], handles: [] }) => Timeout
 	Answered({ tag: 12, payload: [], handles: [] }) => Refused
+	Answered({ tag: 11, payload: [253], handles: [] }) => NotGranted
 	Answered({ tag: 11, payload: [kind], handles: [] }) => Lost(work_fault(kind))
 	Answered({ tag: 10, payload, handles }) => {
 		complete = FileInternal.decode_worker_answer(payload, handles) ?? crash "contract: malformed worker answer"
@@ -536,6 +537,7 @@ expect {
 	outcome_of(Answered({ tag: WorkerRuntime.refused_answer, payload: [], handles: [] })) == Refused
 		and outcome_of(Refused) == Refused
 		and outcome_of(Answered({ tag: 7, payload: [], handles: [] })) == Timeout
+		and outcome_of(Answered({ tag: 11, payload: [253], handles: [] })) == NotGranted
 		and outcome_of(Answered({ tag: 11, payload: [3], handles: [] })) == Lost(OutOfMemory)
 		and outcome_of(Answered({ tag: 11, payload: [4], handles: [] })) == Lost(AppCrash)
 		and outcome_of(Answered({ tag: 11, payload: [8], handles: [] })) == Lost(Internal)

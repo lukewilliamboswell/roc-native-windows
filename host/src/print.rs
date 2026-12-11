@@ -234,7 +234,7 @@ pub(crate) fn err_u32_answer(code: u8, value: u32) -> Vec<u8> {
     service_answer(true, TAG_ERR, 0, &body)
 }
 
-pub(crate) fn not_permitted_answer() -> Vec<u8> {
+pub(crate) fn not_granted_answer() -> Vec<u8> {
     err_answer(1)
 }
 

@@ -119,7 +119,7 @@ connect_problem = |problem| match problem {
 	Tls(Expired) => "The server's certificate has expired, or is not valid yet."
 	Tls(NameMismatch) => "The server's certificate is for another name."
 	Tls(HandshakeFailed(status)) => "The TLS handshake failed (Windows status ${status.to_str()})."
-	NotPermitted => "This app may not connect there. It may reach a host name on port 443${local_note(Server.config.local)}."
+	NotGranted => "This app may not connect there. It may reach a host name on port 443${local_note(Server.config.local)}."
 	NameNotFound => "No server has that name."
 	Refused => "The server refused the connection: nothing listens on that port."
 	Unreachable => "The network cannot reach that server."
@@ -132,7 +132,7 @@ connect_problem = |problem| match problem {
 ## The same messages for a connect without TLS.
 plain_connect_problem : Tcp.ConnectError -> Str
 plain_connect_problem = |problem| match problem {
-	NotPermitted => connect_problem(NotPermitted)
+	NotGranted => connect_problem(NotGranted)
 	NameNotFound => connect_problem(NameNotFound)
 	Refused => connect_problem(Refused)
 	Unreachable => connect_problem(Unreachable)
@@ -210,7 +210,7 @@ stream_problem = |problem| match problem {
 connect_failure_title : Worker.Error(ConnectProblem) -> Str
 connect_failure_title = |problem| match problem {
 	Failed(Tls(Tls(_))) => "TLS handshake failed"
-	Failed(Tls(NotPermitted)) | Failed(Plain(NotPermitted)) => "Connection not permitted"
+	Failed(Tls(NotGranted)) | Failed(Plain(NotGranted)) => "Connection not permitted"
 	_ => "Connection failed"
 }
 
@@ -938,7 +938,7 @@ expect {
 		connect_problem(Tls(Expired)),
 		connect_problem(Tls(NameMismatch)),
 		connect_problem(Tls(HandshakeFailed(1))),
-		connect_problem(NotPermitted),
+		connect_problem(NotGranted),
 		connect_problem(NameNotFound),
 		connect_problem(Refused),
 		connect_problem(Unreachable),

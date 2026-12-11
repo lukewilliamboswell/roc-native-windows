@@ -686,7 +686,7 @@ pub(super) fn save(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum SaveFileError {
-    NotPermitted = 1,
+    NotGranted = 1,
     NotAllowed = 2,
     TooLarge = 3,
     AccessDenied = 4,

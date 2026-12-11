@@ -104,7 +104,7 @@ pub(crate) fn is_installed() -> bool {
     SI_VTABLE.get().is_some()
 }
 
-pub(crate) fn not_permitted_answer() -> Vec<u8> {
+pub(crate) fn not_granted_answer() -> Vec<u8> {
     service_answer(true, TAG_ACTIVATION, 0, &[1])
 }
 

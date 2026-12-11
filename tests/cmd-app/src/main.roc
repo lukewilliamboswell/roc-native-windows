@@ -127,7 +127,7 @@ text_lines = |bytes| Str.from_utf8_lossy(bytes).split_on("\n").map(|line| line.t
 ## What the page says about a program that did not run.
 could_not_run : Cmd.RunError -> Str
 could_not_run = |problem| match problem {
-	NotPermitted => "The app does not register Grants.cmd."
+	NotGranted => "The app does not register Grants.cmd."
 	NotFound => "The program is not there."
 	TooManyProcesses({ limit }) => "The app already runs ${limit.to_str()} programs."
 	Unavailable(code) => "Windows could not start the program (error ${code.to_str()})."
@@ -716,6 +716,7 @@ badge_tone = |state| match state {
 copy_result_message : Ui.CopyResult -> Str
 copy_result_message = |result| match result {
 	Copied => "SHA-256 copied to clipboard."
+	NotGranted => "Clipboard copy requires Grants.clipboard."
 	TooLarge => "Digest is too large to copy."
 	InvalidText => "Digest could not be copied."
 	Unavailable => "Clipboard is busy; try again."

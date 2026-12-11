@@ -12,11 +12,11 @@ Files := [].{
 
 	## Open the native Windows file picker programmatically (for toolbar actions,
 	## menus, or keyboard shortcuts). Requires `Grants.files`.
-	pick_files : PickFilesProps -> Engine.Ask(PickFilesResult, [Unavailable, Refused])
+	pick_files : PickFilesProps -> Engine.Ask(PickFilesResult, [NotGranted, Unavailable, Refused])
 	pick_files = FilesInternal.pick_files
 
 	## Open the native Windows folder picker programmatically. Requires `Grants.files`.
-	pick_folder : {} -> Engine.Ask(PickFolderResult, [Unavailable, Refused])
+	pick_folder : {} -> Engine.Ask(PickFolderResult, [NotGranted, Unavailable, Refused])
 	pick_folder = FilesInternal.pick_folder
 
 	## Open the native Windows Save As dialog and write bytes, UTF-8 text, or
@@ -41,8 +41,9 @@ Files := [].{
 	open_file_at = FilesInternal.open_file_at
 
 	## Request the native filesystem path of a held file.
-	## Temporary worker files and decoded rasters answer `Err(Unavailable)`.
-	file_path : Engine.File -> Engine.Ask(Str, [Unavailable, Refused])
+	## Returns `Err(NotGranted)` without `Grants.files`, and `Err(Unavailable)`
+	## for temporary worker files and decoded rasters.
+	file_path : Engine.File -> Engine.Ask(Str, [NotGranted, Unavailable, Refused])
 	file_path = FilesInternal.file_path
 
 	## In a task's job: a new builder for a file the job writes. Append to

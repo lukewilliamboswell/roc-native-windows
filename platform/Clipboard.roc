@@ -20,7 +20,9 @@ import Ui
 Clipboard := [].{
 
 	## Failure returned by `Clipboard.copy_canvas` and `Clipboard.copy_png_bytes`.
-	ImageCopyError : [NotAllowed, Unavailable, TooLarge, InvalidImage, NotFound, Refused]
+	## `NotGranted` means `Grants.clipboard` was not registered; `NotAllowed`
+	## means active user-gesture authority was missing.
+	ImageCopyError : [NotGranted, NotAllowed, Unavailable, TooLarge, InvalidImage, NotFound, Refused]
 
 	## Classified format advertised on the Windows clipboard in a `Summary`.
 	Format : [PlainText, Html, ImagePng, FileList, Other(Str)]
@@ -35,9 +37,10 @@ Clipboard := [].{
 	}
 
 	## Write UTF-8 text to the Windows clipboard. Requires `Grants.clipboard` and
-	## active user-gesture authority. `NotAllowed` means authority was missing;
+	## active user-gesture authority. `NotGranted` means `Grants.clipboard` was
+	## not registered; `NotAllowed` means user-gesture authority was missing;
 	## `Refused` means the in-flight bound rejected the request.
-	text : Str -> Engine.Ask({}, [NotAllowed, Unavailable, Refused])
+	text : Str -> Engine.Ask({}, [NotGranted, NotAllowed, Unavailable, Refused])
 	text = |value| EngineHost.service_ask(
 		{
 			kind: 19,
@@ -95,7 +98,7 @@ Clipboard := [].{
 	## Requires `Grants.clipboard_read`. Keep this in an `Engine.watch` site;
 	## disposing the site removes the native clipboard listener. Sensitive
 	## entries marked excluded by Windows privacy formats are never emitted.
-	watch_changes : {} -> Engine.Ask(Summary, [NotPermitted, Unavailable, Refused])
+	watch_changes : {} -> Engine.Ask(Summary, [NotGranted, Unavailable, Refused])
 	watch_changes = |_| EngineHost.service_ask(
 		{
 			kind: watch_changes_kind,
@@ -111,7 +114,7 @@ Clipboard := [].{
 	## Requires `Grants.clipboard_read`. Retries briefly if another application
 	## holds the clipboard lock, answering `Empty` when no text format is present
 	## and `TooLarge` when the text exceeds 1 MiB UTF-8.
-	read_text : {} -> Engine.Ask(Str, [NotPermitted, Empty, TooLarge, Unavailable, Refused])
+	read_text : {} -> Engine.Ask(Str, [NotGranted, Empty, TooLarge, Unavailable, Refused])
 	read_text = |_| EngineHost.service_ask(
 		{
 			kind: read_text_kind,
@@ -126,7 +129,7 @@ Clipboard := [].{
 	## Read an image (`"PNG"`, `CF_DIBV5`, or `CF_DIB`) from the Windows
 	## clipboard into a bounded `Ui.Raster` handle (max 32 MiB encoded).
 	## Requires `Grants.clipboard_read`.
-	read_image : {} -> Engine.Ask(Ui.Raster, [NotPermitted, Empty, TooLarge, InvalidImage, Unavailable, Refused])
+	read_image : {} -> Engine.Ask(Ui.Raster, [NotGranted, Empty, TooLarge, InvalidImage, Unavailable, Refused])
 	read_image = |_| EngineHost.service_ask(
 		{
 			kind: read_image_kind,
@@ -160,9 +163,10 @@ read_image_tag = 270
 read_error_tag : U16
 read_error_tag = 271
 
-read_copy : EngineHost.ServiceOutcome -> Try({}, [NotAllowed, Unavailable, Refused])
+read_copy : EngineHost.ServiceOutcome -> Try({}, [NotGranted, NotAllowed, Unavailable, Refused])
 read_copy = |result| match result {
 	Answered({ tag: 23, payload: [], handles: [] }) => Ok({})
+	Answered({ tag: 24, payload: [253], handles: [] }) => Err(NotGranted)
 	Answered({ tag: 24, payload: [1], handles: [] }) => Err(NotAllowed)
 	Answered({ tag: 24, payload: [2], handles: [] }) => Err(Unavailable)
 	Refused => Err(Refused)
@@ -172,6 +176,7 @@ read_copy = |result| match result {
 read_copy_image : EngineHost.ServiceOutcome -> Try({}, Clipboard.ImageCopyError)
 read_copy_image = |result| match result {
 	Answered({ tag: 262, payload: [], handles: [] }) => Ok({})
+	Answered({ tag: 263, payload: [253], handles: [] }) => Err(NotGranted)
 	Answered({ tag: 263, payload: [1], handles: [] }) => Err(NotAllowed)
 	Answered({ tag: 263, payload: [2], handles: [] }) => Err(Unavailable)
 	Answered({ tag: 263, payload: [3], handles: [] }) => Err(TooLarge)
@@ -223,18 +228,18 @@ decode_summary = |bytes| {
 	Ok({ sequence, formats: $formats, owner_app })
 }
 
-read_watch_changes : EngineHost.ServiceOutcome -> Try(Clipboard.Summary, [NotPermitted, Unavailable, Refused])
+read_watch_changes : EngineHost.ServiceOutcome -> Try(Clipboard.Summary, [NotGranted, Unavailable, Refused])
 read_watch_changes = |outcome| match outcome {
 	Answered({ tag, payload, handles: [] }) if tag == summary_tag =>
 		Ok(decode_summary(payload) ?? crash "contract: malformed clipboard summary payload")
-	Answered({ tag, payload: [1], handles: [] }) if tag == read_error_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == read_error_tag => Err(NotGranted)
 	Answered({ tag, payload: [5], handles: [] }) if tag == read_error_tag => Err(Unavailable)
 	Answered({ tag, payload: [6], handles: [] }) if tag == read_error_tag => Err(Refused)
 	Refused => Err(Refused)
 	_ => crash "contract: clipboard watch_changes received an unrelated result"
 }
 
-read_text_outcome : EngineHost.ServiceOutcome -> Try(Str, [NotPermitted, Empty, TooLarge, Unavailable, Refused])
+read_text_outcome : EngineHost.ServiceOutcome -> Try(Str, [NotGranted, Empty, TooLarge, Unavailable, Refused])
 read_text_outcome = |outcome| match outcome {
 	Answered({ tag, payload, handles: [] }) if tag == read_text_tag => {
 		(text, end) = ServiceWire.get_str(payload, 0) ?? crash "contract: malformed clipboard text payload"
@@ -243,7 +248,7 @@ read_text_outcome = |outcome| match outcome {
 		}
 		Ok(text)
 	}
-	Answered({ tag, payload: [1], handles: [] }) if tag == read_error_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == read_error_tag => Err(NotGranted)
 	Answered({ tag, payload: [2], handles: [] }) if tag == read_error_tag => Err(Empty)
 	Answered({ tag, payload: [3], handles: [] }) if tag == read_error_tag => Err(TooLarge)
 	Answered({ tag, payload: [5], handles: [] }) if tag == read_error_tag => Err(Unavailable)
@@ -252,11 +257,11 @@ read_text_outcome = |outcome| match outcome {
 	_ => crash "contract: clipboard read_text received an unrelated result"
 }
 
-read_image_outcome : EngineHost.ServiceOutcome -> Try(Ui.Raster, [NotPermitted, Empty, TooLarge, InvalidImage, Unavailable, Refused])
+read_image_outcome : EngineHost.ServiceOutcome -> Try(Ui.Raster, [NotGranted, Empty, TooLarge, InvalidImage, Unavailable, Refused])
 read_image_outcome = |outcome| match outcome {
 	Answered({ tag, payload, handles: [handle] }) if tag == read_image_tag =>
 		Ok(RasterInternal.from_decoded(FileInternal.decode_single_snapshot(payload, handle) ?? crash "contract: malformed clipboard image result"))
-	Answered({ tag, payload: [1], handles: [] }) if tag == read_error_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == read_error_tag => Err(NotGranted)
 	Answered({ tag, payload: [2], handles: [] }) if tag == read_error_tag => Err(Empty)
 	Answered({ tag, payload: [3], handles: [] }) if tag == read_error_tag => Err(TooLarge)
 	Answered({ tag, payload: [4], handles: [] }) if tag == read_error_tag => Err(InvalidImage)
@@ -270,11 +275,12 @@ read_image_outcome = |outcome| match outcome {
 expect {
 	[
 		read_copy(Answered({ tag: 23, payload: [], handles: [] })),
+		read_copy(Answered({ tag: 24, payload: [253], handles: [] })),
 		read_copy(Answered({ tag: 24, payload: [1], handles: [] })),
 		read_copy(Answered({ tag: 24, payload: [2], handles: [] })),
 		read_copy(Refused),
 	]
-		== [Ok({}), Err(NotAllowed), Err(Unavailable), Err(Refused)]
+		== [Ok({}), Err(NotGranted), Err(NotAllowed), Err(Unavailable), Err(Refused)]
 }
 
 ## `Clipboard.text` frames service kind 19 with plain-text mode byte 0.
@@ -287,6 +293,7 @@ expect match Clipboard.text("hello").sent() {
 expect {
 	[
 		read_copy_image(Answered({ tag: 262, payload: [], handles: [] })),
+		read_copy_image(Answered({ tag: 263, payload: [253], handles: [] })),
 		read_copy_image(Answered({ tag: 263, payload: [1], handles: [] })),
 		read_copy_image(Answered({ tag: 263, payload: [2], handles: [] })),
 		read_copy_image(Answered({ tag: 263, payload: [3], handles: [] })),
@@ -294,7 +301,7 @@ expect {
 		read_copy_image(Answered({ tag: 263, payload: [5], handles: [] })),
 		read_copy_image(Refused),
 	]
-		== [Ok({}), Err(NotAllowed), Err(Unavailable), Err(TooLarge), Err(InvalidImage), Err(NotFound), Err(Refused)]
+		== [Ok({}), Err(NotGranted), Err(NotAllowed), Err(Unavailable), Err(TooLarge), Err(InvalidImage), Err(NotFound), Err(Refused)]
 }
 
 ## `copy_canvas` and `copy_png_bytes` frame service kind 64 modes 0 and 1.
@@ -354,7 +361,7 @@ expect {
 		== [
 			Ok({ sequence: 42, formats: [PlainText, Html, ImagePng, FileList, Other("RTF")], owner_app: App("code.exe") }),
 			Ok({ sequence: 7, formats: [PlainText], owner_app: Unknown }),
-			Err(NotPermitted),
+			Err(NotGranted),
 			Err(Unavailable),
 			Err(Refused),
 		]
@@ -370,7 +377,7 @@ expect {
 		read_text_outcome(Answered({ tag: 271, payload: [5], handles: [] })),
 		read_text_outcome(Refused),
 	]
-		== [Ok("hello"), Err(NotPermitted), Err(Empty), Err(TooLarge), Err(Unavailable), Err(Refused)]
+		== [Ok("hello"), Err(NotGranted), Err(Empty), Err(TooLarge), Err(Unavailable), Err(Refused)]
 }
 
 ## `read_image` decodes raster handles on tag 270 and all error codes on tag 271.
@@ -389,6 +396,6 @@ expect {
 		read_image_outcome(Answered({ tag: 271, payload: [5], handles: [] })),
 		read_image_outcome(Refused),
 	]
-		== [Err(NotPermitted), Err(Empty), Err(TooLarge), Err(InvalidImage), Err(Unavailable), Err(Refused)]
+		== [Err(NotGranted), Err(Empty), Err(TooLarge), Err(InvalidImage), Err(Unavailable), Err(Refused)]
 	ok_decoded and errs_ok
 }

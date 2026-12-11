@@ -13,7 +13,7 @@ import TcpHost
 ## to `grants`, then dial with `Tcp.connect_tls!` (or `Tcp.connect!`).
 ##
 ## An app lists the endpoints it may reach with `Grants.tcp`; a
-## connect to anything else answers `NotPermitted` before any name is
+## connect to anything else answers `NotGranted` before any name is
 ## looked up or socket made. Lead with `connect_tls!`: it is encrypted and
 ## verified from the first byte, against the Windows certificate store and
 ## any `extra_roots`, with no way to turn verification off.
@@ -43,11 +43,11 @@ Tcp := [].{
 	## `start_tls!`. It adds trust; it never removes a check.
 	ConnectProps := { host : Str, port : U16, connect_timeout : [Ms(Engine.Milliseconds)] ?? Ms(5_000), io_timeout : [Ms(Engine.Milliseconds), Unlimited] ?? Ms(30_000), extra_roots : [None, Pem(List(U8))] ?? None }
 
-	## Why a connect failed. `NotPermitted`: the app's grant does not list
+	## Why a connect failed. `NotGranted`: the app's grant does not list
 	## the endpoint as written. `TimedOut`: `connect_timeout` passed.
 	## `TooManyConnections`: the job, or the app, holds as many as it may.
 	## `Unavailable`: another Windows error, by its code.
-	ConnectError : [NotPermitted, NameNotFound, Refused, Unreachable, TimedOut, TooManyConnections({ limit : U64 }), Unavailable(U32), WrongContext]
+	ConnectError : [NotGranted, NameNotFound, Refused, Unreachable, TimedOut, TooManyConnections({ limit : U64 }), Unavailable(U32), WrongContext]
 
 	## Why a TLS handshake failed: the certificate chain reaches no trusted
 	## root, a certificate is outside its validity period, it does not
@@ -56,7 +56,7 @@ Tcp := [].{
 	TlsError : [UnknownIssuer, Expired, NameMismatch, HandshakeFailed(U32)]
 
 	## A connect that also failed its handshake.
-	ConnectTlsError : [Tls(TlsError), NotPermitted, NameNotFound, Refused, Unreachable, TimedOut, TooManyConnections({ limit : U64 }), Unavailable(U32), WrongContext]
+	ConnectTlsError : [Tls(TlsError), NotGranted, NameNotFound, Refused, Unreachable, TimedOut, TooManyConnections({ limit : U64 }), Unavailable(U32), WrongContext]
 
 	## Why a read or write failed. `Closed`: the peer ended cleanly, or the
 	## connection was closed or moved away. `Truncated`: a TLS peer ended
@@ -167,7 +167,7 @@ Tcp := [].{
 	connect! = |props| match opened(TcpHost.connect!(request(False, props))) {
 		Ok(token) => Ok(adopt!(token))
 		Err(Tls(_)) => crash "contract: a plain connect answered a TLS failure"
-		Err(NotPermitted) => Err(NotPermitted)
+		Err(NotGranted) => Err(NotGranted)
 		Err(NameNotFound) => Err(NameNotFound)
 		Err(Refused) => Err(Refused)
 		Err(Unreachable) => Err(Unreachable)
@@ -248,7 +248,7 @@ adopt! = |token| Tcp.Connection.({ handle: EngineHost.handle_from_box(TcpHost.bo
 opened : List(U8) -> Try(U64, Tcp.ConnectTlsError)
 opened = |answer| match answer {
 	[0, .. as rest] if rest.len() == 8 => Ok(ServiceWire.get_u64(rest, 0) ?? crash "contract: malformed connection token")
-	[253] => Err(NotPermitted)
+	[253] => Err(NotGranted)
 	[254] => Err(WrongContext)
 	[64] => Err(NameNotFound)
 	[65] => Err(Refused)
@@ -342,7 +342,7 @@ expect {
 ## Failed connects decode without touching a handle.
 expect {
 	opened([0, 1, 0, 0, 0, 0, 0, 0, 0]) == Ok(1)
-		and opened([253]) == Err(NotPermitted)
+		and opened([253]) == Err(NotGranted)
 		and opened([80]) == Err(Tls(UnknownIssuer))
 		and opened([68, 0, 1, 0, 0, 0, 0, 0, 0]) == Err(TooManyConnections({ limit: 256 }))
 		and opened([160]) == Err(Unavailable(160))

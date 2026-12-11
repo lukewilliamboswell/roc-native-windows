@@ -22,7 +22,7 @@ pub(crate) const TAG_READ_IMAGE_ANSWER: u16 = 270;
 pub(crate) const TAG_READ_ERROR: u16 = 271;
 
 /// Error code bytes carried by [`TAG_READ_ERROR`].
-pub(crate) const ERR_NOT_PERMITTED: u8 = 1;
+pub(crate) const ERR_NOT_GRANTED: u8 = 1;
 pub(crate) const ERR_EMPTY: u8 = 2;
 pub(crate) const ERR_TOO_LARGE: u8 = 3;
 pub(crate) const ERR_INVALID_IMAGE: u8 = 4;
@@ -535,7 +535,7 @@ pub(crate) fn read_text_bounded(
     hwnd: windows_sys::Win32::Foundation::HWND,
 ) -> std::result::Result<String, u8> {
     let Some(vt) = CLIPBOARD_READ_VTABLE.get() else {
-        return Err(ERR_NOT_PERMITTED);
+        return Err(ERR_NOT_GRANTED);
     };
     (vt.read_text)(hwnd)
 }
@@ -545,7 +545,7 @@ pub(crate) fn read_image_bounded(
     hwnd: windows_sys::Win32::Foundation::HWND,
 ) -> std::result::Result<std::sync::Arc<Pixels>, u8> {
     let Some(vt) = CLIPBOARD_READ_VTABLE.get() else {
-        return Err(ERR_NOT_PERMITTED);
+        return Err(ERR_NOT_GRANTED);
     };
     (vt.read_image)(hwnd)
 }
@@ -966,14 +966,14 @@ mod tests {
         assert_eq!(tr.string().unwrap(), "clip");
         assert!(tr.done());
 
-        let err_pkt = encode_error(ERR_NOT_PERMITTED);
+        let err_pkt = encode_error(ERR_NOT_GRANTED);
         let mut er = Reader::new(&err_pkt);
         assert_eq!(er.u8().unwrap(), 32);
         assert_eq!(er.u8().unwrap(), 1);
         assert_eq!(er.u16().unwrap(), TAG_READ_ERROR);
         assert_eq!(er.u32().unwrap(), 0);
         let _body_len = er.u32().unwrap();
-        assert_eq!(er.u8().unwrap(), ERR_NOT_PERMITTED);
+        assert_eq!(er.u8().unwrap(), ERR_NOT_GRANTED);
         assert!(er.done());
     }
 

@@ -8,7 +8,7 @@
 //!    call is a waiting effect). A preparation and the page get 254
 //!    `WrongContext`;
 //! 2. the grant: `Grants.cmd` in the sealed table, or 253
-//!    `NotPermitted`, and no process is created;
+//!    `NotGranted`, and no process is created;
 //! 3. in a spec, whether `Cmd` is live (`(live-effects cmd)`). Otherwise the
 //!    spec's process simulator plays the program ([`simulated`]), given the
 //!    proof the grant check passed; a program with no fixture answers 160.
@@ -69,7 +69,7 @@ pub(crate) const CONTRACT: u8 = 121;
 /// a `spawn!` that failed (H's `Closed`).
 pub(crate) const CLOSED: u8 = 48;
 /// The app did not register `Grants.cmd` (D16).
-pub(crate) const NOT_PERMITTED: u8 = 253;
+pub(crate) const NOT_GRANTED: u8 = 253;
 pub(crate) const WRONG_CONTEXT: u8 = WrongContext::CODE;
 
 /// The most `output!` collects from each stream.
@@ -217,7 +217,7 @@ fn cap_limit_from_sentinel(token: u64) -> u32 {
 fn admit() -> Result<Admitted, u8> {
     crate::context::check(Effect::Wait).map_err(|_| WRONG_CONTEXT)?;
     if !granted() {
-        return Err(NOT_PERMITTED);
+        return Err(NOT_GRANTED);
     }
     Ok(Admitted(()))
 }

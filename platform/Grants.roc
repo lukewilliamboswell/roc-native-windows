@@ -57,13 +57,15 @@ Grants := [].{
 	taskbar : Grant
 	taskbar = GrantHost.grant(GrantHost.taskbar!)
 
-	## Copy text from a native Copy button.
+	## Enable native clipboard write actions (`Ui.copy_button`, `Canvas.copy_button`,
+	## `Clipboard.copy_canvas`, `Clipboard.copy_png_bytes`). Without this grant,
+	## clipboard write requests return `NotGranted`.
 	clipboard : Grant
 	clipboard = GrantHost.grant(GrantHost.clipboard!)
 
 	## Watch clipboard changes (`Clipboard.watch_changes`) and read clipboard text
 	## or images (`Clipboard.read_text`, `Clipboard.read_image`). Without this
-	## grant, clipboard watch and read requests return `NotPermitted`, and the
+	## grant, clipboard watch and read requests return `NotGranted`, and the
 	## linker omits clipboard listener and image-reader code from the executable.
 	clipboard_read : Grant
 	clipboard_read = GrantHost.grant(GrantHost.clipboard_read!)
@@ -71,7 +73,7 @@ Grants := [].{
 	## Run external programs from worker tasks (`Cmd`). Unlike `http` and `tcp`,
 	## this grant takes no allowlist: the app and every package it depends on can
 	## run any program with any arguments as the current user. Without it, every
-	## `Cmd` call returns `NotPermitted`, and the linker omits process-spawning
+	## `Cmd` call returns `NotGranted`, and the linker omits process-spawning
 	## code from the executable.
 	cmd : Grant
 	cmd = GrantHost.grant(GrantHost.cmd!)

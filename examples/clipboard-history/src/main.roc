@@ -139,7 +139,7 @@ view = || {
 					Idle => [cells.status.set("Ignored non-text/image clipboard update (#${summary.sequence.to_str()})")]
 					next_read => [cells.pending_read.set(next_read)]
 				}
-				Err(NotPermitted) => [cells.status.set("Clipboard watching requires Grants.clipboard_read")]
+				Err(NotGranted) => [cells.status.set("Clipboard watching requires Grants.clipboard_read")]
 				Err(Unavailable) => [cells.status.set("Clipboard watcher is unavailable")]
 				Err(Refused) => [cells.status.set("Clipboard watch request was refused")]
 			},
@@ -466,6 +466,7 @@ detail_pane = |design, active_entry| {
 										cells.history.update(|h| History.suppress_next_text(h, copied_text)),
 										cells.status.set("Copied back to clipboard"),
 									]
+									NotGranted => [cells.status.set("Clipboard copy requires Grants.clipboard")]
 									TooLarge => [cells.status.set("Text exceeds 64 KiB copy limit")]
 									InvalidText => [cells.status.set("Text contains invalid NUL bytes")]
 									Unavailable => [cells.status.set("Clipboard is busy or unavailable")]

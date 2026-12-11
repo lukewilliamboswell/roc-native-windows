@@ -282,7 +282,7 @@ A feature's authority comes from its registration in `grants`, such as
 and seals the table, and nothing extends it later (<<native-linking>>).
 Each call checks the grant in the host before it looks up a name, opens
 a socket, starts a process, takes a slot or plays a spec fixture. A
-denied call answers `NotPermitted` (253) and touches nothing.
+denied call answers `NotGranted` (253) and touches nothing.
 
 A feature the app does not register costs nothing and is not linked.
 Its hosted functions are bound in a module of their own (`TcpHost.roc`,
@@ -803,7 +803,7 @@ that is handed one can use it.
 *Untrusted targets.* A target may come from data the app does not
 control, such as an LDAP referral, a host name in a server's reply or a
 user's input. With `Exact` grants, a target outside the list answers
-`NotPermitted` before any lookup, socket or slot. With `AnyHostOn` or
+`NotGranted` before any lookup, socket or slot. With `AnyHostOn` or
 `AnyEndpoint`, the data chooses the host. It can point the app at an
 internal service or at `localhost`. A library that follows a referral
 may also send its bind credentials to the new host. TLS then proves that
@@ -912,7 +912,7 @@ The author owns what the app runs.
 *What code can use it.* Any code that runs in a worker task, every
 dependency included, can run anything. Review dependencies as you would
 code that starts programs itself. Without the registration every call
-answers `NotPermitted`, nothing starts, and the executable does not
+answers `NotGranted`, nothing starts, and the executable does not
 contain the code that starts processes (`check_linked_features!` in
 `scripts/build.roc`).
 

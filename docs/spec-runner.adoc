@@ -412,7 +412,7 @@ fixture, which can serve several connections or runs in order. Fixture
 paths are relative to the app.
 
 The app's grants still apply first. A spec that scripts an endpoint the
-app was not granted still gets `NotPermitted`, because a fixture cannot
+app was not granted still gets `NotGranted`, because a fixture cannot
 grant anything. A granted endpoint or program with no fixture fails
 with `Unavailable(160)`, and one asked for more connections or runs than
 its fixture holds fails with `Unavailable(161)`. Nothing real is opened.

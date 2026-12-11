@@ -1035,7 +1035,7 @@ your range in `docs/allocations.adoc`.
 . *The policy.* Every hosted function checks, in order: the caller
   context (`host_policy::context::Effect`, through `host/src/context.rs`),
   then the grant, then anything else. A denial answers `WrongContext`
-  (254) or `NotPermitted` (253), and touches nothing: no lookup, no
+  (254) or `NotGranted` (253), and touches nothing: no lookup, no
   socket, no process, no slot, no fixture. Write a host test that proves
   it.
   TCP: `admit` in `host/src/effects/tcp/mod.rs` checks `Effect::Tcp`,

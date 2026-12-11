@@ -326,7 +326,7 @@ fn without_a_grant_nothing_is_resolved_opened_or_taken() {
     assert_eq!(finished(&handle), JobOutcome::Ok);
     let answers = answers.lock().unwrap();
     for answer in &answers[..answers.len() - 1] {
-        assert_eq!(answer, &Err(vec![code::NOT_PERMITTED]));
+        assert_eq!(answer, &Err(vec![code::NOT_GRANTED]));
     }
     assert_eq!(
         answers.last(),
@@ -336,7 +336,7 @@ fn without_a_grant_nothing_is_resolved_opened_or_taken() {
 }
 
 #[test]
-fn without_the_registration_a_connect_is_not_permitted() {
+fn without_the_registration_a_connect_is_not_granted() {
     let _serial = serial();
     *POLICY.lock().unwrap() = None;
     let jobs = Jobs::new(1);
@@ -348,7 +348,7 @@ fn without_the_registration_a_connect_is_not_permitted() {
     assert_eq!(finished(&handle), JobOutcome::Ok);
     assert_eq!(
         *answer.lock().unwrap(),
-        Some(Err(vec![code::NOT_PERMITTED]))
+        Some(Err(vec![code::NOT_GRANTED]))
     );
 }
 
@@ -894,7 +894,7 @@ impl Jobs {
 }
 
 /// A fixture cannot grant: one scripted for an endpoint the app was not
-/// granted still answers `NotPermitted`, and is never used. A granted
+/// granted still answers `NotGranted`, and is never used. A granted
 /// endpoint with no fixture answers 160, and nothing real is touched.
 #[test]
 fn a_fixture_cannot_grant_and_no_fixture_opens_nothing() {
@@ -921,7 +921,7 @@ fn a_fixture_cannot_grant_and_no_fixture_opens_nothing() {
     assert_eq!(
         *answers.lock().unwrap(),
         [
-            Err(vec![code::NOT_PERMITTED]),
+            Err(vec![code::NOT_GRANTED]),
             Err(vec![host_spec_io::codes::NO_FIXTURE]),
             Err(vec![0, 0]),
         ],

@@ -68,7 +68,7 @@ Notifications := [].{
 
 	## Why sending a toast notification failed.
 	SendError : [
-		NotPermitted,
+		NotGranted,
 		AumidNotRegistered,
 		DisabledForApp,
 		DisabledForUser,
@@ -80,7 +80,7 @@ Notifications := [].{
 	]
 
 	## Why dismissing a toast or group from Action Center failed.
-	DismissError : [NotPermitted, InvalidTag, InvalidGroup, Unavailable, Refused]
+	DismissError : [NotGranted, InvalidTag, InvalidGroup, Unavailable, Refused]
 
 	## Effective Windows notification setting for this app's AUMID.
 	Status : [Enabled, DisabledForApp, DisabledForUser, DisabledByPolicy, Unavailable]
@@ -96,7 +96,7 @@ Notifications := [].{
 
 	## Send a Windows toast notification, or replace an existing toast with the
 	## same `tag` and `group`. Requires `Grants.notifications`. Returns
-	## `Err(NotPermitted)` without the grant or `Err(InvalidContent(..))` if a
+	## `Err(NotGranted)` without the grant or `Err(InvalidContent(..))` if a
 	## field exceeds WinRT bounds (such as more than 5 actions or an expiration
 	## outside `1..=2,592,000` seconds).
 	send : ToastProps -> Engine.Ask({}, SendError)
@@ -140,7 +140,7 @@ Notifications := [].{
 
 	## Remove all toasts belonging to this app from Action Center. Requires
 	## `Grants.notifications`.
-	clear_all : {} -> Engine.Ask({}, [NotPermitted, Unavailable, Refused])
+	clear_all : {} -> Engine.Ask({}, [NotGranted, Unavailable, Refused])
 	clear_all = |_| EngineHost.service_ask(
 		{
 			kind: clear_all_kind,
@@ -154,7 +154,7 @@ Notifications := [].{
 
 	## Check whether Windows currently allows notifications for this app's AUMID.
 	## Requires `Grants.notifications`.
-	status : {} -> Engine.Ask(Status, [NotPermitted, Refused])
+	status : {} -> Engine.Ask(Status, [NotGranted, Refused])
 	status = |_| EngineHost.service_ask(
 		{
 			kind: status_kind,
@@ -169,7 +169,7 @@ Notifications := [].{
 	## Subscribe to toast activation and dismissal events while the app is running.
 	## Requires `Grants.notifications`. Keep this in a long-lived `Engine.watch`
 	## site; disposing the site cancels the subscription.
-	events : {} -> Engine.Ask(Event, [NotPermitted, Refused])
+	events : {} -> Engine.Ask(Event, [NotGranted, Refused])
 	events = |_| EngineHost.service_ask(
 		{
 			kind: events_kind,
@@ -288,7 +288,7 @@ decode_invalid_field = |code| match code {
 read_send : EngineHost.ServiceOutcome -> Try({}, Notifications.SendError)
 read_send = |outcome| match outcome {
 	Answered({ tag, payload: [], handles: [] }) if tag == ok_tag => Ok({})
-	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotGranted)
 	Answered({ tag, payload: [2], handles: [] }) if tag == err_tag => Err(AumidNotRegistered)
 	Answered({ tag, payload: [3], handles: [] }) if tag == err_tag => Err(DisabledForApp)
 	Answered({ tag, payload: [4], handles: [] }) if tag == err_tag => Err(DisabledForUser)
@@ -308,7 +308,7 @@ read_send = |outcome| match outcome {
 read_dismiss : EngineHost.ServiceOutcome -> Try({}, Notifications.DismissError)
 read_dismiss = |outcome| match outcome {
 	Answered({ tag, payload: [], handles: [] }) if tag == ok_tag => Ok({})
-	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotGranted)
 	Answered({ tag, payload: [2], handles: [] }) if tag == err_tag => Err(InvalidTag)
 	Answered({ tag, payload: [3], handles: [] }) if tag == err_tag => Err(InvalidGroup)
 	Answered({ tag, payload: [8], handles: [] }) if tag == err_tag => Err(Unavailable)
@@ -317,24 +317,24 @@ read_dismiss = |outcome| match outcome {
 	_ => crash "contract: notification dismiss received an unrelated result"
 }
 
-read_clear_all : EngineHost.ServiceOutcome -> Try({}, [NotPermitted, Unavailable, Refused])
+read_clear_all : EngineHost.ServiceOutcome -> Try({}, [NotGranted, Unavailable, Refused])
 read_clear_all = |outcome| match outcome {
 	Answered({ tag, payload: [], handles: [] }) if tag == ok_tag => Ok({})
-	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotGranted)
 	Answered({ tag, payload: [8], handles: [] }) if tag == err_tag => Err(Unavailable)
 	Answered({ tag, payload: [9], handles: [] }) if tag == err_tag => Err(Refused)
 	Refused => Err(Refused)
 	_ => crash "contract: notification clear_all received an unrelated result"
 }
 
-read_status : EngineHost.ServiceOutcome -> Try(Notifications.Status, [NotPermitted, Refused])
+read_status : EngineHost.ServiceOutcome -> Try(Notifications.Status, [NotGranted, Refused])
 read_status = |outcome| match outcome {
 	Answered({ tag, payload: [0], handles: [] }) if tag == status_tag => Ok(Enabled)
 	Answered({ tag, payload: [1], handles: [] }) if tag == status_tag => Ok(DisabledForApp)
 	Answered({ tag, payload: [2], handles: [] }) if tag == status_tag => Ok(DisabledForUser)
 	Answered({ tag, payload: [3], handles: [] }) if tag == status_tag => Ok(DisabledByPolicy)
 	Answered({ tag, payload: [4], handles: [] }) if tag == status_tag => Ok(Unavailable)
-	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotGranted)
 	Answered({ tag: 241, payload: [9], handles: [] }) | Refused => Err(Refused)
 	_ => crash "contract: notification status received an unrelated result"
 }
@@ -378,13 +378,13 @@ decode_dismissed = |bytes| {
 	Ok(Dismissed({ tag, group, reason }))
 }
 
-read_event : EngineHost.ServiceOutcome -> Try(Notifications.Event, [NotPermitted, Refused])
+read_event : EngineHost.ServiceOutcome -> Try(Notifications.Event, [NotGranted, Refused])
 read_event = |outcome| match outcome {
 	Answered({ tag, payload, handles: [] }) if tag == activated_tag =>
 		Ok(decode_activated(payload) ?? crash "contract: malformed notification activation payload")
 	Answered({ tag, payload, handles: [] }) if tag == dismissed_tag =>
 		Ok(decode_dismissed(payload) ?? crash "contract: malformed notification dismissal payload")
-	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == err_tag => Err(NotGranted)
 	Answered({ tag: 241, payload: [9], handles: [] }) | Refused => Err(Refused)
 	_ => crash "contract: notification events received an unrelated result"
 }
@@ -409,7 +409,7 @@ expect {
 	]
 		== [
 			Ok({}),
-			Err(NotPermitted),
+			Err(NotGranted),
 			Err(AumidNotRegistered),
 			Err(DisabledForApp),
 			Err(DisabledForUser),
@@ -434,7 +434,7 @@ expect {
 		read_dismiss(Answered({ tag: err_tag, payload: [2], handles: [] })) == Err(InvalidTag),
 		read_dismiss(Answered({ tag: err_tag, payload: [3], handles: [] })) == Err(InvalidGroup),
 		read_clear_all(Answered({ tag: ok_tag, payload: [], handles: [] })) == Ok({}),
-		read_clear_all(Answered({ tag: err_tag, payload: [1], handles: [] })) == Err(NotPermitted),
+		read_clear_all(Answered({ tag: err_tag, payload: [1], handles: [] })) == Err(NotGranted),
 		read_status(Answered({ tag: status_tag, payload: [0], handles: [] })) == Ok(Enabled),
 		read_status(Answered({ tag: status_tag, payload: [3], handles: [] })) == Ok(DisabledByPolicy),
 		read_event(Answered({ tag: activated_tag, payload: act_btn, handles: [] })) == Ok(Activated({ tag: "t1", group: "g1", action: Button("open"), payload: "item=42" })),

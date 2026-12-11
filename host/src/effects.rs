@@ -318,6 +318,10 @@ pub(crate) fn register_files_for_tests() {
     install_files();
 }
 
+pub(crate) fn is_clipboard_installed() -> bool {
+    COPY_TEXT.get().is_some()
+}
+
 #[cfg(test)]
 pub(crate) fn register_clipboard_for_tests() {
     install_clipboard();
@@ -1889,7 +1893,7 @@ impl Effects {
         }
         let Some(body_fn) = WORKER_RUN.get() else {
             self.streams.close(id);
-            self.answer(id, service_answer(true, 11, 0, &[1]));
+            self.answer(id, service_answer(true, 11, 0, &[253]));
             return Ok(());
         };
         if self.request.is_some_and(|(request, _)| request == id) {
@@ -2040,10 +2044,12 @@ impl Effects {
                 );
             }
             19 => {
-                // A raw request carries no native Copy gesture. Consume the
-                // whole frame and deny it before the simulator or clipboard.
+                // Consume the whole frame, then report NotGranted (253) when
+                // `Grants.clipboard` is missing or NotAllowed (1) because a
+                // raw request carries no native Copy gesture.
                 clipboard::request(reader)?;
-                self.answer(id, service_answer(true, 24, 0, &[1]));
+                let code = if COPY_TEXT.get().is_none() { 253 } else { 1 };
+                self.answer(id, service_answer(true, 24, 0, &[code]));
             }
             WORKER_KIND => self.start_worker(id, handles, reader, None)?,
             streams::STREAM_KIND => {
@@ -2056,9 +2062,15 @@ impl Effects {
                 } else {
                     folders::CHILDREN_ERROR
                 };
-                if let (Some(request), Some(operations)) =
-                    (folders::list_request(handles, reader)?, FILES.get())
-                {
+                let request = folders::list_request(handles, reader)?;
+                let Some(operations) = FILES.get() else {
+                    self.answer(
+                        id,
+                        folders::list_error(error_tag, folders::ListError::NotGranted),
+                    );
+                    return Ok(());
+                };
+                if let Some(request) = request {
                     let list = if kind == 40 {
                         operations.list
                     } else {
@@ -2076,9 +2088,12 @@ impl Effects {
             }
             45 | 46 => {
                 let error_tag = if kind == 45 { 48 } else { 50 };
-                if let (Some(request), Some(operations)) =
-                    (folders::open_request(handles, reader)?, FILES.get())
-                {
+                let request = folders::open_request(handles, reader)?;
+                let Some(operations) = FILES.get() else {
+                    self.answer(id, folders::OpenError::NotGranted.answer(error_tag));
+                    return Ok(());
+                };
+                if let Some(request) = request {
                     let open = if kind == 45 {
                         operations.subdirectory
                     } else {
@@ -2097,7 +2112,7 @@ impl Effects {
                 let Some(operations) = FILES.get() else {
                     self.answer(
                         id,
-                        folder_write::error(err_tag, folder_write::WriteError::Unavailable),
+                        folder_write::error(err_tag, folder_write::WriteError::NotGranted),
                     );
                     return Ok(());
                 };
@@ -2232,8 +2247,9 @@ impl Effects {
                 if handles.len() != 1 {
                     return Err("file path request requires one file handle".into());
                 }
-                let payload = if FILES.get().is_some()
-                    && let Ok(entry) = files::resolve(handles[0])
+                let payload = if FILES.get().is_none() {
+                    bookmarks::path_not_granted()
+                } else if let Ok(entry) = files::resolve(handles[0])
                     && let Some(path) = entry.path().and_then(std::path::Path::to_str)
                     && !path.is_empty()
                 {
@@ -2247,8 +2263,9 @@ impl Effects {
                 if handles.len() != 1 {
                     return Err("folder bookmark request requires one folder handle".into());
                 }
-                let payload = if FILES.get().is_some()
-                    && let Ok(entry) = files::resolve(handles[0])
+                let payload = if FILES.get().is_none() {
+                    bookmarks::bookmark_not_granted()
+                } else if let Ok(entry) = files::resolve(handles[0])
                     && entry.folder.is_some()
                     && let Some(path) = entry.path()
                     && let Some(store) = self.bookmarks.as_mut()
@@ -2268,7 +2285,7 @@ impl Effects {
                 if FILES.get().is_none() {
                     self.answer(
                         id,
-                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_UNAVAILABLE),
+                        bookmarks::open_bookmark_err(bookmarks::BOOKMARK_NOT_GRANTED),
                     );
                     return Ok(());
                 }
@@ -2312,7 +2329,7 @@ impl Effects {
                 }
                 let raw = reader.string()?.to_owned();
                 if FILES.get().is_none() {
-                    self.answer(id, bookmarks::open_folder_err(bookmarks::PATH_UNAVAILABLE));
+                    self.answer(id, bookmarks::open_folder_err(bookmarks::PATH_NOT_GRANTED));
                     return Ok(());
                 }
                 let path = match bookmarks::validate_path(&raw, self.spec.is_some()) {
@@ -2343,7 +2360,7 @@ impl Effects {
                 }
                 let raw = reader.string()?.to_owned();
                 if FILES.get().is_none() {
-                    self.answer(id, bookmarks::open_file_err(bookmarks::PATH_UNAVAILABLE));
+                    self.answer(id, bookmarks::open_file_err(bookmarks::PATH_NOT_GRANTED));
                     return Ok(());
                 }
                 let path = match bookmarks::validate_path(&raw, self.spec.is_some()) {
@@ -2427,7 +2444,7 @@ impl Effects {
                 let Some(app_id) = crate::grants::notifications_app_id()
                     .filter(|_| crate::notifications::is_installed())
                 else {
-                    self.answer(id, crate::notifications::not_permitted_answer());
+                    self.answer(id, crate::notifications::not_granted_answer());
                     return Ok(());
                 };
                 if let Some(spec) = &mut self.spec {
@@ -2440,7 +2457,7 @@ impl Effects {
                     self.display_name.clone(),
                     req,
                 ) else {
-                    self.answer(id, crate::notifications::not_permitted_answer());
+                    self.answer(id, crate::notifications::not_granted_answer());
                     return Ok(());
                 };
                 self.spawn(
@@ -2463,7 +2480,7 @@ impl Effects {
                 let Some(app_id) = crate::grants::notifications_app_id()
                     .filter(|_| crate::notifications::is_installed())
                 else {
-                    self.answer(id, crate::notifications::not_permitted_answer());
+                    self.answer(id, crate::notifications::not_granted_answer());
                     return Ok(());
                 };
                 if let Some(spec) = &mut self.spec {
@@ -2476,7 +2493,7 @@ impl Effects {
                     self.display_name.clone(),
                     req,
                 ) else {
-                    self.answer(id, crate::notifications::not_permitted_answer());
+                    self.answer(id, crate::notifications::not_granted_answer());
                     return Ok(());
                 };
                 self.spawn(
@@ -2497,7 +2514,7 @@ impl Effects {
                 let Some(app_id) = crate::grants::notifications_app_id()
                     .filter(|_| crate::notifications::is_installed())
                 else {
-                    self.answer(id, crate::notifications::not_permitted_answer());
+                    self.answer(id, crate::notifications::not_granted_answer());
                     return Ok(());
                 };
                 if let Some(spec) = &mut self.spec {
@@ -2509,7 +2526,7 @@ impl Effects {
                     app_id,
                     self.display_name.clone(),
                 ) else {
-                    self.answer(id, crate::notifications::not_permitted_answer());
+                    self.answer(id, crate::notifications::not_granted_answer());
                     return Ok(());
                 };
                 self.spawn(
@@ -2532,7 +2549,7 @@ impl Effects {
                 if !crate::notifications::is_installed()
                     || crate::grants::notifications_app_id().is_none()
                 {
-                    self.answer(id, crate::notifications::not_permitted_answer());
+                    self.answer(id, crate::notifications::not_granted_answer());
                     return Ok(());
                 }
                 self.notification_subs.insert(id);
@@ -2547,7 +2564,7 @@ impl Effects {
                 let Some(app_id) = crate::grants::notifications_app_id()
                     .filter(|_| crate::notifications::is_installed())
                 else {
-                    self.answer(id, crate::notifications::not_permitted_answer());
+                    self.answer(id, crate::notifications::not_granted_answer());
                     return Ok(());
                 };
                 if let Some(spec) = &self.spec {
@@ -2558,7 +2575,7 @@ impl Effects {
                 let Some(job) =
                     crate::notifications::make_live_status_job(app_id, self.display_name.clone())
                 else {
-                    self.answer(id, crate::notifications::not_permitted_answer());
+                    self.answer(id, crate::notifications::not_granted_answer());
                     return Ok(());
                 };
                 self.spawn(
@@ -2584,7 +2601,7 @@ impl Effects {
                 if !crate::single_instance::is_installed()
                     || crate::grants::single_instance_app_id().is_none()
                 {
-                    self.answer(id, crate::single_instance::not_permitted_answer());
+                    self.answer(id, crate::single_instance::not_granted_answer());
                     return Ok(());
                 }
                 self.single_instance_subs.insert(id);
@@ -2599,7 +2616,7 @@ impl Effects {
                     );
                 }
                 if !clipboard::is_read_installed() {
-                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_PERMITTED));
+                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_GRANTED));
                     return Ok(());
                 }
                 if self.spec.is_none() && self.clipboard_watch_subs.is_empty() {
@@ -2621,7 +2638,7 @@ impl Effects {
                     return Err("clipboard read_text takes no payload or handles".into());
                 }
                 if !clipboard::is_read_installed() {
-                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_PERMITTED));
+                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_GRANTED));
                     return Ok(());
                 }
                 if let Some(spec) = &mut self.spec {
@@ -2648,7 +2665,7 @@ impl Effects {
                     return Err("clipboard read_image takes no payload or handles".into());
                 }
                 if !clipboard::is_read_installed() {
-                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_PERMITTED));
+                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_GRANTED));
                     return Ok(());
                 }
                 if let Some(spec) = &mut self.spec {
@@ -2785,6 +2802,9 @@ impl Effects {
     }
 
     pub(crate) fn copy_from_button(&mut self, owner: HWND, text: &str) -> &'static str {
+        if COPY_TEXT.get().is_none() {
+            return "not-granted";
+        }
         match clipboard::validate_copy(text) {
             Ok(()) if self.copy_text(owner, text) => "copied",
             Ok(()) => "unavailable",
@@ -2843,14 +2863,14 @@ impl Effects {
 
     /// Copy a rendered canvas frame to the clipboard (`CF_DIBV5` + `"PNG"`),
     /// or simulate deterministically in spec mode. Returns `Ok(())` or an
-    /// error code (`1=NotAllowed, 2=Unavailable, 3=TooLarge, 4=InvalidImage`).
+    /// error code (`253=NotGranted, 1=NotAllowed, 2=Unavailable, 3=TooLarge, 4=InvalidImage`).
     pub(crate) fn copy_image_frame(
         &mut self,
         owner: HWND,
         frame: &host_scene::RenderedFrame,
     ) -> std::result::Result<(), u8> {
         let Some(copy) = COPY_IMAGE.get() else {
-            return Err(1);
+            return Err(253);
         };
         let straight_bgra = crate::raster::unpremultiply_rgba_to_straight_bgra(&frame.pixels);
         let png =
@@ -2882,7 +2902,7 @@ impl Effects {
         png_bytes: &[u8],
     ) -> std::result::Result<(), u8> {
         let Some(copy) = COPY_IMAGE.get() else {
-            return Err(1);
+            return Err(253);
         };
         if png_bytes.len() > crate::raster::MAX_ENCODED_BYTES {
             return Err(3);
@@ -3137,7 +3157,7 @@ impl Effects {
                     crate::print::DialogOutcome::Print(choice) => {
                         let Some(spool) = crate::print::make_spool_job_via_vtable(job, choice)
                         else {
-                            self.answer(id, crate::print::not_permitted_answer());
+                            self.answer(id, crate::print::not_granted_answer());
                             return Ok(());
                         };
                         self.spawn(
@@ -3201,7 +3221,7 @@ impl Effects {
             Err(err) => return Err(err),
         };
         if !crate::print::is_installed() {
-            self.answer(id, crate::print::not_permitted_answer());
+            self.answer(id, crate::print::not_granted_answer());
             return Ok(None);
         }
         let job =
@@ -3360,7 +3380,11 @@ impl Effects {
                         filters.push(pickers::FileFilter { label, extensions });
                     }
                 }
-                if self.spec.is_some() || FILES.get().is_none() {
+                if FILES.get().is_none() {
+                    self.answer(id, service_answer(true, 77, 0, &[253]));
+                    return Ok(None);
+                }
+                if self.spec.is_some() {
                     self.answer(id, service_answer(true, 77, 0, &[]));
                     return Ok(None);
                 }
@@ -3375,7 +3399,11 @@ impl Effects {
                 if !handles.is_empty() {
                     return Err("pick folder request takes no handles".into());
                 }
-                if self.spec.is_some() || FILES.get().is_none() {
+                if FILES.get().is_none() {
+                    self.answer(id, service_answer(true, 80, 0, &[253]));
+                    return Ok(None);
+                }
+                if self.spec.is_some() {
                     self.answer(id, service_answer(true, 80, 0, &[]));
                     return Ok(None);
                 }
@@ -3454,7 +3482,7 @@ impl Effects {
         if FILES.get().is_none() {
             self.answer(
                 id,
-                files::save_file_err_answer(files::SaveFileError::NotPermitted),
+                files::save_file_err_answer(files::SaveFileError::NotGranted),
             );
             return Ok(None);
         }
@@ -4263,9 +4291,36 @@ mod tests {
 
     #[test]
     fn raw_clipboard_denial_leaves_a_native_copy_and_its_fixture_available() {
-        install_clipboard();
+        COPY_TEXT.set(None);
+        COPY_IMAGE.set(None);
         let (send, receive) = mpsc::channel();
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        // Without Grants.clipboard, raw clipboard text returns NotGranted (253),
+        // copy_from_button reports "not-granted", and image copy returns Err(253).
+        let mut ungranted_req = Reader::new(b"\x01\0\0\0a\x00");
+        effects.start(41, 19, 0, &[], &mut ungranted_req).unwrap();
+        let Event::Turn {
+            node,
+            handler,
+            payload,
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected NotGranted clipboard answer");
+        };
+        assert_eq!(
+            (node, handler, payload),
+            (EFFECT_NODE, 41, service_answer(true, 24, 0, &[253]))
+        );
+        assert_eq!(
+            effects.copy_from_button(std::ptr::null_mut(), "a"),
+            "not-granted"
+        );
+        assert_eq!(
+            effects.copy_image_png_bytes(std::ptr::null_mut(), b""),
+            Err(253)
+        );
+
+        install_clipboard();
         effects.spec = Some(SpecState::new(SpecOptions {
             storage: PathBuf::new(),
             output: PathBuf::new(),
@@ -4553,7 +4608,7 @@ mod tests {
         put_string(&mut payload, ".csv");
         put_string(&mut payload, "*.bad");
 
-        // Unregistered FILES feature answers Unavailable cleanly for both kinds.
+        // Unregistered FILES feature answers NotGranted (253) cleanly for both kinds.
         FILES.set(None);
         let mut reader = Reader::new(&payload);
         assert!(
@@ -4576,18 +4631,18 @@ mod tests {
             payload: files_answer,
         } = receive.try_recv().unwrap()
         else {
-            panic!("expected pick_files unavailable answer");
+            panic!("expected pick_files NotGranted answer");
         };
-        assert_eq!(files_answer, service_answer(true, 77, 0, &[]));
+        assert_eq!(files_answer, service_answer(true, 77, 0, &[253]));
         let Event::Turn {
             node: 0xffff_ffff,
             handler: 11,
             payload: folder_answer,
         } = receive.try_recv().unwrap()
         else {
-            panic!("expected pick_folder unavailable answer");
+            panic!("expected pick_folder NotGranted answer");
         };
-        assert_eq!(folder_answer, service_answer(true, 80, 0, &[]));
+        assert_eq!(folder_answer, service_answer(true, 80, 0, &[253]));
 
         // Registered FILES feature queues modal dialogs in live mode.
         install_files();
@@ -4711,7 +4766,7 @@ mod tests {
             None,
         );
 
-        // 1. Missing Grants.files -> NotPermitted (code 1).
+        // 1. Missing Grants.files -> NotGranted (code 1).
         let mut reader = Reader::new(&text_req);
         assert!(
             effects
@@ -4726,11 +4781,11 @@ mod tests {
             ..
         } = receive.try_recv().unwrap()
         else {
-            panic!("expected NotPermitted answer");
+            panic!("expected NotGranted answer");
         };
         assert_eq!(
             payload,
-            files::save_file_err_answer(files::SaveFileError::NotPermitted)
+            files::save_file_err_answer(files::SaveFileError::NotGranted)
         );
 
         // 2. Missing active user gesture -> NotAllowed (code 2).
@@ -5684,7 +5739,7 @@ offset 100 60",
         let mut effects = Effects::new(send, Declarations::default()).unwrap();
         effects.configure_spec(spec_options(91)).unwrap();
 
-        // Without Grants.clipboard_read, watch_changes, read_text, and read_image all return NotPermitted.
+        // Without Grants.clipboard_read, watch_changes, read_text, and read_image all return NotGranted.
         clipboard::clear_read_for_tests();
         for (id, kind) in [
             (1, clipboard::KIND_WATCH_CHANGES),
@@ -5694,7 +5749,7 @@ offset 100 60",
             effects.start(id, kind, 0, &[], &mut Reader::new(&[])).unwrap();
         }
         let denied = answers(&mut effects, &receive, 3);
-        let expected_denied = clipboard::encode_error(clipboard::ERR_NOT_PERMITTED);
+        let expected_denied = clipboard::encode_error(clipboard::ERR_NOT_GRANTED);
         assert_eq!(denied.get(&1), Some(&expected_denied));
         assert_eq!(denied.get(&2), Some(&expected_denied));
         assert_eq!(denied.get(&3), Some(&expected_denied));

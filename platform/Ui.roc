@@ -1079,8 +1079,9 @@ Ui := [].{
 	toolbar_separator : () -> ToolbarItem(ctx)
 	toolbar_separator = || ToolbarSeparator
 
-	## Outcome reported by `copy_button`. `TooLarge` means the text exceeded 64 KiB in UTF-16.
-	CopyResult : [Copied, Unavailable, InvalidText, TooLarge]
+	## Outcome reported by `copy_button`. `NotGranted` means `Grants.clipboard`
+	## was not registered; `TooLarge` means the text exceeded 64 KiB in UTF-16.
+	CopyResult : [Copied, NotGranted, Unavailable, InvalidText, TooLarge]
 
 	## Properties for `copy_button`.
 	CopyButtonProps(ctx) := {
@@ -1093,14 +1094,15 @@ Ui := [].{
 	}
 
 	## A native button that copies the currently committed plain text once.
-	## Requires `Grants.clipboard`. Reports `Unavailable` (busy or unpermitted),
-	## `InvalidText`, or `TooLarge` (over 64 KiB in UTF-16).
+	## Requires `Grants.clipboard`. Reports `NotGranted` without the grant,
+	## `Unavailable` when busy, `InvalidText`, or `TooLarge` (over 64 KiB in UTF-16).
 	copy_button : Signal(ctx, Str), CopyButtonProps(ctx) -> Elem(ctx)
 	copy_button = |title, props| {
 		on_result = props.on_result.from_payload_by(
 			Engine.const({}),
 			|_, report| match report {
 				"copied" => Copied
+				"not-granted" => NotGranted
 				"invalid" => InvalidText
 				"too-large" => TooLarge
 				_ => Unavailable

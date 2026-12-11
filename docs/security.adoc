@@ -40,7 +40,7 @@ CI verifies dead-stripping directly on the PE import tables and symbol strings o
 * Without `Grants.tcp`, the binary has no static `ws2_32.dll`, `secur32.dll`, or `crypt32.dll` imports.
 * Without `Grants.cmd`, the binary contains no `CreateProcessW`, `CreateJobObjectW`, or `CreateNamedPipeW` references.
 * Without `Grants.direct3d`, the binary has no static `d3d11.dll` import (the scene compositor loads DirectComposition dynamically at runtime and falls back to GDI when unavailable).
-* Without `Grants.print`, `Grants.tray`, `Grants.notifications`, or `Grants.single_instance`, the binary strips `comdlg32.dll` / `PrintDlgExW` / `StartDocW`, `Shell_NotifyIconW`, `SetCurrentProcessExplicitAppUserModelID` / `ToastNotificationManager`, and `CreateMutexExW` / `AllowSetForegroundWindow` respectively.
+* Without `Grants.print`, `Grants.tray`, `Grants.notifications`, `Grants.single_instance`, or `Grants.clipboard_read`, the binary strips `comdlg32.dll` / `PrintDlgExW` / `StartDocW`, `Shell_NotifyIconW`, `SetCurrentProcessExplicitAppUserModelID` / `ToastNotificationManager`, `CreateMutexExW` / `AllowSetForegroundWindow`, and clipboard listener/reader code respectively.
 
 [NOTE]
 ====
@@ -55,7 +55,7 @@ Runtime authority in `roc-native-windows` rests on three layers enforced in the 
 [#startup-grants]
 === Layer 1: Startup grants (`Grants.Config`)
 
-A `Grants.none` app (such as `examples/variants`) still has access to core Fluent 2 controls, all pure-Roc UI modules (`Canvas`, `Charts`, `Dashboard`, `Format`, `Forms`, `GeoMap`), read-only packaged assets (`Ui.asset`), app-scoped local storage, `System` clocks, regional settings, and CSPRNG, window placement persistence, cold-launch `url_schemes`, and declared `ProgramProps.env_vars`. Everything that touches external resources, background workers, or Windows shell integrations requires an explicit grant.
+A `Grants.none` app (such as `examples/starter`, `examples/counter`, or `tests/variants-fixture`) still has access to core Fluent 2 controls, all pure-Roc UI modules (`Canvas`, `Charts`, `Dashboard`, `Format`, `Forms`, `GeoMap`), read-only packaged assets (`Ui.asset`), app-scoped local storage, `System` clocks, regional settings, and CSPRNG, window placement persistence, cold-launch `url_schemes`, and declared `ProgramProps.env_vars`. Everything that touches external resources, background workers, or Windows shell integrations requires an explicit grant.
 
 [cols="2,4,3",options="header"]
 |===
@@ -71,35 +71,39 @@ A `Grants.none` app (such as `examples/variants`) still has access to core Fluen
 
 | `Grants.http({ origins })`
 | WinHTTP requests (`Engine.http`) to the exact `http`/`https` origins listed (at most 64).
-| Requests fail with HTTP `Network` before any socket or spec fixture runs; `winhttp.dll` is omitted.
+| Requests fail with upstream `roc-signals` HTTP `Network(Str)` before any socket or spec fixture runs (unlike platform-owned modules, `Engine.http` uses the `engine` package's `HttpFailure` type); `winhttp.dll` is omitted.
 
 | `Grants.image_codecs`
 | WIC decoding for PNG, JPEG, and BMP packaged assets and selected files (32 MiB cap).
 | Image decoding is unavailable and WIC decoders are not installed.
 
 | `Grants.files`
-| Native file/folder pickers, Save As, drag-and-drop, `Files` folder/file operations, bookmarks, path opens, and Explorer `boot.launch_files`.
-| Picker, folder, file, and bookmark requests return `Unavailable` (`FolderRefused(Unavailable)` on folder buttons); drops and launch files are refused.
+| Native file/folder pickers (`Files.pick_files`, `Files.pick_folder`, `Ui.file_button`, `Ui.folder_button`), Save As (`Files.save_file`, `Ui.save_button`), drag-and-drop, `Files` folder/file operations, bookmarks, path opens, and Explorer `boot.launch_files`.
+| `Files` service requests (`pick_files`, `pick_folder`, `save_file`, `open_folder_at`, `open_file_at`, `open_bookmark`, `file_path`, and all `Folder` ops) return `NotGranted` (`253`, distinct from OS `Unavailable` and missing-gesture `NotAllowed`); drops and launch files are refused.
 
 | `Grants.workers`
 | Background Roc tasks, streaming tasks, and cached preparations (`Worker`) registered via `with_workers`.
-| Submitting a worker job returns `Lost(Contract)`; the worker runtime is not installed.
+| Submitting a worker job or stream returns `NotGranted` (`253`, distinct from `Lost(Contract)` for genuine worker contract errors); the worker runtime is not installed.
 
 | `Grants.taskbar`
 | Progress state on the Windows taskbar button (`ITaskbarList3`).
 | Taskbar progress updates are ignored; COM taskbar playback is omitted.
 
 | `Grants.clipboard`
-| Write-only clipboard copy actions: `Ui.copy_button`, `Canvas.copy_button`, `Clipboard.copy_canvas`, and `Clipboard.copy_png_bytes`.
-| `Ui.copy_button` reports `Unavailable`; image copy calls return `NotAllowed`; clipboard writers are not installed.
+| Write-only clipboard copy actions: `Ui.copy_button`, `Canvas.copy_button`, `Clipboard.text`, `Clipboard.copy_canvas`, and `Clipboard.copy_png_bytes`.
+| Every clipboard write button or ask reports `NotGranted` (`253`, distinct from missing-gesture `NotAllowed` and busy-clipboard `Unavailable`); clipboard writers are not installed.
+
+| `Grants.clipboard_read`
+| Opt-in clipboard watching and reading (`Clipboard.watch_changes`, `Clipboard.read_text` capped at 1 MiB UTF-8, `Clipboard.read_image` capped at 32 MiB). Sensitive entries tagged with Windows clipboard privacy formats (such as password managers) are suppressed by the host.
+| Every watch/read request returns `NotGranted`; clipboard format listener and image-reader code are stripped.
 
 | `Grants.cmd`
 | Running external programs from worker tasks (`Cmd`). Unbounded: no allowlist; any dependency in a worker task can run any program as the current user.
-| Every `Cmd` call returns `NotPermitted` (`253`); process-spawning imports are stripped.
+| Every `Cmd` call returns `NotGranted` (`253`); process-spawning imports are stripped.
 
 | `Grants.tcp({ endpoints })`
 | Worker-task TCP and TLS connections (`Tcp`) to the listed `Exact`, `AnyHostOn`, or `AnyEndpoint` targets (at most 64).
-| Every connect returns `NotPermitted` (`253`) before DNS or sockets; Winsock, SChannel, and CryptoAPI are stripped.
+| Every connect returns `NotGranted` (`253`) before DNS or sockets; Winsock, SChannel, and CryptoAPI are stripped.
 
 | `Grants.tray`
 | Windows notification area icon, click events, and Fluent tray context menu (`Tray`).
@@ -107,18 +111,18 @@ A `Grants.none` app (such as `examples/variants`) still has access to core Fluen
 
 | `Grants.notifications({ app_id })`
 | Windows 11 Action Center toasts (`Notifications`) under a validated AUMID (`app_id`: 3–128 ASCII bytes, 2–4 dot-separated segments).
-| Every `Notifications` call returns `NotPermitted`; WinRT toast APIs are stripped.
+| Every `Notifications` call returns `NotGranted`; WinRT toast APIs are stripped.
 
 | `Grants.print`
-| User-confirmed native Windows printing (`Print.scene`, `Print.pages`) via `PrintDlgExW`.
-| Every `Print` call returns `NotPermitted`; `comdlg32.dll`, `PrintDlgExW`, and `StartDocW` are stripped.
+| User-confirmed native Windows printing (`Print.scene`, `Print.pages`) via WinRT `IPrintManagerInterop` native preview (`NativePreview`) or `PrintDlgExW` (`DirectDialog`).
+| Every `Print` call returns `NotGranted`; `comdlg32.dll`, `PrintDlgExW`, and `StartDocW` are stripped.
 
 | `Grants.single_instance({ app_id })`
 | Single running instance per Windows user session for a validated `app_id`, forwarding subsequent launches to `SingleInstance.activations`.
-| `SingleInstance.activations` returns `NotPermitted`; `CreateMutexExW` and `AllowSetForegroundWindow` are stripped.
+| `SingleInstance.activations` returns `NotGranted`; `CreateMutexExW` and `AllowSetForegroundWindow` are stripped.
 |===
 
-New platform capabilities follow the same rule: each distinct authority gets its own narrow grant instead of widening an existing one (for example, `Grants.clipboard` covers writing to the clipboard only, never reading what the user copied from other apps). Keep `grants` written as literals in committed source; see xref:apps.adoc#grants-and-variants[Keep grants in the source] for switching between dev and release lists using compile-time variants.
+New platform capabilities follow the same rule: each distinct authority gets its own narrow grant instead of widening an existing one (for example, `Grants.clipboard` covers writing to the clipboard only, while `Grants.clipboard_read` is a separate opt-in grant for watching and reading what the user copied from other apps, as demonstrated in `examples/clipboard-history`). Keep `grants` written as literals in committed source; see xref:apps.adoc#grants-and-variants[Keep grants in the source] for switching between dev and release lists using compile-time variants.
 
 [#object-capabilities]
 === Layer 2: User-confirmed and unforgeable object capabilities
@@ -129,13 +133,13 @@ Opaque file and folder handles (`Engine.File`, `Files.Folder`)::
 App code cannot manufacture a file or folder handle from a string. Users mint handles through native pickers (`Ui.file_button`, `Ui.folder_button`, `Files.pick_files`, `Files.pick_folder`), drag-and-drop, Explorer "Open With" launches (`boot.launch_files`), or persisted folder bookmarks (`Folder.bookmark` and `Files.open_bookmark`, backed by host-generated `bm-<hex>` tokens in local storage). Operations on a `Files.Folder` (`files`, `children`, `subdirectory`, `file`, `create_dir`, `write_bytes`, `write_file`, `copy_file`, `rename_file`, `delete_file`) walk each relative segment through the held parent directory handle via `NtCreateFile`, rejecting `..` traversal, NTFS alternate data streams, reserved device names, and reparse points. Desktop workflows that must open a known location directly under `Grants.files` can call `Files.open_folder_at` or `Files.open_file_at`, which still validate local drive or UNC paths and reject traversal, raw device prefixes (`\\.\`, `\\?\`, `\??\`), and reparse points before minting a handle.
 
 TOCTOU-safe Save As destinations::
-When the user confirms a Save As dialog (`Ui.save_button`), the host binds a `Destination` inside the Shell dialog's `OnFileOk` callback before the dialog closes (`host/src/effects/pickers.rs`). If the chosen file already exists, the host opens a handle to it, checks that it has a single hard link, and prompts for overwrite confirmation while holding that handle so the target cannot be swapped underneath. If the file is new, the host holds the open parent directory handle, checks before writing that the parent directory's file identity has not changed, and creates the target exclusively (`FILE_CREATE`), refusing to overwrite a file that appeared in the gap.
+When the user confirms a Save As dialog (`Ui.save_button` or `Files.save_file`), the host binds a `Destination` inside the Shell dialog's `OnFileOk` callback before the dialog closes (`host/src/effects/pickers.rs`). If the chosen file already exists, the host opens a handle to it, checks that it has a single hard link, and prompts for overwrite confirmation while holding that handle so the target cannot be swapped underneath. If the file is new, the host holds the open parent directory handle, checks before writing that the parent directory's file identity has not changed, and creates the target exclusively (`FILE_CREATE`), refusing to overwrite a file that appeared in the gap. Inline `Files.save_file` payloads (`Bytes` / `Text`) are bounded to 64 MiB while `File` payloads stream off the UI thread.
 
 Movable exclusive handles (`Tcp.Connection`, `Cmd.Process`)::
 A live connection or child process lives in the host's typed handle heap (`host-handles`), while Roc holds an opaque token. Sending a `Tcp.Connection` or `Cmd.Process` between the UI page and a worker task moves ownership: the receiver gets a fresh handle slot and the sender's copy becomes dead (`Closed`). Two holders never use the same socket or pipe concurrently. Dropping the last reference, stopping the job, or closing the app closes the connection (sending TLS `close_notify` first) or terminates the child process tree through its nested Windows job object. Sending an `Engine.File` copies shared read access instead, and exclusive handles cannot be sent to a `Worker.preparation` whose cached state outlives one request.
 
 User-gesture and dialog gating::
-Clipboard writes, file dialogs, and printing cannot run silently behind the user's back. `Ui.copy_button` ties a clipboard text write directly to a real button press; an app-authored `Clipboard.text` request carries no native button gesture and always returns `NotAllowed`. `Print.scene` and `Print.pages` always display Windows' `PrintDlgExW` dialog, so no app can spool pages without user confirmation. Native Shell pickers likewise require user confirmation during interactive runs, while behaviour specs block real modal shell UI and answer pickers deterministically from fixtures.
+Clipboard writes, Save As dialogs, and printing cannot run silently behind the user's back, and the host cleanly separates missing startup grants (`NotGranted`) from missing user-gesture authority (`NotAllowed`). `Ui.copy_button` and `Canvas.copy_button` tie clipboard writes directly to a native button press; `Clipboard.copy_canvas`, `Clipboard.copy_png_bytes`, and `Files.save_file` require both their startup grant (`Grants.clipboard` / `Grants.files`, otherwise `NotGranted`) and an active user-gesture turn (otherwise `NotAllowed`), while a raw `Clipboard.text` ask carries no native button gesture (`NotGranted` without `Grants.clipboard`, `NotAllowed` with it). `Print.scene` and `Print.pages` always present Windows' native print preview or `PrintDlgExW` dialog, so no app can spool pages without user confirmation. Native Shell pickers and `Files.save_file` likewise require user confirmation during interactive runs, while behaviour specs block real modal shell UI and answer dialogs deterministically from fixtures (`(save-file-at ...)` / `(cancel-save-file)`).
 
 [#context-isolation]
 === Layer 3: Execution-context isolation (`WrongContext`)
@@ -182,7 +186,7 @@ Separating these contexts protects two invariants: UI turns never block on socke
 Every hosted call checks its caller context first, before checking grants, resolving DNS, touching sockets, or consulting spec fixtures. Two platform-wide fault codes keep error handling uniform across modules:
 
 * `WrongContext` (byte `254`): the call ran in a disallowed context. Nothing happened.
-* `NotPermitted` (byte `253`): the feature was not granted or the target is outside the sealed allowlist. Nothing happened.
+* `NotGranted` (byte `253`): the feature was not granted in `grants` or the target is outside the sealed allowlist. Nothing happened. Every platform-owned capability module (`Files`, `Clipboard`, `Cmd`, `Tcp`, `Worker`, `Notifications`, `Print`, `SingleInstance`) uses `NotGranted` uniformly for missing grants, keeping `NotAllowed` strictly for missing user-gesture authority and `Unavailable` for OS/runtime failures. (`Engine.http` is the single exception because its `HttpFailure` error union is defined upstream in `roc-signals`, so denied origins answer `Network(Str)`.)
 
 Spec simulations enforce the exact same boundary. In `host-spec-io`, simulated connections and processes require a host-minted `Admitted` or `CmdAdmitted` proof produced only after context and grant checks pass, so a test fixture can never widen an app's authority.
 
@@ -270,7 +274,7 @@ During TLS validation, Windows' chain engine may fetch a missing intermediate ce
 == Practical patterns for app and package authors
 
 Keep pure logic in a platform-free package::
-Put business rules, parsers, and state transitions in a separate Roc package with no platform dependency, as `examples/starter/logic/` (`package [ReadingList] {}`) and `examples/files/logic/` do. Pure packages cannot import `pf.*` or construct effects, and they run directly under `roc test` and `roc windows.roc -- fuzz --check`. Start UI-only apps on `grants = Grants.none` (as in `examples/variants`) and add grants only when a feature fails without one.
+Put business rules, parsers, and state transitions in a separate Roc package with no platform dependency, as `examples/starter/logic/` (`package [ReadingList] {}`), `examples/clipboard-history/logic/`, and `examples/files/logic/` do. Pure packages cannot import `pf.*` or construct effects, and they run directly under `roc test`, `examples/starter/tests/star/` suites, and `roc windows.roc -- fuzz --check`. Start UI-only apps on `grants = Grants.none` (as in `examples/starter`, `examples/counter`, and `tests/variants-fixture`) and add grants only when a feature fails without one.
 
 Prefer the narrowest network grant and keep lists in committed source::
 Use `Grants.http({ origins })` instead of `Grants.tcp` whenever standard HTTP fits, and `Exact(host, port)` instead of `AnyHostOn` or `AnyEndpoint` whenever endpoints are known ahead of time. When development builds need a loopback server, switch between committed literal lists using a compile-time `Build` constant (as in `examples/tcp` and xref:apps.adoc#grants-and-variants[Keep grants in the source]); never read origins from git-ignored or runtime files.

@@ -17,7 +17,7 @@ import ServiceWire
 ## `grants` configuration may run any program, with any arguments, as the
 ## user running the app. The platform does not confine it, and so every
 ## package the app depends on may run anything too. An app without the
-## grant cannot start a process: every call answers `NotPermitted`, and the
+## grant cannot start a process: every call answers `NotGranted`, and the
 ## executable does not contain the code that could.
 ##
 ## Build a command with `new` (a program on the machine) or `asset` (one
@@ -34,7 +34,7 @@ Cmd := [].{
 
 	## Why a program did not start or did not finish.
 	##
-	## - `NotPermitted`: the app did not register `Grants.cmd`.
+	## - `NotGranted`: the app did not register `Grants.cmd`.
 	## - `WrongContext`: the caller is not a worker task.
 	## - `NotFound`: no such program, or no such packaged file.
 	## - `BatchFile`: the program is a batch file, which the platform does not
@@ -51,7 +51,7 @@ Cmd := [].{
 	## - `Unavailable`: Windows refused, with its error code (0 when there is
 	##   none). In a spec, a simulated program with no fixture.
 	RunError : [
-		NotPermitted,
+		NotGranted,
 		WrongContext,
 		NotFound,
 		BatchFile,
@@ -298,7 +298,7 @@ run_error = |answer, count, what| match answer {
 	[119, .. as rest] if rest.len() == 4 and u32_at(rest, 0).to_u64() < count => FileArgument({ index: u32_at(rest, 0).to_u64() })
 	[120] => InvalidSetting
 	[code] if code >= 160 and code <= 175 => Unavailable(code.to_u32())
-	[253] => NotPermitted
+	[253] => NotGranted
 	[254] => WrongContext
 	_ => crash "contract: ${what} received an unrelated answer"
 }
@@ -463,7 +463,7 @@ expect {
 			InvalidSetting,
 			Unavailable(160),
 			Unavailable(175),
-			NotPermitted,
+			NotGranted,
 			WrongContext,
 		]
 }
@@ -473,7 +473,7 @@ expect {
 expect {
 	answer = ServiceWire.put_u32(ServiceWire.put_u32([0], 0xFFFF_FFFF), 2).concat(['o', 'k', 'e'])
 	read_output(answer, 0) == Ok({ exit_code: -1, stdout: ['o', 'k'], stderr: ['e'] })
-		and read_output([253], 0) == Err(NotPermitted)
+		and read_output([253], 0) == Err(NotGranted)
 }
 
 ## A running process's answers: an exit code, `Closed`, Windows' error,

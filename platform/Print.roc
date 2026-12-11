@@ -74,7 +74,7 @@ Print := [].{
 	## Structured print error tags. `SpoolFailed(U32)` carries the Windows error
 	## code; `TooManyPages` reports the 256-page limit.
 	PrintError : [
-		NotPermitted,
+		NotGranted,
 		Cancelled,
 		PrinterUnavailable,
 		InvalidTarget,
@@ -220,7 +220,7 @@ read_print_outcome = |outcome| match outcome {
 		copies = ServiceWire.get_u32(payload, 4) ?? crash "contract: malformed print summary"
 		Ok({ pages_printed, copies })
 	}
-	Answered({ tag, payload: [1], handles: [] }) if tag == print_err_tag => Err(NotPermitted)
+	Answered({ tag, payload: [1], handles: [] }) if tag == print_err_tag => Err(NotGranted)
 	Answered({ tag, payload: [2], handles: [] }) if tag == print_err_tag => Err(Cancelled)
 	Answered({ tag, payload: [3], handles: [] }) if tag == print_err_tag => Err(PrinterUnavailable)
 	Answered({ tag, payload: [4], handles: [] }) if tag == print_err_tag => Err(InvalidTarget)
@@ -256,7 +256,7 @@ expect {
 	]
 		== [
 			Ok({ pages_printed: 3, copies: 2 }),
-			Err(NotPermitted),
+			Err(NotGranted),
 			Err(Cancelled),
 			Err(PrinterUnavailable),
 			Err(InvalidTarget),
