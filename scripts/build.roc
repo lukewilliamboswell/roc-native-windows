@@ -19,9 +19,9 @@ zig_version = "0.17.1"
 
 zig_probe_cache = "build/link-inputs/zig-cache"
 
-examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player"]
+examples = ["starter", "counter", "files", "http", "appearance", "tcp", "graphics", "fluent", "clipboard-history", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player", "operating-review", "portfolio-review", "service-operations"]
 
-star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player"]
+star_examples = ["starter", "database-browser", "shaders", "system-monitor", "terminal-workspace", "music-player", "device-configurator", "video-player", "operating-review", "portfolio-review", "service-operations"]
 
 # The host benchmark app (scripts/bench.roc). It is checked and built for x64
 # alongside the examples, never shipped, and its scenarios run only through the
