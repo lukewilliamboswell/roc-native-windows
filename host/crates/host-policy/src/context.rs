@@ -85,7 +85,10 @@ impl Effect {
             (self, context),
             (Self::Registration, Context::Startup)
                 | (Self::JobFile, Context::Preparation | Context::Task)
-                | (Self::JobInput | Self::Wait | Self::Tcp | Self::Sqlite, Context::Task)
+                | (
+                    Self::JobInput | Self::Wait | Self::Tcp | Self::Sqlite,
+                    Context::Task
+                )
         )
     }
 

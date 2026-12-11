@@ -591,7 +591,10 @@ mod tests {
     #[test]
     fn feature_numbers_and_names_are_stable() {
         let numbers: Vec<u8> = Feature::ALL.iter().map(|feature| *feature as u8).collect();
-        assert_eq!(numbers, [1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 52, 53, 54, 55]);
+        assert_eq!(
+            numbers,
+            [1, 2, 3, 5, 6, 7, 8, 16, 24, 44, 45, 46, 47, 52, 53, 54, 55]
+        );
         assert_eq!(Feature::Cmd.to_string(), "Grants.cmd");
         assert_eq!(Feature::ImageCodecs.to_string(), "Grants.image_codecs");
         assert_eq!(Feature::Tray.to_string(), "Grants.tray");
