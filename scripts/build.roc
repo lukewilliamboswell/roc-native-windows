@@ -113,6 +113,7 @@ BuildError : [
 	UnexpectedWinHttpImports(Str),
 	UnexpectedD3dImports(Str),
 	UnexpectedTcpImports({ dll : Str, path : Str }),
+	UnexpectedDeviceImports({ name : Str, path : Str }),
 	UnexpectedProcessImports({ name : Str, path : Str }),
 	UnexpectedDesktopImports({ name : Str, path : Str }),
 	ZigVersionReadFailed(Str),
@@ -158,6 +159,7 @@ format_build_error = |err| match err {
 	UnexpectedWinHttpImports(path) => "Unexpected WinHTTP import configuration: ${path}"
 	UnexpectedD3dImports(path) => "Unexpected Direct3D import configuration: ${path}"
 	UnexpectedTcpImports({ dll, path }) => "Unexpected TCP import configuration (${dll}): ${path}"
+	UnexpectedDeviceImports({ name, path }) => "Unexpected device import ${name} in ${path}"
 	UnexpectedProcessImports({ name, path }) => "Unexpected process launcher configuration (${name}): ${path}"
 	UnexpectedDesktopImports({ name, path }) => "Unexpected desktop integration import configuration (${name}): ${path}"
 	ZigVersionReadFailed(detail) => "Could not determine the Zig version: ${detail}"
@@ -894,7 +896,7 @@ build! = |roc| {
 	# WinHTTP (`Grants.http`), one with Direct3D (`Grants.direct3d`) and one
 	# with `Cmd` (`Grants.cmd`), none of which may import TLS; and two that
 	# use `Tcp` (`Grants.tcp`), which must.
-	for example in ["starter", "http", "files", "tcp"] {
+	for example in ["starter", "http", "files", "tcp", "device-configurator"] {
 		app_tool!(roc, "examples/${example}", ["build", "--target", "x64mingw", "--profile", "size"])?
 		check_linked_features!("examples/${example}/build/x64mingw/${example}.exe", example)?
 	}
@@ -953,6 +955,13 @@ check_linked_features! = |path, example| {
 	# use: those two must contain them and no other app may. Its functions
 	# are in kernel32, which every app imports, so look for their names.
 	text = Str.from_utf8_lossy(bytes)
+	# SetupAPI and HID resolve at run time. Check their export names as
+	# well as the serial and notification imports retained by the linker.
+	for name in ["SetupDiGetClassDevsW", "HidD_GetAttributes", "HidD_GetFeature", "SetCommState", "RegisterDeviceNotificationW", "UnregisterDeviceNotification"] {
+		if text.contains(name) != (example == "device-configurator") {
+			return Err(UnexpectedDeviceImports({ name, path }))
+		}
+	}
 	cmd = ["native-input", "cmd-app"].contains(example)
 	for name in ["CreateProcessW", "CreateJobObjectW", "CreateNamedPipeW"] {
 		if text.contains(name) != cmd {
