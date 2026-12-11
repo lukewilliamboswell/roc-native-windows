@@ -68,6 +68,7 @@ platform ""
 		"roc_tcp_write": TcpHost.write!,
 		"roc_wait_sleep": WaitHost.sleep!,
 		"roc_windows_register_clipboard": GrantHost.clipboard!,
+		"roc_windows_register_clipboard_read": GrantHost.clipboard_read!,
 		"roc_windows_register_cmd": GrantHost.cmd!,
 		"roc_windows_register_direct3d": GrantHost.direct3d!,
 		"roc_windows_register_files": GrantHost.files!,

@@ -12,6 +12,7 @@ import FluentPickers
 import Format
 import IconInternal
 import Primitive
+import RasterInternal
 import ServiceWire
 import Tray
 
@@ -2302,10 +2303,7 @@ Ui := [].{
 	)
 
 	## Immutable image data in sRGB with straight (unpremultiplied) RGBA input.
-	Raster :: { data : [Raw({ width : U32, height : U32, rgba : List(U8) }), Decoded(Engine.File)] }.{
-		is_eq : Raster, Raster -> Bool
-		is_eq = |left, right| left.data == right.data
-	}
+	Raster : RasterInternal.Raster
 
 	## `raster` reports the first three cases. `decode_image` reports the rest:
 	## `Unavailable` when no decoder is available, `TimedOut` when decoding took
@@ -2354,7 +2352,7 @@ Ui := [].{
 		} else if props.rgba.len() != width * height * 4 {
 			Err(InvalidBytes)
 		} else {
-			Ok(Raster.{ data: Raw(props) })
+			Ok(RasterInternal.from_raw(props))
 		}
 	}
 
@@ -2506,25 +2504,27 @@ bind_raster_command = |binding, source| match source {
 		payload: ServiceWire.put_u64([], binding).append(0),
 		handles: [],
 	})
-	RasterImage(Ui.Raster.{ data: Raw({ width, height, rgba }) }) => EngineHost.service_command({
-		kind: bind_raster_kind,
-		payload: ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u64([], binding).append(1), width), height), rgba.len().to_u32_wrap()).concat(rgba),
-		handles: [],
-	})
-	RasterImage(Ui.Raster.{ data: Decoded(file) }) => {
-		{ start, len, .. } = FileInternal.file_ref(file)
-		EngineHost.service_command({
+	RasterImage(raster) => match RasterInternal.data(raster) {
+		Raw({ width, height, rgba }) => EngineHost.service_command({
 			kind: bind_raster_kind,
-			payload: ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([], binding).append(2), start), len),
-			handles: [FileInternal.blob_handle(file)],
+			payload: ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u32(ServiceWire.put_u64([], binding).append(1), width), height), rgba.len().to_u32_wrap()).concat(rgba),
+			handles: [],
 		})
+		Decoded(file) => {
+			{ start, len, .. } = FileInternal.file_ref(file)
+			EngineHost.service_command({
+				kind: bind_raster_kind,
+				payload: ServiceWire.put_u64(ServiceWire.put_u64(ServiceWire.put_u64([], binding).append(2), start), len),
+				handles: [FileInternal.blob_handle(file)],
+			})
+		}
 	}
 }
 
 read_decoded_image : EngineHost.ServiceOutcome -> Try(Ui.Raster, Ui.RasterError)
 read_decoded_image = |outcome| match outcome {
 	Answered({ tag: 42, payload, handles: [handle] }) =>
-		Ok(Ui.Raster.{ data: Decoded(FileInternal.decode_single_snapshot(payload, handle) ?? crash "contract: malformed decoded image result") })
+		Ok(RasterInternal.from_decoded(FileInternal.decode_single_snapshot(payload, handle) ?? crash "contract: malformed decoded image result"))
 	Answered({ tag: 43, payload: [1], handles: [] }) => Err(Unreadable)
 	Answered({ tag: 43, payload: [2], handles: [] }) => Err(UnsupportedFormat)
 	Answered({ tag: 43, payload: [3], handles: [] }) => Err(TooLarge)

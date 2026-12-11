@@ -36,6 +36,7 @@ GrantHost := [].{
 	## (`docs/allocations.adoc`). The host names the entry when it stops
 	## startup.
 	clipboard! : () => U8
+	clipboard_read! : () => U8
 	cmd! : () => U8
 	direct3d! : () => U8
 	files! : () => U8

@@ -871,6 +871,10 @@ pub(crate) struct SpecState {
     pub(crate) clipboard_busy: bool,
     pub(crate) clipboard_image_writes: usize,
     pub(crate) clipboard_image_png: Vec<u8>,
+    pub(crate) clipboard_seq: u32,
+    pub(crate) clipboard_has_text: bool,
+    pub(crate) clipboard_owner_app: Option<String>,
+    pub(crate) clipboard_image_pixels: Option<Arc<crate::raster::Pixels>>,
     pub(crate) notifications: crate::notifications::VirtualNotificationSink,
     pub(crate) printer: crate::print::SpecPrinter,
     pub(crate) save_file_queue: VecDeque<StubSaveFileOutcome>,
@@ -894,6 +898,10 @@ impl SpecState {
             clipboard_busy: false,
             clipboard_image_writes: 0,
             clipboard_image_png: Vec::new(),
+            clipboard_seq: 0,
+            clipboard_has_text: false,
+            clipboard_owner_app: None,
+            clipboard_image_pixels: None,
             notifications: crate::notifications::VirtualNotificationSink::default(),
             printer: crate::print::SpecPrinter::default(),
             save_file_queue: VecDeque::new(),
@@ -936,6 +944,12 @@ pub(crate) struct Effects {
     notification_subs: BTreeSet<u32>,
     /// Active `SingleInstance.activations` subscriptions (kind 224).
     single_instance_subs: BTreeSet<u32>,
+    /// Active `Clipboard.watch_changes` subscriptions (kind 262).
+    clipboard_watch_subs: BTreeSet<u32>,
+    /// Message-only pump HWND used for `AddClipboardFormatListener` / `OpenClipboard`.
+    clipboard_hwnd: HWND,
+    /// Whether `AddClipboardFormatListener` is currently registered on `clipboard_hwnd`.
+    clipboard_listener_active: bool,
     /// Application display name used for unpackaged AUMID registration.
     display_name: String,
     /// The delivery queues of open streaming requests (kind 184).
@@ -989,6 +1003,9 @@ impl Effects {
             media_subs: HashMap::new(),
             notification_subs: BTreeSet::new(),
             single_instance_subs: BTreeSet::new(),
+            clipboard_watch_subs: BTreeSet::new(),
+            clipboard_hwnd: null_mut(),
+            clipboard_listener_active: false,
             display_name: String::new(),
             streams: streams::Streams::default(),
             timers: HashMap::new(),
@@ -1010,6 +1027,10 @@ impl Effects {
 
     pub(crate) fn declarations(&self) -> &Declarations {
         &self.declarations
+    }
+
+    pub(crate) fn set_clipboard_hwnd(&mut self, hwnd: HWND) {
+        self.clipboard_hwnd = hwnd;
     }
 
     pub(crate) fn media_snapshot(&self) -> MediaSnapshot {
@@ -1747,6 +1768,11 @@ impl Effects {
         let media_sub = self.media_subs.remove(&id).is_some();
         let notif_sub = self.notification_subs.remove(&id);
         let si_sub = self.single_instance_subs.remove(&id);
+        let clip_sub = self.clipboard_watch_subs.remove(&id);
+        if clip_sub && self.clipboard_watch_subs.is_empty() && self.clipboard_listener_active {
+            clipboard::remove_listener(self.clipboard_hwnd);
+            self.clipboard_listener_active = false;
+        }
         self.streams.close(id);
         let worker_cancelled = self
             .workers
@@ -1759,6 +1785,7 @@ impl Effects {
                 || media_sub
                 || notif_sub
                 || si_sub
+                || clip_sub
                 || worker_cancelled
                 || self.flights.contains_key(&id))
         {
@@ -2565,6 +2592,100 @@ impl Effects {
                     self.request = None;
                 }
             }
+            clipboard::KIND_WATCH_CHANGES => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err(
+                        "clipboard watch_changes subscription takes no payload or handles".into(),
+                    );
+                }
+                if !clipboard::is_read_installed() {
+                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_PERMITTED));
+                    return Ok(());
+                }
+                if self.spec.is_none() && self.clipboard_watch_subs.is_empty() {
+                    if self.clipboard_hwnd.is_null()
+                        || !clipboard::add_listener(self.clipboard_hwnd)
+                    {
+                        self.answer(id, clipboard::encode_error(clipboard::ERR_UNAVAILABLE));
+                        return Ok(());
+                    }
+                    self.clipboard_listener_active = true;
+                }
+                self.clipboard_watch_subs.insert(id);
+                if self.request == Some((id, clipboard::KIND_WATCH_CHANGES)) {
+                    self.request = None;
+                }
+            }
+            clipboard::KIND_READ_TEXT => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err("clipboard read_text takes no payload or handles".into());
+                }
+                if !clipboard::is_read_installed() {
+                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_PERMITTED));
+                    return Ok(());
+                }
+                if let Some(spec) = &mut self.spec {
+                    let reply = if std::mem::take(&mut spec.clipboard_busy) {
+                        clipboard::encode_error(clipboard::ERR_UNAVAILABLE)
+                    } else if !spec.clipboard_has_text {
+                        clipboard::encode_error(clipboard::ERR_EMPTY)
+                    } else if spec.clipboard_text.len() > clipboard::MAX_READ_TEXT_BYTES {
+                        clipboard::encode_error(clipboard::ERR_TOO_LARGE)
+                    } else {
+                        clipboard::encode_text_answer(&spec.clipboard_text)
+                    };
+                    self.answer(id, reply);
+                    return Ok(());
+                }
+                let reply = match clipboard::read_text_bounded(self.clipboard_hwnd) {
+                    Ok(text) => clipboard::encode_text_answer(&text),
+                    Err(code) => clipboard::encode_error(code),
+                };
+                self.answer(id, reply);
+            }
+            clipboard::KIND_READ_IMAGE => {
+                if !handles.is_empty() || !reader.done() {
+                    return Err("clipboard read_image takes no payload or handles".into());
+                }
+                if !clipboard::is_read_installed() {
+                    self.answer(id, clipboard::encode_error(clipboard::ERR_NOT_PERMITTED));
+                    return Ok(());
+                }
+                if let Some(spec) = &mut self.spec {
+                    if std::mem::take(&mut spec.clipboard_busy) {
+                        self.answer(id, clipboard::encode_error(clipboard::ERR_UNAVAILABLE));
+                        return Ok(());
+                    }
+                    let Some(pixels) = spec.clipboard_image_pixels.clone() else {
+                        self.answer(id, clipboard::encode_error(clipboard::ERR_EMPTY));
+                        return Ok(());
+                    };
+                    self.file_answer(
+                        id,
+                        clipboard::TAG_READ_IMAGE_ANSWER,
+                        Vec::new(),
+                        vec![files::Entry::image(pixels)],
+                        &[],
+                        clipboard::encode_error(clipboard::ERR_UNAVAILABLE),
+                    );
+                    return Ok(());
+                }
+                match clipboard::read_image_bounded(self.clipboard_hwnd) {
+                    Ok(pixels) => {
+                        self.file_answer(
+                            id,
+                            clipboard::TAG_READ_IMAGE_ANSWER,
+                            Vec::new(),
+                            vec![files::Entry::image(pixels)],
+                            &[],
+                            clipboard::encode_error(clipboard::ERR_UNAVAILABLE),
+                        );
+                    }
+                    Err(code) => {
+                        self.answer(id, clipboard::encode_error(code));
+                    }
+                }
+            }
             _ => return Err(format!("unsupported effect kind {kind}")),
         }
         Ok(())
@@ -2824,7 +2945,76 @@ impl Effects {
         spec.clipboard_writes += 1;
         spec.clipboard_text.clear();
         spec.clipboard_text.push_str(text);
+        spec.clipboard_has_text = true;
+        spec.clipboard_image_pixels = None;
+        spec.clipboard_seq = spec.clipboard_seq.wrapping_add(1).max(1);
+        spec.clipboard_owner_app = Some("self.exe".into());
+        let summary = clipboard::ClipboardSummary {
+            sequence: spec.clipboard_seq,
+            formats: vec![clipboard::ClipboardFormat::PlainText],
+            owner_app: spec.clipboard_owner_app.clone(),
+        };
+        self.deliver_clipboard_summary(&summary);
         true
+    }
+
+    /// Handle a live `WM_CLIPBOARDUPDATE` on the pump window: snapshot the
+    /// clipboard (respecting Windows privacy exclusion formats) and deliver
+    /// `Clipboard.Summary` to all active `Clipboard.watch_changes` subscriptions.
+    pub(crate) fn on_clipboard_update(&mut self) {
+        if self.clipboard_watch_subs.is_empty() || self.spec.is_some() {
+            return;
+        }
+        if let Some(summary) = clipboard::snapshot_summary(self.clipboard_hwnd) {
+            self.deliver_clipboard_summary(&summary);
+        }
+    }
+
+    pub(crate) fn deliver_clipboard_summary(&mut self, summary: &clipboard::ClipboardSummary) {
+        if self.clipboard_watch_subs.is_empty() {
+            return;
+        }
+        let packet = clipboard::encode_summary(summary);
+        let subs: Vec<u32> = self.clipboard_watch_subs.iter().copied().collect();
+        for sub_id in subs {
+            self.answer(sub_id, packet.clone());
+        }
+    }
+
+    pub(crate) fn spec_set_clipboard_text(&mut self, text: &str) -> Result<()> {
+        let spec = self.spec_mut()?;
+        spec.clipboard_seq = spec.clipboard_seq.wrapping_add(1).max(1);
+        spec.clipboard_text.clear();
+        spec.clipboard_text.push_str(text);
+        spec.clipboard_has_text = true;
+        spec.clipboard_image_pixels = None;
+        spec.clipboard_owner_app = Some("spec.exe".into());
+        let summary = clipboard::ClipboardSummary {
+            sequence: spec.clipboard_seq,
+            formats: vec![clipboard::ClipboardFormat::PlainText],
+            owner_app: spec.clipboard_owner_app.clone(),
+        };
+        self.deliver_clipboard_summary(&summary);
+        Ok(())
+    }
+
+    pub(crate) fn spec_set_clipboard_image(
+        &mut self,
+        pixels: Arc<crate::raster::Pixels>,
+    ) -> Result<()> {
+        let spec = self.spec_mut()?;
+        spec.clipboard_seq = spec.clipboard_seq.wrapping_add(1).max(1);
+        spec.clipboard_text.clear();
+        spec.clipboard_has_text = false;
+        spec.clipboard_image_pixels = Some(pixels);
+        spec.clipboard_owner_app = Some("spec.exe".into());
+        let summary = clipboard::ClipboardSummary {
+            sequence: spec.clipboard_seq,
+            formats: vec![clipboard::ClipboardFormat::ImagePng],
+            owner_app: spec.clipboard_owner_app.clone(),
+        };
+        self.deliver_clipboard_summary(&summary);
+        Ok(())
     }
 
     pub(crate) fn boot_value(&self, session: bool, key: &str) -> Option<String> {
@@ -3573,6 +3763,10 @@ pub(crate) fn discard_test_file_handles(tokens: Vec<u64>) {
 
 impl Drop for Effects {
     fn drop(&mut self) {
+        if self.clipboard_listener_active {
+            clipboard::remove_listener(self.clipboard_hwnd);
+            self.clipboard_listener_active = false;
+        }
         self.workers.take();
         for flight in self.flights.values() {
             flight.cancelled.cancel();
@@ -5483,5 +5677,125 @@ offset 100 60",
             }
         }
         assert_eq!(section_6, Some(&[1u8, 1, 1][..]));
+    }
+
+    #[test]
+    fn clipboard_watch_and_read_services_require_grant_and_work_in_spec_mode() {
+        let (send, receive) = mpsc::channel();
+        let mut effects = Effects::new(send, Declarations::default()).unwrap();
+        effects.configure_spec(spec_options(91)).unwrap();
+
+        // Without Grants.clipboard_read, watch_changes, read_text, and read_image all return NotPermitted.
+        clipboard::clear_read_for_tests();
+        for (id, kind) in [
+            (1, clipboard::KIND_WATCH_CHANGES),
+            (2, clipboard::KIND_READ_TEXT),
+            (3, clipboard::KIND_READ_IMAGE),
+        ] {
+            effects.start(id, kind, 0, &[], &mut Reader::new(&[])).unwrap();
+        }
+        let denied = answers(&mut effects, &receive, 3);
+        let expected_denied = clipboard::encode_error(clipboard::ERR_NOT_PERMITTED);
+        assert_eq!(denied.get(&1), Some(&expected_denied));
+        assert_eq!(denied.get(&2), Some(&expected_denied));
+        assert_eq!(denied.get(&3), Some(&expected_denied));
+
+        // Grant clipboard_read and subscribe to watch_changes.
+        clipboard::register_read_for_tests();
+        effects
+            .start(10, clipboard::KIND_WATCH_CHANGES, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        assert!(receive.try_recv().is_err());
+
+        // Reading empty clipboard returns ERR_EMPTY for both text and image.
+        effects
+            .start(11, clipboard::KIND_READ_TEXT, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        effects
+            .start(12, clipboard::KIND_READ_IMAGE, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let empty = answers(&mut effects, &receive, 2);
+        let expected_empty = clipboard::encode_error(clipboard::ERR_EMPTY);
+        assert_eq!(empty.get(&11), Some(&expected_empty));
+        assert_eq!(empty.get(&12), Some(&expected_empty));
+
+        // Simulating a text copy emits a ClipboardSummary and makes read_text succeed.
+        effects.spec_set_clipboard_text("hello clipboard").unwrap();
+        let summary_ev = answers(&mut effects, &receive, 1);
+        let expected_summary = clipboard::encode_summary(&clipboard::ClipboardSummary {
+            sequence: 1,
+            formats: vec![clipboard::ClipboardFormat::PlainText],
+            owner_app: Some("spec.exe".into()),
+        });
+        assert_eq!(summary_ev.get(&10), Some(&expected_summary));
+
+        effects
+            .start(13, clipboard::KIND_READ_TEXT, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let text_ans = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            text_ans.get(&13),
+            Some(&clipboard::encode_text_answer("hello clipboard"))
+        );
+
+        // Simulating an image copy emits a ClipboardSummary and makes read_image return a raster handle.
+        let pixels = Arc::new(crate::raster::Pixels::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap());
+        effects.spec_set_clipboard_image(pixels).unwrap();
+        let img_summary = answers(&mut effects, &receive, 1);
+        let expected_img_summary = clipboard::encode_summary(&clipboard::ClipboardSummary {
+            sequence: 2,
+            formats: vec![clipboard::ClipboardFormat::ImagePng],
+            owner_app: Some("spec.exe".into()),
+        });
+        assert_eq!(img_summary.get(&10), Some(&expected_img_summary));
+
+        effects
+            .start(14, clipboard::KIND_READ_IMAGE, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let Event::Files {
+            node,
+            handler,
+            record,
+            handles,
+        } = receive.try_recv().unwrap()
+        else {
+            panic!("expected Event::Files for clipboard read_image");
+        };
+        assert_eq!((node, handler), (EFFECT_NODE, 14));
+        assert_eq!(handles.len(), 1);
+        let mut rec = Reader::new(&record);
+        assert_eq!(rec.u8().unwrap(), 32); // service_answer opcode
+        assert_eq!(rec.u8().unwrap(), 1); // ends = true
+        assert_eq!(rec.u16().unwrap(), clipboard::TAG_READ_IMAGE_ANSWER);
+        assert_eq!(rec.u32().unwrap(), 1); // 1 handle
+        let resolved = resolve_raster(handles[0], 0, 0).unwrap();
+        assert_eq!((resolved.width, resolved.height), (1, 1));
+
+        // Cancelling the watch subscription silences further summaries.
+        effects.cancel(10);
+        effects.spec_set_clipboard_text("after cancel").unwrap();
+        assert!(receive.try_recv().is_err());
+
+        // Busy clipboard returns ERR_UNAVAILABLE; >1 MiB text returns ERR_TOO_LARGE.
+        effects.spec_mut().unwrap().clipboard_busy = true;
+        effects
+            .start(15, clipboard::KIND_READ_TEXT, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let busy = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            busy.get(&15),
+            Some(&clipboard::encode_error(clipboard::ERR_UNAVAILABLE))
+        );
+
+        let huge = "x".repeat(clipboard::MAX_READ_TEXT_BYTES + 1);
+        effects.spec_set_clipboard_text(&huge).unwrap();
+        effects
+            .start(16, clipboard::KIND_READ_TEXT, 0, &[], &mut Reader::new(&[]))
+            .unwrap();
+        let oversized = answers(&mut effects, &receive, 1);
+        assert_eq!(
+            oversized.get(&16),
+            Some(&clipboard::encode_error(clipboard::ERR_TOO_LARGE))
+        );
     }
 }

@@ -1910,6 +1910,10 @@ unsafe extern "C" {
     /// Roc signature: {} => U8
     pub fn roc_windows_register_clipboard() -> u8;
 
+    /// Hosted symbol for GrantHost.clipboard_read!
+    /// Roc signature: {} => U8
+    pub fn roc_windows_register_clipboard_read() -> u8;
+
     /// Hosted symbol for GrantHost.cmd!
     /// Roc signature: {} => U8
     pub fn roc_windows_register_cmd() -> u8;

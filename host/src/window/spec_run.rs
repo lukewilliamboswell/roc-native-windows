@@ -1050,6 +1050,16 @@ impl App {
                 self.effects.spec_mut()?.clipboard_busy = true;
                 Ok(())
             }
+            ("set-clipboard-text", [text]) => {
+                self.effects.spec_set_clipboard_text(text)?;
+                self.poll()
+            }
+            ("set-clipboard-image", [path]) => {
+                let bytes = read_clipboard_image_fixture(path)?;
+                let pixels = crate::raster::decode_bytes(&bytes)?;
+                self.effects.spec_set_clipboard_image(pixels)?;
+                self.poll()
+            }
             ("expect-clipboard", [count, text]) => {
                 let spec = self.effects.spec()?;
                 expect(spec.clipboard_writes, number(count)?)?;
@@ -2558,6 +2568,20 @@ fn read_regional_fixture(path: &str) -> Result<Vec<u8>> {
         .map_err(|error| error.to_string())?;
     if data.len() as u64 > MAX_BYTES {
         return Err("regional or random fixture exceeds 65,536 bytes".into());
+    }
+    Ok(data)
+}
+
+fn read_clipboard_image_fixture(path: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let max_bytes = crate::clipboard::MAX_READ_IMAGE_BYTES as u64;
+    let file = std::fs::File::open(fixture_path(path)?).map_err(|error| error.to_string())?;
+    let mut data = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| error.to_string())?;
+    if data.len() as u64 > max_bytes {
+        return Err("clipboard image fixture exceeds 32 MiB".into());
     }
     Ok(data)
 }

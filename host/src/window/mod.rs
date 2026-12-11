@@ -248,6 +248,7 @@ impl App {
         };
         let mut effects = Effects::new(send, declarations.clone())?;
         effects.set_display_name(title.clone());
+        effects.set_clipboard_hwnd(pump.0);
         let tray_identity = crate::grants::single_instance_app_id()
             .or_else(crate::grants::notifications_app_id)
             .or_else(|| {
@@ -3254,7 +3255,8 @@ pub(crate) unsafe extern "system" fn window_proc(
             | WM_EXITMENULOOP
             | WM_ENTERSIZEMOVE
             | WM_EXITSIZEMOVE
-            | WM_CANCELMODE => {
+            | WM_CANCELMODE
+            | WM_CLIPBOARDUPDATE => {
                 let paths = (message == WM_DROPFILES)
                     .then(|| crate::effects::take_drop(wparam as HDROP))
                     .flatten();
@@ -3271,6 +3273,10 @@ pub(crate) unsafe extern "system" fn window_proc(
                                 WM_TIMER if wparam == PUMP => app.poll()?,
                                 WAKE_PUMP => app.wake(),
                                 CLOSE_EVENTS => app.drain_closes()?,
+                                WM_CLIPBOARDUPDATE => {
+                                    app.effects.on_clipboard_update();
+                                    app.poll()?;
+                                }
                                 _ => return Ok(false),
                             }
                             return Ok(true);
