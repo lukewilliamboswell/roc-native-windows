@@ -1,0 +1,134 @@
+import PlotFrame
+import Viz
+import PlotMap
+import PlotRisk
+import PlotLifecycle
+import PlotMarket
+
+## Quantitative plans for Viz.view, table inspection and vector export.
+## Pass each constructor a frame and keyed observations. All dimensions use DIPs.
+## The plan contains semantic rows even when labels do not fit.
+Plots := [].{
+
+	## A plot problem names the affected observation or field.
+	Error : PlotFrame.Error
+
+	## Title, dimensions, locale and snapshot revision for all plot families.
+	Frame : PlotFrame.Frame
+
+	## One simple polygon and an observation in a shared, downward-positive coordinate system.
+	Region : PlotMap.Region
+
+	## Up to four ascending inclusive cut points, labels, insets in DIPs and optional per-capita rates.
+	ChoroplethProps : PlotMap.ChoroplethProps
+
+	## Shade supplied polygons by class. Include a population to compare rates and scale optional symbols by area.
+	choropleth : ChoroplethProps -> Try(Viz.Plan, Error)
+	choropleth = PlotMap.choropleth
+
+	## Options used by tornado and scenario_ranges.
+	SensitivityProps : PlotRisk.SensitivityProps
+
+	## Options used by forest.
+	ForestProps : PlotRisk.ForestProps
+
+	## Options used by break_even.
+	BreakEvenProps : PlotRisk.BreakEvenProps
+
+	## Options used by candles.
+	CandleProps : PlotRisk.CandleProps
+
+	## Results of changing one driver to its low and high input.
+	Scenario : PlotRisk.Scenario
+
+	## Rank scenarios by absolute swing around the baseline. Supply one changed input per scenario.
+	tornado : SensitivityProps -> Try(Viz.Plan, Error)
+	tornado = PlotRisk.tornado
+
+	## Show the same low and high alternatives in presentation order.
+	scenario_ranges : SensitivityProps -> Try(Viz.Plan, Error)
+	scenario_ranges = PlotRisk.scenario_ranges
+
+	## Display confidence intervals around estimates. Marker area represents sample size.
+	forest : ForestProps -> Try(Viz.Plan, Error)
+	forest = PlotRisk.forest
+
+	## Find where sales cover fixed and unit costs within the available capacity.
+	break_even : BreakEvenProps -> Try(Viz.Plan, Error)
+	break_even = PlotRisk.break_even
+
+	## Plot ordered trading sessions with open and close ticks on each candle.
+	candles : CandleProps -> Try(Viz.Plan, Error)
+	candles = PlotRisk.candles
+
+	## Options used by funnel.
+	FunnelProps : PlotLifecycle.FunnelProps
+
+	## Options used by retention.
+	RetentionProps : PlotLifecycle.RetentionProps
+
+	## Options used by survey.
+	SurveyProps : PlotLifecycle.SurveyProps
+
+	## Options used by pareto.
+	ParetoProps : PlotLifecycle.ParetoProps
+
+	## A keyed stage, or a category in a Pareto plot.
+	Stage : PlotLifecycle.Stage
+
+	## A cohort has its own denominator.
+	Cohort : PlotLifecycle.Cohort
+
+	## Observed count, missing value, withheld result or future period.
+	Retained : PlotLifecycle.Retained
+
+	## Counts in this question belong to disjoint response groups.
+	SurveyQuestion : PlotLifecycle.SurveyQuestion
+
+	## Compare nested stage counts with the starting population and previous stage.
+	funnel : FunnelProps -> Try(Viz.Plan, Error)
+	funnel = PlotLifecycle.funnel
+
+	## Show return rates by cohort, including censored future periods and suppressed observations.
+	retention : RetentionProps -> Try(Viz.Plan, Error)
+	retention = PlotLifecycle.retention
+
+	## Diverging bars centered on neutral answers. The denominator excludes nonresponses.
+	survey : SurveyProps -> Try(Viz.Plan, Error)
+	survey = PlotLifecycle.survey
+
+	## Rank causes by count and track their cumulative share.
+	pareto : ParetoProps -> Try(Viz.Plan, Error)
+	pareto = PlotLifecycle.pareto
+
+	## Options used by marimekko and treemap and nested_shares.
+	MixProps : PlotMarket.MixProps
+
+	## Options used by cost_curve.
+	CostCurveProps : PlotMarket.CostCurveProps
+
+	## Parts have stable keys and nonnegative volumes.
+	Share : PlotMarket.Share
+
+	## Each segment has an independent volume. The parts must reconcile to that volume.
+	Segment : PlotMarket.Segment
+
+	## The area under a cost block equals its total cost.
+	Cost : PlotMarket.Cost
+
+	## Encode segment volume as width and part volume as area.
+	marimekko : MixProps -> Try(Viz.Plan, Error)
+	marimekko = PlotMarket.marimekko
+
+	## Partition the chart into nested rectangular territories in input order.
+	treemap : MixProps -> Try(Viz.Plan, Error)
+	treemap = PlotMarket.treemap
+
+	## Compare the width of each parent with its constituent parts.
+	nested_shares : MixProps -> Try(Viz.Plan, Error)
+	nested_shares = PlotMarket.nested_shares
+
+	## Order by signed unit cost. Use volume on the x axis, including an optional price line.
+	cost_curve : CostCurveProps -> Try(Viz.Plan, Error)
+	cost_curve = PlotMarket.cost_curve
+}
