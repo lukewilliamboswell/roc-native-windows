@@ -537,17 +537,22 @@ impl Windows {
     }
 }
 
+/// Real keyboard, mouse, pen, touch and raw input, client or non-client.
+/// A spec run drops it so a person using the machine can't steer a test.
 fn desktop_input(message: u32) -> bool {
-    matches!(
-        message,
-        WM_KEYFIRST..=WM_KEYLAST
-            | WM_MOUSEFIRST..=WM_MOUSELAST
-            | WM_NCMOUSEMOVE..=WM_NCXBUTTONDBLCLK
-            | WM_MOUSEHOVER
-            | WM_MOUSELEAVE
-            | WM_NCMOUSEHOVER
-            | WM_NCMOUSELEAVE
-    )
+    /// `WM_NCPOINTERUPDATE..=WM_NCPOINTERUP`.
+    const WM_NCPOINTER: std::ops::RangeInclusive<u32> = 0x0241..=0x0243;
+    super::turn_executor::is_client_input(message)
+        || WM_NCPOINTER.contains(&message)
+        || matches!(
+            message,
+            WM_NCMOUSEMOVE
+                ..=WM_NCXBUTTONDBLCLK
+                    | WM_MOUSEHOVER
+                    | WM_MOUSELEAVE
+                    | WM_NCMOUSEHOVER
+                    | WM_NCMOUSELEAVE
+        )
 }
 
 /// Wait for the next message, such as the wake-up an effect thread posts
@@ -2723,6 +2728,17 @@ mod tests {
         }
         Windows::new((16, 16), false).messages().unwrap();
         assert_eq!(*observed.borrow(), [CHECKPOINT]);
+    }
+
+    #[test]
+    fn scenario_ignores_pen_touch_and_raw_input() {
+        // Windows won't post these, so classify them directly:
+        // WM_TOUCH, WM_NCPOINTERUPDATE, WM_POINTERDOWN, WM_INPUT.
+        for message in [0x0240, 0x0241, 0x0246, 0x00FF] {
+            assert!(desktop_input(message), "{message:#06x}");
+        }
+        assert!(!desktop_input(WM_PAINT));
+        assert!(!desktop_input(CHECKPOINT));
     }
 
     #[test]
