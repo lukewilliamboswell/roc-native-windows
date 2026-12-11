@@ -153,6 +153,7 @@ FluentControls := [].{
 	## Props for `FluentControls.copy_button`.
 	CopyButtonProps(ctx) := {
 		text : Signal(ctx, Str),
+		shortcut : [NoShortcut, CtrlShiftC] ?? NoShortcut,
 		on_result : Handler(ctx),
 		enabled : Signal(ctx, Bool) ?? Engine.const(Bool.True),
 		icon : Signal(ctx, IconInternal.CommandIcon) ?? Engine.const(NoIcon),
@@ -590,7 +591,10 @@ FluentControls := [].{
 		props.emphasis,
 		props.tooltip,
 		"button",
-		[],
+		match props.shortcut {
+			NoShortcut => []
+			CtrlShiftC => [Engine.attr("host-copy-shortcut", "ctrl-shift-c")]
+		},
 	)
 
 	## Self-hosted Fluent 2 button whose activation is intercepted by the host

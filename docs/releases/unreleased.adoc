@@ -45,3 +45,7 @@ See link:0.4.0.adoc[the 0.4.0 release notes] for changes in that version.
   `Ui.window` now reports display and accessibility preferences through
   `on_system_facts`. Try the four studies in `blueprint run example -- shaders`.
   Specs can advance running views with `(step-shader-clock 16)`.
+
+* A window can designate one `Ui.copy_button` for Ctrl+Shift+C with
+  `shortcut: CtrlShiftC`. The shortcut leaves text editors alone and
+  follows the same clipboard and disabled-state checks as clicking.

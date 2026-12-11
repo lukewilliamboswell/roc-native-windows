@@ -3,12 +3,12 @@ app [grants, main] { pf: platform "../../../platform/main.roc" }
 import pf.Cmd
 import pf.Engine
 import pf.Grants
+import pf.Pty
 import pf.Ui
 import pf.Worker
 
-## An app that uses `Cmd` without the grant: it registers workers but
-## not `Grants.cmd`, so every launch answers `NotGranted`, even one
-## a spec scripts with a process fixture.
+## A process fixture cannot grant permission to run a program. This app
+## registers workers alone. Both launch paths must answer `NotGranted`.
 main = Engine.program_store({}, |_| store, |_| view()).with_workers([run.registration()])
 
 grants = Grants.use([Grants.workers])
@@ -16,12 +16,17 @@ grants = Grants.use([Grants.workers])
 run : Worker.Task({}, Str, Worker.Never)
 run = Worker.task({
 	name: "roc-native-windows.test/cmd-ungranted/run",
-	run!: |{}| Ok(
-		match Cmd.new("tool").output!() {
+	run!: |{}| {
+		pty = match Pty.spawn!({ program: "tool" }) {
+			Ok(_) => "Started"
+			Err(problem) => Str.inspect(problem)
+		}
+		cmd = match Cmd.new("tool").output!() {
 			Ok({ exit_code, .. }) => "Ran, exit ${exit_code.to_str()}"
 			Err(problem) => Str.inspect(problem)
-		},
-	),
+		}
+		Ok("Cmd ${cmd}, Pty ${pty}")
+	},
 })
 
 store = Engine.store(
